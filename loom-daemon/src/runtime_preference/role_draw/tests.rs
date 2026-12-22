@@ -373,7 +373,7 @@ fn the_burst_layer_sits_between_the_fleet_tier_and_the_host_local_one() {
         LOCAL_CONFIG_REL,
         &json!({"runtimes": {"roleDraw": {"judge": {"2": {"codex": 100}}}}}),
     );
-    let _scope = crate::fleet_burst::overlay::TestScope::new(dir.path());
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
     let overlay = |v: Value| crate::fleet_burst::overlay::BurstState {
         interval: "20261221T090000Z-1".into(),
         until: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -409,19 +409,13 @@ fn the_burst_layer_sits_between_the_fleet_tier_and_the_host_local_one() {
     );
     assert_eq!(cfg.exclude_layer, Some(Layer::FleetRepo), "unnamed settings are inherited");
 
-    // `null` in the overlay clears what lies below it, as at any tier — the
-    // host's own attempt 2 sits above and stands; a burst that ends leaves
-    // exactly the baseline.
+    // A burst cannot clear the fleet's provider exclusions. An invalid answer
+    // rejects the complete burst, including its otherwise valid draw row.
     assert!(crate::fleet_burst::overlay::apply(
         dir.path(),
-        Some(overlay(json!({"runtimes": {"roleDraw": {"judge": null},
-            "excludeProviders": ["codex"]}})))
+        Some(overlay(json!({"runtimes": {"roleDraw": {"judge": {"1": {"codex": 100}}},
+            "excludeProviders": []}})))
     ));
-    let cfg = DrawConfig::load(dir.path());
-    assert!(cfg.table_for("judge", 1).is_none(), "the fleet's attempt 1 is cleared");
-    assert_eq!(cfg.table_for("judge", 2).unwrap().layer, Layer::Local);
-    assert_eq!(cfg.exclude_layer, Some(Layer::Burst));
-    assert!(crate::fleet_burst::overlay::apply(dir.path(), None));
     assert_eq!(DrawConfig::load(dir.path()), baseline);
 }
 

@@ -44,7 +44,7 @@ impl Fleet {
         let tmp = TempDir::new().unwrap();
         let mut doc = sample_compiled();
         doc["root"] = json!(tmp.path().join("src"));
-        doc["repos"][0]["config"] = json!({"runtimes": {"defaultModel": "baseline"}});
+        doc["repos"][0]["config"] = json!({"autonomous": {"model": "baseline"}});
         if let Some(burst) = burst {
             doc["burst"] = burst;
         }
@@ -60,7 +60,7 @@ impl Fleet {
     /// A one-hour default and a two-hour maximum.
     fn defined() -> Self {
         Self::new(Some(json!({
-            "overlay": {"runtimes": {"defaultModel": "strong"}},
+            "overlay": {"autonomous": {"model": "strong"}},
             "default_hours": 1,
             "max_hours": 2
         })))
@@ -653,4 +653,72 @@ mod parsing {
             assert!(error.contains("not a number of hours above zero"), "{hours}: {error}");
         }
     }
+}
+
+/// A scheduled interval (#17559) is an interval like any other: both status
+/// formats show it and name its occurrence, and the manual verbs act on it.
+#[test]
+fn a_scheduled_interval_shows_in_status_and_the_manual_verbs_act_on_it() {
+    use crate::fleet_burst::{due, Event, Outcome};
+    let fleet = Fleet::new(Some(json!({
+        "overlay": {},
+        "default_hours": 1,
+        "max_hours": 4,
+        "schedule": {"weekly": "mon 09:00"}
+    })));
+    let Defined::Yes(definition) = fleet.definition() else {
+        panic!("the store defines a burst");
+    };
+    // The captain's scheduler started Monday's occurrence at nine.
+    let occurrence = due(definition.schedule.as_ref().unwrap(), at(9, 0)).remove(0);
+    let started = fleet
+        .ledger()
+        .schedule(definition.max_length, &occurrence, &|_| panic!("no gate"), at(9, 0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.outcome, Outcome::Started);
+    let (text, json) = both_statuses(&fleet, at(9, 10));
+    assert!(text.contains("by        captain (schedule)"), "{text}");
+    assert!(text.contains("schedule  weekly occurrence 2026-12-21T09:00:00Z"), "{text}");
+    assert!(text.contains("reason    scheduled: every mon 09:00 UTC"), "{text}");
+    assert_eq!(json["interval"]["occurrence"], "2026-12-21T09:00:00Z");
+    assert_eq!(json["interval"]["until"], "2026-12-21T10:00:00Z");
+
+    // `off` ends it, with the reason recorded as for a manual burst.
+    let stopped = fleet.run(&off(Some("bob"), "pools are busy"), at(9, 20));
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+    let (text, json) = both_statuses(&fleet, at(9, 21));
+    assert_eq!(json["last_ended"]["occurrence"], "2026-12-21T09:00:00Z");
+    assert!(
+        text.contains("stopped   2026-12-21T09:20:00Z by bob (manual): pools are busy"),
+        "{text}"
+    );
+    assert_eq!(
+        fleet
+            .ledger()
+            .history()
+            .unwrap()
+            .iter()
+            .map(|r| r.event)
+            .collect::<Vec<_>>(),
+        [Event::Started, Event::Stopped]
+    );
+}
+
+/// A manual interval's JSON is what it was before the calendar: no
+/// `occurrence` key (#17559 keeps the manual-only store compatible).
+#[test]
+fn a_manual_interval_json_carries_no_occurrence_key() {
+    let fleet = Fleet::defined();
+    fleet.run(&on(None, Some("alice"), "quota"), at(9, 0));
+    let (_, json) = both_statuses(&fleet, at(9, 5));
+    assert!(json["interval"].get("occurrence").is_none(), "{json}");
+    let text = fleet.run(&STATUS, at(9, 5)).stdout;
+    assert!(!text.contains("schedule"), "{text}");
+    // The history record of a manual start carries none either.
+    let record = fleet.ledger().history().unwrap().remove(0);
+    assert_eq!(record.occurrence, None);
+    assert!(!std::fs::read_to_string(fleet.ledger().history_path())
+        .unwrap()
+        .contains("occurrence"));
 }

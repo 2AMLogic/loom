@@ -20,6 +20,7 @@ fn definition(default_hours: i64, max_hours: i64) -> Definition {
         overlay: json!({"autonomous": {"modelFallback": {"enabled": true}}}),
         default_length: Duration::hours(default_hours),
         max_length: Duration::hours(max_hours),
+        schedule: None,
     }
 }
 
@@ -483,7 +484,7 @@ fn records_of_a_later_version_are_carried_and_ignored() {
         .unwrap();
     let mut text = std::fs::read_to_string(ledger.history_path()).unwrap();
     text.push_str(
-        "{\"seq\":2,\"event\":\"skipped\",\"at\":\"2026-12-21T09:05:00Z\",\"by\":\"captain\",\
+        "{\"seq\":2,\"event\":\"deferred\",\"at\":\"2026-12-21T09:05:00Z\",\"by\":\"captain\",\
          \"source\":\"schedule\",\"reason\":\"gate\",\"occurrence\":\"w51\"}\n",
     );
     std::fs::write(ledger.history_path(), &text).unwrap();
@@ -492,6 +493,18 @@ fn records_of_a_later_version_are_carried_and_ignored() {
     assert!(ledger.status(at(9, 30)).unwrap().status.active);
     let stopped = ledger.off(&request("bob", "done"), at(9, 40)).unwrap();
     assert_eq!(stopped.recorded[0].seq, 3, "numbering continues past it");
+    // A record this version knows, with fields it does not, still reads.
+    let mut text = std::fs::read_to_string(ledger.history_path()).unwrap();
+    text.push_str(
+        "{\"seq\":4,\"event\":\"skipped\",\"at\":\"2026-12-21T09:50:00Z\",\"by\":\"captain\",\
+         \"source\":\"schedule\",\"reason\":\"gate\",\"occurrence\":\"w52\",\"skip\":\"cooldown\",\
+         \"later\":\"field\"}\n",
+    );
+    std::fs::write(ledger.history_path(), &text).unwrap();
+    let skipped = ledger.history().unwrap().pop().unwrap();
+    assert_eq!((skipped.event, skipped.skip), (Event::Skipped, Some(Skip::Cooldown)));
+    assert_eq!(skipped.occurrence.as_deref(), Some("w52"));
+    assert!(!ledger.status(at(9, 55)).unwrap().status.active);
 }
 
 #[test]
@@ -545,12 +558,16 @@ fn the_ledger_is_keyed_by_the_fleet_store() {
 }
 
 mod spans {
+    use super::schedule::{entry, occurrence};
     use super::*;
     use crate::fleet_burst::telemetry::{emit, span, KEYS};
     use crate::observability::ops::capture::capture;
     use crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS;
+    use chrono::Weekday;
 
-    /// One of each edge: started, extended, refused, stopped, started, expired.
+    /// One of each edge: started, extended, refused, stopped, started,
+    /// expired, then a scheduled occurrence refused, started, expired and
+    /// skipped.
     fn every_edge() -> Vec<Record> {
         let dir = TempDir::new().unwrap();
         let ledger = Ledger::new(dir.path());
@@ -569,6 +586,30 @@ mod spans {
             .on(&definition, &request("alice", "second"), None, at(11, 0))
             .unwrap();
         ledger.status(at(12, 30)).unwrap();
+        // A scheduled occurrence three ways (#17559): refused past the
+        // store's maximum (3h over 2h), started, and skipped behind a
+        // cooldown once the one before it expired.
+        let never = |_: &Gate| Verdict::Run;
+        let scheduled = |hour: u32, length, cooldown| Schedule {
+            weekly: vec![entry(Weekday::Mon, hour * 60)],
+            length,
+            cooldown,
+            gate: None,
+        };
+        for (schedule, at) in [
+            // Refused: three hours over the two-hour maximum.
+            (scheduled(13, Duration::hours(3), Duration::zero()), at(13, 0)),
+            // Started, for an hour.
+            (scheduled(14, Duration::hours(1), Duration::zero()), at(14, 0)),
+            // Skipped: the one before it expired this very minute, inside
+            // its cooldown.
+            (scheduled(15, Duration::hours(1), Duration::hours(48)), at(15, 0)),
+        ] {
+            ledger
+                .schedule(Duration::hours(2), &occurrence(&schedule, at), &never, at)
+                .unwrap()
+                .unwrap();
+        }
         ledger.history().unwrap()
     }
 
@@ -591,7 +632,13 @@ mod spans {
         let events: Vec<String> = (0..records.len())
             .map(|i| text(i, "loom.burst.event"))
             .collect();
-        assert_eq!(events, ["started", "extended", "refused", "stopped", "started", "expired"]);
+        assert_eq!(
+            events,
+            [
+                "started", "extended", "refused", "stopped", "started", "expired", "refused",
+                "started", "expired", "skipped",
+            ]
+        );
 
         // The start.
         assert_eq!(text(0, "loom.burst.by"), "alice");
@@ -618,6 +665,37 @@ mod spans {
         assert_eq!(text(5, "loom.burst.source"), "deadline");
         assert_eq!(text(5, "loom.burst.recorded_at"), "2026-12-21T12:30:00Z");
         assert_ne!(text(5, "loom.burst.interval"), text(0, "loom.burst.interval"));
+        // The calendar's records name the occurrence each decides, and the
+        // scheduled interval's expiry names it too.
+        for i in [6, 7, 8, 9] {
+            assert!(text(i, "loom.burst.occurrence").starts_with("2026-12-21T1"), "{i}");
+        }
+        for i in [6, 7, 9] {
+            assert_eq!(text(i, "loom.burst.source"), "schedule");
+        }
+        assert_eq!(text(8, "loom.burst.event"), "expired");
+        assert_eq!(text(6, "loom.burst.occurrence"), "2026-12-21T13:00:00Z");
+        assert_eq!(text(6, "loom.burst.refusal"), "over_maximum");
+        assert_eq!(attr(6, "loom.burst.interval"), None, "nothing was running");
+        assert_eq!(text(7, "loom.burst.occurrence"), "2026-12-21T14:00:00Z");
+        assert_eq!(text(7, "loom.burst.until"), "2026-12-21T15:00:00Z");
+        assert_eq!(text(7, "loom.burst.reason"), "scheduled: every mon 14:00 UTC");
+        // The scheduled interval's expiry carries its occurrence too.
+        assert_eq!(text(8, "loom.burst.occurrence"), "2026-12-21T14:00:00Z");
+        assert_eq!(text(9, "loom.burst.event"), "skipped");
+        assert_eq!(text(9, "loom.burst.skip"), "cooldown");
+        assert_eq!(text(9, "loom.burst.occurrence"), "2026-12-21T15:00:00Z");
+        for i in 0..10 {
+            assert_eq!(
+                attr(i, "loom.burst.skip"),
+                if i == 9 {
+                    Some("cooldown".into())
+                } else {
+                    None
+                },
+                "{i}"
+            );
+        }
 
         // Each span is its own trace.
         let mut traces: Vec<_> = captured
@@ -644,6 +722,18 @@ mod spans {
     }
 
     #[test]
+    fn the_collector_keeps_every_burst_attribute() {
+        const CONFIG: &str = include_str!("../../../defaults/observability/collector/config.yaml");
+        let keep = CONFIG
+            .lines()
+            .find(|l| l.contains("keep_keys(attributes, [") && l.contains("\"loom.burst.event\""))
+            .expect("the collector's span keep_keys line");
+        for key in KEYS {
+            assert!(keep.contains(&format!("\"{key}\"")), "the collector drops {key}");
+        }
+    }
+
+    #[test]
     fn a_long_reason_is_cut_to_the_export_bound_on_a_character_boundary() {
         let dir = TempDir::new().unwrap();
         let reason = "é".repeat(MAX_REASON_CHARS);
@@ -655,5 +745,961 @@ mod spans {
         let kept = &exported.attributes["loom.burst.reason"];
         assert_eq!(kept.len(), 256);
         assert!(reason.starts_with(kept.as_str()));
+    }
+}
+
+/// The calendar (#17559) against the ledger, under a controlled clock: the
+/// occurrences are Tuesday 2026-12-22 02:00 onward.
+mod schedule {
+    use super::*;
+    use crate::fleet_burst::{due, weigh, Occurrence, Verdict};
+    use crate::fleet_store::burst::Gate;
+    use crate::tokens_pool::ranking_weekly::{PoolAccount, PoolObservation};
+    use chrono::Weekday;
+
+    /// `hh:mm` UTC on Tuesday 2026-12-22.
+    pub(super) fn tue(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 22, hour, minute, 0).unwrap()
+    }
+
+    /// The same time `days` days later.
+    fn plus_days(at: DateTime<Utc>, days: u32) -> DateTime<Utc> {
+        at + Duration::days(i64::from(days))
+    }
+
+    pub(super) fn entry(weekday: Weekday, minute: u32) -> Weekly {
+        Weekly { weekday, minute }
+    }
+
+    pub(super) fn schedule(
+        length: Duration,
+        cooldown: Duration,
+        gate: Option<Gate>,
+        weekly: &[Weekly],
+    ) -> Schedule {
+        Schedule {
+            weekly: weekly.to_vec(),
+            length,
+            cooldown,
+            gate,
+        }
+    }
+
+    fn defined(max_hours: i64, schedule: Schedule) -> Definition {
+        Definition {
+            overlay: json!({}),
+            default_length: Duration::hours(1),
+            max_length: Duration::hours(max_hours),
+            schedule: Some(schedule),
+        }
+    }
+
+    pub(super) fn occurrence(schedule: &Schedule, at: DateTime<Utc>) -> Occurrence {
+        Occurrence {
+            weekly: schedule.weekly[0],
+            at,
+            schedule: schedule.clone(),
+        }
+    }
+
+    /// The one occurrence `due` lists for a single-entry schedule.
+    fn the_one(schedule: &Schedule, now: DateTime<Utc>) -> Occurrence {
+        assert_eq!(schedule.weekly.len(), 1);
+        due(schedule, now).remove(0)
+    }
+
+    /// A gate nothing should ever ask.
+    pub(super) fn never(_: &Gate) -> Verdict {
+        panic!("the pool was weighed for an occurrence with no gate")
+    }
+
+    fn max(definition: &Definition) -> Duration {
+        definition.max_length
+    }
+
+    /// The decisions about one occurrence: its start, skip or refusal. An
+    /// interval's expiry carries the occurrence too, and is not a decision.
+    fn about<'a>(records: &'a [Record], occurrence: &str) -> Vec<&'a Record> {
+        records
+            .iter()
+            .filter(|r| r.occurrence.as_deref() == Some(occurrence) && r.event != Event::Expired)
+            .collect()
+    }
+
+    fn ids(records: &[Record]) -> Vec<Option<String>> {
+        records.iter().map(|r| r.occurrence.clone()).collect()
+    }
+
+    #[test]
+    fn due_lists_each_entries_latest_occurrence_earliest_first() {
+        let schedule = schedule(
+            Duration::hours(1),
+            Duration::zero(),
+            None,
+            &[entry(Weekday::Tue, 2 * 60), entry(Weekday::Fri, 10 * 60)],
+        );
+        let list = |now| {
+            due(&schedule, now)
+                .iter()
+                .map(Occurrence::id)
+                .collect::<Vec<_>>()
+        };
+        // A minute before Tuesday's: last week's two, earliest first.
+        assert_eq!(list(tue(1, 59)), ["2026-12-15T02:00:00Z", "2026-12-18T10:00:00Z"]);
+        // At Tuesday's instant it is due; Friday's is still last week's.
+        assert_eq!(list(tue(2, 0)), ["2026-12-18T10:00:00Z", "2026-12-22T02:00:00Z"]);
+        // After Friday's, both are this week's.
+        assert_eq!(
+            list(plus_days(tue(10, 0), 3)),
+            ["2026-12-22T02:00:00Z", "2026-12-25T10:00:00Z"]
+        );
+        let mut next_week = due(&schedule, plus_days(tue(2, 0), 7));
+        assert_eq!(next_week.remove(0).id(), "2026-12-25T10:00:00Z", "Friday's, already due");
+        let next = next_week.swap_remove(0);
+        assert_eq!(
+            (next.id().as_str(), next.until()),
+            ("2026-12-29T02:00:00Z", plus_days(tue(3, 0), 7))
+        );
+    }
+
+    #[test]
+    fn a_due_occurrence_is_decided_once_by_repeats_by_rivals_and_after_a_restart() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        // The evening before: the entry's latest occurrence is last week's,
+        // long past its window. One skip says so, and nothing more.
+        let monday = plus_days(tue(23, 59), 0) - Duration::days(1);
+        let last_week = the_one(definition.schedule.as_ref().unwrap(), monday);
+        assert_eq!(last_week.id(), "2026-12-15T02:00:00Z");
+        let missed = ledger
+            .schedule(max(&definition), &last_week, &never, monday)
+            .unwrap()
+            .unwrap();
+        assert_eq!(missed.outcome, Outcome::Skipped(Skip::WindowMissed));
+        assert!(ledger
+            .schedule(max(&definition), &last_week, &never, monday)
+            .unwrap()
+            .is_none());
+
+        // It falls due at its instant and starts a bounded interval.
+        let at = tue(2, 0);
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), at);
+        assert_eq!(occurrence.id(), "2026-12-22T02:00:00Z");
+        let started = ledger
+            .schedule(max(&definition), &occurrence, &never, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(started.outcome, Outcome::Started);
+        let interval = started.status.interval.unwrap();
+        assert_eq!((interval.started_at, interval.until), (at, tue(3, 0)));
+        assert_eq!((interval.by.as_str(), interval.source.as_str()), ("captain", "schedule"));
+        assert_eq!(interval.reason, "scheduled: every tue 02:00 UTC");
+        assert_eq!(interval.occurrence.as_deref(), Some("2026-12-22T02:00:00Z"));
+        let start = &ledger.history().unwrap()[1];
+        assert_eq!(
+            (start.event, start.occurrence.as_deref(), start.at, start.requested_seconds),
+            (Event::Started, Some("2026-12-22T02:00:00Z"), at, Some(3600))
+        );
+
+        // Repeats, eight rivals at once, and a restart: no second decision,
+        // no second start.
+        assert!(ledger
+            .schedule(max(&definition), &occurrence, &never, at)
+            .unwrap()
+            .is_none());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let rivals: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, barrier) = (dir.path().to_path_buf(), barrier.clone());
+                let occurrence = occurrence.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Ledger::new(path)
+                        .schedule(Duration::hours(4), &occurrence, &never, at)
+                        .unwrap()
+                })
+            })
+            .collect();
+        for rival in rivals {
+            assert!(rival.join().unwrap().is_none());
+        }
+        let restarted = Ledger::new(dir.path());
+        assert!(restarted
+            .schedule(max(&definition), &occurrence, &never, tue(2, 30))
+            .unwrap()
+            .is_none());
+        let history = restarted.history().unwrap();
+        assert_eq!(events(&restarted), [Event::Skipped, Event::Started]);
+        assert_eq!(about(&history, "2026-12-22T02:00:00Z").len(), 1, "one decision in the history");
+        assert_eq!(history.iter().filter(|r| r.event == Event::Started).count(), 1, "one interval");
+        assert!(restarted.status(tue(2, 30)).unwrap().status.active);
+    }
+
+    #[test]
+    fn a_late_start_still_ends_at_the_windows_end_and_none_follows_the_window() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        // Reached twenty minutes in: it starts now and ends at 03:00, not
+        // at 03:20.
+        let late = ledger
+            .schedule(
+                max(&definition),
+                &the_one(definition.schedule.as_ref().unwrap(), tue(2, 20)),
+                &never,
+                tue(2, 20),
+            )
+            .unwrap()
+            .unwrap();
+        let interval = late.status.interval.unwrap();
+        assert_eq!((interval.started_at, interval.until), (tue(2, 20), tue(3, 0)));
+        // A restart inside the window reads the same start and deadline.
+        assert_eq!(
+            Ledger::new(dir.path())
+                .status(tue(2, 45))
+                .unwrap()
+                .status
+                .interval
+                .unwrap()
+                .until,
+            tue(3, 0)
+        );
+
+        // First reached the day after: skipped, never started, once.
+        let fresh = TempDir::new().unwrap();
+        let missed = Ledger::new(fresh.path());
+        let wednesday = plus_days(tue(12, 0), 1);
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), wednesday);
+        assert_eq!(occurrence.id(), "2026-12-22T02:00:00Z", "still Tuesday's, not a new one");
+        let skipped = missed
+            .schedule(max(&definition), &occurrence, &never, wednesday)
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped(Skip::WindowMissed));
+        assert!(!skipped.status.active);
+        assert!(missed
+            .schedule(max(&definition), &occurrence, &never, plus_days(wednesday, 1))
+            .unwrap()
+            .is_none());
+        assert_eq!(events(&missed), [Event::Skipped]);
+
+        // And the one that did run, restarted after its window: expired, not
+        // started anew.
+        let restarted = Ledger::new(dir.path());
+        assert!(restarted
+            .schedule(max(&definition), &occurrence, &never, wednesday)
+            .unwrap()
+            .is_none());
+        let observed = restarted.status(wednesday).unwrap();
+        assert!(!observed.status.active);
+        assert_eq!(observed.recorded[0].event, Event::Expired);
+        assert_eq!(events(&restarted), [Event::Started, Event::Expired]);
+    }
+
+    #[test]
+    fn two_entries_and_two_weeks_are_separate_occurrences() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(
+                Duration::hours(1),
+                Duration::zero(),
+                None,
+                &[entry(Weekday::Tue, 2 * 60), entry(Weekday::Fri, 10 * 60)],
+            ),
+        );
+        let schedule = definition.schedule.as_ref().unwrap();
+        let mut current = tue(2, 0);
+        for occurrence in due(schedule, current) {
+            let decision = ledger
+                .schedule(max(&definition), &occurrence, &never, current)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                decision.outcome,
+                if occurrence.id() == "2026-12-18T10:00:00Z" {
+                    Outcome::Skipped(Skip::WindowMissed)
+                } else {
+                    Outcome::Started
+                },
+                "{}",
+                occurrence.id()
+            );
+        }
+        assert_eq!(
+            ids(&ledger.history().unwrap()),
+            [
+                Some("2026-12-18T10:00:00Z".to_string()),
+                Some("2026-12-22T02:00:00Z".to_string())
+            ]
+        );
+        // Friday's is decided on its own, once the Tuesday one is over.
+        current = plus_days(tue(10, 0), 3);
+        for occurrence in due(schedule, current) {
+            if occurrence.id() == "2026-12-22T02:00:00Z" {
+                assert!(ledger
+                    .schedule(max(&definition), &occurrence, &never, current)
+                    .unwrap()
+                    .is_none());
+            } else {
+                assert_eq!(occurrence.id(), "2026-12-25T10:00:00Z");
+                let second = ledger
+                    .schedule(max(&definition), &occurrence, &never, current)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(second.outcome, Outcome::Started);
+                assert_eq!(
+                    second.recorded.iter().map(|r| r.event).collect::<Vec<_>>(),
+                    [Event::Expired, Event::Started],
+                    "Tuesday's expiry is written down on the way"
+                );
+            }
+        }
+        // The week after: Tuesday again, as a new occurrence.
+        current = plus_days(tue(2, 0), 7);
+        let next_tuesday = due(schedule, current).remove(1);
+        assert_eq!(next_tuesday.id(), "2026-12-29T02:00:00Z");
+        let third = ledger
+            .schedule(max(&definition), &next_tuesday, &never, current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.outcome, Outcome::Started);
+        let history = ledger.history().unwrap();
+        let starts: Vec<&str> = history
+            .iter()
+            .filter(|r| r.event == Event::Started)
+            .filter_map(|r| r.occurrence.as_deref())
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                "2026-12-22T02:00:00Z",
+                "2026-12-25T10:00:00Z",
+                "2026-12-29T02:00:00Z"
+            ]
+        );
+        for id in starts {
+            assert_eq!(about(&history, id).len(), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_manual_off_ends_a_scheduled_interval_for_good() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), tue(2, 0));
+        ledger
+            .schedule(max(&definition), &occurrence, &never, tue(2, 0))
+            .unwrap()
+            .unwrap();
+        let stopped = ledger
+            .off(&request("bob", "pools are busy"), tue(2, 20))
+            .unwrap();
+        assert_eq!(stopped.outcome, Outcome::Stopped);
+
+        // Not reopened by a later tick, nor after a restart.
+        for clock in [tue(2, 30), tue(2, 50)] {
+            let restarted = Ledger::new(dir.path());
+            assert!(restarted
+                .schedule(max(&definition), &occurrence, &never, clock)
+                .unwrap()
+                .is_none());
+            assert!(!restarted.status(clock).unwrap().status.active);
+        }
+        assert_eq!(events(&ledger), [Event::Started, Event::Stopped]);
+
+        // A later occurrence remains eligible.
+        let next = plus_days(tue(2, 0), 7);
+        let later = ledger
+            .schedule(
+                max(&definition),
+                &the_one(definition.schedule.as_ref().unwrap(), next),
+                &never,
+                next,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(later.outcome, Outcome::Started);
+        assert_eq!(
+            later.status.interval.unwrap().occurrence.as_deref(),
+            Some("2026-12-29T02:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_manual_interval_at_the_occurrence_keeps_its_deadline_and_the_occurrence_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(Duration::hours(2), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        let manual = ledger
+            .on(&definition, &request("alice", "quota"), Some(Duration::hours(3)), tue(1, 0))
+            .unwrap();
+        let manual = manual.status.interval.unwrap();
+
+        // The calendar would have it run 02:00 to 04:00: over the manual
+        // interval it is skipped, and the manual deadline stands.
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), tue(2, 0));
+        let skipped = ledger
+            .schedule(max(&definition), &occurrence, &never, tue(2, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped(Skip::BurstActive));
+        let record = &skipped.recorded[0];
+        assert_eq!(
+            (record.interval.as_deref(), record.until),
+            (Some(manual.id.as_str()), Some(tue(4, 0)))
+        );
+        let standing = skipped.status.interval.unwrap();
+        assert_eq!(
+            (standing.id, standing.until, standing.extensions.len()),
+            (manual.id, tue(4, 0), 0)
+        );
+        // One decision: later ticks, a restart, and the manual interval's end
+        // (04:00, still inside this occurrence's window) change nothing.
+        for restarted in [tue(2, 5), tue(3, 59)] {
+            assert!(Ledger::new(dir.path())
+                .schedule(max(&definition), &occurrence, &never, restarted)
+                .unwrap()
+                .is_none());
+        }
+        assert!(ledger
+            .schedule(max(&definition), &occurrence, &never, tue(4, 30))
+            .unwrap()
+            .is_none());
+        // The manual interval still expires on its own deadline.
+        let observed = ledger.status(tue(4, 30)).unwrap();
+        assert!(!observed.status.active);
+        assert_eq!(observed.recorded[0].event, Event::Expired);
+        assert_eq!(events(&ledger), [Event::Started, Event::Skipped, Event::Expired]);
+    }
+
+    #[test]
+    fn a_manual_extension_of_a_scheduled_interval_keeps_its_later_deadline() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), tue(2, 0));
+        ledger
+            .schedule(max(&definition), &occurrence, &never, tue(2, 0))
+            .unwrap()
+            .unwrap();
+        let extended = ledger
+            .on(
+                &definition,
+                &request("bob", "builds still queued"),
+                Some(Duration::hours(2)),
+                tue(2, 30),
+            )
+            .unwrap();
+        assert_eq!(
+            extended.outcome,
+            Outcome::Extended {
+                previous_until: tue(3, 0)
+            }
+        );
+
+        // Past the calendar's end the scheduler brings nothing back, in this
+        // process or the next.
+        for clock in [tue(2, 40), tue(3, 30)] {
+            assert!(Ledger::new(dir.path())
+                .schedule(max(&definition), &occurrence, &never, clock)
+                .unwrap()
+                .is_none());
+            let status = Ledger::new(dir.path()).status(clock).unwrap().status;
+            assert!(status.active);
+            assert_eq!(status.interval.unwrap().until, tue(4, 30));
+        }
+        assert!(!ledger.status(tue(4, 30)).unwrap().status.active);
+        assert_eq!(events(&ledger), [Event::Started, Event::Extended, Event::Expired]);
+    }
+
+    #[test]
+    fn a_length_past_the_maximum_is_refused_at_the_occurrence_and_nothing_changes() {
+        let definition = defined(
+            2,
+            schedule(Duration::hours(5), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), tue(2, 0));
+        let refused = ledger
+            .schedule(max(&definition), &occurrence, &never, tue(2, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.outcome, Outcome::Refused(Refusal::OverMaximum));
+        assert!(!refused.status.active);
+        let record = &refused.recorded[0];
+        assert_eq!(
+            (record.event, record.refusal, record.interval.clone()),
+            (Event::Refused, Some(Refusal::OverMaximum), None)
+        );
+        assert_eq!(record.reason, "the scheduled length 5h is longer than the store's maximum 2h");
+        assert!(
+            ledger
+                .schedule(max(&definition), &occurrence, &never, tue(2, 5))
+                .unwrap()
+                .is_none(),
+            "once"
+        );
+
+        // Over a running manual burst: the refusal names it, and its
+        // deadline stands. Nothing of the calendar's is left behind.
+        let over = TempDir::new().unwrap();
+        let over = Ledger::new(over.path());
+        let active = over
+            .on(&definition, &request("alice", "quota"), Some(Duration::hours(1)), tue(1, 30))
+            .unwrap()
+            .status
+            .interval
+            .unwrap();
+        let refused = over
+            .schedule(
+                max(&definition),
+                &the_one(definition.schedule.as_ref().unwrap(), tue(2, 0)),
+                &never,
+                tue(2, 0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.recorded.len(), 1);
+        assert_eq!(refused.recorded[0].interval.as_deref(), Some(active.id.as_str()));
+        assert_eq!(refused.recorded[0].until, Some(active.until));
+        let standing = refused.status.interval.unwrap();
+        assert_eq!(
+            (standing.id, standing.until, standing.extensions.len()),
+            (active.id, active.until, 0)
+        );
+        assert_eq!(events(&over), [Event::Started, Event::Refused]);
+    }
+
+    #[test]
+    fn a_cooldown_skips_an_occurrence_close_behind_a_burst() {
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::hours(48), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        // A manual burst ends half an hour before the occurrence: skipped.
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .on(&definition, &request("alice", "quota"), None, tue(1, 0))
+            .unwrap();
+        ledger.off(&request("alice", "enough"), tue(1, 30)).unwrap();
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), tue(2, 0));
+        let skipped = ledger
+            .schedule(max(&definition), &occurrence, &never, tue(2, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped(Skip::Cooldown));
+        assert_eq!(skipped.recorded[0].reason, "a burst ended 30m ago, and the schedule waits 48h");
+
+        // Exactly 48h after a burst ended, the occurrence runs.
+        let boundary = TempDir::new().unwrap();
+        let ledger = Ledger::new(boundary.path());
+        let sunday = plus_days(tue(2, 0), 7) - Duration::hours(48);
+        ledger
+            .on(&definition, &request("alice", "quota"), None, sunday - Duration::minutes(30))
+            .unwrap();
+        ledger.off(&request("alice", "enough"), sunday).unwrap();
+        let next = plus_days(tue(2, 0), 7);
+        let ran = ledger
+            .schedule(
+                max(&definition),
+                &the_one(definition.schedule.as_ref().unwrap(), next),
+                &never,
+                next,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ran.outcome, Outcome::Started);
+
+        // A second earlier: skipped. Without a cooldown, never.
+        let edge = TempDir::new().unwrap();
+        let ledger = Ledger::new(edge.path());
+        ledger
+            .on(&definition, &request("alice", "quota"), None, sunday - Duration::minutes(30))
+            .unwrap();
+        ledger
+            .off(&request("alice", "enough"), sunday + Duration::seconds(1))
+            .unwrap();
+        let skipped = ledger
+            .schedule(
+                max(&definition),
+                &the_one(definition.schedule.as_ref().unwrap(), next),
+                &never,
+                next,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.outcome, Outcome::Skipped(Skip::Cooldown));
+        let none = Definition {
+            schedule: Some(schedule(
+                Duration::hours(1),
+                Duration::zero(),
+                None,
+                &[entry(Weekday::Tue, 2 * 60)],
+            )),
+            ..definition.clone()
+        };
+        let fresh = TempDir::new().unwrap();
+        let ledger = Ledger::new(fresh.path());
+        ledger
+            .on(&definition, &request("alice", "quota"), None, next - Duration::minutes(30))
+            .unwrap();
+        ledger
+            .off(&request("alice", "enough"), next - Duration::seconds(1))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .schedule(max(&none), &the_one(none.schedule.as_ref().unwrap(), next), &never, next)
+                .unwrap()
+                .unwrap()
+                .outcome,
+            Outcome::Started
+        );
+    }
+
+    #[test]
+    fn competing_manual_and_scheduled_writes_share_one_ledger() {
+        let definition = defined(
+            4,
+            schedule(Duration::hours(1), Duration::zero(), None, &[entry(Weekday::Tue, 2 * 60)]),
+        );
+        let schedule = definition.schedule.as_ref().unwrap();
+        let at = tue(2, 0);
+
+        // Eight manual `on`s and the scheduler's decision, released together.
+        let dir = TempDir::new().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let mut writers = Vec::new();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+            let (path, barrier) = (dir.path().to_path_buf(), barrier.clone());
+            let definition = definition.clone();
+            writers.push(std::thread::spawn(move || {
+                barrier.wait();
+                Ledger::new(path)
+                    .on(&definition, &request(name, "manual"), None, at)
+                    .unwrap();
+            }));
+        }
+        let occurrence = the_one(schedule, at);
+        let decided = {
+            let (path, barrier, occurrence, max) = (
+                dir.path().to_path_buf(),
+                barrier.clone(),
+                occurrence.clone(),
+                definition.max_length,
+            );
+            std::thread::spawn(move || {
+                barrier.wait();
+                Ledger::new(path)
+                    .schedule(max, &occurrence, &never, at)
+                    .unwrap()
+                    .is_some()
+            })
+        };
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert!(decided.join().unwrap(), "the scheduler decides exactly once");
+        let ledger = Ledger::new(dir.path());
+        let history = ledger.history().unwrap();
+        assert_eq!(about(&history, "2026-12-22T02:00:00Z").len(), 1);
+        assert!(history.iter().filter(|r| r.event == Event::Started).count() >= 1);
+        assert!(
+            history
+                .iter()
+                .filter(|r| r.event == Event::Started && r.occurrence.is_some())
+                .count()
+                <= 1
+        );
+        let seqs: Vec<u64> = history.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "numbering has no gap");
+        // Exactly one interval is in force, and its deadline is sound.
+        let status = ledger.status(tue(2, 1)).unwrap().status;
+        assert!(status.active);
+        assert!(status.interval.unwrap().until >= tue(3, 0));
+
+        // An `off` racing the scheduler: either it ends the scheduled
+        // interval or it finds nothing, and never two starts.
+        let dir = TempDir::new().unwrap();
+        let occurrence = the_one(schedule, at);
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let (path, occurrence, max) =
+                    (dir.path().to_path_buf(), occurrence.clone(), definition.max_length);
+                std::thread::spawn(move || match i % 2 {
+                    0 => {
+                        Ledger::new(path)
+                            .schedule(max, &occurrence, &never, at)
+                            .unwrap();
+                    }
+                    _ => {
+                        Ledger::new(path)
+                            .off(&request("mallory", "racing"), at)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let history = Ledger::new(dir.path()).history().unwrap();
+        assert_eq!(
+            history.iter().filter(|r| r.event == Event::Started).count(),
+            1,
+            "the scheduler always runs, so exactly one start"
+        );
+        assert_eq!(about(&history, "2026-12-22T02:00:00Z").len(), 1);
+        let seqs: Vec<u64> = history.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_scheduled_record_carries_its_occurrence_time_source_and_reason() {
+        let dir = TempDir::new().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let gated = schedule(
+            Duration::hours(1),
+            Duration::zero(),
+            Some(gate(0.5, false, 60, &[])),
+            &[entry(Weekday::Tue, 2 * 60)],
+        );
+        let definition = defined(4, gated);
+        let at = tue(2, 0);
+        let occurrence = the_one(definition.schedule.as_ref().unwrap(), at);
+        let hot = |_: &Gate| Verdict::Skip(Skip::Utilization, "hot".to_string());
+        let skipped = ledger
+            .schedule(max(&definition), &occurrence, &hot, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(skipped.recorded[0].skip, Some(Skip::Utilization));
+        // A skip settles its occurrence, so the same calendar with a cool
+        // pool starts on a ledger of its own.
+        let fresh = TempDir::new().unwrap();
+        let cool = |_: &Gate| Verdict::Run;
+        let started = Ledger::new(fresh.path())
+            .schedule(max(&definition), &occurrence, &cool, at)
+            .unwrap()
+            .unwrap();
+        let mut records = vec![skipped.recorded[0].clone(), started.recorded[0].clone()];
+        records.push(
+            ledger
+                .refuse(&request("alice", "manual"), Refusal::NoDefinition, None, at)
+                .unwrap()
+                .recorded[0]
+                .clone(),
+        );
+        for (record, event) in [(&records[0], Event::Skipped), (&records[1], Event::Started)] {
+            assert_eq!(record.event, event);
+            assert_eq!(record.occurrence.as_deref(), Some("2026-12-22T02:00:00Z"));
+            assert_eq!(
+                (record.at, record.by.as_str(), record.source.as_str()),
+                (at, "captain", "schedule")
+            );
+            assert!(!record.reason.is_empty());
+        }
+        // A manual refusal carries no occurrence.
+        assert_eq!((records[2].event, records[2].occurrence.as_ref()), (Event::Refused, None));
+    }
+
+    // ---- The gate, on synthetic observations ----
+
+    fn gate(below: f64, reset_required: bool, max_age_minutes: i64, accounts: &[&str]) -> Gate {
+        Gate {
+            accounts: accounts.iter().map(|a| a.to_string()).collect(),
+            utilization_below: below,
+            weekly_reset_required: reset_required,
+            max_age: Duration::minutes(max_age_minutes),
+        }
+    }
+
+    /// One account as a probe saw it: its name, weekly utilisation and 7d reset.
+    type Reading<'a> = (&'a str, Option<f64>, Option<DateTime<Utc>>);
+
+    /// The pool as a probe at `at` saw it.
+    fn observation(at: DateTime<Utc>, accounts: &[Reading]) -> PoolObservation {
+        PoolObservation {
+            observed_at: at,
+            accounts: accounts
+                .iter()
+                .map(|(name, utilization, reset)| PoolAccount {
+                    name: name.to_string(),
+                    weekly_utilization: *utilization,
+                    weekly_reset: *reset,
+                })
+                .collect(),
+        }
+    }
+
+    fn skip(gate: &Gate, observation: Option<&PoolObservation>, now: DateTime<Utc>) -> Skip {
+        match weigh(gate, observation, now) {
+            Verdict::Run => panic!("the occurrence runs"),
+            Verdict::Skip(skip, why) => {
+                assert!(!why.is_empty());
+                skip
+            }
+        }
+    }
+
+    fn runs(gate: &Gate, observation: Option<&PoolObservation>, now: DateTime<Utc>) {
+        assert_eq!(weigh(gate, observation, now), Verdict::Run);
+    }
+
+    #[test]
+    fn the_gate_weighs_every_selected_reading_against_the_threshold() {
+        let now = tue(2, 0);
+        let then = now - Duration::minutes(10);
+        let every = gate(0.6, false, 60, &[]);
+        // No observation: unknown, never zero.
+        assert_eq!(skip(&every, None, now), Skip::NoObservation);
+        // Below on every account: it runs. At the threshold, or above it on
+        // any one account: it does not, naming the account in name order.
+        runs(
+            &every,
+            Some(&observation(then, &[("a", Some(0.2), None), ("b", Some(0.59), None)])),
+            now,
+        );
+        assert_eq!(
+            skip(&every, Some(&observation(then, &[("b", Some(0.6), None)])), now),
+            Skip::Utilization
+        );
+        assert_eq!(
+            match weigh(
+                &every,
+                Some(&observation(then, &[("b", Some(0.2), None), ("a", Some(0.9), None)])),
+                now
+            ) {
+                Verdict::Skip(Skip::Utilization, why) => why,
+                other => panic!("{other:?}"),
+            },
+            "account a's weekly utilisation is 0.90, and the gate runs only below 0.60"
+        );
+        // A missing reading is unknown, whatever else the pool says.
+        assert_eq!(
+            skip(
+                &every,
+                Some(&observation(then, &[("a", Some(0.1), None), ("c", None, None)])),
+                now
+            ),
+            Skip::MissingReading
+        );
+        // Named accounts are the ones weighed; the rest are not consulted.
+        let named = gate(0.6, false, 60, &["b"]);
+        runs(
+            &named,
+            Some(&observation(then, &[("a", Some(0.99), None), ("b", Some(0.1), None)])),
+            now,
+        );
+        let hot = gate(0.6, false, 60, &["a"]);
+        assert_eq!(
+            skip(
+                &hot,
+                Some(&observation(then, &[("a", Some(0.7), None), ("b", Some(0.1), None)])),
+                now
+            ),
+            Skip::Utilization
+        );
+        let absent = gate(0.6, false, 60, &["zed"]);
+        assert_eq!(
+            skip(&absent, Some(&observation(then, &[("a", Some(0.1), None)])), now),
+            Skip::MissingReading
+        );
+    }
+
+    /// A fresh observation that lists no account is no evidence: a gate that
+    /// names none has nothing to weigh, and never passes vacuously.
+    #[test]
+    fn an_observation_listing_no_account_is_skipped() {
+        let now = tue(2, 0);
+        let empty = observation(now - Duration::minutes(10), &[]);
+        assert_eq!(skip(&gate(0.6, false, 60, &[]), Some(&empty), now), Skip::NoObservation);
+        assert_eq!(skip(&gate(0.6, true, 60, &[]), Some(&empty), now), Skip::NoObservation);
+        // An account the gate names but the pool omits is still a missing reading.
+        assert_eq!(skip(&gate(0.6, false, 60, &["a"]), Some(&empty), now), Skip::MissingReading);
+    }
+
+    #[test]
+    fn a_seven_day_reset_is_required_only_when_the_gate_says_so() {
+        let now = tue(2, 0);
+        let then = now - Duration::minutes(10);
+        let ahead = Some(now + Duration::days(3));
+        let passed = Some(now - Duration::seconds(1));
+        let lenient = gate(0.6, false, 60, &[]);
+        // Not required: a reading without one, or with one already passed, runs.
+        for reset in [None, ahead, passed, Some(now)] {
+            runs(&lenient, Some(&observation(then, &[("a", Some(0.2), reset)])), now);
+        }
+        let strict = gate(0.6, true, 60, &[]);
+        runs(&strict, Some(&observation(then, &[("a", Some(0.2), ahead)])), now);
+        assert_eq!(
+            skip(&strict, Some(&observation(then, &[("a", Some(0.2), None)])), now),
+            Skip::WeeklyReset
+        );
+        assert_eq!(
+            skip(&strict, Some(&observation(then, &[("a", Some(0.2), passed)])), now),
+            Skip::WeeklyReset
+        );
+        // The reset must still lie ahead: at this very instant is not ahead.
+        assert_eq!(
+            skip(&strict, Some(&observation(then, &[("a", Some(0.2), Some(now))])), now),
+            Skip::WeeklyReset
+        );
+        // A missing reading fails first, reset or not.
+        assert_eq!(
+            skip(&strict, Some(&observation(then, &[("a", None, ahead)])), now),
+            Skip::MissingReading
+        );
+    }
+
+    #[test]
+    fn a_stale_observation_is_skipped_before_it_is_weighed() {
+        let now = tue(2, 0);
+        let bound = gate(0.6, false, 60, &[]);
+        let cool = |at| observation(at, &[("a", Some(0.1), None)]);
+        let hot = |at| observation(at, &[("a", Some(0.9), None)]);
+        runs(&bound, Some(&cool(now - Duration::seconds(3599))), now);
+        runs(&bound, Some(&cool(now - Duration::hours(1))), now);
+        assert_eq!(
+            skip(&bound, Some(&cool(now - Duration::seconds(3601))), now),
+            Skip::StaleObservation
+        );
+        // Stale and hot is stale: the reading is not trusted either way.
+        assert_eq!(skip(&bound, Some(&hot(now - Duration::days(1))), now), Skip::StaleObservation);
+        // Fresh, from a clock a little ahead: not stale.
+        runs(&bound, Some(&cool(now + Duration::minutes(5))), now);
+    }
+
+    #[test]
+    fn the_same_instant_yields_the_same_occurrence() {
+        let schedule = schedule(
+            Duration::hours(1),
+            Duration::zero(),
+            Some(gate(0.6, false, 60, &["a"])),
+            &[entry(Weekday::Tue, 2 * 60)],
+        );
+        let first = the_one(&schedule, tue(2, 0));
+        let again = the_one(&schedule, tue(2, 0));
+        assert_eq!(first, again);
+        assert_eq!(first.schedule, schedule);
     }
 }

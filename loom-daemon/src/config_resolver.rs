@@ -23,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
+use crate::fleet_burst::overlay::BurstState;
+
 /// Repo-relative path to the legacy, currently load-bearing config file.
 /// Every existing repo has (at most) this tier populated.
 pub const LEGACY_CONFIG_REL: &str = ".loom/config.json";
@@ -370,7 +372,7 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// subprocess.
 ///
 /// The burst overlay is not a file, so no stamp sees it: the cache keys on
-/// its generation instead ([`crate::fleet_burst::overlay::generation`]), and
+/// the applied overlay itself instead, and
 /// a lapsed deadline is caught here, before the cache is asked.
 ///
 /// A resolution in which an input failed transiently — `git` could not be
@@ -379,21 +381,43 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// retries the input instead of serving the fallback for up to the TTL.
 #[must_use]
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
-    let tiers = tier_paths_by_precedence(repo_root);
     let overlay = crate::fleet_burst::overlay::current_for(repo_root);
-    let burst = crate::fleet_burst::overlay::generation();
-    let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    Value::clone(&resolve_cached(repo_root, overlay))
+}
+
+/// File tiers alone determine whether the crew participates in fleet dispatch.
+/// This shares the ordinary baseline cache even while an overlay is active.
+pub(crate) fn resolve_without_burst(repo_root: &Path) -> Arc<Value> {
+    resolve_cached(repo_root, None)
+}
+
+fn resolve_cached(repo_root: &Path, overlay: Option<Arc<BurstState>>) -> Arc<Value> {
+    let tiers = tier_paths_by_precedence(repo_root);
+    let cache = if overlay.is_some() {
+        &BURST_RESOLVE_CACHE
+    } else {
+        &RESOLVE_CACHE
+    };
+    let cache = cache.get_or_init(Default::default);
     // Take references under the lock; stat and deep-clone outside it, so
     // worker threads never serialise on either.
     let hit = cache.lock().ok().and_then(|map| {
         map.get(repo_root)
-            .filter(|e| e.at.elapsed() < RESOLVE_CACHE_TTL && e.tiers == tiers && e.burst == burst)
+            .filter(|e| {
+                e.at.elapsed() < RESOLVE_CACHE_TTL
+                    && e.tiers == tiers
+                    && match (&e.burst, &overlay) {
+                        (None, None) => true,
+                        (Some(cached), Some(active)) => Arc::ptr_eq(cached, active),
+                        _ => false,
+                    }
+            })
             .map(|e| (Arc::clone(&e.watched), Arc::clone(&e.value)))
     });
     if let Some((watched, value)) = hit {
         // A hit is stat-only: the paths were resolved on the miss.
         if watched.iter().all(FileStamp::unchanged) {
-            return Value::clone(&value);
+            return value;
         }
     }
     // Stamp before resolving, so a change made during the resolve shows up
@@ -407,7 +431,7 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
         watched.extend(index);
     }
     if SAW_INPUT_FAILURE.with(std::cell::Cell::get) {
-        return Value::clone(&value);
+        return value;
     }
     if let Ok(mut map) = cache.lock() {
         // Evict expired roots (a finished worktree never resolves again), so
@@ -422,14 +446,14 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
             repo_root.to_path_buf(),
             ResolveCacheEntry {
                 tiers,
-                burst,
+                burst: overlay,
                 watched: Arc::new(watched),
                 at: Instant::now(),
                 value: Arc::clone(&value),
             },
         );
     }
-    Value::clone(&value)
+    value
 }
 
 /// Upper bound on how long a cached resolution is trusted, as a backstop for
@@ -445,8 +469,8 @@ const RESOLVE_CACHE_MAX_ROOTS: usize = 4096;
 
 struct ResolveCacheEntry {
     tiers: Vec<PathBuf>,
-    /// The burst overlay generation the value was resolved under (#17558).
-    burst: u64,
+    /// The immutable overlay the value was resolved under (#17558).
+    burst: Option<Arc<BurstState>>,
     watched: Arc<Vec<FileStamp>>,
     at: Instant,
     value: Arc<Value>,
@@ -465,8 +489,9 @@ thread_local! {
     static SAW_INPUT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>> =
-    OnceLock::new();
+type ResolveCache = OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>>;
+static RESOLVE_CACHE: ResolveCache = OnceLock::new();
+static BURST_RESOLVE_CACHE: ResolveCache = OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -2776,7 +2801,7 @@ mod tests {
                 "workFinder":{"maxConcurrent":3}},"fleet":{"captain":"loom-worker-1"}}"#,
             r#"{"autonomous":{"roleRunner":{"effort":"local-effort"}}}"#,
         );
-        let _scope = crate::fleet_burst::overlay::TestScope::new(dir.path());
+        let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
         let baseline = resolve_effective_config(dir.path());
         assert_eq!(baseline["autonomous"]["model"], json!("fleet-model"));
         assert_eq!(baseline["autonomous"]["roleRunner"]["effort"], json!("local-effort"));
@@ -2834,7 +2859,7 @@ mod tests {
     #[serial(loom_config_env)]
     fn a_cached_resolution_follows_the_overlay_and_its_deadline() {
         let dir = burst_workspace(r#"{"autonomous":{"modelFallback":{"enabled":false}}}"#, r#"{}"#);
-        let _scope = crate::fleet_burst::overlay::TestScope::new(dir.path());
+        let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
         let start = chrono::Utc::now();
         let _pin = crate::fleet_burst::overlay::pin_now(start);
         let baseline = resolve_effective_config(dir.path());

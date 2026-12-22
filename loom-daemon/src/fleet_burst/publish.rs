@@ -84,6 +84,8 @@ impl Publisher {
                 return None;
             }
         };
+        // This read can be the first observer of expiry, before the scheduler sweeps.
+        super::telemetry::emit(&observed.recorded);
         let interval = observed.status.interval?;
         match self.definition() {
             Ok(Some(definition)) => Some(BurstState {

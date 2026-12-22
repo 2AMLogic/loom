@@ -614,7 +614,7 @@ fn a_burst_in_force_changes_nothing_about_a_pause_or_a_drain() {
     use crate::fleet_burst::overlay::{apply, current_for, BurstState, TestScope};
 
     let root = tempfile::tempdir().unwrap();
-    let _scope = TestScope::new(root.path());
+    let _scope = TestScope::enabled(root.path());
     assert!(apply(
         root.path(),
         Some(BurstState {

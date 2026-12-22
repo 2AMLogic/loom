@@ -1568,3 +1568,49 @@ fn with_the_flag_off_no_burst_is_heard() {
     assert!(server.requests().is_empty());
     assert_eq!(in_force(root), None);
 }
+
+/// Disabling dispatch in the daemon workspace revokes the overlay even if
+/// nothing makes another request. A late answer from a replaced captain also
+/// cannot reinstall it or clear a newer captain's burst.
+#[test]
+#[serial]
+fn host_dispatch_changes_revoke_a_confirmed_burst() {
+    use crate::config_resolver::resolve_effective_config;
+    use crate::fleet_burst::overlay::BurstState;
+    reset_for_test();
+    let host = tempdir().unwrap();
+    let root = host.path();
+    set_host_root(root);
+    let _scope = overlay::TestScope::new(root);
+    let captain = "http://captain";
+    let other = "http://replacement";
+    let burst = BurstState {
+        interval: "i-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::hours(1),
+        overlay: strong(),
+    };
+    let enabled = || {
+        resolve_effective_config(root).pointer("/autonomous/modelFallback/enabled")
+            == Some(&json!(true))
+    };
+
+    enable_host_tier(root, captain, true);
+    assert!(overlay::apply_answer(root, captain, Some(burst.clone())));
+    assert!(enabled());
+    assert!(enabled(), "warm cache");
+    enable_host_tier(root, captain, false);
+    assert!(!enabled(), "a config read alone must restore the baseline");
+    enable_host_tier(root, captain, true);
+    assert!(!enabled(), "turning dispatch back on needs a fresh confirmation");
+
+    assert!(overlay::apply_answer(root, captain, Some(burst.clone())));
+    enable_host_tier(root, other, true);
+    assert_eq!(host_endpoint(root).as_deref(), Some(other));
+    assert!(!enabled());
+    assert!(!overlay::apply_answer(root, captain, Some(burst.clone())));
+    assert!(overlay::apply_answer(root, other, Some(burst)));
+    assert!(!overlay::contact_failed_at(root, captain));
+    assert!(!overlay::apply_answer(root, captain, None));
+    assert!(enabled(), "the new captain's confirmation stands");
+    reset_for_test();
+}

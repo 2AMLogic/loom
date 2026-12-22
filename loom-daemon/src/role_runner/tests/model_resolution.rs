@@ -1512,13 +1512,13 @@ fn test_the_burst_overlay_decides_the_model_and_effort_of_new_work() {
         r#"{"autonomous": {"roleRunner": {"model": "fleet-model", "roleModels": {"judge": "fleet-judge"},
             "effort": "low"}}}"#,
     );
-    let _scope = crate::fleet_burst::overlay::TestScope::new(root.path());
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(root.path());
     let overlay = crate::fleet_burst::overlay::BurstState {
         interval: "20261221T090000Z-1".into(),
         until: chrono::Utc::now() + chrono::Duration::hours(1),
         overlay: serde_json::json!({"autonomous": {"roleRunner": {
             "model": "burst-model", "roleModels": {"judge": "burst-judge"},
-            "effort": "high", "roleEfforts": {"judge": "burst-effort"}
+            "effort": "high", "roleEfforts": {"judge": "xhigh"}
         }}}),
     };
     let baseline = (
@@ -1533,7 +1533,7 @@ fn test_the_burst_overlay_decides_the_model_and_effort_of_new_work() {
     assert!(crate::fleet_burst::overlay::apply(root.path(), Some(overlay)));
     assert_eq!(resolve_role_runner_model(root.path(), "judge").0, "burst-judge");
     assert_eq!(resolve_role_runner_model(root.path(), "curator").0, "burst-model");
-    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "burst-effort");
+    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "xhigh");
     assert_eq!(resolve_role_runner_effort(root.path(), "curator").0, "high");
 
     // The host's own pin of one role beats the burst; the rest is the burst's.
@@ -1543,7 +1543,7 @@ fn test_the_burst_overlay_decides_the_model_and_effort_of_new_work() {
     );
     assert_eq!(resolve_role_runner_model(root.path(), "judge").0, "local-judge");
     assert_eq!(resolve_role_runner_model(root.path(), "curator").0, "burst-model");
-    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "burst-effort");
+    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "xhigh");
 
     // The burst ends: the baseline, under the host's pin.
     assert!(crate::fleet_burst::overlay::apply(root.path(), None));

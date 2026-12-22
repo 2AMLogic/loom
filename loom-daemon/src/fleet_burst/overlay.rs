@@ -15,17 +15,17 @@
 //! The state is in memory and nowhere else, so a restarted daemon begins with
 //! none. It changes only through what the captain said:
 //!
-//! - an answer carrying a burst ([`apply`]) puts that overlay in force;
+//! - an answer carrying a burst ([`apply_answer`]) puts that overlay in force;
 //! - an answer carrying none (no burst running, or a captain from before
 //!   #17558) ends it;
-//! - one of those calls getting no answer ([`contact_failed`]) sets it aside
+//! - one of those calls getting no answer ([`contact_failed_at`]) sets it aside
 //!   at once, so a missed response never keeps the stronger model mix active.
 //!   Only the calls whose answers carry the state decide it: the heartbeat,
 //!   the work request and the claim. A notification that failed (`release`,
 //!   `refuse`, the filing lock) says nothing about the burst and leaves it.
 //! - the worker's own clock ends it: at `now >= until` the overlay is over
 //!   whether or not another answer comes ([`current_for`] lapses it on read,
-//!   and a timer [`apply`] arms does so on the instant).
+//!   and a timer [`apply_answer`] arms does so on the instant).
 //!
 //! A host with fleet dispatch off never hears from the captain, so it never
 //! applies one. The dispatch fallback
@@ -42,12 +42,12 @@
 //!
 //! # The cadence follows
 //!
-//! Every change bumps a generation ([`generation`]) the config cache keys on,
+//! Every change bumps a generation ([`generation`]) for subscribers,
 //! and is published on [`subscribe`]: the role loops re-resolve their interval
 //! when it changes, so a burst's cadence begins and ends with the burst in the
 //! same daemon process.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -56,6 +56,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
+
+use crate::config_resolver::resolve_without_burst;
+use crate::fleet_dispatch::worker::{endpoint, endpoint_in};
+use crate::fleet_store::burst::{validate_overlay, MAX_BURST_LENGTH};
+use crate::fleet_store::resolve_location;
 
 /// What the captain said about the burst, as it rides each of its answers
 /// (#17558): which interval, until when, and the store's `burst.overlay`.
@@ -71,7 +76,14 @@ pub struct BurstState {
 
 /// The state in force, shared so a read hands out a handle, not a copy of
 /// the overlay: the config resolver asks on every resolution.
-static ACTIVE: RwLock<Option<Arc<BurstState>>> = RwLock::new(None);
+#[derive(PartialEq)]
+struct Active {
+    state: Arc<BurstState>,
+    dispatch_root: PathBuf,
+    captain: String,
+}
+
+static ACTIVE: RwLock<Option<Arc<Active>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -79,13 +91,13 @@ static TEST_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mute
 #[cfg(test)]
 static PINNED_NOW: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
 
-fn read() -> std::sync::RwLockReadGuard<'static, Option<Arc<BurstState>>> {
+fn read() -> std::sync::RwLockReadGuard<'static, Option<Arc<Active>>> {
     ACTIVE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn write() -> std::sync::RwLockWriteGuard<'static, Option<Arc<BurstState>>> {
+fn write() -> std::sync::RwLockWriteGuard<'static, Option<Arc<Active>>> {
     ACTIVE
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -105,10 +117,9 @@ fn now() -> DateTime<Utc> {
     Utc::now()
 }
 
-/// Whether the overlay in force applies to `root`. Every root of a host in
-/// fleet mode; a test names the one root it is scoping the state to, so a
-/// concurrent test's daemon never resolves another test's overlay.
-fn applies_to(root: &Path) -> bool {
+/// Isolate parallel fixtures (including their managed workspaces) from this
+/// process-wide state. Fleet membership itself is checked in `current_for`.
+fn in_test_scope(root: &Path) -> bool {
     #[cfg(not(test))]
     {
         let _ = root;
@@ -120,7 +131,7 @@ fn applies_to(root: &Path) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            == Some(&root.to_path_buf())
+            .is_some_and(|scope| root.starts_with(scope))
     }
 }
 
@@ -137,8 +148,7 @@ fn changed() -> u64 {
 }
 
 /// The overlay generation: changed by every start, end, extension and lapse.
-/// The config cache keys on it, so a cached resolution never outlives the
-/// overlay it was resolved under.
+/// Cadence subscribers follow these transitions.
 #[must_use]
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
@@ -156,125 +166,155 @@ pub fn subscribe() -> watch::Receiver<u64> {
 /// at `until`.
 #[must_use]
 pub fn current_for(root: &Path) -> Option<Arc<BurstState>> {
-    if !applies_to(root) {
+    if !in_test_scope(root) {
         return None;
     }
-    let active = read().clone();
-    match active {
-        Some(state) if now() < state.until => Some(state),
-        Some(state) => {
-            lapse(state.until);
-            None
+    let active = read().clone()?;
+    if now() >= active.state.until {
+        end_if_current(&active, "reached its deadline");
+        return None;
+    }
+    let host_config = resolve_without_burst(&active.dispatch_root);
+    if endpoint_in(&host_config).as_deref() != Some(&active.captain) {
+        end_if_current(&active, "lost its configured dispatch endpoint");
+        return None;
+    }
+    if root != active.dispatch_root {
+        // A workspace with its own fleet store belongs to that fleet. An
+        // unbound workspace participates through the daemon's dispatch config.
+        let env = |key: &str| std::env::var(key).ok();
+        let workspace = resolve_location(&resolve_without_burst(root), &env).ok()?;
+        if workspace.is_some() && workspace != resolve_location(&host_config, &env).ok()? {
+            return None;
         }
-        None => None,
+    }
+    Some(Arc::clone(&active.state))
+}
+
+/// Discard a burst when the configured dispatch endpoint changes, even when
+/// the worker sees the change before its next config read.
+pub(crate) fn observe_endpoint(dispatch_root: &Path, url: Option<&str>) {
+    let observed = read().clone();
+    if let Some(active) = observed {
+        if active.dispatch_root == dispatch_root && Some(active.captain.as_str()) != url {
+            end_if_current(&active, "lost its configured dispatch endpoint");
+        }
     }
 }
 
-/// Record what the captain's answer to a call for the workspace at `root`
-/// said about the burst. `Some` puts that overlay in force until its
-/// deadline; `None` (no burst running, or a captain from before #17558) ends
-/// any overlay in force. A deadline this host's clock has already passed, or
-/// an overlay that is not an object, reads as `None`. Returns whether the
-/// overlay in force changed.
-pub fn apply(root: &Path, state: Option<BurstState>) -> bool {
-    if !applies_to(root) {
+/// Accept a reply only from the currently configured captain. An absent or
+/// invalid burst on that channel returns the crew to its baseline.
+pub(crate) fn apply_answer(dispatch_root: &Path, captain: &str, state: Option<BurstState>) -> bool {
+    if !in_test_scope(dispatch_root) {
         return false;
     }
-    let next = state.filter(|state| {
-        if !state.overlay.is_object() {
-            log::warn!(
-                "fleet_burst: the captain's burst {} carried an overlay that is not an object; \
-                 ignored",
-                state.interval
-            );
+    let configured = endpoint(dispatch_root);
+    if configured.as_deref() != Some(captain) {
+        observe_endpoint(dispatch_root, configured.as_deref());
+        return false;
+    }
+    let next = state
+        .filter(|state| {
+            let remaining = state.until - now();
+            if remaining <= chrono::Duration::zero() {
+                return false;
+            }
+            if remaining > MAX_BURST_LENGTH {
+                log::warn!("fleet_burst: rejected captain deadline more than 24 hours ahead");
+                return false;
+            }
+            if let Err(e) = validate_overlay(&state.overlay) {
+                log::warn!("fleet_burst: rejected captain overlay: {e:#}");
+                return false;
+            }
+            true
+        })
+        .map(|state| {
+            Arc::new(Active {
+                state: Arc::new(state),
+                dispatch_root: dispatch_root.to_path_buf(),
+                captain: captain.to_owned(),
+            })
+        });
+    {
+        let mut active = write();
+        if *active == next {
             return false;
         }
-        now() < state.until
-    });
-    let prior = read().clone();
-    if prior.as_deref() == next.as_ref() {
-        return false;
+        active.clone_from(&next);
     }
-    *write() = next.clone().map(Arc::new);
     changed();
-    match (prior.as_deref(), next.as_ref()) {
-        (None, Some(state)) => log::info!(
-            "fleet_burst: the captain's burst {} is in force until {}; new work uses its \
-             overlay (#17558)",
-            state.interval,
-            state.until
-        ),
-        (Some(_), Some(state)) => log::info!(
-            "fleet_burst: the captain's burst {} now runs until {}",
-            state.interval,
-            state.until
-        ),
-        (Some(prior), None) => log::info!(
-            "fleet_burst: the captain's burst {} ended; new work uses the baseline \
-             configuration",
-            prior.interval
-        ),
-        (None, None) => {}
-    }
-    if let Some(state) = &next {
-        arm_deadline(state.until);
+    if let Some(active) = next {
+        log::info!(
+            "fleet_burst: captain's burst {} is in force until {}",
+            active.state.interval,
+            active.state.until
+        );
+        arm_deadline(active);
+    } else {
+        log::info!(
+            "fleet_burst: the captain's burst ended; new work uses the baseline configuration"
+        );
     }
     true
 }
 
-/// A call to the captain for the workspace at `root` got no answer: the
-/// overlay in force is set aside until an answer confirms a burst again.
-/// Returns whether there was one.
-pub fn contact_failed(root: &Path) -> bool {
-    if !applies_to(root) {
+/// A failed contact invalidates only the burst confirmed by that endpoint.
+pub(crate) fn contact_failed_at(dispatch_root: &Path, captain: &str) -> bool {
+    let observed = read().clone();
+    observed.is_some_and(|active| {
+        active.dispatch_root == dispatch_root
+            && active.captain == captain
+            && end_if_current(&active, "lost contact with the captain")
+    })
+}
+
+/// A stale timer or read must never clear a more recently confirmed burst.
+fn end_if_current(observed: &Arc<Active>, reason: &str) -> bool {
+    let mut active = write();
+    if !active
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, observed))
+    {
         return false;
     }
-    let Some(prior) = write().take() else {
-        return false;
-    };
+    *active = None;
+    drop(active);
     changed();
-    log::warn!(
-        "fleet_burst: the captain did not answer; burst {} is set aside until an answer \
-         confirms it again, and new work uses the baseline configuration (#17558)",
-        prior.interval
+    log::info!(
+        "fleet_burst: burst {} {reason}; new work uses the baseline configuration",
+        observed.state.interval
     );
     true
 }
 
-/// End the overlay in force when its deadline is `until` (the timer armed by
-/// [`apply`], or a read that found the deadline passed). A deadline that was
-/// extended since is left to the timer armed for it. Returns whether an
-/// overlay ended.
-fn lapse(until: DateTime<Utc>) -> bool {
-    let mut active = write();
-    match active.as_deref() {
-        Some(state) if state.until == until => {
-            let interval = state.interval.clone();
-            *active = None;
-            drop(active);
-            changed();
-            log::info!(
-                "fleet_burst: the captain's burst {interval} reached its deadline; new work \
-                 uses the baseline configuration"
-            );
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Sleep until the deadline on the runtime this is called in, then lapse. With
-/// no runtime (a synchronous caller outside the daemon) the read-time lapse in
-/// [`current_for`] ends it instead.
-fn arm_deadline(until: DateTime<Utc>) {
+fn arm_deadline(active: Arc<Active>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let remaining = (until - now()).to_std().unwrap_or(Duration::ZERO);
+    let remaining = (active.state.until - now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let observed = Arc::downgrade(&active);
     runtime.spawn(async move {
         tokio::time::sleep(remaining).await;
-        lapse(until);
+        if let Some(active) = observed.upgrade() {
+            end_if_current(&active, "reached its deadline");
+        }
     });
+}
+
+#[cfg(test)]
+const TEST_CAPTAIN: &str = "http://test-captain";
+
+#[cfg(test)]
+pub(crate) fn apply(root: &Path, state: Option<BurstState>) -> bool {
+    apply_answer(root, TEST_CAPTAIN, state)
+}
+
+#[cfg(test)]
+fn contact_failed(root: &Path) -> bool {
+    contact_failed_at(root, TEST_CAPTAIN)
 }
 
 /// Clear the overlay in force for tests, as a restart does.
@@ -330,6 +370,21 @@ pub(crate) struct TestScope {
 
 #[cfg(test)]
 impl TestScope {
+    /// A participating host with a real dispatch config tier.
+    pub(crate) fn enabled(root: &Path) -> Self {
+        let scope = Self::new(root);
+        let path = root.join(crate::config_resolver::PROJECT_CONFIG_REL);
+        assert!(!path.exists(), "fixture already has a project tier");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::json!({"fleetDispatch": {"enabled": true, "url": TEST_CAPTAIN}})
+                .to_string(),
+        )
+        .unwrap();
+        scope
+    }
+
     pub(crate) fn new(root: &Path) -> Self {
         let lock = TEST_LOCK
             .lock()

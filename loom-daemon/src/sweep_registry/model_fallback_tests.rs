@@ -404,7 +404,7 @@ fn the_burst_overlay_decides_the_fallback_chain_between_fleet_and_host_local() {
         ".loom-local/fleet-repo.json",
         r#"{"autonomous": {"modelFallback": {"enabled": false, "chain": ["fable", "opus"]}}}"#,
     );
-    let _scope = crate::fleet_burst::overlay::TestScope::new(tmp.path());
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(tmp.path());
     let overlay = crate::fleet_burst::overlay::BurstState {
         interval: "20261221T090000Z-1".into(),
         until: chrono::Utc::now() + chrono::Duration::hours(1),

@@ -33,6 +33,7 @@ fn bounds() -> Definition {
         overlay: json!({}),
         default_length: Duration::hours(1),
         max_length: Duration::hours(4),
+        schedule: None,
     }
 }
 

@@ -60,9 +60,9 @@
 //!
 //! Every answer that carries one — the heartbeat, a claim, a work request —
 //! says whether a burst is running on the captain (#17558), and the worker's
-//! overlay follows the latest ([`overlay::apply`]): so a burst reaches a
+//! overlay follows the latest ([`overlay::apply_answer`]): so a burst reaches a
 //! host by its next answer, with or without a claim for any target. A call
-//! that gets no answer sets the overlay aside at once ([`overlay::contact_failed`]);
+//! that gets no answer sets the overlay aside at once ([`overlay::contact_failed_at`]);
 //! the dispatch fallback below is untouched by either.
 //!
 //! # Work requests
@@ -150,7 +150,7 @@ fn live_stale_after() -> Duration {
 /// The dispatch paths ask [`host_endpoint`], which reads the host's tier.
 #[must_use]
 pub fn endpoint(root: &Path) -> Option<String> {
-    let effective = crate::config_resolver::resolve_effective_config(root);
+    let effective = crate::config_resolver::resolve_without_burst(root);
     endpoint_in(&effective)
 }
 
@@ -178,6 +178,13 @@ pub fn set_host_root(root: &Path) {
     state().host_root = Some(root.to_path_buf());
 }
 
+fn dispatch_root(root: &Path) -> PathBuf {
+    state()
+        .host_root
+        .clone()
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
 /// The server URL when this host is in fleet mode: [`endpoint`] of the
 /// daemon workspace ([`set_host_root`]), or of `root` before one is named.
 /// Read fresh on every call, so a flag flipped in the host tier takes effect
@@ -186,9 +193,9 @@ pub fn set_host_root(root: &Path) {
 /// where it was set shows in its log.
 #[must_use]
 pub fn host_endpoint(root: &Path) -> Option<String> {
-    let host_root = state().host_root.clone();
-    let source = host_root.as_deref().unwrap_or(root);
-    let url = endpoint(source);
+    let source = dispatch_root(root);
+    let url = endpoint(&source);
+    overlay::observe_endpoint(&source, url.as_deref());
     let mut s = state();
     if s.announced != url {
         match &url {
@@ -480,7 +487,7 @@ fn ask(
     let ask = match answer {
         Ok((epoch, burst, decision)) => {
             // #17558: a grant, a refusal and `grace` are all answers.
-            overlay::apply(root, burst);
+            overlay::apply_answer(&dispatch_root(root), &url, burst);
             match decision {
                 Decision::Granted(assignment_id, lineage) => {
                     observe(true, None);
@@ -537,7 +544,7 @@ fn ask(
         Err(e) => {
             observe(false, Some(&e));
             // #17558: no answer confirms nothing.
-            overlay::contact_failed(root);
+            overlay::contact_failed_at(&dispatch_root(root), &url);
             facts.status = e.status();
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());
@@ -1013,14 +1020,16 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         // #17558: the heartbeat is how a burst reaches an idle host. Its
         // answer says whether one is running; no answer says the captain
         // cannot confirm one.
-        let (burst_root, failed_root) = (root.to_path_buf(), root.to_path_buf());
+        let burst_root = probe_root.clone();
+        let failed_root = burst_root.clone();
+        let (burst_url, failed_url) = (url.clone(), url.clone());
         send_detached_then::<_, HeartbeatResponse>(
             &url,
             proto::HEARTBEAT_PATH,
             request,
             facts,
             move |resp| {
-                overlay::apply(&burst_root, resp.burst.clone());
+                overlay::apply_answer(&burst_root, &burst_url, resp.burst.clone());
                 if resp.token_probe.is_none()
                     && resp.codex_holds.is_none()
                     && resp.codex_releases.is_none()
@@ -1062,7 +1071,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
             },
             move |e| {
                 log::debug!("fleet_dispatch: heartbeat got no answer ({e})");
-                overlay::contact_failed(&failed_root);
+                overlay::contact_failed_at(&failed_root, &failed_url);
             },
         );
     }
@@ -1191,7 +1200,7 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         Ok(resp) => {
             observe(true, None);
             // #17558: the answer says whether a burst is running.
-            overlay::apply(root, resp.burst.clone());
+            overlay::apply_answer(&dispatch_root(root), &url, resp.burst.clone());
             let candidates = candidates_of(&url, &resp);
             let epoch_changed = {
                 let mut s = state();
@@ -1224,7 +1233,7 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         }
         Err(e) => {
             observe(false, Some(&e));
-            overlay::contact_failed(root);
+            overlay::contact_failed_at(&dispatch_root(root), &url);
             facts.status = e.status();
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());

@@ -3388,9 +3388,8 @@ pub fn spawn_multi_role_task(
 /// The loop's timer (#17558): the next tick is one resolved interval after
 /// the last one, and the interval is resolved again whenever the burst
 /// overlay changes, so a burst that quickens this role takes effect on the
-/// very next tick and its end restores the cadence without a restart. A tick
-/// whose body overran its interval still rests one whole interval, as
-/// tokio's `MissedTickBehavior::Delay` did.
+/// very next tick and its end restores the cadence without a restart. An overdue
+/// tick runs immediately and the following interval starts from that tick.
 struct Cadence {
     spec: RoleSpec,
     root: PathBuf,

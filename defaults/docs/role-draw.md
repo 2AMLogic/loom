@@ -70,7 +70,8 @@ role. `null` at a higher tier clears that role (or, for `roleDraw: null`, every
 role). `excludeProviders` follows the ordinary rule: the highest tier that sets
 it wins.
 
-The burst layer follows those rules like any other. Its rows are **complete
+A burst may supply draw rows for named roles and attempts. Provider exclusions
+and `null` clears belong to the file tiers. Burst rows are **complete
 per attempt**: a burst that names `judge` attempt 1 replaces that table and
 leaves attempt 2 to the tiers below it, so a host-local `judge` attempt 2
 stands through a burst while attempt 1 follows it; a burst that sets every

@@ -1923,7 +1923,7 @@ async fn test_a_burst_overlay_quickens_the_named_roles_and_its_end_restores_the_
         r#"{"autonomous": {"roleRunner": {"enabled": true,
             "roles": ["architect", "hermit", "auditor"], "intervalSecs": 600}}}"#,
     );
-    let _scope = crate::fleet_burst::overlay::TestScope::new(ws.path());
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(ws.path());
     let spec = |name: &str| {
         DEFAULT_ROLES
             .iter()
