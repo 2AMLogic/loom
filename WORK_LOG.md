@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17647**: test(seat-reclaim): assert the admission turn's budget without a wall-clock tolerance
+- **Issue #17640** (closed): [ci-daily] Full Suite (clean, unpartitioned)
 - **PR #17645**: fix(tests): match freshness-suite captures on a here-string, not a pipe
 - **PR #17643**: test(resync): compare stamp and user-scope suites against the physical source path
 - **PR #17636**: Record runs of the four no-caller operator scripts (#17622)

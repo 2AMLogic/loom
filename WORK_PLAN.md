@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T17:38:12Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T19:54:59Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -16,6 +16,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -60,7 +61,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#17640**: [ci-daily] Full Suite (clean, unpartitioned)
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -92,14 +93,13 @@ Issues currently being built (`loom:building`).
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
-- **#17641**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17643**: test(resync): compare stamp and user-scope suites against the physical source path
+- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant *(held)*
 
 ## Approved (Awaiting Merge)
 
@@ -109,6 +109,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points — closes #17626 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -239,9 +240,6 @@ Issues carrying `loom:curated`.
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
-- **#17640**: [ci-daily] Full Suite (clean, unpartitioned) *(curated)*
-- **#17641**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
-- **#17642**: Intermittent test-check-main-freshness.sh failures in the hermetic shell shard *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -261,15 +259,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 5 |
 | Very important | 4 |
 | Important | 25 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 10 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 128 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 125 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
