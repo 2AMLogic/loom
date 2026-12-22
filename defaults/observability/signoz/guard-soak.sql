@@ -701,8 +701,11 @@ ORDER BY week, selected_calls DESC, rust_rule;
 -- 11. Coverage of completed shadow evaluations (header note 3).
 --     `sampled_completions` counts members, including unusual calls.
 --     `estimated_completions` divides that count by its inclusion probability.
---     To combine cohorts, sum their estimates. With no member the estimate
---     is NULL. Rows with no `p` predate sampling.
+--     A cohort with no members or a quotient beyond Float64 returns NULL.
+--     Summing non-NULL estimates covers only those estimable cohorts.
+--     The whole-window estimate is unknown if any cohort lacks coverage,
+--     including a period before rollout or with sampling disabled. Such
+--     a period can leave no rows at all. Rows with no `p` predate sampling.
 --     `deadline_records` counts recorded interruptions separately. The
 --     deadline covers setup such as config loading as well as the timed
 --     evaluator, so these rows carry no measurement of evaluator latency.
@@ -717,9 +720,8 @@ ORDER BY week, selected_calls DESC, rust_rule;
 --     sizing".
 SELECT sample_p,
        countIf(sampled) AS sampled_completions,
-       if(countIf(sampled) = 0,
-          NULL,
-          countIf(sampled) / nullIf(toFloat64OrNull(sample_p), 0)) AS estimated_completions,
+       ifNotFinite(nullIf(countIf(sampled), 0) / nullIf(toFloat64OrNull(sample_p), 0),
+                   NULL) AS estimated_completions,
        countIf(deadline) AS deadline_records,
        uniqExactIf(command_sha, deadline) AS deadline_hashes,
        arraySort(groupUniqArrayIf(10)(command_sha, deadline)) AS deadline_sample_hashes
@@ -736,4 +738,6 @@ FROM (
     GROUP BY trace_id, span_id
 )
 GROUP BY sample_p
-ORDER BY sample_p;
+ORDER BY sample_p
+-- Read the round-trip decimal emitted by the daemon, including subnormals.
+SETTINGS precise_float_parsing = 1;

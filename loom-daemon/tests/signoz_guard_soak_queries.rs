@@ -1040,6 +1040,30 @@ fn a_member_without_a_probability_estimates_nothing() {
     assert!(is_null(row, "estimated_completions"), "{row:?}");
 }
 
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn tiny_inclusion_probabilities_round_trip_before_weighting() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    // Request the estimate as text so JSON formatting cannot turn infinity
+    // into null or round the last digit of the returned float.
+    let coverage = &statements(QUERIES)[11];
+    let rows = run(&format!(
+        "INSERT INTO signoz_traces.signoz_index_v3
+         (timestamp, trace_id, span_id, name, attributes_string)
+         SELECT toDateTime('2026-12-17 00:00:00'), 'tiny', p, 'guard.shadow',
+                map('loom.guard.sampled', 'true', 'loom.guard.sample_p', p)
+         FROM (SELECT arrayJoin(['1e-12', '1e-260', '7e-309', '5e-324']) AS p);
+         SELECT sample_p, toString(estimated_completions) AS estimate FROM ({coverage})"
+    ));
+    for p in ["1e-12", "1e-260", "7e-309"] {
+        let row = by(&rows, "sample_p", p);
+        assert_eq!(num(row, "estimate"), 1.0 / p.parse::<f64>().unwrap(), "p = {p}");
+    }
+    assert!(is_null(by(&rows, "sample_p", "5e-324"), "estimate"));
+}
+
 /// The negative control for header note 1. Reading `eval_us` from
 /// `attributes_number` does not error on the pinned engine: it returns 0 on
 /// every row, which reads as "every evaluation took no time" — indistinguishable

@@ -1455,6 +1455,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "env_logger",
+ "getrandom 0.4.2",
  "graphql-parser",
  "hex",
  "landlock",

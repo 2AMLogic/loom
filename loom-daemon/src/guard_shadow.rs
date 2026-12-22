@@ -29,7 +29,7 @@
 //!
 //! One `guard.shadow` span per evaluated Bash call, into the execution's
 //! trace journal (`LOOM_TRACE_CONTEXT_FILE`, parented on `LOOM_TRACEPARENT`),
-//! **only when** ([`recorded_as`]):
+//! when at least one of these conditions holds:
 //!
 //! - the Rust decision is not allow, or
 //! - a log-mode rule fired (`would` is set), or
@@ -100,6 +100,7 @@
 //! Its value is fleet sizing, not a default (#17242's rollout;
 //! `defaults/docs/guard-hooks.md`, "Rollout sizing").
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -111,6 +112,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use loom_guard::config::{load_config_json, Config};
 use loom_guard::{Decision, FsProbe, ParseStatus, RepoProbe, Request, Verdict, REQUEST_ENV};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::guard_verdict::{
@@ -371,9 +373,8 @@ fn end_evaluation(
             std::thread::park();
         }
     }
-    let p = evaluation.sample_p;
-    let draw = if p > 0.0 { unit_draw() } else { 1.0 };
-    if let Some(sampled) = recorded_as(verdict, bash, p, draw) {
+    if let Some(sampled) = recorded_as(verdict, bash, evaluation.sample_p, || getrandom::u32().ok())
+    {
         let span = build_span(sampled);
         if let Err(e) = crate::telemetry::trace::journal::Journal::for_context(&evaluation.file)
             .append_completed(span)
@@ -564,47 +565,48 @@ fn shadow_settings(
         let Ok(text) = std::fs::read_to_string(root.join(file)) else {
             continue;
         };
-        let Ok(json) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        let Some(guards) = json.get("guards") else {
+        let Ok(json) = serde_json::from_str::<ShadowConfig>(&text) else {
             continue;
         };
         if shadow.is_none() {
-            shadow = guards.get(SHADOW_KEY).and_then(config_flag);
+            shadow = json.setting(SHADOW_KEY).map(|v| v != "false");
             if shadow == Some(false) {
                 return None;
             }
         }
         if sample_p.is_none() {
-            sample_p = guards.get(SAMPLE_KEY).and_then(config_probability);
+            sample_p = json
+                .setting(SAMPLE_KEY)
+                .map(|v| probability(&v).unwrap_or(0.0));
         }
     }
     shadow.unwrap_or(true).then_some(sample_p.unwrap_or(0.0))
 }
 
-/// `guards.rustShadow` in one config file: `Some(false)` for `false` or
-/// `"false"`, `Some(true)` for any other present value, `None` when absent
-/// or `null` (so the next tier is consulted).
-fn config_flag(v: &Value) -> Option<bool> {
-    if v.is_null() {
-        return None;
-    }
-    Some(!(v == &Value::Bool(false) || v.as_str() == Some("false")))
+/// Decode settings independently. A JSON number such as `1e400` is valid
+/// syntax even when it cannot be represented by an f64.
+#[derive(serde::Deserialize)]
+struct ShadowConfig<'a> {
+    #[serde(borrow)]
+    guards: BTreeMap<String, &'a RawValue>,
 }
 
-/// `guards.rustShadowSample` in one config file: `None` when `null` (so the
-/// next tier is consulted), else [`probability`] of the number or string,
-/// and `0` for anything else.
-fn config_probability(v: &Value) -> Option<f64> {
-    if v.is_null() {
-        return None;
+impl ShadowConfig<'_> {
+    /// A missing or null key falls through to the next configuration tier.
+    /// Decode quoted settings so JSON escapes have their usual meaning.
+    fn setting(&self, key: &str) -> Option<Cow<'_, str>> {
+        match self.guards.get(key)?.get() {
+            "null" => None,
+            text if text.starts_with('"') => Some(
+                // A quoted value that cannot decode to Unicode is present
+                // but invalid. Keep its quotes so `probability` rejects it.
+                serde_json::from_str::<String>(text)
+                    .map(Cow::Owned)
+                    .unwrap_or(Cow::Borrowed(text)),
+            ),
+            text => Some(Cow::Borrowed(text)),
+        }
     }
-    Some(match v {
-        Value::Number(n) => n.as_f64().and_then(in_unit_interval).unwrap_or(0.0),
-        Value::String(s) => probability(s).unwrap_or(0.0),
-        _ => 0.0,
-    })
 }
 
 /// A probability in `[0, 1]`; `None` for anything else.
@@ -635,32 +637,42 @@ pub fn should_record(v: &Verdict, bash: Decision) -> bool {
         || v.decision != bash
 }
 
-/// Whether a completed evaluation is recorded, and as what: `None` for an
-/// unselected clean allow, `Some(true)` for a sample member (`draw` is
-/// uniform in `[0, 1)`, against `p`) and `Some(false)` when only
-/// [`should_record`] recorded it. The draw is taken whatever the outcome,
-/// so the sample is of every completed evaluation; with `p` outside `(0, 1]`
-/// nothing is selected and only the four conditions record.
-#[must_use]
-pub fn recorded_as(v: &Verdict, bash: Decision, p: f64, draw: f64) -> Option<bool> {
-    let sampled = p > 0.0 && p <= 1.0 && draw < p;
+/// Draw a Bernoulli sample with the configured f64 probability. Each word
+/// selects one of 2^32 equal intervals. Only the interval containing the
+/// threshold can require another word. Scaling by a power of two is exact,
+/// even for subnormal probabilities. An f64 requires at most 34 words.
+fn sample_with(mut p: f64, mut next_word: impl FnMut() -> Option<u32>) -> bool {
+    if !(0.0..=1.0).contains(&p) {
+        return false;
+    }
+    while p > 0.0 && p < 1.0 {
+        let Some(word) = next_word() else {
+            return false;
+        };
+        p = p * (1_u64 << 32) as f64 - f64::from(word);
+    }
+    p >= 1.0
+}
+
+/// An unusual evaluation is recorded whether or not it was sampled.
+fn recorded_as(
+    v: &Verdict,
+    bash: Decision,
+    p: f64,
+    next_word: impl FnMut() -> Option<u32>,
+) -> Option<bool> {
+    let sampled = sample_with(p, next_word);
     (sampled || should_record(v, bash)).then_some(sampled)
 }
 
-/// A uniform draw from `[0, 1)`: the last four bytes of a v4 UUID, every
-/// bit of which is random (the version sits in its first half and the
-/// variant pair at the top of its second). The OS random source is fresh
-/// for every process, so whether a command is selected never depends on an
-/// earlier invocation of it. A failed draw reads as `1`, which selects
-/// nothing.
-fn unit_draw() -> f64 {
-    match std::panic::catch_unwind(uuid::Uuid::new_v4) {
-        Ok(id) => {
-            let mut tail = [0u8; 4];
-            tail.copy_from_slice(&id.as_bytes()[12..16]);
-            f64::from(u32::from_be_bytes(tail)) / 4_294_967_296.0
-        }
-        Err(_) => 1.0,
+/// Keep existing cohort keys where they fit. Exponent notation round-trips
+/// the same probability when its fixed-point spelling would be dropped.
+fn sample_p_attribute(p: f64) -> String {
+    let decimal = p.to_string();
+    if decimal.len() > crate::telemetry::trace::MAX_ATTRIBUTE_VALUE_BYTES {
+        format!("{p:e}")
+    } else {
+        decimal
     }
 }
 
@@ -707,7 +719,7 @@ pub struct ShadowFacts<'a> {
     /// The bash guard's rule tag (empty on allow).
     pub bash_rule: &'a str,
     pub eval_us: u64,
-    /// Whether the evaluation is a sample member ([`recorded_as`]).
+    /// Whether the evaluation is a sample member.
     pub sampled: bool,
     /// The inclusion probability in force.
     pub sample_p: f64,
@@ -766,7 +778,7 @@ pub fn shadow_span(
     attributes.insert(ATTR_AGREE.into(), (effective(v) == facts.bash).to_string());
     attributes.insert(ATTR_EVAL_US.into(), facts.eval_us.to_string());
     attributes.insert(ATTR_SAMPLED.into(), facts.sampled.to_string());
-    attributes.insert(ATTR_SAMPLE_P.into(), facts.sample_p.to_string());
+    attributes.insert(ATTR_SAMPLE_P.into(), sample_p_attribute(facts.sample_p));
     identity.stamp(&mut attributes);
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {
@@ -794,7 +806,7 @@ pub fn deadline_span(
     let (context, parent_span_id) = record_context(Some(&evaluation.parent), at, &evaluation.sha);
     let mut attributes = TraceAttributes::new();
     attributes.insert(ATTR_DEADLINE.into(), "true".into());
-    attributes.insert(ATTR_SAMPLE_P.into(), evaluation.sample_p.to_string());
+    attributes.insert(ATTR_SAMPLE_P.into(), sample_p_attribute(evaluation.sample_p));
     attributes.insert(ATTR_COMMAND_SHA.into(), evaluation.sha.clone());
     identity.stamp(&mut attributes);
     crate::telemetry::trace::provenance::stamp(&mut attributes);

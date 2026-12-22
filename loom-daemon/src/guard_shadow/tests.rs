@@ -111,12 +111,12 @@ fn every_completed_evaluation_carries_its_sample_membership_and_p() {
     assert_eq!(s.attributes[ATTR_SAMPLED], "false");
     assert_eq!(s.attributes[ATTR_SAMPLE_P], "0");
     // Every key survives the export filter, at either end of the range.
-    for p in [0.001, 0.5, 1.0] {
+    for p in [f64::from_bits(1), 1e-260, 1e-12, 0.001, 0.5, 1.0] {
         let s =
             span_sampled_as(&verdict(Decision::Allow, None, U), "ls", Decision::Allow, "", true, p);
         let bounded = s.clone().bounded().attributes;
         assert_eq!(bounded[ATTR_SAMPLED], "true");
-        assert_eq!(bounded[ATTR_SAMPLE_P], p.to_string());
+        assert_eq!(bounded[ATTR_SAMPLE_P].parse::<f64>().unwrap(), p);
     }
 }
 
@@ -187,6 +187,12 @@ fn a_deadline_record_is_marked_and_carries_no_verdict() {
     for key in [ATTR_DEADLINE, ATTR_SAMPLE_P, ATTR_COMMAND_SHA] {
         assert!(bounded.contains_key(key), "{key} dropped by bounded_attributes");
     }
+    let tiny = Evaluation {
+        sample_p: 1e-260,
+        ..evaluation
+    };
+    let bounded = deadline_span(&tiny, &ident(), Utc::now()).bounded();
+    assert_eq!(bounded.attributes[ATTR_SAMPLE_P].parse::<f64>().unwrap(), tiny.sample_p);
     let body = serde_json::to_string(&s).unwrap();
     assert!(!body.contains("s3cr3t") && !body.contains("rm -rf"), "{body}");
 }
@@ -195,39 +201,47 @@ fn a_deadline_record_is_marked_and_carries_no_verdict() {
 fn the_sample_selects_a_completed_evaluation_whatever_its_outcome() {
     let clean = verdict(Decision::Allow, None, U);
     let unusual = verdict(Decision::Deny, None, U);
-    // An unusual call is always recorded: selected or not.
-    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.1, 0.05), Some(true));
-    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.1, 0.1), Some(false));
-    // A clean agreeing allow is recorded only when the draw selects it.
-    assert_eq!(recorded_as(&clean, Decision::Allow, 0.1, 0.0999), Some(true));
-    assert_eq!(recorded_as(&clean, Decision::Allow, 0.1, 0.1), None);
-    // The sample is independent of the outcome: the same draw selects both.
-    assert_eq!(recorded_as(&clean, Decision::Allow, 1.0, 0.9999), Some(true));
-    assert_eq!(recorded_as(&clean, Decision::Allow, 1.0, 0.0), Some(true));
+    let lower_half = || Some(0);
+    let upper_half = || Some(1 << 31);
+    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.5, lower_half), Some(true));
+    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.5, upper_half), Some(false));
+    assert_eq!(recorded_as(&clean, Decision::Allow, 0.5, lower_half), Some(true));
+    assert_eq!(recorded_as(&clean, Decision::Allow, 0.5, upper_half), None);
 }
 
 #[test]
-fn no_probability_means_no_sampling_and_todays_rule() {
+fn sampling_at_the_endpoints_needs_no_entropy() {
+    let no_draw = || panic!("unexpected random draw");
     let clean = verdict(Decision::Allow, None, U);
     for off in [0.0, -1.0, 1.5, f64::NAN] {
-        assert_eq!(recorded_as(&clean, Decision::Allow, off, 0.0), None, "p = {off}");
+        assert_eq!(recorded_as(&clean, Decision::Allow, off, no_draw), None, "p = {off}");
     }
-    // Only the four conditions record.
-    assert_eq!(recorded_as(&clean, Decision::Allow, 0.0, 0.0), None);
-    assert_eq!(recorded_as(&clean, Decision::Deny, 0.0, 0.0), Some(false));
-    assert_eq!(
-        recorded_as(&verdict(Decision::Ask, None, U), Decision::Ask, 0.0, 0.0),
-        Some(false)
-    );
+    assert_eq!(recorded_as(&clean, Decision::Deny, 0.0, no_draw), Some(false));
+    assert_eq!(recorded_as(&clean, Decision::Allow, 1.0, no_draw), Some(true));
+    assert_eq!(recorded_as(&clean, Decision::Deny, 0.5, || None), Some(false));
 }
 
 #[test]
-fn the_draw_is_uniform_in_the_unit_interval() {
-    for _ in 0..64 {
-        let draw = unit_draw();
-        assert!((0.0..1.0).contains(&draw), "{draw}");
+fn tiny_probabilities_select_exactly_the_draws_below_the_threshold() {
+    // A nonzero first word can also straddle the threshold.
+    let p = 0.5 + 2.0_f64.powi(-40);
+    for (last, selected) in [((1 << 24) - 1, true), (1 << 24, false)] {
+        let mut words = [1 << 31, last].into_iter();
+        assert_eq!(sample_with(p, || Some(words.next().unwrap())), selected);
     }
-    assert_ne!(unit_draw(), unit_draw(), "two draws from one process differ");
+    // For p = 2^-k the first k random bits must all be zero. Check both
+    // sides of that boundary, including k = 1074 (the smallest positive f64).
+    for (p, zero_words, cutoff) in [
+        (2.0_f64.powi(-40), 1, 1 << 24),
+        (2.0_f64.powi(-864), 26, 1),
+        (f64::from_bits(1), 33, 1 << 14),
+    ] {
+        for (last, selected) in [(cutoff - 1, true), (cutoff, false)] {
+            let mut words = std::iter::repeat_n(0, zero_words).chain([last]);
+            assert_eq!(sample_with(p, || Some(words.next().unwrap())), selected, "p = {p:e}");
+            assert_eq!(words.next(), None);
+        }
+    }
 }
 
 #[test]

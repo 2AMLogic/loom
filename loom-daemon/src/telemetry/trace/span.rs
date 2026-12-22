@@ -458,7 +458,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::role_runner::ratification_lane::DECISION_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
-                && value.len() <= 256
+                && value.len() <= super::MAX_ATTRIBUTE_VALUE_BYTES
                 && !value.chars().any(char::is_control)
         })
         .map(|(key, value)| (key.clone(), value.clone()))

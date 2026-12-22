@@ -346,6 +346,34 @@ fn shadow_config_opt_out_is_honoured() {
 }
 
 #[test]
+fn an_invalid_project_probability_preserves_the_opt_out_and_masks_the_legacy_rate() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
+    std::fs::create_dir_all(f.repo().join(".loom-project")).unwrap();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadowSample":1}}"#)
+        .unwrap();
+    let project = f.repo().join(".loom-project/project.json");
+    std::fs::write(&project, r#"{"guards":{"rustShadow":false,"rustShadowSample":1e400}}"#)
+        .unwrap();
+    // A disagreement would be recorded even at p=0 if the shadow ran.
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "ask"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(f.records().is_empty());
+
+    for invalid in ["1e400", r#""\ud800""#] {
+        std::fs::write(&project, format!(r#"{{"guards":{{"rustShadowSample":{invalid}}}}}"#))
+            .unwrap();
+        let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "ask"]);
+        assert!(out.status.success() && out.stdout.is_empty());
+        let records = f.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(attrs(&records[0])["loom.guard.sample_p"], "0");
+        assert_eq!(attrs(&records[0])["loom.guard.sampled"], "false");
+        std::fs::remove_file(f.journal()).unwrap();
+    }
+}
+
+#[test]
 fn the_process_stops_itself_at_its_deadline() {
     let f = Fixture::new();
     // stdin is never closed, so the read blocks; the deadline ends it. No

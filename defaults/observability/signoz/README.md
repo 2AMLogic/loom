@@ -416,12 +416,15 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   so their figures are what they were before the sample; sections 6 and 7
   read the sample members at each `p` and report evaluator latency quantiles
   and parse-status shares conditional on completion. Section 11 reports
-  `sampled / p`, the estimated number of completed evaluations (NULL with no
-  members), beside the count of deadline exits. An exit can occur during
-  config loading and supplies no evaluator timing. Even with few exits,
-  section 6 alone cannot establish the #17242 end-to-end p99 including
-  process start. With sampling off the member sections return nothing
-  for the cohort. The test adds sampled clean allows and
+  `sampled / p`, the estimated number of completed evaluations in each
+  cohort, beside the count of deadline exits. A cohort returns NULL when it
+  has no sample members or its estimate exceeds the `Float64` range. Summing
+  the available estimates covers only those cohorts. The whole-window total
+  is unknown if any cohort lacks an estimate, even if it left no rows.
+  A deadline exit can occur during config loading and supplies no evaluator
+  timing. Even with few exits, section 6 alone cannot establish the #17242
+  end-to-end p99 including process start. With sampling off the member
+  sections return nothing for the cohort. The test adds sampled clean allows and
   deadline records to the fixture and asserts that sections 1–5 and 8–10 do
   not move, that two probabilities in one window stay apart, and that the
   pooled latency of those cohorts describes neither.
