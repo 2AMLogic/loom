@@ -6490,16 +6490,13 @@ fn a_due_seat_gets_one_turn_before_the_job_and_none_until_its_interval_passes() 
                     .find(|pair| pair[0] == "--env" && pair[1].starts_with(BUDGET_ENV))
                     .map(|pair| pair[1].split('=').nth(1).unwrap().parse::<u128>().unwrap())
                     .expect("the verb is told the share of the window it may work for");
-                // The verb's share and the exec's bound come from one reading
-                // of the clock, so the 2 s reserve between them is exact, with
-                // no tolerance for how long the lookup took (short of leaving
-                // the exec under 4 s, where the verb is given half instead).
+                // The verb reserves two seconds but keeps at least half of
+                // the time actually left when the exec starts.
+                let remaining_ms = timeout.as_millis();
                 assert_eq!(
                     budget,
-                    timeout
-                        .saturating_sub(std::time::Duration::from_secs(2))
-                        .as_millis(),
-                    "what the exec is given less the 2 s reserve, in milliseconds: {timeout:?}"
+                    remaining_ms.saturating_sub(2_000).max(remaining_ms / 2),
+                    "verb budget for an exec with {timeout:?} remaining"
                 );
                 assert!(
                     budget <= 28_000,
