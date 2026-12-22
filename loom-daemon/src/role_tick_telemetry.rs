@@ -73,7 +73,12 @@
 //!   (`no_attributable_usage`), which before this journaled neither. With no
 //!   resolvable trace there is nowhere to hang a span, so the daemon warns,
 //!   naming the run. A step's outcome record carries its trace context too,
-//!   so it joins the step's trace as a role tick's does.
+//!   so it joins the step's trace as a role tick's does. Two writers that are
+//!   not a tick's own close keep the same contract: a session a tick launches
+//!   beside its own invocation (the ratification lane's key reviews,
+//!   [`emit_for_follow_up_session`]) gets this close on its own trace, and a
+//!   run that recovery closes because its daemon exited first is marked
+//!   `run_interrupted` there (`lifecycle::roll_interruption`).
 //!
 //! # Attribution is time-and-role scoped, and says so
 //!
@@ -517,7 +522,48 @@ pub fn emit_for_tick_correlated(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, trace, unlaunched, None);
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        trace,
+        unlaunched,
+        None,
+        None,
+        PickInputs::Take,
+    );
+}
+
+/// The close of a session a tick ran beside its own invocation (#15911): the
+/// ratification lane's key reviews, which reuse the tick's runner on the
+/// tick's own thread. Everything [`emit_for_tick_correlated`] writes for a
+/// tick — the durable `role_tick.outcome` record and the usage or
+/// `usage_missing` span on the session's own trace — but no `pick.decision`:
+/// that is read off the gate listings, lane plan and pick journal staged on
+/// the thread, which are the tick's own and still wait for its close.
+pub fn emit_for_follow_up_session(
+    root: &Path,
+    role: &str,
+    started_at: DateTime<Utc>,
+    outcome: &RoleTickOutcome,
+    resolved: Option<ResolvedLaunch>,
+    trace: Option<crate::observability::lifecycle::RoleTrace>,
+    unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
+) {
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        trace,
+        unlaunched,
+        None,
+        None,
+        PickInputs::Leave,
+    );
 }
 
 /// The step-specific inputs of [`emit_for_step`], bundled so the emit stays
@@ -558,7 +604,45 @@ pub fn emit_for_step(
     resolved: Option<ResolvedLaunch>,
     step: StepTelemetry<'_>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, None, None, Some(step));
+    emit_for_step_with_usage(root, role, started_at, outcome, resolved, step, None);
+}
+
+/// [`emit_for_step`] with the usage the step's close already read
+/// ([`read_step_usage`], #16734): the per-model usage spans reuse it rather
+/// than read the stores a second time. `None` reads as [`emit_for_step`]
+/// does.
+pub(crate) fn emit_for_step_with_usage(
+    root: &Path,
+    role: &str,
+    started_at: DateTime<Utc>,
+    outcome: &RoleTickOutcome,
+    resolved: Option<ResolvedLaunch>,
+    step: StepTelemetry<'_>,
+    usage: Option<StepUsageRead>,
+) {
+    emit_tick(
+        root,
+        role,
+        started_at,
+        outcome,
+        resolved,
+        None,
+        None,
+        Some(step),
+        usage,
+        PickInputs::Take,
+    );
+}
+
+/// Whether a close takes the `pick.decision` inputs staged on its thread.
+#[derive(Clone, Copy)]
+enum PickInputs {
+    /// They are this invocation's: its gate listings, lane plan and pick
+    /// journal.
+    Take,
+    /// They belong to the tick this session ran inside, whose own close is
+    /// still to come.
+    Leave,
 }
 
 /// The `loom.failure_class` of a failed tick (#12028), `None` for any other
@@ -604,6 +688,8 @@ fn emit_tick(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
     step: Option<StepTelemetry<'_>>,
+    usage: Option<StepUsageRead>,
+    pick: PickInputs,
 ) {
     // #12028: the one class both records of a failed tick carry.
     let failure_class = failure_class_of(
@@ -615,14 +701,16 @@ fn emit_tick(
         step.is_some(),
     );
     // #10212: the gate listing this tick read, as a ranked `pick.decision`.
-    crate::observability::pick_decision::emit_role_tick(
-        root,
-        role,
-        started_at,
-        outcome,
-        trace.as_ref(),
-        failure_class.clone(),
-    );
+    if matches!(pick, PickInputs::Take) {
+        crate::observability::pick_decision::emit_role_tick(
+            root,
+            role,
+            started_at,
+            outcome,
+            trace.as_ref(),
+            failure_class.clone(),
+        );
+    }
     let (result, detail) = classify(outcome);
     let (model, effort) = match &resolved {
         Some(resolved) => (Some(resolved.model.clone()), Some(resolved.effort.clone())),
@@ -674,6 +762,7 @@ fn emit_tick(
         step_context,
         step_runtime,
         output,
+        usage,
     );
 }
 
@@ -1128,6 +1217,117 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
     }
 }
 
+/// What a step's local usage read found (#16734), shared by the `loom.sweep`
+/// failure close and the step capture's per-model usage spans: the close
+/// reads it once and hands it to the detached capture, which reuses it
+/// rather than reading the stores a second time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StepUsageRead {
+    pub(crate) runtime_name: Option<String>,
+    pub(crate) rows: Option<Vec<ModelUsageTotals>>,
+    pub(crate) missing_reason: Option<UsageMissing>,
+}
+
+impl StepUsageRead {
+    fn missing(runtime_name: Option<String>, reason: UsageMissing) -> Self {
+        Self {
+            runtime_name,
+            rows: None,
+            missing_reason: Some(reason),
+        }
+    }
+
+    fn of(
+        runtime_name: Option<String>,
+        usage: Result<Vec<ModelUsageTotals>, UsageMissing>,
+    ) -> Self {
+        match usage {
+            Ok(rows) if !rows.is_empty() => Self {
+                runtime_name,
+                rows: Some(rows),
+                missing_reason: None,
+            },
+            Ok(_) => Self::missing(runtime_name, UsageMissing::NoUsageTokens),
+            Err(reason) => Self::missing(runtime_name, reason),
+        }
+    }
+
+    /// The `(scan, missing_reason)` pair the role-tick emit journals usage
+    /// spans from.
+    fn into_scan(self) -> (Option<TranscriptScan>, Option<UsageMissing>) {
+        (
+            self.rows.map(|tokens_by_model| TranscriptScan {
+                tokens_by_model,
+                actions: None,
+            }),
+            self.missing_reason,
+        )
+    }
+}
+
+/// Read one finished step's token usage (#16734) from its own dispatch
+/// `section` — the step log from this dispatch's header to the next one,
+/// `None` when the log or the header could not be read — so a per-item log
+/// reused across retries never lends one attempt's runtime, session ids or
+/// counters to another. Launch-stream runtimes (Agy, Pi) are counted off the
+/// section itself; id-keyed native stores (OpenCode, Codex) are looked up
+/// by the section's own session ids.
+///
+/// `None` for a Claude step: its usage needs a walk of the transcript store,
+/// which never runs under the registry lock (see `step_spawn::capture`), so
+/// the detached capture reads it, once, as it always has.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_step_usage(
+    root: &Path,
+    item: (u32, bool),
+    sweep_id: &str,
+    log_path: &Path,
+    section: Option<&str>,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    step_runtime: Option<&str>,
+) -> Option<StepUsageRead> {
+    let runtime_attribution = section.and_then(|section| {
+        crate::launch_record::parse_launch_runtime_after(section, &format!("sweep_id={sweep_id}"))
+    });
+    let runtime_name = match section {
+        Some(section) => crate::usage_source::usage_runtime_fallback(
+            runtime_attribution.as_ref().map(|r| r.runtime.as_str()),
+            section,
+        )
+        .or_else(|| step_runtime.map(str::to_owned)),
+        None => step_runtime.map(str::to_owned),
+    };
+    let source = crate::usage_source::UsageSource::for_runtime(runtime_name.as_deref());
+    if !source.is_native_store() {
+        return None;
+    }
+    let Some(section) = section else {
+        return Some(StepUsageRead::missing(runtime_name, UsageMissing::NoStepLog));
+    };
+    let usage = match source {
+        crate::usage_source::UsageSource::AgyLaunchStream => {
+            crate::agy_usage::results_in_stream(section)
+                .and_then(crate::agy_usage::fold_launches)
+                .ok_or(UsageMissing::NoAttributableUsage)
+        }
+        crate::usage_source::UsageSource::PiLaunchStream => crate::pi_usage::fold_messages(
+            crate::pi_usage::messages_in_stream(section, Some(window)),
+        )
+        .ok_or(UsageMissing::NoAttributableUsage),
+        _ => crate::usage_source::native_close_usage(
+            runtime_name.as_deref(),
+            root,
+            Some(item),
+            log_path,
+            Some(window),
+            &crate::usage_source::native_session_ids(section),
+            crate::usage_source::SessionEvidence::of(Some(section)),
+        ),
+    };
+    Some(StepUsageRead::of(runtime_name, usage))
+}
+
 /// #16938: one `loom.runtime.finish` span per OpenCode session a step's own
 /// dispatch region names — its final assistant message's finish reason and
 /// reasoning tokens, and what its text said about the outcome line — under
@@ -1189,7 +1389,7 @@ fn journal_step_finish(
 /// `append_outcome_telemetry_journal`: any failure is logged and swallowed,
 /// because a telemetry write must never change whether a role keeps ticking.
 pub fn emit(tick: &RoleTickTelemetry) {
-    emit_correlated(tick, None, None, None, LaunchOutput::default());
+    emit_correlated(tick, None, None, None, LaunchOutput::default(), None);
 }
 
 fn emit_correlated(
@@ -1198,6 +1398,7 @@ fn emit_correlated(
     step_context: Option<&TraceContext>,
     step_runtime: Option<&str>,
     output: LaunchOutput,
+    usage: Option<StepUsageRead>,
 ) {
     let (repo, visibility) = resolve_repo(&tick.root);
     // #14048: a step's launch facts live in ITS OWN per-item log
@@ -1299,6 +1500,11 @@ fn emit_correlated(
     };
     let no_step_log = tick.step_log.is_some() && step_log.is_none();
     let capture_usage = || {
+        // #16734: the step's close already read this dispatch's usage; the
+        // usage spans carry that one read.
+        if let Some(read) = usage {
+            return read.into_scan();
+        }
         if source.is_native_store() {
             if no_step_log {
                 return (None, Some(UsageMissing::NoStepLog));

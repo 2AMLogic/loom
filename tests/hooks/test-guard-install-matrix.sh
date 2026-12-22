@@ -126,8 +126,12 @@ PROBE='{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
 engine_of_cmd() {
     local repo="$1"; shift
     : >"$ENGINE_LOG"
+    # The probe is fed by redirection, never by pipeline: a deferring entry point
+    # exits 0 without reading stdin, and under pipefail a writer that lost the
+    # race to that exit died of SIGPIPE and masked the hook's own status (#17579).
+    jq -c --arg d "$repo" '. + {cwd:$d}' <<<"$PROBE" >"$WORK/probe.json" || { echo "invalid probe"; return; }
     local out
-    out="$(cd "$repo" && printf '%s' "$(jq -c --arg d "$repo" '. + {cwd:$d}' <<<"$PROBE")" | "$@" 2>/dev/null)" || {
+    out="$(cd "$repo" && "$@" <"$WORK/probe.json" 2>/dev/null)" || {
         echo "hook command failed"; return
     }
     local n runs
@@ -174,6 +178,19 @@ mkdir -p "$R0"
 write_stub_repo_skills "$R0"
 expect "stub with nothing omitted is compatible per the shared predicate" \
     "$(_canonical_guard_compatible "$R0/.claude/skills/repo/hooks/guard-destructive.sh" && echo compatible || echo incompatible)" "compatible"
+
+echo "=== Helper contract: engine_of_cmd reports the hook's own exit status (#17579) ==="
+# The user-scope wrapper defers by exiting 0 without ever reading stdin. The
+# helper must not treat that as failure. Whether a piped writer reaches a pipe
+# the consumer already closed is the scheduler's decision, so the deferral is
+# counted over repeats instead of observed once.
+DEFERRALS_FAILED=0
+for _ in $(seq 20); do
+    [[ "$(engine_of_cmd "$R0" bash -c 'exit 0')" == "none 0" ]] || DEFERRALS_FAILED=$((DEFERRALS_FAILED + 1))
+done
+expect "helper: an entry point that exits 0 without reading stdin is not a failure (20 deferrals)" "$DEFERRALS_FAILED" "0"
+expect "helper: an entry point that really exits non-zero is still reported as failed" \
+    "$(engine_of_cmd "$R0" bash -c 'cat >/dev/null; exit 3')" "hook command failed"
 
 echo "=== Cell 1: /loom only, full install (user-scope wiring, machine checkout) ==="
 R1="$(new_repo cell1)"

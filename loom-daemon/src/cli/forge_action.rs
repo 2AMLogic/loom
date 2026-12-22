@@ -93,9 +93,8 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         std::process::exit(2);
     };
     // Label guard first: a refusal makes no forge call, not even a probe.
-    if let Err(e) = crate::forge_create_issue::normalize_labels(&a.labels) {
-        fail(&e, a.json);
-    }
+    let labels =
+        crate::forge_create_issue::normalize_labels(&a.labels).unwrap_or_else(|e| fail(&e, a.json));
     let body = match (&a.body, &a.body_file) {
         (Some(b), _) => {
             if let Some(msg) = lone_at_body_refusal(b) {
@@ -131,6 +130,64 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         body,
         labels: a.labels.clone(),
     };
+    // #17593: a filing the github-write Worker's policy carries goes there
+    // first. Off by default; a refusal by policy files direct, below.
+    if a.repo.as_deref().is_none_or(crate::forge_slug::valid_slug) {
+        use crate::forge_write_worker::{self as worker, Outcome};
+        match worker::try_create_issue(&cwd, &req.repo, &req.title, &req.body, &labels) {
+            Outcome::Done(filed) => {
+                crate::telemetry::trace::journal::forge_output::record_ambient(
+                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::IssueCreated(
+                        filed.number,
+                    ),
+                );
+                if !filed.dropped_labels.is_empty() {
+                    eprintln!(
+                        "loom-daemon forge create-issue: github-write left off labels the \
+                         repository does not have: {}",
+                        filed.dropped_labels.join(", ")
+                    );
+                }
+                if a.json {
+                    println!("{}", serde_json::json!({"number": filed.number, "url": filed.url}));
+                } else {
+                    println!("{}", filed.url);
+                }
+                return Ok(());
+            }
+            Outcome::Direct(why) => {
+                if let Some(note) = why.note() {
+                    eprintln!("loom-daemon forge create-issue: {note}");
+                }
+            }
+            Outcome::Retryable {
+                retry_after_s,
+                detail,
+            } => {
+                let message = worker::retryable_message("the issue", retry_after_s, &detail);
+                if a.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "error": "deferred",
+                            "message": message,
+                            "may_exist": false,
+                            "retry_after_s": retry_after_s,
+                        })
+                    );
+                } else {
+                    eprintln!("loom-daemon forge create-issue: deferred: {message}");
+                }
+                std::process::exit(worker::EX_TEMPFAIL);
+            }
+            Outcome::Failed(why) => {
+                fail(&CreateError::RestFailed(format!("github-write: {why}")), a.json)
+            }
+            Outcome::MayExist(why) => {
+                fail(&CreateError::MayExist(format!("github-write: {why}")), a.json)
+            }
+        }
+    }
     match create(&RealGh, &req, &since) {
         Ok(c) => {
             if a.json {

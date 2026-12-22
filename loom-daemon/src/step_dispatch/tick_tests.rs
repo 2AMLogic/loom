@@ -417,6 +417,79 @@ fn a_halted_workspace_is_never_drawn() {
         .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
 }
 
+/// #14560: the pre-draw report reaches `on_listed` exactly once, before
+/// the first spawn, with every pooled row unresolved and the holds the draw
+/// knows before it (a halted workspace) already on its rows; the completion
+/// report is the one that carries the draws' answers.
+#[test]
+fn the_listed_report_precedes_the_first_spawn_with_the_pool_undrawn() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Refuses every spawn as a lost claim, so the slot redraws and the
+    /// tick makes several attempts, each recorded after the hook's call.
+    struct Recording {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl StepSpawner for Recording {
+        fn spawn(&mut self, _: usize, _: &StepSpawnRequest) -> SpawnResult {
+            self.events.borrow_mut().push("spawn");
+            SpawnResult::Refused("claim_lost".to_string())
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut spawner = Recording {
+        events: Rc::clone(&events),
+    };
+    let halted = workspace(1, "acme/held", &forge());
+    let halted_rows = halted.weighing.pool.len();
+    let mut halted = halted;
+    halted.halted = true;
+    let open = workspace(0, "acme/one", &forge());
+    let open_rows = open.weighing.pool.len();
+    let mut listed = None;
+    let tick = run_with_role_holds(
+        vec![open, halted],
+        limits(4),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[],
+        &BTreeSet::new(),
+        &mut |report| {
+            events.borrow_mut().push("listed");
+            assert!(listed.is_none(), "the hook runs once");
+            listed = Some(report.clone());
+        },
+    );
+    let events = events.borrow();
+    assert_eq!(events.first(), Some(&"listed"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| **e == "listed").count(), 1);
+    assert!(
+        events.iter().filter(|e| **e == "spawn").count() >= 2,
+        "the draws ran after it: {events:?}"
+    );
+
+    let listed = listed.expect("the hook ran");
+    assert_eq!(listed.queue.len(), open_rows + halted_rows);
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .all(|r| r.disposition.is_none()));
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 1)
+        .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
+    assert_eq!(listed.dispatched, 0);
+    assert!(
+        tick.report.queue.iter().all(|r| r.disposition.is_some()),
+        "the completion report resolves every row"
+    );
+}
+
 #[test]
 fn live_claims_leave_the_pool_as_claimed_and_a_peer_merge_as_merge_in_flight() {
     let mut ws = workspace(0, "acme/one", &forge());
@@ -1363,6 +1436,71 @@ fn a_writer_limited_refusal_is_a_capacity_wait() {
         "a past reset is no hold"
     );
     assert!(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).is_some(),);
+}
+
+/// #17575: a content-creation block (this host's lease comment was refused)
+/// or the captain's `write_held` for it is the fleet's, not one owner's: the
+/// first such refusal in a tick closes every workspace for the rest of the
+/// tick, so nothing else asks for a lease comment, and the closed rows carry
+/// the reason.
+#[test]
+fn a_content_block_or_a_write_hold_closes_the_fleet_for_the_tick() {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
+        let rows: Vec<RestIssue> = (1..=10)
+            .map(|n| row(n, &["loom:triage"], "", false))
+            .collect();
+        let mut spawner = FakeSpawner {
+            refuse_first: Some((1, reason)),
+            ..FakeSpawner::default()
+        };
+        let tick = run_with(
+            vec![
+                workspace(0, "acme/one", &rows),
+                workspace(1, "ACME/two", &rows),
+                workspace(2, "other/three", &rows),
+            ],
+            limits(6),
+            &mut spawner,
+        );
+        assert_eq!(spawner.asked.len(), 1, "{reason}: {:?}", spawner.asked);
+        assert_eq!(tick.passes.get(reason), Some(&1), "{reason}");
+        assert_eq!(tick.report.dispatched, 0, "{reason}");
+        let closed: Vec<_> = tick
+            .report
+            .queue
+            .iter()
+            .filter(|r| r.key.number != 1)
+            .collect();
+        assert!(!closed.is_empty());
+        for r in closed {
+            assert_eq!(r.disposition, Some(Qd::DeferredCapacity), "{reason}: {}", r.key.number);
+            assert_eq!(r.detail.as_deref(), Some(reason), "{reason}: {}", r.key.number);
+        }
+    }
+}
+
+/// #17575: both are a wait for the block to lift — a capacity wait, never a
+/// dispatch error. So is #17578's wait for a content-creation permit.
+#[test]
+fn a_content_block_and_a_write_hold_are_capacity_waits() {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
+        assert_eq!(disposition_of(reason), Qd::DeferredCapacity, "{reason}");
+        assert_eq!(refusal_skip(reason), PickSkipReason::Cap, "{reason}");
+    }
+    assert_eq!(
+        crate::fleet_dispatch::worker::refusal_token(
+            crate::fleet_dispatch::proto::RefusalReason::WriteHeld
+        ),
+        REFUSAL_CAPTAIN_WRITE_HELD
+    );
 }
 
 #[test]

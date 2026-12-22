@@ -286,6 +286,19 @@ impl Snapshot {
     /// asked about ([`bad_marks::failure_covers`]), and not released — by a
     /// recovery in this snapshot or by one of the caller's local `releases` —
     /// after it was seen.
+    ///
+    /// A failure `this_host` reported itself never holds here: that host's own
+    /// marks already say everything it observed, and they are authoritative
+    /// for it — a later admission there shortens the local mark, and the
+    /// fleet's copy, which the exchange never shortens, must not put the
+    /// longer hold back. The match is on the captain-attributed `reported_by`,
+    /// which the captain sets to the verified caller and a read must carry as
+    /// its own `host_id`. A record whose reporter is anything else — another
+    /// host, or an empty name — is treated as a peer's and holds (fail
+    /// closed: only a record provably this host's own is set aside). A
+    /// captain answer that omits `reported_by` altogether does not parse, so
+    /// the whole read falls back to the local rules, as any malformed read
+    /// does. `this_host` of `None` or `""` sets nothing aside.
     #[must_use]
     pub fn hold<'a>(
         &'a self,
@@ -294,10 +307,13 @@ impl Snapshot {
         model_class: Option<&str>,
         now: u64,
         releases: &[Release],
+        this_host: Option<&str>,
     ) -> Option<&'a ReportedObservation> {
         let asked = model_class.and_then(bad_marks::normalize_model_class);
+        let this_host = this_host.filter(|host| !host.is_empty());
         self.observations.iter().find(|observation| {
-            observation.provider == provider
+            this_host != Some(observation.reported_by.as_str())
+                && observation.provider == provider
                 && observation.account == account
                 && observation
                     .resets_at

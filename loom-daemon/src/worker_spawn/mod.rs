@@ -28,7 +28,7 @@ mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
-mod replay;
+pub(crate) mod replay;
 pub mod sccache_server;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
@@ -508,11 +508,9 @@ pub(crate) fn step_claude_account(
     model: Option<&str>,
 ) -> Result<Option<String>, LaunchError> {
     let mut command = Command::new(&admitted.adapter);
-    command
-        .env("LOOM_ROLE", &admitted.role)
-        .env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
+    command.env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
     let args = model.map_or_else(Vec::new, |m| vec!["--model".into(), m.into()]);
-    draw_claude_seat(root, &mut command, &args, &mut std::io::sink(), true)?;
+    draw_claude_seat(root, &mut command, &args, &mut std::io::sink())?;
     let account = pinned_claude_account(&command);
     if let Some(name) = &account {
         crate::tokens_pool::account_registry::validate_name(name)
@@ -553,10 +551,10 @@ const ANTHROPIC_CREDENTIAL_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUT
 /// 4. **The `ANTHROPIC_*` scrub** (#10413) lives inside the adapter's block,
 ///    which a pinned token now skips — so it is done here, loudly and by name.
 /// 5. **`--auto-unpin`**, the **`--model`** class (an explicit flag over
-///    `LOOM_MODEL`, exactly the adapter's precedence), **`--pin-account`**
-///    from `LOOM_RESUME_ACCOUNT` (fail-closed, never another account) and the
-///    **`LOOM_ROLE`** affinity key all reach the pool through
-///    `select_launch_seat`, the one implementation `tokens select` runs.
+///    `LOOM_MODEL`, exactly the adapter's precedence) and **`--pin-account`**
+///    from `LOOM_RESUME_ACCOUNT` (fail-closed, never another account) all
+///    reach the pool through `select_launch_seat`, the one implementation
+///    `tokens select` runs.
 ///
 /// A draw that cannot be honoured refuses the launch **closed**, at
 /// [`LaunchStage::Credential`], before the preflight is accepted: an empty
@@ -575,8 +573,7 @@ fn draw_claude_seat(
     command: &mut Command,
     args: &[std::ffi::OsString],
     log: &mut dyn Write,
-    probe: bool,
-) -> Result<Option<bool>, LaunchError> {
+) -> Result<(), LaunchError> {
     // Everything below is read the way the adapter reads it: off the
     // environment the child will run in, not this process's own.
     let env = |key: &str| {
@@ -599,13 +596,12 @@ fn draw_claude_seat(
         || claude_seat_pinned_by_caller(command)
         || contained
     {
-        return Ok(None);
+        return Ok(());
     }
     let ambient: Vec<&str> = ANTHROPIC_CREDENTIAL_ENV
         .into_iter()
         .filter(|key| env(key).is_some())
         .collect();
-    let role = env("LOOM_ROLE");
     let pin_account = env("LOOM_RESUME_ACCOUNT");
     for key in ANTHROPIC_CREDENTIAL_ENV {
         command.env_remove(key);
@@ -636,10 +632,8 @@ fn draw_claude_seat(
         &workspace,
         crate::tokens_pool::select::LaunchSeatRequest {
             model: model.as_deref(),
-            role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin: true,
-            probe,
         },
     )
     .map_err(|error| refused(error.0))?;
@@ -668,7 +662,7 @@ fn draw_claude_seat(
         selected.name
     )
     .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
-    Ok(selected.cache_affinity_hit)
+    Ok(())
 }
 
 /// The `--model`/`--effort` a legacy adapter launch resolves, read off the
@@ -896,11 +890,16 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         telemetry::trace::{SpanName, SpanStatus},
     };
     // Inspect explicitly opted-in replay jobs before workspace config, runtime
-    // fallback, or account selection. Qualification always stops before exec.
-    if let Some(mode) = std::env::var_os("LOOM_2AM_REPLAY") {
-        return Err(replay::qualify(&mode, &args));
-    }
-    let root = workspace(args.scripts_dir.as_deref())?;
+    // fallback, or account selection. Qualification always stops before exec;
+    // `admit-v1` returns a bound ReplayProof that stays attached through exec.
+    let replay_proof = match std::env::var_os("LOOM_2AM_REPLAY") {
+        Some(mode) => Some(replay::enter(&mode, &args)?),
+        None => None,
+    };
+    let root = match &replay_proof {
+        Some(proof) => proof.workspace().to_path_buf(),
+        None => workspace(args.scripts_dir.as_deref())?,
+    };
     let role = nonempty_env("LOOM_ROLE").or_else(|| {
         Options::parse(&args.args).ok().and_then(|o| {
             o.prompt
@@ -915,14 +914,16 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         .and_then(|a| a.child(SpanName::RuntimePreflight, Default::default()))
         .or_else(|| lifecycle::inherited(&root, SpanName::RuntimePreflight, Default::default()));
     let mut resolved_runtime = None;
-    let result = run_preflight(
+    let result = prepare_worker(
         args,
         &root,
         role.as_deref(),
         preflight.as_ref(),
         attempt.as_ref(),
         &mut resolved_runtime,
-    );
+        replay_proof.as_ref(),
+    )
+    .and_then(PreparedWorker::launch);
     if let Some(span) = preflight {
         // A rejected preflight is one of the two shapes an operator reports
         // ("the attempt failed in 300 ms with no runtime span"): record the
@@ -1111,16 +1112,75 @@ fn resolve_prompt_modifier(
         })
 }
 
-fn run_preflight(
+/// Everything that must stay live until the worker is handed off, including
+/// the private seat's lease or the replay proof that must be checked at exec.
+struct PreparedWorker<'a> {
+    command: Command,
+    log: Box<dyn Write>,
+    proxy: Option<egress_proxy::Prepared>,
+    runtime_span: Option<crate::observability::lifecycle::Span>,
+    _private_selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    replay: Option<&'a replay::ReplayProof>,
+}
+
+impl PreparedWorker<'_> {
+    /// Native container and seat transports complete their own preflight.
+    fn transport(
+        command: Command,
+        log: Box<dyn Write>,
+        proxy: Option<egress_proxy::Prepared>,
+    ) -> Self {
+        Self {
+            command,
+            log,
+            proxy,
+            runtime_span: None,
+            _private_selection: None,
+            replay: None,
+        }
+    }
+
+    fn launch(mut self) -> Result<(), LaunchError> {
+        if let Some(proof) = self.replay {
+            proof.hold(&mut self.command)?;
+        }
+        let result = if let Some(prepared) = self.proxy {
+            // The launcher serves the credential proxy for the lifetime of the child.
+            egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
+        } else {
+            exec(self.command)
+        };
+        if let Some(span) = self.runtime_span {
+            let mut attrs =
+                crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+            attrs.insert(
+                crate::telemetry::trace::STATUS_MESSAGE.into(),
+                "runtime run ended with spawn_failed (launch-failed)".into(),
+            );
+            span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
+        }
+        result
+    }
+}
+
+fn prepare_worker<'a>(
     args: WorkerArgs,
     root: &Path,
     invocation_role: Option<&str>,
     preflight: Option<&crate::observability::lifecycle::Span>,
     attempt: Option<&crate::observability::lifecycle::Span>,
     resolved_runtime: &mut Option<LaunchRuntime>,
-) -> Result<(), LaunchError> {
+    replay_proof: Option<&'a replay::ReplayProof>,
+) -> Result<PreparedWorker<'a>, LaunchError> {
     let mut trace_identity = crate::telemetry::trace::TraceAttributes::new();
-    let config = crate::config_resolver::resolve_effective_config(root);
+    // #17560: whether the burst overlay was in force is a fact of this
+    // launch's configuration, read with the configuration itself; the span
+    // below reports it even if the overlay changes before the span is written.
+    let (config, burst) = crate::config_resolver::resolve_launch_config(root);
     let resolution = resolve_launch_runtime(root, &config)
         .map_err(|e| e.or_stage(LaunchStage::RuntimeResolution))?;
     let runtime = resolution.runtime.clone();
@@ -1160,6 +1220,11 @@ fn run_preflight(
     if let Some(role) = invocation_role {
         trace_identity.insert("loom.role".into(), role.to_owned());
     }
+    // #17560: an uncovered workspace on an active crew host reads `false`.
+    trace_identity.insert(
+        crate::fleet_burst::overlay::ACTIVE_ATTRIBUTE.into(),
+        if burst { "true" } else { "false" }.into(),
+    );
     let scripts = args.scripts_dir.unwrap_or_else(|| scripts_dir(root));
     // #11300 slice 3, item 5: an uncontained native launch whose profile
     // declares `credentialProxy` arms a loopback-only proxy inside the native
@@ -1171,7 +1236,40 @@ fn run_preflight(
     // the launch's spans name. Hoisted for the same reason: it is resolved
     // inside the arm below and would die with it.
     let mut pool_account: Option<String> = None;
-    let mut command = if let Some(harness) = Harness::parse(&runtime) {
+    let mut codex_account = None;
+    let mut command = if let Some(proof) = replay_proof {
+        // The supervisor already bound the adapter, arguments and reserved seat.
+        // Do not apply checkout prompt modifiers or draw tier-3 credentials.
+        record_resolved_runtime(log.as_mut(), &runtime, source)?;
+        let role = nonempty_env("LOOM_ROLE").ok_or_else(|| {
+            LaunchError::config("replay admission: missing LOOM_ROLE")
+                .with_stage(LaunchStage::RoleAdmission)
+        })?;
+        if !proof.satisfies(&runtime, &role) {
+            return Err(LaunchError::config("replay admission: runtime or role changed")
+                .with_stage(LaunchStage::RoleAdmission));
+        }
+        let admitted = crate::runtime_admission::resolve_and_admit_in(
+            root,
+            &role,
+            Some(&runtime),
+            crate::runtime_admission::AdmissionContext::Replay(proof),
+        )
+        .map_err(|e| LaunchError::config(e.diagnostic()).with_stage(LaunchStage::RoleAdmission))?;
+        if let Some(execution) = &admitted.execution {
+            writeln!(
+                log,
+                "{}{}",
+                crate::runtime_admission::CONTAINMENT_LOG_MARKER,
+                execution.summary()
+            )
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+        }
+        codex_account = Some(proof.account().to_owned());
+        let mut command = Command::new(scripts.join("spawn-codex.sh"));
+        command.args(&args.args);
+        command
+    } else if let Some(harness) = Harness::parse(&runtime) {
         let options =
             Options::parse(&args.args).map_err(|e| e.or_stage(LaunchStage::WorkerOptions))?;
         record_resolved_runtime(
@@ -1322,7 +1420,7 @@ fn run_preflight(
             log.flush().map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
             })?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
 
         // Per-sweep ephemeral containment (issue #8403). Decided here, after
@@ -1392,11 +1490,11 @@ fn run_preflight(
                 writeln!(log, "{}", prepared.dispatch_marker())
                     .and_then(|()| log.flush())
                     .map_err(|e| LaunchError::config(e.to_string()))?;
-                return egress_proxy::run_with_proxy(prepared, command, &mut log);
+                return Ok(PreparedWorker::transport(command, log, Some(prepared)));
             }
             log.flush()
                 .map_err(|e| LaunchError::config(e.to_string()))?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
         // Inside the container, the re-exec'd copy falls through to here (the
         // sentinel made `resolve` return `None`). Materialize the per-launch
@@ -1663,29 +1761,35 @@ fn run_preflight(
                         command.env("LOOM_MODEL", model);
                     }
                 }
+                if let Some(model) = &model {
+                    trace_identity.insert("loom.model".into(), model.clone());
+                }
+                if let (_, Some(effort)) = adapter_launch_facts(&runtime, &args.args) {
+                    trace_identity.insert("loom.effort".into(), effort);
+                }
                 let launch = credential::tier3_launch_record(&runtime, model.as_deref(), &selected);
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
                 })?;
             }
         }
-        // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
-        // its documented precedence resolves — exactly what the dispatch step
-        // handed this child over and what `loom.step.model_launched` records
-        // daemon-side. Only the adapters whose precedence Loom documents
-        // (claude, codex) are read; anything else an adapter script picks for
-        // itself stays off the span.
-        if matches!(runtime.as_str(), "claude" | "codex") {
-            let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
-            if let Some(model) = model {
-                trace_identity.insert("loom.model".into(), model);
-            }
-            if let Some(effort) = effort {
-                trace_identity.insert("loom.effort".into(), effort);
-            }
-        }
         command
     };
+    // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
+    // its documented precedence resolves — exactly what the dispatch step
+    // handed this child over and what `loom.step.model_launched` records
+    // daemon-side. Only the adapters whose precedence Loom documents
+    // (claude, codex) are read; anything else an adapter script picks for
+    // itself stays off the span.
+    if matches!(runtime.as_str(), "claude" | "codex") {
+        let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
+        if let Some(model) = model {
+            trace_identity.insert("loom.model".into(), model);
+        }
+        if let Some(effort) = effort {
+            trace_identity.insert("loom.effort".into(), effort);
+        }
+    }
     // #9473 red line: the gateway contract never crosses into the exec'd
     // process — not `spawn-claude.sh` / `spawn-codex.sh` (subscription seats),
     // and not a native harness either, which holds a routed key only under
@@ -1694,8 +1798,8 @@ fn run_preflight(
     if runtime != "agy" {
         command.env_remove(AGY_WORKER_DAEMON_BIN_ENV);
     }
-    let mut codex_account = None;
-    let private_selection = if runtime == "codex"
+    let private_selection = if replay_proof.is_none()
+        && runtime == "codex"
         && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none_or(|fd| fd.is_empty())
         && nonempty_env("LOOM_CODEX_NO_EXEC").is_none()
     {
@@ -1801,11 +1905,9 @@ fn run_preflight(
     // preflight is accepted, and pinned on the child as its explicit
     // credential so `spawn-claude.sh` cannot draw a second one — the mirror
     // of the Codex draw above. A launch that cannot draw refuses here.
-    let claude_cache_affinity_hit = if runtime == "claude" {
-        draw_claude_seat(root, &mut command, &args.args, log.as_mut(), false)?
-    } else {
-        None
-    };
+    if runtime == "claude" {
+        draw_claude_seat(root, &mut command, &args.args, log.as_mut())?;
+    }
     // #15291/#15418: the pool seat this launch resolved for the child, as
     // `llm.account` (and, on Codex, `loom.codex.account` beside it). Each
     // runtime names the one site that actually resolved it — never a name
@@ -1834,10 +1936,6 @@ fn run_preflight(
         &runtime,
         launch_account.as_deref(),
     );
-    crate::observability::llm_account::stamp_cache_affinity_hit(
-        &mut trace_identity,
-        claude_cache_affinity_hit,
-    );
     command.env("LOOM_RUNTIME", &runtime);
     // #10607: the same sink variables every tmux session gets (W5,
     // `agent_session::isolation`), so the worker's `gh` front books into this
@@ -1851,10 +1949,13 @@ fn run_preflight(
     // and everything else execs the next `gh` untouched. `LOOM_GH_SHIM=0`
     // opts out; see defaults/docs/gh-cached.md. The order is
     // `agent_gh::session_path`, shared with interactive sessions (#10516).
-    let current = std::env::var_os("PATH");
-    let path = crate::agent_gh::session_path(current.as_deref());
-    if let Some(path) = path {
-        command.env("PATH", path);
+    // Replay inherits the supervisor's protected PATH. The worker-owned
+    // shim directory cannot be part of that search path.
+    if replay_proof.is_none() {
+        let current = std::env::var_os("PATH");
+        if let Some(path) = crate::agent_gh::session_path(current.as_deref()) {
+            command.env("PATH", path);
+        }
     }
     // 2am#4367 P4: no gh update check, and the gateway profiles the front's
     // classified reads use — exported only while the daemon has them live.
@@ -2036,26 +2137,14 @@ fn run_preflight(
     log.flush()
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
-    let result = if let Some(prepared) = native_prepared {
-        // #11300 slice 3, item 5: this launcher stays alive as the harness's
-        // parent for exactly the launch's lifetime — the one native path that
-        // does not `exec` — serving the proxy and closing the placeholder the
-        // moment the child exits.
-        egress_proxy::run_with_proxy(prepared, command, &mut log)
-    } else {
-        exec(command)
-    };
-    if let Some(span) = runtime_span {
-        let mut attrs =
-            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
-        attrs.insert(crate::observability::lifecycle::FAILURE_CLASS.into(), "launch-failed".into());
-        attrs.insert(
-            crate::telemetry::trace::STATUS_MESSAGE.into(),
-            "runtime run ended with spawn_failed (launch-failed)".into(),
-        );
-        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
-    }
-    result
+    Ok(PreparedWorker {
+        command,
+        log,
+        proxy: native_prepared,
+        runtime_span,
+        _private_selection: private_selection,
+        replay: replay_proof,
+    })
 }
 
 #[cfg(unix)]
@@ -2468,19 +2557,18 @@ mod launch_seat_tests {
 mod claude_draw_tests {
     use super::{child_env, draw_claude_seat, pinned_claude_account, LaunchStage};
     use crate::env_test_support::EnvGuard;
-    use crate::tokens_pool::{affinity, allowlist, bad_tokens, failure_counts};
+    use crate::tokens_pool::{allowlist, bad_tokens, failure_counts};
     use std::process::Command;
 
     /// Every variable the draw reads, cleared for each case so a fleet host's
     /// exported overrides (this suite may itself run inside an agent session)
     /// and a sibling case's setting cannot decide it.
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 12] = [
         "LOOM_SPAWN_NO_EXPORT",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "LOOM_TOKEN_NAME",
         "LOOM_ACCOUNT_UPSTREAM_ID",
         "LOOM_SHARED_TOKENS_DIR",
-        "LOOM_ROLE",
         "LOOM_RESUME_ACCOUNT",
         "LOOM_MODEL",
         "LOOM_SPAWN_CONTAINERIZED",
@@ -2521,8 +2609,8 @@ mod claude_draw_tests {
         command: &mut Command,
         args: &[std::ffi::OsString],
         log: &mut Vec<u8>,
-    ) -> Result<Option<bool>, super::LaunchError> {
-        draw_claude_seat(root, command, args, log, false)
+    ) -> Result<(), super::LaunchError> {
+        draw_claude_seat(root, command, args, log)
     }
 
     fn value(command: &Command, key: &str) -> Option<String> {
@@ -2534,7 +2622,7 @@ mod claude_draw_tests {
             .filter(|_| value(command, "CLAUDE_CODE_OAUTH_TOKEN").is_some())
     }
 
-    fn refused(result: Result<Option<bool>, super::LaunchError>) -> super::LaunchError {
+    fn refused(result: Result<(), super::LaunchError>) -> super::LaunchError {
         let error = result.expect_err("the launch must refuse");
         assert_eq!(error.code, 78, "EX_CONFIG, the code the adapter exits with");
         assert_eq!(error.stage, Some(LaunchStage::Credential));
@@ -2820,111 +2908,6 @@ mod claude_draw_tests {
         );
         assert_eq!(failure_counts::get_count(root.path(), "agent-9"), 0);
         assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
-    }
-
-    /// Gate 6: `LOOM_ROLE` is the prompt-cache affinity key, so a role's
-    /// launch lands on the account that last ran it.
-    #[test]
-    #[serial_test::serial]
-    fn the_role_affinity_key_reaches_the_pool() {
-        let _env = env();
-        let root = workspace(&["agent-2", "agent-9"], "agent-9");
-        std::fs::write(
-            root.path().join(".loom").join("config.json"),
-            r#"{"tokens":{"cacheAffinity":{"enabled":true}}}"#,
-        )
-        .unwrap();
-        let pool = root.path().join(".loom").join("tokens");
-        std::fs::write(pool.join(".ranking"), "agent-2|available|0.10\nagent-9|available|0.10\n")
-            .unwrap();
-        std::fs::write(pool.join(".rotation_cursor"), "0").unwrap();
-        let at = (chrono::Utc::now() - chrono::Duration::seconds(60))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        std::fs::write(
-            pool.join(affinity::STATE_FILE),
-            format!(
-                "{{\n  \"{}\": {{\"account\": \"agent-9\", \"at\": \"{}\"}}\n}}\n",
-                affinity::affinity_key(root.path(), "judge"),
-                at
-            ),
-        )
-        .unwrap();
-        let seat = |role: &str| {
-            std::env::set_var("LOOM_ROLE", role);
-            let mut command = Command::new("spawn-claude.sh");
-            let hit = draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
-            (pinned(&command), hit)
-        };
-        for _ in 0..3 {
-            let (acct, hit) = seat("judge");
-            assert_eq!(acct.as_deref(), Some("agent-9"), "the judge's warm account");
-            assert_eq!(hit, Some(true), "warm affinity pick reports hit");
-        }
-        // An affine pick is no rotation: the cursor is untouched, so a role
-        // with no record still gets the rotation's first account.
-        let (guide_acct, guide_hit) = seat("guide");
-        assert_eq!(guide_acct.as_deref(), Some("agent-2"));
-        assert_eq!(guide_hit, Some(false), "cold affinity pick reports miss");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn draw_claude_seat_stamps_cache_affinity_hit_on_trace_identity() {
-        use crate::observability::llm_account::{stamp_cache_affinity_hit, CACHE_AFFINITY_HIT_KEY};
-        use crate::telemetry::trace::TraceAttributes;
-
-        let _env = env();
-
-        // 1. Affinity disabled → draw returns None → attribute absent.
-        let disabled_root = workspace(&["agent-2"], "agent-9");
-        let mut cmd = Command::new("spawn-claude.sh");
-        let disabled_hit =
-            draw(disabled_root.path(), &mut cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(disabled_hit, None);
-        let mut attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut attrs, disabled_hit);
-        assert!(!attrs.contains_key(CACHE_AFFINITY_HIT_KEY));
-
-        // 2. Caller-pinned launch skips draw → None → attribute absent.
-        let mut pinned_cmd = Command::new("spawn-claude.sh");
-        pinned_cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "explicit-token");
-        let pinned_hit =
-            draw(disabled_root.path(), &mut pinned_cmd, &args(&["hello"]), &mut Vec::new())
-                .unwrap();
-        assert_eq!(pinned_hit, None);
-        let mut pinned_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut pinned_attrs, pinned_hit);
-        assert!(!pinned_attrs.contains_key(CACHE_AFFINITY_HIT_KEY));
-
-        // 3. Affinity enabled: first draw is cold ("false"), second is warm ("true").
-        let root = workspace(&["agent-2", "agent-9"], "agent-9");
-        std::fs::write(
-            root.path().join(".loom").join("config.json"),
-            r#"{"tokens":{"cacheAffinity":{"enabled":true}}}"#,
-        )
-        .unwrap();
-        let pool = root.path().join(".loom").join("tokens");
-        std::fs::write(pool.join(".ranking"), "agent-2|available|0.10\nagent-9|available|0.10\n")
-            .unwrap();
-        std::fs::write(pool.join(".rotation_cursor"), "0").unwrap();
-        std::env::set_var("LOOM_ROLE", "builder");
-
-        let mut cold_cmd = Command::new("spawn-claude.sh");
-        let cold_hit =
-            draw(root.path(), &mut cold_cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(cold_hit, Some(false));
-        let mut cold_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut cold_attrs, cold_hit);
-        assert_eq!(cold_attrs.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("false"));
-
-        let mut warm_cmd = Command::new("spawn-claude.sh");
-        let warm_hit =
-            draw(root.path(), &mut warm_cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(warm_hit, Some(true));
-        let mut warm_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut warm_attrs, warm_hit);
-        assert_eq!(warm_attrs.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("true"));
     }
 
     /// The pool manifest's upstream identity rides along, as the adapter's

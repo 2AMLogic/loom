@@ -86,6 +86,17 @@ pub const SCRATCH_RECLAIM_MIN_INTERVAL_ENV: &str = "LOOM_SCRATCH_RECLAIM_MIN_INT
 /// plans removals and reports them without deleting; `0` runs live.
 pub const SCRATCH_RECLAIM_DRY_RUN_ENV: &str = "LOOM_SCRATCH_RECLAIM_DRY_RUN";
 
+/// Env override for the bounded maintenance window a job admission gives a
+/// busy private-workspace seat before the job begins (seconds, #17486).
+/// Absent or `0` keeps the window off.
+pub const SCRATCH_RECLAIM_MAINTENANCE_WINDOW_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS";
+
+/// Env override for the minimum interval between two maintenance turns of one
+/// seat (seconds, #17486).
+pub const SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS";
+
 /// Default age floor: 24 hours. Comfortably above any single sweep's
 /// wall-clock duration, so a live or just-finished session's `TMPDIR`
 /// contents are never in the blast radius.
@@ -142,6 +153,14 @@ pub struct ScratchReclaimConfig {
     /// preview mode. An explicit false enables removal. The TMPDIR pass
     /// ignores this field.
     pub dry_run: Option<bool>,
+    /// `…scratchReclaim.maintenanceWindowSecs` — the bounded window a job
+    /// admission gives its seat for one maintenance turn before the job
+    /// begins (#17486). Absent or `0` keeps it off.
+    pub maintenance_window_secs: Option<u64>,
+    /// `…scratchReclaim.maintenanceMinIntervalSecs` — the minimum interval
+    /// between two maintenance turns of one seat (#17486); falls back to the
+    /// pass cooldown `minIntervalSecs`.
+    pub maintenance_min_interval_secs: Option<u64>,
 }
 
 /// Read `.loom/config.json → autonomous.worktreeReaper.scratchReclaim`,
@@ -170,6 +189,13 @@ pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
         dry_run: block.get("dryRun").and_then(serde_json::Value::as_bool),
+        maintenance_window_secs: block
+            .get("maintenanceWindowSecs")
+            .and_then(serde_json::Value::as_u64),
+        maintenance_min_interval_secs: block
+            .get("maintenanceMinIntervalSecs")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&s| s > 0),
     }
 }
 
@@ -225,6 +251,26 @@ pub fn resolve_min_interval_secs(config: &ScratchReclaimConfig) -> u64 {
     crate::env_flag::env_positive(SCRATCH_RECLAIM_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_SCRATCH_MIN_INTERVAL_SECS)
+}
+
+/// Resolve the maintenance window a job admission gives its seat (seconds,
+/// #17486) — precedence **env > config > off**. `0` is off; anything above
+/// the seat verb's own exec budget is clamped to it, so a window can never
+/// hold a job longer than one periodic pass could.
+#[must_use]
+pub fn resolve_maintenance_window_secs(config: &ScratchReclaimConfig) -> u64 {
+    crate::env_flag::env_positive(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_ENV)
+        .or(config.maintenance_window_secs)
+        .unwrap_or(0)
+}
+
+/// Resolve the minimum interval between two maintenance turns of one seat
+/// (seconds, #17486) — precedence **env > config > the pass cooldown**.
+#[must_use]
+pub fn resolve_maintenance_min_interval_secs(config: &ScratchReclaimConfig) -> u64 {
+    crate::env_flag::env_positive(SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_ENV)
+        .or(config.maintenance_min_interval_secs)
+        .unwrap_or_else(|| resolve_min_interval_secs(config))
 }
 
 /// Resolve dry-run mode for [`crate::scratch_root_reaper::run_for`].
@@ -651,6 +697,8 @@ mod tests {
             clone_remove_after_hours: Some(48),
             min_interval_secs: Some(60),
             dry_run: None,
+            maintenance_window_secs: None,
+            maintenance_min_interval_secs: None,
         };
         assert!(!resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), 6);

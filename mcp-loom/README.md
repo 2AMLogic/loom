@@ -75,11 +75,12 @@ You can still register per-repo if needed (e.g. Claude Desktop), but set
 | `LOOM_WORKSPACE` | Path to the Loom workspace (bypasses CWD discovery) | CWD-based repo-root discovery; **no** `~/GitHub/loom` fallback |
 | `LOOM_SOCKET_PATH` | Path to daemon socket | `~/.loom/loom-daemon.sock` |
 
-## Available Tools (22 total)
+## Available Tools (25 total)
 
-The MCP server provides 22 tools organized by function. The count is the
+The MCP server provides 25 tools organized by function. The count is the
 server's advertised `tools/list` surface — `daemon_status` was missing from the
-sections below (and so from the total) before #13821 re-counted them.
+sections below (and so from the total) before #13821 re-counted them, and the
+three burst tools joined it with #17560.
 
 ### UI/Engine Control (2 tools)
 
@@ -121,7 +122,24 @@ These tools front the Rust `loom-daemon` (Tier 2) over its Unix-socket IPC and b
 
 | Tool | Description |
 |------|-------------|
-| `daemon_status` | Daemon build, in-flight sweeps, and telemetry-export state (relay any TELEMETRY WARNING to the user, #9950) |
+| `daemon_status` | Daemon build, in-flight sweeps, the fleet burst this host applies (active until its deadline, or baseline, #17560), and telemetry-export state (relay any TELEMETRY WARNING to the user, #9950) |
+
+### Fleet Burst (3 tools)
+
+The captain's switch (`loom-daemon burst`, #17557) for an attended session (#17560).
+Each tool is one `Request::Burst` round trip: the daemon runs the verb on its own
+workspace through the code the CLI runs, over the captain's own ledger, so a burst
+started here is the one `loom-daemon burst status` shows from a shell — same
+interval, same absolute deadline — and a refusal (over the store's maximum, no
+`burst` definition, a host that is not the captain) is the CLI's own wording with
+its exit code. A crew daemon cannot start one; `daemon_status` shows the burst a
+crew host applies.
+
+| Tool | Description |
+|------|-------------|
+| `burst_on` | Start a burst, or extend the running one to `hours` from now within the store's maximum (refused otherwise; the deadline stands) |
+| `burst_off` | End the running burst now; with none running, changes nothing |
+| `burst_status` | Whether a burst is running, since when, its absolute deadline, who started it and why (`json: true` for the `--json` form) |
 
 ### Durable Watches (3 tools)
 

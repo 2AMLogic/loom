@@ -88,8 +88,10 @@ impl PostMergeBookkeepingArgs {
                 print_records(&records);
                 Ok(())
             }
-            // Unreachable today: only the observation replay (which sets
-            // `merged_at`) can defer, and it does not go through this CLI.
+            // A close the fleet write budget deferred (#17578): nothing was
+            // sent. Advisory here like every pass: the record names the
+            // manual remedy, and where a daemon runs, its merge observation
+            // replays the close on a later tick.
             Outcome::Defer(records) => {
                 print_records(&records);
                 Ok(())

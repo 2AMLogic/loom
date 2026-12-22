@@ -1093,6 +1093,12 @@ pub enum Commands {
     /// Args live in `super::fleet_dispatch_cmd`.
     FleetDispatch(super::fleet_dispatch_cmd::FleetDispatchArgs),
 
+    /// Captain-managed burst (#17557): `on` starts or extends a time-boxed
+    /// fleet config overlay, `off` ends it, `status` reports it. Run on the
+    /// fleet captain; the store only defines the burst. Args live in
+    /// `super::burst_cmd`.
+    Burst(super::burst_cmd::BurstArgs),
+
     /// Read the resolved effective config (#12591): `get <key>` prints the
     /// value and the tier it came from. Args live in `super::config_get`.
     Config(super::config_get::ConfigArgs),
@@ -1867,22 +1873,13 @@ pub enum TokensAction {
         model: Option<String>,
 
         /// Spawning role name. Narrows guarded Codex roles to hook-ready seats.
-        /// For Claude this is the second half of the prompt-cache affinity
-        /// key (issue #8146). Read from the `LOOM_ROLE` env var (already in
-        /// every spawner's environment, no shell-side passing needed) rather
-        /// than requiring `--role` on the command line, so an older daemon
-        /// binary that predates this field simply never reads it — no
-        /// capability probe required on the caller's side. When affinity is
-        /// configured (`tokens.cacheAffinity.enabled`, off by default),
-        /// selection *prefers* the account that most recently ran this same
-        /// `(workspace, role)`, provided that account is still spawnable
-        /// under every existing exclusion rule, the record is inside the
-        /// TTL, and its 5h utilization is under the quota guard. Omitted —
-        /// or with affinity unconfigured — selection is unchanged.
-        /// `claude-wrapper.sh`'s post-failure rotation paths deliberately
-        /// run this subcommand under `env -u LOOM_ROLE`, so a retry after a
-        /// concurrent-session limit is never steered back onto the account
-        /// that just failed.
+        /// Read from the `LOOM_ROLE` env var (already in every spawner's
+        /// environment, no shell-side passing needed) rather than requiring
+        /// `--role` on the command line, so an older daemon binary that
+        /// predates this field simply never reads it — no capability probe
+        /// required on the caller's side. For Claude it selects exactly as
+        /// before: the prompt-cache account affinity it once keyed
+        /// (`tokens.cacheAffinity`, issue #8146) was removed by #17518.
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
 
@@ -2374,6 +2371,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
+        Commands::Burst(args) => super::burst_cmd::dispatch(args),
         Commands::Config(args) => super::config_get::dispatch(args),
         Commands::Stats {
             command,

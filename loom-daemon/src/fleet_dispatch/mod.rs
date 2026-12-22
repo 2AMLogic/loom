@@ -14,6 +14,19 @@
 //! - [`fallback`]: the worker's fail-open hysteresis, pure (#12450).
 //! - [`filing_slot`]: the captain's fleet-wide issue-filing slot, pure
 //!   (#13918); [`filing`]: the worker's side of it.
+//! - [`write_hold`]: the captain's fleet-wide hold on content-creating
+//!   writes after a GitHub content-creation block, pure (#17575): the
+//!   first host refused reports it, every host's claim waits until it
+//!   lifts, and one probe write ends it.
+//! - [`write_budget`]: the captain's content-creation budget per writer
+//!   identity, pure on an injected monotonic clock (#17578): the token
+//!   bucket that bounds the fleet's content writes at the store's rate —
+//!   sized above the measured ordinary demand, or off (#17602) — proposals
+//!   waiting before verdicts.
+//! - [`write_gate`]: the one gate a content-creating permit passes: the
+//!   hold, then the budget (#17578).
+//! - [`write_permit`]: the worker's side of it: a direct content-creating
+//!   write asks the captain for its permit.
 //! - [`key_marks`]: the captain's exchange of scoped API-key observations,
 //!   pure on an injected wall clock (#16596): where a host publishes a
 //!   shared key's exhaustion or rate limit and its recovery, and where the
@@ -50,6 +63,10 @@ pub mod telemetry;
 pub(crate) mod test_server;
 pub mod tokens_refresh;
 pub mod worker;
+pub mod write_budget;
+pub mod write_gate;
+pub mod write_hold;
+pub mod write_permit;
 
 /// A fresh server epoch: changes on every start, so a worker can tell its
 /// table entries were rebuilt.

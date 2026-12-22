@@ -295,7 +295,9 @@ pub struct SeatAttempt<'a> {
     /// The completion line's per-seat class: `reclaimed` (the in-container
     /// verb ran to a usable report, whether or not it freed anything), a
     /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
-    /// `skip(not-idle)`), or `error`. Never the skip's free-text reason.
+    /// `skip(not-idle)`, `skip(recent)`), `abandoned` (a job admission's
+    /// maintenance turn ended at its window, #17486), or `error`. Never the
+    /// skip's free-text reason.
     pub outcome: &'a str,
     /// For an `error` outcome, the step that failed the seat as a fixed
     /// token (`containment`, `container-identity`, …; #17485): the bounded
@@ -326,7 +328,19 @@ pub struct SeatAttempt<'a> {
     /// running at all; a walk where any seat ran, or whose skips were all
     /// benign, emits `ok` spans.
     pub walk_unreachable: Option<(usize, usize)>,
+    /// What took the attempt ([`SEAT_TRIGGER_WALK`] or
+    /// [`SEAT_TRIGGER_ADMISSION`], #17486): a periodic walk's seat span, or
+    /// the maintenance turn a job admission gave its seat before beginning
+    /// the job.
+    pub trigger: &'a str,
 }
+
+/// `loom.seat_reclaim.trigger` of a seat span the periodic walk exports.
+pub const SEAT_TRIGGER_WALK: &str = "walk";
+
+/// `loom.seat_reclaim.trigger` of a seat span a job admission's maintenance
+/// turn exports (#17486).
+pub const SEAT_TRIGGER_ADMISSION: &str = "admission";
 
 /// The span for one seat attempt `s` on `host`, at `at`: an instant, its own
 /// root, keyed like every derived ID on the facts that name it.
@@ -343,6 +357,7 @@ pub fn seat_reclaim_span(s: &SeatAttempt<'_>, host: &str, at: DateTime<Utc>) -> 
     attributes.insert("loom.seat_reclaim.seat".into(), s.account.to_string());
     attributes.insert("loom.seat_reclaim.host".into(), host.to_string());
     attributes.insert("loom.seat_reclaim.outcome".into(), s.outcome.to_string());
+    attributes.insert("loom.seat_reclaim.trigger".into(), s.trigger.to_string());
     // #17485: the reason an `error` seat carries, in every walk — only a
     // walk that reached no seat says so in its status, so a seat that failed
     // beside one that ran used to be `error` with nothing else.
@@ -731,6 +746,7 @@ mod tests {
             clones_removed: 4,
             elapsed: std::time::Duration::from_millis(1400),
             walk_unreachable: None,
+            trigger: SEAT_TRIGGER_WALK,
         }
     }
 
@@ -948,6 +964,26 @@ mod tests {
         assert_ne!(
             captured.spans[0].context.trace_id, captured.spans[1].context.trace_id,
             "and still one trace per seat"
+        );
+    }
+
+    /// #17486: every seat span says what took it — a walk, or the maintenance
+    /// turn a job admission gave its seat — and the trigger is kept when the
+    /// span is bounded, as the walk's own outcome is.
+    #[test]
+    fn a_seat_span_says_what_took_it() {
+        let walk = seat_reclaim_span(&attempt("agent-1", "reclaimed"), "h", at());
+        assert_eq!(walk.attributes["loom.seat_reclaim.trigger"], SEAT_TRIGGER_WALK);
+
+        let s = SeatAttempt {
+            trigger: SEAT_TRIGGER_ADMISSION,
+            ..attempt("agent-1", "abandoned")
+        };
+        let turn = seat_reclaim_span(&s, "h", at()).bounded();
+        assert_eq!(turn.attributes["loom.seat_reclaim.trigger"], SEAT_TRIGGER_ADMISSION);
+        assert_eq!(turn.attributes["loom.seat_reclaim.outcome"], "abandoned");
+        assert!(
+            crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&"loom.seat_reclaim.trigger")
         );
     }
 }

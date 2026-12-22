@@ -29,6 +29,7 @@
 
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::types::{QueueDisposition, WorkFinderTickSummary};
+use crate::work_finder::TickReport;
 
 fn int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -43,32 +44,61 @@ pub const LANDED_EVIDENCE: [&str; 3] =
 pub const UNKNOWN_EVIDENCE: &str = "unknown";
 
 /// The tick's queue gauges: one `loom.queue.issues{state,reason}` point per
-/// entry of [`QueueDisposition::ALL`], plus `loom.queue.listing_failed_repos`,
-/// `loom.queue.listing_incomplete_repos` and one
-/// `loom.queue.already_landed{reason}` point per evidence (#11858).
+/// entry of [`QueueDisposition::ALL`], a zero for `undrawn`, and the
+/// listing, landed-evidence and shard gauges.
 #[must_use]
 pub fn queue_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
+    let rows = summary
+        .queue
+        .iter()
+        .map(|row| (Some(row.disposition), row.detail.as_deref()));
+    let mut points = batch_points(
+        rows,
+        summary.seen,
+        summary.listing_failed.len(),
+        summary.listing_incomplete.len(),
+    );
+    points.extend(host_shard_point(summary));
+    points
+}
+
+fn batch_points<'a>(
+    rows: impl Iterator<Item = (Option<QueueDisposition>, Option<&'a str>)> + Clone,
+    seen: usize,
+    failed: usize,
+    incomplete: usize,
+) -> Vec<MetricPoint> {
     let mut points: Vec<MetricPoint> = QueueDisposition::ALL
         .iter()
         .map(|d| {
-            let count = summary.queue.iter().filter(|r| r.disposition == *d).count();
+            let count = rows
+                .clone()
+                .filter(|(disposition, _)| *disposition == Some(*d))
+                .count();
             MetricPoint::int(MetricName::QueueIssues, int(count))
                 .label("state", d.state())
                 .label("reason", d.as_str())
         })
         .collect();
-    points.push(MetricPoint::int(
-        MetricName::QueueListingFailedRepos,
-        int(summary.listing_failed.len()),
-    ));
+    // Completion clears the undrawn series from an earlier listed snapshot.
+    let undrawn = rows
+        .clone()
+        .filter(|(disposition, _)| disposition.is_none())
+        .count();
+    points.push(
+        MetricPoint::int(MetricName::QueueIssues, int(undrawn))
+            .label("state", "ready")
+            .label("reason", "undrawn"),
+    );
+    points.push(MetricPoint::int(MetricName::QueueListingFailedRepos, int(failed)));
     // #11139: a partial listing is not a whole one either.
-    points.push(MetricPoint::int(
-        MetricName::QueueListingIncompleteRepos,
-        int(summary.listing_incomplete.len()),
-    ));
-    points.push(MetricPoint::int(MetricName::QueueSeen, int(summary.seen)));
-    points.extend(already_landed_points(summary));
-    points.extend(host_shard_point(summary));
+    points.push(MetricPoint::int(MetricName::QueueListingIncompleteRepos, int(incomplete)));
+    points.push(MetricPoint::int(MetricName::QueueSeen, int(seen)));
+    // Fleet's host detail reads DispatchCandidates for its "issues listed"
+    // count. Publish it in the same envelope as the queue it describes,
+    // including the pre-draw snapshot.
+    points.push(MetricPoint::int(MetricName::DispatchCandidates, int(seen)));
+    points.extend(already_landed_points(rows));
     points
 }
 
@@ -89,7 +119,9 @@ fn host_shard_point(summary: &WorkFinderTickSummary) -> Option<MetricPoint> {
 
 /// One `loom.queue.already_landed{reason}` point per evidence, zeros
 /// included (#11858).
-fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
+fn already_landed_points<'a>(
+    rows: impl Iterator<Item = (Option<QueueDisposition>, Option<&'a str>)> + Clone,
+) -> impl Iterator<Item = MetricPoint> {
     let evidence = |detail: Option<&str>| {
         detail
             .and_then(|d| LANDED_EVIDENCE.iter().find(|e| **e == d))
@@ -99,22 +131,31 @@ fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
     LANDED_EVIDENCE
         .iter()
         .chain(std::iter::once(&UNKNOWN_EVIDENCE))
-        .map(|reason| {
-            let count = summary
-                .queue
-                .iter()
-                .filter(|r| r.disposition == QueueDisposition::AlreadyLanded)
-                .filter(|r| evidence(r.detail.as_deref()) == *reason)
+        .map(move |reason| {
+            let count = rows
+                .clone()
+                .filter(|(disposition, detail)| {
+                    *disposition == Some(QueueDisposition::AlreadyLanded)
+                        && evidence(*detail) == *reason
+                })
                 .count();
             MetricPoint::int(MetricName::QueueAlreadyLanded, int(count)).label("reason", *reason)
         })
-        .collect()
 }
 
-/// Export one tick's queue gauges. Returns immediately when no ops sink is
-/// registered (observability off, or no OTLP exporter).
+/// Export one tick's queue gauges through the process-wide metric seam, so a
+/// test capture records them like every other ops signal. Returns immediately
+/// when no ops sink is registered (observability off, or no OTLP exporter).
 pub fn record_queue(summary: &WorkFinderTickSummary) {
-    if let Some(sink) = super::global_ops_sink() {
-        sink.emit_metrics(queue_points(summary));
-    }
+    super::emit_metrics_at(|| queue_points(summary), summary.at);
+}
+
+/// Counts at the listing seam, including rows still waiting for their first draw.
+#[must_use]
+pub fn listed_points(report: &TickReport) -> Vec<MetricPoint> {
+    let rows = report
+        .queue
+        .iter()
+        .map(|row| (row.disposition, row.detail.as_deref()));
+    batch_points(rows, report.seen, report.listing_failed.len(), report.listing_incomplete.len())
 }

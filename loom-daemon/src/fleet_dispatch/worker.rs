@@ -29,14 +29,22 @@
 //!   `loom.dispatch.step` span (`loom.assignment.id`); a refusal further on
 //!   (a pre-check, a forge `claim_lost`) sends [`refuse`] with that refusal's
 //!   token, and the step's end sends [`release`] with its outcome class.
-//! - **refusal** (`held`, `not_eligible`, `cap`, `cooldown`, `unchanged`):
-//!   the step is refused with no forge call at all, a pass for the tick.
+//! - **refusal** (`held`, `not_eligible`, `cap`, `cooldown`, `unchanged`,
+//!   `write_held`): the step is refused with no forge call at all, a pass
+//!   for the tick.
 //! - **`grace`** (the server just started): this one claim takes today's
 //!   path, and it does not count toward fallback.
 //! - **no answer** (unreachable, a timeout, a non-2xx, a malformed body):
 //!   this one claim takes today's path, and the failure counts toward
 //!   fallback ([`fallback`]). A `403` (this host's tailnet node is not
 //!   mapped to its `host_id`) is such a failure, logged at ERROR.
+//!
+//! A **content-creation block** (#17575): when the forge pre-claim's lease
+//! comment is refused because GitHub blocked content creation, the step is
+//! refused `content_creation_blocked` and its [`refuse`] tells the captain,
+//! which holds every host's claim (`write_held`) until the block lifts and
+//! one probe write lands; this host leaves the draw for the rest of the tick
+//! either way.
 //!
 //! A step compared by input (#16722) sends its kind and the fingerprint its
 //! draw computed with the claim, the grant keeps them, and [`release`] sends
@@ -47,6 +55,15 @@
 //! and only the claim lets the captain compare.
 //!
 //! [`release_carries_inputs`]: crate::step_dispatch::input_fingerprint::release_carries_inputs
+//!
+//! # Burst
+//!
+//! Every answer that carries one — the heartbeat, a claim, a work request —
+//! says whether a burst is running on the captain (#17558), and the worker's
+//! overlay follows the latest ([`overlay::apply_answer`]): so a burst reaches a
+//! host by its next answer, with or without a claim for any target. A call
+//! that gets no answer sets the overlay aside at once ([`overlay::contact_failed_at`]);
+//! the dispatch fallback below is untouched by either.
 //!
 //! # Work requests
 //!
@@ -95,6 +112,7 @@ use super::proto::{
     ReleaseRequest,
 };
 use super::table::Inputs;
+use crate::fleet_burst::overlay;
 use crate::step_role::StepRole;
 
 /// The flag.
@@ -132,7 +150,7 @@ fn live_stale_after() -> Duration {
 /// The dispatch paths ask [`host_endpoint`], which reads the host's tier.
 #[must_use]
 pub fn endpoint(root: &Path) -> Option<String> {
-    let effective = crate::config_resolver::resolve_effective_config(root);
+    let effective = crate::config_resolver::resolve_without_burst(root);
     endpoint_in(&effective)
 }
 
@@ -160,6 +178,13 @@ pub fn set_host_root(root: &Path) {
     state().host_root = Some(root.to_path_buf());
 }
 
+fn dispatch_root(root: &Path) -> PathBuf {
+    state()
+        .host_root
+        .clone()
+        .unwrap_or_else(|| root.to_path_buf())
+}
+
 /// The server URL when this host is in fleet mode: [`endpoint`] of the
 /// daemon workspace ([`set_host_root`]), or of `root` before one is named.
 /// Read fresh on every call, so a flag flipped in the host tier takes effect
@@ -168,9 +193,9 @@ pub fn set_host_root(root: &Path) {
 /// where it was set shows in its log.
 #[must_use]
 pub fn host_endpoint(root: &Path) -> Option<String> {
-    let host_root = state().host_root.clone();
-    let source = host_root.as_deref().unwrap_or(root);
-    let url = endpoint(source);
+    let source = dispatch_root(root);
+    let url = endpoint(&source);
+    overlay::observe_endpoint(&source, url.as_deref());
     let mut s = state();
     if s.announced != url {
         match &url {
@@ -252,6 +277,12 @@ pub fn refusal_token(reason: RefusalReason) -> &'static str {
         // #16722: the item's inputs equal those of the last no-progress run
         // of its kind; no session launches.
         RefusalReason::Unchanged => "skipped_unchanged",
+        // #17575: the fleet-wide hold on content-creating writes stands; no
+        // forge call ran.
+        RefusalReason::WriteHeld => "captain_write_held",
+        // #17578: the writer identity's content-creation budget has no
+        // permit for the lease comment; no forge call ran.
+        RefusalReason::WriteQueued => "captain_write_queued",
         RefusalReason::Other => "captain_refused",
     }
 }
@@ -422,23 +453,31 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>) ->
             return Ask::Granted(grant);
         }
         grant.inputs = inputs.cloned().map(Box::new);
-        return match ask(url, request, role, inputs) {
+        return match ask(root, url, request, role, inputs) {
             Ask::FailOpen | Ask::Off => Ask::Granted(grant),
             answered => answered,
         };
     }
-    ask(url, request, role, inputs)
+    ask(root, url, request, role, inputs)
 }
 
 /// Post `request` to the captain at `url` and read its answer (module docs).
-fn ask(url: String, request: ClaimRequest, role: StepRole, inputs: Option<&Inputs>) -> Ask {
+/// `root` is the workspace the claim is for: the answer's burst state applies
+/// to it (#17558).
+fn ask(
+    root: &Path,
+    url: String,
+    request: ClaimRequest,
+    role: StepRole,
+    inputs: Option<&Inputs>,
+) -> Ask {
     let item = request.item;
     let started = Instant::now();
     let answer = client::post_blocking::<_, ClaimResponse>(&url, proto::CLAIM_PATH, &request)
         .and_then(|r| {
-            decide(&r)
-                .map(|d| (r.server_epoch.clone(), d))
-                .ok_or_else(|| CallError::Malformed("a grant with no assignment_id".into()))
+            let decision = decide(&r)
+                .ok_or_else(|| CallError::Malformed("a grant with no assignment_id".into()))?;
+            Ok((r.server_epoch.clone(), r.burst, decision))
         });
     let mut facts = CallFacts {
         endpoint: proto::CLAIM_PATH,
@@ -449,57 +488,66 @@ fn ask(url: String, request: ClaimRequest, role: StepRole, inputs: Option<&Input
         ..CallFacts::default()
     };
     let ask = match answer {
-        Ok((epoch, Decision::Granted(assignment_id, lineage))) => {
-            observe(true, None);
-            facts.status = Some(200);
-            facts.result = client::RESULT_GRANTED;
-            facts.server_epoch = Some(epoch);
-            facts.assignment_id = Some(assignment_id.clone());
-            Ask::Granted(Grant {
-                assignment_id,
-                url,
-                repo: request.repo,
-                item: request.item,
-                step: request.step,
-                lineage,
-                inputs: inputs.cloned().map(Box::new),
-            })
-        }
-        Ok((epoch, Decision::Refused(reason, refusal))) => {
-            // `grace` is expected after every captain roll: it neither
-            // counts as a failure nor resets one (spec §9.1).
-            if reason != RefusalReason::Grace {
-                observe(true, None);
-            }
-            facts.status = Some(200);
-            facts.result = client::RESULT_REFUSED;
-            facts.reason = Some(reason.as_str().to_string());
-            facts.server_epoch = Some(epoch);
-            facts.held_by.clone_from(&refusal.held_by);
-            facts.retry_after_s = refusal.retry_after_s;
-            facts.hold = matches!(reason, RefusalReason::Cooldown | RefusalReason::Unchanged);
-            if reason == RefusalReason::NotEligible {
-                if let Some(until) = refusal
-                    .retry_after_s
-                    .filter(|secs| *secs > 0)
-                    .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)))
-                {
-                    let mut state = state();
-                    let hold = state
-                        .local_role_holds
-                        .entry(role.role_name())
-                        .or_insert(until);
-                    *hold = (*hold).max(until);
+        Ok((epoch, burst, decision)) => {
+            // #17558: a grant, a refusal and `grace` are all answers.
+            overlay::apply_answer(&dispatch_root(root), &url, burst);
+            match decision {
+                Decision::Granted(assignment_id, lineage) => {
+                    observe(true, None);
+                    facts.status = Some(200);
+                    facts.result = client::RESULT_GRANTED;
+                    facts.server_epoch = Some(epoch);
+                    facts.assignment_id = Some(assignment_id.clone());
+                    Ask::Granted(Grant {
+                        assignment_id,
+                        url,
+                        repo: request.repo,
+                        item: request.item,
+                        step: request.step,
+                        lineage,
+                        inputs: inputs.cloned().map(Box::new),
+                    })
                 }
-            }
-            if reason == RefusalReason::Grace {
-                Ask::FailOpen
-            } else {
-                Ask::Refused(reason, refusal)
+                Decision::Refused(reason, refusal) => {
+                    // `grace` is expected after every captain roll: it neither
+                    // counts as a failure nor resets one (spec §9.1).
+                    if reason != RefusalReason::Grace {
+                        observe(true, None);
+                    }
+                    facts.status = Some(200);
+                    facts.result = client::RESULT_REFUSED;
+                    facts.reason = Some(reason.as_str().to_string());
+                    facts.server_epoch = Some(epoch);
+                    facts.held_by.clone_from(&refusal.held_by);
+                    facts.retry_after_s = refusal.retry_after_s;
+                    facts.hold =
+                        matches!(reason, RefusalReason::Cooldown | RefusalReason::Unchanged);
+                    if reason == RefusalReason::NotEligible {
+                        if let Some(until) = refusal
+                            .retry_after_s
+                            .filter(|secs| *secs > 0)
+                            .and_then(|secs| Instant::now().checked_add(Duration::from_secs(secs)))
+                        {
+                            let mut state = state();
+                            let hold = state
+                                .local_role_holds
+                                .entry(role.role_name())
+                                .or_insert(until);
+                            *hold = (*hold).max(until);
+                        }
+                    }
+                    if reason == RefusalReason::Grace {
+                        Ask::FailOpen
+                    } else {
+                        Ask::Refused(reason, refusal)
+                    }
+                }
             }
         }
         Err(e) => {
             observe(false, Some(&e));
+            // #17558: no answer confirms nothing.
+            overlay::contact_failed_at(&dispatch_root(root), &url);
             facts.status = e.status();
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());
@@ -521,16 +569,18 @@ where
     Req: serde::Serialize + Send + Sync + 'static,
     Resp: serde::de::DeserializeOwned + Send + 'static + Epoch,
 {
-    send_detached_then::<Req, Resp>(url, path, body, facts, |_| {});
+    send_detached_then::<Req, Resp>(url, path, body, facts, |_| {}, |_| {});
 }
 
-/// [`send_detached`], also handing a good answer to `on_ok`.
+/// [`send_detached`], also handing a good answer to `on_ok` and a failure
+/// to `on_err`.
 fn send_detached_then<Req, Resp>(
     url: &str,
     path: &str,
     body: Req,
     facts: CallFacts,
     on_ok: impl FnOnce(Resp) + Send + 'static,
+    on_err: impl FnOnce(&CallError) + Send + 'static,
 ) where
     Req: serde::Serialize + Send + Sync + 'static,
     Resp: serde::de::DeserializeOwned + Send + 'static + Epoch,
@@ -547,6 +597,7 @@ fn send_detached_then<Req, Resp>(
             }
             Err(e) => {
                 observe(false, Some(&e));
+                on_err(&e);
                 facts.status = e.status();
                 facts.result = client::RESULT_ERROR;
                 facts.reason = Some(e.token().to_string());
@@ -576,10 +627,19 @@ impl Epoch for HeartbeatResponse {
 /// The granted step was refused before it ran (a pre-check, or the forge
 /// claim: `reason` is that refusal's token, `claim_lost` included).
 pub fn refuse(grant: &Grant, reason: &str) {
+    refuse_with_retry(grant, reason, None);
+}
+
+/// [`refuse`], carrying `retry_after_s` beside the token: a
+/// `content_creation_blocked` refusal's `Retry-After` (#17575), which the
+/// captain's hold lasts when GitHub named one. Every other refusal sends
+/// none.
+pub fn refuse_with_retry(grant: &Grant, reason: &str, retry_after_s: Option<u64>) {
     let body = RefuseRequest {
         host_id: host_id(),
         assignment_id: grant.assignment_id.clone(),
         reason: reason.to_string(),
+        retry_after_s,
     };
     let facts = CallFacts {
         endpoint: proto::REFUSE_PATH,
@@ -818,6 +878,7 @@ fn send_release(grant: &Grant, outcome: &str, inputs: Option<Inputs>, root: Opti
                 state().park_orders.entry(root).or_default().push(item);
             }
         },
+        |_| {},
     );
 }
 
@@ -959,12 +1020,19 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
             endpoint: proto::HEARTBEAT_PATH,
             ..CallFacts::default()
         };
+        // #17558: the heartbeat is how a burst reaches an idle host. Its
+        // answer says whether one is running; no answer says the captain
+        // cannot confirm one.
+        let burst_root = probe_root.clone();
+        let failed_root = burst_root.clone();
+        let (burst_url, failed_url) = (url.clone(), url.clone());
         send_detached_then::<_, HeartbeatResponse>(
             &url,
             proto::HEARTBEAT_PATH,
             request,
             facts,
             move |resp| {
+                overlay::apply_answer(&burst_root, &burst_url, resp.burst.clone());
                 if resp.token_probe.is_none()
                     && resp.codex_holds.is_none()
                     && resp.codex_releases.is_none()
@@ -1003,6 +1071,10 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
                         }
                     }
                 });
+            },
+            move |e| {
+                log::debug!("fleet_dispatch: heartbeat got no answer ({e})");
+                overlay::contact_failed_at(&failed_root, &failed_url);
             },
         );
     }
@@ -1130,6 +1202,8 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
     let outcome = match answer {
         Ok(resp) => {
             observe(true, None);
+            // #17558: the answer says whether a burst is running.
+            overlay::apply_answer(&dispatch_root(root), &url, resp.burst.clone());
             let candidates = candidates_of(&url, &resp);
             let epoch_changed = {
                 let mut s = state();
@@ -1162,6 +1236,7 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         }
         Err(e) => {
             observe(false, Some(&e));
+            overlay::contact_failed_at(&dispatch_root(root), &url);
             facts.status = e.status();
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());

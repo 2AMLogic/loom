@@ -275,6 +275,79 @@ fn a_vanished_step_is_released_and_a_refuse_names_its_reason() {
     assert!(state().assignments.is_empty());
 }
 
+/// #17575: a content-creation block rides `/v1/refuse` as its own token with
+/// the refusal's `Retry-After`, and the captain's `write_held` answer comes
+/// back as the closed `captain_write_held` token with the hold's seconds.
+#[test]
+#[serial]
+fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    refuse_with_retry(&grant, crate::writer_limit::CONTENT_BLOCK_OUTCOME, Some(120));
+    let refused = server.wait_for(proto::REFUSE_PATH, 1);
+    assert_eq!(refused[0]["reason"], "content_creation_blocked");
+    assert_eq!(refused[0]["retry_after_s"], 120);
+    // Any other refusal carries no retry.
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    refuse_with_retry(&grant, proto::REFUSE_CLAIM_LOST, None);
+    let refused = server.wait_for(proto::REFUSE_PATH, 2);
+    assert_eq!(refused[1]["reason"], "claim_lost");
+    assert!(refused[1].get("retry_after_s").is_none());
+
+    assert_eq!(refusal_token(RefusalReason::WriteHeld), "captain_write_held");
+    // #17578: the budget's refusal reads back the same way.
+    assert_eq!(refusal_token(RefusalReason::WriteQueued), "captain_write_queued");
+    reset_for_test();
+    let queued = TestServer::start(|path, _| {
+        assert_eq!(path, proto::CLAIM_PATH);
+        (
+            200,
+            json!({"server_epoch": "e1", "granted": false, "reason": "write_queued",
+                   "retry_after_s": 15}),
+        )
+    });
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &queued.url(), true);
+    assert_eq!(
+        claim(dir.path(), 7, StepRole::Judge, None),
+        Ask::Refused(
+            RefusalReason::WriteQueued,
+            crate::fleet_dispatch::worker::Refusal {
+                held_by: None,
+                retry_after_s: Some(15),
+            }
+        )
+    );
+    reset_for_test();
+    let holding = TestServer::start(|path, _| {
+        assert_eq!(path, proto::CLAIM_PATH);
+        (
+            200,
+            json!({"server_epoch": "e1", "granted": false, "reason": "write_held",
+                   "retry_after_s": 45}),
+        )
+    });
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &holding.url(), true);
+    assert_eq!(
+        claim(dir.path(), 7, StepRole::Judge, None),
+        Ask::Refused(
+            RefusalReason::WriteHeld,
+            crate::fleet_dispatch::worker::Refusal {
+                held_by: None,
+                retry_after_s: Some(45),
+            }
+        )
+    );
+}
+
 /// `by` before now (machine uptime is far longer than `by`).
 fn ago(by: Duration) -> Instant {
     Instant::now()
@@ -1344,4 +1417,223 @@ fn release_inputs_follow_the_champion_gate() {
         release_inputs(Some(&held), "broker_unavailable", Some("broker_unavailable"), None),
         None
     );
+}
+
+// ===== the burst (#17558) =====
+
+/// The overlay the captain publishes in these tests: a stronger model mix.
+fn strong() -> Value {
+    json!({"autonomous": {"modelFallback": {"enabled": true}}})
+}
+
+/// Wait up to two seconds for `done` (a detached call's callback).
+fn settles(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for the worker");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn in_force(root: &Path) -> Option<crate::fleet_burst::overlay::BurstState> {
+    crate::fleet_burst::overlay::current_for(root).map(|state| state.as_ref().clone())
+}
+
+/// A captain whose heartbeat answers carry the burst the test sets.
+fn bursting() -> (TestServer, std::sync::Arc<std::sync::Mutex<Option<Value>>>) {
+    let burst: std::sync::Arc<std::sync::Mutex<Option<Value>>> = Default::default();
+    let shared = burst.clone();
+    let server = TestServer::start(move |path, _| match path {
+        proto::HEARTBEAT_PATH => {
+            let mut answer = json!({"server_epoch":"e1","grace":false});
+            let burst = shared.lock().unwrap().clone();
+            if let Some(burst) = burst {
+                answer["burst"] = burst;
+            }
+            (200, answer)
+        }
+        _ => (200, json!({"server_epoch":"e1","grace":false,"reason":"held"})),
+    });
+    (server, burst)
+}
+
+/// #17558: an idle worker — no claim for any target — has the captain's
+/// burst in force by its next heartbeat, and a manual stop reaches it by the
+/// next one.
+#[test]
+#[serial]
+fn a_heartbeat_answer_puts_the_captains_burst_in_force_and_one_without_it_ends_it() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let _scope = crate::fleet_burst::overlay::TestScope::new(root);
+    let (server, burst) = bursting();
+    enable(root, &server.url(), true);
+    note_capacity(5, &roles_ok(&BTreeSet::new()));
+
+    on_reaper_tick(root, &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 1);
+    settles(|| server.requests().len() == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(in_force(root), None, "an older captain's answer, or none running, is no burst");
+
+    *burst.lock().unwrap() = Some(json!({
+        "interval": "20261221T090000Z-1",
+        "until": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        "overlay": strong()
+    }));
+    state().last_heartbeat = None;
+    on_reaper_tick(root, &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 2);
+    settles(|| in_force(root).is_some());
+    let heard = in_force(root).unwrap();
+    assert_eq!(heard.interval, "20261221T090000Z-1");
+    assert_eq!(heard.overlay, strong());
+    assert!(
+        crate::config_resolver::get_path(
+            &crate::config_resolver::resolve_effective_config(root),
+            "autonomous.modelFallback.enabled"
+        ) == Some(&json!(true)),
+        "new work resolves under the overlay"
+    );
+
+    // The captain ends it: the next answer carries none, and the worker is
+    // back to baseline with no restart.
+    *burst.lock().unwrap() = None;
+    state().last_heartbeat = None;
+    on_reaper_tick(root, &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 3);
+    settles(|| in_force(root).is_none());
+    assert!(
+        crate::config_resolver::get_path(
+            &crate::config_resolver::resolve_effective_config(root),
+            "autonomous.modelFallback.enabled"
+        )
+        .is_none(),
+        "baseline again"
+    );
+}
+
+/// A claim's answer carries the burst too; a call that gets no answer sets it
+/// aside at once, and the dispatch fallback is unchanged by either.
+#[test]
+#[serial]
+fn a_claim_answer_carries_the_burst_and_a_failed_contact_sets_it_aside() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let _scope = crate::fleet_burst::overlay::TestScope::new(root);
+
+    let older = granting();
+    enable(root, &older.url(), true);
+    assert!(matches!(claim(root, 7, StepRole::Judge, None), Ask::Granted(_)));
+    assert_eq!(in_force(root), None, "a captain from before #17558 carries none");
+
+    let captain = TestServer::start(move |path, _| {
+        let mut answer = match path {
+            proto::CLAIM_PATH => {
+                json!({"server_epoch":"e1","granted":true,"assignment_id":"a-1","ttl_s":1200})
+            }
+            proto::NEXT_PATH => json!({"server_epoch":"e1","assignments":[]}),
+            _ => json!({"server_epoch":"e1"}),
+        };
+        answer["burst"] = json!({
+            "interval": "20261221T090000Z-1",
+            "until": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "overlay": strong()
+        });
+        (200, answer)
+    });
+    enable(root, &captain.url(), true);
+    let Ask::Granted(grant) = claim(root, 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    assert_eq!(in_force(root).as_ref().map(|s| s.overlay.clone()), Some(strong()));
+    assert_eq!(
+        request_next(root, 2, &["builder".to_string()]),
+        NextOutcome::Answered {
+            candidates: vec![],
+            epoch_changed: false,
+            queue_age_s: None
+        }
+    );
+    assert!(in_force(root).is_some(), "a work request's answer confirms it");
+
+    // No answer: baseline at once, whatever the hysteresis makes of it.
+    enable(root, &TestServer::dead_url(), true);
+    assert_eq!(claim(root, 7, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(in_force(root), None, "a missed response never keeps it active");
+    assert_eq!(mode(), Mode::Normal, "the dispatch fallback is not this module's");
+    drop(grant);
+}
+
+/// A host with fleet dispatch off never hears from the captain, so it never
+/// applies a burst.
+#[test]
+#[serial]
+fn with_the_flag_off_no_burst_is_heard() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let _scope = crate::fleet_burst::overlay::TestScope::new(root);
+    let (server, burst) = bursting();
+    *burst.lock().unwrap() = Some(json!({
+        "interval": "20261221T090000Z-1",
+        "until": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        "overlay": strong()
+    }));
+    enable(root, &server.url(), false);
+    assert_eq!(claim(root, 7, StepRole::Judge, None), Ask::Off);
+    assert_eq!(request_next(root, 2, &[]), NextOutcome::Off);
+    note_capacity(5, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root, &[]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(server.requests().is_empty());
+    assert_eq!(in_force(root), None);
+}
+
+/// Disabling dispatch in the daemon workspace revokes the overlay even if
+/// nothing makes another request. A late answer from a replaced captain also
+/// cannot reinstall it or clear a newer captain's burst.
+#[test]
+#[serial]
+fn host_dispatch_changes_revoke_a_confirmed_burst() {
+    use crate::config_resolver::resolve_effective_config;
+    use crate::fleet_burst::overlay::BurstState;
+    reset_for_test();
+    let host = tempdir().unwrap();
+    let root = host.path();
+    set_host_root(root);
+    let _scope = overlay::TestScope::new(root);
+    let captain = "http://captain";
+    let other = "http://replacement";
+    let burst = BurstState {
+        interval: "i-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::hours(1),
+        overlay: strong(),
+    };
+    let enabled = || {
+        resolve_effective_config(root).pointer("/autonomous/modelFallback/enabled")
+            == Some(&json!(true))
+    };
+
+    enable_host_tier(root, captain, true);
+    assert!(overlay::apply_answer(root, captain, Some(burst.clone())));
+    assert!(enabled());
+    assert!(enabled(), "warm cache");
+    enable_host_tier(root, captain, false);
+    assert!(!enabled(), "a config read alone must restore the baseline");
+    enable_host_tier(root, captain, true);
+    assert!(!enabled(), "turning dispatch back on needs a fresh confirmation");
+
+    assert!(overlay::apply_answer(root, captain, Some(burst.clone())));
+    enable_host_tier(root, other, true);
+    assert_eq!(host_endpoint(root).as_deref(), Some(other));
+    assert!(!enabled());
+    assert!(!overlay::apply_answer(root, captain, Some(burst.clone())));
+    assert!(overlay::apply_answer(root, other, Some(burst)));
+    assert!(!overlay::contact_failed_at(root, captain));
+    assert!(!overlay::apply_answer(root, captain, None));
+    assert!(enabled(), "the new captain's confirmation stands");
+    reset_for_test();
 }

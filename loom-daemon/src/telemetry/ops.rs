@@ -250,7 +250,6 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.tokens.cache_write_1h",
     "loom.tokens.first_turn_cache_read",
     "loom.tokens.first_turn_cache_write",
-    "loom.tokens.cache_affinity_hit",
     "loom.usage.turn_count",
     "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",
@@ -545,6 +544,32 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    // #17557: `loom.burst` spans — one per edge of a captain-managed burst
+    // (`fleet_burst::telemetry::KEYS`): the event (`started` / `extended` /
+    // `stopped` / `expired` / `refused`), the interval id, who asked, through
+    // what and why (the requester's one-line reason, cut to the value
+    // bound), the interval's start and deadline, the deadline an extension
+    // replaced, the requested length in seconds, a refusal's reason token
+    // and, on an expiry, when the captain wrote it down. #17559: the
+    // scheduled occurrence a record decides (`started` / `refused` /
+    // `skipped` from the store's calendar: its scheduled start, RFC 3339
+    // UTC) and, on `skipped`, the rule that kept it from running
+    // (`window_missed` / `burst_active` / `cooldown` / `no_observation` /
+    // `stale_observation` / `missing_reading` / `weekly_reset` /
+    // `utilization`).
+    "loom.burst.event",
+    "loom.burst.interval",
+    "loom.burst.by",
+    "loom.burst.source",
+    "loom.burst.reason",
+    "loom.burst.started_at",
+    "loom.burst.until",
+    "loom.burst.previous_until",
+    "loom.burst.requested_s",
+    "loom.burst.refusal",
+    "loom.burst.recorded_at",
+    "loom.burst.occurrence",
+    "loom.burst.skip",
     // #17217: `loom.seat_reclaim` spans — one per seat a seat-reclaim walk
     // reached or skipped: the seat's account name (never a host path), the
     // host, the outcome (`reclaimed` / `skip(<class>)` / `error`), the
@@ -565,6 +590,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.clones_removed",
     "loom.seat_reclaim.duration_ms",
     "loom.seat_reclaim.error",
+    "loom.seat_reclaim.trigger",
 ];
 
 /// Longest label value kept, in bytes.
@@ -1235,7 +1261,7 @@ impl MetricName {
     pub fn description(self) -> &'static str {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
-            Self::DispatchCandidates => "Ready candidates seen by one work-finder tick.",
+            Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."

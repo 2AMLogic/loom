@@ -495,7 +495,7 @@ fn build_backoff_result_needs_a_deferral_and_yields_to_error() {
 }
 
 #[test]
-fn tick_points_emit_only_nonzero_reasons_plus_gauges() {
+fn tick_points_emit_only_nonzero_reasons_plus_cap() {
     let report = TickReport {
         seen: 6,
         dispatched: 2,
@@ -519,7 +519,9 @@ fn tick_points_emit_only_nonzero_reasons_plus_gauges() {
         .into_iter()
         .collect()
     );
-    assert!(points.contains(&MetricPoint::int(MetricName::DispatchCandidates, 6)));
+    assert!(!points
+        .iter()
+        .any(|p| p.name == MetricName::DispatchCandidates));
     assert!(points.contains(&MetricPoint::int(MetricName::DispatchMaxConcurrent, 4)));
 }
 
@@ -967,6 +969,13 @@ fn queue_summary(
 }
 
 #[test]
+fn disabled_queue_export_skips_point_construction() {
+    super::capture::without_global_sink(|| {
+        super::emit_metrics_at(|| panic!("constructed a sinkless batch"), chrono::Utc::now());
+    });
+}
+
+#[test]
 fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
     use crate::types::QueueDisposition as Qd;
     let mut summary = queue_summary(&[
@@ -979,9 +988,9 @@ fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
     summary.listing_incomplete = vec!["/r3".into(), "/r4".into()];
     summary.seen = 9;
     let points = super::queue::queue_points(&summary);
-    // + listing_failed, listing_incomplete, seen (#13007) and the four
-    // already_landed evidence points (#11858).
-    assert_eq!(points.len(), Qd::ALL.len() + 3 + 4);
+    // + undrawn, listing_failed, listing_incomplete, both seen gauges and the
+    // four already_landed evidence points (#11858).
+    assert_eq!(points.len(), Qd::ALL.len() + 5 + 4);
     let value = |reason: &str| {
         points
             .iter()
@@ -1015,6 +1024,7 @@ fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
         .find(|p| p.name == MetricName::QueueSeen)
         .unwrap();
     assert_eq!(seen.value, MetricValue::Int(9));
+    assert!(points.contains(&MetricPoint::int(MetricName::DispatchCandidates, 9)));
     for point in &points {
         // Every label survives the export policy unchanged: only allowlisted,
         // bounded keys (state, reason), never an issue number or repo.

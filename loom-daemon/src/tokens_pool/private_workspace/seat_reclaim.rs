@@ -42,7 +42,13 @@
 //!   exactly the checked-out SHA — the same evidence the branch path needs,
 //!   asked by PR number, since a merged PR's source branch is often deleted
 //!   and leaves no branch name to ask by. The directory's own name is never
-//!   read.
+//!   read. The checkout's administration directory must also name no
+//!   unpublished work outside `refs/` (#17513): neither a root-level ref
+//!   (`ORIG_HEAD`, a `SAVED_HEAD` made with `update-ref`) nor a reflog entry
+//!   may hold a commit that neither the checkout's own HEAD nor the clone's
+//!   live origin reaches — the operator's ruling keeps an amended or
+//!   reset-away draft while anything still names it — and an entry the pass
+//!   cannot classify or read keeps the checkout too.
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
 //!   stranded detached commit or stash, and unused past
@@ -58,7 +64,9 @@
 //!   (default 720h / 30d) — and that still passes the same cleanliness check
 //!   is removed whole, `.git` and identity record included; the next
 //!   `prepare_target` for that repository clones it again. The primary
-//!   clone is never removed. Each window resolves to `0` = off.
+//!   clone is never removed. Before the object store goes, the pass also
+//!   proves the clone's own root-level refs and reflogs published, by the
+//!   same rule as a worktree's (#17513). Each window resolves to `0` = off.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -141,6 +149,26 @@
 //! remove and this pass's to preserve; see
 //! `defaults/docs/private-session-dispatch.md`.
 //!
+//! # A bounded turn at admission (#17486)
+//!
+//! The pass above only reaches a seat whose lease it can take and whose
+//! container is running and idle, so a seat that is continuously re-admitted
+//! never qualifies — `skip(busy)`, week after week — and its volume grows.
+//! With `scratchReclaim.maintenanceWindowSecs` set (off by default) a job
+//! admission gives such a seat **one bounded turn** instead: after it has
+//! taken the lease and proven the seat idle, and before the job begins, it
+//! drives the same verb under the same windows ([`Maintenance`],
+//! [`admission_turn`]). The verb is handed the share of the window it may
+//! keep starting removals in ([`BUDGET_ENV`]) and reports
+//! [`SeatReclaimOutcome::budget_exhausted`] when it stops there; the exec
+//! itself never outlasts what remains of the window, and no compatibility
+//! probe or retry runs on an admission's time. Whatever the turn did, the
+//! seat is inspected again and must be the same container, running and idle
+//! before the job begins. One record per seat ([`MAINTENANCE_RECORD`]) paces
+//! turns — for admissions and for the walk alike — so back-to-back jobs are
+//! not each delayed. Nothing here reaches a stopped seat: it fails the
+//! running-and-idle proof first, as it always did.
+//!
 //! # Safety
 //!
 //! Liveness is structural, not probed: the verb only ever runs while the
@@ -154,12 +182,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::repository;
+use super::super::docker_cli;
+use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
 use crate::fs_util::git_metadata_absent;
 use crate::generated_artifact::build_tree::{
     discover_build_roots, prove_build_tree, tracks_files_under,
@@ -420,6 +449,13 @@ pub struct SeatReclaimOutcome {
     /// A failure during clone inspection, after worktree decisions are complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_inspection_error: Option<CloneInspectionError>,
+    /// The verb stopped at the budget an admission's maintenance turn handed
+    /// it ([`BUDGET_ENV`], #17486) before it had evaluated every candidate.
+    /// The counts above are what it freed until then; whatever it had not
+    /// reached is untouched and waits for the next turn or the periodic
+    /// pass. Never set by the periodic pass, which has no budget.
+    #[serde(default)]
+    pub budget_exhausted: bool,
 }
 
 impl SeatReclaimOutcome {
@@ -508,12 +544,23 @@ pub(super) fn seat_reclaim(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<SeatReclaimOutcome> {
-    reclaim(root, Path::new(TMP_ROOT), Path::new("uv"), args, pr_at_head, pr_by_number, now)
+    reclaim(
+        root,
+        Path::new(TMP_ROOT),
+        Path::new("uv"),
+        args,
+        pr_at_head,
+        pr_by_number,
+        now,
+        &Budget::from_env(),
+    )
 }
 
-/// [`seat_reclaim`] with the two environment edges the verb depends on
-/// named: the temp dir pytest's scratch root may sit under, and the `uv`
-/// binary the cache prune runs.
+/// [`seat_reclaim`] with the environment edges the verb depends on named: the
+/// temp dir pytest's scratch root may sit under, the `uv` binary the cache
+/// prune runs, and the [`Budget`]: none for the periodic pass, the share of
+/// its window a job admission's turn hands down.
+#[allow(clippy::too_many_arguments)]
 fn reclaim(
     root: &Path,
     tmp: &Path,
@@ -522,6 +569,7 @@ fn reclaim(
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
+    budget: &Budget,
 ) -> anyhow::Result<SeatReclaimOutcome> {
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
@@ -540,8 +588,8 @@ fn reclaim(
         }
     };
     let protected = inventory.scratch_protected_paths();
-    reclaim_scratch(&root, &protected, args.max_age_secs, now, &mut outcome);
-    reap_pytest_trees(&root, tmp, &protected, args.max_age_secs, now, &mut outcome);
+    reclaim_scratch(&root, &protected, args.max_age_secs, now, budget, &mut outcome);
+    reap_pytest_trees(&root, tmp, &protected, args.max_age_secs, now, budget, &mut outcome);
     match reap_merged_worktrees(
         &root,
         &inventory,
@@ -549,18 +597,79 @@ fn reclaim(
         pr_at_head,
         pr_by_number,
         now,
+        budget,
         &mut outcome,
     ) {
-        Ok(surviving_paths) => {
-            evict_idle_trees(&root, &inventory.clones, &surviving_paths, args, now, &mut outcome);
+        // Stopped at the budget: the surviving paths are incomplete, so no
+        // clone may be evicted on them.
+        Ok(None) => {}
+        Ok(Some(surviving_paths)) => {
+            evict_idle_trees(
+                &root,
+                &inventory.clones,
+                &surviving_paths,
+                args,
+                now,
+                budget,
+                &mut outcome,
+            );
         }
         Err(error) => {
             outcome.inspection_error = Some(error);
             outcome.inspection_error_phase = Some(InspectionPhase::Reap);
         }
     }
-    prune_uv_cache(&root, uv, &protected, &mut outcome);
+    prune_uv_cache(&root, uv, &protected, budget, &mut outcome);
     Ok(outcome)
+}
+
+// ============================================================================
+// The verb's budget (an admission's maintenance turn)
+// ============================================================================
+
+/// The environment variable a job admission's maintenance turn hands the
+/// verb its share of the window in (#17486): milliseconds the verb may keep
+/// **starting** removals. Once spent it finishes the removal in progress,
+/// reports everything it freed with [`SeatReclaimOutcome::budget_exhausted`],
+/// and exits — so the turn ends inside its window instead of being cut off
+/// by the host. The periodic pass never sets it, and a session image that
+/// predates it ignores it.
+pub(super) const BUDGET_ENV: &str = "LOOM_SEAT_RECLAIM_BUDGET_MS";
+
+/// How much longer the verb may keep starting removals (#17486). `None`
+/// when no budget was handed down: the periodic pass runs to completion.
+#[derive(Clone, Copy)]
+struct Budget(Option<Instant>);
+
+impl Budget {
+    /// The budget [`BUDGET_ENV`] names.
+    fn from_env() -> Self {
+        Self::parse(std::env::var(BUDGET_ENV).ok().as_deref())
+    }
+
+    /// The budget an env value names: `None` when it is absent, unreadable
+    /// or out of range, so a malformed value never bounds the periodic pass.
+    fn parse(value: Option<&str>) -> Self {
+        Self(
+            value
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .and_then(|millis| millis.checked_mul(1_000_000))
+                .map(Duration::from_nanos)
+                .and_then(|budget| Instant::now().checked_add(budget)),
+        )
+    }
+
+    /// Whether the verb must stop starting removals: no budget was handed
+    /// down, or the one that was is spent.
+    fn exhausted(&self) -> bool {
+        self.0.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// `limit`, or what is left of the budget when that is less.
+    fn cap(&self, limit: Duration) -> Duration {
+        self.0
+            .map_or(limit, |deadline| limit.min(deadline.saturating_duration_since(Instant::now())))
+    }
 }
 
 // ============================================================================
@@ -688,6 +797,7 @@ fn reclaim_scratch(
     protected: &[PathBuf],
     max_age_secs: i64,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
     let work = root.join("work");
@@ -715,6 +825,10 @@ fn reclaim_scratch(
             let path = entry.path();
             if overlaps_checkout(&path, protected) || (ty.is_dir() && !git_metadata_absent(&path)) {
                 continue;
+            }
+            if budget.exhausted() {
+                outcome.budget_exhausted = true;
+                return;
             }
             outcome.scratch_scanned += 1;
             reclaim_idle_entry(root, &path, ScratchKind::Step, max_age_secs, now, outcome);
@@ -983,9 +1097,18 @@ fn reap_pytest_trees(
     protected: &[PathBuf],
     max_age_secs: i64,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
+    if budget.exhausted() {
+        outcome.budget_exhausted = true;
+        return;
+    }
     for path in pytest_roots(root, tmp, protected) {
+        if budget.exhausted() {
+            outcome.budget_exhausted = true;
+            return;
+        }
         outcome.pytest_scanned += 1;
         reclaim_idle_entry(root, &path, ScratchKind::Pytest, max_age_secs, now, outcome);
     }
@@ -999,19 +1122,25 @@ fn reap_pytest_trees(
 /// layout ([`prove_build_tree`]: mixed content is user work), has no files
 /// tracked in either the index or HEAD, and is idle by its newest file. A
 /// worktree about to be removed whole is swept first too, so its record
-/// never counts the same bytes. Returns whether an ambiguous tree also
-/// requires keeping the enclosing worktree.
+/// never counts the same bytes. Returns why the enclosing worktree must be
+/// kept: a tree is ambiguous, or the budget ran out before every tree was
+/// checked, so one of the rest may be.
 fn reap_build_trees(
     root: &Path,
     worktree: &Path,
     max_age_secs: i64,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
-) -> bool {
+) -> Option<&'static str> {
     let mut mixed_or_unverified = false;
     for build_root in discover_build_roots(worktree) {
         if build_root.symlink {
             continue;
+        }
+        if budget.exhausted() {
+            outcome.budget_exhausted = true;
+            return Some("maintenance budget spent before its build trees were checked");
         }
         outcome.build_trees_scanned += 1;
         let path = worktree.join(&build_root.rel);
@@ -1023,14 +1152,20 @@ fn reap_build_trees(
         }
         reclaim_idle_entry(root, &path, ScratchKind::BuildTree, max_age_secs, now, outcome);
     }
-    mixed_or_unverified
+    mixed_or_unverified.then_some("mixed or unverified Cargo build tree")
 }
 
 /// Prune the seat's uv cache (#17445). Only when `cache/uv` is a real
 /// directory and the binary runs: no `uv`, no cache, a rejected or a hung
 /// prune is a quiet no-op, never an error. The freed bytes are the size
 /// before minus the size after, since `uv` reports none.
-fn prune_uv_cache(root: &Path, uv: &Path, protected: &[PathBuf], outcome: &mut SeatReclaimOutcome) {
+fn prune_uv_cache(
+    root: &Path,
+    uv: &Path,
+    protected: &[PathBuf],
+    budget: &Budget,
+    outcome: &mut SeatReclaimOutcome,
+) {
     let parent = root.join("cache");
     let cache = parent.join("uv");
     if !real_dir(&parent) || !real_dir(&cache) || overlaps_checkout(&cache, protected) {
@@ -1039,12 +1174,16 @@ fn prune_uv_cache(root: &Path, uv: &Path, protected: &[PathBuf], outcome: &mut S
     let Some(before) = removal_bytes(&cache, |_, _| true) else {
         return;
     };
+    if budget.exhausted() {
+        outcome.budget_exhausted = true;
+        return;
+    }
     let mut command = Command::new(uv);
     command
         .args(["cache", "prune", "--offline", "--cache-dir"])
         .arg(&cache)
         .stdin(Stdio::null());
-    let ran = match run_bounded(command, UV_PRUNE_TIMEOUT) {
+    let ran = match run_bounded(command, budget.cap(UV_PRUNE_TIMEOUT)) {
         Ok(completion) => completion
             .output()
             .is_some_and(|output| output.status.success()),
@@ -1350,7 +1489,9 @@ fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a V
 /// child is locked or registered to a different clone. A failed listing
 /// therefore stops the pass before any worktree removal can take place.
 /// Return the protected paths of all registrations that survived, so clone
-/// eviction cannot undo a worktree's preservation.
+/// eviction cannot undo a worktree's preservation; `None` when the budget
+/// ran out first and that set is incomplete.
+#[allow(clippy::too_many_arguments)]
 fn reap_merged_worktrees(
     root: &Path,
     inventory: &VolumeInventory,
@@ -1358,8 +1499,9 @@ fn reap_merged_worktrees(
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
-) -> Result<BTreeSet<PathBuf>, String> {
+) -> Result<Option<BTreeSet<PathBuf>>, String> {
     let mut checkouts_by_clone = Vec::new();
     let mut checkout_ancestors: BTreeSet<PathBuf> = inventory
         .protected_paths
@@ -1394,9 +1536,24 @@ fn reap_merged_worktrees(
             checkout_ancestors: &checkout_ancestors,
         };
         for checkout in checkouts {
-            let removed =
-                inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
-                    .map_err(|error| stopped_at(&checkout.id, error))?;
+            if budget.exhausted() {
+                // The checkouts not yet evaluated have not joined
+                // `surviving_paths`, so it is incomplete: hand back none,
+                // and no clone an unevaluated checkout may own is evicted.
+                outcome.budget_exhausted = true;
+                return Ok(None);
+            }
+            let removed = inspect_entry(
+                &clone,
+                &checkout,
+                args,
+                pr_at_head,
+                pr_by_number,
+                now,
+                budget,
+                outcome,
+            )
+            .map_err(|error| stopped_at(&checkout.id, error))?;
             if !removed {
                 checkout.add_ancestors(&mut surviving_paths);
                 if checkout.entry.path != recorded.path {
@@ -1410,7 +1567,7 @@ fn reap_merged_worktrees(
             }
         }
     }
-    Ok(surviving_paths)
+    Ok(Some(surviving_paths))
 }
 
 fn stopped_at(id: &str, error: impl std::fmt::Display) -> String {
@@ -1515,6 +1672,7 @@ impl RegisteredCheckout<'_> {
 /// is recorded there with its failure; an `Err` is a Git inspection failure,
 /// which stops the whole pass. Return `true` only when Git removed the
 /// registration, so later clone eviction protects all surviving worktrees.
+#[allow(clippy::too_many_arguments)]
 fn inspect_entry(
     clone: &CloneUnderInspection<'_>,
     checkout: &RegisteredCheckout<'_>,
@@ -1522,6 +1680,7 @@ fn inspect_entry(
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) -> anyhow::Result<bool> {
     let (root, repo, path) = (clone.root, clone.path, &checkout.entry.path);
@@ -1551,8 +1710,9 @@ fn inspect_entry(
     }
     // An ambiguous build tree also keeps its enclosing checkout. Git's
     // normal status check omits ignored files.
-    if reap_build_trees(root, canonical, args.max_age_secs, now, outcome) {
-        preserve(outcome, id, "mixed or unverified Cargo build tree");
+    if let Some(reason) = reap_build_trees(root, canonical, args.max_age_secs, now, budget, outcome)
+    {
+        preserve(outcome, id, reason);
         return Ok(false);
     }
     let branch = repository::current_branch(path)?;
@@ -1562,6 +1722,51 @@ fn inspect_entry(
     }
     if repository::has_worktree_private_refs(path)? {
         preserve(outcome, id, "worktree-local refs present");
+        return Ok(false);
+    }
+    match repository::origin_matches(repo, clone.repository) {
+        Ok(true) => {}
+        Ok(false) => {
+            preserve(outcome, id, "clone origin differs from its recorded repository");
+            return Ok(false);
+        }
+        Err(_) => {
+            preserve(outcome, id, "clone origin unreadable");
+            return Ok(false);
+        }
+    }
+    // Root-level refs and reflogs of the worktree's own administration
+    // directory (#17513): `git worktree remove` deletes that directory, and
+    // a draft named only by `ORIG_HEAD`, a `SAVED_HEAD` or a reflog entry
+    // goes with it. An entry the pass cannot read keeps the checkout.
+    let admin_dir = match repository::linked_admin_dir(repo, canonical)? {
+        Some(admin_dir) => admin_dir,
+        None => {
+            preserve(outcome, id, "worktree state unreadable");
+            return Ok(false);
+        }
+    };
+    let head = repository::head_commit(path)?;
+    let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
+    let kept =
+        match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
+            None => None,
+            Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+                Some("Git operation in progress".into())
+            }
+            Some(repository::RootWork::OriginUnreadable) => Some("clone origin unreadable".into()),
+            Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+                Some(format!("worktree metadata unreadable ({name}: {reason})"))
+            }
+            Some(repository::RootWork::Reference(name)) => {
+                Some(format!("unpublished work in worktree root ref {name}"))
+            }
+            Some(repository::RootWork::Reflog) => {
+                Some("unpublished work in worktree reflog".into())
+            }
+        };
+    if let Some(reason) = kept {
+        preserve(outcome, id, &reason);
         return Ok(false);
     }
 
@@ -1595,17 +1800,6 @@ fn inspect_entry(
     if repository::index_hides_tracked_paths(path)? {
         preserve(outcome, id, INDEX_FLAGS_REASON);
         return Ok(false);
-    }
-    match repository::origin_matches(repo, clone.repository) {
-        Ok(true) => {}
-        Ok(false) => {
-            preserve(outcome, id, "clone origin differs from its recorded repository");
-            return Ok(false);
-        }
-        Err(_) => {
-            preserve(outcome, id, "clone origin unreadable");
-            return Ok(false);
-        }
     }
     let tip = repository::git(path, &["rev-parse", "HEAD"])?
         .trim()
@@ -1691,11 +1885,13 @@ fn evict_idle_trees(
     surviving_paths: &BTreeSet<PathBuf>,
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
     let tree_window = args.clone_max_age_secs;
     let clone_window = args.clone_remove_after_secs;
-    if tree_window <= 0 && clone_window <= 0 {
+    if (tree_window <= 0 && clone_window <= 0) || budget.exhausted() {
+        outcome.budget_exhausted |= budget.exhausted();
         return;
     }
     // Off means off: the residue of a whole-clone removal is only ever
@@ -1718,6 +1914,10 @@ fn evict_idle_trees(
     for clone in clones {
         if clone.is_primary {
             continue;
+        }
+        if budget.exhausted() {
+            outcome.budget_exhausted = true;
+            return;
         }
         let Ok(canonical) = clone.path.canonicalize() else {
             outcome.trees_scanned += 1;
@@ -1793,8 +1993,11 @@ fn evict_idle_trees(
 /// of it, its working tree (#16005) or the whole clone (#16145): no linked
 /// worktree, no dirty files, no unpublished branch, no stranded detached
 /// commit and no stash — a stash lives only in `.git`, so it would be lost
-/// with the clone. `Ok(Some(reason))` preserves the clone with that wording;
-/// `Err` is a Git inspection failure, which stops the whole pass.
+/// with the clone. A whole removal also reads the root-level refs and
+/// reflogs of the clone's own `.git`, which go with its object store
+/// (#17513); a tree eviction keeps both in place. `Ok(Some(reason))`
+/// preserves the clone with that wording; `Err` is a Git inspection
+/// failure, which stops the whole pass.
 fn unclean_reason(
     root: &Path,
     clone: &VolumeClone,
@@ -1841,7 +2044,38 @@ fn unclean_reason(
     if repository::has_unpublished_refs(canonical, remove_whole)? {
         return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
-    Ok(None)
+    if !remove_whole {
+        return Ok(None);
+    }
+    // The root-level refs and reflogs of the clone's own `.git` go with its
+    // object store (#17513), where a tree eviction keeps both: a draft a
+    // reset, an amend or `update-ref` left behind would be unreadable after.
+    let head = repository::head_commit(canonical)?;
+    let mut origin = repository::LiveOrigin::new(canonical, &clone.repository, None);
+    let kept = match repository::unpublished_root_work(
+        canonical,
+        &canonical.join(".git"),
+        head.as_deref(),
+        &mut origin,
+    )? {
+        None => None,
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+            Some(format!("Git operation in progress ({rel})"))
+        }
+        Some(repository::RootWork::OriginUnreadable) => {
+            Some(format!("clone origin unreadable ({rel})"))
+        }
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+            Some(format!("clone metadata unreadable ({name}: {reason}) ({rel})"))
+        }
+        Some(repository::RootWork::Reference(name)) => {
+            Some(format!("unpublished work in clone root ref {name} ({rel})"))
+        }
+        Some(repository::RootWork::Reflog) => {
+            Some(format!("unpublished work in clone reflog ({rel})"))
+        }
+    };
+    Ok(kept)
 }
 
 /// The idle gate both clone windows share: `None` when the clone's identity
@@ -1956,7 +2190,7 @@ pub(super) fn github_pr_by_number(repo: &Path, repository: &str, pr: u64, tip: &
 // The host-side pass (leased, idle-only, no preparation)
 // ============================================================================
 
-/// Why a seat contributed no outcome to a walk. The first three are the pass
+/// Why a seat contributed no outcome to a walk. The first four are the pass
 /// working as designed — a seat legitimately unavailable this pass, with
 /// nothing for an operator to fix — and stay at `debug`. The other two are a
 /// seat the pass should have reached and could not, and are the ones a person
@@ -1969,6 +2203,9 @@ pub enum SeatSkip {
     Stopped,
     /// Running, but not idle: a step session is live in the volume.
     NotIdle,
+    /// The seat took a maintenance turn within its minimum interval, from a
+    /// job admission or an earlier walk (#17486); the next one is due later.
+    Recent,
     /// The in-container `private-workspace seat-reclaim` verb could not be
     /// driven to a usable report: the session image predates the verb,
     /// answers in another protocol, or the exec failed. Carries the
@@ -2032,7 +2269,7 @@ impl SeatSkip {
     /// an operator to fix.
     #[must_use]
     pub fn is_benign(&self) -> bool {
-        matches!(self, Self::Busy | Self::Stopped | Self::NotIdle)
+        matches!(self, Self::Busy | Self::Stopped | Self::NotIdle | Self::Recent)
     }
 
     /// The class the completion line prints for a skipped seat.
@@ -2042,6 +2279,7 @@ impl SeatSkip {
             Self::Busy => "busy",
             Self::Stopped => "stopped",
             Self::NotIdle => "not-idle",
+            Self::Recent => "recent",
             Self::EndpointUnusable(_) => "image",
             Self::Other { .. } => "error",
         }
@@ -2064,6 +2302,9 @@ impl std::fmt::Display for SeatSkip {
             Self::Busy => "seat busy; a job holds the account lease (retry next pass)",
             Self::Stopped => "session is stopped; nothing to reclaim this pass",
             Self::NotIdle => "seat is not running and idle; retry next pass",
+            Self::Recent => {
+                "seat took a maintenance turn within its minimum interval; retry next pass"
+            }
             Self::EndpointUnusable(reason) | Self::Other { reason, .. } => reason,
         })
     }
@@ -2138,6 +2379,7 @@ pub fn seat_outcome(result: &Result<SeatReclaimOutcome, SeatSkip>) -> &'static s
         Err(SeatSkip::Busy) => "skip(busy)",
         Err(SeatSkip::Stopped) => "skip(stopped)",
         Err(SeatSkip::NotIdle) => "skip(not-idle)",
+        Err(SeatSkip::Recent) => "skip(recent)",
         Err(SeatSkip::EndpointUnusable(_)) => "skip(image)",
         Err(SeatSkip::Other { .. }) => "error",
     }
@@ -2178,6 +2420,7 @@ impl SeatWalkResult {
             clones_removed,
             elapsed: self.elapsed,
             walk_unreachable,
+            trigger: crate::observability::ops::reaper::SEAT_TRIGGER_WALK,
         }
     }
 }
@@ -2764,28 +3007,8 @@ type WalkBody = Arc<dyn Fn(PathBuf) -> SeatReclaimReport + Send + Sync>;
 /// The production walk body: the sequential seat walk with its existing
 /// lease, running/idle and reporting behavior, on this blocking worker.
 fn run_walk(workspace: &Path) -> SeatReclaimReport {
-    let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-    let max_age_secs =
-        i64::try_from(crate::scratch_reclaim::resolve_max_age_hours(&config).saturating_mul(3600))
-            .unwrap_or(i64::MAX);
-    let clone_max_age_secs = i64::try_from(
-        crate::scratch_reclaim::resolve_clone_max_age_hours(&config).saturating_mul(3600),
-    )
-    .unwrap_or(i64::MAX);
-    let clone_remove_after_secs = i64::try_from(
-        crate::scratch_reclaim::resolve_clone_remove_after_hours(&config).saturating_mul(3600),
-    )
-    .unwrap_or(i64::MAX);
-    let grace_secs = crate::worktree_reaper::resolve_grace_period(
-        &crate::worktree_reaper::read_worktree_reaper_config(workspace),
-    );
-    let seats = super::lifecycle::seat_reclaim(
-        workspace,
-        max_age_secs,
-        clone_max_age_secs,
-        clone_remove_after_secs,
-        grace_secs,
-    );
+    let maintenance = Maintenance::resolve(workspace);
+    let seats = super::lifecycle::seat_reclaim_paced(workspace, &maintenance);
 
     for walk in &seats {
         match &walk.result {
@@ -3030,6 +3253,356 @@ pub fn cooldown_skip(
     crate::host_wide_cooldown::deferred_reason(last, now, min_interval_secs)
 }
 
+// ============================================================================
+// The admission maintenance turn (#17486)
+// ============================================================================
+
+/// The file in a seat's lease directory that says when its last maintenance
+/// turn was taken — by a job admission or by a walk — so the next one waits
+/// for the minimum interval.
+pub(super) const MAINTENANCE_RECORD: &str = "seat-maintenance.json";
+
+/// The verb's windows, resolved once for a walk or a turn: the scratch age
+/// floor, the two clone-eviction windows and the post-merge grace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerbWindows {
+    pub max_age_secs: i64,
+    pub clone_max_age_secs: i64,
+    pub clone_remove_after_secs: i64,
+    pub grace_secs: i64,
+}
+
+impl VerbWindows {
+    /// Resolve every window from `workspace`'s effective configuration.
+    #[must_use]
+    pub fn resolve(workspace: &Path) -> Self {
+        let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+        let secs = |hours: u64| i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+        Self {
+            max_age_secs: secs(crate::scratch_reclaim::resolve_max_age_hours(&config)),
+            clone_max_age_secs: secs(crate::scratch_reclaim::resolve_clone_max_age_hours(&config)),
+            clone_remove_after_secs: secs(
+                crate::scratch_reclaim::resolve_clone_remove_after_hours(&config),
+            ),
+            grace_secs: crate::worktree_reaper::resolve_grace_period(
+                &crate::worktree_reaper::read_worktree_reaper_config(workspace),
+            ),
+        }
+    }
+}
+
+/// What a job admission needs to give its seat a maintenance turn (#17486),
+/// resolved once **before** the seat's lease is taken — the configuration
+/// lookup can run Git, and it must never come out of a job's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Maintenance {
+    /// The window one turn may take; `None` keeps turns off: no window is
+    /// configured, or reclaim is disabled outright.
+    pub window: Option<Duration>,
+    /// The minimum interval between two turns of one seat.
+    pub min_interval: Duration,
+    /// The verb's windows.
+    pub windows: VerbWindows,
+}
+
+/// The window `secs` configures (#17486): `None` for `0` (off), and never
+/// more than the seat verb's own exec budget, so a turn can hold a job no
+/// longer than one periodic pass could.
+#[must_use]
+pub fn maintenance_window(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs).min(super::docker::EXEC_TIMEOUT))
+}
+
+impl Maintenance {
+    /// Maintenance off (#17486): what a read-only probe admits with. No turn
+    /// is ever taken, so no window is resolved.
+    pub const OFF: Self = Self {
+        window: None,
+        min_interval: Duration::ZERO,
+        windows: VerbWindows {
+            max_age_secs: 0,
+            clone_max_age_secs: 0,
+            clone_remove_after_secs: 0,
+            grace_secs: 0,
+        },
+    };
+
+    /// Resolve an admission's maintenance settings from `workspace`.
+    #[must_use]
+    pub fn resolve(workspace: &Path) -> Self {
+        let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+        let window = crate::scratch_reclaim::resolve_enabled(&config)
+            .then(|| {
+                maintenance_window(crate::scratch_reclaim::resolve_maintenance_window_secs(&config))
+            })
+            .flatten();
+        Self {
+            window,
+            min_interval: Duration::from_secs(
+                crate::scratch_reclaim::resolve_maintenance_min_interval_secs(&config),
+            ),
+            windows: VerbWindows::resolve(workspace),
+        }
+    }
+}
+
+/// One seat's maintenance record: when its last turn was taken.
+#[derive(Serialize, Deserialize)]
+struct MaintenanceRecord {
+    last_turn_at: String,
+}
+
+/// Whether the seat is due a turn at `now`: no record names one within
+/// `min_interval`. A record that cannot be read or understood makes the seat
+/// **not** due — optional maintenance never runs on a state it cannot prove.
+pub(super) fn turn_due(dir: &Path, now: DateTime<Utc>, min_interval: Duration) -> bool {
+    let bytes = match std::fs::read(dir.join(MAINTENANCE_RECORD)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Ok(record) = serde_json::from_slice::<MaintenanceRecord>(&bytes) else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(&record.last_turn_at).is_ok_and(|last| {
+        let interval = i128::try_from(min_interval.as_millis()).unwrap_or(i128::MAX);
+        i128::from(now.signed_duration_since(last).num_milliseconds()) >= interval
+    })
+}
+
+/// Write the seat's record atomically: `at` is when its current turn was taken.
+pub(super) fn record_turn(dir: &Path, at: DateTime<Utc>) -> Result<()> {
+    let staged = dir.join(format!("{MAINTENANCE_RECORD}.tmp"));
+    std::fs::write(
+        &staged,
+        serde_json::to_vec(&MaintenanceRecord {
+            last_turn_at: at.to_rfc3339(),
+        })?,
+    )?;
+    std::fs::rename(&staged, dir.join(MAINTENANCE_RECORD))?;
+    Ok(())
+}
+
+/// What a job admission's maintenance turn did (#17486). With the window
+/// off there is no turn at all: the admission never reaches one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceTurn {
+    /// The seat took a turn within its minimum interval. Nothing ran.
+    Recent,
+    /// The verb answered with a report, whether or not it freed anything.
+    Ran(Box<SeatReclaimOutcome>),
+    /// The window elapsed before the verb answered. The turn is abandoned:
+    /// a current image stops on its own at the share it was given, and one
+    /// that does not is left to finish — the job begins only once the seat
+    /// is proven idle again.
+    Abandoned,
+    /// The verb could not be driven to a report: an image that refuses the
+    /// invocation, another protocol, or a failed exec.
+    Failed(SeatSkip),
+}
+
+impl MaintenanceTurn {
+    /// The seat span's outcome token (#17486): the walk's vocabulary, plus
+    /// `abandoned` for a turn its window ended and `skip(recent)` for a
+    /// turn the seat's interval deferred.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match self {
+            Self::Ran(outcome) if outcome.budget_exhausted => "abandoned",
+            Self::Ran(_) => "reclaimed",
+            Self::Abandoned => "abandoned",
+            Self::Recent => "skip(recent)",
+            Self::Failed(_) => "skip(image)",
+        }
+    }
+
+    /// Whether the verb was attempted — a turn that ran, was abandoned or
+    /// failed, as opposed to one the seat's interval deferred.
+    #[must_use]
+    pub fn attempted(&self) -> bool {
+        !matches!(self, Self::Recent)
+    }
+}
+
+/// The maintenance turn a job admission gives its seat (#17486). Called with
+/// the seat's exclusive lease held and its container proven running and
+/// idle, **before** the job is begun: nothing in flight can be preempted, and
+/// the verb never enters a volume a job is using.
+///
+/// A due seat gets one turn of the same leased, idle-only reclaim verb the
+/// periodic walk drives, bounded by the window. `deadline` is the window's
+/// end for the whole admission: started by the first seat that takes a turn
+/// and shared by every seat it tries after that, so a selection that falls
+/// through from one seat to the next is delayed once, not once per seat. A
+/// seat whose turn would begin after that end takes none.
+///
+/// Once the turn is over the seat is inspected again and must still be the
+/// same container, running and idle — a job never begins beside a reclaim
+/// still at work — and the fresh state is returned for the job's own
+/// admission. `None` when no turn was attempted: the window is off, the
+/// seat's interval deferred it, or the admission's window is already spent.
+///
+/// # Errors
+/// [`super::AccountBusy`] when the seat is not provably idle after its turn;
+/// an inspection that could not answer.
+pub(super) fn admission_turn(
+    workspace: &Path,
+    maintenance: &Maintenance,
+    config: &Config,
+    dir: &Path,
+    before: &serde_json::Value,
+    deadline: &std::cell::Cell<Option<Instant>>,
+) -> Result<Option<serde_json::Value>> {
+    let Some(window) = maintenance.window else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    if !turn_due(dir, now, maintenance.min_interval) {
+        report_turn(
+            &config.account,
+            &MaintenanceTurn::Recent,
+            Duration::ZERO,
+            before["Config"]["Image"].as_str(),
+        );
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let deadline = match deadline.get() {
+        Some(deadline) if deadline <= started => {
+            log::debug!(
+                "private_workspace seat_reclaim: admission turn for {} skipped: the \
+                 admission's maintenance window is spent",
+                config.account
+            );
+            return Ok(None);
+        }
+        Some(deadline) => deadline,
+        None => {
+            let end = started + window;
+            deadline.set(Some(end));
+            end
+        }
+    };
+    // Reserved before the verb runs: a daemon that dies mid-turn leaves the
+    // seat paced, not due a second turn on the next admission. A record that
+    // cannot be written leaves the turn untaken — the job is not delayed for
+    // maintenance that cannot be paced.
+    if record_turn(dir, now).is_err() {
+        log::debug!(
+            "private_workspace seat_reclaim: admission turn for {} skipped: its maintenance \
+             record could not be written",
+            config.account
+        );
+        return Ok(None);
+    }
+    let turn = run_turn(workspace, maintenance, config, deadline);
+    let elapsed = started.elapsed();
+    let _ = record_turn(dir, Utc::now());
+    report_turn(&config.account, &turn, elapsed, before["Config"]["Image"].as_str());
+
+    let after = docker::inspect(&config.container)?
+        .context("private account session is unavailable after its maintenance turn")?;
+    if after["Id"] != before["Id"] {
+        bail!(
+            "private account session was replaced during its maintenance turn; workspace was \
+             not claimed"
+        );
+    }
+    if after["State"]["Running"] != true || !docker::idle(Some(&after), &config.container)? {
+        return Err(AccountBusy(
+            "private account session is busy after its maintenance turn; workspace was not claimed",
+        )
+        .into());
+    }
+    Ok(Some(after))
+}
+
+/// One turn: the verb's credential lookup and its single exec share the
+/// `deadline`, so neither can outlast the window. The lookup is charged
+/// first; an exec gets only what remains of the window, and none at all when
+/// nothing does.
+fn run_turn(
+    workspace: &Path,
+    maintenance: &Maintenance,
+    config: &Config,
+    deadline: Instant,
+) -> MaintenanceTurn {
+    let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return MaintenanceTurn::Abandoned;
+    }
+    let windows = &maintenance.windows;
+    match docker::seat_reclaim_within(
+        config,
+        windows.max_age_secs,
+        windows.clone_max_age_secs,
+        windows.clone_remove_after_secs,
+        windows.grace_secs,
+        &auth,
+        remaining,
+    ) {
+        Ok(outcome) => MaintenanceTurn::Ran(Box::new(outcome)),
+        Err(error) if error.downcast_ref::<docker_cli::DockerTimedOut>().is_some() => {
+            MaintenanceTurn::Abandoned
+        }
+        Err(error) => MaintenanceTurn::Failed(SeatSkip::EndpointUnusable(format!("{error:#}"))),
+    }
+}
+
+/// Publish one admission turn (#17486): the walk's own report for a turn
+/// that ran — the `reaper.pass` pair, a `reaper.removal` span and a log line
+/// per removal — then the turn's `loom.seat_reclaim` span, tagged as an
+/// admission's, and one completion line.
+fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: Option<&str>) {
+    use crate::observability::ops::reaper;
+
+    let outcome = match turn {
+        MaintenanceTurn::Ran(outcome) => {
+            report_seat(account, outcome, elapsed);
+            Some(outcome)
+        }
+        _ => None,
+    };
+    reaper::publish_seat_reclaim([reaper::SeatAttempt {
+        account,
+        outcome: turn.token(),
+        error: None,
+        image,
+        bytes: outcome.map_or(0, |o| o.bytes),
+        scratch_removed: outcome.map_or(0, |o| o.scratch_removed),
+        worktrees_removed: outcome.map_or(0, |o| o.worktrees_removed),
+        trees_removed: outcome.map_or(0, |o| o.trees_removed),
+        clones_removed: outcome.map_or(0, |o| o.clones_removed),
+        elapsed,
+        walk_unreachable: None,
+        trigger: reaper::SEAT_TRIGGER_ADMISSION,
+    }]);
+    let summary = match outcome {
+        Some(outcome) => format!(
+            "{} worktree(s), {} scratch entries, {} tree(s), {} clone(s) ({})",
+            outcome.worktrees_removed,
+            outcome.scratch_removed,
+            outcome.trees_removed,
+            outcome.clones_removed,
+            crate::fs_util::human_size(outcome.bytes),
+        ),
+        None => "nothing ran".to_owned(),
+    };
+    let line = format!(
+        "private_workspace seat_reclaim: admission turn for {account} {} in {} — {summary} (#17486)",
+        turn.token(),
+        secs_fmt(elapsed),
+    );
+    if turn.attempted() {
+        log::info!("{line}");
+    } else {
+        // A seat on its interval is every admission after a turn: one span
+        // each, but a log line only for whoever asks for detail.
+        log::debug!("{line}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3061,7 +3634,16 @@ mod tests {
         now: DateTime<Utc>,
     ) -> anyhow::Result<SeatReclaimOutcome> {
         let tmp = tempfile::tempdir().unwrap();
-        reclaim(root, tmp.path(), Path::new("__no_uv__"), args, pr_at_head, pr_by_number, now)
+        reclaim(
+            root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            args,
+            pr_at_head,
+            pr_by_number,
+            now,
+            &Budget(None),
+        )
     }
 
     /// The volume fixture: a remote, a prepared primary clone (`repo` with
@@ -3697,6 +4279,278 @@ mod tests {
             assert!(registrations.iter().any(|entry| entry.path == checkout));
             assert_eq!(raw_git(&repo, &["rev-parse", "--verify", &reference]), unpublished);
         }
+    }
+
+    /// The administration directory of the linked checkout at `path`.
+    fn admin_dir(checkout: &Path) -> PathBuf {
+        PathBuf::from(raw_git(checkout, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// #17513: `for-each-ref` lists neither a root-level ref nor a reflog
+    /// entry, and a non-forced `git worktree remove` deletes the directory
+    /// holding both. A draft named only by `ORIG_HEAD`, only by a custom
+    /// `SAVED_HEAD`, or only by a reflog entry each keeps an otherwise
+    /// eligible checkout past two passes — each on its own, so one cannot
+    /// mask a failure to detect another — and stays readable through its
+    /// name. A checkout whose metadata names published work only still goes.
+    #[test]
+    fn root_refs_and_reflogs_keep_an_otherwise_eligible_checkout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+
+        // A detached managed checkout at `tip` that committed a draft and
+        // reset away from it; `keep` decides what still names the draft.
+        let drafted = |name: &str, keep: fn(&Path, &str)| -> (PathBuf, String) {
+            let checkout = detached_review_checkout(&repo, name, &tip, 99);
+            raw_git(&checkout, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+            let draft = raw_git(&checkout, &["rev-parse", "HEAD"]);
+            raw_git(&checkout, &["reset", "-q", "--hard", &tip]);
+            assert_eq!(raw_git(&checkout, &["rev-parse", "HEAD"]), tip);
+            assert!(raw_git(&checkout, &["status", "--porcelain"]).is_empty());
+            keep(&admin_dir(&checkout), &draft);
+            (checkout, draft)
+        };
+        let orig_only = drafted("orig-only", |admin, draft| {
+            assert_eq!(
+                std::fs::read_to_string(admin.join("ORIG_HEAD"))
+                    .unwrap()
+                    .trim(),
+                draft
+            );
+            std::fs::remove_dir_all(admin.join("logs")).unwrap();
+        });
+        let saved_only = drafted("saved-only", |admin, draft| {
+            std::fs::write(admin.join("SAVED_HEAD"), format!("{draft}\n")).unwrap();
+            std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+            std::fs::remove_dir_all(admin.join("logs")).unwrap();
+        });
+        let reflog_only = drafted("reflog-only", |admin, _| {
+            std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+        });
+        assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.1);
+        let kept = [
+            (&orig_only.0, "unpublished work in worktree root ref ORIG_HEAD"),
+            (&saved_only.0, "unpublished work in worktree root ref SAVED_HEAD"),
+            (&reflog_only.0, "unpublished work in worktree reflog"),
+        ];
+        for round in ["control", "control-again"] {
+            // Ordinary Git metadata: `ORIG_HEAD` and `FETCH_HEAD` naming
+            // published commits, a stale lock and a reflog of published
+            // history.
+            let control = detached_review_checkout(&repo, round, &tip, 100);
+            let admin = admin_dir(&control);
+            std::fs::write(admin.join("ORIG_HEAD"), format!("{tip}\n")).unwrap();
+            std::fs::write(admin.join("FETCH_HEAD"), format!("{tip}\t\tbranch 'main' of origin\n"))
+                .unwrap();
+            std::fs::write(admin.join("index.lock"), "").unwrap();
+
+            let asked: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+            let by_number = |_: &Path, _: &str, pr: u64, sha: &str| -> PrAtHead {
+                asked.borrow_mut().push(pr);
+                assert_eq!(sha, tip);
+                match pr {
+                    99 | 100 => PrAtHead::Merged(merged_days_ago(30)),
+                    _ => PrAtHead::NoPr,
+                }
+            };
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(0, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &by_number,
+                Utc::now(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                (outcome.worktrees_removed, outcome.worktrees_failed),
+                (1, 0),
+                "{outcome:?}"
+            );
+            assert!(!control.exists(), "a checkout naming published work only still goes");
+            let notes: std::collections::BTreeMap<String, &str> = outcome
+                .checkouts
+                .iter()
+                .map(|note| (note.path.clone(), note.reason.as_str()))
+                .collect();
+            for (path, reason) in &kept {
+                let id = relative(&volume.root, path);
+                assert_eq!(notes.get(&id).copied(), Some(*reason), "{outcome:?}");
+            }
+            assert_eq!(
+                *asked.borrow(),
+                [100],
+                "a checkout holding a draft never reaches the forge"
+            );
+            let registrations = repository::worktree_entries(&repo).unwrap();
+            for path in kept.iter().map(|(path, _)| path) {
+                assert!(path.is_dir(), "{} must stay", path.display());
+                assert!(registrations.iter().any(|entry| entry.path == **path));
+            }
+            assert_eq!(raw_git(&orig_only.0, &["rev-parse", "ORIG_HEAD"]), orig_only.1);
+            assert_eq!(raw_git(&saved_only.0, &["rev-parse", "SAVED_HEAD"]), saved_only.1);
+            assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.1);
+            for (_, draft) in [&orig_only, &saved_only, &reflog_only] {
+                assert_eq!(raw_git(&repo, &["cat-file", "-t", draft]), "commit");
+            }
+        }
+    }
+
+    #[test]
+    fn a_worktree_origin_override_cannot_vouch_for_a_saved_draft() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let checkout = detached_review_checkout(&repo, "saved", &tip, 99);
+        let other = volume._temp.path().join("other.git");
+        raw_git(&repo, &["init", "--bare", other.to_str().unwrap()]);
+        raw_git(&checkout, &["commit", "--allow-empty", "-m", "draft"]);
+        let draft = raw_git(&checkout, &["rev-parse", "HEAD"]);
+        raw_git(&checkout, &["push", other.to_str().unwrap(), "HEAD:refs/heads/draft"]);
+        raw_git(&checkout, &["reset", "--hard", &tip]);
+        raw_git(&checkout, &["update-ref", "SAVED_HEAD", &draft]);
+        let admin = admin_dir(&checkout);
+        std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+        std::fs::remove_dir_all(admin.join("logs")).unwrap();
+
+        raw_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        // Give the main checkout and the linked checkout separate fetch URLs.
+        raw_git(&repo, &["config", "--unset-all", "remote.origin.url"]);
+        raw_git(
+            &repo,
+            &[
+                "config",
+                "--worktree",
+                "remote.origin.url",
+                volume.remote.to_str().unwrap(),
+            ],
+        );
+        raw_git(
+            &checkout,
+            &[
+                "config",
+                "--worktree",
+                "remote.origin.url",
+                other.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            raw_git(&repo, &["remote", "get-url", "origin"]),
+            volume.remote.to_str().unwrap()
+        );
+        assert!(raw_git(&checkout, &["ls-remote", "--refs", "origin"]).contains(&draft));
+        assert!(!raw_git(&repo, &["ls-remote", "--refs", "origin"]).contains(&draft));
+
+        let reclaim = || {
+            seat_reclaim(
+                &volume.root,
+                &args(0, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &|_, _, _, sha| {
+                    assert_eq!(sha, tip);
+                    PrAtHead::Merged(merged_days_ago(30))
+                },
+                Utc::now(),
+            )
+            .unwrap()
+        };
+        let outcome = reclaim();
+        assert_eq!(outcome.worktrees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.preserved, ["unpublished work in worktree root ref SAVED_HEAD"]);
+        assert_eq!(raw_git(&checkout, &["rev-parse", "SAVED_HEAD"]), draft);
+
+        let refspec = format!("{draft}:refs/heads/draft");
+        raw_git(&repo, &["push", volume.remote.to_str().unwrap(), &refspec]);
+        let published = reclaim();
+        assert_eq!(published.worktrees_removed, 1, "{published:?}");
+        assert!(!checkout.exists());
+    }
+
+    /// #17513: an administration-directory entry that could name work and
+    /// cannot be classified or read keeps an otherwise eligible checkout
+    /// with a bounded reason — an unknown directory, a file that is no ref,
+    /// a symlink, a FIFO and an oversized entry alike, and whatever its name
+    /// is, of which the reason carries at most a bounded part.
+    #[test]
+    fn an_unreadable_worktree_metadata_entry_keeps_the_checkout_with_a_bounded_reason() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let kept = [
+            (
+                "unknown-dir",
+                "worktree metadata unreadable (mystery: an unrecognized directory)",
+            ),
+            ("not-a-ref", "worktree metadata unreadable (SAVED: no object name in it)"),
+            ("symlink", "worktree metadata unreadable (LINK_HEAD: a symbolic link)"),
+            ("fifo", "worktree metadata unreadable (FIFO_HEAD: not a regular file)"),
+            ("oversized", "worktree metadata unreadable (BIG_HEAD: too large)"),
+        ];
+        let mut paths = Vec::new();
+        for (name, _) in &kept {
+            let checkout = detached_review_checkout(&repo, name, &tip, 99);
+            let admin = admin_dir(&checkout);
+            match *name {
+                "unknown-dir" => std::fs::create_dir(admin.join("mystery")).unwrap(),
+                "not-a-ref" => std::fs::write(admin.join("SAVED"), "not a ref\n").unwrap(),
+                "symlink" => {
+                    std::os::unix::fs::symlink(repo.join(".git/HEAD"), admin.join("LINK_HEAD"))
+                        .unwrap()
+                }
+                "fifo" => {
+                    let path =
+                        std::ffi::CString::new(admin.join("FIFO_HEAD").to_str().unwrap()).unwrap();
+                    // A FIFO at a ref's path is the shape the read refuses.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                }
+                _ => std::fs::write(admin.join("BIG_HEAD"), "x".repeat(1024 * 1024 + 1)).unwrap(),
+            }
+            paths.push(checkout);
+        }
+        let long = detached_review_checkout(&repo, "long-name", &tip, 99);
+        std::fs::write(admin_dir(&long).join("L".repeat(200)), "x").unwrap();
+        let control = detached_review_checkout(&repo, "control", &tip, 100);
+
+        let asked: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &|_, _, pr, _| {
+                asked.borrow_mut().push(pr);
+                PrAtHead::Merged(merged_days_ago(30))
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert!(!control.exists());
+        assert_eq!(*asked.borrow(), [100]);
+        let reason = |path: &Path| {
+            let id = relative(&volume.root, path);
+            outcome
+                .checkouts
+                .iter()
+                .find(|note| note.path == id)
+                .unwrap_or_else(|| panic!("no note for {id}"))
+                .reason
+                .clone()
+        };
+        for (path, (name, expected)) in paths.iter().zip(&kept) {
+            assert!(path.is_dir(), "{name} must stay");
+            assert_eq!(reason(path), *expected, "{name}");
+        }
+        let long_reason = reason(&long);
+        assert!(long.is_dir());
+        assert!(
+            long_reason.starts_with(&format!("worktree metadata unreadable ({}…", "L".repeat(64)))
+        );
+        assert!(long_reason.len() < 64 + 60, "{long_reason}");
     }
 
     #[test]
@@ -4390,7 +5244,7 @@ mod tests {
         assert!(open.exists() && refused.exists() && submodule.join("module/fixture").is_file());
         assert!(!taken.exists(), "the clean merged checkout is the one that goes");
         assert_eq!(outcome.worktrees_removed, 1);
-        assert_eq!(outcome.worktrees_failed, 2);
+        assert_eq!(outcome.worktrees_failed, 1);
         assert_eq!(outcome.worktrees_scanned, 4);
         assert_eq!(outcome.bytes, held, "nothing is freed by a removal that failed");
         assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
@@ -4407,22 +5261,22 @@ mod tests {
         let gate = note("repo/.loom/worktrees/issue-40");
         assert_eq!(gate.disposition, PRESERVED);
         assert_eq!(gate.reason, "PR still open");
-        for (path, cause) in [
-            ("repo/.loom/worktrees/cache\nrefused", "modified or untracked files"),
-            ("repo/.loom/worktrees/issue-43", "initialized submodule"),
-        ] {
-            let failed = note(path);
-            assert_eq!(failed.disposition, REMOVAL_FAILED);
-            assert_eq!(
-                failed.reason,
-                format!(
-                    "workspace Git worktree failed (exit status: 128, cause: {cause}); work is retained for recovery"
-                )
-            );
-        }
+        let submodule = note("repo/.loom/worktrees/issue-43");
+        assert_eq!(submodule.disposition, PRESERVED);
+        let modules_reason =
+            "worktree metadata unreadable (modules: a directory that may hold saved work)";
+        assert_eq!(submodule.reason, modules_reason);
+        let failed = note("repo/.loom/worktrees/cache\nrefused");
+        assert_eq!(failed.disposition, REMOVAL_FAILED);
+        assert_eq!(
+            failed.reason,
+            "workspace Git worktree failed (exit status: 128, cause: modified or untracked files); work is retained for recovery"
+        );
         assert_eq!(outcome.checkouts.len(), 3);
         // The reason buckets count gates' decisions only.
-        assert_eq!(outcome.preserved, ["PR still open"]);
+        assert_eq!(outcome.preserved.len(), 2);
+        assert!(outcome.preserved.contains(&gate.reason));
+        assert!(outcome.preserved.contains(&submodule.reason));
 
         // The host line names each kept checkout beside its reason — the
         // refusal with its cause — and the refusal is its own warning.
@@ -4434,20 +5288,15 @@ mod tests {
             .find(|line| line.contains("removed 1 worktree(s)"))
             .expect("the seat's summary line");
         assert!(summary.contains("repo/.loom/worktrees/issue-40: PR still open (preserved)"));
+        assert!(summary
+            .contains(&format!("repo/.loom/worktrees/issue-43: {modules_reason} (preserved)")));
         let warnings = lines_at(&logs, log::Level::Warn);
-        assert_eq!(warnings.len(), 2, "{logs:?}");
+        assert_eq!(warnings.len(), 1, "{logs:?}");
         assert!(
             warnings.iter().any(|line| {
                 line.contains("could not remove repo/.loom/worktrees/cache\\nrefused")
                     && line.contains("cause: modified or untracked files")
                     && !line.contains('\n')
-            }),
-            "{logs:?}"
-        );
-        assert!(
-            warnings.iter().any(|line| {
-                line.contains("could not remove repo/.loom/worktrees/issue-43")
-                    && line.contains("cause: initialized submodule")
             }),
             "{logs:?}"
         );
@@ -4463,8 +5312,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reap.attributes["loom.reaper.removed"], "1");
-        assert_eq!(reap.attributes["loom.reaper.failed"], "2");
-        assert_eq!(reap.attributes["loom.reaper.preserved"], "1");
+        assert_eq!(reap.attributes["loom.reaper.failed"], "1");
+        assert_eq!(reap.attributes["loom.reaper.preserved"], "2");
     }
 
     /// #17485: a Git error that stops inspection names the checkout it
@@ -5777,6 +6626,7 @@ mod tests {
             &|_, _, _, _| PrAtHead::NoPr,
             &no_pr,
             now,
+            &Budget(None),
         )
         .unwrap();
 
@@ -5883,6 +6733,7 @@ mod tests {
             &|_, _, _, _| PrAtHead::NoPr,
             &no_pr,
             now,
+            &Budget(None),
         )
         .unwrap();
         assert!(!pytest.exists());
@@ -5937,6 +6788,7 @@ mod tests {
                 &|_, _, _, _| PrAtHead::NoPr,
                 &no_pr,
                 now,
+                &Budget(None),
             )
             .unwrap();
             assert!(outcome.removed.is_empty(), "{name}: {outcome:?}");
@@ -5964,8 +6816,9 @@ mod tests {
         let args = args(24 * 3600, 3600);
         let lookup = |_: &Path, _: &str, _: &str, _: &str| PrAtHead::NoPr;
         let now = Utc::now();
-        let run =
-            |uv: &Path| reclaim(&volume.root, &scratch, uv, &args, &lookup, &no_pr, now).unwrap();
+        let run = |uv: &Path| {
+            reclaim(&volume.root, &scratch, uv, &args, &lookup, &no_pr, now, &Budget(None)).unwrap()
+        };
 
         let none = run(Path::new("uv"));
         assert_eq!(none.uv_cache_bytes, 0, "no cache: nothing to prune");
@@ -6182,7 +7035,14 @@ mod tests {
             std::fs::write(cache.join(name), b"same").unwrap();
         }
         let mut outcome = SeatReclaimOutcome::default();
-        reclaim_scratch(volume.path(), &[], 86_400, Utc::now() + Duration::days(2), &mut outcome);
+        reclaim_scratch(
+            volume.path(),
+            &[],
+            86_400,
+            Utc::now() + Duration::days(2),
+            &Budget(None),
+            &mut outcome,
+        );
         assert_eq!(outcome.scratch_removed, names.len());
         let (logs, captured) = crate::observability::ops::capture::capture(|| {
             crate::test_log_capture::capture_logs(|| {
@@ -8918,6 +9778,234 @@ mod tests {
         }
     }
 
+    /// #17513: whole-clone removal deletes the object store, so the clone's
+    /// own root-level refs and reflogs get the read a worktree's do — each
+    /// independent, with no linked checkout — and keep `.git`, the draft and
+    /// the identity record through the removal window. An unrecognized entry
+    /// keeps the clone as well; a tree eviction, which keeps `.git`, is not
+    /// held back by any of them; and a clone naming published work only goes.
+    #[test]
+    fn whole_clone_removal_keeps_a_clone_whose_own_root_refs_or_reflogs_name_a_draft() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let evict = |clone: &Path| {
+            let entries = repository::working_tree_entries(clone).unwrap();
+            repository::evict_working_tree(clone, &entries).unwrap();
+            assert!(materialized_entries(clone).is_empty());
+        };
+
+        // An additional clone that committed a draft on `main` and reset
+        // away from it; `keep` decides what still names the draft.
+        let drafted = |slug: &str, keep: fn(&Path, &str)| -> (PathBuf, PathBuf, String) {
+            let (clone, record, _) = volume.additional_clone(slug);
+            let base = raw_git(&clone, &["rev-parse", "HEAD"]);
+            raw_git(&clone, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+            let draft = raw_git(&clone, &["rev-parse", "HEAD"]);
+            raw_git(&clone, &["reset", "-q", "--hard", &base]);
+            keep(&clone.join(".git"), &draft);
+            evict(&clone);
+            (clone, record, draft)
+        };
+        let orig_only = drafted("orig-head-11111111", |git_dir, draft| {
+            assert_eq!(
+                std::fs::read_to_string(git_dir.join("ORIG_HEAD"))
+                    .unwrap()
+                    .trim(),
+                draft
+            );
+            std::fs::remove_dir_all(git_dir.join("logs")).unwrap();
+        });
+        let saved_only = drafted("saved-head-22222222", |git_dir, draft| {
+            std::fs::write(git_dir.join("SAVED_HEAD"), format!("{draft}\n")).unwrap();
+            std::fs::remove_file(git_dir.join("ORIG_HEAD")).unwrap();
+            std::fs::remove_dir_all(git_dir.join("logs")).unwrap();
+        });
+        let reflog_only = drafted("reflog-only-33333333", |git_dir, _| {
+            std::fs::remove_file(git_dir.join("ORIG_HEAD")).unwrap();
+        });
+        // A prepared clone sits at a detached HEAD, so the reflog that
+        // names the draft is HEAD's own.
+        assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.2);
+
+        // No draft at all, but an entry Git does not document.
+        let (unrecognized, unrecognized_rec, _) = volume.additional_clone("unrecognized-44444444");
+        std::fs::create_dir(unrecognized.join(".git/mystery")).unwrap();
+        evict(&unrecognized);
+
+        // The control: `ORIG_HEAD` and `FETCH_HEAD` naming published commits.
+        let (control, control_rec, _) = volume.additional_clone("control-55555555");
+        let base = raw_git(&control, &["rev-parse", "HEAD"]);
+        std::fs::write(control.join(".git/ORIG_HEAD"), format!("{base}\n")).unwrap();
+        std::fs::create_dir(control.join(".git/lost-found")).unwrap();
+        std::fs::create_dir(control.join(".git/modules")).unwrap();
+        raw_git(&control, &["fetch", "origin"]);
+        evict(&control);
+
+        // Ten days idle with a draft in its reflog and its tree still in
+        // place: the tree goes, `.git` stays.
+        let (tree, tree_rec, _) = volume.additional_clone("tree-evicted-66666666");
+        raw_git(&tree, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+        let tree_draft = raw_git(&tree, &["rev-parse", "HEAD"]);
+        let tree_base = raw_git(&tree, &["rev-parse", "HEAD@{1}"]);
+        raw_git(&tree, &["reset", "-q", "--hard", &tree_base]);
+        std::fs::remove_file(tree.join(".git/ORIG_HEAD")).unwrap();
+
+        for record in [
+            &orig_only.1,
+            &saved_only.1,
+            &reflog_only.1,
+            &unrecognized_rec,
+            &control_rec,
+        ] {
+            set_mtime(record, now - Duration::days(31));
+        }
+        set_mtime(&tree_rec, now - Duration::days(10));
+        set_mtime(&volume.root.join("identity.json"), now - Duration::days(60));
+
+        for removed in [1, 0] {
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args_with_windows(
+                    24 * 3600,
+                    DEFAULT_CLONE_MAX_AGE_SECS,
+                    DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                    3600,
+                ),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &no_pr,
+                now,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.clones_removed, removed, "{outcome:?}");
+            assert_eq!(outcome.trees_removed, if removed == 1 { 1 } else { 0 }, "{outcome:?}");
+            assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
+            // The second pass meets the tree it evicted as a clone still
+            // inside its removal window.
+            assert_eq!(
+                outcome.clones_preserved.len(),
+                if removed == 1 { 4 } else { 5 },
+                "{outcome:?}"
+            );
+            let reasons = outcome.clones_preserved.join("\n");
+            for expected in [
+                "unpublished work in clone root ref ORIG_HEAD (work/orig-head-11111111)",
+                "unpublished work in clone root ref SAVED_HEAD (work/saved-head-22222222)",
+                "unpublished work in clone reflog (work/reflog-only-33333333)",
+                "clone metadata unreadable (mystery: an unrecognized directory) \
+                 (work/unrecognized-44444444)",
+            ] {
+                assert!(reasons.contains(expected), "missing {expected:?} in:\n{reasons}");
+            }
+            assert!(!control.exists() && !control_rec.exists(), "the control went whole");
+            for (clone, record, draft) in [
+                (&orig_only.0, &orig_only.1, &orig_only.2),
+                (&saved_only.0, &saved_only.1, &saved_only.2),
+                (&reflog_only.0, &reflog_only.1, &reflog_only.2),
+            ] {
+                assert!(clone.join(".git").is_dir(), "{} lost .git", clone.display());
+                assert!(record.is_file(), "{} lost its identity record", clone.display());
+                assert_eq!(raw_git(clone, &["cat-file", "-t", draft]), "commit", "{clone:?}");
+            }
+            assert!(unrecognized.join(".git").is_dir() && unrecognized_rec.is_file());
+            assert_eq!(raw_git(&orig_only.0, &["rev-parse", "ORIG_HEAD"]), orig_only.2);
+            assert_eq!(raw_git(&saved_only.0, &["rev-parse", "SAVED_HEAD"]), saved_only.2);
+            assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.2);
+            // The tree eviction kept `.git`, the draft's only name.
+            assert!(materialized_entries(&tree).is_empty());
+            assert!(tree.join(".git").is_dir() && tree_rec.is_file());
+            assert_eq!(raw_git(&tree, &["rev-parse", "HEAD@{1}"]), tree_draft);
+        }
+    }
+
+    #[test]
+    fn whole_clone_removal_preserves_lost_and_found_and_submodule_work() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (lost, lost_record, _) = volume.additional_clone("lost");
+        let lost_draft = raw_git(
+            &lost,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "lost draft",
+            ],
+        );
+        raw_git(&lost, &["fsck", "--lost-found"]);
+        let saved = lost.join(".git/lost-found/commit").join(lost_draft);
+        assert!(saved.is_file());
+
+        let (parent, parent_record, _) = volume.additional_clone("parent");
+        raw_git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--",
+                volume.remote.to_str().unwrap(),
+                "nested",
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "add submodule"]);
+        raw_git(&parent, &["push", "origin", "HEAD:refs/heads/published"]);
+        raw_git(&parent, &["fetch", "origin"]);
+        let nested = parent.join("nested");
+        let draft = raw_git(
+            &nested,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "submodule draft",
+            ],
+        );
+        raw_git(&nested, &["update-ref", "refs/heads/draft", &draft]);
+        assert!(raw_git(&parent, &["status", "--porcelain"]).is_empty());
+
+        for (clone, record) in [(&lost, &lost_record), (&parent, &parent_record)] {
+            let entries = repository::working_tree_entries(clone).unwrap();
+            repository::evict_working_tree(clone, &entries).unwrap();
+            set_mtime(record, now - Duration::days(60));
+        }
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap();
+
+        assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.clones_scanned, outcome.clones_removed), (2, 0), "{outcome:?}");
+        let reasons = outcome.clones_preserved.join("\n");
+        assert!(
+            reasons.contains("lost-found: a directory that may hold saved work"),
+            "{reasons}"
+        );
+        assert!(reasons.contains("modules: a directory that may hold saved work"), "{reasons}");
+        assert!(saved.is_file() && lost_record.is_file() && parent_record.is_file());
+        let submodule_git = parent.join(".git/modules/nested");
+        assert_eq!(
+            raw_git(
+                &parent,
+                &[
+                    "--git-dir",
+                    submodule_git.to_str().unwrap(),
+                    "--work-tree",
+                    parent.to_str().unwrap(),
+                    "rev-parse",
+                    "refs/heads/draft"
+                ]
+            ),
+            draft
+        );
+    }
+
     #[test]
     fn recent_clones_do_not_probe_an_unavailable_origin_in_either_window() {
         let _fork = super::super::tests::fork_guard();
@@ -9433,5 +10521,209 @@ mod tests {
             "a removal by a walk nobody deferred to resets nothing"
         );
         assert_eq!(ledger_of(&reaper_root), PassLedger::default());
+    }
+    // ------------------------------------------------------------------------
+    // The admission maintenance turn (#17486)
+    // ------------------------------------------------------------------------
+
+    /// A step-scratch entry under `cache/`, three days old.
+    fn stale_scratch(root: &Path) -> PathBuf {
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let stale = cache.join("builder-1.old");
+        std::fs::write(&stale, b"stale").unwrap();
+        set_mtime(&stale, Utc::now() - Duration::days(3));
+        stale
+    }
+
+    /// #17486: the verb handed no budget sweeps to completion — the periodic
+    /// pass is exactly what it was — and handed a spent one it removes
+    /// nothing, evaluates nothing past the first gate and says so, so a turn
+    /// ends inside its window with an honest report instead of being cut off.
+    #[test]
+    fn a_spent_budget_stops_the_verb_before_its_first_removal() {
+        let lookup = |_: &Path, _: &str, _: &str, _: &str| -> PrAtHead { PrAtHead::NoPr };
+        let no_pr = |_: &Path, _: &str, _: u64, _: &str| -> PrAtHead { PrAtHead::NoPr };
+        let volume = Volume::new();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let stale = stale_scratch(&volume.root);
+        let unbounded = reclaim(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args(86_400, 3_600),
+            &lookup,
+            &no_pr,
+            Utc::now(),
+            &Budget::parse(None),
+        )
+        .unwrap();
+        assert!(!unbounded.budget_exhausted, "the periodic pass is never budget-stopped");
+        assert_eq!(unbounded.scratch_removed, 1);
+        assert!(!stale.exists());
+
+        let stale = stale_scratch(&volume.root);
+        let outcome = reclaim(
+            &volume.root,
+            tmp.path(),
+            Path::new("__no_uv__"),
+            &args(86_400, 3_600),
+            &lookup,
+            &no_pr,
+            Utc::now(),
+            &Budget::parse(Some("0")),
+        )
+        .unwrap();
+        assert!(outcome.budget_exhausted, "{outcome:?}");
+        assert_eq!(outcome.scratch_removed, 0);
+        assert_eq!(outcome.scratch_scanned, 0, "not one candidate is evaluated");
+        assert_eq!(outcome.worktrees_scanned, 0, "nothing past the scratch sweep runs");
+        assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
+        assert!(stale.is_file(), "a spent budget removes nothing");
+        // The flag is part of the report an older host must still be able to
+        // read a seat image's answer without.
+        let wire = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(wire["budget_exhausted"], true);
+        let legacy: SeatReclaimOutcome = serde_json::from_str(
+            r#"{"worktrees_scanned":1,"worktrees_removed":0,"worktrees_failed":0,
+                "preserved":[],"bytes":0,"scratch_removed":0,"scratch_scanned":0,
+                "scratch_bytes":0}"#,
+        )
+        .unwrap();
+        assert!(!legacy.budget_exhausted, "a report from an older image is never budget-stopped");
+    }
+
+    /// #17445 under #17486: a budget that runs out before a worktree's build
+    /// trees are checked removes none of them, keeps the worktree, and hands
+    /// back no surviving-path set, so no clone is evicted on a partial one.
+    #[test]
+    fn a_spent_budget_keeps_build_trees_and_yields_no_eviction_set() {
+        let volume = Volume::new();
+        let spent = Budget::parse(Some("0"));
+        let now = Utc::now();
+        let worktree = volume.root.join("cache/standalone");
+        cargo_tree(&worktree.join("target"));
+        age_tree(&worktree, now - chrono::Duration::hours(48));
+
+        let mut outcome = SeatReclaimOutcome::default();
+        let kept = reap_build_trees(&volume.root, &worktree, 86_400, now, &spent, &mut outcome);
+        assert!(kept.is_some_and(|reason| reason.contains("budget spent")), "{kept:?}");
+        assert!(outcome.budget_exhausted);
+        assert_eq!(outcome.build_trees_scanned, 0);
+        assert!(worktree.join("target").is_dir());
+
+        let other = Path::new("/elsewhere");
+        let clone = VolumeClone {
+            path: volume.root.join("repo"),
+            repository: "example/repo".into(),
+            identity_record: volume.root.join("identity.json"),
+            is_primary: false,
+            entries: repository::worktree_entries(&volume.root.join("repo")).unwrap(),
+        };
+        assert!(!clone.entries.is_empty(), "the fixture registers its own checkout");
+        let inventory = VolumeInventory {
+            clones: vec![clone],
+            protected_paths: BTreeSet::from([other.to_path_buf()]),
+        };
+        let mut outcome = SeatReclaimOutcome::default();
+        let surviving = reap_merged_worktrees(
+            &volume.root,
+            &inventory,
+            &args(86_400, 3_600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+            &spent,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(surviving.is_none(), "an incomplete set is never handed to eviction");
+        assert!(outcome.budget_exhausted);
+    }
+
+    /// #17486: the budget is milliseconds, and anything the verb cannot read
+    /// as such bounds nothing — the periodic pass must never be stopped by a
+    /// malformed value.
+    #[test]
+    fn a_budget_is_milliseconds_and_an_unreadable_one_bounds_nothing() {
+        assert!(!Budget::parse(None).exhausted(), "no budget: the verb runs to completion");
+        for unreadable in ["", "bogus", "-5", "1.5", "99999999999999999999"] {
+            assert!(!Budget::parse(Some(unreadable)).exhausted(), "{unreadable:?}");
+        }
+        assert!(Budget::parse(Some("0")).exhausted(), "a zero budget is spent at once");
+        assert!(Budget::parse(Some(" 0 ")).exhausted());
+        assert!(!Budget::parse(Some("5000")).exhausted());
+        let brief = Budget::parse(Some("5"));
+        assert!(!brief.exhausted());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(brief.exhausted(), "the budget runs out");
+    }
+
+    /// #17486: a seat is due one turn per interval, a record it cannot make
+    /// sense of keeps it from taking one, and the record is written without a
+    /// staged file left behind.
+    #[test]
+    fn a_seat_is_due_one_turn_per_interval_and_never_on_a_record_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let now = Utc::now();
+        let interval = std::time::Duration::from_secs(1_800);
+        assert!(turn_due(path, now, interval), "no record: due");
+        record_turn(path, now).unwrap();
+        assert!(!turn_due(path, now, interval), "a turn just taken is not due again");
+        assert!(!turn_due(path, now + Duration::seconds(1_799), interval));
+        assert!(turn_due(path, now + Duration::seconds(1_800), interval), "due at the interval");
+        assert!(turn_due(path, now + Duration::days(1), interval));
+        assert!(
+            !turn_due(path, now - Duration::days(1), interval),
+            "a record from the future is never due"
+        );
+        assert!(
+            !path.join(format!("{MAINTENANCE_RECORD}.tmp")).exists(),
+            "the staged file never lingers"
+        );
+        std::fs::write(path.join(MAINTENANCE_RECORD), b"{not json").unwrap();
+        assert!(!turn_due(path, now + Duration::days(30), interval), "an unreadable record");
+        std::fs::write(path.join(MAINTENANCE_RECORD), br#"{"last_turn_at":"yesterday"}"#).unwrap();
+        assert!(!turn_due(path, now + Duration::days(30), interval), "an undatable record");
+        // A later turn replaces whatever was there.
+        record_turn(path, now).unwrap();
+        assert!(!turn_due(path, now, interval));
+    }
+
+    /// #17486: the window is off at zero, and never longer than one exec of
+    /// the seat verb, so a turn can hold a job no longer than a periodic pass.
+    #[test]
+    fn a_window_is_off_at_zero_and_never_longer_than_the_verbs_exec_budget() {
+        assert_eq!(maintenance_window(0), None);
+        assert_eq!(maintenance_window(60), Some(std::time::Duration::from_secs(60)));
+        assert_eq!(maintenance_window(10_000), Some(docker::EXEC_TIMEOUT));
+    }
+
+    /// #17486: a turn speaks the walk's outcome vocabulary, plus `abandoned`
+    /// for a turn its window ended and `skip(recent)` for one its seat's
+    /// interval deferred; `recent` is a benign skip for the walk alike.
+    #[test]
+    fn every_turn_speaks_the_walks_vocabulary_plus_its_own_two_tokens() {
+        assert_eq!(MaintenanceTurn::Recent.token(), "skip(recent)");
+        assert_eq!(MaintenanceTurn::Abandoned.token(), "abandoned");
+        let ran = Box::new(SeatReclaimOutcome::default());
+        assert_eq!(MaintenanceTurn::Ran(ran).token(), "reclaimed");
+        let spent = SeatReclaimOutcome {
+            budget_exhausted: true,
+            ..SeatReclaimOutcome::default()
+        };
+        assert_eq!(MaintenanceTurn::Ran(Box::new(spent)).token(), "abandoned");
+        let failed = MaintenanceTurn::Failed(SeatSkip::EndpointUnusable("refused".into()));
+        assert_eq!(failed.token(), "skip(image)");
+        assert!(!MaintenanceTurn::Recent.attempted());
+        assert!(MaintenanceTurn::Abandoned.attempted());
+        assert!(failed.attempted());
+
+        assert_eq!(seat_outcome(&Err(SeatSkip::Recent)), "skip(recent)");
+        assert_eq!(SeatSkip::Recent.token(), "recent");
+        assert!(SeatSkip::Recent.is_benign());
+        assert_eq!(SeatSkip::Recent.failure_token(), None);
     }
 }

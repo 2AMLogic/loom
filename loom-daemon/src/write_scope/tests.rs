@@ -1106,6 +1106,11 @@ fn daemon_write_paths_are_scoped() {
             "forge_cmd.rs",
             Via("cli/forge_action.rs", "every writing forge verb is vetted first"),
         ),
+        // #17593: an ordinary comment or filing sent through the github-write
+        // Worker. The Worker's key reaches every repository its policy admits,
+        // so `try_comment` / `try_create_issue` ask `may_write_from_at` before
+        // any request, for the agent `gh` front as for the `forge` verbs.
+        ("forge_write_worker.rs", Gated),
         (
             "forge_comment.rs",
             Via("cli/forge_action.rs", "the `forge comment` verb is vetted via write_target; the internal `post_comment` sites are pre-vetted by their own callers"),
