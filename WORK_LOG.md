@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17604**: fleet-dispatch: size the write budget above measured demand and let the store turn it off (#17602)
+- **PR #17535**: fix(api-keys-pool): back off transient Z.ai refusals per key at the egress proxy
+- **Issue #17602** (closed): Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
 - **PR #17600**: feat(burst): captain controls through MCP; crew burst state in status, ticks and run spans
 - **PR #17599**: fleet-dispatch: pace the remaining direct writes with the captain's budget (#17578)
 - **PR #17595**: feat(forge): route ordinary role comments and proposal issues through the github-write Worker
