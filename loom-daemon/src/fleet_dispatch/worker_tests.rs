@@ -302,6 +302,29 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
     assert!(refused[1].get("retry_after_s").is_none());
 
     assert_eq!(refusal_token(RefusalReason::WriteHeld), "captain_write_held");
+    // #17578: the budget's refusal reads back the same way.
+    assert_eq!(refusal_token(RefusalReason::WriteQueued), "captain_write_queued");
+    reset_for_test();
+    let queued = TestServer::start(|path, _| {
+        assert_eq!(path, proto::CLAIM_PATH);
+        (
+            200,
+            json!({"server_epoch": "e1", "granted": false, "reason": "write_queued",
+                   "retry_after_s": 15}),
+        )
+    });
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &queued.url(), true);
+    assert_eq!(
+        claim(dir.path(), 7, StepRole::Judge, None),
+        Ask::Refused(
+            RefusalReason::WriteQueued,
+            crate::fleet_dispatch::worker::Refusal {
+                held_by: None,
+                retry_after_s: Some(15),
+            }
+        )
+    );
     reset_for_test();
     let holding = TestServer::start(|path, _| {
         assert_eq!(path, proto::CLAIM_PATH);
