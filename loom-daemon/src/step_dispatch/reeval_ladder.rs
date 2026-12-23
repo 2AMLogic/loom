@@ -57,6 +57,19 @@
 //!
 //! A marker written before this carries no head. It keeps the time-only rule
 //! until the step after it rewrites it.
+//!
+//! # Which release (#17697)
+//!
+//! A release is not only "the label is gone at this head". An operator can
+//! release a hold, watch the run hold the PR again, and release it once more
+//! at the same head; the label's removal leaves nothing the tick can read, so
+//! an ordinary merge also records the trusted thread around the release
+//! ([`HoldObservation::thread`]): Champion's hold notices and the trusted
+//! comments that are not Champion's own output. A new notice or a new
+//! comment makes the next removal a new release; Champion's acknowledgement
+//! of a release does not, so one release buys one run. A side that did not
+//! read the thread has no `thread`, and nothing is concluded from it: the
+//! release is then decided by `release` and `inputs` alone, as before.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -105,17 +118,25 @@ pub struct HoldObservation {
     /// comments or a label release. A failed read supplies no revision.
     pub reviews: Option<u64>,
     pub inputs: Option<u64>,
+    /// Which release of the hold an ordinary merge saw: the identity of the
+    /// trusted thread around it (#17697). `None` when the thread was not
+    /// read, on a hold re-evaluation (whose `release` already carries its
+    /// thread), and on a marker written before #17697.
+    #[serde(default)]
+    pub thread: Option<u64>,
 }
 
 impl HoldObservation {
     /// A head-only rung predates input-aware evaluations. A verified release
     /// gets one look, after which the new rung carries what that run saw.
+    /// An unread thread on either side settles nothing.
     #[must_use]
     pub fn changed_since(self, previous: Option<Self>) -> bool {
         previous.is_none_or(|old| {
             old.release != self.release
                 || (self.reviews.is_some() && self.reviews != old.reviews)
                 || old.inputs.zip(self.inputs).is_some_and(|(a, b)| a != b)
+                || old.thread.zip(self.thread).is_some_and(|(a, b)| a != b)
         })
     }
 }
@@ -202,6 +223,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
     let mut release = None;
     let mut reviews = None;
     let mut inputs = None;
+    let mut thread = None;
     for kv in inner.split_whitespace() {
         match kv.split_once('=') {
             Some(("step", v)) => step = v.parse::<StepRole>().ok(),
@@ -214,6 +236,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
             Some(("release", v)) => release = u64::from_str_radix(v, 16).ok(),
             Some(("reviews", v)) => reviews = u64::from_str_radix(v, 16).ok(),
             Some(("inputs", v)) => inputs = u64::from_str_radix(v, 16).ok(),
+            Some(("thread", v)) => thread = u64::from_str_radix(v, 16).ok(),
             Some(("head", v)) => head = valid_sha(v).then(|| v.to_string()),
             _ => {}
         }
@@ -227,6 +250,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
             release,
             reviews,
             inputs,
+            thread,
         }),
     })
 }
@@ -270,6 +294,9 @@ pub fn render(r: &Reeval) -> String {
         }
         if let Some(inputs) = seen.inputs {
             let _ = write!(observation, " inputs={inputs:016x}");
+        }
+        if let Some(thread) = seen.thread {
+            let _ = write!(observation, " thread={thread:016x}");
         }
     }
     format!(
@@ -370,8 +397,9 @@ impl<F: crate::operator_decision::cli::Forge> BodyForge for F {
 pub struct RecordError {
     /// The next rung after the stored one, due `now + rung_delay(rung)`: what
     /// the marker would have said. When the read itself failed the stored
-    /// rung is unknown, and this is rung 0.
-    pub attempted: Reeval,
+    /// rung is unknown, and this is rung 0. Boxed: it rides as the `Err` of
+    /// [`record`], which `clippy::result_large_err` bounds in size.
+    pub attempted: Box<Reeval>,
     pub error: String,
 }
 
@@ -403,14 +431,14 @@ pub fn record<F: BodyForge + ?Sized>(
         None
     };
     let body = forge.body(u64::from(item)).map_err(|error| RecordError {
-        attempted: advance("", step, now, head, observation).1,
+        attempted: Box::new(advance("", step, now, head, observation).1),
         error,
     })?;
     let (new_body, rec) = advance(&body, step, now, head, observation);
     forge
         .set_body(u64::from(item), &new_body)
         .map_err(|error| RecordError {
-            attempted: rec.clone(),
+            attempted: Box::new(rec.clone()),
             error,
         })?;
     Ok(rec)

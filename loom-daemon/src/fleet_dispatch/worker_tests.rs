@@ -1263,7 +1263,8 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
                 Some(crate::step_dispatch::reeval_ladder::HoldObservation {
                     release: 1,
                     reviews: Some(2),
-                    inputs: None,
+                    inputs: Some(3),
+                    thread: Some(4),
                 });
         }
         let Ask::Granted(grant) =
@@ -1280,6 +1281,10 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
             assert_eq!(fp["head"], "abc123");
             assert_eq!(fp["hold_observation"]["release"], 1);
             assert_eq!(fp["hold_observation"]["reviews"], 2);
+            // #17697: which release it was rides beside the head; what else
+            // the run saw does not.
+            assert_eq!(fp["hold_observation"]["thread"], 4);
+            assert!(fp["hold_observation"]["inputs"].is_null());
             assert!(fp.get("checks").is_none());
         } else {
             assert!(release.get("fingerprint").is_none());

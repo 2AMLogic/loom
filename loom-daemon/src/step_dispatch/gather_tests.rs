@@ -1263,7 +1263,7 @@ mod held_at_head {
                     reviews: &mut |_| unreachable!(),
                 }
                 .fingerprint(Step::ChampionHoldReevaluate, &rows[0]);
-                assert_eq!(result, Err(StepInputSkip::Incomplete));
+                assert!(matches!(result, Err(StepInputSkip::Incomplete)), "{result:?}");
             }
             assert_eq!(
                 items[0].step() == Some(Step::ChampionHoldReevaluate),
@@ -3963,6 +3963,8 @@ mod step_inputs {
         reviews: Option<Vec<Value>>,
         /// Every PR has its base branch's tip.
         base: bool,
+        /// The tip a PR's base branch is at, when it is not [`BASE`] (a move).
+        base_tip: Option<String>,
         /// Every PR has its head.
         head: bool,
     }
@@ -3987,7 +3989,12 @@ mod step_inputs {
         let mut source = InputSource {
             heads: &heads,
             checks: worklist(reads.summaries.as_ref()),
-            base: &mut |_| reads.base.then(|| BASE.to_string()),
+            base: &mut |_| {
+                reads
+                    .base_tip
+                    .clone()
+                    .or_else(|| reads.base.then(|| BASE.to_string()))
+            },
             auth: "auth-v1",
             time_only_holds: &HashSet::new(),
             listing: &mut |row: &RestIssue| {
@@ -4498,6 +4505,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base,
                     head: true,
+                    ..Reads::default()
                 },
             )
         };
@@ -4539,6 +4547,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             )
             .1
@@ -4574,6 +4583,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             items
@@ -4613,6 +4623,7 @@ esac"#,
                 reviews: Some(reviews()),
                 base: true,
                 head: true,
+                ..Reads::default()
             },
         );
         assert_eq!(set, 3);
@@ -4635,6 +4646,7 @@ esac"#,
                     listing: Some(listing()),
                     reviews: formal,
                     summaries: Some(all_summaries()),
+                    ..Reads::default()
                 },
             );
             Gathered {
@@ -4704,6 +4716,7 @@ esac"#,
                     listing: Some(vec![]),
                     reviews: Some(vec![]),
                     summaries: Some(all_summaries()),
+                    ..Reads::default()
                 },
             );
             let heads = if head {
@@ -4788,6 +4801,17 @@ esac"#,
 
         /// One crew's tick over `pr`: the PR drawn, or the row that says why not.
         fn draw(pr: &Pr, ledger: &OutcomeLedger, minute: i64) -> Result<Candidate, Box<StateRow>> {
+            draw_reading(pr, ledger, minute, |reads| reads)
+        }
+
+        /// [`draw`] with the forge reads `reading` leaves the crew: every
+        /// read answers, unless it says otherwise.
+        fn draw_reading(
+            pr: &Pr,
+            ledger: &OutcomeLedger,
+            minute: i64,
+            reading: impl FnOnce(Reads) -> Reads,
+        ) -> Result<Candidate, Box<StateRow>> {
             let labels: &[&str] = if pr.held {
                 &["loom:pr", "loom:blocked"]
             } else {
@@ -4811,13 +4835,14 @@ esac"#,
             let (_, items, _, _) = fill_with(
                 items,
                 &rows,
-                Reads {
+                reading(Reads {
                     head: true,
                     base: true,
                     listing: Some(pr.comments.clone()),
                     reviews: Some(vec![]),
                     summaries: Some(all_summaries()),
-                },
+                    ..Reads::default()
+                }),
             );
             let heads = HashMap::from([(PR, HEAD.to_owned())]);
             let inputs = draw_inputs(items, &rows, |_, _| None);
@@ -5024,16 +5049,25 @@ esac"#,
             }
         }
 
-        /// PINNED, NOT ENDORSED (#17697): a second release at the same head.
-        /// The run the first release bought ended `held`, so the operator
-        /// releases again. A release is identified by step and head alone, so
-        /// the captain reads the second as the one that run already evaluated
-        /// and refuses it until its timer ends. The worker's rung does lift
-        /// when another input moved with the release (here the operator's
-        /// comment; a new base tip does the same), which is how the reported
-        /// gate comes to flip from the rung to the captain's hold.
-        #[test]
-        fn a_second_release_at_the_same_head_waits_for_the_captains_timer() {
+        /// #17697: the run the first release bought ended `held` at minute
+        /// 92, so the captain holds `champion_merge` until 122 and the rung
+        /// stands until 152. The operator releases again at the same head:
+        /// the label is gone once more.
+        struct ReleasedAgain {
+            captain: Table,
+            pr: Pr,
+            b: OutcomeLedger,
+            other: OutcomeLedger,
+        }
+
+        /// One trusted comment posted since that run.
+        fn since_that_run(body: &str) -> Vec<Value> {
+            vec![json!({
+                "id": 3, "body": body, "updated_at": "2026-12-03T13:40:00Z",
+            })]
+        }
+
+        fn released_again() -> ReleasedAgain {
             let Held {
                 mut captain,
                 mut pr,
@@ -5045,33 +5079,206 @@ esac"#,
             let id = claim(&mut captain, "crew-b", &mut b, &merge, 90).unwrap();
             let rung = end_held(&mut captain, "crew-b", &mut b, (&merge, &id), &mut pr, 92);
             assert_eq!(rung.next, at(152));
-
-            // Released again with nothing else changed: the rung still binds,
-            // so no crew asks the captain at all.
+            let seen = rung.observation.expect("the run evaluated a release");
+            assert!(seen.thread.is_some(), "the rung names which release it was: {seen:?}");
             pr.held = false;
-            let mut other = OutcomeLedger::default();
-            let row = draw(&pr, &other, 100).unwrap_err();
-            assert_eq!(gate(&row), (Some("forge_ladder"), None, Some(at(152))));
+            ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other: OutcomeLedger::default(),
+            }
+        }
 
-            // Released again with a comment: drawn, and refused.
-            pr.comments = vec![json!({
-                "id": 3, "body": "Released again.", "updated_at": "2026-12-03T13:40:00Z",
-            })];
-            for (crew, ledger) in [("crew-b", &mut b), ("crew-c", &mut other)] {
-                let again = draw(&pr, ledger, 100).unwrap();
+        /// Nothing new on the PR: the second removal is the release that run
+        /// already evaluated. The rung holds every crew, and a crew whose
+        /// rung lifted for another reason (the base moved) is refused by the
+        /// captain as the same release until its timer ends. A base move
+        /// alone is not a release.
+        #[test]
+        fn a_second_release_with_nothing_new_waits_for_the_rung_and_the_timer() {
+            let ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other,
+            } = released_again();
+            for ledger in [&other, &restored(&other, 99)] {
+                let row = draw(&pr, ledger, 100).unwrap_err();
+                assert_eq!(gate(&row), (Some("forge_ladder"), None, Some(at(152))));
+            }
+            let moved = |reads| Reads {
+                base_tip: Some("moved".into()),
+                ..reads
+            };
+            let mut captain = captain;
+            for (crew, mut ledger) in [("crew-b", b), ("crew-c", other.clone())] {
+                let again = draw_reading(&pr, &ledger, 100, moved).unwrap();
                 assert_eq!(again.step, Step::ChampionMerge);
-                assert_eq!(claim(&mut captain, crew, ledger, &again, 100), None);
-                let row = draw(&pr, ledger, 101).unwrap_err();
+                assert_eq!(claim(&mut captain, crew, &mut ledger, &again, 100), None);
+                let row = draw_reading(&pr, &ledger, 101, moved).unwrap_err();
                 assert_eq!(
                     gate(&row),
                     (Some("captain_hold"), Some("champion_merge"), Some(at(122))),
-                    "armed by the run after the release, not by the hold it released"
+                    "the same release keeps the timer"
                 );
             }
+            // The timer, not the base move, is what lets it through.
+            let mut ledger = other;
+            let retry = draw_reading(&pr, &ledger, 122, moved).unwrap();
+            assert!(claim(&mut captain, "crew-c", &mut ledger, &retry, 122).is_some());
+        }
 
-            // The timer, not the release, is what lets it through.
-            let retry = draw(&pr, &other, 122).unwrap();
+        /// A release comment, or a new hold notice the operator then removes
+        /// the label under, is a new release: the rung lifts and the captain
+        /// grants before its timer, whichever crew asks. One release still
+        /// buys one run: once that run held the PR again with nothing newer,
+        /// the next removal waits.
+        #[test]
+        fn a_second_release_with_new_evidence_is_granted_before_the_captains_timer() {
+            let ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other,
+            } = released_again();
+            let notice = format!(
+                "{}\n<!-- champion:hold-state head={HEAD} -->\nHolding\n\n*Automated by \
+                 Champion role*",
+                crate::champion_hold::CRITICAL_FILE_HOLD_MARKER
+            );
+            for comments in [since_that_run("Released again."), since_that_run(&notice)] {
+                let released = Pr {
+                    comments: comments.clone(),
+                    ..pr.clone()
+                };
+                for (crew, mut ledger) in [
+                    ("crew-b", b.clone()),
+                    ("crew-c", other.clone()),
+                    ("crew-c", restored(&other, 99)),
+                ] {
+                    let mut captain = captain.clone();
+                    let again = draw(&released, &ledger, 100).unwrap();
+                    assert_eq!(again.step, Step::ChampionMerge);
+                    let id = claim(&mut captain, crew, &mut ledger, &again, 100)
+                        .unwrap_or_else(|| panic!("{crew} is granted: {comments:?}"));
+                    // The run holds the PR again, posting nothing newer.
+                    let mut held = Pr {
+                        held: true,
+                        ..released.clone()
+                    };
+                    let rung =
+                        end_held(&mut captain, crew, &mut ledger, (&again, &id), &mut held, 102);
+                    // Rung 2 is an hour, like the two before it.
+                    assert_eq!(rung.next, at(162));
+                    held.held = false;
+                    let row = draw(&held, &ledger, 110).unwrap_err();
+                    assert_eq!(
+                        gate(&row),
+                        (Some("forge_ladder"), None, Some(at(162))),
+                        "the same release, seen again, stays held"
+                    );
+                }
+            }
+        }
+
+        /// The run's own acknowledgement of the release is not a new one. It
+        /// lifts the rung, since it is a new trusted comment, and the captain
+        /// then holds the PR as the same release until its timer ends.
+        #[test]
+        fn the_runs_own_release_acknowledgement_buys_no_second_run() {
+            let ReleasedAgain {
+                mut captain,
+                pr,
+                mut other,
+                ..
+            } = released_again();
+            let acknowledged = Pr {
+                comments: since_that_run(&format!(
+                    "{}\n<!-- champion:hold-state head={HEAD} -->\nReleased.\n\n*Automated by \
+                     Champion role*",
+                    crate::champion_hold::CRITICAL_FILE_RELEASED_MARKER
+                )),
+                ..pr
+            };
+            let again = draw(&acknowledged, &other, 100).unwrap();
+            assert_eq!(claim(&mut captain, "crew-c", &mut other, &again, 100), None);
+            let row = draw(&acknowledged, &other, 101).unwrap_err();
+            assert_eq!(gate(&row), (Some("captain_hold"), Some("champion_merge"), Some(at(122))));
+            let retry = draw(&acknowledged, &other, 122).unwrap();
             assert!(claim(&mut captain, "crew-c", &mut other, &retry, 122).is_some());
+        }
+
+        /// A thread the draw could not read says nothing. A second release is
+        /// not seen as new (the comment it rests on may be there, unread).
+        /// A first release is still granted with CI or the base tip unread:
+        /// its evidence is the step and the head alone.
+        #[test]
+        fn an_unread_thread_is_not_a_new_release() {
+            let ReleasedAgain { pr, other, .. } = released_again();
+            let commented = Pr {
+                comments: since_that_run("Released again."),
+                ..pr
+            };
+            let row = draw_reading(&commented, &other, 100, |reads| Reads {
+                listing: None,
+                ..reads
+            })
+            .unwrap_err();
+            assert_eq!(gate(&row), (Some("forge_ladder"), None, Some(at(152))));
+            // Read on the next tick, the comment is the new release it is.
+            assert!(draw(&commented, &other, 100).is_ok());
+
+            let Held { captain, pr, b, .. } = held();
+            let released = Pr { held: false, ..pr };
+            fn first_release(
+                b: &OutcomeLedger,
+                captain: &Table,
+                released: &Pr,
+                unread: impl FnOnce(Reads) -> Reads,
+            ) {
+                let mut ledger = b.clone();
+                let mut captain = captain.clone();
+                let merge = draw_reading(released, &ledger, 90, unread).unwrap();
+                let inputs = step_inputs(merge.step, &merge.item).unwrap();
+                assert!(inputs.fingerprint.released_hold);
+                assert!(!inputs.fingerprint.is_complete_for(&inputs.kind));
+                assert_eq!(inputs.fingerprint.hold_observation.unwrap().thread, None);
+                assert!(
+                    claim(&mut captain, "crew-b", &mut ledger, &merge, 90).is_some(),
+                    "a first release is granted on the step and the head alone"
+                );
+            }
+            first_release(&b, &captain, &released, |reads| Reads {
+                summaries: None,
+                ..reads
+            });
+            first_release(&b, &captain, &released, |reads| Reads {
+                base: false,
+                ..reads
+            });
+        }
+
+        /// A crew's own fast-fail brake still holds a second release.
+        #[test]
+        fn an_independent_fast_fail_still_holds_a_second_release() {
+            let ReleasedAgain {
+                mut captain,
+                pr,
+                mut other,
+                ..
+            } = released_again();
+            other.arm(PR, ROLE, at(110), CooldownCause::FastFail, at(99));
+            let released = Pr {
+                comments: since_that_run("Released again."),
+                ..pr
+            };
+            for ledger in [&other, &restored(&other, 99)] {
+                let row = draw(&released, ledger, 100).unwrap_err();
+                assert_eq!(gate(&row), (Some("fast_fail"), None, Some(at(110))));
+            }
+            let again = draw(&released, &other, 110).unwrap();
+            assert!(claim(&mut captain, "crew-c", &mut other, &again, 110).is_some());
         }
     }
 
@@ -5111,6 +5318,7 @@ esac"#,
             }
             .fingerprint(step, &pr)
             .unwrap()
+            .fingerprint
         };
         let held = observed("APPROVED", "auth-1");
         assert_eq!(legacy(&held), legacy(&observed("APPROVED", "auth-1")));
@@ -5170,6 +5378,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             let claim =
@@ -5242,6 +5451,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             assert_eq!(set, 4, "{state}");

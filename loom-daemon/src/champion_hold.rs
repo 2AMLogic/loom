@@ -233,6 +233,15 @@ pub(crate) fn is_champion_output(comment: &str) -> bool {
     }
 }
 
+/// Whether a trusted comment opens with one of Champion's hold notices
+/// ([`standing_hold`]'s `held` rows). The release acknowledgement of a hold
+/// carries the same `champion:hold-state` record but is no hold (#17697).
+pub(crate) fn is_hold_notice(body: &str) -> bool {
+    body.starts_with(MERGE_RISK_HOLD_MARKER)
+        || body.starts_with(CRITICAL_FILE_HOLD_MARKER)
+        || body.starts_with(ratification::HOLD_MARKER)
+}
+
 /// Whether the latest ratification notice is a hold whose Doctor handoff is
 /// still pending (`champion:ratification-doctor-pending`). Champion retries
 /// that handoff at the same head; a label write that fails again leaves the
