@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T20:22:03Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T21:51:11Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -106,8 +106,6 @@ Issues currently being built (`loom:building`).
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
-- **#17713**: Decide whether promptProfile "auto" becomes the default for new installs
-- **#17729**: notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
 
 ## PRs Awaiting Review
 
@@ -262,9 +260,7 @@ Issues carrying `loom:curated`.
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it *(curated)*
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
-- **#17713**: Decide whether promptProfile "auto" becomes the default for new installs *(curated)*
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)* *(held)*
-- **#17729**: notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -288,11 +284,11 @@ Issues carrying `loom:curated`.
 | Very important | 3 |
 | Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 17 |
+| In Progress (`loom:building`) | 15 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 17 |
-| Curated | 124 |
+| Curated | 122 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
