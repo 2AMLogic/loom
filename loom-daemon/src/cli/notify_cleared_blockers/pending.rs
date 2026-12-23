@@ -3,8 +3,9 @@
 //! population and shared by this user's worktrees for the same forge/repo.
 
 use super::{
-    has_label, post_comment, read_issue, record, unpark_protected, Artifact, LocalWriter, Notified,
-    NotifyClearedBlockersArgs, UnparkEdit, Unparked,
+    comment_body_for, has_label, post_comment, read_issue, record, split_state, unpark_protected,
+    write, Artifact, LocalWriter, Notified, NotifyClearedBlockersArgs, Split, SplitState,
+    UnparkEdit, Unparked,
 };
 use crate::forge_etag_store::{host_scope, Target};
 use crate::fs_util::{write_atomic, AtomicOpts, FileLock};
@@ -120,6 +121,10 @@ pub(super) struct Notice {
     marker: String,
     park: String,
     comment: String,
+    /// The comment for a release that dropped `loom:issue` and then found a
+    /// child no longer closed (#17729). Absent for every other release.
+    #[serde(default)]
+    reopened: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,7 +146,13 @@ fn park_fingerprint(body: &str) -> String {
 }
 
 impl Notice {
-    pub(super) fn new(cited: &[i64], edit: UnparkEdit, body: &str, comment: String) -> Self {
+    pub(super) fn new(
+        cited: &[i64],
+        edit: UnparkEdit,
+        body: &str,
+        comment: String,
+        reopened: Option<String>,
+    ) -> Self {
         // An advisory or an earlier unpark can already carry the same blocker
         // markers. Identify this specific delivery if a POST loses its reply.
         let id = uuid::Uuid::new_v4();
@@ -151,11 +162,13 @@ impl Notice {
             park: park_fingerprint(body),
             marker: format!("<!-- loom:unpark-notice id={id} -->"),
             comment,
+            reopened,
         }
     }
 
     /// True for a new POST or its dry-run preview. On an unknown outcome keep the
-    /// receipt. Retrying reads live state and comments and never edits labels.
+    /// receipt. Retrying reads live state and comments, and edits labels only to
+    /// put back a `loom:issue` whose child reopened ([`Self::settled_split`]).
     pub(super) fn deliver(
         &self,
         store: &Store,
@@ -213,7 +226,12 @@ impl Notice {
                 )),
             );
         }
-        let body = format!("{}\n{}", self.comment, self.marker);
+        let comment = if self.edit.drop_issue {
+            self.settled_split(store, repo, number, root)?
+        } else {
+            self.comment.clone()
+        };
+        let body = format!("{}\n{}", comment, self.marker);
         ensure!(
             post_comment(Artifact::Issue, number, &body, repo, root),
             "could not post the unpark notice; retained for retry"
@@ -221,5 +239,61 @@ impl Notice {
         record(number, true, None);
         store.retire(number)?;
         Ok(true)
+    }
+
+    /// The comment to post for a release that dropped `loom:issue` (#17729).
+    /// A child can reopen between the split check and the release, so the
+    /// children are read again here. All closed: the saved comment stands.
+    /// Anything else puts `loom:issue` back and describes that instead. An
+    /// unreadable state posts nothing and keeps the receipt.
+    fn settled_split(&self, store: &Store, repo: &str, number: i64, root: &Path) -> Result<String> {
+        let parent = u32::try_from(number).context("unpark result could not be confirmed")?;
+        let state = split_state(root, repo, parent).with_context(|| {
+            format!(
+                "unpark result could not be confirmed: the children of #{number} could not be read"
+            )
+        })?;
+        let SplitState::AllClosed(_) = state else {
+            let n = number.to_string();
+            ensure!(
+                write(
+                    number,
+                    repo,
+                    root,
+                    "notify.unpark",
+                    &["issue", "edit", &n, "--add-label", "loom:issue"],
+                ),
+                "a child of split tracker #{number} is no longer closed, but `loom:issue` could not be put back; retained for retry"
+            );
+            record(number, false, Some((vec!["loom:issue".to_owned()], Vec::new())));
+            // From here the receipt describes the corrected issue, so a retry
+            // after a lost reply confirms against it.
+            let reopened = self.reopened.clone().unwrap_or_else(|| {
+                comment_body_for(
+                    Artifact::Issue,
+                    &self.cited,
+                    &[],
+                    Some(&self.edit),
+                    false,
+                    Split::Reopened,
+                )
+            });
+            store.save(
+                number,
+                &Self {
+                    cited: self.cited.clone(),
+                    edit: UnparkEdit {
+                        drop_issue: false,
+                        ..self.edit
+                    },
+                    marker: self.marker.clone(),
+                    park: self.park.clone(),
+                    comment: reopened.clone(),
+                    reopened: None,
+                },
+            )?;
+            return Ok(reopened);
+        };
+        Ok(self.comment.clone())
     }
 }

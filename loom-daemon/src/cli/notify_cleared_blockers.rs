@@ -32,7 +32,8 @@
 //! one GraphQL point per 100 citers. The one remaining GraphQL read of the
 //! scan is `--pr`'s closing references. A local unpark repeats the evidence
 //! reads for that issue under the writer lock. An issue carrying `loom:issue`
-//! also needs its split state checked before the writer removes that label.
+//! also needs its split state checked before the writer removes that label,
+//! and once more before the notice that says why.
 //!
 //! # This command WRITES, unlike `check-stale-blocked`
 //!
@@ -47,6 +48,11 @@
 //! it still carries ([`finished_split_children`], #17222): the children carry
 //! the code, so the unpark must not leave it dispatchable. Every other case
 //! stays comment-only. `--dry-run` restores a read-only preview.
+//!
+//! An unreadable split state before the release keeps the hold. The notice
+//! reads the children again before it is posted (#17729): a child that
+//! reopened in between puts `loom:issue` back, and the notice says so instead
+//! of calling the tracker finished.
 //!
 //! # Idempotency
 //!
@@ -72,7 +78,7 @@ use crate::dep_recheck::extract::{Input, EPIC_PHASE_LABEL};
 use crate::fleet_curation_broker::{Broker, Transport, UnparkDestination as Destination};
 use crate::forge_listing::RestIssue;
 use crate::gh_invocation::GhTarget;
-use crate::parent_link;
+use crate::parent_link::{self, SplitState};
 use crate::script_helpers::{gh_read, gh_write};
 use crate::stale_blocked::notify::{self, marker_for};
 use crate::stale_blocked::{batch, budget, classify, resolved, Artifact, Evidence, Verdict};
@@ -428,7 +434,7 @@ impl NotifyClearedBlockersArgs {
                     "{kind_label} #{number}: unpark failed; no comment posted"
                 ));
             }
-            let body = comment_body_for(kind, cited, reasons, None, false, &[]);
+            let body = comment_body_for(kind, cited, reasons, None, false, Split::Untouched);
             let posted = post_comment(kind, number, &body, target, writer.root);
             record(number, posted, None);
             return WriteOutcome::Done {
@@ -643,7 +649,20 @@ fn comment_body(
     reasons: &[String],
     unparked: Option<&UnparkEdit>,
 ) -> String {
-    comment_body_for(kind, cited, reasons, unparked, false, &[])
+    comment_body_for(kind, cited, reasons, unparked, false, Split::Untouched)
+}
+
+/// What an unpark notice says about a split tracker (#17222).
+#[derive(Clone, Copy)]
+enum Split<'a> {
+    /// Not a finished split tracker: `loom:issue` was left alone.
+    Untouched,
+    /// The tracker's children are all closed, so `loom:issue` came off with
+    /// the hold.
+    AllClosed(&'a [u32]),
+    /// `loom:issue` came off, but a child is no longer closed, so it was put
+    /// back (#17729).
+    Reopened,
 }
 
 /// [`comment_body`] with the `--resweep` wording: there is no close event, so
@@ -652,15 +671,14 @@ fn comment_body(
 /// `unparked` is the edit an eligible unpark made; `None` leaves the
 /// comment-only advisory. Its destination selects the transition sentence:
 /// `loom:curated` restored, or the issue returned to Curator (#17441).
-/// `split_children` are the children of a finished split tracker whose unpark
-/// also removed `loom:issue` (#17222); empty for every other unpark.
+/// `split` selects what is said about a split tracker (#17222).
 fn comment_body_for(
     kind: Artifact,
     cited: &[i64],
     reasons: &[String],
     unparked: Option<&UnparkEdit>,
     resweep: bool,
-    split_children: &[u32],
+    split: Split<'_>,
 ) -> String {
     let refs: Vec<String> = cited.iter().map(|n| format!("#{n}")).collect();
     let when = if resweep { "closed" } else { "just closed" };
@@ -696,17 +714,29 @@ fn comment_body_for(
                 );
             }
         }
-        if split_children.is_empty() {
-            body.push_str("Promotion to `loom:issue` is unchanged: Champion or a human decides.\n");
-        } else {
-            let kids: Vec<String> = split_children.iter().map(|n| format!("#{n}")).collect();
-            body.push_str(&format!(
-                "This is a split tracker whose children are all closed ({}): the children \
-                 carry the code, so `loom:issue` was removed rather than left in place — a \
-                 Builder has nothing to build (#17222). It re-enters intake/curation, where \
-                 Curator can close it as already covered.\n",
-                kids.join(" ")
-            ));
+        match split {
+            Split::Untouched => {
+                body.push_str(
+                    "Promotion to `loom:issue` is unchanged: Champion or a human decides.\n",
+                );
+            }
+            Split::AllClosed(children) => {
+                let kids: Vec<String> = children.iter().map(|n| format!("#{n}")).collect();
+                body.push_str(&format!(
+                    "This is a split tracker whose children are all closed ({}): the children \
+                     carry the code, so `loom:issue` was removed rather than left in place — a \
+                     Builder has nothing to build (#17222). It re-enters intake/curation, where \
+                     Curator can close it as already covered.\n",
+                    kids.join(" ")
+                ));
+            }
+            Split::Reopened => {
+                body.push_str(
+                    "This is a split tracker whose children were all closed when the hold was \
+                     released, but no longer are: `loom:issue` was removed with the hold and \
+                     has been put back (#17222).\n",
+                );
+            }
         }
     } else {
         body.push_str(
@@ -779,29 +809,46 @@ fn unpark_eligible(kind: Artifact, labels: &[String], body: &str, ev: &Evidence)
 /// The children of a finished split tracker an unpark is about to release
 /// (#17222): a parent whose children exist and are all closed. Only an issue
 /// that still carries `loom:issue` has a queue label to drop, so only that
-/// one is read. An unreadable split state is never evidence, and the guard
-/// logs that fail-open.
+/// one is read.
+///
+/// Unlike the other `loom:issue` writers, an unreadable split state is not
+/// fail-open here (#17729). The release either drops `loom:issue` or leaves
+/// it, and without the children neither is known to be right: dropping it on
+/// a tracker that is not finished takes the issue out of the queue, and
+/// leaving it on a finished one returns an empty tracker to the Builder
+/// queue. The hold stays, and the next trigger reads again.
 fn finished_split_children(
     root: &Path,
     scanned: Option<&str>,
     number: i64,
     labels: &[String],
-) -> Vec<u32> {
+) -> Result<Vec<u32>> {
     if !has_label(labels, "loom:issue") {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let (Some(slug), Ok(parent)) = (scanned, u32::try_from(number)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    parent_link::finished_split_tracker(
-        "notify-cleared-blockers: unpark",
-        Path::new(&crate::gh_invocation::gh_bin()),
-        root,
-        slug,
-        parent,
-        crate::cmd_out::DEFAULT_TIMEOUT,
-    )
-    .unwrap_or_default()
+    match split_state(root, slug, parent)? {
+        SplitState::AllClosed(kids) => {
+            let list: Vec<String> = kids.iter().map(|n| format!("#{n}")).collect();
+            log::info!(
+                "notify-cleared-blockers: unpark: #{parent} in {slug} is a split tracker whose \
+                 children are all closed ({}) — the children carry the code, so `loom:issue` \
+                 comes off with the hold (#17222)",
+                list.join(" ")
+            );
+            Ok(kids)
+        }
+        SplitState::NoChildren | SplitState::OpenChildren(_) => Ok(Vec::new()),
+    }
+}
+
+/// [`parent_link::split_state`] under the unpark's own `gh` deadline, with the
+/// error that names the unreadable tracker (#17729).
+fn split_state(root: &Path, slug: &str, parent: u32) -> Result<SplitState> {
+    parent_link::split_state_bounded(crate::cmd_out::DEFAULT_TIMEOUT, root, slug, parent)
+        .with_context(|| format!("the split state of #{parent} in {slug} could not be read"))
 }
 
 fn has_label(labels: &[String], name: &str) -> bool {
@@ -991,7 +1038,10 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         // the stage write even when those fields are unchanged.
         input = refresh_blockers()?;
     }
-    let split_children = finished_split_children(root, Some(repo), d.number, &input.labels);
+    // A child can still reopen between this read and the release: the notice
+    // reads the children again after the write (#17729).
+    let split_children = finished_split_children(root, Some(repo), d.number, &input.labels)
+        .context("unpark deferred")?;
     anyhow::ensure!(
         stage_edit.confirms_stage(&live_labels(&input)?),
         "unpark deferred: labels changed while settling the stage"
@@ -1000,9 +1050,16 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         drop_issue: !split_children.is_empty(),
         ..stage_edit
     };
-    let comment =
-        comment_body_for(d.kind, d.cited, d.reasons, Some(&edit), resweep, &split_children);
-    let notice = pending::Notice::new(d.cited, edit, d.body, comment);
+    let split = if edit.drop_issue {
+        Split::AllClosed(&split_children)
+    } else {
+        Split::Untouched
+    };
+    let comment = comment_body_for(d.kind, d.cited, d.reasons, Some(&edit), resweep, split);
+    let reopened = edit.drop_issue.then(|| {
+        comment_body_for(d.kind, d.cited, d.reasons, Some(&edit), resweep, Split::Reopened)
+    });
+    let notice = pending::Notice::new(d.cited, edit, d.body, comment, reopened);
     store
         .save(d.number, &notice)
         .context("cannot persist the unpark notice before release")?;
