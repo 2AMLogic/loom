@@ -349,17 +349,50 @@ fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
         &[],
         Some(&edit(&["loom:blocked"])),
         false,
-        &[8, 9],
+        Split::AllClosed(&[8, 9]),
     );
     assert!(split.contains("**Unparked**") && split.contains("`loom:curated`"), "{split}");
     assert!(split.contains("split tracker whose children are all closed (#8 #9)"), "{split}");
     assert!(split.contains("`loom:issue` was removed"), "{split}");
     assert!(!split.contains("Promotion to `loom:issue` is unchanged"), "{split}");
 
-    let plain =
-        comment_body_for(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked"])), false, &[]);
+    let plain = comment_body_for(
+        Artifact::Issue,
+        &[7],
+        &[],
+        Some(&edit(&["loom:blocked"])),
+        false,
+        Split::Untouched,
+    );
     assert!(plain.contains("Promotion to `loom:issue` is unchanged"), "{plain}");
     assert!(!plain.contains("split tracker"), "{plain}");
+}
+
+/// #17729: a release that dropped `loom:issue` and then found a child no
+/// longer closed says that, with the same reasons and markers as the notice it
+/// replaces, and never calls the tracker finished.
+#[test]
+fn a_reopened_split_child_is_announced_without_the_all_closed_claim() {
+    let reasons = vec!["prose reference #7 is CLOSED".to_string()];
+    let reopened = comment_body_for(
+        Artifact::Issue,
+        &[7, 200],
+        &reasons,
+        Some(&edit(&["loom:blocked", "loom:triage"])),
+        true,
+        Split::Reopened,
+    );
+    assert!(reopened.contains("**Unparked**"), "{reopened}");
+    assert!(reopened.contains("#7, #200 closed"), "{reopened}");
+    assert!(reopened.contains("- prose reference #7 is CLOSED"), "{reopened}");
+    assert!(reopened.contains("has returned to Curator"), "{reopened}");
+    assert!(
+        reopened.contains("`loom:issue` was removed with the hold and has been put back (#17222)"),
+        "{reopened}"
+    );
+    assert!(!reopened.contains("children are all closed"), "{reopened}");
+    assert!(!reopened.contains("Promotion to `loom:issue` is unchanged"), "{reopened}");
+    assert!(reopened.contains(&marker_for(7)) && reopened.contains(&marker_for(200)));
 }
 
 /// #17728: only a later stage label retires a pending notice. A mismatch
@@ -406,15 +439,23 @@ fn a_pending_notice_is_superseded_only_by_a_later_stage() {
 }
 
 /// #17222: the split state is read only where there is a queue label to drop,
-/// and only for an issue whose repository resolved.
+/// and only for an issue whose repository resolved. The unreadable case, an
+/// error here since #17729, runs through the stubbed-`gh` suite.
 #[test]
 fn the_split_state_is_read_only_for_a_queued_issue_in_a_resolved_repository() {
     let root = Path::new("/nonexistent");
     let parked = labels(&["loom:blocked", "loom:curated"]);
-    assert!(finished_split_children(root, Some("o/r"), 12, &parked).is_empty());
+    assert!(
+        finished_split_children(root, Some("o/r"), 12, &parked)
+            .unwrap()
+            .is_empty(),
+        "no queue label: no read"
+    );
     let queued = labels(&["loom:blocked", "loom:issue"]);
     assert!(
-        finished_split_children(root, None, 12, &queued).is_empty(),
+        finished_split_children(root, None, 12, &queued)
+            .unwrap()
+            .is_empty(),
         "no resolved repository: no read"
     );
 }
@@ -475,7 +516,14 @@ fn resweep_comments_only_where_the_unpark_happened() {
 
 #[test]
 fn resweep_comment_does_not_say_just_closed() {
-    let b = comment_body_for(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked"])), true, &[]);
+    let b = comment_body_for(
+        Artifact::Issue,
+        &[7],
+        &[],
+        Some(&edit(&["loom:blocked"])),
+        true,
+        Split::Untouched,
+    );
     assert!(b.contains("#7 closed,") && !b.contains("just closed"));
 }
 

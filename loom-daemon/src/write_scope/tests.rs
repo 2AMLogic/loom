@@ -1002,6 +1002,13 @@ fn daemon_write_paths_are_scoped() {
         ("role_runner/roster.rs", Gated),
         ("dep_classify/forge.rs", OriginResolved("dep_classify/cli.rs")),
         ("cli/notify_cleared_blockers.rs", Gated),
+        (
+            "cli/notify_cleared_blockers/pending.rs",
+            Via(
+                "cli/notify_cleared_blockers.rs",
+                "notice delivery, reached only after that file's `LocalWriter::target()` gate",
+            ),
+        ),
         (DISPATCH, Gated),
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),

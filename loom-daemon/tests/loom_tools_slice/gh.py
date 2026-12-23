@@ -58,6 +58,10 @@ if after_lock.is_dir():
 
 if args[:2] == ["issue", "list"] and (root / "split-child-state").exists():
     assert '"loom:parent #12" in:body' in args
+    # The split read fails while the issue is held, or once it is released.
+    phase = "" if "loom:blocked" in labels() else "-after-release"
+    if (root / f"fail-split-read{phase}").exists():
+        sys.exit(1)
     print("RAW 0")
     sys.exit(0)
 if args[:2] == ["pr", "list"]:
@@ -80,6 +84,10 @@ if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
             if (root / "triage-removed-during-stage-edit").exists():
                 names.remove("loom:triage")
             save(names)
+        elif edits == ["--add-label", "loom:issue"]:
+            # A child reopened after the release: the queue label goes back.
+            assert "loom:blocked" not in names and "loom:issue" not in names, args
+            save(names + ["loom:issue"])
         else:
             assert edits[:2] == ["--remove-label", "loom:blocked"], args
             assert len(edits) % 2 == 0, args
@@ -95,6 +103,7 @@ if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
                 save(json.loads((root / "labels-after-edit").read_text()))
             if (root / "lose-release-reply").exists():
                 sys.exit(1)
+            apply_changes(root / "after-release")
         if edits[-1] == "loom:curated":
             apply_changes(root / "after-stage-edit")
     else:
@@ -190,7 +199,11 @@ if path == f"{prefix}/issues/11":
     reply({"number": 11, "state": "open", "labels": []})
 if path == f"{prefix}/issues/12/sub_issues" and (root / "split-child-state").exists():
     assert "--jq" in args
-    print("13", (root / "split-child-state").read_text())
+    state = (root / "split-child-state").read_text()
+    # A child that reopened between the split check and the release.
+    if (root / "reopen-child-after-release").exists() and "loom:blocked" not in labels():
+        state = "OPEN"
+    print("13", state)
     sys.exit(0)
 if path == f"{prefix}/issues/12":
     if "--jq" in args and '.body // ""' in args:

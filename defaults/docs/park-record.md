@@ -708,7 +708,11 @@ Neither destination adds `loom:issue`, so a release never promotes work.
 When the issue is a split tracker whose children are all closed, the same edit
 also removes the `loom:issue` it still carries (#17222), so the unpark does not
 return a finished tracker to the Builder queue; see
-[`label-state-machine.md`](label-state-machine.md) § "Split tracker". In fleet
+[`label-state-machine.md`](label-state-machine.md) § "Split tracker". An
+unreadable split state keeps the hold, and the children are read again before
+the notice is posted: a child that reopened after the split check gets
+`loom:issue` put back, and the comment says so rather than calling the tracker
+finished (#17729). In fleet
 mode the github-write broker's `notify_cleared_blocker` operation owns the
 transition. The two destinations and confirmed label delta on that route
 depend on [2am#9829](https://github.com/2AMLogic/2am/issues/9829)

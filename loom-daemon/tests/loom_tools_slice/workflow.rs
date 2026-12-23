@@ -650,6 +650,178 @@ fn notification_rechecks_the_split_after_the_stage_edit() {
     });
 }
 
+/// #17729: a child that reopens between the split check and the release must
+/// not take the tracker out of the queue. The notice reads the children
+/// again before it is posted: it puts `loom:issue` back, says so, and never
+/// calls the tracker finished.
+#[test]
+fn notification_restores_the_queue_label_when_a_child_reopens_before_the_release() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+        f.set("split-child-state", "CLOSED");
+        f.set("reopen-child-after-release", "");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:issue", "loom:triage"]"#);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("notified issue #12") && stdout.contains("unparked to loom:triage"),
+            "{stdout}"
+        );
+        let comment = f.get("comments");
+        assert_eq!(comment.lines().count(), 1, "{comment}");
+        assert!(comment.contains("has returned to Curator"), "{comment}");
+        assert!(
+            comment.contains("`loom:issue` was removed with the hold and has been put back"),
+            "{comment}"
+        );
+        assert!(!comment.contains("children are all closed"), "{comment}");
+        assert_eq!(
+            attrs.get("loom.output.labels").map(String::as_str),
+            Some("12:+loom:issue,-loom:blocked,-loom:issue"),
+            "the journal states both mutations: {attrs:?}"
+        );
+        let again = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("comments"), comment, "the notice is not repeated");
+        assert!(!String::from_utf8_lossy(&again.stdout).contains("notified issue #12"));
+        vec![out, again]
+    });
+}
+
+/// #17729: a notice retained by a failed delivery is checked the same way
+/// when a later run posts it.
+#[test]
+fn notification_checks_the_children_again_before_posting_a_retained_notice() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+        f.set("split-child-state", "CLOSED");
+        f.set("fail-read-after-release", "");
+        let first = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#, "{first:?}");
+        assert!(f.get("comments").is_empty());
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+        f.set("reopen-child-after-release", "");
+        let (retry, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:issue", "loom:triage"]"#, "{retry:?}");
+        let comment = f.get("comments");
+        assert_eq!(comment.lines().count(), 1, "{comment}");
+        assert!(
+            comment.contains("has been put back") && comment.contains("loom:blocker-cleared:#10"),
+            "{comment}"
+        );
+        assert!(!comment.contains("children are all closed"), "{comment}");
+        assert_eq!(attrs.get("loom.output.labels").map(String::as_str), Some("12:+loom:issue"));
+        vec![first, retry]
+    });
+}
+
+/// #17729: a split state that cannot be read before the release keeps the
+/// hold. Neither dropping `loom:issue` nor leaving it is known to be right.
+#[test]
+fn notification_keeps_the_hold_while_the_split_state_is_unreadable() {
+    compare(|f, bin| {
+        let held = r#"["loom:blocked", "loom:triage", "loom:issue"]"#;
+        f.set("body", PARK);
+        f.set("labels", held);
+        f.set("split-child-state", "CLOSED");
+        f.set("fail-split-read", "");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), held);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unpark deferred") && stderr.contains("the split state of #12"),
+            "{stderr}"
+        );
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        fs::remove_file(f.root().join("fail-split-read")).unwrap();
+        let (recovered, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#, "{recovered:?}");
+        assert!(f.get("comments").contains("children are all closed (#13)"));
+        assert_eq!(
+            attrs.get("loom.output.labels").map(String::as_str),
+            Some("12:-loom:blocked,-loom:issue")
+        );
+        vec![out, recovered]
+    });
+}
+
+/// #17729: a split state that cannot be read after the release posts no
+/// "all children are closed" claim and stays retryable.
+#[test]
+fn notification_claims_nothing_while_the_children_are_unreadable_after_the_release() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+        f.set("split-child-state", "CLOSED");
+        f.set("fail-split-read-after-release", "");
+        let (first, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#, "{first:?}");
+        assert!(f.get("comments").is_empty(), "no claim from an unreadable read");
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(
+            stderr.contains("the split state of #12") && stderr.contains("could not be read"),
+            "{stderr}"
+        );
+        assert_eq!(
+            attrs.get("loom.output.labels").map(String::as_str),
+            Some("12:-loom:blocked,-loom:issue")
+        );
+        fs::remove_file(f.root().join("fail-split-read-after-release")).unwrap();
+        let (retry, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#, "{retry:?}");
+        assert!(f.get("comments").contains("children are all closed (#13)"));
+        assert!(!attrs.contains_key("loom.output.labels"), "recovery did not edit labels");
+        vec![first, retry]
+    });
+}
+
+/// #17729: putting the label back is part of the delivery. A restore that
+/// fails, or a notice rejected after it, keeps the receipt, and the next
+/// matching trigger finishes both.
+#[test]
+fn notification_retries_the_queue_label_it_could_not_put_back() {
+    for (failure, restored) in [("fail-edit", false), ("reject-comment", true)] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+            f.set("split-child-state", "CLOSED");
+            f.set("reopen-child-after-release", "");
+            fs::create_dir(f.root().join("after-release")).unwrap();
+            f.set(&format!("after-release/{failure}"), "");
+            let first = f.call(bin, NOTIFY, &[]);
+            let stderr = String::from_utf8_lossy(&first.stderr);
+            assert!(stderr.contains("retained for retry"), "{failure}: {first:?}");
+            assert!(f.get("comments").is_empty(), "{failure}: no notice without the label");
+            assert_eq!(
+                f.get("labels"),
+                if restored {
+                    r#"["loom:issue", "loom:triage"]"#
+                } else {
+                    r#"["loom:triage"]"#
+                },
+                "{failure}"
+            );
+            fs::remove_file(f.root().join(failure)).unwrap();
+            let (retry, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert_eq!(f.get("labels"), r#"["loom:issue", "loom:triage"]"#, "{failure}: {retry:?}");
+            let comment = f.get("comments");
+            assert_eq!(comment.lines().count(), 1, "{failure}: {comment}");
+            assert!(comment.contains("has been put back"), "{failure}: {comment}");
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                (!restored).then_some("12:+loom:issue"),
+                "{failure}: the journal states the restore and nothing else"
+            );
+            vec![first, retry]
+        });
+    }
+}
+
 #[test]
 fn notification_leaves_a_new_hold_in_place() {
     compare(|f, bin| {

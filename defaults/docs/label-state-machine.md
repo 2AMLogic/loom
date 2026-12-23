@@ -683,7 +683,13 @@ release (`restore_label_to_ready`) removes the stale `loom:building` and does
 not re-arm `loom:issue` on a finished tracker, and `notify-cleared-blockers`'
 unpark also drops the `loom:issue` the tracker still carries. Each logs one
 line naming the writer, and a child list or parent body that could not be
-read fails open to the write. Not covered: the other restore writers (the
+read fails open to the write — with one exception. The unpark's release either
+drops `loom:issue` or leaves it, and without the children neither is known to
+be right, so there an unreadable split state keeps the hold (#17729). The
+unpark reads the children again before it posts its notice: a child that
+reopened after the split check gets `loom:issue` put back, and the notice says
+so instead of calling the tracker finished. Not covered:
+the other restore writers (the
 quarantine release, the no-op hold lift, the claim reconciliation's reclaim),
 the Champion-promote step's release and the broker's own unpark on the fleet
 route, which still restore `loom:issue` — and the step draw still spends a
