@@ -746,10 +746,29 @@ busy fraction means "I/O in flight most of the time", not "saturated": read it
 alongside `loom.host.disk_read_bytes_per_sec`, the device's own latency and
 the host's I/O pressure-stall `full` line. At the default cadence the EWMA
 rises during a cold walk and decays within roughly two minutes of its end,
-about every 15 minutes, so the daily **median** on an otherwise idle host is
-expected to stay below 0.10 — the #17497 acceptance target, to be confirmed by
-a day of samples on a deployed host. A daily median near 0.8 means something
-else is reading, or the walks are running far more often than configured.
+about every 15 minutes.
+
+**The other routine walk: seat reclaim.** The sampler is not the host's only
+periodic walk of the seat volumes. The private-workspace seat-reclaim walk
+(`private-workspace seat-reclaim`, see
+[`private-session-dispatch.md`](private-session-dispatch.md)) runs Git's
+status over every linked checkout of every clone in every seat volume, seat
+after seat, and reads the same metadata the sampler does. On a 14-seat crew
+host a walk took 351–1,178 s and held the device at about 0.9 busy with
+8–12 MB/s of reads; at its former 30-minute cooldown that was 38% of the
+day, and once the sampler had slowed it alone held the daily median on
+crew-1 to crew-4 at 0.48–0.58. Since #17497 the scheduled reaper's routine
+tick waits for `scratchReclaim.seatWalkIntervalSecs` (6 h by default), which
+makes the walk 3–6% of the day on that host, while the eager pass below the
+free-space floor still starts one per 30 minutes. The sampler's bound and the
+walk's measured share are what the #17497 target rests on: the daily
+**median** on an otherwise idle host is expected to stay below 0.10, to be
+confirmed by a day of samples on a deployed host. The daemon log names each
+walk's cost — `private_workspace seat_reclaim: off-tick walk from … finished
+in <seconds>s — <n> seat(s): …` — so a host's seat-walk duty cycle is those
+durations summed over a day and divided by 86,400. A daily median near 0.8
+means something else is reading, or a walk is running far more often than
+configured: read that line first.
 
 **Queue dwell and starvation (#8856).** Each multi-workspace tick also emits
 `loom.queue.*` from the same per-issue ready-queue rows that `loom-daemon queue`

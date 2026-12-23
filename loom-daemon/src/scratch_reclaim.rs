@@ -97,6 +97,11 @@ pub const SCRATCH_RECLAIM_MAINTENANCE_WINDOW_ENV: &str =
 pub const SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_ENV: &str =
     "LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS";
 
+/// Env override for the interval between two walks the scheduled reaper's
+/// tick starts over the seat volumes (seconds, #17497).
+pub const SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV: &str =
+    "LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS";
+
 /// Default age floor: 24 hours. Comfortably above any single sweep's
 /// wall-clock duration, so a live or just-finished session's `TMPDIR`
 /// contents are never in the blast radius.
@@ -120,6 +125,22 @@ pub const DEFAULT_CLONE_REMOVE_AFTER_HOURS: u64 = 30 * 24;
 /// to keep the eager trigger's log line from repeating every 60s while a disk
 /// stays below the floor, not to protect a scarce resource.
 pub const DEFAULT_SCRATCH_MIN_INTERVAL_SECS: u64 = 1_800;
+
+/// Default interval between two seat walks the scheduled reaper's tick
+/// starts (#17497): 6 hours. Unlike the scratch-root pass above, a seat walk
+/// is not cheap: it runs Git's status over every linked checkout of every
+/// seat volume on the host, back to back, and on a 14-seat crew host that
+/// kept the disk busy for 351–1,178 s per walk, 38% of the day at the
+/// 30-minute pass cooldown. An eligible item now waits at most one interval
+/// past its floor — small against scratch's 24 h and the clone windows'
+/// 7 d and 30 d — and a disk below the free-space floor still gets a walk
+/// per [`DEFAULT_SCRATCH_MIN_INTERVAL_SECS`] from the eager pass.
+pub const DEFAULT_SEAT_WALK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+
+/// The longest seat-walk interval a configuration can ask for: 7 days. A
+/// periodic walk never silently stops because of a typo; the eager pass
+/// below the free-space floor is unaffected either way.
+pub const MAX_SEAT_WALK_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 // ============================================================================
 // Config (.loom/config.json → autonomous.worktreeReaper.scratchReclaim)
@@ -161,6 +182,11 @@ pub struct ScratchReclaimConfig {
     /// between two maintenance turns of one seat (#17486); falls back to the
     /// pass cooldown `minIntervalSecs`.
     pub maintenance_min_interval_secs: Option<u64>,
+    /// `…scratchReclaim.seatWalkIntervalSecs` — the interval between two seat
+    /// walks the scheduled reaper's tick starts (#17497); never shorter than
+    /// the pass cooldown `minIntervalSecs` (a zero/invalid value drops to
+    /// `None`).
+    pub seat_walk_interval_secs: Option<u64>,
 }
 
 /// Read `.loom/config.json → autonomous.worktreeReaper.scratchReclaim`,
@@ -194,6 +220,10 @@ pub fn read_scratch_reclaim_config(repo_root: &Path) -> ScratchReclaimConfig {
             .and_then(serde_json::Value::as_u64),
         maintenance_min_interval_secs: block
             .get("maintenanceMinIntervalSecs")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&s| s > 0),
+        seat_walk_interval_secs: block
+            .get("seatWalkIntervalSecs")
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
     }
@@ -262,6 +292,21 @@ pub fn resolve_maintenance_window_secs(config: &ScratchReclaimConfig) -> u64 {
     crate::env_flag::env_positive(SCRATCH_RECLAIM_MAINTENANCE_WINDOW_ENV)
         .or(config.maintenance_window_secs)
         .unwrap_or(0)
+}
+
+/// Resolve the interval between two seat walks the scheduled reaper's tick
+/// starts (seconds, #17497) — precedence **env > config > default**, never
+/// shorter than the pass cooldown [`resolve_min_interval_secs`] (both paths
+/// start at most one walk per cooldown, host-wide) and never longer than
+/// [`MAX_SEAT_WALK_INTERVAL_SECS`]. A zero, negative, fractional or
+/// unparseable value falls through to the next tier.
+#[must_use]
+pub fn resolve_seat_walk_interval_secs(config: &ScratchReclaimConfig) -> u64 {
+    crate::env_flag::env_positive(SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV)
+        .or(config.seat_walk_interval_secs)
+        .unwrap_or(DEFAULT_SEAT_WALK_INTERVAL_SECS)
+        .min(MAX_SEAT_WALK_INTERVAL_SECS)
+        .max(resolve_min_interval_secs(config))
 }
 
 /// Resolve the minimum interval between two maintenance turns of one seat
@@ -685,6 +730,99 @@ mod tests {
         assert_eq!(resolve_clone_max_age_hours(&config), DEFAULT_CLONE_MAX_AGE_HOURS);
         assert_eq!(resolve_clone_remove_after_hours(&config), DEFAULT_CLONE_REMOVE_AFTER_HOURS);
         assert_eq!(resolve_min_interval_secs(&config), DEFAULT_SCRATCH_MIN_INTERVAL_SECS);
+        assert_eq!(resolve_seat_walk_interval_secs(&config), DEFAULT_SEAT_WALK_INTERVAL_SECS);
+    }
+
+    /// #17497: the reaper's seat walk is disk-heavy, so it has its own,
+    /// slower interval — env > config > default, floored at the pass
+    /// cooldown, capped so a typo cannot stop the periodic walk.
+    #[test]
+    #[serial]
+    fn test_resolve_seat_walk_interval_is_floored_at_the_pass_cooldown() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV,
+            SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+        ]);
+        assert_eq!(DEFAULT_SEAT_WALK_INTERVAL_SECS, 6 * 60 * 60, "the default is six hours");
+        const {
+            assert!(
+                DEFAULT_SEAT_WALK_INTERVAL_SECS > DEFAULT_SCRATCH_MIN_INTERVAL_SECS
+                    && DEFAULT_SEAT_WALK_INTERVAL_SECS <= MAX_SEAT_WALK_INTERVAL_SECS
+            );
+        }
+
+        let configured = ScratchReclaimConfig {
+            seat_walk_interval_secs: Some(7_200),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_seat_walk_interval_secs(&configured), 7_200);
+
+        // Never shorter than the pass cooldown both paths share.
+        let eager = ScratchReclaimConfig {
+            seat_walk_interval_secs: Some(600),
+            min_interval_secs: Some(3_600),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_seat_walk_interval_secs(&eager), 3_600);
+        assert_eq!(resolve_min_interval_secs(&eager), 3_600, "the eager cooldown is untouched");
+
+        // A value past the cap is held at it, never able to stop the walk.
+        let unbounded = ScratchReclaimConfig {
+            seat_walk_interval_secs: Some(u64::MAX),
+            ..ScratchReclaimConfig::default()
+        };
+        assert_eq!(resolve_seat_walk_interval_secs(&unbounded), MAX_SEAT_WALK_INTERVAL_SECS);
+
+        // The environment wins over config; zero and garbage fall through.
+        std::env::set_var(SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV, " 10800 ");
+        assert_eq!(resolve_seat_walk_interval_secs(&configured), 10_800);
+        for value in ["0", "-600", "1.5", "soon"] {
+            std::env::set_var(SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV, value);
+            assert_eq!(
+                resolve_seat_walk_interval_secs(&configured),
+                7_200,
+                "env {value:?} falls through to config"
+            );
+            assert_eq!(
+                resolve_seat_walk_interval_secs(&ScratchReclaimConfig::default()),
+                DEFAULT_SEAT_WALK_INTERVAL_SECS,
+                "env {value:?} falls through to the default"
+            );
+        }
+        std::env::remove_var(SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV);
+
+        // Config: read from the block, and only a positive whole number counts.
+        // A fresh root per case: the resolver caches per repository root.
+        let read = |member: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+            std::fs::write(
+                tmp.path().join(".loom/config.json"),
+                format!(
+                    r#"{{"autonomous":{{"worktreeReaper":{{"scratchReclaim":{{{member}}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+            read_scratch_reclaim_config(tmp.path())
+        };
+        for (member, expected) in [
+            (r#""seatWalkIntervalSecs":7200"#, Some(7_200)),
+            (r#""seatWalkIntervalSecs":0"#, None),
+            (r#""seatWalkIntervalSecs":-1"#, None),
+            (r#""seatWalkIntervalSecs":3600.5"#, None),
+            (r#""seatWalkIntervalSecs":"7200""#, None),
+            (r#""seatWalkIntervalSecs":14400"#, Some(14_400)),
+        ] {
+            let parsed = read(member);
+            assert_eq!(parsed.seat_walk_interval_secs, expected, "{member}");
+        }
+        let parsed = read(r#""seatWalkIntervalSecs":14400"#);
+        assert_eq!(resolve_seat_walk_interval_secs(&parsed), 14_400);
+        assert_eq!(
+            resolve_min_interval_secs(&parsed),
+            DEFAULT_SCRATCH_MIN_INTERVAL_SECS,
+            "the seat-walk interval leaves the eager cooldown alone"
+        );
     }
 
     #[test]
@@ -699,12 +837,14 @@ mod tests {
             dry_run: None,
             maintenance_window_secs: None,
             maintenance_min_interval_secs: None,
+            seat_walk_interval_secs: None,
         };
         assert!(!resolve_enabled(&config));
         assert_eq!(resolve_max_age_hours(&config), 6);
         assert_eq!(resolve_clone_max_age_hours(&config), 72);
         assert_eq!(resolve_clone_remove_after_hours(&config), 48);
         assert_eq!(resolve_min_interval_secs(&config), 60);
+        assert_eq!(resolve_seat_walk_interval_secs(&config), DEFAULT_SEAT_WALK_INTERVAL_SECS);
 
         std::env::set_var(SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS_ENV, "24");
         assert_eq!(resolve_clone_max_age_hours(&config), 24);

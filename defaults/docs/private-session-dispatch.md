@@ -416,8 +416,13 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `preserved.private_workspace` wording for what it now handles. It is
   scheduled from the eager-reclaim pass below the free-space floor and, since
   #15968, from the scheduled reaper's tick above it as well — at most one
-  walk per host per `scratchReclaim.minIntervalSecs` from both paths
-  together, under the same `scratchReclaim.enabled` gate. The walk's
+  walk in flight per host from both paths together, under the same
+  `scratchReclaim.enabled` gate. A walk is disk-heavy (Git's status over
+  every linked checkout of every seat volume, 351–1,178 s on a 14-seat crew
+  host), so since #17497 the eager pass waits for
+  `scratchReclaim.minIntervalSecs` (30 min) where the reaper's routine tick
+  waits for `scratchReclaim.seatWalkIntervalSecs` (6 h); a walk either path
+  started resets both. The walk's
   completion line names each skipped seat's class
   (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
   `not-idle` are the pass working as designed and stay at `debug`; any other
