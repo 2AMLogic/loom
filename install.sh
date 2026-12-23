@@ -328,10 +328,21 @@ run_dry_run_preview() {
   fi
 }
 
-# Quick Install uses the shipped dispatcher's compatibility check (#17473).
-canonical_guard_present() {
+# Whether Quick Install leaves the vendored generic guard out of the target. The
+# shared rule decides (#17473): only a compatible, copied Repo Skills guard can
+# replace it, never a linked one. A copy the target tracks in git also stays: it
+# is shared with every other checkout, as in resync-installed.sh (#4403, #17668).
+# Git's repository variables are cleared first: a spawned agent's GIT_DIR would
+# otherwise answer for its own worktree instead of the target.
+omit_vendored_guard() {
   local target="$1"
-  _canonical_guard_compatible "$target/.claude/skills/repo/hooks/guard-destructive.sh"
+  _canonical_guard_replaces_vendored "$target" &&
+    ! (
+      # shellcheck disable=SC2046  # one variable name per line
+      unset $(git rev-parse --local-env-vars)
+      git -C "$target" ls-files --error-unmatch -- \
+        .loom/hooks/guard-destructive-generic.sh
+    ) >/dev/null 2>&1
 }
 
 # Install hooks and CLI wrapper that loom-daemon init doesn't handle.
@@ -345,12 +356,13 @@ canonical_guard_present() {
 # which the quick path previously diverged from with an unconditional cp.
 #
 # Issue #4041: guard-destructive-generic.sh is the vendored copy of Repo Skills'
-# canonical generic guard. When the canonical guard is present (with the
-# rjwalters/repo#29 fix), Loom does NOT install its own generic copy — the
-# guard-destructive.sh dispatcher defers to the canonical guard at runtime. Any
-# stale vendored copy from a prior install is removed so the repo converges to
-# "canonical only". When the canonical guard is absent (standalone-Loom repo),
-# the vendored copy IS installed so destructive-command coverage is never lost.
+# canonical generic guard. When omit_vendored_guard (above) says a copied
+# canonical guard replaces it, Loom does NOT install its own generic copy — the
+# guard-destructive.sh dispatcher defers to the canonical guard at runtime — and
+# an untracked vendored copy from a prior install is removed. Otherwise (no
+# canonical guard, an incompatible or linked one, or a git-tracked vendored
+# copy) the vendored guard is installed or preserved like any other hook, so
+# destructive-command coverage is never lost.
 install_hooks_and_cli() {
   local loom_root="$1"
   local target="$2"
@@ -367,9 +379,9 @@ install_hooks_and_cli() {
     preexisting_hooks="$4"
   fi
 
-  local canonical_present=false
-  if canonical_guard_present "$target"; then
-    canonical_present=true
+  local omit_vendored=false
+  if omit_vendored_guard "$target"; then
+    omit_vendored=true
   fi
 
   # Install hooks
@@ -379,7 +391,7 @@ install_hooks_and_cli() {
       [[ -f "$hook_file" ]] || continue
       hook_name=$(basename "$hook_file")
       # The vendored generic guard is conditional on the canonical guard (#4041).
-      if [[ "$hook_name" == "guard-destructive-generic.sh" ]] && [[ "$canonical_present" == "true" ]]; then
+      if [[ "$hook_name" == "guard-destructive-generic.sh" ]] && [[ "$omit_vendored" == "true" ]]; then
         if [[ -f "$target/.loom/hooks/$hook_name" ]]; then
           rm -f "$target/.loom/hooks/$hook_name"
           info "Canonical Repo Skills guard present — removed stale vendored $hook_name (dispatcher defers to canonical)"

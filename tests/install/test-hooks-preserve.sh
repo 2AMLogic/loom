@@ -72,7 +72,7 @@ stage_repo_root_helper() {
 # Install the canonical Repo Skills guard (carrying EVERY marker in the shared
 # probe list in the dispatcher — generated from the list, so the fixture
 # cannot fall behind a probe added there; #17473) into a target so
-# canonical_guard_present() returns true for it. Any marker named after the
+# omit_vendored_guard() returns true for it. Any marker named after the
 # target is left out, which makes a build that lacks exactly those.
 install_canonical_repo_skills_guard() {
   local target="$1"
@@ -90,7 +90,7 @@ install_canonical_repo_skills_guard() {
 
 # Install a canonical guard that carries ONLY the repo#29 version marker, NOT
 # the write-confinement capability marker (the Repo Skills 0.7.0 shape, #4894)
-# — canonical_guard_present() must return FALSE for it, so the vendored copy
+# — omit_vendored_guard() must return FALSE for it, so the vendored copy
 # stays installed as the dispatcher's fallback.
 install_capability_gap_canonical_guard() {
   local target="$1"
@@ -101,7 +101,7 @@ install_capability_gap_canonical_guard() {
 
 # Install a canonical guard that carries the repo#29 version marker AND the
 # write-confinement capability marker, but NOT the search/jq-mask capability
-# markers (today's real-world Repo Skills shape, #5916) — canonical_guard_present()
+# markers (today's real-world Repo Skills shape, #5916) — omit_vendored_guard()
 # must return FALSE for it, so the vendored copy stays installed as the
 # dispatcher's fallback.
 install_search_jq_mask_gap_canonical_guard() {
@@ -346,11 +346,13 @@ CLEAN_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_OVERRIDE -u LOOM_GUARD_DECISION
               -u LOOM_GUARD_WORKTREE_ISOLATION -u LOOM_PROJECT_ROOT)
 
 # engine_in_target <target> -> canonical | vendored | none | MULTI
+# (none includes the dispatcher's own no-engine deny, #17668)
 engine_in_target() {
   local target="$1" out canonical=no vendored=no
   printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$target" > "$REAL_ROOT/payload.json"
   out="$("${CLEAN_ENV[@]}" LOOM_PROJECT_ROOT="$target" bash "$target/.loom/hooks/guard-destructive.sh" \
           < "$REAL_ROOT/payload.json" 2>/dev/null || true)"
+  if grep -q 'No generic command guard can run' <<<"$out"; then echo none; return; fi
   grep -q 'CANON-RAN' <<<"$out" && canonical=yes
   grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" && vendored=yes
   if [[ "$canonical" == yes && "$vendored" == yes ]]; then echo MULTI
@@ -391,6 +393,84 @@ else
   FAIL=$((FAIL + 1))
   echo -e "${RED}FAIL${NC}: installer and dispatcher disagree on $matrix_fail of $((1 << N_MARKERS)) marker subsets ($first_failure)"
 fi
+
+# ============================================================================
+# Test 12 (#17668): a LINKED compatible canonical guard never replaces the
+# vendored one, whatever state the vendored one starts in. The guard behind
+# `.claude/skills/repo` belongs to the machine, so the repo needs its own.
+# ============================================================================
+echo ""
+echo "=== linked canonical guard: vendored generic stays in place (#17668) ==="
+
+GENERIC=".loom/hooks/guard-destructive-generic.sh"
+commit_all() {
+  git -C "$1" add -A
+  git -C "$1" -c user.name=t -c user.email=t@example.test commit -qm fixture
+}
+has_generic() { [[ -f "$1/$GENERIC" ]] && echo yes || echo no; }
+
+for state in tracked untracked missing; do
+  TARGET_DIR12="$(mktemp -d)"
+  CHANNEL="$(mktemp -d)"
+  git init -q "$TARGET_DIR12"
+  install_canonical_repo_skills_guard "$CHANNEL"
+  mkdir -p "$TARGET_DIR12/.claude/skills" "$TARGET_DIR12/.loom/hooks"
+  ln -s "$CHANNEL/.claude/skills/repo" "$TARGET_DIR12/.claude/skills/repo"
+  [[ "$state" == missing ]] || echo '# vendored' > "$TARGET_DIR12/$GENERIC"
+  [[ "$state" != tracked ]] || commit_all "$TARGET_DIR12"
+  install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR12"
+  assert_eq "linked canonical guard, $state vendored generic: in place after Quick Install" \
+    "yes" "$(has_generic "$TARGET_DIR12")"
+  rm -rf "$TARGET_DIR12" "$CHANNEL"
+done
+
+# ============================================================================
+# Test 13 (#17668): a COPIED compatible canonical guard does not make Quick
+# Install delete a vendored guard the target tracks in git (the 2AMLogic/vibesql
+# removal). An untracked one in the same git repo is still removed (Test 5).
+# ============================================================================
+echo ""
+echo "=== copied canonical guard: git-tracked vendored generic kept (#17668) ==="
+
+for force in false true; do
+  TARGET_DIR13="$(mktemp -d)"
+  git init -q "$TARGET_DIR13"
+  install_canonical_repo_skills_guard "$TARGET_DIR13"
+  mkdir -p "$TARGET_DIR13/.loom/hooks"
+  cp "$LOOM_ROOT_DIR/defaults/hooks/guard-destructive-generic.sh" "$TARGET_DIR13/$GENERIC"
+  chmod +x "$TARGET_DIR13/$GENERIC"
+  commit_all "$TARGET_DIR13"
+  install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR13" "$force"
+  assert_eq "tracked vendored generic kept, force=$force" "yes" "$(has_generic "$TARGET_DIR13")"
+  assert_eq "tracked vendored generic unchanged in git, force=$force" "" \
+    "$(git -C "$TARGET_DIR13" status --porcelain -- "$GENERIC")"
+  git -C "$TARGET_DIR13" rm -q --cached "$GENERIC"
+  install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR13" "$force"
+  assert_eq "untracked vendored generic still removed, force=$force" "no" "$(has_generic "$TARGET_DIR13")"
+  rm -rf "$TARGET_DIR13"
+done
+
+# ============================================================================
+# Test 14 (#17668): an inherited GIT_DIR, which spawned agents set to their own
+# worktree, must not decide whether the TARGET tracks the vendored guard.
+# ============================================================================
+echo ""
+echo "=== inherited GIT_DIR: the target's own index decides (#17668) ==="
+
+TARGET_DIR14="$(mktemp -d)"
+OTHER_DIR14="$(mktemp -d)"
+git init -q "$TARGET_DIR14"
+git init -q "$OTHER_DIR14"
+install_canonical_repo_skills_guard "$TARGET_DIR14"
+mkdir -p "$TARGET_DIR14/.loom/hooks"
+echo '# vendored' > "$TARGET_DIR14/$GENERIC"
+commit_all "$TARGET_DIR14"
+(
+  export GIT_DIR="$OTHER_DIR14/.git" GIT_WORK_TREE="$OTHER_DIR14"
+  install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR14"
+)
+assert_eq "tracked vendored generic kept despite another repo's GIT_DIR" "yes" "$(has_generic "$TARGET_DIR14")"
+rm -rf "$TARGET_DIR14" "$OTHER_DIR14"
 
 # ============================================================================
 # Summary
