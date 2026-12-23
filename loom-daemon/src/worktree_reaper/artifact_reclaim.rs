@@ -41,16 +41,17 @@
 //! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
 //! and keeps the whole directory when it finds any, or when the walk cannot
 //! finish. A discovered Cargo root inside that directory shares the parent's
-//! decision. [`remove`] repeats the scan for each fixed-name candidate before
+//! decision. Discovery and removal both check this membership against the
+//! current directories. An inconclusive lookup keeps the discovered root.
+//! [`remove`] repeats the scan for each fixed-name candidate before
 //! its final process and open-handle probes, including on dry runs.
 //!
-//! Both questions are put to the volume, never to the spelling a listing
-//! returned, so they hold on a case-insensitive, case-preserving volume: a
-//! root is inside a fixed-name directory when one of its ancestors is that
-//! directory by device and inode (`Target/cargo` under a `target` stored as
-//! `Target`), and a directory holds Git metadata when `.git`, or `HEAD` and
-//! `objects`, resolve in it the way Git resolves them (a gitfile stored as
-//! `.GiT`).
+//! A literal fixed-name prefix covers its descendants across directory
+//! replacements. For other spellings the reaper compares filesystem identities,
+//! so `Target/cargo` stays covered when the volume resolves `target` to
+//! `Target`. The scan looks up `.git`, or `HEAD` and `objects`, the same way
+//! Git does. On a case-insensitive volume it also finds a gitfile stored as
+//! `.GiT`.
 //!
 //! Every such directory is kept, including one whose repository is nobody's
 //! work: a dependency's fixture, a tool's cache clone, or a test fixture left
@@ -80,6 +81,7 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use chrono::Utc;
 
@@ -268,49 +270,42 @@ fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
         .collect()
 }
 
-/// Which directory entry the volume says `path` names, not following a final
-/// symlink: its device and inode. Two spellings name the same directory
-/// exactly when these match.
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .map(|meta| (meta.dev(), meta.ino()))
-}
+/// The fixed-name directory that owns this Cargo root's reclaim decision, if
+/// any. A literal fixed prefix stays covered across directory replacements.
+/// For aliases, compare filesystem identities and change times. Recheck the
+/// observed ancestors, including the worktree where the fixed names live,
+/// before accepting a negative answer.
+fn fixed_ancestor(worktree: &Path, rel: &str) -> io::Result<Option<&'static str>> {
+    let rel = Path::new(rel);
+    if let Some(name) = fixed_artifact_names().find(|name| rel.starts_with(name)) {
+        return Ok(Some(name));
+    }
 
-/// The [`identity`] of every fixed-name directory at the top of `worktree`.
-fn fixed_dir_identities(worktree: &Path) -> Vec<(u64, u64)> {
-    artifact_dirs(worktree)
-        .iter()
-        .map(|(_, _, meta)| (meta.dev(), meta.ino()))
-        .collect()
-}
-
-/// True when `rel` (worktree-relative) is one of the fixed-name directories
-/// identified by `fixed`, or lies inside one.
-///
-/// Decided by identity at every level of `rel`, never by spelling. The
-/// fixed-name directories are found by looking their names up, discovered
-/// roots by listing, and the two spell one directory differently wherever the
-/// volume resolves a name that is not stored byte for byte: `target` finds a
-/// directory stored as `Target` on a case-insensitive, case-preserving volume,
-/// while the listing reports `Target/cargo` (#17654 review).
-fn inside_fixed_dir(worktree: &Path, rel: &str, fixed: &[(u64, u64)]) -> bool {
-    Path::new(rel)
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-        .any(|ancestor| identity(&worktree.join(ancestor)).is_some_and(|id| fixed.contains(&id)))
-}
-
-/// Content-discovered cargo build roots below `worktree` (#11193), minus
-/// the fixed-name directories and everything inside them
-/// ([`inside_fixed_dir`]). Only the parent is evaluated, measured and
-/// reported, whether it is kept or reclaimed.
-fn discovered_roots(worktree: &Path) -> Vec<BuildRoot> {
-    let fixed = fixed_dir_identities(worktree);
-    build_tree::discover_build_roots(worktree)
-        .into_iter()
-        .filter(|root| !inside_fixed_dir(worktree, &root.rel, &fixed))
-        .collect()
+    let stamp = |path: &Path| {
+        fs::symlink_metadata(path).map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    };
+    let mut ancestors = Vec::new();
+    for ancestor in rel.ancestors() {
+        let path = worktree.join(ancestor);
+        ancestors.push((stamp(&path)?, path));
+    }
+    for name in fixed_artifact_names() {
+        match stamp(&worktree.join(name)) {
+            Ok(fixed) if ancestors.iter().any(|(seen, _)| *seen == fixed) => return Ok(Some(name)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for (before, path) in ancestors {
+        if stamp(&path)? != before {
+            return Err(io::Error::other(format!(
+                "{} changed during the fixed-name lookup",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a discovered build root must stay, or `None` when it may go: it must
@@ -381,6 +376,26 @@ pub fn collect(
     euid: u32,
     report: &mut ReclaimReport,
 ) -> Vec<ArtifactDir> {
+    collect_with_discovery(
+        repo_root,
+        class,
+        now,
+        activity_window,
+        euid,
+        report,
+        &build_tree::discover_build_roots,
+    )
+}
+
+fn collect_with_discovery(
+    repo_root: &Path,
+    class: &WorktreeClass<'_>,
+    now: SystemTime,
+    activity_window: Duration,
+    euid: u32,
+    report: &mut ReclaimReport,
+    discover: &dyn Fn(&Path) -> Vec<BuildRoot>,
+) -> Vec<ArtifactDir> {
     let mut candidates = Vec::new();
     for entry in super::enumerate_worktree_dirs(repo_root) {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -408,21 +423,13 @@ pub fn collect(
             let decision = (class.classify)(&worktree, num);
             reclaim_skip_reason(&decision, &worktree, now, activity_window)
         };
-        if let Some(reason) = skip {
-            for (name, path, meta) in artifact_dirs(&worktree) {
+        for (name, path, meta) in artifact_dirs(&worktree) {
+            if let Some(reason) = &skip {
                 report
                     .kept
                     .push((dir(&name, measured(&meta, &path)), reason.clone()));
+                continue;
             }
-            for root in discovered_roots(&worktree) {
-                let bytes = root_bytes(&worktree, &root);
-                report.kept.push((dir(&root.rel, bytes), reason.clone()));
-            }
-            report.skipped.push((num, reason));
-            continue;
-        }
-
-        for (name, path, meta) in artifact_dirs(&worktree) {
             if let Err(why) = vet_path_inside(&worktree, &path) {
                 report
                     .kept
@@ -449,12 +456,29 @@ pub fn collect(
                 None => candidates.push(artifact),
             }
         }
-        for root in discovered_roots(&worktree) {
+        for root in discover(&worktree) {
+            match fixed_ancestor(&worktree, &root.rel) {
+                Ok(Some(_)) => continue, // The fixed directory is reported as a whole.
+                Ok(None) => {}
+                Err(e) => {
+                    report.kept.push((
+                        dir(&root.rel, 0),
+                        format!("cannot verify fixed directory membership: {e}"),
+                    ));
+                    continue;
+                }
+            }
             let artifact = dir(&root.rel, root_bytes(&worktree, &root));
-            match build_root_keep_reason(&worktree, &root, euid) {
+            match skip
+                .clone()
+                .or_else(|| build_root_keep_reason(&worktree, &root, euid))
+            {
                 Some(why) => report.kept.push((artifact, why)),
                 None => candidates.push(artifact),
             }
+        }
+        if let Some(reason) = skip {
+            report.skipped.push((num, reason));
         }
     }
     candidates
@@ -499,7 +523,8 @@ pub fn remove(
             continue;
         }
         let path = artifact.path();
-        if fixed_artifact_names().any(|name| name == artifact.name) {
+        let fixed = fixed_artifact_names().any(|name| name == artifact.name);
+        if fixed {
             if let Some(why) = nested_repository_keep_reason(&artifact.worktree, &artifact.name) {
                 report.kept.push((artifact, why));
                 continue;
@@ -529,6 +554,19 @@ pub fn remove(
                     "open-handle probe unavailable (no /proc, no lsof): cannot verify it is free"
                         .into(),
                 ));
+                continue;
+            }
+        }
+        if !fixed {
+            // A previously independent path may now pass through a link or
+            // name part of a fixed directory. Only the parent may reclaim it.
+            let keep = match fixed_ancestor(&artifact.worktree, &artifact.name) {
+                Ok(Some(name)) => Some(format!("covered by fixed directory {name}")),
+                Ok(None) => vet_path_inside(&artifact.worktree, &path).err(),
+                Err(e) => Some(format!("cannot verify fixed directory membership: {e}")),
+            };
+            if let Some(why) = keep {
+                report.kept.push((artifact, why));
                 continue;
             }
         }

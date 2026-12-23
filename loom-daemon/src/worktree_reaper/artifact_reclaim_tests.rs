@@ -806,6 +806,95 @@ fn a_cargo_root_inside_a_kept_directory_shares_its_keep_decision() {
 
 #[test]
 #[serial]
+fn replacing_a_fixed_directory_during_discovery_keeps_its_new_cargo_child() {
+    use crate::generated_artifact::build_tree::tests::cargo_tree;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-48");
+    let target = wt.join("target");
+    let replacement = tmp.path().join("replacement");
+    let previous = tmp.path().join("previous");
+    let checkout = Path::new("cargo/tmp/source");
+    for generation in [&target, &replacement] {
+        cargo_tree(&generation.join("cargo"));
+    }
+    let old_rev = plant(Nested::Checkout, &target.join(checkout), tmp.path());
+    let new_rev = plant(Nested::Checkout, &replacement.join(checkout), tmp.path());
+    fill(&wt.join("node_modules"), 1024);
+
+    let probes = free_probes();
+    let mut collected = ReclaimReport::default();
+    let candidates = collect_with_discovery(
+        tmp.path(),
+        &issue_class(&open_issue),
+        SystemTime::now(),
+        Duration::ZERO,
+        probes.euid,
+        &mut collected,
+        &|worktree| {
+            fs::rename(&target, &previous).unwrap();
+            fs::rename(&replacement, &target).unwrap();
+            build_tree::discover_build_roots(worktree)
+        },
+    );
+    assert!(kept_reason(&collected, "target").contains("target/cargo/tmp/source"));
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["node_modules"]
+    );
+    for dry_run in [true, false] {
+        let mut report = collected.clone();
+        remove(candidates.clone(), dry_run, &probes, &never_stop, &mut report);
+        assert_eq!(report.reclaimed, vec![(48, vec!["node_modules".into()])], "{report:?}");
+        assert_work_survives(Nested::Checkout, &target.join(checkout), &new_rev, "replacement");
+        assert_work_survives(Nested::Checkout, &previous.join(checkout), &old_rev, "previous");
+        assert_eq!(wt.join("node_modules").exists(), dry_run);
+    }
+}
+
+/// Phase two must also handle a stale discovery result. Only the parent
+/// may reclaim its child, and an unreadable path cannot establish independence.
+#[test]
+fn removal_keeps_a_covered_or_unresolvable_cargo_root() {
+    use crate::generated_artifact::build_tree::tests::cargo_tree;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-49");
+    for parent in ["target", "staging", "redirected"] {
+        cargo_tree(&wt.join(parent).join("cargo"));
+    }
+    let candidates: Vec<_> = build_tree::discover_build_roots(&wt)
+        .into_iter()
+        .map(|root| ArtifactDir {
+            class: "issue",
+            num: 49,
+            worktree: wt.clone(),
+            name: root.rel,
+            bytes: 0,
+        })
+        .collect();
+    assert_eq!(candidates.len(), 3);
+    fs::rename(wt.join("staging"), tmp.path().join("previous")).unwrap();
+    fs::rename(wt.join("redirected"), tmp.path().join("original")).unwrap();
+    std::os::unix::fs::symlink("target", wt.join("redirected")).unwrap();
+
+    for dry_run in [true, false] {
+        let mut report = ReclaimReport::default();
+        remove(candidates.clone(), dry_run, &free_probes(), &never_stop, &mut report);
+        assert!(report.removed.is_empty() && report.failed.is_empty(), "{report:?}");
+        assert!(kept_reason(&report, "target/cargo").contains("covered by fixed directory target"));
+        assert!(kept_reason(&report, "staging/cargo")
+            .contains("cannot verify fixed directory membership"));
+        assert!(kept_reason(&report, "redirected/cargo").contains("symlink"));
+        assert!(wt.join("target/cargo/CACHEDIR.TAG").is_file());
+    }
+}
+
+#[test]
+#[serial]
 fn removal_rechecks_fixed_directories_for_repositories_after_collection() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = worktree(tmp.path(), "issue-45");
@@ -856,18 +945,18 @@ fn a_root_is_inside_a_fixed_directory_by_identity_whatever_its_spelling() {
     let wt = worktree(tmp.path(), "issue-46");
     cargo_tree(&wt.join("target/cargo"));
     cargo_tree(&wt.join("target-other"));
-    let fixed = fixed_dir_identities(&wt);
-    assert_eq!(fixed.len(), 1, "only `target` is a fixed-name directory here");
-
-    assert!(inside_fixed_dir(&wt, "target", &fixed));
-    assert!(inside_fixed_dir(&wt, "target/cargo", &fixed));
+    assert_eq!(fixed_ancestor(&wt, "target").unwrap(), Some("target"));
+    assert_eq!(fixed_ancestor(&wt, "target/cargo").unwrap(), Some("target"));
     // The same directory under a spelling that does not start with `target`.
-    assert!(inside_fixed_dir(&wt, "src/../target/cargo", &fixed));
-    assert!(!inside_fixed_dir(&wt, "target-other", &fixed));
-    assert!(!inside_fixed_dir(&wt, "src", &fixed));
-    assert!(!inside_fixed_dir(&wt, "absent/cargo", &fixed));
-    // `Target` is `target` exactly where the volume resolves it so.
-    assert_eq!(inside_fixed_dir(&wt, "Target/cargo", &fixed), volume_folds_case(tmp.path()));
+    assert_eq!(fixed_ancestor(&wt, "src/../target/cargo").unwrap(), Some("target"));
+    assert_eq!(fixed_ancestor(&wt, "target-other").unwrap(), None);
+    assert_eq!(fixed_ancestor(&wt, "src").unwrap(), None);
+    assert!(fixed_ancestor(&wt, "absent/cargo").is_err());
+
+    let folds = volume_folds_case(&wt);
+    // On a case-sensitive volume both spellings now exist as distinct directories.
+    fs::create_dir_all(wt.join("Target/cargo")).unwrap();
+    assert_eq!(fixed_ancestor(&wt, "Target/cargo").unwrap(), folds.then_some("target"));
 }
 
 /// #17654 review, end to end on the volume the test runs on: a `target`

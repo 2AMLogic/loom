@@ -10043,12 +10043,14 @@ cannot finish keeps the directory too (`nested Git repository check
 incomplete`). A leftover test fixture or a tool's cache clone is not told apart
 from real work, so the directory stays on every pass, the below-floor one
 included, until the repository is deleted or the worktree itself is removed.
-A Cargo target inside a fixed-name directory shares its parent's decision.
-Both checks ask the volume instead of comparing spellings, so they hold on a
-case-insensitive, case-preserving volume: a Cargo target is inside a
-fixed-name directory when an ancestor is that directory by device and inode
-(`Target/cargo` when `target` is stored as `Target`), and Git's names count
-wherever the volume resolves them (a gitfile stored as `.GiT`).
+A Cargo target inside a fixed-name directory shares its parent's decision,
+even if the directory at that name is replaced during discovery. The reaper
+checks membership again before removal and keeps a target whose membership
+it cannot establish.
+For example, on a case-insensitive volume, the reaper recognizes
+`Target/cargo` by the filesystem identity of its parent when `target` is
+stored as `Target`. A gitfile stored as `.GiT` counts wherever the volume
+resolves Git's lookup of `.git`.
 The reaper repeats the repository scan just before removing a fixed-name
 directory or reporting its removal in a dry run. Independently discovered
 Cargo targets outside those directories use the build-tree proof (#17652).
