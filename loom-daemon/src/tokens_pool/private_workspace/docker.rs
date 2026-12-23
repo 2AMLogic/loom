@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use super::super::docker_cli;
+use crate::observability::ops::session_image_roll::{Check, RollChecks};
 use crate::session_reconcile::skew::DaemonVersion;
 
 /// Budget for the long `exec`s (`setup`, `prepare`): a clone or fetch inside
@@ -278,6 +279,32 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// What a seat kept, read from one `docker inspect` object (#17720): whether
+/// the container mounts the recorded private volume at [`ROOT`] and the
+/// profile at [`PROFILE`]. `config` is `None` for a host-mounted seat, which
+/// has no private volume, so its volume reads unknown. A container or mount
+/// inventory that cannot be read leaves both unknown, never present.
+pub(crate) fn kept_checks(config: Option<&Config>, state: Option<&Value>) -> RollChecks {
+    let Some(mounts) = state.and_then(|state| state["Mounts"].as_array()) else {
+        return RollChecks::UNKNOWN;
+    };
+    RollChecks {
+        volume: Check::of(config.map(|config| {
+            mounts.iter().any(|mount| {
+                mount["Type"] == "volume"
+                    && mount["Name"] == config.volume
+                    && mount["Destination"] == ROOT
+            })
+        })),
+        profile: Check::of(Some(mounts.iter().any(|mount| {
+            mount["Type"] == "bind"
+                && mount["Destination"] == PROFILE
+                && config.is_none_or(|config| bind_source_matches(config, mount, &config.profile))
+        }))),
+        credential: Check::Unknown,
+    }
 }
 
 /// The recorded mirror binds, after proving each names a repository of THIS

@@ -856,3 +856,57 @@ fn an_original_behind_a_seat_that_is_not_its_replacement_is_refused_not_ignored(
     );
     assert!(fake.mutations().is_empty(), "nothing was touched: {:?}", fake.mutations());
 }
+
+/// #17720: the one decision the pass makes before a private seat's own roll
+/// — a newer release is never downgraded — is one `kept` record.
+#[test]
+#[serial]
+fn a_newer_release_is_one_kept_record_and_never_a_roll() {
+    use crate::observability::ops::capture::capture;
+    use crate::telemetry::ops::MetricName;
+
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    let newer = "ghcr.io/2amlogic/loom-worker-session:0.20.42";
+    seed_stale(&lifecycle, "0.20.41", newer);
+    // The pass's snapshot shows the seat mounting its profile.
+    lifecycle.runner().mounts.lock().unwrap().insert(
+        container_name("alice"),
+        vec![PathBuf::from(
+            crate::tokens_pool::session_lifecycle::CONTAINER_CODEX_HOME,
+        )],
+    );
+    let asked = Cell::new(0);
+    let rolling = rolling(lifecycle.runner().clone(), &asked);
+    let mut state = ReconcileState::default();
+    let (outcomes, captured) =
+        capture(|| roll_pass(&mut lifecycle, &env, &private(), &rolling, &mut state, 0));
+    assert_eq!(outcomes, vec![Outcome::Running], "{outcomes:?}");
+    assert_eq!(asked.get(), 0, "the roll is never asked for");
+    let records: Vec<_> = captured
+        .metrics
+        .iter()
+        .filter(|point| point.name == MetricName::CodexSessionImageRolls)
+        .collect();
+    assert_eq!(records.len(), 1, "{:?}", captured.metrics);
+    let labels = &records[0].labels;
+    assert_eq!(labels["account"], "alice");
+    assert_eq!(labels["container"], container_name("alice"));
+    assert_eq!(labels["outcome"], "kept");
+    assert_eq!(labels["reason"], "newer_release");
+    assert_eq!(labels["version"], "0.20.42");
+    assert_eq!(labels["expected"], "0.20.41");
+    // The pass reads its snapshot only: the profile bind is seen, the private
+    // volume is not (no registration is readable), so it reads unknown.
+    assert_eq!(labels["volume"], "unknown");
+    assert_eq!(labels["profile"], "present");
+    assert!(
+        ["present", "absent", "unknown"].contains(&labels["credential"].as_str()),
+        "{}",
+        labels["credential"]
+    );
+    // The next pass repeats nothing.
+    let (_, again) =
+        capture(|| roll_pass(&mut lifecycle, &env, &private(), &rolling, &mut state, 60));
+    assert!(again.metrics.is_empty(), "{:?}", again.metrics);
+}
