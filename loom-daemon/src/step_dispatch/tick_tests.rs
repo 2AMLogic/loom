@@ -115,6 +115,7 @@ fn workspace_cooling(
         merge_eligible: 0,
         merges_in_flight: 0,
         writer_hold: None,
+        spawn_pending: false,
     }
 }
 
@@ -1306,6 +1307,34 @@ fn an_unverified_claim_ends_the_owners_draws_for_the_tick() {
     assert_eq!(tick.report.dispatched, 4);
 }
 
+/// #14560: an attempt the tick stopped waiting for still has its slot, and
+/// its item still waits; it is neither a dispatch, a pass nor an error.
+#[test]
+fn a_pending_spawn_keeps_its_slot_and_its_item_waits() {
+    struct Slow(usize);
+    impl StepSpawner for Slow {
+        fn spawn(&mut self, _: usize, _: &StepSpawnRequest) -> SpawnResult {
+            self.0 += 1;
+            SpawnResult::Pending
+        }
+    }
+    let mut spawner = Slow(0);
+    let tick = run(repos(4), concurrent(2, 2), &seed(), &PoolKnobs::default(), &mut spawner);
+    assert_eq!(spawner.0, 2, "neither slot was drawn for again");
+    assert_eq!((tick.report.dispatched, tick.report.errors), (0, 0));
+    assert!(tick.passes.is_empty(), "{:?}", tick.passes);
+    let waiting: Vec<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.detail.as_deref() == Some(SPAWN_PENDING))
+        .map(|r| r.disposition)
+        .collect();
+    assert_eq!(waiting, [Some(Qd::DeferredCapacity); 2]);
+    // Every waiting row is counted once, drawn or not.
+    assert_eq!(tick.report.deferred_capacity, tick.report.queue.len());
+}
+
 /// #13746: a workspace whose writer route is confirmed exhausted waits
 /// before the draw — no claim attempt, no slot, no refusal span — its rows
 /// name the wait and the reset, and a captain's offer for it is not taken.
@@ -2210,6 +2239,7 @@ fn doctor_workspace(
         merge_eligible: 0,
         merges_in_flight: 0,
         writer_hold: None,
+        spawn_pending: false,
     }
 }
 
@@ -2320,7 +2350,7 @@ fn a_tick_walks_past_an_inherited_red_doctor_row_and_the_cooldown_keeps_it_out()
         .iter()
         .find(|e| e.item.target() == Some(130))
         .expect("the inherited-red row is excluded");
-    assert_eq!(excluded.gate_until, Some(until));
+    assert_eq!(excluded.gate.map(|g| g.until), Some(until));
     assert_eq!(ws2.weighing.pool.len(), 14);
 
     let mut spawner2 = FakeSpawner::default();

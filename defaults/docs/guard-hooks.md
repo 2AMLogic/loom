@@ -771,6 +771,23 @@ You can also add project-specific guards to protect read-only directories from a
 
 **At runtime the canonical Repo Skills guard wins** when it is present **and passes all four dispatcher probes** (version + write-confinement capability + search/jq-mask capability + `--body @path` literal-string capability, #4894 / #5916 / #5974 — the shared list in `defaults/hooks/guard-destructive.sh`, #17473; see the bullet above): `guard-destructive.sh` is a dispatcher, so the vendored `guard-destructive-generic.sh` is a *fallback*, never a second guard running alongside it. A canonical guard that has the `repo#29` fix but not (yet) the write-confinement, search/jq-mask, and/or `--body @path` categories still routes to the vendored fallback.
 
+**A repository can keep the vendored guard anyway: `guards.genericGuard: "vendored"` (#17633).** The dispatcher then runs `guard-destructive-generic.sh` even when a compatible Repo Skills guard is present:
+
+```json
+{
+  "guards": {
+    "genericGuard": "vendored"
+  }
+}
+```
+
+- **Default:** unset. Any other value also leaves the probe-based choice above unchanged, so a repository that never sets the key is unaffected.
+- **Where it is read:** the main checkout's `.loom-project/project.json`, else its `.loom/config.json`. The first file that has `guards.genericGuard` decides; a file that is not valid JSON is skipped. There is no environment override. The project hook wiring resolves the main checkout, so a worktree's own copy is not read; anything that can write the main checkout's config can change the choice.
+- **Fail-safe:** when the vendored guard is missing or empty, or `jq` is not available, the key does nothing and the compatible Repo Skills guard still runs. In a copy-mode Loom install that does not track the vendored copy, resync removes it once a compatible guard is detected (table below), so the key has no effect there unless the copy is committed. A linked Loom install uses the copy in its shared payload.
+- **Not equivalent:** the two guards have diverged, and each has rules the other lacks (for example, `tmpfs-scratch-dir` is only in Repo Skills). Expect some commands to be judged differently after changing it.
+
+Loom's own checkout sets it. The vendored guard is the one its hook suites test and the only one that records the `guard.verdict` and `guard.shadow` spans, so linking Repo Skills there must not change which guard runs. `loom-daemon/tests/guard_dispatcher_telemetry.rs` runs the project's real hook with the link resolved and checks this.
+
 Whether the vendored copy is **installed** is a separate, per-repo choice, and both answers are supported:
 
 | Repo layout | Vendored `.loom/hooks/guard-destructive-generic.sh` | What `resync-installed.sh` does |
@@ -3134,7 +3151,7 @@ Turn it off with `guards.rustShadow: false` (`.loom-project/project.json`, else 
 
 Sampling makes clean allows and unusual calls equally likely to contribute to the completed-evaluation estimate. It is off by default.
 
-Set the inclusion probability `p` in `[0, 1]` with `LOOM_GUARD_RUST_SHADOW_SAMPLE`, or set `guards.rustShadowSample` to a number or numeric string in the repository configuration. A present environment override takes precedence. If it is absent, the binary reads the project setting in `.loom-project/project.json` and falls back to `.loom/config.json` when the project key is missing or null. A zero, malformed or out-of-range value at the selected tier disables sampling and nothing else: the evaluation still reads the other `guards` settings in the same file (a value JSON allows but no float holds, such as `1e400`, included), so the rules recorded are those of a valid `0`. The four conditions for recording unusual calls still apply.
+Set the inclusion probability `p` in `[0, 1]` with `LOOM_GUARD_RUST_SHADOW_SAMPLE`, or set `guards.rustShadowSample` to a number or numeric string in the repository configuration. A present environment override takes precedence. If it is absent, the binary reads the project setting in `.loom-project/project.json` and falls back to `.loom/config.json` when the project key is missing or null. A zero, malformed or out-of-range value at the selected tier disables sampling. The range is checked on the number as written, so `1.0000000000000001` is out of range although it rounds to `1`. A number that JSON allows but no float holds, such as `1e400`, also disables sampling; in `.loom/config.json` it additionally makes the file undecodable to the guard's config loader, so the evaluation runs on the default `guards` settings. The four conditions for recording unusual calls still apply.
 
 The cohort consists of completed Bash evaluations in traced, shadow-enabled executions while a given `p` was in force. Each evaluation gets an independent draw, including repeated invocations of the same command. An unusual call selected by the draw emits one record with `sampled = true`. For each positive `p`, `sampled / p` estimates the number of completed evaluations. The sample's parse-status shares and evaluator latency quantiles describe those completions.
 

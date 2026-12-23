@@ -1528,6 +1528,7 @@ fn adjacent_workspaces_with_the_same_step_id_drain_only_their_own_journal() {
         sweep_id: sweep.to_string(),
         step: StepRole::ChampionMerge,
         item: 77,
+        end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
         log_text: None,
         hold_auth_before: None,
     });

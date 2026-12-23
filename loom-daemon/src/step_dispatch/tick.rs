@@ -98,6 +98,11 @@
 //! writer identity's content-creation budget is out (#17578) — cheap passes,
 //! since no forge call ran.
 //!
+//! A **spawn that outlasts the tick's wait** ([`SpawnResult::Pending`],
+//! #14560, [`super::spawn_wait`]) ends the tick's draws and keeps its slot. Its
+//! workspace waits in later ticks ([`StepWorkspace::spawn_pending`]) until the
+//! attempt settles.
+//!
 //! Pure over its inputs: the listing, the classification and the weighing
 //! happen before ([`super::gather`]), and the spawn is the caller's. That
 //! is what lets one test drive a whole tick with a fake forge and a fake
@@ -109,6 +114,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::item_draw::{
     Candidate, DrawError, DrawRecord, ItemDraw, PoolKnobs, RepoTerms, SeedKey, Weighing,
 };
+use super::spawn_wait::SPAWN_PENDING;
 use crate::observability::pick_decision::{item_draw_record, ItemDrawPool, ItemDrawWorkspace};
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
@@ -401,6 +407,20 @@ pub struct StepWorkspace {
     /// writer wait instead of drawing and being refused. `None` while the
     /// route is usable or unknown.
     pub writer_hold: Option<WriterHold>,
+    /// A spawn an earlier tick stopped waiting for still runs here (#14560):
+    /// the workspace waits, so it never has two at once.
+    pub spawn_pending: bool,
+}
+
+impl StepWorkspace {
+    /// Why the workspace's candidates wait before the draw, and until when
+    /// if that is known: its queue rows' `detail` and `held_until`.
+    fn draw_hold(&self) -> Option<(&str, Option<i64>)> {
+        match &self.writer_hold {
+            Some(hold) => Some((&hold.detail, Some(hold.until_epoch))),
+            None => self.spawn_pending.then_some((SPAWN_PENDING, None)),
+        }
+    }
 }
 
 /// A workspace's writer route hold (#13746): why its write-needing
@@ -467,6 +487,11 @@ pub enum SpawnResult {
     /// A gate or the claim refused it: a pass, with its closed reason token
     /// (`loom.dispatch.step`'s `loom.dispatch.reason`).
     Refused(String),
+    /// Still running when the tick stopped waiting for it (#14560): it settles
+    /// on its own thread, and holds its slot and its workspace until then. A
+    /// spawner answers this only once its wait has ended, and from then on is
+    /// [`StepSpawner::held`], so no later round meets the workspace.
+    Pending,
 }
 
 /// Spawns one step in workspace `idx`.
@@ -477,10 +502,11 @@ pub trait StepSpawner {
     /// answer **in `batch` order**. The tick applies the answers in that
     /// order, so a spawner may run them concurrently. The default runs them
     /// one after another.
-    /// Whether spawning must stop for the rest of the tick (#12298): the
-    /// shared GitHub rate-limit breaker tripped since the tick started, so
-    /// every pre-claim would be a failed forge call. Asked before each
-    /// round's batch. The default never stops.
+    /// Whether spawning must stop for the rest of the tick: the shared GitHub
+    /// rate-limit breaker tripped since the tick started, so every pre-claim
+    /// would be a failed forge call (#12298), or the tick's wait on its spawns
+    /// ended (#14560). Asked before each round's batch. The default never
+    /// stops.
     fn held(&mut self) -> Option<&'static str> {
         None
     }
@@ -649,7 +675,7 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
         taken.push(ExcludedItem {
             item: c.item.clone(),
             exclusion,
-            gate_until: None,
+            gate: None,
         });
         false
     });
@@ -726,6 +752,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::Blocked
                 | PassReason::Epic
                 | PassReason::Tracker
+                | PassReason::Digest
                 | PassReason::Proposal
                 | PassReason::NoStage
                 | PassReason::Draft
@@ -882,13 +909,14 @@ pub(crate) fn run_with_role_holds(
             // #13746: a workspace whose writer route is confirmed exhausted
             // waits before the draw — no draw, no spawn, no refusal span.
             // Its row names the reason and the reset instead.
-            if let Some(hold) = &ws.writer_hold {
+            // A workspace whose earlier spawn still runs waits the same way.
+            if let Some((detail, until)) = ws.draw_hold() {
                 report.queue.push(TickQueueRow {
                     key: key_of(ws, c),
                     disposition: Some(Qd::DeferredCapacity),
-                    detail: Some(hold.detail.clone()),
+                    detail: Some(detail.to_string()),
                     updated_at: None,
-                    held_until: chrono::DateTime::from_timestamp(hold.until_epoch, 0),
+                    held_until: until.and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
                     story_points: c.item.story_points,
                     step: Some(c.step),
                 });
@@ -905,10 +933,10 @@ pub(crate) fn run_with_role_holds(
                 step: Some(c.step),
             });
         }
-        // A writer-held workspace contributes no candidates to the draw
-        // (before the captain's offers are taken, too), so its route is
-        // never asked to write this tick (#13746).
-        if !ws.halted && ws.writer_hold.is_none() {
+        // A held workspace contributes no candidates to the draw (before the
+        // captain's offers are taken, too), so its writer route is never
+        // asked to write this tick (#13746).
+        if !ws.halted && ws.draw_hold().is_none() {
             repos.insert(
                 ws.idx,
                 RepoTerms {
@@ -1028,6 +1056,10 @@ pub(crate) fn run_with_role_holds(
                 }
                 resolve(&mut report.queue, &key, Qd::Dispatched, None);
                 report.dispatched += 1;
+                offered_spawned += 1;
+            }
+            SpawnResult::Pending => {
+                note_pending(&mut report, &key);
                 offered_spawned += 1;
             }
             SpawnResult::Refused(reason) => {
@@ -1273,6 +1305,11 @@ pub(crate) fn run_with_role_holds(
                     report.dispatched += 1;
                     done.insert(p.slot);
                 }
+                // The slot is taken: the attempt may yet spawn into it.
+                SpawnResult::Pending => {
+                    note_pending(&mut report, &key);
+                    done.insert(p.slot);
+                }
                 SpawnResult::Refused(reason) => {
                     let disposition = disposition_of(&reason);
                     if disposition == Qd::DispatchError {
@@ -1485,6 +1522,12 @@ pub(crate) fn run_with_role_holds(
         merges_in_flight,
         draws_unspawned,
     }
+}
+
+/// The attempt on `key` outlasted the tick (#14560): its item still waits.
+fn note_pending(report: &mut TickReport, key: &PriorityCandidate) {
+    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(SPAWN_PENDING.to_string()));
+    report.deferred_capacity += 1;
 }
 
 /// Resolve the still-open queue row of `key` (the first one: an item has

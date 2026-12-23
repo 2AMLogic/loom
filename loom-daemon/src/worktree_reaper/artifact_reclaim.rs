@@ -12,12 +12,19 @@
 //! symlink at any level, inside the worktree, owned by this user). It
 //! measures every artifact directory it finds, kept or not.
 //!
+//! A fixed-name directory stays if Git lists tracked or non-ignored untracked
+//! files there, or cannot complete the query. Both phases check the directory
+//! itself, independently of changes elsewhere in the worktree. This also
+//! applies to a fixed-name `target/` with a valid Cargo layout (#17671).
+//!
 //! Besides the fixed names, [`collect`] reclaims agent-chosen cargo target
 //! directories at any name (`.loom-target/`, `.loom/target-doctor-<N>/`,
 //! #11193): discovered by content ([`build_tree::discover_build_roots`]) and
 //! removed only once [`build_tree::prove_build_tree`] shows they hold nothing
-//! but cargo output and git tracks nothing under them. A symlinked, foreign,
-//! escaping, mixed-content or tracked root is kept with its reason.
+//! but cargo output, they hold no repository of their own, the worktree's own
+//! repository owns them (#17688) and git tracks nothing under them. A
+//! symlinked, foreign, escaping, mixed-content or tracked root is kept with
+//! its reason.
 //!
 //! [`remove`] takes the candidates from any number of [`collect`] calls,
 //! largest first, and asks a stop condition before each one. The stop is
@@ -32,6 +39,59 @@
 //! under it ([`crate::target_orphan_reclaim::production_open_handles`],
 //! which refuses when it cannot look).
 //!
+//! # Nested Git repositories (#17654)
+//!
+//! The worktree's index says nothing about a separate repository inside a
+//! fixed-name directory. Even an entirely ignored directory can contain a
+//! nested checkout, a linked worktree or a bare repository. [`collect`] walks each
+//! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
+//! and keeps the whole directory when it finds any, or when the walk cannot
+//! finish. A discovered Cargo root inside that directory shares the parent's
+//! decision. Discovery and removal both check this membership against the
+//! current directories. An inconclusive lookup keeps the discovered root.
+//! [`remove`] repeats the scan for each fixed-name candidate before
+//! its final process and open-handle probes, including on dry runs. The
+//! pathname must still identify the scanned directory after the probes.
+//!
+//! A literal fixed-name prefix covers its descendants across directory
+//! replacements. For other spellings the reaper compares filesystem identities,
+//! so `Target/cargo` stays covered when the volume resolves `target` to
+//! `Target`. The scan looks up `.git`, or `HEAD` with `objects` or `commondir`,
+//! the same way Git does. On a case-insensitive volume it also finds a
+//! gitfile stored as `.GiT`.
+//!
+//! Every such directory is kept, including one whose repository is nobody's
+//! work: a dependency's fixture, a tool's cache clone, or a test fixture left
+//! under `target/tmp/` by a killed test process (this repository's
+//! `sandbox_exec_cli` tests make one there). Nothing on disk tells those from
+//! work. That fixture is a repository with a commit, its own config and a
+//! linked worktree, which is also what a repository a person keeps only
+//! locally looks like, and neither has a remote its commits could be checked
+//! against. A wrong guess one way destroys commits and edits that exist
+//! nowhere else; the other way costs disk that can still be had back. The
+//! directory is kept on every pass, the below-floor one included, until the
+//! repository is gone or the worktree itself is removed, and each pass logs
+//! it at `info` with its bytes and the repository's path, which is how an
+//! operator finds one worth deleting by hand.
+//!
+//! Cargo targets outside fixed-name directories use [`build_tree::prove_build_tree`]
+//! to decide what may sit inside them (#17652). A discovered root gets the same
+//! walk as a fixed-name directory, in [`collect`] and again in [`remove`].
+//!
+//! # Another repository's directory (#17688)
+//!
+//! Discovery walks into every directory of the worktree but asks only the
+//! worktree about what it finds. A Cargo tree inside a submodule's checkout,
+//! or inside an ordinary clone the worktree's index never lists, is tracked
+//! by that other repository, and the worktree's index answers "nothing" for
+//! it. So a discovered root is removed only when the worktree's own
+//! repository owns it ([`build_tree::repository_owning`]). Git names the
+//! repository that owns the root's parent directory; another repository, a
+//! submodule whose checkout is gone (its entry in the worktree's index has
+//! mode `160000`), or a `.git` that points nowhere each keep the root with a
+//! reason. A submodule's build tree is not freed even when the submodule
+//! itself would confirm it is disposable: that is not asked.
+//!
 //! # Logging (#11071)
 //!
 //! Every removal logs `category=worktree_target_idle` with the worktree,
@@ -40,9 +100,10 @@
 //! skip reasons were `debug`, so a 31-hour stretch in which every kept
 //! worktree on loom-worker-1 was skipped left no trace in the daemon log.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use chrono::Utc;
 
@@ -212,13 +273,17 @@ pub struct WorktreeClass<'a> {
     pub classify: &'a dyn Fn(&Path, u32) -> WorktreeDecision,
 }
 
+fn fixed_artifact_names() -> impl Iterator<Item = &'static str> {
+    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
+        .iter()
+        .map(|p| p.trim_end_matches('/'))
+}
+
 /// The artifact directories present at the top of `worktree`: a directory,
 /// or a symlink (reported so it can be kept with a reason). A regular file
 /// that shares a pattern name (`Cargo.lock`) is never one.
 fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
-    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-        .iter()
-        .map(|p| p.trim_end_matches('/'))
+    fixed_artifact_names()
         .filter_map(|name| {
             let path = worktree.join(name);
             let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -227,27 +292,61 @@ fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
         .collect()
 }
 
-/// Content-discovered cargo build roots below `worktree` (#11193), minus
-/// those the fixed-name list already covers.
-fn discovered_roots(worktree: &Path) -> Vec<BuildRoot> {
-    build_tree::discover_build_roots(worktree)
-        .into_iter()
-        .filter(|root| {
-            !crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-                .iter()
-                .any(|p| p.trim_end_matches('/') == root.rel)
-        })
-        .collect()
+fn identity_and_ctime(m: fs::Metadata) -> (u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
 }
 
-/// Why a discovered build root must stay, or `None` when it may go: it must
-/// be a real directory (no symlink at any level) inside the worktree, owned
-/// by this user, proven to hold nothing but cargo output, and untracked.
+/// The fixed-name directory that owns this Cargo root's reclaim decision, if
+/// any. A literal fixed prefix stays covered across directory replacements.
+/// For aliases, compare filesystem identities and change times. Recheck the
+/// observed ancestors, including the worktree where the fixed names live,
+/// before accepting a negative answer.
+fn fixed_ancestor(worktree: &Path, rel: &str) -> io::Result<Option<&'static str>> {
+    let rel = Path::new(rel);
+    if let Some(name) = fixed_artifact_names().find(|name| rel.starts_with(name)) {
+        return Ok(Some(name));
+    }
+
+    let stamp = |path: &Path| fs::symlink_metadata(path).map(identity_and_ctime);
+    let mut ancestors = Vec::new();
+    for ancestor in rel.ancestors() {
+        let path = worktree.join(ancestor);
+        ancestors.push((stamp(&path)?, path));
+    }
+    for name in fixed_artifact_names() {
+        match stamp(&worktree.join(name)) {
+            Ok(fixed) if ancestors.iter().any(|(seen, _)| *seen == fixed) => return Ok(Some(name)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for (before, path) in ancestors {
+        if stamp(&path)? != before {
+            return Err(io::Error::other(format!(
+                "{} changed during the fixed-name lookup",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a discovered build root must stay, or `None` when it may go.
 fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Option<String> {
     if root.symlink {
         return Some("symlinked cargo build root: never followed".to_string());
     }
-    let path = worktree.join(&root.rel);
+    build_root_directory_keep_reason(worktree, &root.rel, euid)
+}
+
+/// Why the discovered build root `worktree/rel` must stay, or `None` when it
+/// may go: it must be a real directory (no symlink at any level) inside the
+/// worktree, owned by this user, proven to hold nothing but cargo output,
+/// free of a repository of its own, owned by the worktree's own repository,
+/// and untracked. [`remove`] asks again before it takes the directory.
+fn build_root_directory_keep_reason(worktree: &Path, rel: &str, euid: u32) -> Option<String> {
+    let path = worktree.join(rel);
     if let Err(why) = vet_path_inside(worktree, &path) {
         return Some(format!("not reclaimed: {why}"));
     }
@@ -261,11 +360,85 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     if let Err(why) = build_tree::prove_build_tree(&path) {
         return Some(format!("not a proven cargo build tree: {why}"));
     }
-    match build_tree::tracks_files_under(worktree, &root.rel) {
+    if let Some(why) = nested_repository_keep_reason(worktree, rel) {
+        return Some(why);
+    }
+    match build_tree::repository_owning(worktree, rel) {
+        Ok(None) => {}
+        Ok(Some(top)) => {
+            return Some(format!(
+                "belongs to the repository at {top}, not the worktree: the worktree's index says nothing about its files"
+            ));
+        }
+        Err(why) => {
+            return Some(format!(
+                "cannot determine which repository owns it ({why}): not proven build output"
+            ));
+        }
+    }
+    match build_tree::tracks_files_under(worktree, rel) {
         Some(false) => None,
         Some(true) => Some("git tracks files under it: not build output".to_string()),
         None => Some("git cannot list tracked files under it: not proven build output".to_string()),
     }
+}
+
+/// Check the outer worktree even when the candidate contains Git metadata or
+/// the worktree's own .git file is broken. Scope the query to the physical
+/// directory (`.`, including a different spelling on a case-folding volume)
+/// and its fixed name in the index (which may itself be a tracked entry).
+fn git_files_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(worktree.join(name))
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["--git-dir=../.git", "--work-tree=..", "--literal-pathspecs"])
+        .args([
+            "ls-files",
+            "-t",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "--",
+            ".",
+        ])
+        .arg(format!("../{name}"))
+        .output();
+    // Git can warn about an unreadable directory and still exit successfully.
+    let Ok(out) = out else {
+        return Some("git cannot run to list files under it".into());
+    };
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Some("git cannot reliably list tracked and untracked files under it".into());
+    }
+    match out.stdout.first() {
+        None => None,
+        Some(b'?') => Some("contains non-ignored untracked files".into()),
+        Some(_) => Some("git tracks files under it: not build output".into()),
+    }
+}
+
+/// Preserve nested repositories (including ignored ones) and explain which
+/// repository was found.
+fn nested_repository_keep_reason(worktree: &Path, rel: &str) -> Option<String> {
+    match build_tree::nested_repository(worktree, rel) {
+        Ok(None) => None,
+        Ok(Some(found)) => Some(format!(
+            "holds a nested Git repository at {found}: its work may exist nowhere else"
+        )),
+        Err(why) => Some(format!(
+            "nested Git repository check incomplete ({why}): not proven free of one"
+        )),
+    }
+}
+
+/// Preserve nested repositories, then ask the enclosing worktree about the
+/// fixed-name directory's files.
+fn fixed_directory_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    nested_repository_keep_reason(worktree, name).or_else(|| git_files_keep_reason(worktree, name))
 }
 
 fn root_bytes(worktree: &Path, root: &BuildRoot) -> u64 {
@@ -292,6 +465,26 @@ pub fn collect(
     activity_window: Duration,
     euid: u32,
     report: &mut ReclaimReport,
+) -> Vec<ArtifactDir> {
+    collect_with_discovery(
+        repo_root,
+        class,
+        now,
+        activity_window,
+        euid,
+        report,
+        &build_tree::discover_build_roots,
+    )
+}
+
+fn collect_with_discovery(
+    repo_root: &Path,
+    class: &WorktreeClass<'_>,
+    now: SystemTime,
+    activity_window: Duration,
+    euid: u32,
+    report: &mut ReclaimReport,
+    discover: &dyn Fn(&Path) -> Vec<BuildRoot>,
 ) -> Vec<ArtifactDir> {
     let mut candidates = Vec::new();
     for entry in super::enumerate_worktree_dirs(repo_root) {
@@ -320,21 +513,13 @@ pub fn collect(
             let decision = (class.classify)(&worktree, num);
             reclaim_skip_reason(&decision, &worktree, now, activity_window)
         };
-        if let Some(reason) = skip {
-            for (name, path, meta) in artifact_dirs(&worktree) {
+        for (name, path, meta) in artifact_dirs(&worktree) {
+            if let Some(reason) = &skip {
                 report
                     .kept
                     .push((dir(&name, measured(&meta, &path)), reason.clone()));
+                continue;
             }
-            for root in discovered_roots(&worktree) {
-                let bytes = root_bytes(&worktree, &root);
-                report.kept.push((dir(&root.rel, bytes), reason.clone()));
-            }
-            report.skipped.push((num, reason));
-            continue;
-        }
-
-        for (name, path, meta) in artifact_dirs(&worktree) {
             if let Err(why) = vet_path_inside(&worktree, &path) {
                 report
                     .kept
@@ -348,24 +533,36 @@ pub fn collect(
                 ));
                 continue;
             }
-            match build_tree::tracks_files_under(&worktree, &name) {
-                Some(false) => candidates.push(dir(&name, measured(&meta, &path))),
-                Some(true) => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
-                    "git tracks files under it: not build output".to_string(),
-                )),
-                None => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
-                    "git cannot list tracked files under it: not proven build output".to_string(),
-                )),
-            }
-        }
-        for root in discovered_roots(&worktree) {
-            let artifact = dir(&root.rel, root_bytes(&worktree, &root));
-            match build_root_keep_reason(&worktree, &root, euid) {
+            let keep_reason = fixed_directory_keep_reason(&worktree, &name);
+            let artifact = dir(&name, measured(&meta, &path));
+            match keep_reason {
                 Some(why) => report.kept.push((artifact, why)),
                 None => candidates.push(artifact),
             }
+        }
+        for root in discover(&worktree) {
+            match fixed_ancestor(&worktree, &root.rel) {
+                Ok(Some(_)) => continue, // The fixed directory is reported as a whole.
+                Ok(None) => {}
+                Err(e) => {
+                    report.kept.push((
+                        dir(&root.rel, 0),
+                        format!("cannot verify fixed directory membership: {e}"),
+                    ));
+                    continue;
+                }
+            }
+            let artifact = dir(&root.rel, root_bytes(&worktree, &root));
+            match skip
+                .clone()
+                .or_else(|| build_root_keep_reason(&worktree, &root, euid))
+            {
+                Some(why) => report.kept.push((artifact, why)),
+                None => candidates.push(artifact),
+            }
+        }
+        if let Some(reason) = skip {
+            report.skipped.push((num, reason));
         }
     }
     candidates
@@ -375,6 +572,78 @@ pub fn collect(
 #[must_use]
 pub fn never_stop(_: &ArtifactDir) -> Option<String> {
     None
+}
+
+fn check_processes(
+    artifact: &ArtifactDir,
+    path: &Path,
+    probes: &ArtifactProbes<'_>,
+) -> Result<(), String> {
+    let holders = (probes.executing_within)(path);
+    if !holders.is_empty() {
+        return Err(ProtectedArtifact {
+            name: artifact.name.clone(),
+            holders,
+        }
+        .reason());
+    }
+    match (probes.open_handles)(path) {
+        Some(false) => Ok(()),
+        Some(true) => Err("a process holds a file open under it".into()),
+        None => {
+            Err("open-handle probe unavailable (no /proc, no lsof): cannot verify it is free"
+                .into())
+        }
+    }
+}
+
+/// Revalidate the candidate immediately before a real or reported removal.
+/// A fixed-name directory and a discovered root are both asked the same
+/// questions here as in [`collect`], since either may have changed since:
+/// a repository may have appeared in either, and a discovered root may have
+/// become tracked, mixed or another repository's.
+fn check_removal(
+    artifact: &ArtifactDir,
+    path: &Path,
+    probes: &ArtifactProbes<'_>,
+) -> Result<(), String> {
+    let fixed = fixed_artifact_names().any(|name| name == artifact.name);
+    if !fixed {
+        // A previously independent path may now pass through a link or
+        // name part of a fixed directory. Only the parent may reclaim it.
+        match fixed_ancestor(&artifact.worktree, &artifact.name) {
+            Ok(Some(name)) => return Err(format!("covered by fixed directory {name}")),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot verify fixed directory membership: {e}")),
+        }
+        vet_path_inside(&artifact.worktree, path)?;
+    }
+    // Pin the inode across the scan and probes so even an unlinked inode
+    // cannot be recycled before we compare it with the pathname.
+    let directory = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!(
+            "nested Git repository check incomplete (cannot open {} as a non-symlink directory: {e})",
+            artifact.name
+        ))?;
+    let identity_error = |e: io::Error| format!("cannot verify directory identity: {e}");
+    let before = identity_and_ctime(directory.metadata().map_err(identity_error)?);
+    let keep_reason = if fixed {
+        fixed_directory_keep_reason(&artifact.worktree, &artifact.name)
+    } else {
+        build_root_directory_keep_reason(&artifact.worktree, &artifact.name, probes.euid)
+    };
+    if let Some(why) = keep_reason {
+        return Err(why);
+    }
+    check_processes(artifact, path, probes)?;
+    let after = identity_and_ctime(fs::symlink_metadata(path).map_err(identity_error)?);
+    if after != before {
+        return Err("directory changed during the repository scan or process probes".into());
+    }
+    Ok(())
 }
 
 /// Phase two: remove `candidates` largest first, asking `stop` before each.
@@ -410,32 +679,9 @@ pub fn remove(
             continue;
         }
         let path = artifact.path();
-        let holders = (probes.executing_within)(&path);
-        if !holders.is_empty() {
-            let reason = ProtectedArtifact {
-                name: artifact.name.clone(),
-                holders,
-            }
-            .reason();
-            report.kept.push((artifact, reason));
+        if let Err(why) = check_removal(&artifact, &path, probes) {
+            report.kept.push((artifact, why));
             continue;
-        }
-        match (probes.open_handles)(&path) {
-            Some(false) => {}
-            Some(true) => {
-                report
-                    .kept
-                    .push((artifact, "a process holds a file open under it".into()));
-                continue;
-            }
-            None => {
-                report.kept.push((
-                    artifact,
-                    "open-handle probe unavailable (no /proc, no lsof): cannot verify it is free"
-                        .into(),
-                ));
-                continue;
-            }
         }
         if dry_run {
             record_removal(report, artifact);

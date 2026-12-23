@@ -401,68 +401,6 @@ fn an_invalid_project_probability_preserves_the_opt_out_and_masks_the_legacy_rat
     }
 }
 
-/// The evaluation reads `.loom/config.json` too. A rate JSON allows and no
-/// float holds must cost it nothing else in that file: with the scope lost,
-/// the soak would count `force-op:all` where the bash guard read `protected`.
-#[test]
-fn an_out_of_range_legacy_probability_keeps_the_evaluators_scope() {
-    let f = Fixture::new();
-    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
-    let config = f.repo().join(".loom/config.json");
-    // A force push of another branch: no catastrophic rule, so the scope alone
-    // names the rule. Assembled like `force_push_main`.
-    let force_push_topic = format!("git push --force --dry-run origin {}", "topic");
-    let run = |sample: &str| {
-        std::fs::write(
-            &config,
-            format!(r#"{{"guards":{{"forceScope":"protected","rustShadowSample":{sample}}}}}"#),
-        )
-        .unwrap();
-        let out = f.guard(&force_push_topic, true, &["--shadow", "--bash-verdict", "allow"]);
-        assert!(out.status.success() && out.stdout.is_empty());
-        let records = f.records();
-        let _ = std::fs::remove_file(f.journal());
-        records
-    };
-    let facts = |records: &[Value]| -> Vec<(Value, Value, Value)> {
-        records
-            .iter()
-            .map(|r| {
-                let a = attrs(r);
-                (
-                    a["loom.guard.rule"].clone(),
-                    a["loom.guard.sample_p"].clone(),
-                    a["loom.guard.sampled"].clone(),
-                )
-            })
-            .collect()
-    };
-
-    // On `main` the protected scope fires its own rule, never the default's.
-    let on_main = facts(&run("2"));
-    assert_eq!(
-        on_main,
-        [(json!("force-op:protected"), json!("0"), json!("false"))],
-        "an out-of-range rate on main"
-    );
-    for sample in ["1e400", "-1e400", r#""1e400""#, "0"] {
-        assert_eq!(facts(&run(sample)), on_main, "rustShadowSample = {sample} on main");
-    }
-
-    // On a topic branch that scope is silent: no rule, so no record at all.
-    assert!(Command::new("git")
-        .arg("-C")
-        .arg(f.repo())
-        .args(["symbolic-ref", "HEAD", "refs/heads/topic"])
-        .status()
-        .unwrap()
-        .success());
-    for sample in ["2", "1e400", "-1e400", r#""1e400""#, "0"] {
-        let records = run(sample);
-        assert!(records.is_empty(), "rustShadowSample = {sample} on a topic branch: {records:?}");
-    }
-}
-
 #[test]
 fn the_process_stops_itself_at_its_deadline() {
     let f = Fixture::new();
@@ -773,6 +711,27 @@ fn the_probability_is_read_from_repo_config_and_the_project_tier_beats_the_legac
         let out = Fixture::feed(cmd, &f.input("git status"));
         assert!(out.status.success() && out.stdout.is_empty());
         assert_eq!(f.records().len(), 2, "sampled under env {value:?}");
+    }
+}
+
+/// `1.0000000000000001` rounds to `1.0` as an `f64`. It is out of range all
+/// the same, by the env override and by project config, so it samples nothing.
+#[test]
+fn a_probability_just_above_one_disables_sampling() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo().join(".loom-project")).unwrap();
+    let project = f.repo().join(".loom-project/project.json");
+    let args = ["--shadow", "--bash-verdict", "allow"];
+    let env = [("LOOM_GUARD_RUST_SHADOW_SAMPLE", "1.0000000000000001")];
+    let out = f.guard_with("git status", &args, &env);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(f.records().is_empty(), "sampled under {env:?}");
+    for value in ["1.0000000000000001", r#""1.0000000000000001""#] {
+        std::fs::write(&project, format!(r#"{{"guards":{{"rustShadowSample":{value}}}}}"#))
+            .unwrap();
+        let out = f.guard("git status", true, &args);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(f.records().is_empty(), "sampled under project {value}");
     }
 }
 

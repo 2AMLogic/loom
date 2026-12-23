@@ -529,6 +529,83 @@ esac
     assert_eq!(calls(), "reread 1\n");
 }
 
+/// The #17660 table through the captain's pass, live read and write paths:
+/// the listing the forge answers holds the unlabeled, fleet-authored hold
+/// digest and three other unlabeled issues (an ordinary one, an untrusted
+/// author's copy of the title, another of the marker). The digest is never
+/// re-read and never labelled; the three others are.
+#[test]
+#[serial_test::serial]
+fn the_live_pass_never_triages_the_trusted_hold_digest() {
+    use crate::stale_blocked::digest::fixtures;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("listing.json"), fixtures::listing_json()).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+d={d}
+ok() {{ printf 'HTTP/2.0 200 OK\r\nEtag: W/"%s"\r\n\r\n' "$1"; }}
+case "$*" in
+  *"-X POST"*) echo "$*" >> "$d/posts.log"
+    echo '[{{"name": "loom:triage"}}]' ;;
+  *"issues?state=open&sort=created&direction=asc"*) ok l1
+    cat "$d/listing.json" ;;
+  *repos/acme/widgets/issues/[0-9]*)
+    n=$(printf '%s\n' "$*" | sed -n 's#.*issues/\([0-9][0-9]*\).*#\1#p')
+    echo "reread $n" >> "$d/calls.log"; ok "i$n"
+    echo "{{\"number\": $n, \"state\": \"open\", \"labels\": []}}" ;;
+  *) echo "unexpected: $*" >> "$d/calls.log"; exit 1 ;;
+esac
+"#
+    );
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = Repo {
+        slug: "acme/widgets".into(),
+        host: None,
+        root: dir.path().to_path_buf(),
+    };
+    let mut forge = Scoped(GhIntakeForge::new(gh));
+
+    let report = run_repo(&mut forge, &repo, now(), 50);
+    assert_eq!((report.labelled, report.raced, report.demoted), (3, 0, 0), "{report:?}");
+    let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+    let rereads: Vec<String> = fixtures::CURATOR_OWNED
+        .iter()
+        .map(|n| format!("reread {n}"))
+        .collect();
+    assert_eq!(calls.lines().collect::<Vec<_>>(), rereads, "{calls}");
+    let posts = std::fs::read_to_string(dir.path().join("posts.log")).unwrap();
+    assert_eq!(posts.lines().count(), 3, "{posts}");
+    for n in fixtures::CURATOR_OWNED {
+        assert!(posts.contains(&format!("repos/acme/widgets/issues/{n}/labels")), "{posts}");
+    }
+    assert!(!posts.contains(&format!("issues/{}/", fixtures::DIGEST)), "{posts}");
+}
+
+/// The same table through the pass with a scripted forge: of the rows the
+/// listing projection hands on, none is the digest, so it costs no re-read
+/// and no label request.
+#[test]
+fn the_pass_never_sees_the_trusted_hold_digest() {
+    use crate::stale_blocked::digest::fixtures;
+    let mut forge = Fake {
+        listing: crate::intake_reconcile::rows_from_listing(fixtures::rows(), &fixtures::policy()),
+        ..Fake::default()
+    };
+    for n in fixtures::CURATOR_OWNED {
+        forge.current.insert(n, labels(&[]));
+    }
+    let report = run_repo(&mut forge, &repo("acme/a"), now(), 50);
+    assert_eq!(report.labelled, 3, "{report:?}");
+    let mut expected = vec!["list acme/a".to_string(), "scope".to_string()];
+    for n in fixtures::CURATOR_OWNED {
+        expected.extend([format!("reread {n}"), format!("post {n}")]);
+    }
+    assert_eq!(forge.calls, expected);
+}
+
 /// #12118 / #12316: the intake listing, not a telemetry sampler, journals
 /// `issue.estimate` for a freshly curated issue, once.
 #[test]

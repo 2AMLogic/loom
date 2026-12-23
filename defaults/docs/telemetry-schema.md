@@ -1580,8 +1580,8 @@ the parser accepts all three, one test each). The close carries, beside the
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
 | `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
 | `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no `LOOM_STEP_OUTCOME` line (`class=none`, and every Champion step, whose `CHAMPION-STEP` class above is not compared), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on a provider refusal (`provider-exhausted` #13966 or `rate-limited` #16599: the ledger records the refusal whatever the forge shows). Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
-| `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v1`). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
-| `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v1` (the line-only fallback). |
+| `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v2`; `judge_step_v1` before #17686). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
+| `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v2` (the line-only fallback; `judge_step_v1` before #17686). |
 | `loom.step.outcome.head_sha` | The head the verdict was evaluated against: the write's own `--sha`, else the latest head `forge verdict-gate --sha` journaled before that write. A line-only verdict uses the latest evaluation for that PR in the step. Absent when neither named one — never a fresh read of the PR tip, so a head that moved after the evaluation cannot misattribute the reviewed commit. |
 | `loom.runtime` | The registry's runtime for the step (`claude`, `codex`, …), the same fact `SweepInfo.runtime` records; absent for a legacy entry. |
 
@@ -1604,9 +1604,10 @@ All three keys are on the daemon export allowlist and the collector's span
 stamped at the close so a trace-only reader recovers the verdict and the head
 it was evaluated against without joining the record stream. The two reason
 sets are `judge_v1` — a confirmed verdict write: `approved` /
-`changes_requested` — and `judge_step_v1` — the step's own line: `reviewed`
+`changes_requested` — and `judge_step_v2` — the step's own line: `reviewed`
 (a verdict line with no confirmed write), `no_change`, `ci_red`,
-`ci_incomplete`, `declined`, `failed`. **Join:** a verdict-class Judge step's
+`ci_incomplete`, `declined`, `failed`, or, with no line, how the step ended
+(the [Judge step table](#passverdict) lists those reasons). **Join:** a verdict-class Judge step's
 root joins its record by repository and sweep id — the span's `loom.repo` /
 `loom.sweep_id` equal the record's `loom.repo` / `loom.sweep_id` (`pass`
 `step.sweep_id`, the step's sweep id); the verdict word, reason set and head
@@ -1719,7 +1720,10 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
   export nothing from the unterminated block, but a printed trailer cannot be
   told from a real one. Outside those blocks the producer selects
   `{"type":"error",...}` summaries and diagnostic-shaped lines, including
-  `error:`, `fatal:`, a panic, a traceback or a signal death. The step log
+  `error:`, `fatal:`, a panic, a traceback or a signal death. They also
+  include the Claude wrapper's `[<UTC timestamp>] [ERROR] …` lines (never its
+  `[INFO]` or `[WARN]` ones) and the Claude CLI's `API Error: …` and bare
+  `Execution error` lines (#17686). The step log
   combines stdout and stderr, so an unframed assistant reply in one of
   those shapes can also be selected. The producer keeps complete lines in
   the last 16 KiB of raw diagnostics. If the final line alone exceeds that
@@ -2681,7 +2685,7 @@ with concurrent spawns they can add up to more than `phase.spawn_ms`):
 | `loom.dispatch.phase.spawn_resolve_ms` | The role's resolvers: the roll gate, runtime admission, the pool preflight, containment |
 | `loom.dispatch.phase.spawn_claim_ms` | The claim: the item's lock and peer advertisement, the pre-claim subprocess (`lease pr claim`), or a Builder's label flip and lease comment |
 | `loom.dispatch.phase.spawn_launch_ms` | The launch: the second roll gate, the dispatch stagger and the child's spawn |
-| `loom.dispatch.spawn_hold` | Why the draw stopped spawning before its slots were filled: `rate_limit_breaker` when the shared GitHub rate-limit breaker tripped mid-tick (checked before each round's batch). Absent when it never stopped |
+| `loom.dispatch.spawn_hold` | Why the draw stopped spawning before its slots were filled: `rate_limit_breaker` when the shared GitHub rate-limit breaker tripped mid-tick (checked before each round's batch), `spawn_wait` when the tick's wait on its spawns ended (#14560). Absent when it never stopped |
 | `loom.dispatch.phase.spawn_account_ms` | The account-selection poll (up to 5 s per spawn) and recording the step |
 
 Since #12410 the tick span also says why a tick with free slots made few
@@ -3364,7 +3368,7 @@ tick used to re-state a whole classified set at once and overflow the shared
 export queue. A row left out stays due and a later tick emits it, changed rows
 first. A row
 is emitted when the item is first seen, or when any of (`in_pool`, `exclusion`,
-`gate_until`, `reeval_rung`) changes since its last emission
+`gate_until`, `gate_source`, `gate_arming_step`, `reeval_rung`) changes since its last emission
 (`transition: changed`), and every item is re-stated by a periodic full
 reconciliation (`transition: refresh`, default 10 min,
 `LOOM_DISPATCH_STATE_REFRESH_SECS`). A halted or unlisted workspace is neither
@@ -3385,6 +3389,29 @@ scheduler reads the helper again on the next tick with eligible Builders.
 Like `pool_exhausted`, `build_backoff`, `merge_in_flight`, `review_lane_parked`
 and `host_constraint`, it has no per-item end and carries no `gate_until`.
 
+**Which gate, and which step armed it** (#17408). Several windows can hold one
+item at once; `gate_until` is the end of the last of them and `gate_source`
+names that one. Every `cooling_down` row has both, and no other row has either.
+`gate_source` is a closed set (`CooldownCause::as_str`):
+
+| `gate_source` | The gate |
+|---|---|
+| `captain_hold` | the fleet-dispatch captain refused the claim and said until when |
+| `forge_ladder` | the Champion re-evaluation ladder: the rung in the item's body, or this host's copy of the one it just wrote |
+| `forge_ladder_fallback` | a rung whose write to the forge failed, held on this host |
+| `noop`, `refused`, `fast_fail`, `landed`, `repeat_cap`, `rate_limit_retry` | this host's outcome ledger, by the outcome that armed the window |
+| `unknown` | nothing recorded a cause (a window restored from an older ledger file) |
+
+`gate_arming_step` is set only on a `captain_hold`, when the captain's hold
+recorded the step kind of the run that armed it. The captain records one only
+for a release that carried its inputs, so it is often absent: a time-only hold,
+or an older captain. Compare it with `step`, which is what the item needs
+*now*: `step=champion_merge` with `gate_arming_step=champion_hold_reevaluate` is
+a hold from before an operator's release, and with
+`gate_arming_step=champion_merge` a run after the release armed it again. The
+dispatcher's `champion_merge not drawn ... (#16798)` log line names the same
+gate as the row of the same tick.
+
 Envelopes carry `schema_version: 12`. The body is the record's JSON;
 `loom.repo`, `loom.repo.visibility` and `loom.issue` (or `loom.pr_number` for a
 PR row) ride as attributes, with the promoted
@@ -3399,6 +3426,8 @@ attribute).
 | `in_pool` | whether the item was in the draw pool this tick. |
 | `exclusion` | why it was out of the pool (absent when pooled). |
 | `gate_until` | when the gate lifts, where it has a per-item end (a `cooling_down` window). |
+| `gate_source` | which gate ends at `gate_until` (the table above). Present exactly when `gate_until` is; a row from before #17408 has `gate_until` alone. |
+| `gate_arming_step` | the step (`Step::as_str`) whose run armed a `captain_hold`; absent when the captain did not say, and for every other source. |
 | `reeval_rung` / `reeval_next` | the Champion re-evaluation ladder rung and `next` from the item's body marker (`champion_merge` on a PR, `champion_promote` on an issue); absent without a marker. |
 | `iw` / `weight` | when pooled: the item weight (priority × age term) and its weight in the host-wide draw (`iw` scaled by its repo's terms). |
 | `claimed_since` | when this daemon first observed the item `claimed` (a role session is treating it), kept while it stays claimed. A **lower bound** on the claim start (a restart or a claim between ticks is first observed late), never the exact start. Absent when not claimed. Body only. |
@@ -3412,6 +3441,79 @@ The Doctor's park state is already a row: `exclusion: blocked` is parked and
 prediction made earlier can join without that later total. The park *cause*
 is not exported here (it is free text in the issue body, which this
 no-forge-call record does not read).
+
+**Query: merges held past their rung, by gate** (#17408). A PR that waits for
+`champion_merge`, whose ladder rung is over, and which a gate still holds. Each
+host reports the PR separately, so `rows` counts host views and `prs` counts
+PRs. `at` is the instant to look at; the 30 minutes before it cover several of
+the ten-minute re-states, so an item with no row there has left the open set
+or its host is silent. Take the latest row **before** filtering: filtering
+first would bring back a PR's old gate after it was drawn.
+
+```sql
+WITH toDateTime64('2026-12-23 12:00:00', 9, 'UTC') AS at
+SELECT gate_source, arming_step, count() AS rows, uniqExact(repo, pr) AS prs
+FROM (
+  SELECT
+    JSONExtractString(body, 'host')                                AS host,
+    attributes_string['loom.repo']                                 AS repo,
+    JSONExtractUInt(body, 'number')                                AS pr,
+    attributes_string['loom.eta.dispatch_state.step']              AS step,
+    attributes_string['loom.eta.dispatch_state.exclusion']         AS exclusion,
+    attributes_string['loom.eta.dispatch_state.reeval_next']       AS reeval_next,
+    attributes_string['loom.eta.dispatch_state.gate_source']       AS gate_source,
+    attributes_string['loom.eta.dispatch_state.gate_arming_step']  AS arming_step
+  FROM signoz_logs.distributed_logs_v2
+  WHERE attributes_string['loom.kind'] = 'eta.dispatch_state'
+    AND attributes_string['loom.eta.dispatch_state.artifact'] = 'pr'
+    AND timestamp >  toUnixTimestamp64Nano(at - INTERVAL 30 MINUTE)
+    AND timestamp <= toUnixTimestamp64Nano(at)
+  ORDER BY timestamp DESC
+  LIMIT 1 BY host, repo, pr
+)
+WHERE step = 'champion_merge'
+  AND exclusion = 'cooling_down'
+  AND parseDateTime64BestEffortOrNull(reeval_next, 9, 'UTC') < at
+GROUP BY gate_source, arming_step
+ORDER BY rows DESC
+```
+
+An empty `arming_step` is an absent one. An empty `gate_source` is a row from a
+daemon older than #17408, so during a rollout one result shows both.
+
+Rows from before #17408 have no source to group by. For a before/after
+comparison use the form below on both sides: it reads only fields both have.
+A rung that is over cannot be what holds the PR, so every row counted is held by
+some other gate; `over_6h` counts those with more than six hours still to wait.
+
+```sql
+WITH toDateTime64('2026-12-23 12:00:00', 9, 'UTC') AS at
+SELECT
+  count()                                                                AS rows,
+  uniqExact(repo, pr)                                                    AS prs,
+  countIf(parseDateTime64BestEffortOrNull(gate_until, 9, 'UTC')
+          > at + INTERVAL 6 HOUR)                                        AS over_6h
+FROM (
+  SELECT
+    JSONExtractString(body, 'host')                                AS host,
+    attributes_string['loom.repo']                                 AS repo,
+    JSONExtractUInt(body, 'number')                                AS pr,
+    attributes_string['loom.eta.dispatch_state.step']              AS step,
+    attributes_string['loom.eta.dispatch_state.exclusion']         AS exclusion,
+    attributes_string['loom.eta.dispatch_state.gate_until']        AS gate_until,
+    attributes_string['loom.eta.dispatch_state.reeval_next']       AS reeval_next
+  FROM signoz_logs.distributed_logs_v2
+  WHERE attributes_string['loom.kind'] = 'eta.dispatch_state'
+    AND attributes_string['loom.eta.dispatch_state.artifact'] = 'pr'
+    AND timestamp >  toUnixTimestamp64Nano(at - INTERVAL 30 MINUTE)
+    AND timestamp <= toUnixTimestamp64Nano(at)
+  ORDER BY timestamp DESC
+  LIMIT 1 BY host, repo, pr
+)
+WHERE step = 'champion_merge'
+  AND exclusion = 'cooling_down'
+  AND parseDateTime64BestEffortOrNull(reeval_next, 9, 'UTC') < at
+```
 
 ### `eta.stage_occupancy` — items still waiting in a pre-ready stage
 
@@ -3561,7 +3663,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v2` (`judge_step_v1` before #17686) or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
@@ -3801,7 +3903,7 @@ Builds before #17555 write `applied=false` on every `fixed_pushed` row, so the
 interpretation of `true` applies from the first `loom.pass.version` that
 carries the change.
 
-**Judge step (`judge_step_v1`, `step=judge`, `artifact=pr`, #13274).**
+**Judge step (`judge_step_v2`, `step=judge`, `artifact=pr`, #13274, #17686).**
 One record per Judge step end that wrote no verdict (a written verdict is the `judge_v1` record above). When `post-verdict.sh` refuses an approval at
 the exact-head CI gate (#10486; it posts nothing), it journals the refusal
 through `loom-daemon forge journal-ci-refusal` (best-effort; an older daemon
@@ -3818,7 +3920,12 @@ carries the copy (`loom.step.outcome.verdict`, #14898).
 | `refused` | `ci_red` (exit 6), `ci_incomplete` (exit 5: pending, timeout, head moved, unread), `declined` (`class=refused` with no CI refusal) |
 | `verdict` | `reviewed` |
 | `noop` | `no_change` |
-| `failed` | `failed` (`class=failed`, or no outcome line) |
+| `failed` | `failed`: the session's own `class=failed` line (or a line whose class is none of the four). With no line for this step, how it ended: `no_outcome_line` (exit 0, and its log section was read), `log_unreadable` (exit 0, but its log or its dispatch section could not be read, so whether it wrote a line is unknown), `timeout` (killed at the role timeout), `exit_nonzero`, `cancelled`, `exit_unobserved` (no exit status, as for a step a restarted daemon adopted) |
+
+`judge_step_v1` recorded every one of those no-line ends as `failed / failed`,
+so a query across the version change must read `reason = 'failed'` under
+`judge_step_v1` as "failed, cause not recorded". A journaled verdict write or
+CI refusal outranks a missing line at every end.
 
 Refusal rate: count `step=judge class=refused reason in (ci_red, ci_incomplete)`
 over all `step=judge` records, by `loom.repo`. Time to next approval: join each
@@ -5286,7 +5393,7 @@ triage: none of the first four). `loom.champion.verdict_reason` is the run's
 `champion-park`, `hold-released`) of the run's last hold write; absent when it
 wrote none. `loom.champion.auth_before` is the digest the standing hold recorded
 when drawn (absent: no hold, a legacy hold, or a step this daemon did not
-spawn); `auth_after` is the digest of the effective
+spawn; `unresolved`: its run could not establish the set, #17695); `auth_after` is the digest of the effective
 `champion.standingAuthorizations` at the step's end; `digest_recorded` is true
 when the run wrote a `champion:hold-state` record carrying an `auth=` digest.
 `loom.champion.sweep_id` joins the record to the step's session and its

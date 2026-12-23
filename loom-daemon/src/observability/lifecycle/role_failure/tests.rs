@@ -405,17 +405,28 @@ fn a_roll_stopped_failure_reports_roll_interrupted() {
 #[serial_test::serial]
 fn claude_and_codex_runtime_run_errors_carry_failure_class_and_status_message() {
     use super::super::{
-        attributes, role_child_exited, role_child_spawned, role_command, role_invocation, Journal,
-        RoleSlot, ROLE_CONTEXT,
+        attributes, role_child_exited_with_evidence, role_child_spawned, role_command,
+        role_invocation, role_session::LaunchSessionEvidence, Journal, RoleSlot, ROLE_CONTEXT,
     };
     use crate::telemetry::trace::{store::TraceStore, SpanName, SpanStatus};
     use std::process::Command;
 
-    for (runtime, result, expected_class) in [
-        ("claude", "failure", UNCLASSIFIED),
-        ("codex", "failure", UNCLASSIFIED),
-        ("claude", "signal", "killed-by-signal"),
-        ("codex", "signal", "killed-by-signal"),
+    const STARTED: &str = "# LOOM_CLI_START runtime=x\nPRIVATE_DIAGNOSTIC\n";
+    const TRANSIENT: &str = "# LOOM_CLI_START runtime=x\nExecution error\nPRIVATE_DIAGNOSTIC\n";
+    for (runtime, result, region, code, expected_class) in [
+        // #17686: the launch's own section and exit code name the class.
+        ("claude", "failure", Some(TRANSIENT), Some(1), "execution-error"),
+        ("codex", "failure", Some(TRANSIENT), Some(1), "execution-error"),
+        ("claude", "failure", Some(STARTED), Some(1), "exit-1"),
+        ("codex", "failure", Some(STARTED), Some(3), "exit-3"),
+        ("claude", "failure", None, Some(1), "exit-1"),
+        ("claude", "failure", Some(TRANSIENT), None, "execution-error"),
+        // Neither to read: the explicit fallback.
+        ("claude", "failure", None, None, UNCLASSIFIED),
+        ("codex", "failure", None, None, UNCLASSIFIED),
+        // An observed signal needs neither, and neither renames it.
+        ("claude", "signal", None, None, "killed-by-signal"),
+        ("codex", "signal", Some(TRANSIENT), None, "killed-by-signal"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
@@ -438,7 +449,13 @@ fn claude_and_codex_runtime_run_errors_carry_failure_class_and_status_message() 
                     .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", runtime)]))
                     .unwrap();
             });
-            role_child_exited(result);
+            let evidence = LaunchSessionEvidence {
+                runtime: Some(runtime),
+                log_region: region,
+                exit_code: code,
+                ..Default::default()
+            };
+            role_child_exited_with_evidence(result, None, Some(&evidence));
             RoleTickOutcome::Failure("boom".into())
         });
         let trace = trace.unwrap();
@@ -467,6 +484,13 @@ fn claude_and_codex_runtime_run_errors_carry_failure_class_and_status_message() 
                 .get(STATUS_MESSAGE)
                 .is_some_and(|m| m.contains(expected_class)),
             "{runtime}/{result} missing status_message: {:?}",
+            run.attributes
+        );
+        assert!(
+            run.attributes
+                .values()
+                .all(|v| !v.contains("PRIVATE_DIAGNOSTIC")),
+            "{runtime}/{result} put log text on the span: {:?}",
             run.attributes
         );
     }

@@ -255,6 +255,34 @@ fn a_probability_is_in_the_unit_interval_or_nothing() {
     }
 }
 
+/// The range is that of the decimal as written, not of the `f64` it rounds to.
+#[test]
+fn the_upper_bound_is_checked_before_rounding() {
+    let long = format!("1.{}1", "0".repeat(400));
+    for above in [
+        "1.0000000000000001",
+        "+1.0000000000000001",
+        " 1.00000000000000001 ",
+        "10000000000000001e-16",
+        "0.10000000000000001e1",
+        "0010000000000000000.1E-16",
+        long.as_str(),
+    ] {
+        assert_eq!(probability(above), None, "{above:?}");
+    }
+    for within in [
+        "1",
+        "1.0000000000000000000",
+        "+01.0",
+        "100e-2",
+        "0.001e3",
+        "0.99999999999999999",
+        "99999999999999999e-17",
+    ] {
+        assert_eq!(probability(within), Some(1.0), "{within:?}");
+    }
+}
+
 #[test]
 fn span_carries_both_verdicts_and_agreement() {
     let v = verdict(Decision::Allow, Some(Decision::Deny), U);

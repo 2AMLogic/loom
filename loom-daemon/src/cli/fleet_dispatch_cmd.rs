@@ -553,7 +553,7 @@ async fn serve(
         write_budget.describe()
     );
     let _maintenance = server::spawn_maintenance(Arc::clone(&server), source, opts);
-    let _queue_feed = server::start_queue_feed(&server, &effective, &|key_ref, aws| {
+    let _queue_feed = server::start_queue_feed(&server, &effective, &root, &|key_ref, aws| {
         key_ref.read(aws, crate::forge_mirror::CONFIG_KEY)
     });
     server::run(listener, server, opts).await
