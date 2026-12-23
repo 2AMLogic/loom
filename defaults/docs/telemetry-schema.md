@@ -5393,7 +5393,7 @@ triage: none of the first four). `loom.champion.verdict_reason` is the run's
 `champion-park`, `hold-released`) of the run's last hold write; absent when it
 wrote none. `loom.champion.auth_before` is the digest the standing hold recorded
 when drawn (absent: no hold, a legacy hold, or a step this daemon did not
-spawn); `auth_after` is the digest of the effective
+spawn; `unresolved`: its run could not establish the set, #17695); `auth_after` is the digest of the effective
 `champion.standingAuthorizations` at the step's end; `digest_recorded` is true
 when the run wrote a `champion:hold-state` record carrying an `auth=` digest.
 `loom.champion.sweep_id` joins the record to the step's session and its

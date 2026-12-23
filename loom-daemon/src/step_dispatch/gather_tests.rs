@@ -1954,6 +1954,72 @@ mod held_at_head {
         assert_eq!(run_auth(None, Some("bb22")), 1);
     }
 
+    /// #17695: the comments a hold leaves, read as a daemon on any host reads
+    /// them, drawn or held against that daemon's own digest.
+    #[test]
+    fn a_hold_from_a_seat_is_redrawn_only_until_the_set_is_known_or_changes() {
+        use crate::champion_hold::{digest_of, standing_auth::UNRESOLVED_MARKER};
+        let set = |id: &str| serde_json::json!([{"id": id, "filePatterns": ["*"]}]);
+        let host = digest_of(Some(&set("fleet")));
+        // The seat digests the value its dispatcher serialized for it.
+        let passed: serde_json::Value = serde_json::from_str(&set("fleet").to_string()).unwrap();
+        let seat = digest_of(Some(&passed));
+        let held = |comments: &[&str], current: &str| {
+            let (_, auth) = crate::champion_hold::unreleased_hold(comments).unwrap();
+            run_auth(auth.as_deref(), Some(current)) == 1
+        };
+        let recorded = |digest: &str| {
+            format!(
+                "<!-- champion:merge-risk-hold -->\n\
+                 <!-- champion:hold-state head={HEAD} auth={digest} -->\nHolding"
+            )
+        };
+        let from_seat = recorded(&seat);
+        assert!(held(&[&from_seat], &host), "another host does not draw it again");
+        let changed = digest_of(Some(&set("new")));
+        assert!(!held(&[&from_seat], &changed), "a real change draws it");
+        assert!(held(&[&from_seat, &recorded(&changed)], &changed), "once");
+
+        // A run that did not know the set is not mistaken for a legacy hold.
+        let unknown = format!(
+            "<!-- champion:merge-risk-hold -->\n\
+             <!-- champion:hold-state head={HEAD} -->\n{UNRESOLVED_MARKER}\nHolding"
+        );
+        assert!(!held(&[&unknown], &host));
+        assert!(held(&[&unknown, &recorded(&host)], &host), "until a run records the digest");
+    }
+
+    /// Between those draws the ladder spaces the hold, and a policy change
+    /// lifts the rung once (#17695, #16798).
+    #[test]
+    fn an_unresolved_hold_waits_on_the_ladder_until_the_policy_changes() {
+        use crate::champion_hold::standing_auth::UNRESOLVED_DIGEST;
+        use crate::step_dispatch::reeval_ladder;
+        let observed = |current: &str| {
+            let mut items = held_pr();
+            let mut marker = markers(Some(HEAD));
+            marker.hold_auth = Some(UNRESOLVED_DIGEST.into());
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &HashMap::from([(5, marker)]),
+                Some(current),
+                &HashSet::new(),
+                |_| ReviewInputs::from_records(&[]),
+            );
+            items[0].hold_observation
+        };
+        let (_, rung) = reeval_ladder::advance(
+            "",
+            StepRole::ChampionMerge,
+            Utc::now(),
+            Some(HEAD),
+            observed("aa11"),
+        );
+        assert!(rung.binds_for_draw(Some(HEAD), observed("aa11")), "same policy: spaced");
+        assert!(!rung.binds_for_draw(Some(HEAD), observed("bb22")), "changed policy: drawn");
+    }
+
     #[test]
     fn no_current_digest_keeps_the_head_only_rule() {
         assert_eq!(run_auth(Some("aa11"), None), 1);

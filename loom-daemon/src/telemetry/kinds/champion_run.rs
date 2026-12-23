@@ -23,7 +23,8 @@
 //! - `hold_class`: the `hold.transition` `reason_code` of the run's last hold
 //!   write on the PR; absent when the run wrote none.
 //! - `auth_before`: the digest the standing hold recorded when drawn (absent:
-//!   no hold, a legacy hold, or a step this daemon did not spawn).
+//!   no hold, a legacy hold, or a step this daemon did not spawn), or
+//!   `unresolved` when its run could not establish the set (#17695).
 //!   `auth_after`: the digest of the effective policy at the step's end.
 //! - `digest_recorded`: the run wrote a `champion:hold-state` record carrying
 //!   an `auth=` digest.
