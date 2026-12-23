@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import itertools
 import json
 import os
@@ -86,6 +87,12 @@ def _next_codex_home() -> tuple[str, str]:
             if os.path.isdir(p):
                 return prof, p
     raise RuntimeError("No usable Codex profile directories found")
+
+
+def prompt_digest(prompt: str) -> dict[str, Any]:
+    """SHA-256 and byte length of a prompt exactly as handed to the runtime CLI."""
+    raw = prompt.encode("utf-8")
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
 def run_claude_trial(ws: pathlib.Path, model: str, arm: str, prompt: str, timeout_s: int) -> dict[str, Any]:
@@ -158,6 +165,7 @@ def run_claude_trial(ws: pathlib.Path, model: str, arm: str, prompt: str, timeou
         "status": "error" if result_obj.get("is_error") else "ok",
         "exit_code": proc.returncode,
         "canonical_model": canonical_model,
+        "model_usage": sorted(mu.keys()),
         "num_turns": int(result_obj.get("num_turns") or 0),
         "wall_s": round(wall_s, 2),
         "duration_api_s": round(float(result_obj.get("duration_api_ms") or 0) / 1000.0, 2),
@@ -295,6 +303,7 @@ def execute_one(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "tier": tier,
         "arm": arm,
         "prompt_bytes": prompt_bytes,
+        "prompt_digest": prompt_digest(prompt),
         "telemetry": telemetry,
         "grade": grade,
     }
