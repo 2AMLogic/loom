@@ -2754,6 +2754,48 @@ fn a_draw_that_stopped_short_is_not_a_full_slot() {
     assert_waits(&tick.report, &[("draw_stopped", tick.report.queue.len() - 1)]);
 }
 
+/// #17721: the slots the captain's offers hold are taken once, not twice. A
+/// draw that stopped short with slots still free beside them is
+/// `draw_stopped`, whether the offers spawned or are still pending.
+#[test]
+fn a_draw_that_stopped_short_beside_offers_is_not_a_full_slot() {
+    /// Answers an offer (no draw terms) as told and refuses every draw.
+    struct OffersOnly {
+        pending: bool,
+    }
+    impl StepSpawner for OffersOnly {
+        fn spawn(&mut self, _: usize, request: &StepSpawnRequest) -> SpawnResult {
+            match request.draw {
+                Some(_) => SpawnResult::Refused("pool_exhausted".to_string()),
+                None if self.pending => SpawnResult::Pending,
+                None => SpawnResult::Spawned,
+            }
+        }
+    }
+    let offers = [
+        offer("acme/one", 1, StepRole::Curator),
+        offer("acme/one", 2, StepRole::Curator),
+    ];
+    for pending in [false, true] {
+        let tick = run_with_offers(
+            vec![workspace(0, "acme/one", &many(60))],
+            limits(4),
+            &seed(),
+            &PoolKnobs::default(),
+            &mut OffersOnly { pending },
+            &offers,
+        );
+        assert_eq!(tick.stop, TickStop::SlotDraws, "pending={pending}");
+        // 60 rows, less the 2 offered and the 2 open slots' 8 draws each.
+        let waits: &[(&str, usize)] = if pending {
+            &[("spawn_wait", 2), ("draw_stopped", 42)]
+        } else {
+            &[("draw_stopped", 42)]
+        };
+        assert_waits(&tick.report, waits);
+    }
+}
+
 /// #17721: the tick's queue carries `loom.dispatch.eligible`. At the listing
 /// it is the whole pool (the weighing kept every skipped item out of it); at
 /// completion the dispatched rows and the capacity waits, never a row the

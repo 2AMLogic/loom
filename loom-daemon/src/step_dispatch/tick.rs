@@ -188,11 +188,16 @@ pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
 
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
 /// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`.
+/// A hold this does not know is logged and counted as a stopped draw, never
+/// as a rate limit.
 fn wait_of_hold(hold: &str) -> CapacityWait {
-    if hold == HOLD_SPAWN_WAIT {
-        CapacityWait::SpawnWait
-    } else {
-        CapacityWait::RateLimited
+    match hold {
+        HOLD_RATE_LIMIT_BREAKER => CapacityWait::RateLimited,
+        HOLD_SPAWN_WAIT => CapacityWait::SpawnWait,
+        other => {
+            log::error!("work_finder: unclassified spawn hold {other:?}");
+            CapacityWait::DrawStopped
+        }
     }
 }
 
@@ -1467,8 +1472,9 @@ pub(crate) fn run_with_role_holds(
         TickStop::Filled
     };
 
-    // Rows nothing resolved wait for a later tick. Every budget slot taken
-    // (a step spawned into it, or a spawn still holding it): the cap held
+    // Rows nothing resolved wait for a later tick. Every free slot taken,
+    // by an offer or a draw (a step spawned into it, or a spawn still
+    // holding it; `budget` excludes the offers' slots): the cap held
     // them. Otherwise the draw stopped short of them, and a spawn hold still
     // standing names the wait (#17721).
     let undrawn = report
@@ -1476,7 +1482,7 @@ pub(crate) fn run_with_role_holds(
         .iter()
         .filter(|r| r.disposition.is_none())
         .count();
-    let wait = if report.dispatched + pending >= budget {
+    let wait = if report.dispatched + pending >= limits.free_slots {
         CapacityWait::Slots
     } else {
         report

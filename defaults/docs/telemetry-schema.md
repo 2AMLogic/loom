@@ -2402,6 +2402,8 @@ of the pool; a refusal the spawn makes later lowers it at completion. It
 never counts `in_flight`, a host constraint, a park or a blocked row. So
 `eligible − dispatched` is the work a limit held back, and
 `eligible = 0` with free slots means the host had nothing runnable.
+One part of that difference is not a capacity limit:
+`deferred_build_backoff` is a repo WIP policy (the build back-off, #9410).
 
 - **A tick the breaker skipped whole** (#12083) lists nothing, so eligibility
   is not evaluated: that tick exports no `eligible` point. It is not
