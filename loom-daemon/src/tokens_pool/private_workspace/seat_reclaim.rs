@@ -1300,7 +1300,7 @@ fn inspect_entry(
             // directory is deleted with the checkout and exists nowhere
             // else. The search reads every directory of the checkout, so it
             // runs last, for a checkout the size walk below reads anyway.
-            let nested = match repository::nested_repository(canonical)? {
+            let nested = match repository::nested_repository(canonical) {
                 None => None,
                 Some(repository::NestedRepository::Found(path)) => {
                     Some(format!("contains a nested Git repository ({path})"))
@@ -3860,6 +3860,124 @@ mod tests {
     }
 
     #[test]
+    fn committed_bare_metadata_keeps_the_parent_when_its_objects_live_elsewhere() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let mut cases = Vec::new();
+        let read = |command: &mut Command| {
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for layout in [
+            "environment",
+            "local-and-environment",
+            "alternates",
+            "linked-pack",
+            "self-contained",
+        ] {
+            let parent = volume.worktree(layout, false);
+            let target = parent.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let probe = target.join("probe");
+            let pool = target.join("pool");
+            raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+            let draft =
+                raw_git(&probe, &["commit-tree", "main^{tree}", "-p", "main", "-m", layout]);
+            raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+            let objects = probe.join("objects");
+            let loose_path = objects.join(&draft[..2]).join(&draft[2..]);
+            let loose_commit = std::fs::read(&loose_path).unwrap();
+            raw_git(&probe, &["repack", "-ad"]);
+            if layout != "self-contained" {
+                std::fs::rename(&objects, &pool).unwrap();
+            }
+            match layout {
+                "local-and-environment" => {
+                    // Even the commit named by the ref is local. Only the
+                    // sibling pool can supply the tree and the parent commit.
+                    std::fs::create_dir_all(loose_path.parent().unwrap()).unwrap();
+                    std::fs::write(loose_path, loose_commit).unwrap();
+                    assert!(git_out(&probe, &["cat-file", "-e", "private"])
+                        .status
+                        .success());
+                    assert!(!git_out(&probe, &["cat-file", "-e", "private:fixture"])
+                        .status
+                        .success());
+                }
+                "alternates" => {
+                    std::fs::create_dir_all(objects.join("info")).unwrap();
+                    std::fs::write(objects.join("info/alternates"), "../../pool\n").unwrap();
+                }
+                "linked-pack" => {
+                    std::fs::create_dir(&objects).unwrap();
+                    symlink("../../pool/pack", objects.join("pack")).unwrap();
+                }
+                "self-contained" => {
+                    std::fs::write(target.join("build.o"), "ordinary ignored output").unwrap();
+                }
+                _ => {}
+            }
+            raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+            raw_git(&parent, &["commit", "-m", "Record the nested fixture"]);
+            raw_git(&parent, &["push", "origin", "HEAD"]);
+            assert!(clean_to_git(&parent), "{layout}");
+            assert!(!git_out(&volume.remote, &["cat-file", "-e", &draft])
+                .status
+                .success());
+            let mut read_draft = git_command(&probe, &["log", "-1", "--format=%H %s", "private"]);
+            if matches!(layout, "environment" | "local-and-environment") {
+                read_draft.env("GIT_OBJECT_DIRECTORY", &pool);
+            }
+            let expected = format!("{draft} {layout}");
+            assert_eq!(read(&mut read_draft), expected);
+            cases.push((parent, layout, read_draft, expected));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 5);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/self-contained");
+        let registered = repository::worktree_entries(&repo).unwrap();
+        for (parent, layout, mut read_draft, expected) in cases {
+            if layout == "self-contained" {
+                assert!(!parent.exists());
+                let restored = volume._temp.path().join("restored");
+                raw_git(
+                    &repo,
+                    &[
+                        "clone",
+                        "-b",
+                        "feature/self-contained",
+                        volume.remote.to_str().unwrap(),
+                        restored.to_str().unwrap(),
+                    ],
+                );
+                assert_eq!(
+                    raw_git(
+                        &restored.join("target/probe"),
+                        &["log", "-1", "--format=%H %s", "private"]
+                    ),
+                    expected
+                );
+                continue;
+            }
+            assert!(registered.iter().any(|entry| entry.path == parent), "{layout}");
+            assert_eq!(
+                kept_reason(&outcome, &format!("repo/.loom/worktrees/{layout}")),
+                "contains a nested Git repository (target/probe)"
+            );
+            assert_eq!(read(&mut read_draft), expected);
+        }
+    }
+
+    #[test]
     fn reclaim_with_literal_pathspecs_preserves_nested_repositories() {
         // Keep this Git setting out of concurrent tests. Exercise both the
         // removal decision and its fully and partially tracked fixture controls.
@@ -3958,28 +4076,28 @@ mod tests {
         std::fs::write(checkout.join("target/debug/objects/app.o"), "output").unwrap();
         std::fs::write(checkout.join("target/debug/refs"), "a file, not Git's directory").unwrap();
         std::os::unix::fs::symlink(&outside, checkout.join("target/link")).unwrap();
-        assert_eq!(nested_repository(&checkout).unwrap(), None);
+        assert_eq!(nested_repository(&checkout), None);
 
         let found = |path: &str| Some(NestedRepository::Found(path.into()));
         // A Git directory whose objects live elsewhere has none of its own.
         let split = checkout.join("target/split");
         std::fs::create_dir_all(split.join("refs")).unwrap();
         std::fs::write(split.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert_eq!(nested_repository(&checkout).unwrap(), found("target/split"));
+        assert_eq!(nested_repository(&checkout), found("target/split"));
         let detached = raw_git(&checkout, &["rev-parse", "HEAD"]);
         std::fs::write(split.join("HEAD"), detached).unwrap();
-        assert_eq!(nested_repository(&checkout).unwrap(), found("target/split"));
+        assert_eq!(nested_repository(&checkout), found("target/split"));
         std::fs::remove_dir_all(&split).unwrap();
 
         let local = fixture.join("objects/draft.local");
         std::fs::write(&local, "ignored, and in no commit").unwrap();
         assert!(clean_to_git(&checkout));
-        assert_eq!(nested_repository(&checkout).unwrap(), found(fixture_path));
+        assert_eq!(nested_repository(&checkout), found(fixture_path));
         std::fs::remove_file(&local).unwrap();
 
         raw_git(&checkout, &["init", "-b", "main", "tests"]);
         assert!(clean_to_git(&checkout), "Git lists no `.git` entry, tracked directory or not");
-        assert_eq!(nested_repository(&checkout).unwrap(), found("tests"));
+        assert_eq!(nested_repository(&checkout), found("tests"));
     }
 
     #[test]
