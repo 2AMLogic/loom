@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17738**: fix: retire a pending unpark notice once the issue moves past its stage (#17728)
+- **PR #17734**: feat(telemetry): split the capacity dispatch reason into its waits and export eligible and held gauges
+- **Issue #17728** (closed): notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on
+- **Issue #17721** (closed): Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
 - **PR #17736**: feat(observability): record each seat's session image and every image-roll outcome
 - **PR #17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
 - **Issue #17720** (closed): Telemetry gap: a seat's session image version and image-roll outcome are not recorded

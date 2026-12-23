@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T18:52:18Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T20:22:03Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -28,6 +28,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory *(held: champion merge-risk hold)*
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once *(held: champion merge-risk hold)*
 - **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 *(held: champion merge-risk hold)*
+- **#17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -105,16 +106,14 @@ Issues currently being built (`loom:building`).
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
-- **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded
-- **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
-- **#17732**: Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
+- **#17713**: Decide whether promptProfile "auto" becomes the default for new installs
+- **#17729**: notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
-- **#17736**: feat(observability): record each seat's session image and every image-roll outcome
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -136,6 +135,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory — closes #17693 *(held: champion merge-risk hold)*
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once — closes #17691 *(held: champion merge-risk hold)*
 - **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 — closes #17224 *(held: champion merge-risk hold)*
+- **#17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold — closes #17576 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -262,12 +262,9 @@ Issues carrying `loom:curated`.
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it *(curated)*
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
+- **#17713**: Decide whether promptProfile "auto" becomes the default for new installs *(curated)*
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)* *(held)*
-- **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded *(curated)*
-- **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported *(curated)*
-- **#17728**: notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on *(curated)*
 - **#17729**: notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue *(curated)*
-- **#17732**: Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -287,15 +284,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 16 |
+| Operator merge-risk holds | 17 |
 | Very important | 3 |
 | Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 18 |
-| Held, no other bucket | 33 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 16 |
-| Curated | 127 |
+| In Progress (`loom:building`) | 17 |
+| Held, no other bucket | 32 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 17 |
+| Curated | 124 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
