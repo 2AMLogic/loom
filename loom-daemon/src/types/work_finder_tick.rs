@@ -75,7 +75,10 @@ pub struct WorkFinderTickSummary {
     /// wire data / older clients compatible (an absent field parses as `0`).
     #[serde(default)]
     pub skipped_host_constraint: usize,
-    /// Issues deferred because the concurrency cap was reached.
+    /// Issues deferred by a capacity-style wait: the sum of the
+    /// `loom.dispatch.decisions` capacity waits (#17721: a full slot, a rate
+    /// limit, a running spawn, a held write, a stopped draw), which the tick
+    /// exports one reason each.
     pub deferred_capacity: usize,
     /// Issues deferred because the build back-off (Issue #9410) held new
     /// unstarred issue builds: review + merge debt was high.

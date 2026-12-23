@@ -114,7 +114,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::item_draw::{
     Candidate, DrawError, DrawRecord, ItemDraw, PoolKnobs, RepoTerms, SeedKey, Weighing,
 };
-use super::spawn_wait::SPAWN_PENDING;
+use super::spawn_wait::{HOLD_SPAWN_WAIT, SPAWN_PENDING};
 use crate::observability::pick_decision::{item_draw_record, ItemDrawPool, ItemDrawWorkspace};
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
@@ -124,7 +124,7 @@ use crate::types::QueueDisposition as Qd;
 use crate::work_finder::ready_queue::TickQueueRow;
 use crate::work_finder::step_item::{Lane, PassReason};
 use crate::work_finder::RepoDepth;
-use crate::work_finder::{PriorityCandidate, TickReport};
+use crate::work_finder::{CapacityWait, PriorityCandidate, TickReport};
 
 /// The checkout's installed helper cannot enforce Builder worktree ownership.
 pub(crate) const REFUSAL_INSTALL_INCOMPATIBLE: &str = "install_incompatible";
@@ -181,6 +181,20 @@ pub const MAX_FREE_RUNTIME_EXCLUDED_PER_TICK: u32 = 128;
 /// the queue row's detail. Since #12494 it is not a pass: the item leaves the
 /// pool before the draw ([`exclude_claimed`], [`ItemDraw::close_steps`]).
 pub const PASS_MERGE: &str = "merge_in_flight";
+/// The spawn hold of the shared GitHub rate-limit breaker (#12298): the
+/// spawner's `held()` while the breaker is open, the held rows' `detail` and
+/// the tick span's `loom.dispatch.spawn_hold`.
+pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
+
+/// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
+/// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`.
+fn wait_of_hold(hold: &str) -> CapacityWait {
+    if hold == HOLD_SPAWN_WAIT {
+        CapacityWait::SpawnWait
+    } else {
+        CapacityWait::RateLimited
+    }
+}
 
 /// The steps serialised behind a repo's Champion merge (design §6).
 ///
@@ -414,11 +428,14 @@ pub struct StepWorkspace {
 
 impl StepWorkspace {
     /// Why the workspace's candidates wait before the draw, and until when
-    /// if that is known: its queue rows' `detail` and `held_until`.
-    fn draw_hold(&self) -> Option<(&str, Option<i64>)> {
+    /// if that is known: its queue rows' `detail` and `held_until`, with the
+    /// [`CapacityWait`] each is counted as (#17721).
+    fn draw_hold(&self) -> Option<(CapacityWait, &str, Option<i64>)> {
         match &self.writer_hold {
-            Some(hold) => Some((&hold.detail, Some(hold.until_epoch))),
-            None => self.spawn_pending.then_some((SPAWN_PENDING, None)),
+            Some(hold) => Some((CapacityWait::RateLimited, &hold.detail, Some(hold.until_epoch))),
+            None => self
+                .spawn_pending
+                .then_some((CapacityWait::SpawnWait, SPAWN_PENDING, None)),
         }
     }
 }
@@ -910,7 +927,7 @@ pub(crate) fn run_with_role_holds(
             // waits before the draw — no draw, no spawn, no refusal span.
             // Its row names the reason and the reset instead.
             // A workspace whose earlier spawn still runs waits the same way.
-            if let Some((detail, until)) = ws.draw_hold() {
+            if let Some((wait, detail, until)) = ws.draw_hold() {
                 report.queue.push(TickQueueRow {
                     key: key_of(ws, c),
                     disposition: Some(Qd::DeferredCapacity),
@@ -920,7 +937,7 @@ pub(crate) fn run_with_role_holds(
                     story_points: c.item.story_points,
                     step: Some(c.step),
                 });
-                report.deferred_capacity += 1;
+                report.defer(wait);
                 continue;
             }
             report.queue.push(TickQueueRow {
@@ -995,6 +1012,8 @@ pub(crate) fn run_with_role_holds(
     // and hold their slots (#12817). A refusal is counted like a draw's but
     // spends none of the tick's passes: it was not a draw.
     let mut offered_spawned = 0usize;
+    // Attempts still running at the end of the tick: each keeps its slot.
+    let mut pending = 0usize;
     for c in &offered {
         let idx = c.workspace_idx;
         let Some(&ws) = by_idx.get(&idx) else {
@@ -1011,7 +1030,7 @@ pub(crate) fn run_with_role_holds(
         if let Some(hold) = spawner.held() {
             report.spawn_hold = Some(hold.to_string());
             resolve(&mut report.queue, &key, Qd::DeferredCapacity, Some(hold.to_string()));
-            report.deferred_capacity += 1;
+            report.defer(wait_of_hold(hold));
             break;
         }
         let request = StepSpawnRequest {
@@ -1061,6 +1080,7 @@ pub(crate) fn run_with_role_holds(
             SpawnResult::Pending => {
                 note_pending(&mut report, &key);
                 offered_spawned += 1;
+                pending += 1;
             }
             SpawnResult::Refused(reason) => {
                 let disposition = disposition_of(&reason);
@@ -1083,8 +1103,11 @@ pub(crate) fn run_with_role_holds(
                 }
                 if reason == REFUSAL_WRITER_LIMITED {
                     let owner = forge_owner(&ws.repo);
-                    report.deferred_capacity +=
+                    // The refused row is a pass; the owner's other open rows
+                    // are the rate limit's waits (#13746, #17721).
+                    let closed =
                         close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
+                    report.defer_by(CapacityWait::RateLimited, closed);
                 }
                 if reason == REFUSAL_CONTENT_BLOCKED
                     || reason == REFUSAL_CAPTAIN_WRITE_HELD
@@ -1092,8 +1115,8 @@ pub(crate) fn run_with_role_holds(
                 {
                     // #17575: the block is the fleet's; nothing else may
                     // ask the captain for a lease comment this tick.
-                    report.deferred_capacity +=
-                        close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
+                    let closed = close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
+                    report.defer_by(CapacityWait::WriteHeld, closed);
                 }
                 *pass_counts.entry(reason).or_default() += 1;
             }
@@ -1255,7 +1278,7 @@ pub(crate) fn run_with_role_holds(
                         Qd::DeferredCapacity,
                         Some(hold.to_string()),
                     );
-                    report.deferred_capacity += 1;
+                    report.defer(wait_of_hold(hold));
                 }
                 report.spawn_hold = Some(hold.to_string());
                 break;
@@ -1309,6 +1332,7 @@ pub(crate) fn run_with_role_holds(
                 SpawnResult::Pending => {
                     note_pending(&mut report, &key);
                     done.insert(p.slot);
+                    pending += 1;
                 }
                 SpawnResult::Refused(reason) => {
                     let disposition = disposition_of(&reason);
@@ -1385,8 +1409,9 @@ pub(crate) fn run_with_role_holds(
                             Some(ws) => forge_owner(&ws.repo),
                             None => String::new(),
                         };
-                        report.deferred_capacity +=
+                        let closed =
                             close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
+                        report.defer_by(CapacityWait::RateLimited, closed);
                     }
                     if reason == REFUSAL_CONTENT_BLOCKED
                         || reason == REFUSAL_CAPTAIN_WRITE_HELD
@@ -1396,8 +1421,9 @@ pub(crate) fn run_with_role_holds(
                         // captain holds the fleet for it: every repo leaves
                         // the draw for the rest of the tick, and the rows
                         // name the wait.
-                        report.deferred_capacity +=
+                        let closed =
                             close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
+                        report.defer_by(CapacityWait::WriteHeld, closed);
                     }
                     if reason == REFUSAL_CAPTAIN_CAP {
                         // The captain holds this host at its cap: every repo
@@ -1441,11 +1467,27 @@ pub(crate) fn run_with_role_holds(
         TickStop::Filled
     };
 
-    // Rows nothing resolved wait for a later tick: the cap held them.
+    // Rows nothing resolved wait for a later tick. Every budget slot taken
+    // (a step spawned into it, or a spawn still holding it): the cap held
+    // them. Otherwise the draw stopped short of them, and a spawn hold still
+    // standing names the wait (#17721).
+    let undrawn = report
+        .queue
+        .iter()
+        .filter(|r| r.disposition.is_none())
+        .count();
+    let wait = if report.dispatched + pending >= budget {
+        CapacityWait::Slots
+    } else {
+        report
+            .spawn_hold
+            .as_deref()
+            .map_or(CapacityWait::DrawStopped, wait_of_hold)
+    };
     for row in report.queue.iter_mut().filter(|r| r.disposition.is_none()) {
         row.disposition = Some(Qd::DeferredCapacity);
-        report.deferred_capacity += 1;
     }
+    report.defer_by(wait, undrawn);
     // The plan order: the draws as taken, then every pooled item not drawn.
     let drawn: BTreeSet<(usize, u32)> = order.iter().copied().collect();
     for c in draw.remaining() {
@@ -1527,7 +1569,7 @@ pub(crate) fn run_with_role_holds(
 /// The attempt on `key` outlasted the tick (#14560): its item still waits.
 fn note_pending(report: &mut TickReport, key: &PriorityCandidate) {
     resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(SPAWN_PENDING.to_string()));
-    report.deferred_capacity += 1;
+    report.defer(CapacityWait::SpawnWait);
 }
 
 /// Resolve the still-open queue row of `key` (the first one: an item has

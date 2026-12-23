@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::*;
 use crate::forge_listing::RestIssue;
+use crate::observability::ops::dispatch::tick_result;
 use crate::step_dispatch::gather::{build_inputs, draw_inputs, pull_from_row, IssueFacts};
 use crate::step_dispatch::item_draw::{replay_record, weigh, ItemWeights, PoolKnobs, WeighContext};
 use crate::step_dispatch::outcome_ledger::{
@@ -132,6 +133,8 @@ struct FakeSpawner {
     batches: Vec<Vec<(usize, u32)>>,
     /// Hold the spawns once this many batches ran (#12298).
     hold_after: Option<usize>,
+    /// The hold [`Self::held`] names: the breaker's unless a test says else.
+    hold_reason: Option<&'static str>,
     /// Refuse the first `.0` spawn calls, whatever their item, with `.1`.
     refuse_first: Option<(usize, &'static str)>,
 }
@@ -160,7 +163,7 @@ impl StepSpawner for FakeSpawner {
     fn held(&mut self) -> Option<&'static str> {
         self.hold_after
             .is_some_and(|n| self.batches.len() >= n)
-            .then_some("rate_limit_breaker")
+            .then_some(self.hold_reason.unwrap_or(HOLD_RATE_LIMIT_BREAKER))
     }
 
     fn spawn_batch(&mut self, batch: &[(usize, StepSpawnRequest)]) -> Vec<SpawnResult> {
@@ -2529,4 +2532,274 @@ esac
     write_config(root, r#"{"champion":{"mergeMode":"direct"}}"#);
     dispatch(None, &[], &[], &[7935, 7900, 7948]);
     assert_eq!(reads(), 4, "direct mode must skip queue discovery");
+}
+
+// ---- #17721: the capacity waits -------------------------------------------
+
+/// Every capacity wait the tick counted, as the `loom.dispatch.decisions`
+/// reason it is exported as, zeros left out.
+fn waits(report: &TickReport) -> BTreeMap<&'static str, usize> {
+    CapacityWait::ALL
+        .into_iter()
+        .map(|wait| (wait.as_str(), report.waits(wait)))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+/// The waits are exactly `expected`, and they sum to the total the tick line
+/// and `health` report as `deferred-capacity`.
+fn assert_waits(report: &TickReport, expected: &[(&'static str, usize)]) {
+    assert_eq!(waits(report), expected.iter().copied().collect(), "{report:#?}");
+    assert_eq!(
+        expected.iter().map(|(_, n)| n).sum::<usize>(),
+        report.deferred_capacity,
+        "the waits are the whole of `deferred_capacity`"
+    );
+    let exported: BTreeMap<&str, usize> =
+        crate::observability::ops::dispatch::decision_counts(report)
+            .into_iter()
+            .filter(|(reason, n)| *n > 0 && expected.iter().any(|(r, _)| *r == *reason))
+            .collect();
+    assert_eq!(exported, expected.iter().copied().collect(), "as exported");
+}
+
+/// #17721: full slots are the `capacity` wait, and only they are. The slots
+/// fill and every undrawn candidate waits on the cap; with no free slot the
+/// whole backlog does, and nothing is drawn.
+#[test]
+fn full_slots_are_the_capacity_wait_alone() {
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![workspace(0, "acme/one", &many(10))], limits(3), &mut spawner);
+    assert_eq!((tick.stop, tick.report.dispatched), (TickStop::Filled, 3));
+    assert_waits(&tick.report, &[("capacity", 7)]);
+    assert_eq!(tick_result(&tick.report), "dispatched");
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![workspace(0, "acme/one", &many(10))], limits(0), &mut spawner);
+    assert_eq!(tick.stop, TickStop::NoSlots);
+    assert!(spawner.asked.is_empty());
+    assert_waits(&tick.report, &[("capacity", 10)]);
+    assert_eq!(tick_result(&tick.report), "capacity_full");
+}
+
+/// #17721: a workspace whose writer route is confirmed rate-limited waits on
+/// the rate limit, not on a slot, and an undispatched tick names the rate
+/// limit with the token a breaker-skipped tick reads.
+#[test]
+fn a_rate_limited_writer_route_is_not_a_full_slot() {
+    let rows = many(10);
+    let mut held = workspace(0, "acme/one", &rows);
+    held.writer_hold =
+        Some(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap());
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![held, workspace(1, "other/two", &rows)], limits(4), &mut spawner);
+    assert!(spawner.asked.iter().all(|a| a.0 == 1));
+    assert_waits(&tick.report, &[("capacity", 6), ("rate_limited", 10)]);
+
+    let mut held = workspace(0, "acme/one", &rows);
+    held.writer_hold =
+        Some(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap());
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![held], limits(4), &mut spawner);
+    assert!(spawner.asked.is_empty());
+    assert_waits(&tick.report, &[("rate_limited", 10)]);
+    assert!(tick.report.rate_limited());
+    assert_eq!(tick_result(&tick.report), "rate_limit_held");
+}
+
+/// #17721: the owner a `writer_rate_limited` refusal closed waits on the rate
+/// limit; the other owner's undrawn remainder alone waits on a slot.
+#[test]
+fn a_writer_limited_refusal_waits_its_owner_on_the_rate_limit() {
+    let rows = many(10);
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, REFUSAL_WRITER_LIMITED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(
+        vec![
+            workspace(0, "acme/one", &rows),
+            workspace(1, "ACME/two", &rows),
+            workspace(2, "other/three", &rows),
+        ],
+        limits(6),
+        &mut spawner,
+    );
+    assert_eq!(tick.report.dispatched, 6, "every slot filled by other/three");
+    // The refused row itself is a pass; the 19 it closed are the wait.
+    assert_waits(&tick.report, &[("capacity", 4), ("rate_limited", 19)]);
+}
+
+/// #17721: a breaker that tripped mid-tick holds the drawn batch and the
+/// undrawn rest on the rate limit — none of them on a slot, however many
+/// stayed free — and the tick reads `rate_limit_held`.
+#[test]
+fn a_mid_tick_breaker_hold_is_a_rate_limit_wait() {
+    let mut spawner = FakeSpawner {
+        hold_after: Some(1),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(repos(4), concurrent(12, 4), &mut spawner);
+    assert_eq!(tick.report.spawn_hold.as_deref(), Some(HOLD_RATE_LIMIT_BREAKER));
+    assert_eq!(tick.report.dispatched, spawner.batches[0].len());
+    assert_waits(
+        &tick.report,
+        &[("rate_limited", tick.report.queue.len() - tick.report.dispatched)],
+    );
+    assert!(tick.report.rate_limited());
+    // Something started before the breaker tripped: the tick still dispatched.
+    assert_eq!(tick_result(&tick.report), "dispatched");
+
+    // Held before the first round: nothing spawned, everything rate-limited,
+    // and the tick reads `rate_limit_held`.
+    let mut spawner = FakeSpawner {
+        hold_after: Some(0),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(repos(4), concurrent(12, 4), &mut spawner);
+    assert!(spawner.asked.is_empty());
+    assert_waits(&tick.report, &[("rate_limited", tick.report.queue.len())]);
+    assert_eq!(tick_result(&tick.report), "rate_limit_held");
+}
+
+/// #17721: a tick whose wait on its spawns ended holds the rest on the
+/// spawn, not on a slot and not on the rate limit.
+#[test]
+fn an_ended_spawn_wait_holds_the_rest_on_the_spawn() {
+    let mut spawner = FakeSpawner {
+        hold_after: Some(0),
+        hold_reason: Some(HOLD_SPAWN_WAIT),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(repos(4), concurrent(12, 4), &mut spawner);
+    assert_eq!(tick.report.spawn_hold.as_deref(), Some(HOLD_SPAWN_WAIT));
+    assert_waits(&tick.report, &[("spawn_wait", tick.report.queue.len())]);
+    assert!(!tick.report.rate_limited());
+    assert_eq!(tick_result(&tick.report), "spawn_wait");
+}
+
+/// #17721: a spawn that outlasted the tick keeps its slot: its own item
+/// waits on the spawn, and with every slot so taken the rest wait on the cap.
+#[test]
+fn a_pending_spawn_waits_on_the_spawn_and_the_taken_slots_on_the_cap() {
+    struct Slow;
+    impl StepSpawner for Slow {
+        fn spawn(&mut self, _: usize, _: &StepSpawnRequest) -> SpawnResult {
+            SpawnResult::Pending
+        }
+    }
+    let tick = run(repos(4), concurrent(2, 2), &seed(), &PoolKnobs::default(), &mut Slow);
+    let rows = tick.report.queue.len();
+    assert_waits(&tick.report, &[("capacity", rows - 2), ("spawn_wait", 2)]);
+    assert_eq!(tick_result(&tick.report), "capacity_full");
+}
+
+/// #17721: a content-creation block, or the captain's hold for it, waits the
+/// fleet on the write, not on a slot.
+#[test]
+fn a_content_block_waits_the_fleet_on_the_write() {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
+        let rows = many(10);
+        let mut spawner = FakeSpawner {
+            refuse_first: Some((1, reason)),
+            ..FakeSpawner::default()
+        };
+        let tick = run_with(
+            vec![
+                workspace(0, "acme/one", &rows),
+                workspace(1, "other/two", &rows),
+            ],
+            limits(6),
+            &mut spawner,
+        );
+        assert_eq!(spawner.asked.len(), 1, "{reason}");
+        assert_waits(&tick.report, &[("write_held", 19)]);
+        assert!(!tick.report.rate_limited(), "{reason}");
+        assert_eq!(tick_result(&tick.report), "write_held", "{reason}");
+    }
+}
+
+/// #17721: a draw that stopped short of candidates while a slot stayed free
+/// is `draw_stopped`, never a full slot: a slot's draws ran out, the tick's
+/// passes did, or a captain `cap` closed every repo.
+#[test]
+fn a_draw_that_stopped_short_is_not_a_full_slot() {
+    let mut spawner = FakeSpawner {
+        refuse_all: Some("pool_exhausted"),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &many(60))], limits(1), &mut spawner);
+    assert_eq!((tick.stop, tick.report.dispatched), (TickStop::SlotDraws, 0));
+    assert_waits(&tick.report, &[("draw_stopped", 52)]);
+    assert_eq!(tick_result(&tick.report), "draw_stopped");
+
+    let mut spawner = FakeSpawner {
+        refuse_all: Some("claimed"),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &many(60))], limits(10), &mut spawner);
+    assert_eq!(tick.stop, TickStop::PassLimit);
+    assert_waits(&tick.report, &[("draw_stopped", 28)]);
+
+    let mut spawner = FakeSpawner {
+        refuse_all: Some(REFUSAL_CAPTAIN_CAP),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(repos(2), limits(4), &mut spawner);
+    assert_eq!(tick.stop, TickStop::CaptainCap);
+    assert_waits(&tick.report, &[("draw_stopped", tick.report.queue.len() - 1)]);
+}
+
+/// #17721: the tick's queue carries `loom.dispatch.eligible`. At the listing
+/// it is the whole pool (the weighing kept every skipped item out of it); at
+/// completion the dispatched rows and the capacity waits, never a row the
+/// spawn refused.
+#[test]
+fn the_queue_counts_the_runnable_backlog_as_eligible() {
+    use crate::observability::ops::queue::listed_points;
+    use crate::telemetry::ops::{MetricName, MetricValue};
+    let eligible = |points: &[crate::telemetry::ops::MetricPoint]| -> i64 {
+        match points
+            .iter()
+            .find(|p| p.name == MetricName::DispatchEligible)
+            .map(|p| p.value)
+        {
+            Some(MetricValue::Int(v)) => v,
+            other => panic!("one integer eligible point, got {other:?}"),
+        }
+    };
+    // The first two spawn calls are refused by a free pass (a peer's hold),
+    // whatever their items; the next three fill the slots.
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((2, REFUSAL_CAPTAIN_HELD)),
+        ..FakeSpawner::default()
+    };
+    let mut listed = None;
+    let tick = run_with_role_holds(
+        vec![workspace(0, "acme/one", &many(10))],
+        limits(3),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[],
+        &BTreeSet::new(),
+        &mut |report| listed = Some(eligible(&listed_points(report))),
+    );
+    assert_eq!(listed, Some(10), "every pooled row is runnable at the listing");
+    assert_eq!(tick.report.dispatched, 3);
+    assert_eq!(
+        tick.report
+            .queue
+            .iter()
+            .filter(|r| r.disposition == Some(Qd::LeaseHeld))
+            .count(),
+        2
+    );
+    // 3 dispatched + 5 waiting on a slot; the 2 refused rows are not.
+    assert_eq!(eligible(&listed_points(&tick.report)), 8);
+    assert_waits(&tick.report, &[("capacity", 5)]);
 }

@@ -634,6 +634,15 @@ macro_rules! metric_name_table {
             /// Ready candidates the work finder saw in one tick.
             DispatchCandidates = "loom.dispatch.candidates",
 
+            /// Candidates that passed every per-item skip reason in one tick
+            /// (#17721): runnable work, whether or not a slot, pool or rate
+            /// limit then stopped it. Emitted beside `loom.dispatch.candidates`.
+            DispatchEligible = "loom.dispatch.eligible",
+
+            /// `1` while a rate limit or a workspace hold keeps work out of
+            /// the tick, labelled `reason` (#17721); `0` included every tick.
+            DispatchHeld = "loom.dispatch.held",
+
             /// Items the work finder can draw right now, labelled `repo` and `step`
             /// (#12734): the canonical "dispatchable depth".
             DispatchPoolItems = "loom.dispatch.pool_items",
@@ -1171,12 +1180,14 @@ impl MetricName {
         match self {
             Self::DispatchDecisions
             | Self::DispatchCandidates
+            | Self::DispatchEligible
             | Self::DispatchPoolItems
             | Self::DispatchExcludedItems
             | Self::QueueStarved
             | Self::QueueStarvedByReason
             | Self::QueueDispatchWaitSamples => "{issue}",
             Self::DispatchMaxConcurrent | Self::DispatchCapTerm => "{sweep}",
+            Self::DispatchHeld => "1",
             Self::QueueIssues
             | Self::QueueSeen
             | Self::QueueAlreadyLanded
@@ -1262,6 +1273,12 @@ impl MetricName {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
             Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
+            Self::DispatchEligible => {
+                "Candidates that passed every per-item skip reason this tick: runnable work."
+            }
+            Self::DispatchHeld => {
+                "1 while a rate limit or a workspace hold keeps work out of the tick, by reason."
+            }
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."

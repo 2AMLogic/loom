@@ -811,6 +811,19 @@ The fleet-captain gauge producer (`fleet.captainGauges`, `loom.captain.*`) was
 removed in #11406: every host reads the snapshot's `loom:blocked` listing itself.
 Details are in [`telemetry-schema.md`](telemetry-schema.md#metricpoints).
 
+**Capacity waits, eligible work and holds (#17721).** The waits that stop a
+runnable candidate are five `loom.dispatch.decisions` reasons, not one:
+`capacity` (a full slot), `rate_limited`, `spawn_wait`, `write_held` and
+`draw_stopped`. Beside the listed backlog (`loom.dispatch.candidates`),
+`loom.dispatch.eligible` is the part that passed every per-item skip reason,
+and `loom.dispatch.held{reason}` is `1` while a rate limit or a workspace
+hold (an exhausted account pool's `token_pool` among them) keeps work out of
+the tick's reasons entirely — on a breaker-skipped tick too, which exports
+nothing else. The pool-limited share of a host's time is the time-average of
+`held{reason="token_pool"}`; the definitions, the partial-hold case and what
+a reader of the old single `capacity` reason must sum are in
+[`telemetry-schema.md`](telemetry-schema.md#metricpoints).
+
 **Merge-chain re-date pressure (#10163).** The `loom.merge.redate_prs{state}`,
 `loom.merge.redates_max{state}` and `loom.merge.time_to_land_max` gauges that
 tracked the #8508 re-date remedy were removed in #15776: the remedy was retired

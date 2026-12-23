@@ -129,12 +129,15 @@ pub fn last_cap() -> Option<crate::types::CapView> {
 }
 
 /// Export a tick skipped whole by the GitHub rate-limit breaker (#12083) as an
-/// empty `pick.decision` naming why, so the skip is a record, not silence.
+/// empty `pick.decision` naming why, so the skip is a record, not silence,
+/// and (#17721) as its `loom.dispatch.held` points with `rate_limited` set,
+/// so it is told from a tick that evaluated a listing and found `eligible = 0`.
 pub fn publish_rate_limit_skip(at: chrono::DateTime<chrono::Utc>) {
     crate::observability::pick_decision::emit_skipped_work_finder(
         crate::observability::pick_decision::RATE_LIMIT_HELD,
         at,
     );
+    crate::observability::ops::dispatch::record_rate_limit_skip(at);
 }
 
 /// [`publish_tick_summary_at`] stamped with the current wall clock.
@@ -305,7 +308,18 @@ mod tests {
         );
         assert_eq!(last_tick_summary().unwrap().at, completed_at);
 
-        publish_rate_limit_skip(completed_at + chrono::Duration::seconds(60));
+        // #17721: the skip is exported as its hold alone — `rate_limited` set,
+        // every other held reason `0`, and nothing a listing would feed.
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            publish_rate_limit_skip(completed_at + chrono::Duration::seconds(60));
+        });
+        assert_eq!(captured.metrics, crate::observability::ops::dispatch::held_points(true, &[]));
+        assert!(!captured.metrics.iter().any(|p| matches!(
+            p.name,
+            crate::telemetry::ops::MetricName::DispatchMaxConcurrent
+                | crate::telemetry::ops::MetricName::DispatchEligible
+                | crate::telemetry::ops::MetricName::DispatchDecisions
+        )));
         assert_eq!(last_tick_summary().unwrap().at, completed_at);
         reset_last_tick_summary();
     }
@@ -435,6 +449,9 @@ mod tests {
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingFailedRepos), 0);
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueSeen), 5);
         assert_eq!(named(crate::telemetry::ops::MetricName::DispatchCandidates), 5);
+        // #17721: the two undrawn rows and the capacity wait are runnable;
+        // the halted and the host-constrained rows are not.
+        assert_eq!(named(crate::telemetry::ops::MetricName::DispatchEligible), 3);
         assert!(!points
             .iter()
             .any(|p| p.name == crate::telemetry::ops::MetricName::DispatchMaxConcurrent));

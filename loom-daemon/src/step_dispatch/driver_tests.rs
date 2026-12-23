@@ -447,6 +447,8 @@ fn the_queue_merge_limit_follows_the_eligible_debt() {
 struct FleetCapacityCase {
     exhausted: [bool; 2],
     halted: [bool; 2],
+    /// Each held workspace's cause, parallel to `halted` (#17721).
+    causes: [Option<HaltCause>; 2],
     lanes: [RedMainLane; 2],
     truncate: bool,
     offer_exhausted: bool,
@@ -636,7 +638,7 @@ impl CapacityFixture {
             roots: &self.roots,
             weights: &[1, 1],
             halted: &case.halted,
-            halt_causes: &[None, None],
+            halt_causes: &case.causes,
             lanes: &case.lanes,
             build_backoff: &[false, false],
             max_concurrent: 2,
@@ -788,6 +790,56 @@ fn an_attempt_in_flight_holds_its_slot_and_its_workspace_until_it_settles() {
     let report = fixture.tick(&case, 2, None);
     assert_eq!(claimed(&fixture, 0), 1, "the workspace draws again");
     assert_eq!(report.passes.as_ref().unwrap().budget, 2);
+}
+
+/// #17721: a workspace an exhausted account pool holds is never listed, so
+/// its candidates reach no `loom.dispatch.decisions` reason at all. The hold
+/// is the signal: `loom.dispatch.held{reason="token_pool"}` on every tick it
+/// stands, whether the other workspace dispatches beside it or is held too.
+#[test]
+#[serial_test::serial]
+fn a_pool_held_workspace_is_exported_as_a_hold_not_a_decision() {
+    use crate::observability::ops::dispatch::{held_points, tick_points, tick_result};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+
+    let held = |report: &TickReport, reason: &str| {
+        tick_points(report, 2)
+            .into_iter()
+            .find(|p| p.name == MetricName::DispatchHeld && p.labels["reason"] == reason)
+            .map(|p| p.value)
+    };
+    let mut case = FleetCapacityCase {
+        halted: [true, false],
+        causes: [Some(HaltCause::TokenPool), None],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let report = fixture.tick(&case, 1, None);
+
+    // Not listed: no row of its own reaches the tick, beside a listed sibling.
+    assert!(CapacityFixture::rows(&report, 0).is_empty());
+    assert!(report.queue.iter().all(|row| row.key.workspace_idx == 1));
+    assert!(report.depth[0].pool.is_empty(), "a held workspace has no pool");
+    assert!(CapacityFixture::rows(&report, 1)
+        .iter()
+        .any(|(d, _)| d.is_some()));
+    assert!((report.halted, report.halt_partial, report.held_roots) == (true, true, 1));
+    assert_eq!(report.halt_causes, [HaltCause::TokenPool]);
+    // A partial hold falls through to the sibling's per-candidate result.
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(held(&report, "main_red"), Some(MetricValue::Int(0)));
+    assert_eq!(held(&report, "rate_limited"), Some(MetricValue::Int(0)));
+    assert_ne!(tick_result(&report), "halted_token_pool");
+
+    // Every workspace held: the tick reads the pool's hold.
+    case.halted = [true, true];
+    case.causes = [Some(HaltCause::TokenPool), Some(HaltCause::TokenPool)];
+    let report = fixture.tick(&case, 1, None);
+    assert!(report.queue.is_empty());
+    assert_eq!((report.halt_partial, report.held_roots), (false, 2));
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(tick_result(&report), "halted_token_pool");
+    assert_eq!(held_points(false, &[]).len(), 1 + HaltCause::ALL.len());
 }
 
 fn capacity_claim(

@@ -534,6 +534,210 @@ fn every_reason_label_is_distinct() {
     assert_eq!(reasons.len(), decision_counts(&TickReport::default()).len());
 }
 
+/// #17721: the capacity waits are one contiguous block of `decision_counts`,
+/// each named by its [`CapacityWait`], and they sum to the total the log
+/// line and `health` report. A report that counts the total alone (the
+/// legacy loops, or a hand-built one) reads its whole deferral as `capacity`.
+#[test]
+fn the_capacity_waits_partition_the_total() {
+    use crate::work_finder::CapacityWait;
+    let mut report = TickReport::default();
+    for (wait, n) in [
+        CapacityWait::Slots,
+        CapacityWait::RateLimited,
+        CapacityWait::SpawnWait,
+        CapacityWait::WriteHeld,
+        CapacityWait::DrawStopped,
+    ]
+    .into_iter()
+    .zip([7usize, 5, 3, 2, 1])
+    {
+        report.defer_by(wait, n);
+    }
+    assert_eq!(report.deferred_capacity, 18);
+    let counts = decision_counts(&report);
+    let at = |reason: &str| counts.iter().position(|(r, _)| *r == reason).unwrap();
+    let block: Vec<(&str, usize)> = counts
+        .iter()
+        .skip(at("capacity"))
+        .take(CapacityWait::ALL.len())
+        .copied()
+        .collect();
+    assert_eq!(
+        block,
+        [
+            ("capacity", 7),
+            ("rate_limited", 5),
+            ("spawn_wait", 3),
+            ("write_held", 2),
+            ("draw_stopped", 1),
+        ]
+    );
+    assert_eq!(block.iter().map(|(_, n)| n).sum::<usize>(), report.deferred_capacity);
+    for (wait, (reason, n)) in CapacityWait::ALL.into_iter().zip(block) {
+        assert_eq!(wait.as_str(), reason);
+        assert_eq!(report.waits(wait), n);
+    }
+    // One at a time counts too.
+    let mut one = TickReport::default();
+    one.defer(CapacityWait::RateLimited);
+    assert_eq!((one.deferred_capacity, one.waits(CapacityWait::RateLimited)), (1, 1));
+
+    let legacy = TickReport {
+        seen: 3,
+        deferred_capacity: 4,
+        ..TickReport::default()
+    };
+    assert_eq!(legacy.waits(CapacityWait::Slots), 4);
+    assert_eq!(
+        decision_counts(&legacy)
+            .iter()
+            .find(|(r, _)| *r == "capacity")
+            .map(|(_, n)| *n),
+        Some(4)
+    );
+}
+
+/// #17721: the result names the wait. A full slot alone is `capacity_full`;
+/// a rate limit reads the token a breaker-skipped tick reads on
+/// `pick.decision` (#12083), and each other wait its own.
+#[test]
+fn tick_result_names_the_capacity_wait() {
+    use crate::work_finder::CapacityWait;
+    let result = |f: fn(&mut TickReport)| {
+        let mut report = TickReport {
+            seen: 3,
+            ..TickReport::default()
+        };
+        f(&mut report);
+        tick_result(&report)
+    };
+    assert_eq!(result(|_| {}), "all_skipped");
+    assert_eq!(result(|r| r.defer(CapacityWait::Slots)), "capacity_full");
+    assert_eq!(result(|r| r.defer(CapacityWait::RateLimited)), "rate_limit_held");
+    assert_eq!(result(|r| r.defer(CapacityWait::WriteHeld)), "write_held");
+    assert_eq!(result(|r| r.defer(CapacityWait::SpawnWait)), "spawn_wait");
+    assert_eq!(result(|r| r.defer(CapacityWait::DrawStopped)), "draw_stopped");
+    // A report with the total alone, as the legacy loops build it.
+    assert_eq!(result(|r| r.deferred_capacity = 2), "capacity_full");
+    // A spawn hold the breaker raised still names it with no row deferred.
+    assert_eq!(
+        result(|r| r.spawn_hold = Some("rate_limit_breaker".to_string())),
+        "rate_limit_held"
+    );
+    // Several waits: the least expected wins, and a dispatch wins outright.
+    fn mixed(r: &mut TickReport) {
+        r.defer(CapacityWait::Slots);
+        r.defer(CapacityWait::RateLimited);
+    }
+    assert_eq!(result(mixed), "rate_limit_held");
+    assert_eq!(
+        result(|r| {
+            mixed(r);
+            r.dispatched = 1;
+        }),
+        "dispatched"
+    );
+}
+
+/// #17721: the completion batch carries the held gauges beside the cap, one
+/// point per reason and `0` included: `rate_limited`, then every halt cause.
+fn held_of(points: &[MetricPoint]) -> Vec<(&str, MetricValue)> {
+    points
+        .iter()
+        .filter(|p| p.name == MetricName::DispatchHeld)
+        .map(|p| (p.labels["reason"].as_str(), p.value))
+        .collect()
+}
+
+#[test]
+fn tick_points_carry_every_held_reason_with_zeros() {
+    let idle = tick_points(&TickReport::default(), 4);
+    let quiet = held_of(&idle);
+    assert_eq!(quiet.len(), 1 + HaltCause::ALL.len());
+    assert_eq!(quiet[0], ("rate_limited", MetricValue::Int(0)));
+    for (cause, (reason, value)) in HaltCause::ALL.iter().zip(&quiet[1..]) {
+        assert_eq!((*reason, *value), (cause.as_str(), MetricValue::Int(0)));
+    }
+
+    let report = TickReport {
+        deferred_rate_limited: 2,
+        halt_causes: vec![HaltCause::TokenPool],
+        ..TickReport::default()
+    };
+    let points = tick_points(&report, 4);
+    let value = |reason: &str| {
+        held_of(&points)
+            .iter()
+            .find(|(r, _)| *r == reason)
+            .map(|(_, v)| *v)
+    };
+    assert_eq!(value("rate_limited"), Some(MetricValue::Int(1)));
+    assert_eq!(value("token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(value("main_red"), Some(MetricValue::Int(0)));
+    // The waits are decisions beside it, each under its own reason.
+    let reasons: BTreeMap<String, MetricValue> = points
+        .iter()
+        .filter(|p| p.name == MetricName::DispatchDecisions)
+        .map(|p| (p.labels["reason"].clone(), p.value))
+        .collect();
+    assert_eq!(
+        reasons,
+        [("rate_limited".to_string(), MetricValue::Int(2))]
+            .into_iter()
+            .collect()
+    );
+    // `reason` is the only label, and it is allowlisted.
+    for point in &points {
+        assert!(point
+            .labels
+            .keys()
+            .all(|k| OPS_METRIC_LABEL_KEYS.contains(&k.as_str())));
+        assert_eq!(bounded_labels(&point.labels), point.labels);
+    }
+}
+
+/// #17721: a tick the breaker skipped whole exports its hold and nothing
+/// else: every held reason on its own clock with `rate_limited` set, and
+/// none of the signals that need a listing — no decisions, no `eligible`
+/// (nothing was evaluated, so it is absent, not `0`) and no
+/// `max_concurrent`, the stale-finder alert's once-per-*completed*-tick
+/// heartbeat.
+#[test]
+fn a_rate_limit_skip_exports_the_hold_and_nothing_else() {
+    let captured = super::capture::capture(|| super::dispatch::record_rate_limit_skip(at(0))).1;
+    assert_eq!(captured.metrics, super::dispatch::held_points(true, &[]));
+    assert_eq!(captured.metrics.len(), 1 + HaltCause::ALL.len());
+    assert!(captured
+        .metrics
+        .iter()
+        .all(|p| p.name == MetricName::DispatchHeld));
+    let set: Vec<&str> = captured
+        .metrics
+        .iter()
+        .filter(|p| p.value == MetricValue::Int(1))
+        .map(|p| p.labels["reason"].as_str())
+        .collect();
+    assert_eq!(set, ["rate_limited"]);
+    // With no sink and no capture the export builds nothing.
+    super::capture::without_global_sink(|| super::dispatch::record_rate_limit_skip(at(1)));
+}
+
+/// #17721: the new names are gauges with their units, and the closed
+/// vocabulary round-trips them like every other name.
+#[test]
+fn the_eligible_and_held_names_are_gauges() {
+    for name in [MetricName::DispatchEligible, MetricName::DispatchHeld] {
+        assert_eq!(name.kind(), crate::telemetry::ops::MetricKind::Gauge, "{name:?}");
+        assert!(ALL_METRIC_NAMES.contains(&name), "{name:?} is in the round-trip list");
+        assert!(!name.description().is_empty());
+    }
+    assert_eq!(MetricName::DispatchEligible.unit(), "{issue}");
+    assert_eq!(MetricName::DispatchHeld.unit(), "1");
+    assert_eq!(MetricName::DispatchEligible.as_str(), "loom.dispatch.eligible");
+    assert_eq!(MetricName::DispatchHeld.as_str(), "loom.dispatch.held");
+}
+
 #[test]
 fn tick_span_is_a_bounded_root_with_the_result_attribute() {
     let report = TickReport {
@@ -988,9 +1192,10 @@ fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
     summary.listing_incomplete = vec!["/r3".into(), "/r4".into()];
     summary.seen = 9;
     let points = super::queue::queue_points(&summary);
-    // + undrawn, listing_failed, listing_incomplete, both seen gauges and the
-    // four already_landed evidence points (#11858).
-    assert_eq!(points.len(), Qd::ALL.len() + 5 + 4);
+    // + undrawn, listing_failed, listing_incomplete, both seen gauges, the
+    // eligible gauge (#17721) and the four already_landed evidence points
+    // (#11858).
+    assert_eq!(points.len(), Qd::ALL.len() + 6 + 4);
     let value = |reason: &str| {
         points
             .iter()
@@ -1025,12 +1230,90 @@ fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
         .unwrap();
     assert_eq!(seen.value, MetricValue::Int(9));
     assert!(points.contains(&MetricPoint::int(MetricName::DispatchCandidates, 9)));
+    // #17721: the runnable part of the backlog — the two capacity waits and
+    // the dispatch, never the open PR — beside `seen`, with no label of its
+    // own so Fleet groups it by host like the candidates.
+    assert!(points.contains(&MetricPoint::int(MetricName::DispatchEligible, 3)));
     for point in &points {
         // Every label survives the export policy unchanged: only allowlisted,
         // bounded keys (state, reason), never an issue number or repo.
         assert_eq!(bounded_labels(&point.labels), point.labels);
         assert!(point.labels.keys().all(|k| k == "state" || k == "reason"));
     }
+}
+
+/// #17721: `loom.dispatch.eligible` is the backlog that passed every
+/// per-item skip reason. The waits that stopped such an item — a full slot,
+/// the build back-off, a file overlap, a rate limit, a running spawn — keep
+/// it eligible, as does a dispatch; a per-item or per-repo block does not. A
+/// row still undrawn (the listed snapshot, before any draw) counts, since
+/// the weighing already kept every skipped item out of the pool.
+#[test]
+fn eligible_counts_the_runnable_backlog_and_no_blocked_row() {
+    use crate::types::QueueDisposition as Qd;
+    let eligible = |dispositions: &[Option<Qd>]| {
+        let report = TickReport {
+            queue: dispositions
+                .iter()
+                .enumerate()
+                .map(|(i, d)| crate::work_finder::ready_queue::TickQueueRow {
+                    key: crate::work_finder::PriorityCandidate {
+                        number: u32::try_from(i).unwrap() + 1,
+                        ..Default::default()
+                    },
+                    disposition: *d,
+                    detail: None,
+                    updated_at: None,
+                    held_until: None,
+                    story_points: None,
+                    step: None,
+                })
+                .collect(),
+            seen: dispositions.len(),
+            ..TickReport::default()
+        };
+        super::queue::listed_points(&report)
+            .into_iter()
+            .find(|p| p.name == MetricName::DispatchEligible)
+            .map(|p| p.value)
+    };
+    assert_eq!(eligible(&[]), Some(MetricValue::Int(0)), "an empty pool reads 0");
+    assert_eq!(eligible(&[None, None]), Some(MetricValue::Int(2)), "undrawn is runnable");
+    for runnable in [
+        Qd::Dispatched,
+        Qd::DeferredCapacity,
+        Qd::DeferredBuildBackoff,
+        Qd::DeferredFileOverlap,
+    ] {
+        assert_eq!(
+            eligible(&[Some(runnable), Some(runnable)]),
+            Some(MetricValue::Int(2)),
+            "{runnable:?}"
+        );
+    }
+    for blocked in [
+        Qd::InFlight,
+        Qd::WorkspaceHalted,
+        Qd::HostConstraint,
+        Qd::Parked,
+        Qd::OpenPr,
+        Qd::DispatchError,
+        Qd::LeaseHeld,
+        Qd::Quarantined,
+        Qd::DispatchBackoff,
+        Qd::AlreadyLanded,
+    ] {
+        assert_eq!(eligible(&[Some(blocked); 3]), Some(MetricValue::Int(0)), "{blocked:?}");
+    }
+    assert_eq!(
+        eligible(&[
+            None,
+            Some(Qd::Dispatched),
+            Some(Qd::OpenPr),
+            Some(Qd::DeferredCapacity)
+        ]),
+        Some(MetricValue::Int(3))
+    );
 }
 
 /// #11858: `already_landed` rows split by the landed guard's evidence, with

@@ -18,7 +18,7 @@ use crate::observability::ops::OpsSink;
 use crate::observability::queue::QueueSink;
 use crate::telemetry::TelemetryEnvelope;
 use crate::work_finder::ready_queue::TickQueueRow;
-use crate::work_finder::{PriorityCandidate, TickReport};
+use crate::work_finder::{CapacityWait, PriorityCandidate, TickReport};
 
 fn at() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 14, 12, 0, 0).unwrap()
@@ -138,6 +138,33 @@ fn dispatch_result_matches_the_canonical_tick_result_in_precedence_order() {
                 (r.deferred_capacity, r.skipped_labeled) = (1, 1);
             }),
             "capacity_full",
+            "none_dispatched",
+        ),
+        (
+            "a rate-limited wait reads the token a skipped tick reads (#17721)",
+            report(&[(1, Qd::DeferredCapacity), (2, Qd::DeferredCapacity)], |r| {
+                r.defer(CapacityWait::RateLimited);
+                r.skipped_labeled = 1;
+            }),
+            "rate_limit_held",
+            "none_dispatched",
+        ),
+        (
+            "a spawn wait",
+            report(&[(1, Qd::DeferredCapacity)], |r| r.defer(CapacityWait::SpawnWait)),
+            "spawn_wait",
+            "none_dispatched",
+        ),
+        (
+            "a held write",
+            report(&[(1, Qd::DeferredCapacity)], |r| r.defer(CapacityWait::WriteHeld)),
+            "write_held",
+            "none_dispatched",
+        ),
+        (
+            "a draw that stopped short",
+            report(&[(1, Qd::DeferredCapacity)], |r| r.defer(CapacityWait::DrawStopped)),
+            "draw_stopped",
             "none_dispatched",
         ),
         (

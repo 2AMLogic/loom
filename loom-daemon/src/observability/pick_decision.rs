@@ -643,7 +643,9 @@ pub const RATE_LIMIT_HELD: &str = "rate_limit_held";
 
 /// A tick the work finder skipped before listing anything (#12083): an empty,
 /// unobserved record so a breaker-skipped tick reads as a tick with a named
-/// `dispatch_result`, not as silence. `outcome` stays `skipped`.
+/// `dispatch_result`, not as silence. `outcome` stays `skipped`. Since
+/// #17721 the same token is the `loom.dispatch.result` of a tick the breaker
+/// stopped mid-tick (`ops::dispatch::tick_result`).
 #[must_use]
 pub fn skipped_work_finder_record(
     host: &str,
