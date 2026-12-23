@@ -2,7 +2,9 @@ use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags};
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::io::{Seek, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use tempfile::TempDir;
 
@@ -894,4 +896,65 @@ fn ancestor_walk_reads_the_real_parent_and_its_start_time() {
         fs::read_to_string(format!("/proc/{pid}/stat"))
     })
     .unwrap());
+}
+
+#[test]
+fn namespace_ids_are_read_from_the_link_text_and_equal_the_stat_inode() {
+    let proc = Process::current().unwrap();
+    for (kind, id) in [
+        ("pid", proc.pid_namespace),
+        ("mnt", proc.mount_namespace),
+        ("net", proc.net_namespace),
+    ] {
+        let path = format!("/proc/self/ns/{kind}");
+        assert_eq!(id, fs::metadata(&path).unwrap().ino(), "{path}");
+        assert_eq!(namespace_id(kind, fs::read_link(&path).unwrap()), Ok(id));
+    }
+}
+
+#[test]
+fn namespace_id_refuses_all_but_the_expected_kind_and_a_decimal_inode() {
+    assert_eq!(namespace_id("pid", "pid:[4026531836]"), Ok(4_026_531_836));
+    assert_eq!(namespace_id("mnt", "mnt:[0]"), Ok(0));
+    assert_eq!(namespace_id("net", format!("net:[{}]", u64::MAX)), Ok(u64::MAX));
+    for text in [
+        "",
+        "pid",
+        "pid:",
+        "pid:[",
+        "pid]",
+        "pid:[]",
+        "[4026531836]",
+        "pid:4026531836]",
+        "pid:[4026531836",
+        "pid:[4026531836]]",
+        "pid:[4026531836] ",
+        " pid:[4026531836]",
+        "xpid:[4026531836]",
+        "pid::[4026531836]",
+        "pid:[-1]",
+        "pid:[+1]",
+        "pid:[ 1]",
+        "pid:[1 ]",
+        "pid:[1\n]",
+        "pid:[1.0]",
+        "pid:[1_0]",
+        "pid:[0x1]",
+        "pid:[１]",
+        "pid:[18446744073709551616]",
+        "pid:[99999999999999999999999999999999999]",
+    ] {
+        assert_eq!(namespace_id("pid", text), Err("cannot identify worker process"), "{text:?}");
+    }
+    for kind in ["mnt", "net", "user", "cgroup", "pidns", "pi", ""] {
+        assert_eq!(
+            namespace_id(kind, "pid:[4026531836]"),
+            Err("cannot identify worker process"),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        namespace_id("pid", OsStr::from_bytes(b"pid:[\xff]")),
+        Err("cannot identify worker process")
+    );
 }
