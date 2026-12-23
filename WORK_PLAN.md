@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T21:51:11Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T23:21:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -98,6 +98,7 @@ Issues currently being built (`loom:building`).
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
+- **#17632**: Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
 - **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
@@ -106,6 +107,9 @@ Issues currently being built (`loom:building`).
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
+- **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release
+- **#17747**: Remove the dead loom:issue finder tick
+- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
 
 ## PRs Awaiting Review
 
@@ -241,7 +245,6 @@ Issues carrying `loom:curated`.
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
 - **#17548**: One shared host budget for step dispatch and the role runner *(curated)*
-- **#17549**: Remove the dead loom:issue finder tick, demandWidth and the per-repo lanes *(curated)* *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(curated)* *(held)*
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(curated)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
@@ -249,6 +252,7 @@ Issues carrying `loom:curated`.
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
+- **#17632**: Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image *(curated)*
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders *(curated)*
 - **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict *(curated)*
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky *(curated)*
@@ -261,6 +265,9 @@ Issues carrying `loom:curated`.
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)* *(held)*
+- **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release *(curated)*
+- **#17747**: Remove the dead loom:issue finder tick *(curated)*
+- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -284,11 +291,11 @@ Issues carrying `loom:curated`.
 | Very important | 3 |
 | Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 15 |
+| In Progress (`loom:building`) | 19 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 17 |
-| Curated | 122 |
+| Curated | 125 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

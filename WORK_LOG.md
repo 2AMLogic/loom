@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17743**: feat(prompt-profile): default to auto for role launches with a minimal contract (#17713)
+- **Issue #17713** (closed): Decide whether promptProfile "auto" becomes the default for new installs
 - **PR #17741**: fix(notify): verify a split tracker's children before calling it finished
 - **Issue #17729** (closed): notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
 - **PR #17738**: fix: retire a pending unpark notice once the issue moves past its stage (#17728)
