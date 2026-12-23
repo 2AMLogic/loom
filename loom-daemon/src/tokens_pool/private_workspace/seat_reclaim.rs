@@ -7782,6 +7782,173 @@ mod tests {
             .starts_with("stash@{0}"));
     }
 
+    /// The volume [`inherited_git_child`] inspects.
+    const INHERITED_GIT_VOLUME_ENV: &str = "LOOM_TEST_INHERITED_GIT_VOLUME";
+    const INHERITED_GIT_SLUG: &str = "inherited-clone-11111111";
+
+    /// Run by [`inherited_git_settings_do_not_change_what_a_pass_sees`] in its
+    /// own process, whose `GIT_*` variables are the ones under test: set here,
+    /// they would reach every other test's Git. Writes down what Git reported
+    /// and what two passes did, with the clone 10 and then 31 days idle.
+    #[test]
+    #[ignore = "run in a child process by inherited_git_settings_do_not_change_what_a_pass_sees"]
+    fn inherited_git_child() {
+        let Some(root) = std::env::var_os(INHERITED_GIT_VOLUME_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let work = root.join("work");
+        let record = work
+            .join(".identity")
+            .join(format!("{INHERITED_GIT_SLUG}.json"));
+        let status = repository::worktree_status(&work.join(INHERITED_GIT_SLUG)).unwrap();
+        let now = Utc::now();
+        let passes = [10, 31].map(|idle_days| {
+            set_mtime(&record, now - Duration::days(idle_days));
+            let outcome = seat_reclaim(
+                &root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &no_pr,
+                now,
+            )
+            .unwrap();
+            serde_json::json!({
+                "trees_preserved": outcome.trees_preserved,
+                "trees_removed": outcome.trees_removed,
+                "clones_removed": outcome.clones_removed,
+                "clone_inspection_error": outcome.clone_inspection_error,
+            })
+        });
+        std::fs::write(
+            root.with_extension("seen"),
+            serde_json::json!({"status": status, "passes": passes}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// #17694: a `GIT_*` variable the pass inherits can name another tree or
+    /// hide files, and a clone holding work then read as clean and was
+    /// deleted. With any of them set, Git reports the same work, both passes
+    /// keep the clone for the same reason, and its files are untouched.
+    #[test]
+    fn inherited_git_settings_do_not_change_what_a_pass_sees() {
+        let _fork = super::super::tests::fork_guard();
+        let module = module_path!().split_once("::").unwrap().1;
+        // One fresh clone with an edited tracked file or an untracked one,
+        // inspected with the variables `inherited` returns for its scratch
+        // directory; "elsewhere" there is a clean clone of the same remote.
+        let inspect = |untracked: bool, inherited: &dyn Fn(&Path) -> Vec<(String, String)>| {
+            let volume = Volume::new();
+            let (clone, _, remote) = volume.additional_clone(INHERITED_GIT_SLUG);
+            let temp = volume._temp.path();
+            let elsewhere = temp.join("elsewhere");
+            raw_git(
+                temp,
+                &[
+                    "clone",
+                    remote.to_str().unwrap(),
+                    elsewhere.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(temp.join("excludes"), "*\n").unwrap();
+            let work = clone.join(if untracked { "notes.txt" } else { "fixture" });
+            std::fs::write(&work, "unsaved work").unwrap();
+
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                &format!("{module}::inherited_git_child"),
+                "--ignored",
+                "--test-threads=1",
+            ]);
+            for (name, _) in std::env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"GIT_") {
+                    child.env_remove(name);
+                }
+            }
+            let inherited = inherited(temp);
+            let output = child
+                .env(INHERITED_GIT_VOLUME_ENV, &volume.root)
+                .envs(inherited.iter().cloned())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{inherited:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let seen = std::fs::read_to_string(volume.root.with_extension("seen")).unwrap();
+            let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+            let files = ["fixture", "src/lib.rs", "notes.txt"]
+                .map(|name| std::fs::read_to_string(clone.join(name)).ok());
+            (seen, files)
+        };
+        let set = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let at = |temp: &Path, name: &str| temp.join(name).to_str().unwrap().to_owned();
+
+        let expected = |status: &str| {
+            let reason = format!("uncommitted changes in clone (work/{INHERITED_GIT_SLUG})");
+            let pass = serde_json::json!({
+                "trees_preserved": [reason],
+                "trees_removed": 0,
+                "clones_removed": 0,
+                "clone_inspection_error": null,
+            });
+            serde_json::json!({"status": [status], "passes": [pass, pass]})
+        };
+        let original = Some(format!("payload-{INHERITED_GIT_SLUG}"));
+        let lib = Some("pub fn answer() -> u32 { 42 }\n".to_owned());
+        let work = Some("unsaved work".to_owned());
+        let edited = (expected(" M fixture"), [work.clone(), lib.clone(), None]);
+        let untracked = (expected("?? notes.txt"), [original, lib, work]);
+
+        type Inherited<'a> = &'a dyn Fn(&Path) -> Vec<(String, String)>;
+        let cases: [(&str, bool, Inherited); 9] = [
+            ("none, edited file", false, &|_| Vec::new()),
+            ("none, untracked file", true, &|_| Vec::new()),
+            ("GIT_WORK_TREE", false, &|temp| {
+                set(&[("GIT_WORK_TREE", &at(temp, "elsewhere"))])
+            }),
+            ("GIT_CONFIG_COUNT", true, &|temp| {
+                set(&[
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+                    ("GIT_CONFIG_VALUE_0", &at(temp, "excludes")),
+                ])
+            }),
+            ("GIT_CONFIG_PARAMETERS", true, &|temp| {
+                let setting = format!("'core.excludesFile'='{}'", at(temp, "excludes"));
+                set(&[("GIT_CONFIG_PARAMETERS", &setting)])
+            }),
+            ("GIT_DIR", false, &|temp| set(&[("GIT_DIR", &at(temp, "elsewhere/.git"))])),
+            ("GIT_DIR and GIT_WORK_TREE", false, &|temp| {
+                set(&[
+                    ("GIT_DIR", &at(temp, "elsewhere/.git")),
+                    ("GIT_WORK_TREE", &at(temp, "elsewhere")),
+                ])
+            }),
+            ("GIT_INDEX_FILE", false, &|temp| {
+                set(&[("GIT_INDEX_FILE", &at(temp, "no-such-index"))])
+            }),
+            ("GIT_LITERAL_PATHSPECS", false, &|_| set(&[("GIT_LITERAL_PATHSPECS", "1")])),
+        ];
+        // Every case runs before any verdict, so a failure lists them all.
+        let mut changed = Vec::new();
+        for (name, is_untracked, inherited) in cases {
+            let seen = inspect(is_untracked, inherited);
+            if seen != *(if is_untracked { &untracked } else { &edited }) {
+                changed.push(format!("{name}: {seen:?}"));
+            }
+        }
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
+    }
+
     /// `0` is the off switch for each window on its own (#16145): the tree
     /// window off leaves a 10d clone's tree alone while a 31d evicted clone
     /// still goes whole; the clone window off evicts the tree but never the

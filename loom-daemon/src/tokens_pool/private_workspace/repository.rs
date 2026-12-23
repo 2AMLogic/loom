@@ -341,8 +341,19 @@ fn git_envs(
     git_output(&mut command, args)
 }
 
+/// Git on `root`, with none of this process's own `GIT_*` variables (#17694).
+/// Any of them can point Git at another repository, tree, index or object
+/// store, or set configuration that hides files, and the seat pass deletes a
+/// clone Git reports as clean. None is kept: the forwarded commit identity is
+/// for commits, and no caller here makes one. A caller that needs a `GIT_*`
+/// variable sets it on the returned command.
 fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
     command
         .arg("-C")
         .arg(root)
@@ -3657,6 +3668,106 @@ mod git_failure_cause_tests {
                 b"fatal: Authentication failed for 'https://x:ghs_FAKE_TOKEN@example.invalid/'"
             ),
             None
+        );
+    }
+}
+
+/// #17694: which `GIT_*` variables a workspace Git child sees.
+#[cfg(test)]
+mod inherited_environment_tests {
+    use super::*;
+
+    const REPO_ENV: &str = "LOOM_TEST_INHERITED_GIT_REPO";
+
+    /// Run by [`git_sees_only_the_variables_its_caller_set`] in its own
+    /// process, which inherited an `inherited` value for each variable a
+    /// caller sets, and for some no caller does.
+    #[test]
+    #[ignore = "run in a child process by git_sees_only_the_variables_its_caller_set"]
+    fn environment_child() {
+        let Some(repo) = std::env::var_os(REPO_ENV).map(PathBuf::from) else {
+            return;
+        };
+        // An alias prints the environment Git itself was given.
+        let print = ["-c", "alias.print-env=!env", "print-env"];
+        let git_variables = |printed: String| -> Vec<String> {
+            printed
+                .lines()
+                .filter(|line| line.starts_with("GIT_"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let plain = git_variables(git(&repo, &print).unwrap());
+        assert!(plain.iter().any(|line| line == "GIT_TERMINAL_PROMPT=0"), "{plain:?}");
+        assert!(!plain.iter().any(|line| line.contains("inherited")), "{plain:?}");
+
+        let canonical = "https://github.com/o/r.git";
+        let relay = RelayRead::from_env_for(canonical, &|name| match name {
+            "LOOM_PRIVATE_GIT_RELAY_URL" => Some("https://relay.example.invalid/o/r.git".into()),
+            "LOOM_PRIVATE_GIT_RELAY_HEADER" => Some("Authorization: Bearer k".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let mut set = relay.git_env(canonical);
+        let objects = repo.join(".git/objects").to_str().unwrap().to_owned();
+        set.extend([
+            ("GIT_OBJECT_DIRECTORY".to_owned(), objects),
+            ("GIT_NO_REPLACE_OBJECTS".to_owned(), "1".to_owned()),
+            ("GIT_GRAFT_FILE".to_owned(), "/dev/null".to_owned()),
+        ]);
+        let routed = git_variables(git_envs(&repo, &print, &set, &[]).unwrap());
+        for (name, value) in &set {
+            let line = format!("{name}={value}");
+            assert!(routed.contains(&line), "missing {line} in {routed:?}");
+        }
+        assert!(!routed.iter().any(|line| line.contains("inherited")), "{routed:?}");
+        // And Git acts on the route.
+        let url = git_envs(&repo, &["ls-remote", "--get-url", canonical], &set, &[]).unwrap();
+        assert_eq!(url.trim(), "https://relay.example.invalid/o/r.git");
+    }
+
+    #[test]
+    fn git_sees_only_the_variables_its_caller_set() {
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        crate::test_git_helpers::run(temp.path(), &["init", "-b", "main"]);
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                &format!("{module}::environment_child"),
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(REPO_ENV, temp.path())
+            // One pair more than the relay's route sets.
+            .env("GIT_CONFIG_COUNT", "4");
+        for index in 0..4 {
+            child
+                .env(format!("GIT_CONFIG_KEY_{index}"), "loom.inherited")
+                .env(format!("GIT_CONFIG_VALUE_{index}"), "inherited");
+        }
+        for name in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_AUTHOR_NAME",
+            "GIT_GRAFT_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_TERMINAL_PROMPT",
+        ] {
+            child.env(name, "inherited");
+        }
+        let output = child
+            .env("GIT_CONFIG_PARAMETERS", "'loom.inherited'='inherited'")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
