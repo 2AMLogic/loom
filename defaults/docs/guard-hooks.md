@@ -782,9 +782,9 @@ You can also add project-specific guards to protect read-only directories from a
 ```
 
 - **Default:** unset. Any other value also leaves the probe-based choice above unchanged, so a repository that never sets the key is unaffected.
-- **Where it is read:** the main checkout's `.loom-project/project.json`, else its `.loom/config.json`. The first file that names the key decides. There is no environment override, and a worktree's own copy is not read.
-- **Fail-safe:** with no readable vendored guard, the key does nothing and the compatible Repo Skills guard still runs. In a repository that does not track the vendored copy, resync removes it once a compatible *copied* guard is detected (table below), so the key has no effect there unless the copy is committed.
-- **Not a toggle:** it selects between two complete guards and turns no rule off. The two have diverged, so expect some commands to be judged differently after changing it.
+- **Where it is read:** the main checkout's `.loom-project/project.json`, else its `.loom/config.json`. The first file that has `guards.genericGuard` decides; a file that is not valid JSON is skipped. There is no environment override. The project hook wiring resolves the main checkout, so a worktree's own copy is not read; anything that can write the main checkout's config can change the choice.
+- **Fail-safe:** when the vendored guard is missing or empty, or `jq` is not available, the key does nothing and the compatible Repo Skills guard still runs. In a copy-mode Loom install that does not track the vendored copy, resync removes it once a compatible *copied* guard is detected (table below), so the key has no effect there unless the copy is committed. A linked Loom install uses the copy in its shared payload.
+- **Not equivalent:** the two guards have diverged, and each has rules the other lacks (for example, `tmpfs-scratch-dir` is only in Repo Skills). Expect some commands to be judged differently after changing it.
 
 Loom's own checkout sets it. The vendored guard is the one its hook suites test and the only one that records the `guard.verdict` and `guard.shadow` spans, so linking Repo Skills there must not change which guard runs. `loom-daemon/tests/guard_dispatcher_telemetry.rs` runs the project's real hook with the link resolved and checks this.
 
