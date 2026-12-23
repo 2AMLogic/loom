@@ -69,6 +69,7 @@ fn workspace(idx: usize, inputs: &[DrawInput], cooldowns: StepCooldowns) -> Step
         merge_eligible: 0,
         merges_in_flight: 0,
         writer_hold: None,
+        spawn_pending: false,
     }
 }
 
