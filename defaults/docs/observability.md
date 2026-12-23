@@ -759,7 +759,7 @@ host a walk took 351–1,178 s and held the device at about 0.9 busy with
 day, and once the sampler had slowed it alone held the daily median on
 crew-1 to crew-4 at 0.48–0.58. Since #17497 the scheduled reaper's routine
 tick waits for `scratchReclaim.seatWalkIntervalSecs` (6 h by default), which
-makes the walk 3–6% of the day on that host, while the eager pass below the
+makes the walk 3–5% of the day on that host, while the eager pass below the
 free-space floor still starts one per 30 minutes. The sampler's bound and the
 walk's measured share are what the #17497 target rests on: the daily
 **median** on an otherwise idle host is expected to stay below 0.10, to be
