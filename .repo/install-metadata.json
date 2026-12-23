@@ -3,5 +3,5 @@
   "link_root": "/opt/2amlogic",
   "channel": "stable",
   "layout_version": 1,
-  "min_version": "0.29.34"
+  "min_version": "0.29.61"
 }
