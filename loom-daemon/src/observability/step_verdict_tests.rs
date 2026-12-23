@@ -1405,44 +1405,48 @@ fn a_stop_projects_the_gate_it_names_and_is_never_ledger_failed() {
 /// #16588: a Champion merge step whose session could not reach the status
 /// broker its target requires names the typed token, and every projection
 /// keeps it: `pass.verdict` reads `noop broker_unavailable`
-/// instead of coercing the stop to `unspecified`, the ledger's record-only
+/// (#16710: `noop host_checkout_required` for a protected merge met in a
+/// private seat) instead of coercing the stop to `unspecified`, the ledger's record-only
 /// view carries the token rather than the bare outcome word, and a released
 /// lease naming it backs a missing step line.
 #[test]
-fn a_broker_unavailable_stop_keeps_its_typed_reason() {
-    assert_eq!(champion::MERGE_REASON_SET, "champion_merge_v4");
-    assert!(champion::STOP_REASONS.contains(&"broker_unavailable"));
-    assert_eq!(champion::stop_reason(Some("broker_unavailable")), "broker_unavailable");
-    for outcome in ["requeued", "skipped"] {
-        let Source::Step(mut s) = step(StepRole::ChampionMerge, 9, Some(outcome)) else {
-            unreachable!()
+fn a_placement_miss_keeps_its_typed_reason() {
+    for miss in ["broker_unavailable", "host_checkout_required"] {
+        assert_eq!(champion::MERGE_REASON_SET, "champion_merge_v5");
+        assert!(champion::STOP_REASONS.contains(&miss));
+        assert_eq!(champion::stop_reason(Some(miss)), miss);
+        for outcome in ["requeued", "skipped"] {
+            let Source::Step(mut s) = step(StepRole::ChampionMerge, 9, Some(outcome)) else {
+                unreachable!()
+            };
+            let text = s.log_text.take().unwrap().replace(
+                &format!("outcome={outcome}"),
+                &format!("outcome={outcome} reason={miss}"),
+            );
+            s.log_text = Some(text);
+            let r =
+                one(&Source::Step(s), Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
+            assert_eq!(class_reason(&r), ("noop", miss), "{outcome}");
+            assert_eq!(r.detail.as_deref(), Some(miss), "{outcome}");
+            assert_eq!(r.step.reason_set.as_deref(), Some("champion_merge_v5"));
+            assert_eq!(r.step.ledger_reason.as_deref(), Some(miss), "{outcome}");
+            assert_ne!(r.step.ledger_class.as_deref(), Some("failed"), "{outcome}");
+        }
+        // The released lease is the fallback when the step log has no line.
+        let released = JournalEntry::Released {
+            at: t(3),
+            number: 9,
+            outcome: "skipped".to_string(),
+            reason: Some(miss.to_string()),
         };
-        let text = s.log_text.take().unwrap().replace(
-            &format!("outcome={outcome}"),
-            &format!("outcome={outcome} reason=broker_unavailable"),
+        let r = one(
+            &step(StepRole::ChampionMerge, 9, None),
+            Some(&journal(vec![released])),
+            &mut RefusalStore::default(),
+            t(5),
         );
-        s.log_text = Some(text);
-        let r = one(&Source::Step(s), Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
-        assert_eq!(class_reason(&r), ("noop", "broker_unavailable"), "{outcome}");
-        assert_eq!(r.detail.as_deref(), Some("broker_unavailable"), "{outcome}");
-        assert_eq!(r.step.reason_set.as_deref(), Some("champion_merge_v4"));
-        assert_eq!(r.step.ledger_reason.as_deref(), Some("broker_unavailable"), "{outcome}");
-        assert_ne!(r.step.ledger_class.as_deref(), Some("failed"), "{outcome}");
+        assert_eq!(class_reason(&r), ("noop", miss));
     }
-    // The released lease is the fallback when the step log has no line.
-    let released = JournalEntry::Released {
-        at: t(3),
-        number: 9,
-        outcome: "skipped".to_string(),
-        reason: Some("broker_unavailable".to_string()),
-    };
-    let r = one(
-        &step(StepRole::ChampionMerge, 9, None),
-        Some(&journal(vec![released])),
-        &mut RefusalStore::default(),
-        t(5),
-    );
-    assert_eq!(class_reason(&r), ("noop", "broker_unavailable"));
 }
 
 /// A Doctor or Curator step's source: its log ends with the step's

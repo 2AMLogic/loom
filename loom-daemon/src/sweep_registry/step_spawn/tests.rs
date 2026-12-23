@@ -753,10 +753,24 @@ fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_ref
     );
     assert_eq!(refused.unmet_capabilities, vec![CONTAINMENT_SATISFIES]);
     assert!(preparer.take().is_none(), "no private clone was prepared");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).reason, BROKER_UNAVAILABLE_REASON);
-    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&rejection, Some("o/r")).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).detail, refused.refusal_line());
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).reason, BROKER_UNAVAILABLE_REASON);
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, Some("o/r"), false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).detail, refused.refusal_line());
+
+    // #16710: a protected merge is barred and typed the same way, under its
+    // own reason, and only for a step that asked for a host checkout.
+    use crate::main_ci_watch::placement::{
+        HOST_CHECKOUT_CONTAINMENT_NOTE, HOST_CHECKOUT_REQUIRED_REASON,
+    };
+    preparer.bar_containment(HOST_CHECKOUT_CONTAINMENT_NOTE);
+    let protected = preparer
+        .contain("champion", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+    assert_eq!(launch_refusal(&protected, None, true).reason, HOST_CHECKOUT_REQUIRED_REASON);
+    assert_eq!(launch_refusal(&protected, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, None, true).reason, "runtime_rejected");
 }
 
 #[test]
@@ -1185,6 +1199,19 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
         assert_eq!(
             release_class_fallback(&log, "s-1", role, 7),
             crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME,
+            "{outcome}"
+        );
+    }
+    // #16710: so does a protected merge met in a private seat.
+    for outcome in ["requeued", "skipped"] {
+        let body = format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome={outcome} reason=host_checkout_required\n",
+            header("s-1")
+        );
+        std::fs::write(&log, body).unwrap();
+        assert_eq!(
+            release_class_fallback(&log, "s-1", role, 7),
+            crate::fleet_dispatch::table::HOST_CHECKOUT_REQUIRED_OUTCOME,
             "{outcome}"
         );
     }
@@ -5323,7 +5350,7 @@ fn a_relaunch_refuses_containment_and_keeps_its_ordinary_refusal_token() {
         .contain("builder", None, None, rejection.clone())
         .unwrap_err();
     assert!(refused.refusal_line().contains(CONTAINMENT_NOTE), "{refused}");
-    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
     assert!(preparer.take().is_none(), "no private clone was prepared");
 }
 

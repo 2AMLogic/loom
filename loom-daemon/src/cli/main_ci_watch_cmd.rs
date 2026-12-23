@@ -20,9 +20,11 @@
 //! | `0` | registered (or already registered at exactly this head) |
 //! | `1` | refused: the reason is on stderr |
 //! | `2` | usage |
+//! | `3` | refused: this is a private-clone session, which has no daemon control socket. The first stdout line is `LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`, and the dispatcher places the retry on a host checkout ([`placement`]) |
 
 use anyhow::Result;
 
+use crate::main_ci_watch::placement;
 use crate::main_ci_watch::record::{Store, Watch};
 use crate::types::{Request, Response};
 
@@ -59,6 +61,15 @@ pub(crate) struct RegisterArgs {
     by: String,
 }
 
+/// How a registration that was not an error ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Registration {
+    /// The daemon acknowledged the watch on its own store.
+    Registered,
+    /// Nothing was written: only a host checkout can register it.
+    HostCheckoutRequired,
+}
+
 impl MainCiWatchCommand {
     pub(crate) async fn run(self) -> Result<()> {
         match self {
@@ -77,11 +88,33 @@ fn workspace_root() -> std::path::PathBuf {
 
 impl RegisterArgs {
     async fn run(self) -> Result<()> {
-        self.run_at(&workspace_root(), &super::common::resolve_socket_path()?)
-            .await
+        let (pr, head) = (self.pr, self.head.trim().to_owned());
+        let private = placement::private_seat(|name| std::env::var_os(name));
+        match self
+            .run_at(&workspace_root(), &super::common::resolve_socket_path()?, private)
+            .await?
+        {
+            Registration::Registered => Ok(()),
+            Registration::HostCheckoutRequired => {
+                println!("{}", placement::refusal_line(pr, &head));
+                eprintln!(
+                    "main CI watch registration refused: {}",
+                    placement::HOST_CHECKOUT_CONTAINMENT_NOTE
+                );
+                std::process::exit(placement::REFUSED_EXIT);
+            }
+        }
     }
 
-    async fn run_at(self, root: &std::path::Path, socket: &std::path::Path) -> Result<()> {
+    /// Register over `socket`. `private` says this is a private-clone
+    /// session, where an absent control socket is a placement miss rather
+    /// than a daemon that is down.
+    async fn run_at(
+        self,
+        root: &std::path::Path,
+        socket: &std::path::Path,
+        private: bool,
+    ) -> Result<Registration> {
         use super::common::{query_daemon_bounded, resolve_dispatch_ack_timeout};
         let repo = crate::release_resolve::host::repo_slug(root)
             .ok_or_else(|| anyhow::anyhow!("cannot identify this checkout's GitHub origin"))?;
@@ -91,8 +124,12 @@ impl RegisterArgs {
                 .is_none_or(|r| r.trim().eq_ignore_ascii_case(&repo)),
             "requested repository does not match this checkout's origin {repo}"
         );
-        crate::issue_state_read::client::check_socket_trust(socket, root)
-            .map_err(|reason| anyhow::anyhow!("main CI watch registration refused: {reason}"))?;
+        if let Err(reason) = crate::issue_state_read::client::check_socket_trust(socket, root) {
+            if private {
+                return Ok(Registration::HostCheckoutRequired);
+            }
+            anyhow::bail!("main CI watch registration refused: {reason}");
+        }
         let head = self.head.trim();
         let request = Request::RegisterMainCiWatch {
             repo: repo.clone(),
@@ -112,7 +149,7 @@ impl RegisterArgs {
                     "LOOM-MAIN-CI-WATCH REGISTERED pr={pr} head={pinned} state={state} root={}",
                     root.display()
                 );
-                Ok(())
+                Ok(Registration::Registered)
             }
             Response::Error { message } => {
                 anyhow::bail!("main CI watch registration refused: {message}")
@@ -301,13 +338,28 @@ esac
         };
         for (cwd, pr) in [(&worker, 7), (&dir.path().join("linked"), 8)] {
             let root = crate::forge_cmd::canonical_repo_root(Some(cwd));
-            args(pr).run_at(&root, &socket).await.unwrap();
+            let done = args(pr).run_at(&root, &socket, false).await.unwrap();
+            assert_eq!(done, Registration::Registered);
             assert_eq!(Store::for_root(&owner).load(pr).unwrap().head, head);
         }
         server.await.unwrap();
         assert!(Store::for_root(&worker).all().is_empty());
-        assert!(args(9).run_at(&worker, &socket).await.is_err());
+        assert!(args(9).run_at(&worker, &socket, false).await.is_err());
         assert!(Store::for_root(&owner).load(9).is_none());
+
+        // #16710: a private seat has no control socket. That is a typed
+        // placement refusal there and an ordinary error on a host checkout
+        // whose daemon is down; neither writes a watch anywhere.
+        let absent = dir.path().join("absent.sock");
+        let refused = args(10).run_at(&worker, &absent, true).await.unwrap();
+        assert_eq!(refused, Registration::HostCheckoutRequired);
+        assert!(args(10).run_at(&worker, &absent, false).await.is_err());
+        assert!(Store::for_root(&owner).load(10).is_none());
+        assert!(Store::for_root(&worker).all().is_empty());
+        assert_eq!(
+            placement::refusal_line(10, &head),
+            format!("LOOM-MAIN-CI-WATCH REFUSED pr=10 head={head} reason=host_checkout_required")
+        );
     }
 
     #[test]

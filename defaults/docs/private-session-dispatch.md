@@ -59,7 +59,10 @@ never written into exports.
 
 Private v1 refuses the SSH/host/Docker `run-job` executor. Run supported builds
 directly inside the clone. No host repository, Docker socket or daemon-control
-socket is mounted. Host executor and control-routing environment variables are
+socket is mounted. A protected merge needs that daemon socket to register its
+revert watch, so its Champion step is placed on a host checkout instead
+([`host_checkout_required`](daemon-reference.md#main-branch-ci-watch-for-protected-merges-16710));
+ordinary merges still run here. Host executor and control-routing environment variables are
 not forwarded. Host worktree reapers skip issues with private ownership records;
 a same-named host worktree is never evidence of private job ownership.
 

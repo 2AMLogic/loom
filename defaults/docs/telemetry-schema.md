@@ -3562,7 +3562,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v5`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
@@ -3584,7 +3584,8 @@ non-marker event on the item, with `closed`, `claim_held` and `noop_marker` all
 false. An empty readable journal with `front_expected=true` supplies an
 unchanged post-state. An absent, unreadable or unobservable journal supplies
 no post-state, so `classify` produces `failed / probe_failed` except for
-no-write stops (`skipped`, `requeued`, `broker_unavailable`), which keep their
+no-write stops (`skipped`, `requeued`, `broker_unavailable`,
+`host_checkout_required`), which keep their
 `noop` class. These fields describe the reconstruction alone.
 
 Live control paths use separate evidence:
@@ -3615,13 +3616,14 @@ in the daemon settlement log. The bus event carries top-level `class=failed`
 and `reason=probe_failed`. A fast Champion settlement failure arms a local
 failure window.
 
-**Champion merge gate (`champion_merge_v4`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v5`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
 `verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
-`broker_unavailable`, `sequenced_hold` (a sequencing hold with a known predecessor, added in v4), `merge_rc<N>`,
+`broker_unavailable`, `sequenced_hold` (a sequencing hold with a known predecessor, added in v4),
+`host_checkout_required` (added in v5), `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
@@ -3679,8 +3681,9 @@ from documented vocabulary correspondences and genuine missing lines:
 | Terminal evidence | `loom.sweep` (`class` / `reason` / `gate`) | `pass.verdict` (`class` / `reason` / detail) | Relationship |
 |---|---|---|---|
 | `merged`, `held`, `not-eligible`, `head-moved`, `failed` (terminal-line-only) | `verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed` (no `gate`) | identical (`verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed`) | exact agreement |
-| `skipped` / `requeued` + `reason=<gate>` (except `broker_unavailable`) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
+| `skipped` / `requeued` + `reason=<gate>` (except the two placement misses below) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
 | `skipped` / `requeued` + `reason=broker_unavailable` | `noop / broker_unavailable` (no `gate`) | `noop / broker_unavailable` + `reason_detail=broker_unavailable` | exact agreement |
+| `skipped` / `requeued` + `reason=host_checkout_required` | `noop / host_checkout_required` (no `gate`) | `noop / host_checkout_required` + `reason_detail=host_checkout_required` | exact agreement |
 | `rejected` (+ optional journaled `champion:reject:*` / standing refusal) | `verdict / rejected` | `refused / <criterion>` (`ci_failing`, `conflict`, `label`, `size`, `critical_file`, `stale`, or `unknown` without a marker) | documented classification difference: the span folds `rejected` as a completed `verdict`, while `pass.verdict` classifies merge-gate refusal criteria under `refused` |
 | `triaged`, `triage-blocked`, `triage-operator` | `verdict / triaged`, `verdict / triage_blocked`, `verdict / triage_operator` | `champion_triage_v1`: `verdict / review_requested`, `refused / blocked`, `refused / operator` | documented PR-triage correspondence |
 | missing `CHAMPION-STEP` line (no journaled write or released lease) | `none` (no `reason`, no `gate`) | `failed / unclassified` + `reason_detail=no_step_line` | genuine missing terminal outcome |
@@ -3704,6 +3707,19 @@ host-checkout runtime on the worker: `loom.dispatch.step`
 `loom.dispatch.reason=broker_unavailable`) takes the same cooldown. v2
 (#12715) had no token for this stop: it projected `unspecified` and, on
 `skipped`, climbed the no-progress ladder.
+
+**`host_checkout_required` (v5, #16710).** A private-clone seat met a protected
+merge. Registering its revert watch needs the host daemon's control socket,
+which that session does not mount, so `main-ci-watch register` exits 3 with
+`LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`
+and the step ends `CHAMPION-STEP … outcome=requeued
+reason=host_checkout_required`. Every projection, the captain's neutral release
+and the short local cooldown are `broker_unavailable`'s, and so is a spawn
+refused because the worker has no host-checkout runtime for the step. The
+retry's placement comes from the PR's own `champion:protected-merge
+state=waiting` marker at its live head; ordinary merges stay eligible for
+private seats. A step that also posted that marker for the first time moved the
+PR, so the local ledger advances it with no cooldown.
 
 **Champion PR triage (`champion_triage_v1`, `step=champion_pr`, #12499).**
 A `--pr` step on an open, non-draft PR with no stage label and no hold.

@@ -145,6 +145,10 @@ pub const MAX_FREE_CAPTAIN_REFUSALS_PER_TICK: u32 = 128;
 /// take (#16588, `sweep_registry::step_spawn`): a host constraint.
 pub const REFUSAL_BROKER_UNAVAILABLE: &str =
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+/// The spawn refusal of a protected merge no host-checkout session could
+/// take (#16710): the same host constraint.
+pub const REFUSAL_HOST_CHECKOUT_REQUIRED: &str =
+    crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON;
 
 /// The spawn refusal of a Judge step whose head's CI is still running
 /// (#15972, `sweep_registry::step_spawn::CI_PENDING_REASON`): a cheap pass
@@ -572,6 +576,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // #16710: nor register a protected merge's revert watch.
+        REFUSAL_HOST_CHECKOUT_REQUIRED => Qd::HostConstraint,
         // The installed helper may have changed since the pool was shaped.
         REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
         // #16709: an independent second review refused because this draw
@@ -1005,6 +1011,7 @@ pub(crate) fn run_with_role_holds(
                 .map(|r| r.exclude_runtimes.clone())
                 .unwrap_or_default(),
             cycle_grant: c.item.cycle_grant.clone(),
+            host_checkout: c.item.host_checkout,
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1193,6 +1200,7 @@ pub(crate) fn run_with_role_holds(
                             .map(|r| r.exclude_runtimes.clone())
                             .unwrap_or_default(),
                         cycle_grant: picked.item.cycle_grant.clone(),
+                        host_checkout: picked.item.host_checkout,
                     },
                     key,
                 });

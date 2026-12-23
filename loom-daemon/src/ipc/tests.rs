@@ -3036,6 +3036,24 @@ async fn test_socket_has_live_listener_stale_file() {
     assert!(!socket_has_live_listener(&stale).await);
 }
 
+/// #16710: the control socket is owner-only whatever umask the daemon was
+/// started with, so a host checkout passes the client's trust check.
+#[tokio::test]
+async fn the_control_socket_is_bound_owner_only_and_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = dir.path().join("loom-daemon.sock");
+    let _listener = bind_control_socket(&sock).unwrap();
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let checkout = tempdir().unwrap();
+    assert_eq!(
+        crate::issue_state_read::client::check_socket_trust(&sock, checkout.path()),
+        Ok(())
+    );
+}
+
 #[tokio::test]
 async fn test_socket_has_live_listener_non_daemon_listener() {
     // A bound UnixListener that never answers Ping (no accept/respond loop)

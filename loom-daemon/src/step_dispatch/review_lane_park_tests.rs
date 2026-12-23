@@ -118,6 +118,7 @@ fn step(
             operator_hold_issue: None,
             inputs: None,
             second_review: None,
+            host_checkout: false,
             cycle_grant: None,
         },
         labels: Vec::new(),

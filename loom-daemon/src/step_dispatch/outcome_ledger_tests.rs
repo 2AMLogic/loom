@@ -617,6 +617,55 @@ fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
     );
 }
 
+/// #16710: a protected merge met in a private seat is the same placement
+/// miss: typed on either stop word, uncharged, cooled for the short window
+/// only, and cooled the same way when the spawn itself was refused. A first
+/// encounter also leaves the hold that carries the placement, so the moved
+/// post-state advances the item to its next step at once.
+#[test]
+fn a_host_checkout_required_stop_is_typed_uncharged_and_short_cooled() {
+    let cfg = LedgerConfig::default();
+    let typed = out(OutcomeClass::Noop, HOST_CHECKOUT_REQUIRED);
+    for word in ["requeued", "skipped"] {
+        let line =
+            format!("CHAMPION-STEP mode=pr item=7 outcome={word} reason=host_checkout_required");
+        let parsed = parse_outcome_line(&line, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed, typed, "{word}");
+        assert_eq!(classify(Some(&parsed), None), typed, "{word}");
+        assert_eq!(classify(Some(&parsed), Some(PostState::default())), typed, "{word}");
+        let held = PostState {
+            moved: true,
+            ..PostState::default()
+        };
+        let first = classify(Some(&parsed), Some(held));
+        assert_eq!(first.class, OutcomeClass::Verdict, "{word}");
+        assert_eq!(effect_of(StepRole::ChampionMerge, &first, SLOW, &cfg), Effect::Advance);
+    }
+    // A stop that merged or held is that outcome, whatever reason it names.
+    let held = parse_outcome_line(
+        "CHAMPION-STEP mode=pr item=7 outcome=held reason=host_checkout_required",
+        StepRole::ChampionMerge,
+        7,
+    )
+    .unwrap();
+    assert_eq!(held.reason, "held");
+    for class in [OutcomeClass::Noop, OutcomeClass::Refused] {
+        assert_eq!(
+            effect_of(StepRole::ChampionMerge, &out(class, HOST_CHECKOUT_REQUIRED), SLOW, &cfg),
+            Effect::Cooldown(cfg.refusal_cooldown)
+        );
+    }
+    assert!(!counts_as_run(&typed));
+    assert_eq!(
+        crate::step_dispatch::step_end::ledger_reason(HOST_CHECKOUT_REQUIRED),
+        Some(HOST_CHECKOUT_REQUIRED)
+    );
+    assert_eq!(
+        crate::step_dispatch::tick::disposition_of(HOST_CHECKOUT_REQUIRED),
+        crate::step_dispatch::tick::disposition_of(BROKER_UNAVAILABLE)
+    );
+}
+
 #[test]
 fn noop_cools_the_item_step_for_the_noop_window() {
     let mut l = OutcomeLedger::default();

@@ -305,6 +305,12 @@ pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
 pub const BROKER_UNAVAILABLE_OUTCOME: &str =
     crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE;
 
+/// The `release` outcome of a Champion merge step that met a protected merge
+/// in a private seat (#16710): the next attempt belongs on a host checkout.
+/// Ends the row and holds nothing, like [`BROKER_UNAVAILABLE_OUTCOME`].
+pub const HOST_CHECKOUT_REQUIRED_OUTCOME: &str =
+    crate::step_dispatch::outcome_ledger::HOST_CHECKOUT_REQUIRED;
+
 /// The no-progress `release` outcomes whose [`Inputs`] a hold stores
 /// (#16722): a run that ended cleanly without moving the item. A failure
 /// (`failed`, [`FAST_FAIL_OUTCOME`]) or an unknown token keeps its hold
@@ -1501,6 +1507,7 @@ impl Table {
             RATE_LIMITED_OUTCOME,
             SANDBOX_UNAVAILABLE_OUTCOME,
             BROKER_UNAVAILABLE_OUTCOME,
+            HOST_CHECKOUT_REQUIRED_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
@@ -1575,11 +1582,13 @@ impl Table {
         // another worker can pick the item on its next draw: a lost host
         // (#12876), an exhausted seat (#13966), a rate-limited one (#16599),
         // a seat whose sandbox refused every tool call (#14506), or a Champion
-        // session placed where its status broker is unreachable (#16588).
+        // session placed where its status broker (#16588) or the revert
+        // watch of a protected merge (#16710) is unreachable.
         if host_lost
             || provider_refused
             || outcome == SANDBOX_UNAVAILABLE_OUTCOME
             || outcome == BROKER_UNAVAILABLE_OUTCOME
+            || outcome == HOST_CHECKOUT_REQUIRED_OUTCOME
             || outcome == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;

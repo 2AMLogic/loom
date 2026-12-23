@@ -75,6 +75,11 @@
 //! `LOOM_MERGE_QUEUE_BROKER_REQUIRED`, so a session that cannot see the
 //! requirement still refuses before any grant.
 //!
+//! A protected merge (#16710) is barred the same way, for that PR alone:
+//! registering its revert watch needs the host daemon's control socket. With
+//! no host-checkout runtime left the step is refused
+//! [`placement::HOST_CHECKOUT_REQUIRED_REASON`].
+//!
 //! # The Codex escalation (#16802)
 //!
 //! After two Builder attempts on an issue ran on the GLM route and failed
@@ -105,6 +110,7 @@
 use super::lease_step::LeaseWrite;
 use super::*;
 use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
+use crate::main_ci_watch::placement;
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
@@ -188,6 +194,11 @@ pub struct StepSpawnRequest {
     /// granted head — and the session's prompt carries its scope. `None`
     /// for every other step.
     pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
+    /// #16710: this Champion merge step's PR is a protected merge at its live
+    /// head, so only a session that can register the revert watch with the
+    /// host daemon may take it: the launch bars private-clone containment
+    /// ([`crate::main_ci_watch::placement`]). `false` for every other step.
+    pub host_checkout: bool,
 }
 
 impl StepSpawnRequest {
@@ -207,6 +218,7 @@ impl StepSpawnRequest {
             inputs: None,
             exclude_runtimes: Vec::new(),
             cycle_grant: None,
+            host_checkout: false,
         }
     }
 
@@ -723,15 +735,19 @@ pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepR
 /// The refusal of a `champion_merge` launch whose admission was rejected
 /// (#16588): `broker_unavailable` when the target requires the host's status
 /// broker and the one-line rejection says a private-clone session was barred
-/// for it — so no host-checkout runtime was left on this worker — else the
-/// ordinary `runtime_rejected`. Pure.
+/// for it — so no host-checkout runtime was left on this worker. A protected
+/// merge barred for its revert watch (#16710) is `host_checkout_required` the
+/// same way. Anything else is the ordinary `runtime_rejected`. Pure.
 pub(crate) fn launch_refusal(
     rejection: &crate::runtime_admission::RuntimeRejection,
     broker_target: Option<&str>,
+    host_checkout: bool,
 ) -> StepRefusal {
     let line = rejection.refusal_line();
     if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
         StepRefusal::new(status_route::BROKER_UNAVAILABLE_REASON, line)
+    } else if host_checkout && line.contains(placement::HOST_CHECKOUT_CONTAINMENT_NOTE) {
+        StepRefusal::new(placement::HOST_CHECKOUT_REQUIRED_REASON, line)
     } else {
         StepRefusal::new("runtime_rejected", line)
     }
@@ -1420,8 +1436,14 @@ impl SweepRegistry {
             }
             _ => None,
         };
+        // #16710: a protected merge registers its revert watch with the host
+        // daemon, whose control socket no private-clone session mounts. Only
+        // that PR's merge step is barred; ordinary merges keep private seats.
+        let host_checkout = role == StepRole::ChampionMerge && request.host_checkout;
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+        } else if host_checkout {
+            containment.bar_containment(placement::HOST_CHECKOUT_CONTAINMENT_NOTE);
         }
         // #16601: a relaunch must run where the refused session's worktree
         // is, the host checkout. Bar containment, so the walk never offers a
@@ -1471,7 +1493,7 @@ impl SweepRegistry {
             }
             let refusal = match &outcome {
                 crate::role_runner::RoleTickOutcome::RuntimeRejected(rejection) => {
-                    launch_refusal(rejection, broker_target.as_deref())
+                    launch_refusal(rejection, broker_target.as_deref(), host_checkout)
                 }
                 other => refusal_of(other),
             };
@@ -1493,7 +1515,7 @@ impl SweepRegistry {
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
-                return Err(launch_refusal(&rejection, broker_target.as_deref())
+                return Err(launch_refusal(&rejection, broker_target.as_deref(), host_checkout)
                     .with_seat_unavailable(preparer.seats.seat_unavailable()));
             }
         };

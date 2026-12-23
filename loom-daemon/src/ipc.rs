@@ -541,7 +541,7 @@ impl IpcServer {
         // answered the probe above, i.e. the file is stale or absent).
         let _ = fs::remove_file(&self.socket_path).await;
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let listener = bind_control_socket(&self.socket_path)?;
         log::info!("IPC server listening at {}", self.socket_path.display());
 
         // Claim the pid file (#4774). THIS is the correct choke point: the bind
@@ -665,6 +665,18 @@ fn log_client_error(e: &anyhow::Error, elapsed: Duration) {
     } else {
         log::error!("Client error: {e}");
     }
+}
+
+/// Bind the control socket owner-only. A bound socket takes the process
+/// umask, and a service manager's `0002` left it group-writable, which
+/// [`crate::issue_state_read::client::check_socket_trust`] refuses: no
+/// checkout on such a host could register a protected merge's revert watch
+/// (#16710) or read issue state through the daemon.
+fn bind_control_socket(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -3593,7 +3593,7 @@ fn a_broker_required_champion_reserves_only_host_seats() {
     let (tokens, _pool) = token_pool();
     let config = SweepRegistryConfig::new(root.to_owned());
     let role = StepRole::ChampionMerge;
-    let launch = |mode: &str, order: &[&str]| {
+    let launch_with = |mode: &str, order: &[&str], host_checkout: bool| {
         save(
             &root.join(".loom/config.json"),
             &json!({
@@ -3605,10 +3605,14 @@ fn a_broker_required_champion_reserves_only_host_seats() {
         .unwrap();
         SweepRegistry::resolve_step_launch(
             &config,
-            &crate::sweep_registry::step_spawn::StepSpawnRequest::new(7, role),
+            &crate::sweep_registry::step_spawn::StepSpawnRequest {
+                host_checkout,
+                ..crate::sweep_registry::step_spawn::StepSpawnRequest::new(7, role)
+            },
             None,
         )
     };
+    let launch = |mode: &str, order: &[&str]| launch_with(mode, order, false);
     // The same healthy private seat can serve this role in direct mode.
     let direct = launch("direct", &["codex"]).unwrap();
     assert!(direct.selection.unwrap().lease().is_some());
@@ -3618,6 +3622,12 @@ fn a_broker_required_champion_reserves_only_host_seats() {
     assert_eq!(fallback.admission.admitted.unwrap().runtime, "claude");
     assert!(fallback.selection.is_none());
 
+    // #16710: in the direct-mode repository whose ordinary merges that seat
+    // just served, a protected merge goes to the host checkout.
+    let protected = launch_with("direct", &["codex", "claude"], true).unwrap();
+    assert_eq!(protected.admission.admitted.unwrap().runtime, "claude");
+    assert!(protected.selection.is_none(), "no private seat is reserved");
+
     // An unlisted, unprovisioned static Claude default must not mask why
     // the only listed runtime was refused.
     std::fs::remove_file(tokens.path().join("fixture.token")).unwrap();
@@ -3626,6 +3636,17 @@ fn a_broker_required_champion_reserves_only_host_seats() {
             .err()
             .expect("only a private seat");
         assert_eq!(refusal.reason, BROKER_UNAVAILABLE_REASON, "{refusal}");
+        assert!(!refusal.seat_unavailable);
+        // #16710: with only a private seat left, the protected merge is
+        // refused by its own name.
+        let refusal = launch_with("direct", &["codex"], true)
+            .err()
+            .expect("only a private seat");
+        assert_eq!(
+            refusal.reason,
+            crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON,
+            "{refusal}"
+        );
         assert!(!refusal.seat_unavailable);
     };
     check_refused();

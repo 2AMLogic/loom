@@ -882,6 +882,32 @@ fn a_broker_unavailable_release_ends_the_row_and_holds_nothing() {
     );
 }
 
+/// #16710: a private seat's refusal of a protected merge ends the row and
+/// holds nothing, so a worker with a host checkout may take the item at once.
+#[test]
+fn a_host_checkout_required_release_ends_the_row_and_holds_nothing() {
+    let mut t = three_hosts(at(100));
+    run_release(&mut t, 50, A, 9, FAST_FAIL_OUTCOME);
+    let streak = t
+        .fast_fails
+        .get(&("acme/w".to_string(), 9))
+        .map(|f| f.count);
+    let id = granted_id(&t.claim(at(9_000), A, "acme/w", 9, "champion_merge"));
+    assert!(t.release_outcome(at(9_050), A, &id, HOST_CHECKOUT_REQUIRED_OUTCOME));
+    assert!(t.row("acme/w", 9).is_none(), "the row ends at once");
+    assert!(
+        t.cooldown(at(9_050), "acme/w", 9, "champion_merge")
+            .is_none(),
+        "no hold armed"
+    );
+    let after = t
+        .fast_fails
+        .get(&("acme/w".to_string(), 9))
+        .map(|f| f.count);
+    assert_eq!(after, streak, "the failure streak is neither counted nor reset");
+    granted_id(&t.claim(at(9_051), B, "acme/w", 9, "champion_merge"));
+}
+
 /// #16588: a placement miss never climbs the no-progress ladder, and it is not
 /// progress either — an item's fast-fail streak is neither counted nor reset,
 /// so the next failure that *is* the item's is still the third.

@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v4`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v5`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -14,7 +14,7 @@ use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector,
 use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v4";
+pub const MERGE_REASON_SET: &str = "champion_merge_v5";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -34,7 +34,9 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 /// `broker_unavailable`: the step's execution context could not resolve or
 /// probe the status broker the target requires — a session-placement miss.
 /// v4 adds `sequenced_hold` for a sequencing guard that identified its predecessor.
-pub const MERGE_REASONS: [&str; 24] = [
+/// v5 (#16710) adds `host_checkout_required`: a protected merge met in a
+/// private seat, which cannot register its revert watch.
+pub const MERGE_REASONS: [&str; 25] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -57,6 +59,7 @@ pub const MERGE_REASONS: [&str; 24] = [
     "guard_refused",
     "broker_unavailable",
     "sequenced_hold",
+    "host_checkout_required",
     "unspecified",
     "skipped",
 ];
@@ -64,7 +67,7 @@ pub const MERGE_REASONS: [&str; 24] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 9] = [
+pub const STOP_REASONS: [&str; 10] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -74,6 +77,7 @@ pub const STOP_REASONS: [&str; 9] = [
     "guard_refused",
     "broker_unavailable",
     "sequenced_hold",
+    "host_checkout_required",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].

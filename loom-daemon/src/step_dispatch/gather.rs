@@ -956,6 +956,32 @@ pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -
     turned
 }
 
+/// #16710: a Champion merge step on a protected merge needs a host checkout
+/// ([`Item::host_checkout`]) while the PR's live head is the head its waiting
+/// assessment named. At a moved or unknown head the assessment says nothing
+/// about the diff, so any seat may take the step: a private one that meets a
+/// protected merge refuses by name and leaves the assessment for the next
+/// draw. Pure.
+pub fn protected_merges_at_head(
+    items: &mut [Item],
+    markers: &HashMap<u32, PullMarkers>,
+    heads: &HashMap<u32, String>,
+) {
+    for item in items.iter_mut() {
+        item.host_checkout = item
+            .step()
+            .is_some_and(|step| StepRole::from(step) == StepRole::ChampionMerge)
+            && item.pr.is_some_and(|pr| {
+                let waiting = markers
+                    .get(&pr)
+                    .and_then(|m| m.protected_waiting_head.as_deref());
+                waiting
+                    .zip(heads.get(&pr))
+                    .is_some_and(|(at, live)| crate::verdict_gate::same_sha(live, at))
+            });
+    }
+}
+
 /// Only positive evidence that the hold still stands can suppress a draw.
 /// A hold whose release condition is unobserved remains on the captain's timer.
 #[derive(Default)]
@@ -1220,6 +1246,7 @@ fn pull_markers(
                         hold_thread: last.hold_thread,
                         doctor_cycle_capped: last.doctor_cycle_capped,
                         explicit_cycle_cap: last.explicit_cycle_cap,
+                        protected_waiting_head: last.protected_waiting_head,
                         hold_thread_stale: true,
                         ..PullMarkers::default()
                     },
@@ -1642,6 +1669,7 @@ pub fn list(
              head moved off the approved one"
         );
     }
+    protected_merges_at_head(&mut items, &markers, &heads);
     // #12317: on a worklist repo the snapshot's check summary answers; a
     // head with none is read once (conditionally) and counted.
     let verdicts = summaries

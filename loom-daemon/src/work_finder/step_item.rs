@@ -342,6 +342,12 @@ pub struct PullMarkers {
     /// Champion only while the live head is still that head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_bound_head: Option<String>,
+    /// The head a waiting protected assessment named
+    /// (`champion_hold::ProtectedHold::Waiting`): a protected merge, whose
+    /// Champion step needs a host checkout while the live head is still
+    /// that head (#16710, [`Item::host_checkout`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_waiting_head: Option<String>,
     /// The standing ratification hold's Doctor handoff is still pending
     /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
     /// retries it, and no PR input records whether the retry can succeed.
@@ -502,6 +508,11 @@ pub struct Item {
     /// head against the PR's live head (`step_dispatch::gather`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    /// #16710: set on a Champion merge step whose PR is a protected merge at
+    /// its live head (`step_dispatch::gather::protected_merges_at_head`): the
+    /// spawn places it on a host checkout, which can register the revert watch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_checkout: bool,
     /// #17447: set on a Doctor step the cap alone would have refused, drawn
     /// under an operator's one-cycle grant at the PR's current head; the
     /// spawn consumes the grant before the session launches and carries its
@@ -997,6 +1008,7 @@ fn classify_item(
                     && has(&pr_labels, APPROVED)
             })
             .and_then(|p| p.markers.second_review.clone()),
+        host_checkout: false,
         // #17447: the grant rides only on the Doctor step the cap would
         // have refused, so an uncapped PR's ordinary Doctor step never
         // consumes a grant that happens to stand on it.
@@ -1533,6 +1545,10 @@ impl PullMarkers {
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
             protected_bound_head: match &protected {
                 ProtectedHold::Bound(head) => head.clone(),
+                _ => None,
+            },
+            protected_waiting_head: match &protected {
+                ProtectedHold::Waiting(head) => Some(head.clone()),
                 _ => None,
             },
             retry_ratification: champion_hold::ratification_handoff_pending(bodies),

@@ -149,6 +149,7 @@ fn progress_and_environment_releases_store_nothing() {
         RATE_LIMITED_OUTCOME,
         SANDBOX_UNAVAILABLE_OUTCOME,
         BROKER_UNAVAILABLE_OUTCOME,
+        HOST_CHECKOUT_REQUIRED_OUTCOME,
         crate::session_exec::refusal::SEAT_BUSY_REASON,
     ] {
         let mut t = table(100);

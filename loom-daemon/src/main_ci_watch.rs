@@ -19,6 +19,9 @@
 //!   `(repository, PR, head)` under `.loom/state/main-ci-watch/pr-<N>.json`
 //!   ([`record::Store`]) in the daemon's reconciled checkout. The CLI requires
 //!   the daemon's acknowledgement of that exact registration.
+//!   A private-clone session cannot reach the daemon: it refuses with a typed
+//!   reason and the dispatcher places that merge on a host checkout
+//!   ([`placement`]).
 //! - **The tick** ([`tick::run_pass`]) rides the claim-reconciliation pass
 //!   that already visits every registered root. For each open watch it does
 //!   one step and persists the result before doing anything that could be
@@ -56,6 +59,7 @@ use std::path::Path;
 
 mod evidence;
 pub mod forge;
+pub mod placement;
 pub mod record;
 pub(crate) mod registration;
 pub mod revert;

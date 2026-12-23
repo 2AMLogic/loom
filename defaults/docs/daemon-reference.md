@@ -3102,6 +3102,16 @@ automatically when the commit it landed as fails a *required* check.
   persisted the watch in the matching reconciled workspace. An unreachable
   daemon or ambiguous workspace keeps the merge on hold. A retry for the same
   head returns the existing registration.
+- A private-clone seat has no daemon socket, so it merges ordinary PRs and
+  never a protected one. There `register` exits 3 and prints
+  `LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`.
+  While the PR's `champion:protected-merge state=waiting` marker names its live
+  head, the dispatcher bars private seats from that PR's Champion merge step,
+  so it runs on a host checkout. A worker with no such runtime refuses the
+  step `host_checkout_required` and another worker may take it. Where every
+  Champion runtime is a private seat, protected PRs stay held. The daemon
+  binds its socket owner-only (`0600`) because `register` refuses one that a
+  group can write.
 - The claim-reconciliation tick steps every open watch. It ties the merge to
   the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
   merge-queue group commit) only when the PR merged at exactly the registered
@@ -3129,7 +3139,11 @@ automatically when the commit it landed as fails a *required* check.
   decides `forge grant-widening` on the revert itself (a widening is left for a
   human, `revert_widens_grant`; unreadable evidence waits) and re-reads the PR:
   a `loom:frozen` or `loom:operator*` label, or labels it cannot read, keep the
-  watch pending, and a changed head or destination stops it. In a merge-queue repository
+  watch pending, and a changed head or destination stops it. GitHub's merge
+  call pins the head but not the base, so a retarget between that last read and
+  the merge is still possible. This window is accepted (operator ruling,
+  2026-12-23): the completion receipt below detects it, and the watch ends
+  `unresolved` for a human. In a merge-queue repository
   the PR is offered to review (`loom:review-requested`) instead, because the
   queue's own authorization check requires a Judge. A conflicting or refused
   revert is never forced. The completion receipt must identify the expected

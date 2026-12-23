@@ -15,10 +15,10 @@
 //! |---|---|
 //! | `verdict`, reason `closed` (landed), on an issue | [`Effect::Landed`]: reclassify; never a Builder step again |
 //! | any other `verdict` | [`Effect::Advance`]: the next step comes from the labels |
-//! | `noop`, reason `ci_pending` or `broker_unavailable` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
+//! | `noop`, reason `ci_pending`, `broker_unavailable` or `host_checkout_required` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
-//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
+//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` or `host_checkout_required` (a Champion merge step's spawn refused for want of a host-checkout session, #16588, #16710) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
 //! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit; the pair then cools down until the refused key is selectable again, for its relaunch ([`super::rate_limit_retry`], #16601) |
@@ -249,8 +249,10 @@ pub const MEMORY_CEILING: &str = "memory_ceiling";
 /// hold); this is the backstop for a pending read the hold missed or that
 /// started after it. `broker_unavailable` (#16588) is a Champion merge step
 /// whose session could not reach the status broker its target requires: the
-/// step's placement was wrong, not the item.
-pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
+/// step's placement was wrong, not the item. `host_checkout_required`
+/// (#16710) is the same miss for a protected merge's revert watch.
+pub const EXTERNAL_WAIT_NOOPS: [&str; 3] =
+    ["ci_pending", BROKER_UNAVAILABLE, HOST_CHECKOUT_REQUIRED];
 
 /// The reason of a Champion merge step whose execution context could not
 /// resolve or probe the status broker its target requires (#16588): the
@@ -259,6 +261,16 @@ pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
 /// for it and the repeat cap does not count it.
 pub const BROKER_UNAVAILABLE: &str =
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+
+/// The reason of a Champion merge step that met a protected merge in a
+/// private seat, which cannot register the revert watch (#16710), or that no
+/// host-checkout runtime could take. Handled exactly as [`BROKER_UNAVAILABLE`].
+pub const HOST_CHECKOUT_REQUIRED: &str =
+    crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON;
+
+/// The typed placement misses a Champion stop names with `reason=`: the
+/// session was wrong for the step, so the item is charged nothing.
+pub const PLACEMENT_MISSES: [&str; 2] = [BROKER_UNAVAILABLE, HOST_CHECKOUT_REQUIRED];
 
 /// Base of a PR step's fast-fail window, doubled per consecutive fast
 /// failure (the #4485 ladder's default base).
@@ -969,9 +981,12 @@ pub(crate) fn parse_champion_reply(
     if step.acts_on_pr() && outcome.reason == "held" {
         outcome.evaluated_head = status.head;
     }
-    // #16588: preserve the typed placement miss for the ledger and captain.
-    if is_no_write_stop(&outcome) && status.reason.as_deref() == Some(BROKER_UNAVAILABLE) {
-        outcome = StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    // #16588, #16710: preserve a typed placement miss for the ledger and captain.
+    if is_no_write_stop(&outcome) {
+        let named = status.reason.as_deref();
+        if let Some(miss) = PLACEMENT_MISSES.into_iter().find(|m| named == Some(m)) {
+            outcome = StepOutcome::new(OutcomeClass::Noop, miss);
+        }
     }
     Some((outcome, status.reason))
 }
@@ -1090,10 +1105,13 @@ fn is_no_write_refusal(line: &StepOutcome) -> bool {
 
 /// Whether `line` is a Champion stop that, by contract, wrote nothing and is
 /// neither a failure nor a verdict: `requeued` or `skipped` (#12715), or the
-/// typed broker-unavailable stop they name with `reason=` (#16588).
+/// typed placement miss they name with `reason=` (#16588, #16710).
 fn is_no_write_stop(line: &StepOutcome) -> bool {
     line.class == OutcomeClass::Noop
-        && matches!(line.reason.as_str(), "requeued" | "skipped" | BROKER_UNAVAILABLE)
+        && matches!(
+            line.reason.as_str(),
+            "requeued" | "skipped" | BROKER_UNAVAILABLE | HOST_CHECKOUT_REQUIRED
+        )
 }
 
 /// What the engine does with an `(item, step)` after its step ended.
@@ -1191,7 +1209,8 @@ pub fn effect_of(
             // #16588: a Champion merge step refused at spawn because no
             // host-checkout session could take it — the same short wait, so
             // the PR is asked once per cooldown and placed elsewhere.
-            BROKER_UNAVAILABLE => Effect::Cooldown(cfg.refusal_cooldown),
+            // #16710: likewise a protected merge that needs a host checkout.
+            BROKER_UNAVAILABLE | HOST_CHECKOUT_REQUIRED => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
             PROVIDER_EXHAUSTED | RATE_LIMITED => Effect::Uncharged,
             _ => Effect::Reclassify,
