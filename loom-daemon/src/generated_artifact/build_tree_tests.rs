@@ -338,12 +338,11 @@ fn the_repository_owning_a_directory_is_named_or_admitted_unknown() {
     );
 
     // A gitfile that points nowhere: Git cannot say, and neither can the reaper.
+    // Its sentence after `fatal:` differs between Git versions, so the
+    // assertions here stop before it.
     write(&vendor.join(".git"), b"gitdir: /nonexistent/gitdir\n");
     let why = repository_owning(&wt, "vendor/target").unwrap_err();
-    assert!(
-        why.starts_with("git cannot say which repository owns vendor: fatal: not a git repository"),
-        "{why}"
-    );
+    assert!(why.starts_with("git cannot say which repository owns vendor: fatal:"), "{why}");
     fs::remove_file(vendor.join(".git")).unwrap();
 
     // Git failing on the worktree's index is not an answer either.
@@ -363,9 +362,7 @@ fn the_repository_owning_a_directory_is_named_or_admitted_unknown() {
     fs::create_dir_all(&plain).unwrap();
     let why = repository_owning(&plain, "target").unwrap_err();
     assert!(
-        why.starts_with(
-            "git cannot say which repository owns the worktree: fatal: not a git repository"
-        ),
+        why.starts_with("git cannot say which repository owns the worktree: fatal:"),
         "{why}"
     );
 }

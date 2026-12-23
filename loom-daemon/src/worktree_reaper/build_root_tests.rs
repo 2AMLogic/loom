@@ -382,6 +382,8 @@ fn an_ordinary_clones_build_folder_survives_with_its_edited_file() {
 #[serial]
 fn a_build_folder_whose_owner_cannot_be_determined_is_kept() {
     // A gitfile that points nowhere: Git cannot say who owns the checkout.
+    // Its sentence after `fatal:` differs between Git versions, so the
+    // assertion stops before it.
     let tmp = tempfile::tempdir().unwrap();
     let wt = managed_worktree(tmp.path(), "issue-15");
     let (edited, bytes) = build_folder_of_another_repository(&wt, "vendor");
@@ -392,7 +394,7 @@ fn a_build_folder_whose_owner_cannot_be_determined_is_kept() {
     assert!(report.removed.is_empty(), "{report:?}");
     assert!(
         reasons(&report)["vendor/target"].contains(
-            "cannot determine which repository owns it (git cannot say which repository owns vendor: fatal: not a git repository"
+            "cannot determine which repository owns it (git cannot say which repository owns vendor: fatal:"
         ),
         "{report:?}"
     );
