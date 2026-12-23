@@ -19,6 +19,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17712**: fix(merge-queue): do not route a stale removal over a newer approval
+- **PR #17711**: fix(step-dispatch): tell two hold releases at the same head apart
+- **PR #17710**: fix(champion): use the dispatching host's standing authorizations in Codex seats
+- **PR #17703**: fix(reaper): keep a build folder that another repository owns
+- **Issue #17303** (closed): guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
+- **Issue #17038** (closed): guard-destructive-generic.sh: a pushd inside a subshell group stays on the tracked directory stack past its `)`, so a later popd restores the wrong directory (pushd /tmp/x; ( cd /tmp/x; pushd /tmp/x ); popd; echo hi > f allows from the main checkout) (worktree confinement)
+- **Issue #17709** (closed): A late merge-queue removal revokes a newer approval of the fixed head
+- **Issue #17697** (closed): A second operator release at the same head is refused until the captain's hold timer ends
+- **Issue #17695** (closed): Champion on a Codex seat ignores fleet standing authorizations: PRs merge under replaced classes and held PRs are re-run
+- **Issue #17688** (closed): Worktree reaper can delete tracked files in a submodule's build folder: it asks the outer repository
+- **Issue #16339** (closed): ci: verify the rust/backend path-group split live (defaults-only PR skips lint, macOS and OTLP)
 - **PR #17704**: feat(step-dispatch): name the gate behind every cooling_down row
 - **PR #17702**: fix(ratification): give a review with no verdict its own outcome
 - **PR #17698**: fix(telemetry): name why a Judge step or runtime run failed
