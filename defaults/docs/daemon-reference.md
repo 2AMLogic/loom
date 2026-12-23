@@ -10035,7 +10035,8 @@ unaffected (it is already gated on the issue being closed).
 **Nested Git repositories (#17654).** A `target/`, `node_modules/`, `.venv/` or
 other fixed-name directory that holds a Git repository of its own is kept
 whole: an entry named `.git` (a checkout or a linked worktree) or a directory
-with both `HEAD` and `objects` (a bare repository), at any depth. The
+with `HEAD` and either `objects` or `commondir`, at any depth. A bare
+repository with an external common directory can still hold private refs. The
 worktree's index tracks nothing under such a repository, so no other gate sees
 it, and its uncommitted edits and unpublished commits may exist nowhere else.
 The kept line names it (`holds a nested Git repository at <path>`); a walk that
@@ -10052,8 +10053,11 @@ For example, on a case-insensitive volume, the reaper recognizes
 stored as `Target`. A gitfile stored as `.GiT` counts wherever the volume
 resolves Git's lookup of `.git`.
 The reaper repeats the repository scan just before removing a fixed-name
-directory or reporting its removal in a dry run. Independently discovered
-Cargo targets outside those directories use the build-tree proof (#17652).
+directory or reporting its removal in a dry run. After the process probes,
+it checks that the path still names the directory it scanned. A changed
+directory or a failed identity check keeps the candidate. Independently
+discovered Cargo targets outside those directories use the build-tree proof
+(#17652).
 
 #### Pressure-triggered deep clean (#5919)
 

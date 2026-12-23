@@ -855,6 +855,84 @@ fn replacing_a_fixed_directory_during_discovery_keeps_its_new_cargo_child() {
     }
 }
 
+/// Git can keep its object store outside a bare repository while its
+/// worktree-private refs still live in the directory being reclaimed.
+#[test]
+#[serial]
+fn reclaim_keeps_a_bare_repository_with_an_external_common_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-50");
+    let common = tmp.path().join("common.git");
+    git(tmp.path(), &["init", "--bare", "-q", common.to_str().unwrap()]);
+    let bare = wt.join("target/build.git");
+    fs::create_dir_all(&bare).unwrap();
+    fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(bare.join("commondir"), common.to_str().unwrap()).unwrap();
+    assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
+    let tree = git(&bare, &["mktree"]);
+    let rev = git(&bare, &["commit-tree", &tree, "-m", "private commit"]);
+    let private_ref = "refs/worktree/only-here";
+    git(&bare, &["update-ref", private_ref, &rev]);
+    assert!(bare.join(private_ref).is_file());
+    assert!(git(&common, &["for-each-ref"]).is_empty());
+    fill(&wt.join("coverage"), 1024);
+
+    for dry_run in [true, false] {
+        let report = reclaim_kept(
+            tmp.path(),
+            &issue_class(&open_issue),
+            dry_run,
+            Duration::ZERO,
+            &free_probes(),
+            &never_stop,
+        );
+        assert_eq!(report.reclaimed, vec![(50, vec!["coverage".into()])], "{report:?}");
+        assert!(kept_reason(&report, "target").contains("target/build.git"));
+        assert_eq!(git(&bare, &["rev-parse", "--verify", private_ref]), rev);
+        assert_eq!(wt.join("coverage").exists(), dry_run);
+    }
+}
+
+#[test]
+#[serial]
+fn reclaim_keeps_a_fixed_directory_replaced_or_lost_during_the_probes() {
+    for dry_run in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = worktree(tmp.path(), "issue-51");
+        for name in ["target", ".venv", "coverage"] {
+            fill(&wt.join(name), 1024);
+        }
+        let replacement = tmp.path().join("replacement");
+        let rev = plant(Nested::Checkout, &replacement.join("source"), tmp.path());
+        let probes = ArtifactProbes {
+            open_handles: &|path| {
+                if path == wt.join("target") {
+                    fs::rename(path, tmp.path().join("previous-target")).unwrap();
+                    fs::rename(&replacement, path).unwrap();
+                } else if path == wt.join(".venv") {
+                    fs::rename(path, tmp.path().join("previous-venv")).unwrap();
+                }
+                Some(false)
+            },
+            ..free_probes()
+        };
+        let report = reclaim_kept(
+            tmp.path(),
+            &issue_class(&open_issue),
+            dry_run,
+            Duration::ZERO,
+            &probes,
+            &never_stop,
+        );
+        assert_eq!(report.reclaimed, vec![(51, vec!["coverage".into()])], "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(kept_reason(&report, "target").contains("changed"));
+        assert!(kept_reason(&report, ".venv").contains("identity"));
+        assert_work_survives(Nested::Checkout, &wt.join("target/source"), &rev, "replacement");
+        assert_eq!(wt.join("coverage").exists(), dry_run);
+    }
+}
+
 /// Phase two must also handle a stale discovery result. Only the parent
 /// may reclaim its child, and an unreadable path cannot establish independence.
 #[test]
@@ -1157,6 +1235,7 @@ fn git_flavoured_names_that_are_not_a_repository_do_not_keep_a_target() {
     fs::write(target.join("debug/.gitattributes"), "* -diff\n").unwrap();
     fs::create_dir_all(target.join("debug/.github/workflows")).unwrap();
     fs::create_dir_all(target.join("debug/build/a-1/out/objects")).unwrap();
+    fs::write(target.join("debug/commondir"), "../shared").unwrap();
     fs::create_dir_all(target.join("debug/build/b-1/out")).unwrap();
     fs::write(target.join("debug/build/b-1/out/HEAD"), "ref: refs/heads/main\n").unwrap();
     let outside = tmp.path().join("outside");

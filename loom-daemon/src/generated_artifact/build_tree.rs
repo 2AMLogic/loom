@@ -315,8 +315,8 @@ fn resolve_name(dir: &Path, name: &str) -> io::Result<Option<fs::FileType>> {
 /// - a `.git` in a directory: a directory (an ordinary checkout), a file (a
 ///   linked worktree or submodule checkout, whose uncommitted edits sit
 ///   beside it), or anything else by that name;
-/// - a directory holding both `HEAD` and `objects`: a bare repository, or the
-///   Git directory of a checkout that lives somewhere else.
+/// - a directory holding `HEAD` with either `objects` or `commondir`: a
+///   Git directory can keep its objects elsewhere and still hold private refs.
 ///
 /// `Ok(Some(_))` names the first one met, as its worktree-relative directory
 /// and its form; `Ok(None)` means every directory was listed and none holds
@@ -382,8 +382,12 @@ fn nested_repository_with(
             };
             return Ok(Some(format!("{rel} (`.git` {form})")));
         }
-        if resolved("HEAD")?.is_some() && resolved("objects")?.is_some() {
-            return Ok(Some(format!("{rel} (bare: `HEAD` and `objects`)")));
+        if resolved("HEAD")?.is_some() {
+            for marker in ["objects", "commondir"] {
+                if resolved(marker)?.is_some() {
+                    return Ok(Some(format!("{rel} (bare: `HEAD` and `{marker}`)")));
+                }
+            }
         }
         stack.extend(subdirs);
     }
