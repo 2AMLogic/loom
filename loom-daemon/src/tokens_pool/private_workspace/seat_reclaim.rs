@@ -87,6 +87,20 @@
 //! walk the reaper's tick started delivers those too instead of dropping
 //! them.
 //!
+//! # The routine walk's cadence (#17497)
+//!
+//! A walk is disk-heavy: the verb runs Git's status over every linked
+//! checkout of every clone in a seat volume, seat after seat — 351–1,178 s
+//! per walk on a 14-seat crew host, 38% of the day with the disk busy at the
+//! 30-minute pass cooldown. That was most of what remained of the #17497
+//! saturation once the seat volume sampler slowed to its own cadence.
+//! The reaper's tick therefore waits for
+//! [`crate::scratch_reclaim::resolve_seat_walk_interval_secs`] (6 h by
+//! default, `scratchReclaim.seatWalkIntervalSecs`) where the eager pass
+//! keeps the 30-minute `minIntervalSecs`: a disk below the free-space floor
+//! is still walked within the half hour. Both start at most one walk per
+//! host, and a walk either path started resets both clocks.
+//!
 //! # A pass that cannot run is visible (#15968)
 //!
 //! The completion line names every skipped seat's **class**
@@ -2609,7 +2623,16 @@ fn schedule_with(
     };
     let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
     let enabled = crate::scratch_reclaim::resolve_enabled(&config);
-    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&config);
+    // A walk is disk-heavy (Git's status over every checkout of every seat),
+    // so the reaper's routine tick waits for the seat-walk interval, never
+    // shorter than the pass cooldown (#17497). A disk below the free-space
+    // floor keeps the pass cooldown: pressure does not wait six hours.
+    let min_interval_secs = match trigger {
+        SeatWalkTrigger::EagerPass => crate::scratch_reclaim::resolve_min_interval_secs(&config),
+        SeatWalkTrigger::ReaperTick => {
+            crate::scratch_reclaim::resolve_seat_walk_interval_secs(&config)
+        }
+    };
     let id = {
         let mut state = walk_state_slot()
             .lock()
@@ -2668,10 +2691,14 @@ pub fn schedule_from_tick(workspace: &Path) -> SeatScheduling {
 /// below the free-space floor, so with space free the seat volumes were
 /// never looked at and the disk was already in trouble by the first walk.
 /// This runs the same walk on the reaper's own cadence, above the floor or
-/// below it, under the same enable gate, cooldown and single-flight guard —
-/// so still at most one walk per host per cooldown from both paths
-/// together. It needs the runtime context the reaper's `spawn_blocking`
-/// pass runs in; outside one it declines like any other skipped trigger.
+/// below it, under the same enable gate and single-flight guard — so still
+/// at most one walk per host per cooldown from both paths together. The
+/// cooldown it waits for is the seat-walk interval
+/// ([`crate::scratch_reclaim::resolve_seat_walk_interval_secs`], 6 h by
+/// default), not the eager pass's 30 minutes: this routine walk was what
+/// kept a crew host's disk busy 38% of the day (#17497). It needs the
+/// runtime context the reaper's `spawn_blocking` pass runs in; outside one
+/// it declines like any other skipped trigger.
 pub fn schedule_from_reaper(workspace: &Path) -> SeatScheduling {
     schedule_with(
         workspace,
@@ -7016,6 +7043,115 @@ mod tests {
         assert!(!walk_in_flight_for_test());
     }
 
+    /// #17497: the reaper's routine tick waits for the seat-walk interval
+    /// where the eager pass keeps the 30-minute cooldown, so a host's disks
+    /// are not walked most of the day while a disk under pressure still gets
+    /// a walk within the half hour. A walk either path starts resets both
+    /// clocks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_periodic_walk_waits_for_its_interval_and_pressure_keeps_the_cooldown() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        // Two hours: far from the 30-minute pass cooldown, short enough to
+        // keep the test's clock readable.
+        std::env::set_var(crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV, "7200");
+        let t0 = Utc::now();
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&walks);
+        let body: WalkBody = Arc::new(move |_: PathBuf| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stale_image_walk()
+        });
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+        let settled = |done: usize| {
+            soon(|| {
+                walks.load(std::sync::atomic::Ordering::SeqCst) == done
+                    && !walk_in_flight_for_test()
+            })
+        };
+        let declined = |secs: i64, scheduling: &SeatScheduling| {
+            assert!(
+                matches!(
+                    scheduling,
+                    SeatScheduling::Skipped(reason) if reason.contains("cooldown 7200s")
+                ),
+                "{secs}s: {scheduling:?}"
+            );
+        };
+
+        assert_eq!(
+            schedule_with(tmp.path(), t0, SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+            SeatScheduling::Pending,
+            "the reaper's tick starts the first walk"
+        );
+        assert!(settled(1));
+
+        // Half an hour later — the former cadence — the routine walk is
+        // held for its own interval, with the interval named.
+        for secs in [1_800, 7_199] {
+            let scheduling =
+                schedule_with(tmp.path(), at(secs), SeatWalkTrigger::ReaperTick, Arc::clone(&body));
+            declined(secs, &scheduling);
+        }
+        assert_eq!(walks.load(std::sync::atomic::Ordering::SeqCst), 1, "no walk started");
+
+        // A disk under pressure does not wait: the eager pass keeps the
+        // 30-minute cooldown.
+        assert_eq!(
+            schedule_with(tmp.path(), at(1_800), SeatWalkTrigger::EagerPass, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
+        assert!(settled(2));
+
+        // That walk reset the periodic clock too: one interval after it, no
+        // sooner.
+        declined(
+            8_999,
+            &schedule_with(tmp.path(), at(8_999), SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+        );
+        assert_eq!(
+            schedule_with(tmp.path(), at(9_000), SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
+        assert!(settled(3));
+        std::env::remove_var(crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV);
+    }
+
+    /// #17497: at the defaults a walk half an hour old is due for the eager
+    /// pass and not for the reaper's tick; one six hours old is due for both.
+    #[test]
+    #[serial_test::serial]
+    fn the_default_cadence_gives_the_reaper_tick_six_hours_and_the_eager_pass_thirty_minutes() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV,
+            crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+        ]);
+        let config = crate::scratch_reclaim::ScratchReclaimConfig::default();
+        let now = Utc::now();
+        for (ago, eager, periodic) in [
+            (1_800, true, false),
+            (21_599, true, false),
+            (21_600, true, true),
+        ] {
+            let last = Some(now - chrono::Duration::seconds(ago));
+            let starts = |secs: u64| {
+                matches!(walk_decision(true, false, last, now, secs), WalkDecision::Start)
+            };
+            assert_eq!(
+                starts(crate::scratch_reclaim::resolve_min_interval_secs(&config)),
+                eager,
+                "eager pass, last walk {ago}s ago"
+            );
+            assert_eq!(
+                starts(crate::scratch_reclaim::resolve_seat_walk_interval_secs(&config)),
+                periodic,
+                "reaper tick, last walk {ago}s ago"
+            );
+        }
+    }
+
     // ===================================================================
     // Idle clone working-tree eviction (#16005)
     // ===================================================================
@@ -8702,8 +8838,13 @@ mod tests {
         crate::eager_reclaim::record_seat_verdict(&root_a, &walk(Vec::new()));
         assert_eq!(ledger_of(&root_a).empty_streak, 1, "a streak the reset can be seen against");
         let mut held = HeldWalk::returning(removed_one());
-        // Past the cooldown the previous walk recorded at schedule time.
-        let t1 = t0 + chrono::Duration::seconds(3600);
+        // Past the seat-walk interval the previous reaper walk recorded at
+        // schedule time (#17497: the reaper's tick waits longer than the
+        // eager pass, here six hours).
+        let t1 = t0
+            + chrono::Duration::seconds(
+                i64::try_from(crate::scratch_reclaim::DEFAULT_SEAT_WALK_INTERVAL_SECS).unwrap(),
+            );
         start_held_walk(&reaper_root, t1, SeatWalkTrigger::ReaperTick, &held);
         assert_eq!(
             schedule_with(&root_a, t1, SeatWalkTrigger::EagerPass, held.body()),

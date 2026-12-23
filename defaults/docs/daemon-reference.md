@@ -10684,6 +10684,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
         "cloneMaxAgeHours": 168,
         "cloneRemoveAfterHours": 720,
         "minIntervalSecs": 1800,
+        "seatWalkIntervalSecs": 21600,
         "dryRun": true
       }
     }
@@ -10701,6 +10702,39 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
+| `LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.seatWalkIntervalSecs` | env > config > default; floored at `minIntervalSecs`, capped at `604800` (7 days) | `21600` (6 h) |
+
+**Seat-walk cadence (#17497).** The private-workspace seat walk — the
+in-volume pass below that the eager pass and the scheduled reaper's tick both
+start — is not a cheap walk: for every seat volume on the host it runs Git's
+status over each linked checkout, seat after seat. On a 14-seat crew host a
+walk kept the disk busy for 351–1,178 s, and at `minIntervalSecs` (30 min)
+that was 38% of the day, most of what remained of the #17497
+`disk_io_busy` saturation once the seat volume sampler had slowed. So the two
+triggers wait for different intervals, in seconds:
+
+- the **eager pass** (free space below the floor) waits for `minIntervalSecs`
+  — 30 minutes, unchanged: pressure does not wait;
+- the **reaper's tick** (the routine walk above the floor, #15968) waits for
+  `seatWalkIntervalSecs` — 6 hours by default.
+
+Both share one host-wide clock: at most one walk is in flight, and a walk
+either path started resets both intervals. The seat-walk interval resolves
+**env > config > default**, is never shorter than `minIntervalSecs` (a
+configured or env value below it is raised to it) and never longer than
+604,800 s (7 days; a larger value is held there, so a typo cannot stop the
+routine walk). A zero, negative, fractional or unparseable value falls
+through to the next tier, as the other keys in this block do. It is read at
+each trigger, so a change takes effect at the next reaper tick or eager pass
+— no daemon restart. What the slower routine cadence costs: an eligible
+item waits at most one interval past its floor. That is small against
+scratch's `maxAgeHours` (24 h) and the clone windows (7 d, 30 d), and larger
+against a merged worktree's grace period (10 min by default), which an idle
+seat now settles within hours rather than within the half hour — a job
+admission on that seat still force-reaps a finished PR's worktrees at
+preparation (#14483), and a disk under pressure still gets the eager walk.
+Job admissions keep taking their own bounded maintenance turn
+(`maintenanceWindowSecs`) whatever this interval is.
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its

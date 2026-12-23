@@ -2297,7 +2297,11 @@ time: expect a gap of about `interval × seats` between two points of the same
 `account`, and treat a longer absence as a failed or skipped walk rather than
 a zero.
 
-`loom.host.disk_io_busy` counts the sampler's reads like any other workload's.
+`loom.host.disk_io_busy` counts the sampler's reads like any other workload's,
+and those of the private-workspace seat-reclaim walk, which runs Git's status
+over every linked checkout of every seat volume (351–1,178 s per walk on a
+14-seat host; every `scratchReclaim.seatWalkIntervalSecs`, 6 h by default,
+since #17497).
 Each sample takes the maximum cumulative I/O-milliseconds counter
 (`/proc/diskstats`) across whole disks and the gauge differences those maxima
 over elapsed time, so it is not the busiest disk in the window: with disk A
