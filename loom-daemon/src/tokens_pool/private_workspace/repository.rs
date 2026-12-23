@@ -3460,7 +3460,9 @@ fn fixture_objects_are_connected<'a>(
             return Ok(false);
         }
     }
-    let view = tempfile::tempdir()?;
+    let view = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     std::fs::create_dir(view.path().join("refs"))?;
     for path in files {
         let rel = path.strip_prefix(root)?;
