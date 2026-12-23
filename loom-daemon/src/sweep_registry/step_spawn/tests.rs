@@ -11,7 +11,7 @@ use super::capture::{
     StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::{PrRecovery, ProviderRefusal};
-use super::lease::{claim_args, claim_verdict, ClaimRun};
+use super::lease::{claim_args, claim_verdict, deferred_write_args, pre_claim_args, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
 use crate::observability::ops::capture::capture;
@@ -841,6 +841,32 @@ fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
         "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
          claude --workspace /ws"
     );
+}
+
+/// #17576: a step that starts on the captain's grant with its lease comment
+/// deferred pre-claims with `--lease-deferred` (every check, no write), and
+/// the daemon's writer is the ordinary claim watching the child.
+#[test]
+fn a_deferred_step_pre_claims_without_writing_and_writes_after_the_spawn() {
+    let root = Path::new("/ws");
+    let plain = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), false);
+    assert!(!plain.contains(&"--lease-deferred".to_string()), "{plain:?}");
+    let pre = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), true);
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --lease-deferred"
+    );
+    let write =
+        deferred_write_args(root, 42, StepRole::Judge, "step-judge-42-1", 777, Some("codex"));
+    assert_eq!(
+        write.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --watch-pid 777 --write-deferred"
+    );
+    // Only the three steps the ruling names may defer (#17576).
+    assert!(crate::fleet_dispatch::proto::defers_lease(StepRole::ChampionMerge.as_str()));
+    assert!(!crate::fleet_dispatch::proto::defers_lease(StepRole::Builder.as_str()));
 }
 
 #[test]

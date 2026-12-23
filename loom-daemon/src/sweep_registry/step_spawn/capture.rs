@@ -1104,6 +1104,8 @@ impl SweepRegistry {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }
             self.reap_step_leases(sweep_id, reason);
+            // #17576: a lease comment still deferred is no longer wanted.
+            crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
         }
         let hold_observation = self.step_hold_observations.remove(sweep_id);
         if !self.config.skip_label_flip {
