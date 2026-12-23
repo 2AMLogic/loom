@@ -1160,7 +1160,9 @@ fn reap_pytest_trees(
 /// The root must be found by content ([`discover_own_build_roots`]), have no
 /// files tracked in either the index or HEAD, and be idle by its newest
 /// entry anywhere, not only in the folders that go. A folder holding Git
-/// metadata stays, and so does one below a repository inside the root.
+/// metadata stays, and so does one below a repository inside the root. A root
+/// whose removal could make the checkout look clean stays whole
+/// ([`checkout_stays_dirty_without`]).
 fn reap_build_trees(
     root: &Path,
     worktree: &Path,
@@ -1185,9 +1187,13 @@ fn reap_build_trees(
         {
             continue;
         }
-        let mut freed = None;
         // Listed again after the walk above, which can take a while.
-        for dir in generated_dirs(&path, &stop) {
+        let folders = generated_dirs(&path, &stop);
+        if !checkout_stays_dirty_without(worktree, &rel, &folders) {
+            continue;
+        }
+        let mut freed = None;
+        for dir in folders {
             if budget.stops(outcome) {
                 break;
             }
@@ -1202,6 +1208,36 @@ fn reap_build_trees(
         }
     }
     budget.stops(outcome);
+}
+
+/// Whether a checkout that is dirty now is still dirty once `folders` are gone
+/// from its build root `rel`: Git reports no untracked file in them, or it
+/// also reports one elsewhere in the root.
+///
+/// A checkout Git calls clean goes whole, ignored notes included, so freeing
+/// the only files Git reports would hand it to the merged-worktree reap. This
+/// has to hold for every later pass too, and needs no record to do so: the
+/// pass removes nothing from a build root but its generated folders, so the
+/// file elsewhere is still there. `false` when Git cannot say.
+fn checkout_stays_dirty_without(worktree: &Path, rel: &str, folders: &[PathBuf]) -> bool {
+    let mut inside = Vec::new();
+    let mut elsewhere = vec![format!(":(top,literal){rel}")];
+    for folder in folders {
+        let Some(folder) = folder.strip_prefix(worktree).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        inside.push(format!(":(top,literal){folder}"));
+        elsewhere.push(format!(":(top,literal,exclude){folder}"));
+    }
+    let reported = |pathspecs: &[String]| {
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "--"];
+        args.extend(pathspecs.iter().map(String::as_str));
+        repository::git(worktree, &args).map(|files| !files.is_empty())
+    };
+    // Without a pathspec Git would list the whole checkout.
+    inside.is_empty()
+        || matches!(reported(&inside), Ok(false))
+        || matches!(reported(&elsewhere), Ok(true))
 }
 
 // ============================================================================
@@ -1701,6 +1737,8 @@ fn inspect_entry(
     }
     // Before the merged gates, so a checkout they preserve is freed too. A
     // checkout they remove goes whole, as it did before this step existed.
+    // Whether it is clean is read first: build output counts until it is gone.
+    let status = repository::worktree_status(path);
     reap_build_trees(root, canonical, args.max_age_secs, now, budget, outcome);
     if budget.stops(outcome) {
         // Not evaluated: the caller hands back no surviving set.
@@ -1785,7 +1823,7 @@ fn inspect_entry(
         }
         PrTarget::Number(pr)
     };
-    if !repository::worktree_status(path)?.is_empty() {
+    if !status?.is_empty() {
         preserve(outcome, id, "uncommitted changes in worktree");
         return Ok(false);
     }
@@ -4340,7 +4378,7 @@ mod tests {
                     _ => PrAtHead::NoPr,
                 }
             };
-            let outcome = seat_reclaim(
+            let outcome = pass_with_lookups(
                 &volume.root,
                 &args(0, 3600),
                 &|_, _, _, _| PrAtHead::NoPr,
@@ -4430,7 +4468,7 @@ mod tests {
         assert!(!raw_git(&repo, &["ls-remote", "--refs", "origin"]).contains(&draft));
 
         let reclaim = || {
-            seat_reclaim(
+            pass_with_lookups(
                 &volume.root,
                 &args(0, 3600),
                 &|_, _, _, _| PrAtHead::NoPr,
@@ -4501,7 +4539,7 @@ mod tests {
         let control = detached_review_checkout(&repo, "control", &tip, 100);
 
         let asked: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
-        let outcome = seat_reclaim(
+        let outcome = pass_with_lookups(
             &volume.root,
             &args(0, 3600),
             &|_, _, _, _| PrAtHead::NoPr,
@@ -6666,6 +6704,61 @@ mod tests {
         assert_eq!(outcome.worktrees_removed, 1);
         let recorded: u64 = outcome.removed.iter().filter_map(|item| item.bytes).sum();
         assert_eq!(outcome.bytes, recorded, "nothing is counted twice");
+    }
+
+    /// Cargo output can be all that Git reports in a checkout. Freeing it would
+    /// make the checkout look clean, to this pass or a later one, and the
+    /// ignored notes beside it would go with the whole worktree. Such a tree
+    /// stays. One with another reported file outside the generated folders is
+    /// freed, and that file keeps the checkout.
+    #[test]
+    fn freeing_a_build_tree_never_makes_a_dirty_checkout_look_clean() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let exclude = volume.repo().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "CACHEDIR.TAG\nreview-notes.md\n").unwrap();
+        let now = Utc::now();
+        let only = volume.worktree("issue-43", true);
+        let beside = volume.worktree("issue-44", true);
+        for checkout in [&only, &beside] {
+            let target = checkout.join("target");
+            build_file(&target.join("CACHEDIR.TAG"), SIG.as_bytes());
+            build_file(&target.join("debug/deps/cache.o"), b"object");
+            build_file(&target.join("review-notes.md"), b"unpublished");
+        }
+        build_file(&beside.join("target/debug/app"), b"binary");
+        for checkout in [&only, &beside] {
+            age_tree(&checkout.join("target"), now - Duration::hours(48));
+        }
+        assert_eq!(
+            raw_git(&only, &["status", "--porcelain", "--untracked-files=all"]),
+            "?? target/debug/deps/cache.o"
+        );
+
+        for turn in 1..=3 {
+            let outcome = pass(
+                &volume.root,
+                &args_with_windows(24 * 3600, 0, 0, 3600),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                now,
+            )
+            .unwrap();
+            for checkout in [&only, &beside] {
+                assert_eq!(
+                    std::fs::read(checkout.join("target/review-notes.md"))
+                        .ok()
+                        .as_deref(),
+                    Some(b"unpublished".as_slice()),
+                    "pass {turn}, {}: {outcome:?}",
+                    checkout.display()
+                );
+            }
+            assert_eq!(outcome.worktrees_removed, 0, "pass {turn}: {outcome:?}");
+            assert_eq!(outcome.build_trees_removed, usize::from(turn == 1), "{outcome:?}");
+            assert!(only.join("target/debug/deps/cache.o").is_file());
+            assert!(!beside.join("target/debug/deps").exists());
+        }
     }
 
     /// #17445: step scratch under `work/` is reclaimed like `cache/`
@@ -10124,7 +10217,7 @@ mod tests {
         set_mtime(&volume.root.join("identity.json"), now - Duration::days(60));
 
         for removed in [1, 0] {
-            let outcome = seat_reclaim(
+            let outcome = pass_with_lookups(
                 &volume.root,
                 &args_with_windows(
                     24 * 3600,
@@ -10236,9 +10329,14 @@ mod tests {
             repository::evict_working_tree(clone, &entries).unwrap();
             set_mtime(record, now - Duration::days(60));
         }
-        let outcome =
-            seat_reclaim(&volume.root, &args(0, 3600), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
-                .unwrap();
+        let outcome = pass_with_lookups(
+            &volume.root,
+            &args(0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
 
         assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
         assert_eq!((outcome.clones_scanned, outcome.clones_removed), (2, 0), "{outcome:?}");

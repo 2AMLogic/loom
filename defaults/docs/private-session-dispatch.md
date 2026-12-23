@@ -440,6 +440,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     Git metadata (`.git`, or `HEAD` with `objects` or `commondir`), or when any directory on the way to it does: the marked
     child, the profile directory or the root itself. The newest mtime anywhere beneath the tree must be past
     the age floor, so one recent note keeps all of it.
+    A tree also stays when its generated folders hold the only files Git
+    reports in it: without them the checkout could look clean, on this pass or
+    a later one, and go whole with the ignored files in it. It is freed when
+    Git ignores those folders, or also reports a file elsewhere in the tree,
+    which the pass leaves in place. Whether a checkout is clean is read before
+    its trees are freed.
     One `reaper.removal` span per tree,
     `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
     untracked `target/` still pins an otherwise clean, merged checkout; an
