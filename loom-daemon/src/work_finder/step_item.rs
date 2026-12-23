@@ -66,6 +66,7 @@
 //! | PR with none of those | Champion triage; a draft passes `draft` |
 //! | issue `loom:epic` | pass `epic` |
 //! | issue whose body carries the `<!-- loom:tracker -->` marker | pass `tracker` |
+//! | Champion's merge-risk hold digest (its title or leading marker, from a trusted author; #17660), whatever its labels | pass `digest` |
 //! | a proposal label (`loom:architect`, `loom:hermit`, `loom:auditor`) without `loom:curated` or `loom:issue` | pass `proposal` |
 //! | issue `loom:issue` + `loom:blocked`, capability-only park, every capability held | Builder (capability lane) |
 //! | the same, a capability not held | pass `capability_missing` |
@@ -221,6 +222,12 @@ pub struct IssueInput {
     /// a living tracker with no finite deliverable, never drawn as work.
     #[serde(default)]
     pub tracker: bool,
+    /// The issue is Champion's merge-risk hold digest, written by a trusted
+    /// author ([`crate::stale_blocked::digest::is_trusted_digest`], #17660):
+    /// an informational issue Champion overwrites every pass, never drawn as
+    /// work, with or without the `loom:blocked` it was created with.
+    #[serde(default)]
+    pub digest: bool,
 }
 
 /// A merged PR that references an issue.
@@ -330,6 +337,11 @@ pub struct PullMarkers {
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
+    /// The head a binding protected assessment named
+    /// (`champion_hold::ProtectedHold::Bound`). It suppresses
+    /// Champion only while the live head is still that head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_bound_head: Option<String>,
     /// The standing ratification hold's Doctor handoff is still pending
     /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
     /// retries it, and no PR input records whether the retry can succeed.
@@ -534,6 +546,7 @@ pub enum ItemState {
     Blocked,
     Epic,
     Tracker,
+    Digest,
     Proposal,
     ReviewRequested,
     ChangesRequested,
@@ -645,6 +658,8 @@ pub enum PassReason {
     CapabilityMissing,
     Epic,
     Tracker,
+    /// Champion's merge-risk hold digest (#17660): informational, not work.
+    Digest,
     Proposal,
     NoStage,
     /// An open draft PR with no stage label (#12499): unfinished, never Judged.
@@ -704,6 +719,7 @@ impl PassReason {
             Self::CapabilityMissing => "capability_missing",
             Self::Epic => "epic",
             Self::Tracker => "tracker",
+            Self::Digest => "digest",
             Self::Proposal => "proposal",
             Self::NoStage => "no_stage",
             Self::Draft => "draft",
@@ -1205,6 +1221,12 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
     if issue.tracker {
         return pass(ItemState::Tracker, PassReason::Tracker);
     }
+    // Ahead of every stage row, the unlabeled one included: a maintainer may
+    // remove the digest's creation-time `loom:blocked`, and the issue is no
+    // more Curator's work without it (#17660).
+    if issue.digest {
+        return pass(ItemState::Digest, PassReason::Digest);
+    }
     // A proposal that is already promoted (`loom:issue`) or curated is item
     // work; Champion's own proposal query skips those too (`champion.md`
     // Priority 3 excludes `loom:issue` / `loom:building`). A proposal carrying
@@ -1489,7 +1511,8 @@ impl PullMarkers {
         // A standing ratification hold takes precedence and is Bound.
         // Its review stamp wakes Champion on new key evidence, and Champion
         // applies the author/session gate before routing to Doctor.
-        let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
+        let protected =
+            standing.map_or(ProtectedHold::Bound(None), |kind| protected_hold(bodies, kind));
         let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
         let reviews = hold_head.as_deref().and_then(|head| {
             champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
@@ -1507,7 +1530,11 @@ impl PullMarkers {
         Self {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
-            retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
+            protected_bound_head: match &protected {
+                ProtectedHold::Bound(head) => head.clone(),
+                _ => None,
+            },
             retry_ratification: champion_hold::ratification_handoff_pending(bodies),
             doctor_cycle_capped,
             explicit_cycle_cap,

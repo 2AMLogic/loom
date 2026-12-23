@@ -66,6 +66,7 @@
 use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
+use crate::api_keys_pool::bad_marks::backoff;
 use crate::api_keys_pool::bad_marks::normalize_model_class;
 use crate::api_keys_pool::classify::{self, Classification};
 use crate::api_keys_pool::fleet::{self, Delivery};
@@ -415,7 +416,9 @@ async fn forward(
     // the end of the stream, is the evidence — so a request the provider took
     // before it refused a later one is ordered before that refusal, and
     // cannot clear its mark.
-    let answered_at = crate::api_keys_pool::bad_marks::epoch_now();
+    // In milliseconds, for the Z.ai backoff (#16600), which must order two
+    // answers inside one second; whole seconds everywhere else.
+    let answered_at_ms = crate::api_keys_pool::bad_marks::epoch_now_millis();
     // Evidence for a later rotation request (#8818): what the upstream said
     // about THIS credential generation, observed here, never reported by the
     // container.
@@ -483,7 +486,7 @@ async fn forward(
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
         if let (Some(classification), Some(model)) = (classification, model) {
-            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at, &model)
+            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at_ms, &model)
                 .await;
         }
         return replied;
@@ -547,7 +550,7 @@ async fn forward(
     // connected, so a harness that exits on this response still has its
     // success weighed.
     if let Some(model) = model {
-        recover_at_proxy(record.clone(), model, answered_at).await;
+        recover_at_proxy(record.clone(), model, answered_at_ms).await;
     }
     streamed
 }
@@ -697,7 +700,10 @@ fn reset_evidence(
 ///
 /// The horizon is [`crate::api_keys_pool::reset::resolve_cooldown`]'s
 /// (#11286): a reset the provider named in `reset_text`, else the account's
-/// configured plan window, else the classification's default.
+/// configured plan window, else the classification's default. A Z.ai key's
+/// plain rate limit takes the key's local backoff instead of that flat
+/// default (#16600, [`backoff::refuse`]): each response is a distinct
+/// refusal, so the ladder climbs while the refusals do.
 ///
 /// Runs the actual pool write on a blocking thread:
 /// [`crate::api_keys_pool::bad_marks::escalate_bad_until_for_class`] takes a filesystem
@@ -708,10 +714,11 @@ async fn bad_mark_at_proxy(
     record: Record,
     classification: Classification,
     reset_text: String,
-    observed_at: u64,
+    observed_at_ms: u64,
     model: &str,
 ) {
     use crate::api_keys_pool::{reset, MarkWrite};
+    let observed_at = observed_at_ms / 1000;
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
@@ -741,20 +748,35 @@ async fn bad_mark_at_proxy(
             return Ok::<Option<MarkWrite>, String>(None);
         };
         record.note_bad_mark(model_class.as_deref(), observed_at);
-        // The deadline is measured from the answer, as the log ingest's is.
-        let written = crate::api_keys_pool::bad_marks::escalate_bad_until_for_class(
+        let (written, resized) = mark_refusal(
             &site.root,
-            &marked_provider,
-            &marked_account,
-            &format!(
-                "{} (classified at the egress proxy; {})",
-                classification.label(),
-                source.label()
-            ),
-            observed_at.saturating_add(cooldown),
-            model_class.as_deref(),
-            observed_at,
+            &ProxyRefusal {
+                provider: &marked_provider,
+                account: &marked_account,
+                model_class: model_class.as_deref(),
+                classification,
+                cooldown,
+                source,
+                observed_at_ms,
+                launch_id: &record.launch_id,
+            },
         )?;
+        // #16600: other classes' refusals a late one moved up a step hold
+        // longer now.
+        for mark in &resized {
+            if let MarkWrite::Written(mark) = mark {
+                fleet::publish_mark(
+                    &site,
+                    &marked_provider,
+                    mark,
+                    classification,
+                    Delivery::Awaited,
+                );
+            }
+        }
+        let Some(written) = written else {
+            return Ok(None);
+        };
         // #16597: the fleet learns of the mark once this host holds it — and
         // only of one actually written: a mark an active one already covered
         // was published when that mark was.
@@ -794,6 +816,110 @@ async fn bad_mark_at_proxy(
     }
 }
 
+/// One refusal the proxy saw, as [`mark_refusal`] writes it.
+#[derive(Clone, Copy)]
+pub(super) struct ProxyRefusal<'a> {
+    pub(super) provider: &'a str,
+    pub(super) account: &'a str,
+    pub(super) model_class: Option<&'a str>,
+    pub(super) classification: Classification,
+    /// The horizon resolved for this response alone, and where it came from.
+    pub(super) cooldown: u64,
+    pub(super) source: crate::api_keys_pool::reset::CooldownSource,
+    /// When the provider answered, Unix milliseconds.
+    pub(super) observed_at_ms: u64,
+    pub(super) launch_id: &'a str,
+}
+
+/// The pool write for one refusal the proxy saw at `observed_at_ms`, with the
+/// horizon [`bad_mark_at_proxy`] resolved for this response alone:
+/// [`backoff::refuse`]'s ladder for a Z.ai key's plain rate limit (#16600),
+/// else the flat [`escalate_bad_until_for_class`] it always was.
+///
+/// Returns the store's answer for this refusal's class — `None` when the
+/// ladder says there is nothing to hold (lapsed, proved over, let go) — and
+/// the holds of other classes it moved up a step. The flat default stands in for the
+/// ladder only when its state cannot be read or written.
+///
+/// [`escalate_bad_until_for_class`]: crate::api_keys_pool::bad_marks::escalate_bad_until_for_class
+pub(super) fn mark_refusal(
+    root: &std::path::Path,
+    refusal: &ProxyRefusal<'_>,
+) -> Result<(Option<crate::api_keys_pool::MarkWrite>, Vec<crate::api_keys_pool::MarkWrite>), String>
+{
+    let ProxyRefusal {
+        provider,
+        account,
+        model_class,
+        classification,
+        cooldown,
+        source,
+        observed_at_ms,
+        launch_id,
+    } = *refusal;
+    let observed_at = observed_at_ms / 1000;
+    let reason = |label: &str| {
+        format!("{} (classified at the egress proxy; {label})", classification.label())
+    };
+    // The deadline is measured from the answer, as the log ingest's is.
+    let flat = || {
+        crate::api_keys_pool::bad_marks::escalate_bad_until_for_class(
+            root,
+            provider,
+            account,
+            &reason(source.label()),
+            observed_at.saturating_add(cooldown),
+            model_class,
+            observed_at,
+        )
+    };
+    if !backoff::applies(provider, classification, source) {
+        return Ok((Some(flat()?), Vec::new()));
+    }
+    let refused = match backoff::refuse(
+        root,
+        account,
+        model_class,
+        observed_at_ms,
+        &reason(backoff::LABEL),
+    ) {
+        Ok(refused) => refused,
+        Err(error) => {
+            log::warn!(
+                "egress-proxy: {provider}/{account} has no usable local backoff state \
+                     ({error}); holding for the default cooldown instead launch={launch_id}"
+            );
+            return Ok((Some(flat()?), Vec::new()));
+        }
+    };
+    let written = match refused.outcome {
+        backoff::Outcome::Held { mark, .. } => Some(mark),
+        backoff::Outcome::Lapsed { cooldown } => {
+            log::info!(
+                "egress-proxy: {provider}/{account} refusal seen at {observed_at} was held for \
+                 {cooldown}s ({}), already lapsed — not marked launch={launch_id}",
+                backoff::LABEL
+            );
+            None
+        }
+        backoff::Outcome::ProvedOver => {
+            log::info!(
+                "egress-proxy: {provider}/{account} admitted a request after this refusal \
+                 ({observed_at}) — not marked launch={launch_id}"
+            );
+            None
+        }
+        backoff::Outcome::Evicted | backoff::Outcome::Uninvolved => {
+            log::info!(
+                "egress-proxy: {provider}/{account} refusal seen at {observed_at} is older than \
+                 the ones its backoff streak counts — not marked launch={launch_id}"
+            );
+            None
+        }
+    };
+    Ok((written, refused.resized))
+}
+
 /// The provider accepted a request on this launch's pool account (#16597):
 /// let this host's matching automatic marks go, and tell the fleet.
 ///
@@ -802,7 +928,12 @@ async fn bad_mark_at_proxy(
 /// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
 /// marks of this account, on this class or account-wide, that were seen
 /// strictly before it. An operator's hold and any newer refusal still stand.
-async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
+/// For a Z.ai key the same admission is an event of its local backoff
+/// (#16600, [`backoff::recover`]): the refusals before it stop counting, the
+/// ones after it take their steps from the first again, and their holds are
+/// rewritten to match — however late the admission is recorded.
+async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
+    let observed_at = observed_at_ms / 1000;
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
     else {
@@ -812,7 +943,17 @@ async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
     let launch_id = record.launch_id.clone();
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        fleet::recovered(&site, &marked, &key, Some(&model), observed_at)
+        // The release first, so it records the scope it let go (#16597)
+        // before the backoff rewrites the holds the admission shortens.
+        let released = fleet::recovered(&site, &marked, &key, Some(&model), observed_at);
+        // #16600: the backoff runs whatever the release did, and a damaged
+        // streak file must not keep the release from running.
+        let recovered = if marked == backoff::PROVIDER {
+            backoff::recover(&site.root, &key, observed_at_ms)
+        } else {
+            Ok(())
+        };
+        released.map(drop).and(recovered)
     })
     .await;
     match outcome {

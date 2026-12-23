@@ -1499,6 +1499,9 @@ fn replay_qualification_refuses_before_launch_for_either_role() {
         ),
         ("judge", "unknown-fixture-mode", None, "unsupported replay mode"),
         ("builder", "qualify-v1", Some("--config"), "unsupported replay worker arguments"),
+        ("builder", "admit-v1", None, "replay admission:"),
+        ("judge", "admit-v1", Some("--dangerously-skip-permissions"), "replay admission:"),
+        ("builder", "admit-v1", Some("--config"), "unsupported replay worker arguments"),
     ] {
         let out = Command::new(&selector)
             .env_clear()

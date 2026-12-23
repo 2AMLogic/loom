@@ -5,7 +5,7 @@ structural guards (`check-*.sh`), installer/uninstaller and their tests,
 release/version helpers, and daemon dev-mode helpers. Scripts shipped *to
 consumer installs* live under `defaults/scripts/` (installed as `.loom/scripts/`),
 not here. Per the shell language policy
-(`defaults/docs/shell-language-policy.md`), new executable logic belongs in a
+(`.loom/docs/shell-language-policy.md`), new executable logic belongs in a
 `loom-daemon` subcommand.
 
 ## Index
@@ -45,7 +45,7 @@ the same set CI's `Structural Checks` job runs.
 
 | Path | Purpose |
 |------|---------|
-| `dev-daemon.sh`, `start-daemon.sh`, `stop-daemon.sh`, `restart-daemon.sh`, `daemon-headless.sh`, `daemon-build.sh` | Daemon dev-mode helpers (detailed below) |
+| `dev-daemon.sh`, `start-daemon.sh`, `stop-daemon.sh`, `daemon-headless.sh`, `daemon-build.sh` | Daemon dev-mode helpers (detailed below) |
 | `worktree.sh` | Worktree helper |
 | `cargo-target-dir.sh` | Cargo target directory resolution |
 | `clean-tmux.sh` | Stale tmux session cleanup |
@@ -109,21 +109,6 @@ Usage:
 ./scripts/stop-daemon.sh
 # or
 pnpm run daemon:stop
-```
-
-### restart-daemon.sh
-Restarts the daemon (stop + wait + start).
-
-Equivalent to:
-```bash
-./scripts/stop-daemon.sh
-sleep 1
-./scripts/start-daemon.sh
-```
-
-Usage:
-```bash
-./scripts/restart-daemon.sh
 ```
 
 ## Integration with pnpm

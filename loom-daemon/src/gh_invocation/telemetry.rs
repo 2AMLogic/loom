@@ -19,7 +19,9 @@
 //! carries what GitHub billed — HTTP status, `304`, request count, billed
 //! resource and credential identity ([`super::billing`], #10343). Since
 //! #10752 it also carries `github.repo` (the repo the ledger booked
-//! it under) and, on a write, `github.number` (the issue/PR it targets).
+//! it under) and, on a write, `github.number` (the issue/PR it targets), and
+//! since #17574 `github.write_class`: whether the call creates content
+//! ([`super::route::WriteClass`]).
 //!
 //! `github.invocation` is `<pid>.<seq>` — the process id and a process-local
 //! counter — so two invocations that start in the same clock tick under the
@@ -48,6 +50,7 @@
 //! (`LOOM_GH_INVOCATION_RECORD_DIR` overrides; `off`/`0` disables). Recording
 //! never fails, blocks on, or retries the invocation itself.
 
+use super::route::WriteClass;
 use super::{GhInvocation, ParentContext};
 use crate::forge_call_stats::sink::append_hourly;
 use crate::proc_exec::{Completion, ExecError};
@@ -95,6 +98,9 @@ pub const SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "github.route",
     "github.command",
     "http.request.method",
+    // #17574: what the call does to GitHub's content (`content_creating`,
+    // `other_write`, `read`), from the same command and route.
+    "github.write_class",
     // #13170: the pushed branch head on a `pr.create` write span of the agent
     // `gh` front. Optional: omitted, never guessed, when unknown.
     "loom.head_sha",
@@ -538,8 +544,11 @@ fn exported(
     billing: &super::billing::Billing,
     span_id: &SpanId,
 ) -> bool {
+    // #17574: a content creation is counted from these spans, so one is
+    // never sampled, whatever its site declared.
     let clean_read = !outcome.is_failure()
         && inv.intent == super::AccessIntent::Read
+        && write_class_of(inv) != WriteClass::ContentCreating
         && matches!(
             billing.class,
             super::billing::BillingClass::Ok | super::billing::BillingClass::NotModified
@@ -547,9 +556,15 @@ fn exported(
     !clean_read || read_sampled(span_id)
 }
 
+/// `github.write_class` of `inv` (#17574), from its argv, declared intent and
+/// inventoried forge operation ([`super::route::write_class`]).
+fn write_class_of(inv: &GhInvocation) -> WriteClass {
+    super::route::write_class(&argv(inv), inv.intent, inv.identity.operation.as_deref())
+}
+
 #[cfg(test)]
 thread_local! {
-    static TEST_READ_SAMPLE_EVERY: std::cell::RefCell<Option<u64>> =
+    static TEST_READ_SAMPLE_EVERY:std::cell::RefCell<Option<u64>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -569,6 +584,9 @@ pub struct InvocationSpan {
     delivery: Delivery,
     /// `loom.head_sha` (#13170); set only by [`Self::with_head_sha`].
     head_sha: Option<String>,
+    /// #17574: a facade caller's own span already counts this call's content
+    /// creation; set only by [`Self::with_creation_counted_by_caller`].
+    creation_counted_by_caller: bool,
 }
 
 impl InvocationSpan {
@@ -602,7 +620,19 @@ impl InvocationSpan {
             invocation,
             delivery: delivery(&inv.parent),
             head_sha: None,
+            creation_counted_by_caller: false,
         }
+    }
+
+    /// Mark the agent `gh` front's span of a call a facade invocation spawned
+    /// (its child carries [`super::BOOKED_ENV`]) (#17574): that caller's span
+    /// is the same GitHub call and already carries `content_creating`, so
+    /// this one records `other_write` and the creation is counted once —
+    /// the same rule by which the front skips its ledger row for such a call.
+    #[must_use]
+    pub fn with_creation_counted_by_caller(mut self, counted: bool) -> Self {
+        self.creation_counted_by_caller = counted;
+        self
     }
 
     /// Record the commit a `pr.create` call published as `loom.head_sha`
@@ -674,6 +704,16 @@ impl InvocationSpan {
         if let Some(command) = super::route::front_command() {
             attributes.insert("github.command".into(), command.to_string());
         }
+        // #17574: what the call does to GitHub's content, counted once per
+        // creation: the front's span of a call its facade caller spawned
+        // defers the creation to the caller's span.
+        let class = match write_class_of(inv) {
+            WriteClass::ContentCreating if self.creation_counted_by_caller => {
+                WriteClass::OtherWrite
+            }
+            class => class,
+        };
+        attributes.insert("github.write_class".into(), class.as_str().to_string());
         // #10752: the repo the call was booked under, and what a write touched.
         if let Some(repo) = &billing.repo {
             attributes.insert("github.repo".into(), repo.clone());

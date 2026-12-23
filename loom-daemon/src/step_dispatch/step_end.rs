@@ -92,15 +92,23 @@ fn resolve_post(
     noted.flatten().or_else(read_now)
 }
 
-/// The session's outcome line in its log, read only in its own dispatch's
-/// section of the append-mode per-item log (#14874): text after the next
-/// dispatch header is a later dispatch's, not this step's. A log that never
+/// The session's outcome line in its own dispatch's log evidence (#14874).
+/// Champion uses the shared terminal-reply reader. A log that never
 /// carried a header is a launch-time refusal's whole text (the headerless
 /// fallback [`seat_dirty_line`] exists for); a log whose headers name only
 /// other dispatches supplies no evidence at all.
-fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
+pub(crate) fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
     let text = String::from_utf8_lossy(&std::fs::read(&step.log_path).ok()?).into_owned();
+    let champion = step.role.role_name() == "champion";
+    if champion {
+        let outcome = outcome_ledger::champion_dispatch_line(&text, &step.sweep_id)
+            .and_then(|line| outcome_ledger::parse_champion_reply(&line, step.role, step.item));
+        if let Some((outcome, _)) = outcome {
+            return Some(outcome);
+        }
+    }
     match outcome_ledger::dispatch_section(&text, &step.sweep_id) {
+        outcome_ledger::DispatchSection::Section(section) if champion => seat_dirty_line(section),
         outcome_ledger::DispatchSection::Section(section) => {
             outcome_ledger::parse_outcome_line(section, step.role, step.item)
                 .or_else(|| seat_dirty_line(section))
@@ -355,33 +363,34 @@ fn refusal_ledger_reason(
 
 /// Record a spawn-time refusal of `(item, role)` in the ledger, so the next
 /// draw skips the pair while it cools down and the `claim_lost` counter
-/// counts (the integrated review's M1).
+/// counts (the integrated review's M1). For a pending worktree relaunch,
+/// return its next wait so the captain can keep the reservation.
 pub fn record_refusal(
     root: &Path,
     registry: &Arc<Mutex<SweepRegistry>>,
     request: &StepSpawnRequest,
     refusal: Option<&StepRefusal>,
     retried_pool: bool,
-) {
-    let Some(reason) = refusal_ledger_reason(refusal, retried_pool) else {
-        return;
-    };
-    let run = StepRun {
-        item: request.item,
-        step: request.role,
-        sweep_id: String::new(),
-        outcome: outcome_ledger::StepOutcome::new(outcome_ledger::OutcomeClass::Refused, reason),
-        ran_for: std::time::Duration::ZERO,
-        failure_class: None,
-        attempt: None,
-        // #16802: no session ran, so no attempt is counted.
-        inputs: None,
-    };
-    let Ok(mut reg) = registry.lock() else {
-        return;
-    };
-    let mut forge = refusal_forge(&reg, root);
-    reg.record_step_outcome(&run, &mut forge);
+) -> Option<u64> {
+    let mut reg = registry.lock().ok()?;
+    if let Some(reason) = refusal_ledger_reason(refusal, retried_pool) {
+        let run = StepRun {
+            item: request.item,
+            step: request.role,
+            sweep_id: String::new(),
+            outcome: outcome_ledger::StepOutcome::new(
+                outcome_ledger::OutcomeClass::Refused,
+                reason,
+            ),
+            ran_for: std::time::Duration::ZERO,
+            failure_class: None,
+            attempt: None,
+            inputs: None,
+        };
+        let mut forge = refusal_forge(&reg, root);
+        reg.record_step_outcome(&run, &mut forge);
+    }
+    reg.relaunch_wait_secs(request.item, request.role)
 }
 
 /// The forge a spawn-time refusal's ledger write goes through (#12621): the
@@ -1380,6 +1389,7 @@ mod tests {
                 runtime: None,
                 pr_recovery: None,
                 hold_observation: None,
+                rate_limit: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

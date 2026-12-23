@@ -134,6 +134,16 @@ assert_doc "$CHAMPION_REF_MD" 'the canonical Repo Skills release' "champion-refe
 assert_not_contains "$(cat "$CHAMPION_MD")" "rjwalters/repo" "champion-pr-merge.md names no previous owner as the proof source (#17470)"
 assert_doc "$CHAMPION_MD" 'tag vX.Y.Z not found upstream' "the doc names the reason a tag the release source lacks gets (#17470)"
 assert_doc "$CHAMPION_MD" 'tag vX.Y.Z lookup unresolved upstream' "the doc names the reason a tag lookup that did not complete gets (#17470)"
+assert_doc "$CHAMPION_MD" '.agents/skills/repo/references/X   <- skills/repo/references/X' "the generated .agents reference directory maps to its .claude twin's source (#17467)"
+assert_doc "$CHAMPION_MD" "operator ruling on #17479" "a byte-identical reference guide keeps the protected review (#17479)"
+# A backticked `.md` path in prose is a link `verify-install.sh check-links` resolves in every
+# fresh Loom install, which ships no Repo Skills file: the mapping must stay fenced.
+if awk '/^[[:space:]]*(```|~~~)/{f=!f;next} !f' "$CHAMPION_MD" \
+    | grep -qE '`\.claude/skills/repo/[A-Za-z0-9_./-]*\.md`'; then
+    fail "a Repo Skills .md path is backticked outside a fence in champion-pr-merge.md"
+else
+    pass "no Repo Skills .md path is backticked outside a fence (#17467)"
+fi
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

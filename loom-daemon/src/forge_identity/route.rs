@@ -778,7 +778,7 @@ pub fn trusted_in_front(decision: RouteDecision, trusted: &dyn Fn(&Path) -> bool
     }
 }
 
-fn is_github(host: Option<&str>) -> bool {
+pub(crate) fn is_github(host: Option<&str>) -> bool {
     host.is_none_or(|h| h.eq_ignore_ascii_case("github.com"))
 }
 

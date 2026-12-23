@@ -25,6 +25,12 @@ const SYMLINK_MODE: &str = "120000";
 const ACCEPT_RAW: &str = "Accept: application/vnd.github.raw";
 
 #[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct MatchingRef {
     #[serde(rename = "ref")]
     name: String,
@@ -284,12 +290,13 @@ impl Source for Gh<'_> {
         Ok(found)
     }
 
-    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let v = self.json(
-            "resync_waiver.release",
-            &format!("repos/{}/releases/tags/{tag}", kind.upstream()),
-        )?;
-        Ok(v["tag_name"].as_str() == Some(tag) && v["draft"].as_bool() == Some(false))
+    /// The forge's 404 means no published release carries the tag. A reader
+    /// the facade cannot take at its word on that 404 sheds the read, which
+    /// is unresolved, as is a reply without the release's fields.
+    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure> {
+        let path = format!("repos/{}/releases/tags/{tag}", kind.upstream());
+        let release: Option<Release> = self.optional_json("resync_waiver.release", &path)?;
+        Ok(release.is_some_and(|r| r.tag_name == tag && !r.draft))
     }
 
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {

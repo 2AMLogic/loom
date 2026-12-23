@@ -121,6 +121,176 @@ fn a_json_wrapped_outcome_line_parses_like_a_bare_one() {
     );
 }
 
+#[test]
+fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let codex_backtick = format!("`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`");
+    let codex_json = format!(
+        r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\nCHAMPION-STEP mode=pr item=7 outcome=held head={head}"}}}}"#
+    );
+    let claude_json = format!(
+        r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
+    );
+    for (name, line) in [
+        ("codex-backtick", codex_backtick.as_str()),
+        ("codex-json", codex_json.as_str()),
+        ("claude-json", claude_json.as_str()),
+    ] {
+        let (parsed, reason) = parse_champion_line(line, StepRole::ChampionMerge, 7).expect(name);
+        assert_eq!(parsed.class, OutcomeClass::Noop, "{name}");
+        assert_eq!(parsed.reason, "held", "{name}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{name}");
+        assert_eq!(reason, None, "{name}");
+    }
+    let with_trailing_json_field = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
+    let (parsed, reason) =
+        parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn champion_reads_the_last_json_reply_and_ignores_tool_output() {
+    let earlier = r#"{"type":"item.completed","item":{"type":"agent_message","text":"CHAMPION-STEP mode=pr item=7 outcome=held"}}"#;
+    let tool = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"CHAMPION-STEP mode=pr item=7 outcome=merged"}}"#;
+    let final_reply =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"This run stopped."}}"#;
+    let output = format!("{earlier}\n{tool}\n{final_reply}\n");
+    assert_eq!(parse_champion_line(&output, StepRole::ChampionMerge, 7), None);
+    assert_eq!(parse_champion_line(tool, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn champion_reply_survives_launcher_trailers_tool_output_and_single_result() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+    let reply =
+        format!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{held}"}}}}"#);
+    let usage = "# LOOM_EGRESS_USAGE launch=x provider=claude account=none request_bytes=1 response_bytes=2 bad_marked=false bad_marked_at=0";
+    let alias = r#"model alias "gemini-x" resolved to "gemini-x-001""#;
+    for trailer in [usage, alias] {
+        let output = format!("{reply}\n{trailer}\n");
+        let (parsed, _) = parse_champion_line(&output, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed.reason, "held", "{trailer}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{trailer}");
+    }
+    // An interrupted plain-text Codex run must not adopt a tool's output.
+    let transcript = format!(
+        "codex\nlooking\nexec\n/bin/bash -lc 'cat log' in /w\n succeeded in 1ms:\n{held}\n"
+    );
+    assert_eq!(parse_champion_line(&transcript, StepRole::ChampionMerge, 7), None);
+    let finished = format!("{transcript}codex\n{held}\ntokens used\n1,234\n");
+    assert!(parse_champion_line(&finished, StepRole::ChampionMerge, 7).is_some());
+    // The single-result Claude JSON mode carries the only copy of the reply.
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.\n\n{held}"}}"#
+    );
+    let (parsed, _) = parse_champion_line(&result, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed.reason, "held");
+    let errored = result.replace(r#""is_error":false"#, r#""is_error":true"#);
+    assert_eq!(parse_champion_line(&errored, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn legacy_codex_transcripts_distinguish_command_json_and_interleaved_token_counts() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let quoted =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":held}});
+    let interrupted = format!("exec\ncat old-log\n succeeded in 1ms:\n{quoted}");
+    let parse = |log: &str| parse_outcome_line(log, StepRole::ChampionMerge, 7);
+    assert_eq!(parse(&interrupted), None);
+    let reply = format!("{interrupted}\ncodex\ntokens used\nChecked.\n{held}\n2,502\n");
+    assert_eq!(parse(&reply), Some(out(OutcomeClass::Noop, "held")));
+    assert_eq!(parse(&format!("{reply}42\n")), None, "a later numeric reply is terminal");
+}
+
+#[test]
+fn compatibility_text_requires_completion_in_the_same_dispatch() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex transport=direct output_format=text";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=unknown category=SUCCESS exit_code=0 model=none";
+    let header = "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n";
+    let later = "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n";
+    for (launch, trailer, expected) in [
+        (start.to_owned(), success.to_owned(), Some(held)),
+        (start.to_owned(), success.replace("exit_code=0", "exit_code=143"), None),
+        (start.to_owned(), String::new(), None),
+        (
+            format!("{start} completion_id=current"),
+            format!("{later}# LOOM_CODEX_TEXT_END current\n"),
+            None,
+        ),
+        (
+            format!("{start} completion_id=current"),
+            format!("# LOOM_CODEX_TEXT_END old\n{success}"),
+            None,
+        ),
+    ] {
+        let text = format!("{header}{launch}\ncodex\n{held}\n{trailer}");
+        assert_eq!(champion_dispatch_line(&text, "current").as_deref(), expected, "{text}");
+    }
+}
+
+#[test]
+fn an_incomplete_codex_stdout_capture_has_no_terminal_reply() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex stdout_capture=current";
+    let previous = format!("# LOOM_CODEX_STDOUT old\n{held}\n# LOOM_CODEX_STDOUT old");
+    for log in [
+        format!("{start}\n{previous}\n"),
+        format!("{start}\n{previous}\n# LOOM_CODEX_STDOUT current\n{held}\n"),
+    ] {
+        assert_eq!(parse_outcome_line(&log, StepRole::ChampionMerge, 7), None);
+    }
+}
+
+#[test]
+fn codex_capture_cannot_borrow_a_repeated_opening_fence_from_a_later_dispatch() {
+    let current = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let later = concat!(
+        "\n==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=later\n",
+        "# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN later\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "\n# LOOM_CODEX_STDOUT_END later\n",
+    );
+    let text = format!("{current}{later}");
+    assert_eq!(champion_dispatch_marker(&text, "current"), None);
+    assert_eq!(
+        champion_dispatch_marker(&text, "later").as_deref(),
+        Some("CHAMPION-STEP mode=pr item=7 outcome=merged")
+    );
+}
+
+#[test]
+fn a_streamed_reply_requires_its_closing_fence_on_the_next_line() {
+    let incomplete = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current capture_lines=1\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let quoted_legacy = incomplete.replace("LOOM_CODEX_STDOUT_BEGIN", "LOOM_CODEX_STDOUT")
+        + "# LOOM_CODEX_STDOUT current\n";
+    assert_eq!(champion_dispatch_marker(&quoted_legacy, "current"), None);
+    let quoted_close = concat!(
+        "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "This earlier run reported:\nCHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "# LOOM_CODEX_STDOUT_END current\n",
+    );
+    assert_eq!(
+        champion_dispatch_marker(&format!("{incomplete}{quoted_close}"), "current"),
+        None
+    );
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]
@@ -829,12 +999,13 @@ fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
     }
 }
 
-/// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],
-/// with no cause. One that extends or equals a ledger window replaces its
-/// cause with none, so the line naming the gate reads the rung off the body
-/// instead of a stale reason (#16798); a shorter one changes nothing.
+/// A window added with no cause ([`StepCooldowns::insert`]) that extends or
+/// equals a ledger window replaces its cause with none, so the gate is never
+/// reported under a stale reason (#16798); a shorter one changes nothing. The
+/// forge ladder's own windows do name their cause (#17408,
+/// `gather::Gathered::cooldowns`).
 #[test]
-fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
+fn a_window_of_unknown_cause_replaces_the_cause_it_extends() {
     let now = t0();
     let mut l = OutcomeLedger::default();
     l.arm(7943, StepRole::ChampionMerge, now + mins(60), CooldownCause::ForgeLadder, now);
@@ -847,6 +1018,78 @@ fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
     r.insert(7943, StepRole::ChampionMerge, now + mins(30));
     assert_eq!(r.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
     assert_eq!(r.until(7943, StepRole::ChampionMerge), Some(now + mins(60)));
+}
+
+/// #17408: the gate reported is the window whose end is reported, whichever
+/// of them that is, and it is the same one after a restart. The arming step
+/// belongs to the captain's hold and never leaks onto another gate.
+#[test]
+fn the_gate_is_the_window_that_ends_last_before_and_after_a_restart() {
+    let now = t0();
+    let at = now + mins(1);
+    let step = StepRole::ChampionMerge;
+    let armed_by = Some(Step::ChampionHoldReevaluate);
+    for (captain, fast_fail, want) in [
+        (180, 10, (180, CooldownCause::CaptainHold, armed_by)),
+        (30, 120, (120, CooldownCause::FastFail, None)),
+    ] {
+        let mut ledger = OutcomeLedger::default();
+        ledger.arm_captain(7, step, now + mins(captain), Some(1), armed_by, now);
+        ledger.arm(7, step, now + mins(fast_fail), CooldownCause::FastFail, now);
+        let file = serde_json::to_string(&ledger.persisted(at)).unwrap();
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(serde_json::from_str(&file).unwrap(), at);
+        for ledger in [&ledger, &restarted] {
+            let gate = ledger.snapshot(at).gate(7, step).unwrap();
+            assert_eq!(
+                (gate.until, gate.source, gate.arming_step),
+                (now + mins(want.0), want.1, want.2)
+            );
+        }
+    }
+}
+
+/// #17408: a persisted window with no cause holds until its end as before,
+/// and says its cause is unknown instead of claiming the repeat cap. It goes
+/// back to disk the way it came, so an older daemon still reads it.
+#[test]
+fn a_persisted_window_without_a_cause_is_reported_as_unknown() {
+    let now = t0();
+    let until = now + mins(60);
+    let file = serde_json::json!([{"item": 9, "step": "judge", "until": until}]);
+    let mut ledger = OutcomeLedger::default();
+    ledger.restore(serde_json::from_value(file).unwrap(), now);
+    let windows = ledger.snapshot(now);
+    let gate = windows.gate(9, StepRole::Judge).unwrap();
+    assert_eq!((gate.until, gate.source), (until, CooldownCause::Unknown));
+    assert_eq!(gate.source.as_str(), "unknown");
+    assert!(windows.is_cooling(9, StepRole::Judge, until - mins(1)));
+    assert!(!windows.is_cooling(9, StepRole::Judge, until));
+
+    let persisted = ledger.persisted(now);
+    assert_eq!((persisted[0].until, persisted[0].cause), (Some(until), None));
+    assert!(serde_json::to_value(&persisted).is_ok());
+}
+
+/// #17408: a hold whose arming step this build cannot read (a newer daemon's
+/// file, rolled back) is still held, and one written before the field was is
+/// too. Neither names a step.
+#[test]
+fn a_captain_hold_with_no_readable_arming_step_still_holds() {
+    let now = t0();
+    let until = now + mins(60);
+    for arming_step in [None, Some("a_step_from_a_newer_daemon")] {
+        let mut captain = serde_json::json!({"until": until, "revision": 5});
+        if let Some(step) = arming_step {
+            captain["arming_step"] = step.into();
+        }
+        let file = serde_json::json!([{"item": 9, "step": "champion_merge", "until": until,
+                                       "cause": "captain_hold", "captain": captain}]);
+        let mut ledger = OutcomeLedger::default();
+        ledger.restore(serde_json::from_value(file).unwrap(), now);
+        let gate = ledger.snapshot(now).gate(9, StepRole::ChampionMerge);
+        assert_eq!(gate, Some(Gate::new(until, CooldownCause::CaptainHold)), "{arming_step:?}");
+    }
 }
 
 #[test]
@@ -1271,4 +1514,232 @@ LOOM_STEP_OUTCOME role=judge target=4 class=verdict reason=reviewed
     // transcript, not a header.
     let indented = "  ==== loom-daemon dispatch: t sweep_id=j-1 ====\noutcome line\n";
     assert_eq!(dispatch_section(indented, "j-1"), Headerless(indented));
+}
+
+// ------------------------------------------------- #16601: the rate-limit retry
+
+fn cooldown(resets_at: u64) -> crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+    crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+        key: "zai-1".to_string(),
+        resets_at: Some(resets_at),
+    }
+}
+
+/// A rate-limited end arms the pair's relaunch: the pair waits for the
+/// refused key's own deadline — never a fixed delay — and nothing is charged
+/// for it: no run, no fast-fail streak, no refusal streak.
+#[test]
+fn a_rate_limited_end_arms_the_relaunch_and_waits_for_the_key() {
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    let now = t0();
+    let deadline = (now + mins(7)).timestamp();
+    let mut ledger = OutcomeLedger::default();
+    let refused = out(OutcomeClass::Refused, RATE_LIMITED);
+    let rec = ledger.record(42, StepRole::Builder, &refused, SLOW, now);
+    assert_eq!(rec.effect, Effect::Uncharged);
+    assert_eq!(rec.cooling_until, None, "the outcome alone arms no window");
+    assert_eq!(
+        ledger.relaunch(42, StepRole::Builder, now),
+        None,
+        "no mark named a deadline, so there is nothing to wait for"
+    );
+    let until = ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(u64::try_from(deadline).unwrap()),
+        now,
+    );
+    assert_eq!(until, now + mins(7), "the window is the key's deadline");
+    assert_eq!(
+        ledger.cooling_cause(42, StepRole::Builder, now),
+        Some(CooldownCause::RateLimitRetry)
+    );
+    assert!(ledger
+        .snapshot(now + mins(6))
+        .is_cooling(42, StepRole::Builder, now + mins(6)));
+    assert!(!ledger
+        .snapshot(now + mins(7))
+        .is_cooling(42, StepRole::Builder, now + mins(7)));
+    let relaunch = ledger
+        .relaunch(42, StepRole::Builder, now)
+        .expect("pending");
+    assert_eq!(
+        relaunch.plan(),
+        RelaunchPlan::Pinned {
+            runtime: "claude".into()
+        }
+    );
+    assert_eq!(relaunch.until(now), now + mins(7));
+    assert_eq!(relaunch.key, "zai-1");
+    let durable = ledger.persisted(now);
+    let [pair] = durable.as_slice() else {
+        panic!("one pair: {durable:?}")
+    };
+    assert!(pair.runs.is_empty(), "no item-failure attempt is charged");
+    assert_eq!(
+        pair.cause,
+        Some(CooldownCause::Refused),
+        "an older daemon reads a plain refusal's window"
+    );
+}
+
+/// Explicit abandonment clears the retry and a verdict clears the item's history.
+#[test]
+fn abandonment_or_a_verdict_ends_the_relaunch() {
+    let now = t0();
+    let deadline = u64::try_from((now + mins(7)).timestamp()).unwrap();
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    assert!(ledger.clear_relaunch(42, StepRole::Builder), "abandoning a pending retry");
+    assert!(!ledger.clear_relaunch(42, StepRole::Builder), "once");
+    assert_eq!(ledger.relaunch(42, StepRole::Builder, now), None);
+    // The window already in force stands: nothing may relaunch before the key.
+    assert_eq!(ledger.cooling_until(42, StepRole::Builder, now), Some(now + mins(7)));
+
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    let verdict = out(OutcomeClass::Verdict, "pr_opened");
+    ledger.record(42, StepRole::Builder, &verdict, SLOW, now + mins(1));
+    assert_eq!(
+        ledger.relaunch(42, StepRole::Builder, now),
+        None,
+        "the item's completion ends it"
+    );
+}
+
+/// Three consecutive rate limits on one runtime give it up: the relaunch is
+/// then the walk's next eligible runtime, with the given-up one left out,
+/// and a rate limit on the new runtime starts that runtime's own count.
+#[test]
+fn three_relaunches_on_one_runtime_move_the_retry_to_the_fallback_walk() {
+    use crate::step_dispatch::rate_limit_retry::{RelaunchPlan, SAME_RUNTIME_RELAUNCHES};
+    let now = t0();
+    let mut ledger = OutcomeLedger::default();
+    let deadline_after = |at: DateTime<Utc>| u64::try_from((at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(deadline_after(now)),
+        now,
+    );
+    for i in 1..SAME_RUNTIME_RELAUNCHES {
+        let again = now + mins(i64::from(i) * 10);
+        let deadline = deadline_after(again);
+        ledger.arm_rate_limit_retry(
+            42,
+            StepRole::Builder,
+            Some("claude"),
+            &cooldown(deadline),
+            again,
+        );
+        assert_eq!(
+            ledger
+                .relaunch(42, StepRole::Builder, again)
+                .map(|r| r.plan()),
+            Some(RelaunchPlan::Pinned {
+                runtime: "claude".into()
+            }),
+            "relaunch {i} is still on the runtime it ran on"
+        );
+    }
+    let spent_at = now + mins(40);
+    let deadline = u64::try_from((spent_at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(deadline),
+        spent_at,
+    );
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, spent_at)
+            .map(|r| r.plan()),
+        Some(RelaunchPlan::Fallback {
+            excluded: vec!["claude".into()]
+        })
+    );
+    // The fallback walk landed on codex, which the provider limited too.
+    let moved_at = now + mins(60);
+    let deadline = u64::try_from((moved_at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("codex"),
+        &cooldown(deadline),
+        moved_at,
+    );
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, moved_at)
+            .map(|r| r.plan()),
+        Some(RelaunchPlan::Pinned {
+            runtime: "codex".into()
+        })
+    );
+}
+
+#[test]
+fn an_undated_repeat_waits_from_the_latest_rate_limit() {
+    let mut ledger = OutcomeLedger::default();
+    let cooldown = crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+        key: "seat".into(),
+        resets_at: None,
+    };
+    let now = t0();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, now);
+    let later = now + mins(20);
+    let until =
+        ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, later);
+    assert_eq!(until, later + mins(10));
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, later)
+            .unwrap()
+            .armed_at,
+        now
+    );
+}
+
+/// The retry is durable with its window, and ends with its lifetime.
+#[test]
+fn the_relaunch_survives_a_restart_and_ends_with_its_lifetime() {
+    use crate::step_dispatch::rate_limit_retry::RETRY_LIFETIME;
+    let now = t0();
+    let deadline = u64::try_from((now + mins(7)).timestamp()).unwrap();
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    let mut restarted = OutcomeLedger::default();
+    restarted.restore(ledger.persisted(now), now + mins(1));
+    assert_eq!(
+        restarted.relaunch(42, StepRole::Builder, now + mins(1)),
+        ledger.relaunch(42, StepRole::Builder, now)
+    );
+    assert_eq!(
+        restarted.cooling_cause(42, StepRole::Builder, now + mins(1)),
+        Some(CooldownCause::RateLimitRetry),
+        "the restored window is the retry's"
+    );
+    assert_eq!(
+        restarted.cooling_until(42, StepRole::Builder, now + mins(1)),
+        Some(now + mins(7))
+    );
+    let life = chrono::Duration::from_std(RETRY_LIFETIME).unwrap();
+    assert_eq!(restarted.relaunch(42, StepRole::Builder, now + life), None, "outlived");
+    restarted.prune(now + life);
+    assert!(restarted.persisted(now + life).is_empty(), "and dropped");
+}
+
+/// An exhausted seat (1310) stays the provider-exhaustion path: uncharged,
+/// with no relaunch and no window.
+#[test]
+fn an_exhausted_seat_schedules_no_relaunch() {
+    let now = t0();
+    let mut ledger = OutcomeLedger::default();
+    let exhausted = out(OutcomeClass::Refused, PROVIDER_EXHAUSTED);
+    let rec = ledger.record(42, StepRole::Builder, &exhausted, SLOW, now);
+    assert_eq!(rec.effect, Effect::Uncharged);
+    assert_eq!(ledger.relaunch(42, StepRole::Builder, now), None);
+    assert_eq!(ledger.cooling_until(42, StepRole::Builder, now), None);
 }

@@ -6,7 +6,38 @@
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
-> **Part 4 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
+> **Part 4 of 13** of [`champion-pr-merge.md`](./champion-pr-merge.md).
+
+The Repo Skills reference guides (#17467) map through the same installer's own lines, which
+name no other `.agents/skills/repo*` destination:
+
+```text
+.claude/skills/repo/SKILL.md       <- skills/repo/SKILL.md
+.claude/skills/repo/references/X   <- skills/repo/references/X
+.agents/skills/repo/references/X   <- skills/repo/references/X
+```
+
+The lines are fenced rather than backticked in prose because a fresh Loom install ships none
+of these paths. Upstream has no `.agents/` tree: `install.sh` renders that one directory from
+the source of its `.claude` twin. Everything else it writes there it generates — the Codex
+entry points `.agents/skills/repo/SKILL.md` and `.agents/skills/repo-<verb>/SKILL.md`, and that
+surface's `install-metadata.json` — so no upstream blob can vouch for it: it holds as
+generated, not as a missing counterpart. A legacy `.agents/` mirror of the `.claude/` tree has
+no copy line and holds as unmapped. A guide is compared like any kept-set file, so one that
+differs from the tag holds on its bytes; one that is byte-identical holds as well, by the
+operator ruling on #17479 (2026-12-18): a new reference mapping may be waived only through a
+merge that enforces the base as well as the head, and until a merge does, such a bump keeps the
+protected review. The reason names the tag path the guide matched; cite it as is.
+
+A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
+`NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
+
+Champion reports `tag vX.Y.Z not found upstream` when the release source returns a complete
+list of matching refs that omits the exact tag (#17470). This includes an empty list and a list
+containing only longer tag names with the same prefix. A shed reader (`loom-shed`), a refused
+credential, a transport failure, or an incomplete or malformed listing produces
+`tag vX.Y.Z lookup unresolved upstream` with a sanitized failure summary,
+such as `HTTP 503` or `incomplete response (more pages)`. Both outcomes hold the PR.
 
 ```bash
 # resync_waiver_eval: sets RESYNC_WAIVER_RESULT (ELIGIBLE|NOT ELIGIBLE), RESYNC_WAIVER_TAG,

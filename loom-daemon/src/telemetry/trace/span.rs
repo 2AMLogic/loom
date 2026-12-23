@@ -146,6 +146,12 @@ pub enum SpanName {
     /// Its own root trace.
     #[serde(rename = "loom.fleet_dispatch.call")]
     FleetDispatchCall,
+    /// One edge of a captain-managed burst (#17557): an instant span, its
+    /// own root, for each start, extension, manual stop, expiry and refusal,
+    /// naming who asked, through what and why, and the interval's start and
+    /// deadline.
+    #[serde(rename = "loom.burst")]
+    Burst,
     /// One worktree-reaper pass over one repo and worktree class (Issue
     /// #12461): an instant span, its own root, with the pass's scanned /
     /// removed / failed / preserved counts, preserved by fixed reason, and the
@@ -190,6 +196,12 @@ pub enum SpanName {
     /// head and key (`ee` / `market`) of the failure.
     #[serde(rename = "ratification_lane.post_failed")]
     RatificationLanePostFailed,
+    /// What one ratification-lane pass's selection decided for one open PR
+    /// (Issue #17492): an instant span, its own root, naming the repo, PR,
+    /// head, the decision (`eligible` / `clear` / `complete` / `unreadable`
+    /// / `reserved` / `refused`) and what qualifies it.
+    #[serde(rename = "ratification_lane.select")]
+    RatificationLaneSelect,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
@@ -259,6 +271,7 @@ impl SpanName {
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
+            Self::Burst => "loom.burst",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
             Self::SeatReclaim => "loom.seat_reclaim",
@@ -268,6 +281,7 @@ impl SpanName {
             Self::RatificationLaneTick => "ratification_lane.tick",
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
+            Self::RatificationLaneSelect => "ratification_lane.select",
             Self::ReviewLanePark => "review_lane.park",
             Self::ReviewThrashPark => "review_thrash.park",
             Self::ReviewThrashHead => "review_thrash.head",
@@ -350,6 +364,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #16598: the API-key pool label a launch selected, on the
                     // run span and the attempt that closes above it.
                     | "loom.pool.key"
+                    // #17560: whether the fleet burst overlay was in force
+                    // for the launch, on its `loom.runtime.run` span.
+                    | "loom.burst.active"
                     | "loom.configured_model"
                     | "loom.result"
                     | "loom.failure_class"
@@ -409,6 +426,12 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.step.outcome.verdict"
                     | "loom.step.outcome.reason_set"
                     | "loom.step.outcome.head_sha"
+                    // #16734: why a failed step stopped, and the work a
+                    // failed Builder left behind.
+                    | "loom.step.failure_category"
+                    | "loom.step.artifact.commits_ahead"
+                    | "loom.step.artifact.branch_pushed"
+                    | "loom.step.artifact.pr_open"
                     | "loom.recovered"
                     | "loom.timing_source"
                     | "loom.tool.name"
@@ -428,6 +451,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 // #17499: and the rubric check's class and two blob SHAs on
                 // the key span of a dispatched key.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
+                // #17492: which selection decision, and what qualifies it,
+                // on a `ratification_lane.select` span.
+                || crate::role_runner::ratification_lane::DECISION_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
                 && value.len() <= 256

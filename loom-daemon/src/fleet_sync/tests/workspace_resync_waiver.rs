@@ -23,7 +23,7 @@ struct Fake {
     files: Result<Vec<File>, String>,
     changed: usize,
     upstream: Vec<(String, String)>,
-    release: Result<bool, String>,
+    release: Result<bool, ReadFailure>,
     /// `(path, sha, text)` in the PR's repo; a pair not listed is absent.
     texts: Vec<(String, String, Option<String>)>,
     /// `(path, sha)` at the head; a path not listed is absent.
@@ -118,8 +118,8 @@ impl Source for Fake {
     fn tag_exists(&self, _: Kind, _: &str) -> Result<bool, ReadFailure> {
         self.tag
     }
-    fn release_published(&self, _: Kind, _: &str) -> Result<bool, String> {
-        self.release.clone()
+    fn release_published(&self, _: Kind, _: &str) -> Result<bool, ReadFailure> {
+        self.release
     }
     fn upstream_blob(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
@@ -442,6 +442,137 @@ fn the_repo_skills_title_shape_is_strict() {
         let mut f = repo_skills();
         f.title = title.to_string();
         assert_eq!(why(&evaluate(&f, 1)), "not a resync PR", "{title}");
+    }
+}
+
+#[test]
+fn repo_skills_paths_map_through_the_installers_own_lines() {
+    // Both reference directories take the tag's one source (#17467).
+    for (installed, upstream) in [
+        (".claude/skills/repo/hooks/guard-y.sh", "hooks/repo/guard-y.sh"),
+        (
+            ".claude/skills/repo/scripts/resync-installed.sh",
+            "scripts/repo/resync-installed.sh",
+        ),
+        (".claude/skills/repo/SKILL.md", "skills/repo/SKILL.md"),
+        (
+            ".claude/skills/repo/references/guard-config.md",
+            "skills/repo/references/guard-config.md",
+        ),
+        (
+            ".agents/skills/repo/references/guard-config.md",
+            "skills/repo/references/guard-config.md",
+        ),
+        (".claude/commands/repo/deps.md", "commands/repo/deps.md"),
+    ] {
+        assert_eq!(repo_skills_upstream_path(installed).as_deref(), Some(upstream), "{installed}");
+    }
+    // Generated, a legacy mirror, or a name the installer's loops never
+    // write: nothing upstream to compare against.
+    for installed in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+        ".agents/skills/repo-all/SKILL.md",
+        ".agents/skills/repo/hooks/guard-y.sh",
+        ".agents/skills/repo/references/nested/guard-config.md",
+        ".agents/skills/repo/references/.guard-config.md",
+        ".agents/skills/repo/references/guard-config.txt",
+        ".claude/settings.json",
+    ] {
+        assert_eq!(repo_skills_upstream_path(installed), None, "{installed}");
+    }
+}
+
+const GUIDE: &str = "skills/repo/references/guard-config.md";
+
+/// A Repo Skills bump adding one kept-set reference guide (`guard-config.md`)
+/// to `installed`, byte-identical to the tag.
+fn guide_pr(installed: &str) -> Fake {
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(installed, "g1", "added")]);
+    f.upstream = vec![(GUIDE.to_string(), "g1".to_string())];
+    f
+}
+
+#[test]
+fn a_repo_skills_guide_is_compared_yet_keeps_the_protected_review() {
+    for installed in [
+        ".claude/skills/repo/references/guard-config.md",
+        ".agents/skills/repo/references/guard-config.md",
+    ] {
+        // Byte-identical to the tag, and held all the same: the operator
+        // ruling on #17479 keeps a new reference mapping under protected
+        // review until a merge enforces the base as well as the head.
+        assert_eq!(
+            why(&evaluate(&guide_pr(installed), 1)),
+            format!(
+                "{installed} is byte-identical to v1.2.3:{GUIDE}, but reference guides keep the \
+                 protected review until a merge operation enforces the base as well as the head"
+            ),
+            "{installed}"
+        );
+        // One byte of difference holds on the bytes, like any kept-set file.
+        let mut f = guide_pr(installed);
+        f.upstream[0].1 = "g1-different".to_string();
+        assert_eq!(
+            why(&evaluate(&f, 1)),
+            format!("{installed} differs from v1.2.3:{GUIDE}"),
+            "{installed}"
+        );
+    }
+}
+
+#[test]
+fn a_repo_skills_generated_file_holds_on_its_own_ground() {
+    let generated = "is generated at install time, not a byte copy of an upstream file";
+    // A per-command Codex entry point whose verb lands in the kept set.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(".agents/skills/repo-guard/SKILL.md", "k1", "modified")]);
+    assert_eq!(why(&evaluate(&f, 1)), format!(".agents/skills/repo-guard/SKILL.md {generated}"));
+    // The umbrella entry point and the metadata are generated too; the strict
+    // proof checks every changed file.
+    for installed in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+    ] {
+        let mut f = repo_skills();
+        f.files = Ok(vec![file(installed, "k1", "modified")]);
+        assert_eq!(why(&evaluate_strict(&f, 1)), format!("{installed} {generated}"), "{installed}");
+    }
+    // A tag-identical source blob vouches for none of them.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(".agents/skills/repo-guard/SKILL.md", "k1", "modified")]);
+    f.upstream = vec![("commands/repo/guard.md".to_string(), "k1".to_string())];
+    assert_eq!(why(&evaluate(&f, 1)), format!(".agents/skills/repo-guard/SKILL.md {generated}"));
+}
+
+#[test]
+fn a_repo_skills_path_with_no_copy_line_holds() {
+    // A legacy `.agents/` mirror of the `.claude/` tree: the installer warns
+    // about it and writes nothing there, so no copy line vouches for it.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".agents/skills/repo/hooks/guard-y.sh",
+        "r1",
+        "modified",
+    )]);
+    assert_eq!(
+        why(&evaluate(&f, 1)),
+        ".agents/skills/repo/hooks/guard-y.sh has no upstream counterpart"
+    );
+    // A nested or non-guide name under a reference directory is not one of
+    // the installer's flat `*.md` writes either.
+    for installed in [
+        ".claude/skills/repo/references/nested/guard-config.md",
+        ".agents/skills/repo/references/.guard-config.md",
+    ] {
+        let mut f = guide_pr(installed);
+        f.upstream.clear();
+        assert_eq!(
+            why(&evaluate(&f, 1)),
+            format!("{installed} has no upstream counterpart"),
+            "{installed}"
+        );
     }
 }
 
@@ -2701,9 +2832,13 @@ fn gate_files_need_a_published_release_not_just_a_tag_ref() {
     f.release = Ok(false); // a branch-like or draft/unreleased tag
     assert!(lane_reason(&f).contains("not a published release"));
     assert!(why(&evaluate(&f, 1)).contains("not a published release"));
-    f.release = Err("HTTP 404".to_string());
-    assert!(lane_reason(&f).contains("not a published release"));
-    assert!(why(&evaluate(&f, 1)).contains("not a published release"));
+    // A lookup that did not complete says so, never that there is no release.
+    for failure in [ReadFailure::ReaderShed, ReadFailure::Http(502)] {
+        f.release = Err(failure);
+        let expected = format!("tag v1.2.3 release lookup unresolved upstream: {failure}");
+        assert_eq!(lane_reason(&f), format!("waiver proof failed: {expected}"));
+        assert_eq!(why(&evaluate(&f, 1)), expected);
+    }
     // A ref that is not under refs/tags/ never gets here.
     f.release = Ok(true);
     f.tag = Ok(false);
@@ -4034,6 +4169,40 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
             assert_eq!(gh.repo_text(path, PR_BASE), expected);
             assert_eq!(gh.repo_blob(path, PR_HEAD), expected);
         }
+    }
+
+    /// The release lookup through [`Gh`]: only an answer says "no release".
+    #[test]
+    fn only_an_answered_release_lookup_says_a_tag_has_no_release() {
+        let release = |tag: &str, draft: bool| {
+            Reply::Body(json!({"tag_name": tag, "draft": draft}).to_string())
+        };
+        let missing = || Reply::Refused(Some(404), "gh: Not Found (HTTP 404)");
+        let f = Forge::install(&[
+            ("releases/tags/v1.0.0", release("v1.0.0", false)),
+            ("releases/tags/v2.0.0", release("v2.0.0", true)),
+            ("releases/tags/v3.0.0", missing()),
+            (
+                "releases/tags/v4.0.0",
+                Reply::Refused(Some(502), "gh: HTTP 502 token=fake-secret"),
+            ),
+            ("releases/tags/v5.0.0", Reply::Body("{}".into())),
+        ]);
+        let gh = f.gh();
+        let read = |tag: &str| gh.release_published(Kind::RepoSkills, tag);
+        assert_eq!(read("v1.0.0"), Ok(true));
+        assert_eq!(read("v2.0.0"), Ok(false));
+        // This reader has served the releases API, so its 404 is an answer.
+        assert_eq!(read("v3.0.0"), Ok(false));
+        assert_eq!(read("v4.0.0"), Err(ReadFailure::Http(502)));
+        assert!(matches!(read("v5.0.0"), Err(ReadFailure::InvalidJson { .. })));
+
+        // With no such evidence the facade sheds the 404: nothing is settled.
+        let f = Forge::install(&[("releases/tags/v3.0.0", missing())]);
+        assert!(f
+            .gh()
+            .release_published(Kind::RepoSkills, "v3.0.0")
+            .is_err());
     }
 
     /// A read the router sheds before any `gh` runs, as a reader pool out of

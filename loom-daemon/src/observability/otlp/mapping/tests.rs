@@ -20,6 +20,18 @@ use crate::telemetry::{
     SweepStartedRecord, TokenAccountState, TokenSnapshotRecord,
 };
 
+pub(crate) fn build_logs_request(
+    envelopes: &[TelemetryEnvelope],
+) -> Option<ExportLogsServiceRequest> {
+    build_logs_request_indexed(envelopes, &mut Vec::new())
+}
+
+pub(in crate::observability::otlp) fn build_metrics_request(
+    envelopes: &[TelemetryEnvelope],
+) -> Option<ExportMetricsServiceRequest> {
+    build_metrics_request_indexed(envelopes, &mut Vec::new())
+}
+
 fn ts() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-07-30T12:00:00Z")
         .unwrap()
@@ -1335,14 +1347,18 @@ fn role_tick_outcome_maps_the_failure_class_only_when_one_was_recorded() {
 }
 
 #[test]
-fn mixed_batch_produces_both_a_logs_and_a_metrics_request() {
+fn mixed_batch_tracks_the_input_indices_in_each_request() {
     let batch = vec![
-        sweep_started_envelope(),
         host_health_envelope(),
+        sweep_started_envelope(),
         tokens_snapshot_envelope(),
     ];
-    assert!(build_logs_request(&batch).is_some());
-    assert!(build_metrics_request(&batch).is_some());
+    let mut logs = Vec::new();
+    let mut metrics = Vec::new();
+    assert!(build_logs_request_indexed(&batch, &mut logs).is_some());
+    assert!(build_metrics_request_indexed(&batch, &mut metrics).is_some());
+    assert_eq!(logs, [1]);
+    assert_eq!(metrics, [0, 2]);
 }
 
 #[test]

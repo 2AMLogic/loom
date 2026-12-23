@@ -268,10 +268,33 @@ fn strict_upstream_path(installed: &str) -> Option<String> {
     })
 }
 
+/// The Repo Skills reference guides at the tag (`skills/repo/references/*.md`):
+/// the source of both installed reference directories.
+const REPO_GUIDES: &str = "skills/repo/references/";
+
+/// Whether an upstream path is a Repo Skills reference guide.
+fn repo_guide(upstream: &str) -> bool {
+    upstream.starts_with(REPO_GUIDES)
+}
+
 /// The `2AMLogic/repo` source path of an installed Repo Skills path, per that
-/// installer's own copy lines (#13435). `None` when the path has none.
+/// installer's own copy lines (#13435). `None` when the path has none: the
+/// files it generates ([`repo_skills_generated`]), and any other `.agents/`
+/// path. Upstream ships no `.agents/` tree; the installer renders one
+/// directory of it, the guides, from the source of its `.claude` twin
+/// (#17467), and leaves a legacy `.agents/` mirror of the `.claude/` tree
+/// alone.
 #[must_use]
 pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
+    // Both reference directories are one flat `*.md` loop over the tag's
+    // guides; a name with a directory or a leading dot is not one it writes.
+    let guide = installed
+        .strip_prefix(".claude/skills/repo/references/")
+        .or_else(|| installed.strip_prefix(".agents/skills/repo/references/"));
+    if let Some(name) = guide {
+        return (name.ends_with(".md") && !name.starts_with('.') && !name.contains('/'))
+            .then(|| format!("{REPO_GUIDES}{name}"));
+    }
     if let Some(rest) = installed.strip_prefix(".claude/skills/repo/hooks/") {
         return Some(format!("hooks/repo/{rest}"));
     }
@@ -284,6 +307,22 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
     installed
         .strip_prefix(".claude/commands/repo/")
         .map(|rest| format!("commands/repo/{rest}"))
+}
+
+/// The Codex-side destinations the Repo Skills installer generates rather
+/// than copies, so no upstream blob can vouch for them: the entry points it
+/// renders with its ownership marker (`repo-skills:codex-managed`) — the
+/// umbrella `.agents/skills/repo/SKILL.md` and each per-command
+/// `.agents/skills/repo-<verb>/SKILL.md` — and that surface's
+/// `install-metadata.json` (#17467).
+fn repo_skills_generated(installed: &str) -> bool {
+    matches!(
+        installed,
+        ".agents/skills/repo/SKILL.md" | ".agents/skills/repo/install-metadata.json"
+    ) || installed
+        .strip_prefix(".agents/skills/repo-")
+        .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+        .is_some_and(|verb| !verb.is_empty() && !verb.contains('/'))
 }
 
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
@@ -441,7 +480,9 @@ pub trait Source {
     /// must be constructed from a sanitized failure category.
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure>;
     /// Whether `tag` in `kind.upstream()` is a published, non-draft release.
-    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
+    /// `Ok(false)` is the forge's answer that it is not; `Err` is a lookup
+    /// that did not complete and settles nothing either way (#17470).
+    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo
     /// (empty when the file does not exist). `Err` on any other failure.
     fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
@@ -1349,6 +1390,15 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             record.push((f.filename.clone(), head_blob));
             continue;
         }
+        // A file the Repo Skills installer generates is no byte copy of
+        // anything upstream (#17467): it holds on that ground, not as a
+        // missing counterpart.
+        if kind == Kind::RepoSkills && repo_skills_generated(&f.filename) {
+            return no(format!(
+                "{} is generated at install time, not a byte copy of an upstream file",
+                f.filename
+            ));
+        }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
@@ -1358,6 +1408,19 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                     if let Err(why) = mode_only_matches(src, kind, f, &at, &tag, &pr) {
                         return no(why);
                     }
+                }
+                // A reference guide is compared like any kept-set file, so a
+                // differing one holds on its bytes, but a matching one holds
+                // too: by the operator ruling on #17479 (2026-12-18) a new
+                // reference mapping may be waived only through a merge that
+                // enforces the base as well as the head, and none does yet.
+                if repo_guide(&up) {
+                    return no(format!(
+                        "{} is byte-identical to {tag}:{up}, but reference guides keep the \
+                         protected review until a merge operation enforces the base as well as \
+                         the head",
+                        f.filename
+                    ));
                 }
                 record.push((f.filename.clone(), head_blob));
             }
@@ -1377,10 +1440,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     if gate_paths_included {
         match src.release_published(kind, &tag) {
             Ok(true) => {}
-            _ => {
+            Ok(false) => {
                 return no(format!(
                     "tag {tag} is not a published release upstream; merge-gate files need one"
                 ));
+            }
+            Err(e) => {
+                return no(format!("tag {tag} release lookup unresolved upstream: {e}"));
             }
         }
     }

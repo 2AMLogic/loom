@@ -502,7 +502,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       # --- MCP Server Build ---
@@ -2153,6 +2153,9 @@ jobs:
       - name: loom-daemon-watchdog (#4011, #4398, #5118, ported in #8086)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-loom-daemon-watchdog.sh
+      - name: Operator script invocation journal (#17622)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-script-invocation-record.sh
 
   native-suites-agents:
     name: Native Port Suites (merge-pr, spawn, codex)

@@ -589,6 +589,17 @@ fn a_tracker_marker_passes_whatever_the_labels() {
         assert_eq!(marked[0].step(), None, "{l:?}");
         assert_eq!(marked[0].verdict, Verdict::Pass(PassReason::Tracker), "{l:?}");
         assert_eq!(PassReason::Tracker.as_str(), "tracker");
+        // #17660: Champion's hold digest passes the same way, under its own name.
+        let digest = classify(&Inputs {
+            issues: vec![IssueInput {
+                digest: true,
+                ..issue(false)
+            }],
+            ..Inputs::default()
+        });
+        assert_eq!(digest[0].state, ItemState::Digest, "{l:?}");
+        assert_eq!(digest[0].verdict, Verdict::Pass(PassReason::Digest), "{l:?}");
+        assert_eq!(PassReason::Digest.as_str(), "digest");
         let plain = classify(&Inputs {
             issues: vec![issue(false)],
             ..Inputs::default()
@@ -843,6 +854,75 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     let marked = markers(vec![legacy, hold, independent]);
     assert!(!marked.retry_protected);
     assert!(marked.second_review.is_none());
+}
+
+#[test]
+fn a_recheck_at_a_newer_head_draws_the_second_judge_there() {
+    const OLD: &str = "ed058db8c0000000000000000000000000000000";
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let lease = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!("<!-- loom:pr-lease-released role=judge host=h sweep={s} step=judge runtime={r} -->"),
+        })
+    };
+    let approval = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!(
+                "ok\n<!-- loom:verdict-runtime runtime={r} session={s} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        })
+    };
+    let notice = |protected: bool| {
+        serde_json::json!({"id": 30, "body": format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={OLD} -->{}",
+            if protected {
+                format!("\n<!-- champion:protected-merge state=waiting head={OLD} -->")
+            } else {
+                String::new()
+            }
+        )})
+    };
+    let recheck = serde_json::json!({"id": 40, "body": format!(
+        "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")});
+    let item_for = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5);
+        let inputs = Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        };
+        classify(&inputs).remove(0)
+    };
+    let first = vec![
+        lease(1, "step-judge-20-1", "claude"),
+        approval(10, "step-judge-20-1", "claude"),
+    ];
+    for notice in [notice(true), notice(false)] {
+        let mut records = first.clone();
+        records.push(notice);
+        records.push(recheck.clone());
+        let item = item_for(records);
+        assert_eq!(item.step(), Some(Step::Judge));
+        let review = item
+            .second_review
+            .expect("the recheck's head rides on the item");
+        assert_eq!(
+            (review.head.as_str(), review.exclude_runtimes),
+            (HEAD, vec!["claude".to_string()])
+        );
+    }
 }
 
 #[test]

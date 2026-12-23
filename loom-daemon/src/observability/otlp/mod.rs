@@ -64,6 +64,8 @@ mod mapping;
 pub mod relay;
 mod traces;
 #[cfg(test)]
+pub(crate) use mapping::build_logs_request;
+#[cfg(test)]
 pub(crate) use traces::build_traces_request;
 mod transport;
 
@@ -397,8 +399,10 @@ impl Exporter for OtlpExporter {
                 .count();
             let mut pending = vec![&remaining[..count]];
             while let Some(group) = pending.pop() {
-                let Some((response, mapped, items)) = self.send_mapped(signal, group).await else {
-                    account_unmappable_traces(&mut outcome, signal, group.len());
+                let mut mapped = Vec::new();
+                let Some((response, items)) = self.send_mapped(signal, group, &mut mapped).await
+                else {
+                    account_group_losses(&mut outcome, signal, group.len(), &mapped, None);
                     outcome.acknowledged += group.len();
                     continue;
                 };
@@ -430,23 +434,16 @@ impl Exporter for OtlpExporter {
                 if response.retry {
                     return outcome;
                 }
-                // A transport drop counts envelopes, except partial success
-                // where the receiver only reports rejected signal items.
-                if let Some(reason) = response.loss_reason {
-                    *outcome.lost.entry(reason).or_default() += mapped as u64;
-                }
-                if response.counts.rejected > 0 {
-                    *outcome
-                        .lost
-                        .entry(super::loss_ledger::REASON_RECEIVER_REJECTED.to_string())
-                        .or_default() += response.counts.rejected;
-                }
-                // On a retry these envelopes remain queued, so do not charge
-                // unmappable traces until their whole subgroup is resolved.
-                account_unmappable_traces(&mut outcome, signal, group.len() - mapped);
+                account_group_losses(
+                    &mut outcome,
+                    signal,
+                    group.len(),
+                    &mapped,
+                    response.loss_reason.as_deref(),
+                );
                 outcome.acknowledged += group.len();
                 if response.counts.rejected == 0 && response.counts.dropped == 0 {
-                    outcome.exported += mapped;
+                    outcome.exported += mapped.len();
                 }
             }
         }
@@ -459,21 +456,22 @@ impl OtlpExporter {
         &self,
         signal: Signal,
         group: &[TelemetryEnvelope],
-    ) -> Option<(BatchResponse, usize, u64)> {
-        let (encoded, mapped, items, endpoint) = match signal {
+        mapped: &mut Vec<usize>,
+    ) -> Option<(BatchResponse, u64)> {
+        let (encoded, items, endpoint) = match signal {
             Signal::Logs => {
-                let request = mapping::build_logs_request(group)?;
+                let request = mapping::build_logs_request_indexed(group, mapped)?;
                 let items = request
                     .resource_logs
                     .iter()
                     .flat_map(|r| &r.scope_logs)
                     .map(|s| s.log_records.len() as u64)
                     .sum();
-                (self.encode(&request), group.len(), items, &self.logs_endpoint)
+                (self.encode(&request), items, &self.logs_endpoint)
             }
             Signal::Metrics => {
                 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
-                let request = mapping::build_metrics_request(group)?;
+                let request = mapping::build_metrics_request_indexed(group, mapped)?;
                 let items = request
                     .resource_metrics
                     .iter()
@@ -486,17 +484,11 @@ impl OtlpExporter {
                         _ => 0,
                     })
                     .sum();
-                (self.encode(&request), group.len(), items, &self.metrics_endpoint)
+                (self.encode(&request), items, &self.metrics_endpoint)
             }
             Signal::Traces => {
-                let request = traces::build_traces_request(group)?;
-                let mapped = request
-                    .resource_spans
-                    .iter()
-                    .flat_map(|r| &r.scope_spans)
-                    .map(|s| s.spans.len())
-                    .sum::<usize>();
-                (self.encode(&request), mapped, mapped as u64, &self.traces_endpoint)
+                let request = traces::build_traces_request_indexed(group, mapped)?;
+                (self.encode(&request), mapped.len() as u64, &self.traces_endpoint)
             }
         };
         let response = match encoded {
@@ -523,7 +515,7 @@ impl OtlpExporter {
                 None,
             )),
         };
-        Some((response, mapped, items))
+        Some((response, items))
     }
 
     fn encode(&self, request: &impl serde::Serialize) -> EncodedBody {
@@ -569,17 +561,37 @@ impl std::io::Write for BoundedBody {
     }
 }
 
-fn account_unmappable_traces(outcome: &mut BatchOutcome, signal: Signal, count: usize) {
-    if signal == Signal::Traces && count > 0 {
+/// Keep each drop attached to its input position, including when a request
+/// splits or trace mapping omits envelopes between two transmitted spans.
+fn account_group_losses(
+    outcome: &mut BatchOutcome,
+    signal: Signal,
+    group_len: usize,
+    mapped: &[usize],
+    reason: Option<&str>,
+) {
+    if let Some(reason) = reason {
+        for index in mapped {
+            outcome
+                .envelope_losses
+                .insert(outcome.acknowledged + index, reason.to_owned());
+        }
+    }
+    if signal == Signal::Traces && mapped.len() < group_len {
         outcome
             .signals
             .entry(signal.unit().to_string())
             .or_default()
-            .dropped += count as u64;
-        *outcome
-            .lost
-            .entry(super::loss_ledger::REASON_TRACE_UNMAPPABLE.to_string())
-            .or_default() += count as u64;
+            .dropped += (group_len - mapped.len()) as u64;
+        let mut included = mapped.iter().copied().peekable();
+        for index in 0..group_len {
+            if included.next_if_eq(&index).is_none() {
+                outcome.envelope_losses.insert(
+                    outcome.acknowledged + index,
+                    super::loss_ledger::REASON_TRACE_UNMAPPABLE.to_string(),
+                );
+            }
+        }
     }
 }
 

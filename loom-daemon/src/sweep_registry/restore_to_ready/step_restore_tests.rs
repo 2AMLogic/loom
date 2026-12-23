@@ -634,7 +634,7 @@ fn roll_release_restores_each_roles_own_stage_and_reports_the_verified_action() 
                 r#"#!/bin/bash
 case "$1 $2" in
   'repo view') echo fixture/roll ;;
-  api*'/comments')
+  api*'/comments'*)
     if [[ "$*" == *'loom:pr-lease'* ]]; then cat '{lease}'; fi
     exit 0 ;;
   api*'/timeline') cat '{clock}' ;;

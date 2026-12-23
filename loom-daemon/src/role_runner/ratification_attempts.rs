@@ -23,7 +23,11 @@
 //! per `(repo, pr, head, key)` in any trailing [`ATTEMPT_WINDOW_HOURS`]: once
 //! that many are on record the key is **capped** and not dispatched until the
 //! oldest of them ages out, or at once on a new head (records name the head
-//! they were counted at). The ledger is a small JSON file per workspace,
+//! they were counted at). A [`WithheldClass::NoVerdict`] review (#17687) —
+//! the reviewer wrote a review and gave no verdict — is counted too, and
+//! holds the key on its own: one such attempt in the window caps the key
+//! until it ages out ([`MAX_NO_VERDICT_PER_WINDOW`]), since a re-run of the
+//! same head mostly gives no verdict again. The ledger is a small JSON file per workspace,
 //! [`ledger_path`], written atomically. Nothing is posted to the PR.
 //!
 //! It is an efficiency guard, not a safety gate: an unreadable or corrupt
@@ -68,6 +72,14 @@ use std::sync::Mutex;
 /// `MAX_PER_WINDOW` (#11855) on the same window.
 pub const MAX_COUNTED_ATTEMPTS_PER_WINDOW: usize = 3;
 
+/// The most `no_verdict` reviews dispatched per `(repo, pr, head, key)` in
+/// any trailing [`ATTEMPT_WINDOW_HOURS`] (#17687). One is the limit: a
+/// reviewer who wrote a review and gave no verdict mostly does so again at
+/// the same head (71 of 100 re-runs in the #17687 sample), so a second
+/// session would spend a reviewer to learn nothing. A new head or an
+/// operator's request still dispatches the key.
+pub const MAX_NO_VERDICT_PER_WINDOW: usize = 1;
+
 /// The trailing window counted attempts are read in.
 pub const ATTEMPT_WINDOW_HOURS: i64 = 24;
 
@@ -106,7 +118,8 @@ pub fn ledger_path(root: &Path) -> PathBuf {
 /// [`WithheldClass::OutputMissing`], [`WithheldClass::VerdictInvalid`] and
 /// [`WithheldClass::VerdictPlaceholder`], every [`WithheldClass::VerdictTooLong`]
 /// (a review too long to post whole is one the PR will likely get again,
-/// #16143), an [`WithheldClass::InvocationFailed`] session that launched and
+/// #16143), every [`WithheldClass::NoVerdict`] (#17687: counted, and held
+/// on its own by [`MAX_NO_VERDICT_PER_WINDOW`]), an [`WithheldClass::InvocationFailed`] session that launched and
 /// failed with a class the PR may have caused — `timeout-ceiling`, an
 /// `exit-<n>`, `runtime-fatal`, `model-refusal`, `killed-by-signal`, an
 /// unclassified failure — so a head whose session always fails that way is
@@ -123,6 +136,7 @@ pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>)
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder
         | WithheldClass::VerdictTooLong
+        | WithheldClass::NoVerdict
         | WithheldClass::PostFailed => true,
         WithheldClass::InvocationFailed => matches!(
             failure,
@@ -192,7 +206,8 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
         | WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder
-        | WithheldClass::VerdictTooLong => Backoff::None,
+        | WithheldClass::VerdictTooLong
+        | WithheldClass::NoVerdict => Backoff::None,
     }
 }
 
@@ -216,12 +231,24 @@ impl AttemptRecord {
     fn is(&self, repo: &str, pr: u64, head_sha: &str, key: Key) -> bool {
         self.pr == pr
             && self.key == key.wire()
-            && self.repo == repo
+            && self.repo.eq_ignore_ascii_case(repo)
             && self.head_sha.eq_ignore_ascii_case(head_sha)
     }
 
     fn in_window(&self, now: DateTime<Utc>) -> bool {
         self.at + attempt_window() > now
+    }
+
+    /// How many counted attempts at this head it takes for this record's
+    /// class to hold the key: [`MAX_NO_VERDICT_PER_WINDOW`] for a
+    /// `no_verdict` review, which holds the key on its own (#17687), and the
+    /// shared [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] for every other class.
+    fn limit(&self) -> usize {
+        if self.class == WithheldClass::NoVerdict.wire() {
+            MAX_NO_VERDICT_PER_WINDOW
+        } else {
+            MAX_COUNTED_ATTEMPTS_PER_WINDOW
+        }
     }
 }
 
@@ -263,9 +290,14 @@ impl Ledger {
         out
     }
 
-    /// When a capped key becomes dispatchable again — the moment enough of
-    /// its counted attempts age out of the window — or `None` while it is
-    /// below [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`].
+    /// When a capped key becomes dispatchable again — the moment every record
+    /// holding it has aged out of the window — or `None` while none does. A
+    /// record holds the key once enough attempts at or after it are on
+    /// record ([`AttemptRecord::limit`]): the oldest of the last three of any
+    /// class, and every `no_verdict` record on its own (#17687). The release
+    /// is the latest of those, so one `no_verdict` review holds a key for its
+    /// whole window while fewer than three attempts are counted, and three
+    /// other attempts never release it early.
     #[must_use]
     pub fn capped_until(
         &self,
@@ -276,9 +308,13 @@ impl Ledger {
         now: DateTime<Utc>,
     ) -> Option<DateTime<Utc>> {
         let counted = self.counted(repo, pr, head_sha, key, now);
-        let n = counted.len();
-        (n >= MAX_COUNTED_ATTEMPTS_PER_WINDOW)
-            .then(|| counted[n - MAX_COUNTED_ATTEMPTS_PER_WINDOW].at + attempt_window())
+        let after = counted.len();
+        counted
+            .iter()
+            .enumerate()
+            .filter(|&(older, r)| after - older >= r.limit())
+            .map(|(_, r)| r.at + attempt_window())
+            .max()
     }
 
     /// Record one counted attempt.
@@ -372,6 +408,10 @@ pub struct LaneMemory {
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
+    /// The selection decision last recorded for each `(repo, pr, head)`, and
+    /// when: its `ratification_lane.select` span goes out on a change and at
+    /// a refresh ([`Self::record_decision`]), not on every tick (#17492).
+    decisions: HashMap<(String, u64, String), (String, DateTime<Utc>)>,
     /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
     /// read under (#17493): a PR the predicate passed over is read for an
     /// operator's request again once the listing shows a later one.
@@ -379,6 +419,10 @@ pub struct LaneMemory {
     /// Idempotent terminal records the forge has not acknowledged yet.
     pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
+
+/// How long a PR's unchanged selection decision goes unrecorded before its
+/// `ratification_lane.select` span is emitted again (#17492).
+pub const DECISION_REFRESH_HOURS: i64 = 6;
 
 /// One key of one candidate PR, as the backoffs key it.
 #[derive(Debug, Clone, Copy)]
@@ -449,7 +493,32 @@ impl LaneMemory {
         };
         self.thread_read_at.retain(|slot, _| still_open(slot));
         self.request_receipts.retain(|slot, _| still_open(slot));
+        self.decisions.retain(|slot, _| still_open(slot));
         self.settled.prune(repo, now, at_bases);
+    }
+
+    /// Whether `pr`'s selection `decision` at `head_sha` is to be recorded
+    /// at `now`: it differs from the one last recorded, or that record is
+    /// [`DECISION_REFRESH_HOURS`] old. Remembers that it was either way.
+    pub fn record_decision(
+        &mut self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+        decision: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let id = (repo.to_string(), pr, head_sha.to_ascii_lowercase());
+        let record = match self.decisions.get(&id) {
+            Some((last, at)) => {
+                last != decision || *at + TimeDelta::hours(DECISION_REFRESH_HOURS) <= now
+            }
+            None => true,
+        };
+        if record {
+            self.decisions.insert(id, (decision.to_string(), now));
+        }
+        record
     }
 
     /// Records kept for `path` because their save failed.

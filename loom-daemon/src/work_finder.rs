@@ -172,7 +172,7 @@ pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickR
 use tick_summary::reset_last_tick_summary;
 pub use tick_summary::{
     last_tick_summary, publish_tick, publish_tick_summary, publish_tick_summary_at,
-    publish_tick_summary_with_roots_at, tick_summary,
+    publish_tick_summary_with_roots_at, tick_summary, PendingListedQueue,
 };
 
 // ============================================================================
@@ -1873,39 +1873,31 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
-        if start == supervisor::Start::First {
-            crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+        let jitter_deadline = match start {
+            supervisor::Start::First => {
+                crate::startup_jitter::first_run_deadline(&fallback_root, "work_finder")
+            }
+            supervisor::Start::Respawn => None,
+        };
+        // Block the loop's first REAL tick body until the startup passes
+        // have finished (#6615/#7974) — but the forge-bound claim pass only
+        // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
+        // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
+        // Only the first tick waits; a respawned loop (#17310) skips the gate
+        // once a run has passed it. #14560: the jitter and the gate start
+        // together. The first tick keeps this host's jitter offset from the
+        // fleet's shared cap.
+        let gate = (!gate_passed.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| (&mut startup_reconciliation_ready, startup_gate::wait_cap(&fallback_root)));
+        let (mut ticker, mut first_tick) =
+            startup_gate::prologue(interval, jitter_deadline, gate, spawned_at).await;
+        if first_tick.is_some() {
+            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // #9060: the operator ceiling is re-resolved every tick (see the
         // `configured_max` module) — no longer a frozen startup value.
         let mut configured_max_reload =
             ConfiguredMaxReloader::new(fallback_root.clone(), configured_max);
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it so we don't churn at boot.
-        ticker.tick().await;
-        // Block the loop's first REAL tick body until the startup passes
-        // have finished (#6615/#7974) — but the forge-bound claim pass only
-        // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
-        // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
-        // Already-finished resolves instantly, and only the first tick waits.
-        // A respawned loop (#17310) skips the gate once a run has passed it.
-        let mut first_tick = if gate_passed.load(std::sync::atomic::Ordering::SeqCst) {
-            None
-        } else {
-            let gate_started = std::time::Instant::now();
-            let startup_outcome = startup_gate::wait(
-                &mut startup_reconciliation_ready,
-                startup_gate::wait_cap(&fallback_root),
-            )
-            .await;
-            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
-            Some(startup_gate::FirstTick::new(
-                spawned_at,
-                startup_outcome,
-                gate_started.elapsed(),
-            ))
-        };
         let mut was_halted = false;
         let mut was_pressured = false;
         // #9410/#10624: the build back-off's per-repo (and optional host
@@ -2199,6 +2191,9 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 crate::observability::ops::dispatch::tick_context(tick_started),
             ));
             // #11909: the step tick is the only item dispatch path.
+            // Capture the listing before the draws. The publisher coalesces a
+            // same-minute completion while slow draws can export both samples.
+            let pending_listing = std::sync::OnceLock::new();
             let report = step_driver.tick(&crate::step_dispatch::driver::TickInputs {
                 pool: &pool,
                 roots: &roots,
@@ -2216,27 +2211,47 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     &fallback_root,
                 ),
                 discovery: crate::discovery::Chain::for_root(&fallback_root),
+                on_listed: Some(&|listed| {
+                    if let Some(pending) = PendingListedQueue::start(listed, chrono::Utc::now()) {
+                        let _ = pending_listing.set(pending);
+                    }
+                }),
             });
+            let listed_at = pending_listing
+                .into_inner()
+                .and_then(PendingListedQueue::finish);
             drop(tick_parent);
             drop(read_scope);
 
             // Publish before any logging so `loom-daemon health` sees the same
             // tick the log line describes (#4761).
             let plan = dispatch_plan::PlanInputs::new(max_concurrent, interval, &shard_decisions);
-            let (completed_at, span_completed) =
-                publish_tick(&report, max_concurrent, tick_started, &roots, Some(&plan));
+            // #17560: the burst this tick ran under, read once at completion
+            // for the published summary and the tick line alike, against the
+            // daemon's own workspace. A snapshot: a burst that ends after this
+            // leaves the summary as it was until the next tick completes.
+            let burst = crate::fleet_burst::overlay::view_for(&fallback_root);
+            let (completed_at, span_completed) = publish_tick(
+                &report,
+                max_concurrent,
+                tick_started,
+                &roots,
+                Some(&plan),
+                burst.clone(),
+            );
             let published = Instant::now();
             previous_published = Some(published);
             log::info!(
                 "{}",
-                timing.completion_line(
-                    tick_started,
+                timing.completion_line(&tick_line::Completion {
+                    started_at: tick_started,
                     completed_at,
                     span_started,
                     span_completed,
                     published,
                     phases,
-                )
+                    listed: listed_at,
+                })
             );
 
             if report.halted && !was_halted {
@@ -2255,6 +2270,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 token_limit,
                 min_workspace_healthy,
                 workspaces: roots.len(),
+                burst,
             };
             tick_line::log(&report, &tick_line);
             // #10624: which repos the build back-off deferred (INFO on change).

@@ -22,6 +22,13 @@
 //! by the front, so the spawner blanks it. Blank rather than unset, for the
 //! reason `CLAUDECODE` is blanked: tmux's `-u` would let the server
 //! environment's value leak back in.
+//!
+//! `LOOM_GH_WRITE_PERMITTED` is the facade's "the parent already holds this
+//! write's content-creation permit" marker
+//! ([`crate::fleet_dispatch::write_permit::PERMITTED_ENV`], #17578), also set
+//! only by the facade on its own `gh` child. A session that inherited it
+//! would have every content write its front sends skip the captain's
+//! budget, so the spawner blanks it the same way.
 
 use super::{set_session_env, sh_escape, AgentEnv};
 use std::path::Path;
@@ -32,11 +39,11 @@ pub const SINK_DIR_ENV: &str = "LOOM_FORGE_CALL_STATS_DIR";
 /// The value that disables the sink.
 const SINK_OFF: &str = "off";
 
-/// `(name, value)` of the two ledger variables: the host sink directory as
-/// this process resolves it (absolute; `off` when disabled), and a blank
-/// `LOOM_GH_BOOKED`.
+/// `(name, value)` of the ledger variables: the host sink directory as
+/// this process resolves it (absolute; `off` when disabled), a blank
+/// `LOOM_GH_BOOKED` and a blank `LOOM_GH_WRITE_PERMITTED`.
 #[must_use]
-pub fn ledger_vars() -> [(&'static str, String); 2] {
+pub fn ledger_vars() -> [(&'static str, String); 3] {
     let sink = crate::forge_call_stats::host_sink_dir().map_or_else(
         || SINK_OFF.to_string(),
         |dir| {
@@ -49,6 +56,7 @@ pub fn ledger_vars() -> [(&'static str, String); 2] {
     [
         (SINK_DIR_ENV, sink),
         (crate::gh_invocation::BOOKED_ENV, String::new()),
+        (crate::fleet_dispatch::write_permit::PERMITTED_ENV, String::new()),
     ]
 }
 

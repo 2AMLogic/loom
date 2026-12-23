@@ -1160,6 +1160,8 @@ echo "Test group 12n: audit classifies untracked .loom/ paths before choosing re
 REPO="$(make_fixture)"
 printf 'NEW-TEST\n' > "$REPO/.loom/scripts/check-defaults-version-bump.sh"   # untracked, unignored, pure-copy surface
 printf 'NEW-TEST\n' > "$REPO/defaults/scripts/check-defaults-version-bump.sh"   # still shipped today (#6613)
+# Shipped means indexed in a Git source (#17592); an untracked copy is not.
+git -C "$REPO" add -- defaults/scripts/check-defaults-version-bump.sh
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
 if grep -qi "commit them" <<<"$OUT" && grep -q '.loom/scripts/check-defaults-version-bump.sh' <<<"$OUT"; then
     pass "(#5983) untracked payload path under .loom/scripts/ gets 'commit it' guidance"
@@ -1303,6 +1305,124 @@ if grep -qi "excluded from the commit suggestion" <<<"$OUT" && grep -q 'defaults
     pass "(#7336) retired-but-unlisted path gets its own remedy pointing at defaults/.loom-retired.list"
 else
     fail "(#7336) retired-but-unlisted path did not get a remedy pointing at defaults/.loom-retired.list"
+fi
+
+# --- (#17592) audit, staging recipe and landing use the copy walk's source
+#     eligibility. In a Git source an ignored, unindexed defaults/ copy is not
+#     shipped, so the checkout's own installed file at that path is never
+#     audited as payload, named in the `git add` recipe, or committed by
+#     land-resync-commit.sh -- while a tracked source file still ships, is
+#     recommended and would be committed. Scripts and commands both.
+LAND="$HELPERS_DIR/land-resync-commit.sh"
+# draft_lists <recipe> <path>: the recipe names <path> as one argument.
+draft_lists() { [[ " $1 " == *" $2 "* ]]; }
+# draft_fixture <surface-dir-under-defaults> <installed-dir> -> REPO, primed
+# and committed, with an ignored source copy and a different untracked
+# installed file at <installed-dir>/draft.md, plus a tracked new source file
+# <surface>/shipped-new.md that resync has not installed yet.
+draft_fixture() {
+    local src_dir="$1" inst_dir="$2"
+    REPO="$(make_fixture)"
+    (cd "$REPO" && bash "$SCRIPT" >/dev/null 2>&1) || true
+    printf '%s\n' "defaults/$src_dir/draft.md" >> "$REPO/.gitignore"
+    printf 'SHIPPED-NEW\n' > "$REPO/defaults/$src_dir/shipped-new.md"
+    git -C "$REPO" add -A >/dev/null 2>&1
+    git -C "$REPO" commit -qm "prime: first resync, ignore a local draft, add a shipped file" >/dev/null 2>&1
+    # land-resync-commit.sh resolves the default branch from origin.
+    local branch
+    branch="$(git -C "$REPO" symbolic-ref --short HEAD)"
+    rm -rf "$REPO.origin.git"
+    git init -q --bare "$REPO.origin.git" &&
+        git -C "$REPO" remote add origin "$REPO.origin.git" &&
+        git -C "$REPO" push -q origin "HEAD:refs/heads/$branch" &&
+        git -C "$REPO" remote set-head origin "$branch" >/dev/null 2>&1
+    printf 'SOURCE DRAFT (ignored)\n' > "$REPO/defaults/$src_dir/draft.md"
+    printf 'CONSUMER OWN DRAFT\n' > "$REPO/$inst_dir/draft.md"
+}
+# draft_recipe <out> -> the `git add` command embedded in the land hint.
+draft_recipe() {
+    local line
+    line="$(grep -m1 'would be: git --literal-pathspecs add ' <<<"$1")" || return 0
+    line="${line#*would be: }"
+    printf '%s' "${line%%) — land it*}"
+}
+# draft_audit_payload <out> -> the paths listed under the audit's "commit them" heading.
+draft_audit_payload() {
+    awk '/these are payload, not runtime state/ { on = 1; next } /WARN|ERROR/ { on = 0 } on' <<<"$1"
+}
+
+echo "Test group 12za: an ignored source copy never makes the checkout's own file Loom's (#17592)"
+draft_fixture scripts .loom/scripts
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+commit_line="$(draft_recipe "$OUT")"
+if [[ "$(cat "$REPO/.loom/scripts/draft.md")" == "CONSUMER OWN DRAFT" ]]; then
+    pass "(#17592) script: the checkout's own .loom/scripts/draft.md is left untouched"
+else
+    fail "(#17592) script: .loom/scripts/draft.md was overwritten ($(cat "$REPO/.loom/scripts/draft.md"))"
+fi
+if [[ "$(cat "$REPO/.loom/scripts/shipped-new.md" 2>/dev/null)" == "SHIPPED-NEW" ]] \
+    && [[ -n "$commit_line" ]] && draft_lists "$commit_line" .loom/scripts/shipped-new.md; then
+    pass "(#17592) script: the tracked source file ships and is named in the staging recipe"
+else
+    fail "(#17592) script: tracked source file not shipped or not hinted (recipe='$commit_line'); out=$OUT"
+fi
+if [[ "$commit_line" != *draft.md* ]]; then
+    pass "(#17592) script: the staging recipe does not name .loom/scripts/draft.md"
+else
+    fail "(#17592) script: the staging recipe names the checkout's own draft (recipe='$commit_line')"
+fi
+audit_payload="$(draft_audit_payload "$OUT")"
+if [[ "$audit_payload" != *draft.md* ]]; then
+    pass "(#17592) script: the audit does not call .loom/scripts/draft.md shipped payload"
+else
+    fail "(#17592) script: the audit lists the checkout's own draft as payload to commit: $audit_payload"
+fi
+LAND_OUT="$(cd "$REPO" && bash "$LAND" --dry-run 2>&1)"; LAND_RC=$?
+LAND_WOULD="$(sed -n '/Would commit/,$p' <<<"$LAND_OUT")"
+if [[ $LAND_RC -eq 0 && "$LAND_WOULD" == *".loom/scripts/shipped-new.md"* && "$LAND_WOULD" != *"draft.md"* ]]; then
+    pass "(#17592) script: land --dry-run would commit the shipped file and not the checkout's draft"
+else
+    fail "(#17592) script: land --dry-run classified the draft wrongly (rc=$LAND_RC); out=$LAND_OUT"
+fi
+if [[ "$(cat "$REPO/.loom/scripts/draft.md")" == "CONSUMER OWN DRAFT" ]] \
+    && [[ "$(git -C "$REPO" status --porcelain -- .loom/scripts/draft.md)" == "?? .loom/scripts/draft.md" ]]; then
+    pass "(#17592) script: after land --dry-run the draft is still the checkout's untracked file"
+else
+    fail "(#17592) script: land --dry-run touched the draft"
+fi
+
+draft_fixture .claude/commands/loom .claude/commands/loom
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+if [[ "$(cat "$REPO/.claude/commands/loom/draft.md")" == "CONSUMER OWN DRAFT" ]] \
+    && [[ "$(cat "$REPO/.claude/commands/loom/shipped-new.md" 2>/dev/null)" == "SHIPPED-NEW" ]]; then
+    pass "(#17592) command: the draft is untouched and the tracked source command ships"
+else
+    fail "(#17592) command: wrong installed commands; out=$OUT"
+fi
+if ! grep -q 'git --literal-pathspecs add .*draft\.md' <<<"$OUT"; then
+    pass "(#17592) command: no staging recipe names .claude/commands/loom/draft.md"
+else
+    fail "(#17592) command: a staging recipe names the checkout's own command draft; out=$OUT"
+fi
+LAND_OUT="$(cd "$REPO" && bash "$LAND" --dry-run 2>&1)"; LAND_RC=$?
+LAND_WOULD="$(sed -n '/Would commit/,$p' <<<"$LAND_OUT")"
+if [[ "$LAND_WOULD" != *"draft.md"* && "$LAND_OUT" == *"non-resync dirt"*".claude/commands/loom/draft.md"* ]] \
+    && [[ "$(cat "$REPO/.claude/commands/loom/draft.md")" == "CONSUMER OWN DRAFT" ]]; then
+    pass "(#17592) command: land --dry-run refuses the checkout's draft as non-resync dirt and would commit nothing"
+else
+    fail "(#17592) command: land --dry-run would commit the draft (rc=$LAND_RC); out=$LAND_OUT"
+fi
+# Without the draft the same tree is pure resync output: both name the
+# shipped command, so the refusal above is the draft's alone.
+rm -f "$REPO/.claude/commands/loom/draft.md"
+OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+commit_line="$(draft_recipe "$OUT")"
+LAND_OUT="$(cd "$REPO" && bash "$LAND" --dry-run 2>&1)"; LAND_RC=$?
+if draft_lists "$commit_line" .claude/commands/loom/shipped-new.md \
+    && [[ $LAND_RC -eq 0 && "$(sed -n '/Would commit/,$p' <<<"$LAND_OUT")" == *".claude/commands/loom/shipped-new.md"* ]]; then
+    pass "(#17592) command: the tracked source command is hinted and would be committed"
+else
+    fail "(#17592) command: shipped command not hinted/committable (recipe='$commit_line', rc=$LAND_RC); out=$LAND_OUT"
 fi
 
 # --- (#5294) stale-binary regression: a loom-daemon binary compiled before a
@@ -1824,7 +1944,15 @@ fi
 
 stage_dispatchers() {
     cp "$dispatcher_src" "$1/defaults/hooks/guard-destructive.sh" &&
-        cp "$dispatcher_src" "$1/.loom/hooks/guard-destructive.sh"
+        cp "$dispatcher_src" "$1/.loom/hooks/guard-destructive.sh" &&
+        git -C "$1" add -- defaults/hooks/guard-destructive.sh
+}
+
+# The release ships its fallback. The consumer's installed copy can still be
+# tracked or untracked independently.
+write_vendored_source() {
+    printf '#!/usr/bin/env bash\necho %s\n' "${2:-vendored}" > "$1/defaults/hooks/guard-destructive-generic.sh" &&
+        git -C "$1" add -- defaults/hooks/guard-destructive-generic.sh
 }
 
 # write_canonical_guard <repo> [omit-marker ...]: a canonical Repo Skills guard
@@ -1848,8 +1976,7 @@ echo "Test group 14: canonical guard present + tracked vendored guard is preserv
 REPO="$(make_fixture)"
 stage_dispatchers "$REPO" || exit 1
 write_canonical_guard "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 git -C "$REPO" add .loom/hooks/guard-destructive-generic.sh >/dev/null 2>&1
@@ -1903,8 +2030,7 @@ echo "Test group 15: canonical guard present + UNTRACKED vendored guard is still
 REPO="$(make_fixture)"
 stage_dispatchers "$REPO" || exit 1
 write_canonical_guard "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 # Note: intentionally NOT git-added, so this is the normal consumer-repo case
@@ -1940,7 +2066,7 @@ for FORM in "hooks/guard-destructive-generic.sh" ".loom/hooks/guard-destructive-
     REPO="$(make_fixture)"
     stage_dispatchers "$REPO" || exit 1
     write_canonical_guard "$REPO" || exit 1
-    printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+    write_vendored_source "$REPO" || exit 1
     printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
     printf '%s  # keep\nhooks/gaurd-typo.sh  # dead\n' "$FORM" > "$REPO/.loom/resync-ignore"
     for FLAGS in "" "--dry-run"; do
@@ -1960,7 +2086,7 @@ done
 
 echo "Test group 15e: canonical guard absent + pin on generic guard is honoured, not dead (#13680)"
 REPO="$(make_fixture)"
-printf '#!/usr/bin/env bash\necho vendored-new\n' > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" vendored-new || exit 1
 printf 'LOCAL-GUARD\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 printf 'hooks/guard-destructive-generic.sh  # keep\nhooks/gaurd-typo.sh  # dead\n' > "$REPO/.loom/resync-ignore"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -1994,8 +2120,7 @@ stage_dispatchers "$REPO" || exit 1
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard ONLY\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -2023,8 +2148,7 @@ stage_dispatchers "$REPO" || exit 1
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -2057,6 +2181,7 @@ stage_quick_install() {
     stage_dispatchers "$repo" &&
         printf '#!/usr/bin/env bash\necho vendored\n' > "$repo/.loom/hooks/guard-destructive-generic.sh" &&
         cp "$generic_src" "$repo/defaults/hooks/guard-destructive-generic.sh" &&
+        git -C "$repo" add -- defaults/hooks/guard-destructive-generic.sh &&
         cp "$HELPERS_DIR/lib/repo-root.sh" "$repo/.loom/scripts/lib/"
 }
 
@@ -2148,6 +2273,7 @@ stage_upgrade() {
     stage_quick_install "$repo" &&
         cp "$incoming_dispatcher" "$repo/defaults/hooks/guard-destructive.sh" &&
         sed '/^# End of shared canonical guard probes[.]$/q' "$incoming_dispatcher" > "$repo/defaults/scripts/lib/guard-probes.sh" &&
+        git -C "$repo" add -- defaults/scripts/lib/guard-probes.sh &&
         cp "$installed_dispatcher" "$repo/.loom/hooks/guard-destructive.sh" &&
         cp "$SCRIPT" "$repo/.loom/scripts/resync-installed.sh" &&
         cp -R "$HELPERS_DIR/lib/." "$repo/.loom/scripts/lib/"
@@ -2406,6 +2532,9 @@ make_self_update_fixture() {
     mkdir -p "$repo/defaults/scripts" "$repo/.loom/scripts"
     cp "$SCRIPT" "$repo/defaults/scripts/resync-installed.sh"
     chmod +x "$repo/defaults/scripts/resync-installed.sh"
+    # A real source ships the shared inventory beside the script (#17592).
+    cp "$HELPERS_DIR/lib/install-metadata-json.sh" "$repo/defaults/scripts/lib/"
+    git -C "$repo" add -- defaults/scripts/resync-installed.sh defaults/scripts/lib/install-metadata-json.sh || return 1
     {
         head -n 1 "$SCRIPT"
         awk 'BEGIN { for (i = 0; i < 6000; i++) print "# old-installed-version padding line " i }'

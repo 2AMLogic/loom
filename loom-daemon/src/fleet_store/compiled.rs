@@ -14,6 +14,7 @@
 //! | `config.hosts.<host>.defaults` | `fleet/hosts/<host>/defaults.json` | [`super::render`] |
 //! | `config.hosts.<host>.local` | `fleet/hosts/<host>/local.json` | [`super::render`] |
 //! | `repos[].config` | (none — compiled-only, #11738) | [`super::render::repo_targets`] |
+//! | `burst` | (none — compiled-only, #17557) | [`super::burst`] |
 //!
 //! # Transition rules
 //!
@@ -178,6 +179,15 @@ impl Compiled {
             .find(|r| r.get("name").and_then(Value::as_str) == Some(name))?
             .get("config")
             .filter(|c| c.is_object())
+    }
+
+    /// `burst`: the fleet's burst definition (#17557), as the store wrote
+    /// it. `None` when the store defines no burst. Optional, so it is not
+    /// shape-checked by [`parse`]: [`super::burst::from_compiled`] validates
+    /// it, and a malformed block fails that reader alone.
+    #[must_use]
+    pub fn burst(&self) -> Option<&Value> {
+        self.doc.get(super::burst::KEY)
     }
 
     fn host_tier(&self, host: &str, tier: &str) -> Option<&Value> {

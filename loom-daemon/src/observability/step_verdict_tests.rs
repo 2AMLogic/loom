@@ -81,6 +81,7 @@ fn step(role: StepRole, item: u32, outcome: Option<&str>) -> Source {
         sweep_id: id,
         step: role,
         item,
+        end: StepEnd::Exited(Some(0)),
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -631,6 +632,7 @@ fn the_staged_step_reads_only_its_own_log_section() {
         sweep_id: "step-champion_merge-9-2".into(),
         step: StepRole::ChampionMerge,
         item: 9,
+        end: StepEnd::Exited(Some(0)),
         log,
         hold_auth_before: None,
     };
@@ -667,6 +669,7 @@ fn the_detached_tail_bound_applies_to_the_requested_section() {
         sweep_id: "j-4-1".into(),
         step: StepRole::Judge,
         item: 4,
+        end: StepEnd::Exited(Some(0)),
         log,
         hold_auth_before: None,
     }
@@ -694,6 +697,7 @@ fn wrapped_judge_lines_project_like_a_bare_one() {
             sweep_id: "j-4-1".into(),
             step: StepRole::Judge,
             item: 4,
+            end: StepEnd::Exited(Some(0)),
             log_text: Some(format!(
                 "==== loom-daemon dispatch: t sweep_id=j-4-1 item=4 step=judge ====\n{line}\n"
             )),
@@ -741,6 +745,7 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
             sweep_id: id.into(),
             step: StepRole::Judge,
             item: 4,
+            end: StepEnd::Exited(Some(0)),
             log: log.clone(),
             hold_auth_before: None,
         }
@@ -758,12 +763,13 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
         assert_eq!(class_reason(&r), (class, reason), "{id}");
         assert_eq!(r.detail.as_deref(), detail, "{id}");
     }
-    // A sweep the log's headers do not name: no text, the no-evidence
-    // projection (the failed row, no detail).
+    // A sweep the log's headers do not name: no text, so nothing says whether
+    // the session wrote a line (#17686).
     let source = StagedStep {
         sweep_id: "j-4-3".into(),
         step: StepRole::Judge,
         item: 4,
+        end: StepEnd::Exited(Some(0)),
         log: log.clone(),
         hold_auth_before: None,
     }
@@ -778,7 +784,7 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
     let mut records = records_for(&ctx, &Source::Step(source), None, &mut RefusalStore::default());
     assert_eq!(records.len(), 1);
     let r = records.remove(0);
-    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert_eq!(class_reason(&r), ("failed", "log_unreadable"));
     assert_eq!(r.detail.as_deref(), None);
 }
 
@@ -825,6 +831,7 @@ fn the_exporter_leaves_the_registrys_step_cooldowns_unchanged() {
                 sweep_id: "step-champion_merge-11277-1".into(),
                 step: StepRole::ChampionMerge,
                 item: 11277,
+                end: StepEnd::Exited(Some(0)),
                 log: dir.path().join("missing.log"),
                 hold_auth_before: None,
             }),
@@ -928,6 +935,10 @@ fn one_judge(
 }
 
 fn judge_step(item: u32, outcome_line: Option<&str>) -> Source {
+    judge_step_ending(item, outcome_line, StepEnd::Exited(Some(0)))
+}
+
+fn judge_step_ending(item: u32, outcome_line: Option<&str>, end: StepEnd) -> Source {
     let id = format!("step-judge-{item}-1");
     let mut text = format!("==== loom-daemon dispatch: t sweep_id={id} item={item} ====\n");
     if let Some(line) = outcome_line {
@@ -938,6 +949,7 @@ fn judge_step(item: u32, outcome_line: Option<&str>) -> Source {
         sweep_id: id,
         step: StepRole::Judge,
         item,
+        end,
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -1009,7 +1021,147 @@ fn a_judge_step_with_a_noop_line_and_no_write_is_that_noop() {
         Some(&journal(vec![])),
         &mut store,
     );
-    assert_eq!(class_reason(&records.remove(0)), ("failed", "failed"));
+    assert_eq!(class_reason(&records.remove(0)), ("failed", "no_outcome_line"));
+}
+
+/// #17686: a step with no line is named from how it ended, and none of those
+/// reasons is the one an explicit `class=failed` line gets.
+#[test]
+fn a_judge_step_with_no_line_is_named_from_its_end() {
+    let empty = journal(vec![]);
+    for (end, want) in [
+        (StepEnd::Exited(Some(0)), "no_outcome_line"),
+        (StepEnd::TimedOut, "timeout"),
+        (StepEnd::Exited(Some(1)), "exit_nonzero"),
+        (StepEnd::Exited(Some(137)), "exit_nonzero"),
+        (StepEnd::Cancelled, "cancelled"),
+        (StepEnd::Exited(None), "exit_unobserved"),
+    ] {
+        let r = one_judge(
+            &judge_step_ending(31, None, end),
+            Some(&empty),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(class_reason(&r), ("failed", want), "{end:?}");
+        assert_eq!(r.step.reason_set.as_deref(), Some("judge_step_v2"), "{end:?}");
+        assert_eq!(r.detail, None, "{end:?}");
+        assert!(judge::REASONS.contains(&want), "{want} is in the closed set");
+        // The session's own word is `failed` whatever the end was.
+        let line = "LOOM_STEP_OUTCOME role=judge target=31 class=failed reason=crash";
+        let r = one_judge(
+            &judge_step_ending(31, Some(line), end),
+            Some(&empty),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(class_reason(&r), ("failed", "failed"), "{end:?}");
+        assert_eq!(r.detail.as_deref(), Some("crash"), "{end:?}");
+    }
+}
+
+/// #17686: a journaled verdict write or CI refusal still outranks the end,
+/// line or no line.
+#[test]
+fn journaled_judge_evidence_outranks_a_missing_line_at_every_end() {
+    for end in [
+        StepEnd::Exited(Some(0)),
+        StepEnd::TimedOut,
+        StepEnd::Exited(Some(1)),
+        StepEnd::Exited(None),
+    ] {
+        for action in judge::VERDICT_REASONS {
+            let j = journal(vec![verdict_write(1, 31, action, "aaa111")]);
+            let r = one_judge(
+                &judge_step_ending(31, None, end),
+                Some(&j),
+                &mut RefusalStore::default(),
+            );
+            assert_eq!(class_reason(&r), ("verdict", action), "{end:?}");
+            assert_eq!(r.step.reason_set.as_deref(), Some("judge_v1"), "{end:?}");
+        }
+        for reason in ["ci_red", "ci_incomplete"] {
+            let text = format!("<!-- judge:ci-refused:{reason} -->");
+            let j = journal(vec![marker(1, 31, true, &text, Some("bbb222"))]);
+            let r = one_judge(
+                &judge_step_ending(31, None, end),
+                Some(&j),
+                &mut RefusalStore::default(),
+            );
+            assert_eq!(class_reason(&r), ("refused", reason), "{end:?}");
+        }
+    }
+}
+
+/// #17686: a real Claude Judge log with no line, read through the staged
+/// step. The same clean exit whose log, or whose section of it, is not there
+/// to read makes no claim about a line.
+#[test]
+fn only_a_section_that_was_read_reports_no_outcome_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("judge.log");
+    std::fs::write(
+        &log,
+        include_str!(
+            "../sweep_registry/step_spawn/fixtures/claude_judge_final_message_no_line.txt"
+        ),
+    )
+    .unwrap();
+    let project = |sweep_id: &str, log: &Path, end: StepEnd| {
+        let staged = StagedStep {
+            sweep_id: sweep_id.into(),
+            step: StepRole::Judge,
+            item: 4242,
+            end,
+            log: log.to_path_buf(),
+            hold_auth_before: None,
+        };
+        let r = one_judge(
+            &Source::Step(staged.read()),
+            Some(&journal(vec![])),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(r.step.class.as_deref(), Some("failed"));
+        r.reason.unwrap()
+    };
+    let own = "step-judge-4242-1795634287";
+    let clean = StepEnd::Exited(Some(0));
+    assert_eq!(project(own, &log, clean), "no_outcome_line");
+    assert_eq!(project("step-judge-4242-9", &log, clean), "log_unreadable");
+    let gone = dir.path().join("gone.log");
+    assert_eq!(project(own, &gone, clean), "log_unreadable");
+    // These ends explain themselves with no log at all.
+    assert_eq!(project(own, &gone, StepEnd::TimedOut), "timeout");
+    assert_eq!(project(own, &gone, StepEnd::Exited(Some(1))), "exit_nonzero");
+}
+
+/// #17686: a line above the tail bound is still the step's line; cutting it
+/// off would report a line the session did write as missing.
+#[test]
+fn an_outcome_line_above_the_tail_bound_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("judge.log");
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id=step-judge-31-1 item=31 ====\n\
+             EARLIER OUTPUT\n\
+             LOOM_STEP_OUTCOME role=judge target=31 class=noop reason=already_judged\n{}\n",
+            "x".repeat(MAX_LOG_TAIL + 10)
+        ),
+    )
+    .unwrap();
+    let source = StagedStep {
+        sweep_id: "step-judge-31-1".into(),
+        step: StepRole::Judge,
+        item: 31,
+        end: StepEnd::Exited(Some(0)),
+        log,
+        hold_auth_before: None,
+    }
+    .read();
+    let text = source.log_text.as_deref().unwrap();
+    assert!(text.starts_with("LOOM_STEP_OUTCOME"), "read from the line, not before it");
+    let r = one_judge(&Source::Step(source), Some(&journal(vec![])), &mut RefusalStore::default());
+    assert_eq!(class_reason(&r), ("noop", "no_change"));
 }
 
 /// #14898: the line-only `reviewed` fallback carries the head the evaluation
@@ -1161,6 +1313,7 @@ fn a_verdict_journaled_inside_a_session_container_projects_judge_v1_on_the_host(
             sweep_id: "step-judge-31-1".into(),
             step: StepRole::Judge,
             item: 31,
+            end: StepEnd::Exited(Some(0)),
             log: dir.path().join("missing.log"),
             hold_auth_before: None,
         },
@@ -1249,6 +1402,7 @@ fn the_root_close_and_the_record_carry_the_same_verdict() {
             sweep_id: id.to_string(),
             step: StepRole::Judge,
             item,
+            end: StepEnd::Exited(Some(0)),
             log,
             hold_auth_before: None,
         };
@@ -1256,6 +1410,7 @@ fn the_root_close_and_the_record_carry_the_same_verdict() {
             sweep_id: id.to_string(),
             step: StepRole::Judge,
             item,
+            end: StepEnd::Exited(Some(0)),
             log_text: Some(own_section),
             hold_auth_before: None,
         });
@@ -1300,6 +1455,7 @@ fn the_drain_still_emits_the_judge_record_the_close_projected_from() {
                 sweep_id: id.into(),
                 step: StepRole::Judge,
                 item: 41,
+                end: StepEnd::Exited(Some(0)),
                 log,
                 hold_auth_before: None,
             }),
@@ -1460,6 +1616,7 @@ fn role_step(role: StepRole, item: u32, line: Option<(&str, &str)>) -> Source {
         sweep_id: id,
         step: role,
         item,
+        end: StepEnd::Exited(Some(0)),
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -1526,6 +1683,7 @@ fn a_doctor_record_prefers_the_head_its_hand_back_confirmed() {
         let r = one_for("doctor", &source, Some(&journal(entries)));
         assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
         assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+        assert!(!r.applied, "a legacy entry may describe a race");
     }
 }
 
@@ -1579,6 +1737,121 @@ fn a_journaled_hand_back_reads_as_a_moved_item_to_the_ledger() {
     assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"));
     let r = one_for("doctor", &source, Some(&journal(vec![])));
     assert_eq!(r.step.ledger_class.as_deref(), Some("failed"));
+}
+
+/// A hand-back outcome `forge doctor-handback` journaled on PR `number`.
+fn hand_back(minute: u32, number: u32, action: &str, head: Option<&str>) -> JournalEntry {
+    JournalEntry::Applied {
+        at: t(minute),
+        number,
+        is_pr: true,
+        action: action.to_string(),
+        by: "doctor-handback".to_string(),
+        head_sha: head.map(str::to_string),
+    }
+}
+
+/// #17555, the 2AMLogic/2am#9241 row: the hand-back confirmed the pushed
+/// head, answered `FAILED`, and the retry answered `CLAIM-LOST`, so the only
+/// hand-back line in the journal is `handback_failed`. The step ended
+/// `fixed`; its record names the 40-character head and does not say a
+/// hand-back held.
+#[test]
+fn a_doctor_record_names_the_head_a_failed_hand_back_confirmed() {
+    const HEAD: &str = "a74443b8d48295b67c4880a07cb4fabdaac2d8a6";
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![
+        act(1, 77, "claimed"),
+        hand_back(2, 77, "handback_failed", Some(HEAD)),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert_eq!(HEAD.len(), 40);
+    assert_eq!(r.step.ledger_class.as_deref(), Some("verdict"));
+    assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"));
+    assert!(!r.applied, "the hand-back did not hold by its own account");
+    // The retry that did hold makes it both: either line names the head.
+    let j = journal(vec![
+        act(1, 77, "claimed"),
+        hand_back(2, 77, "handback_failed", Some(HEAD)),
+        hand_back(3, 77, "handback_succeeded", Some(HEAD)),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert!(r.applied);
+    // A step that ended `failed` on that hand-back keeps the head too.
+    let failed = role_step(StepRole::Doctor, 77, Some(("failed", "handback_failed")));
+    let j = journal(vec![hand_back(2, 77, "handback_failed", Some(HEAD))]);
+    let r = one_for("doctor", &failed, Some(&j));
+    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert!(!r.applied);
+}
+
+#[test]
+fn a_newer_race_controls_applied_without_erasing_an_earlier_confirmed_head() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![
+        hand_back(1, 77, "handback_succeeded", Some("abc1234")),
+        hand_back(2, 77, "handback_raced", None),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
+    assert!(!r.applied);
+}
+
+/// #17555: the `fixed_pushed`, `verdict` / `fixed` rows with no head, and
+/// what tells them apart. The ledger reads `verdict` on the claim write
+/// alone, so it says nothing about a push; `applied` says whether a
+/// hand-back that held is behind the `fixed`.
+#[test]
+fn applied_separates_a_same_sha_hand_back_from_a_fixed_with_no_hand_back_behind_it() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    for (entries, applied, why) in [
+        // The claim alone: no hand-back was journaled by this step.
+        (vec![act(1, 77, "claimed")], false, "claim only"),
+        // A same-SHA hand-back that held: nothing was pushed.
+        (
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 77, "handback_succeeded", None),
+            ],
+            true,
+            "same-SHA hand-back",
+        ),
+        // Another PR's hand-back, or another command's line, is not this one's.
+        (
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 78, "handback_succeeded", None),
+            ],
+            false,
+            "another PR",
+        ),
+        (
+            vec![
+                act(1, 77, "claimed"),
+                applied_at_head(2, 77, "approved", "verdict-labels", "abc"),
+            ],
+            false,
+            "another command",
+        ),
+    ] {
+        let r = one_for("doctor", &source, Some(&journal(entries)));
+        assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"), "{why}");
+        assert_eq!(r.step.ledger_class.as_deref(), Some("verdict"), "{why}");
+        assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"), "{why}");
+        assert_eq!(r.step.head_sha, None, "{why}");
+        assert_eq!(r.applied, applied, "{why}");
+    }
+    // A held hand-back is behind a `verdict` only: a step with no outcome
+    // line projects `failed`, and that verdict rests on no write.
+    let no_line = role_step(StepRole::Doctor, 77, None);
+    let j = journal(vec![hand_back(2, 77, "handback_succeeded", Some("abc1234"))]);
+    let r = one_for("doctor", &no_line, Some(&j));
+    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert!(!r.applied);
 }
 
 #[test]
@@ -1690,11 +1963,831 @@ fn a_judge_step_without_a_refusal_passes_its_outcome_through() {
         (Some(("noop", "x")), "noop", "no_change"),
         (Some(("refused", "x")), "refused", "declined"),
         (Some(("failed", "x")), "failed", "failed"),
-        (None, "failed", "failed"),
+        // #17686: no line at all is not the session saying `failed`.
+        (None, "failed", "no_outcome_line"),
     ] {
         let r = one_for("judge", &role_step(StepRole::Judge, 88, line), Some(&journal(vec![])));
         assert_eq!(class_reason(&r), (class, reason), "{line:?}");
         assert!(judge::REASONS.contains(&reason));
         assert_eq!(r.step.head_sha, None);
+    }
+}
+
+fn champion_dispatch_header(sweep_id: &str, item: u32) -> String {
+    format!(
+        "==== loom-daemon dispatch: 2026-12-13T07:00:00Z sweep_id={sweep_id} item={item} step=champion_merge ====\n"
+    )
+}
+
+fn codex_champion_reply_log(sweep_id: &str, item: u32, reply_tail: &str) -> String {
+    format!(
+        "{}\
+         spawn-worker: runtime=codex (from global-environment)\n\
+         # LOOM_RUNTIME_RESOLVED runtime=codex\n\
+         # LOOM_CLI_START runtime=codex\n\
+         user\n\
+         `CHAMPION-STEP mode=<pr|issue|non-item> item=<N|-> outcome=<merged|held|not-eligible>`\n\
+         codex\n\
+         {reply_tail}\n\
+         tokens used\n\
+         53,715\n\
+         # LOOM_TERMINAL_RESULT v=4 provider=codex account=agent-4 category=SUCCESS exit_code=0 model=gpt-6.2-sol effort=medium tier=none\n",
+        champion_dispatch_header(sweep_id, item),
+    )
+}
+
+fn claude_champion_reply_log(sweep_id: &str, item: u32, reply_tail: &str) -> String {
+    format!(
+        "{}\
+         spawn-worker: runtime=claude (from global-environment)\n\
+         # LOOM_RUNTIME_RESOLVED runtime=claude\n\
+         # LOOM_CLI_START runtime=claude\n\
+         {reply_tail}\n\
+         [2026-12-13T07:01:00Z] [INFO] Claude CLI completed successfully\n\
+         [2026-12-13T07:01:00Z] [INFO] Claude wrapper exiting with code 0\n\
+         [claude-wrapper] reaping 3 residual process(es) in process group 1168880 at exit (#6192): 1176827 1176851 1177151\n",
+        champion_dispatch_header(sweep_id, item),
+    )
+}
+
+fn champion_span_and_verdict(
+    log: &Path,
+    sweep_id: &str,
+    item: u32,
+    runtime: &str,
+    journal: Option<&Journal>,
+) -> (crate::telemetry::trace::TraceAttributes, PassVerdictRecord) {
+    champion_span_and_verdict_at_exit(log, sweep_id, item, runtime, 0, journal)
+}
+
+fn champion_span_and_verdict_at_exit(
+    log: &Path,
+    sweep_id: &str,
+    item: u32,
+    runtime: &str,
+    exit_code: i32,
+    journal: Option<&Journal>,
+) -> (crate::telemetry::trace::TraceAttributes, PassVerdictRecord) {
+    use crate::sweep_registry::step_spawn::{capture, span};
+    let role = StepRole::ChampionMerge;
+    let line = capture::read_outcome_line(log, sweep_id, role, item);
+    let section = capture::section_outcome(log, sweep_id, role, item);
+    let end = StepEnd::Exited(Some(exit_code));
+    let tick = capture::tick_outcome(role, end, line.as_ref());
+    let (_, span_attrs) = span::sweep_close(
+        end,
+        line.as_ref(),
+        &tick,
+        role,
+        Some(runtime),
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        section.as_ref(),
+        None,
+    );
+    let staged = StagedStep {
+        sweep_id: sweep_id.to_string(),
+        step: role,
+        item,
+        end,
+        log: log.to_path_buf(),
+        hold_auth_before: None,
+    };
+    let record = one(&Source::Step(staged.read()), journal, &mut RefusalStore::default(), t(5));
+    (span_attrs, record)
+}
+
+#[test]
+fn wrapped_champion_merge_outcomes_reach_span_and_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step-champion_merge-7.log");
+    let sweep_id = "step-champion_merge-7-1797148285";
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    type LogBuilder = fn(&str, u32, &str) -> String;
+    let formats: &[(&str, &str, LogBuilder)] = &[
+        ("codex-backtick", "codex", |id, item, line| {
+            codex_champion_reply_log(id, item, &format!("Summary for PR #{item}.\n\n`{line}`"))
+        }),
+        ("codex-interleaved", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    "Summary for PR #{item}.\n\n`{line}`\n[2026-12-13T07:01:00Z] spawn-codex: session finished"
+                ),
+            )
+        }),
+        ("codex-captured-stdout", "codex", |id, item, line| {
+            format!(
+                "{}# LOOM_CLI_START runtime=codex transport=direct stdout_capture=current capture_lines=1\n{line}\n\n\
+                 # LOOM_CODEX_STDOUT_BEGIN current\n{line}\n# LOOM_CODEX_STDOUT_END current\n",
+                champion_dispatch_header(id, item)
+            )
+        }),
+        ("codex-json-agent-message", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Summary for PR #{item}.\n\n{line}"}}}}"#
+                ),
+            )
+            .replace(
+                "# LOOM_CLI_START runtime=codex\n",
+                "# LOOM_CLI_START runtime=codex output_format=json\n",
+            )
+        }),
+        ("codex-json-text", "codex", |id, item, line| {
+            codex_champion_reply_log(
+                id,
+                item,
+                &format!(r#"{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}"#),
+            )
+        }),
+        ("claude-backtick", "claude", |id, item, line| {
+            claude_champion_reply_log(id, item, &format!("Summary for PR #{item}.\n\n`{line}`"))
+        }),
+        ("claude-json-assistant", "claude", |id, item, line| {
+            claude_champion_reply_log(
+                id,
+                item,
+                &format!(
+                    r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}]}}}}"#
+                ),
+            )
+        }),
+        ("claude-json-text", "claude", |id, item, line| {
+            claude_champion_reply_log(
+                id,
+                item,
+                &format!(r#"{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}"#),
+            )
+        }),
+        ("opencode-json", "opencode", |id, item, line| {
+            let text = serde_json::json!({
+                "type": "text", "sessionID": "ses_champion",
+                "part": {"type": "text", "text": format!("Summary for PR #{item}.\n\n{line}")}
+            });
+            format!(
+                "{}# LOOM_CLI_START runtime=opencode\n{text}\n{}\n",
+                champion_dispatch_header(id, item),
+                r#"{"type":"step_finish","sessionID":"ses_champion","part":{"type":"step-finish","reason":"stop"}}"#
+            )
+        }),
+        ("antigravity-json", "agy", |id, item, line| {
+            let fixture =
+                include_str!("../../tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl");
+            let (events, result) = fixture.trim_end().rsplit_once('\n').unwrap();
+            let mut result: serde_json::Value = serde_json::from_str(result).unwrap();
+            result["result"]["response"] =
+                serde_json::json!(format!("Summary for PR #{item}.\n\n{line}\n"));
+            format!(
+                "{}# LOOM_CLI_START runtime=agy\n{events}\n{result}\n",
+                champion_dispatch_header(id, item)
+            )
+        }),
+        ("pi-json", "pi", |id, item, line| {
+            let message = serde_json::json!({
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": line}]
+            });
+            let end = serde_json::json!({"type": "message_end", "message": message});
+            let trailer = serde_json::json!({"type": "agent_end", "messages": [message]});
+            format!(
+                "{}# LOOM_CLI_START runtime=pi\n{end}\n{trailer}\n",
+                champion_dispatch_header(id, item)
+            )
+        }),
+        ("kimi-json", "kimi", |id, item, line| {
+            let message = serde_json::json!({"role": "assistant", "content": line});
+            let trailer = serde_json::json!({"role": "meta", "type": "session.resume_hint"});
+            format!(
+                "{}# LOOM_CLI_START runtime=kimi\n{message}\n{trailer}\n",
+                champion_dispatch_header(id, item)
+            )
+        }),
+    ];
+
+    let no_writes = journal(vec![]);
+    for (fmt_name, runtime, build_log) in formats {
+        for (line, want_class, want_reason) in [
+            ("CHAMPION-STEP mode=pr item=7 outcome=merged".to_string(), "verdict", "merged"),
+            (format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}"), "noop", "held"),
+            (
+                "CHAMPION-STEP mode=pr item=7 outcome=not-eligible".to_string(),
+                "refused",
+                "not_eligible",
+            ),
+        ] {
+            std::fs::write(&log, build_log(sweep_id, 7, &line)).unwrap();
+            let (span_attrs, rec) =
+                champion_span_and_verdict(&log, sweep_id, 7, runtime, Some(&no_writes));
+            assert_eq!(span_attrs["loom.runtime"], *runtime, "{fmt_name} {line}");
+            assert_eq!(span_attrs["loom.step.outcome.class"], want_class, "{fmt_name} {line}");
+            assert_eq!(span_attrs["loom.step.outcome.reason"], want_reason, "{fmt_name} {line}");
+            assert!(!span_attrs.contains_key("loom.step.outcome.gate"), "{fmt_name} {line}");
+            assert_eq!(class_reason(&rec), (want_class, want_reason), "{fmt_name} {line}");
+            assert_eq!(rec.verdict, want_class, "{fmt_name} {line}");
+            assert_eq!(rec.detail, None, "{fmt_name} {line}");
+            assert_eq!(rec.step.sweep_id.as_deref(), Some(sweep_id), "{fmt_name} {line}");
+            if want_reason == "held" {
+                use crate::sweep_registry::step_spawn::capture::section_outcome;
+                let parsed = section_outcome(&log, sweep_id, StepRole::ChampionMerge, 7).unwrap();
+                assert_eq!(parsed.outcome.evaluated_head.as_deref(), Some(head), "{fmt_name}");
+                assert_eq!(rec.step.ledger_class.as_deref(), Some("noop"), "{fmt_name}");
+                assert_eq!(rec.step.ledger_reason.as_deref(), Some("held"), "{fmt_name}");
+            }
+        }
+    }
+
+    let later_dispatch = format!(
+        "{}{}",
+        codex_champion_reply_log("c-7-1", 7, "Prose only; no terminal outcome."),
+        codex_champion_reply_log(
+            "c-7-2",
+            7,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=merged"}}"#,
+        )
+    );
+    let other_target =
+        codex_champion_reply_log("c-7-1", 7, "`CHAMPION-STEP mode=pr item=8 outcome=merged`");
+    let wrong_mode = claude_champion_reply_log(
+        "c-7-1",
+        7,
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"CHAMPION-STEP mode=issue item=7 outcome=promoted"}]}}"#,
+    );
+    let missing_outcome =
+        claude_champion_reply_log("c-7-1", 7, "PR #7 checked; forgot to print the terminal line.");
+
+    for (case_name, runtime, content) in [
+        ("later-dispatch", "codex", later_dispatch),
+        ("other-target", "codex", other_target),
+        ("wrong-mode", "claude", wrong_mode),
+        ("missing-outcome", "claude", missing_outcome),
+    ] {
+        std::fs::write(&log, content).unwrap();
+        let (span_attrs, rec) = champion_span_and_verdict(&log, "c-7-1", 7, runtime, None);
+        assert_eq!(span_attrs["loom.step.outcome.class"], "none", "{case_name}");
+        assert!(!span_attrs.contains_key("loom.step.outcome.reason"), "{case_name}");
+        assert!(!span_attrs.contains_key("loom.step.outcome.gate"), "{case_name}");
+        assert_eq!(class_reason(&rec), ("failed", "unclassified"), "{case_name}");
+        assert_eq!(rec.detail.as_deref(), Some("no_step_line"), "{case_name}");
+    }
+}
+
+fn codex_agent_message(text: &str) -> String {
+    serde_json::json!({
+        "type": "item.completed",
+        "item": {"id": "item_1", "type": "agent_message", "text": text}
+    })
+    .to_string()
+}
+
+#[test]
+fn champion_ignores_quoted_outcomes_and_keeps_terminal_line_diagnostics() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    const OLD_LINE: &str = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let no_writes = journal(vec![]);
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: ITEM,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let prose = format!("Previous run reported `{OLD_LINE}`. This run stopped.");
+    let quoted = format!("Previous run reported:\n> {OLD_LINE}\n\nThis run stopped.");
+    let courtesy = format!("I checked the PR.\n{OLD_LINE}\n\nThanks for reviewing.");
+    let missing = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7");
+    let unknown = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7 outcome=bogus");
+    for (reply, diagnostic) in [
+        (prose, "no_step_line"),
+        (quoted, "no_step_line"),
+        (courtesy, "no_step_line"),
+        (format!("{OLD_LINE}\n\nThis run stopped."), "no_step_line"),
+        (missing, "missing_outcome"),
+        (unknown, "unknown_outcome:bogus"),
+        (
+            format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7 outcome=held/requeued"),
+            "unknown_outcome:heldrequeued",
+        ),
+    ] {
+        for output in [reply.clone(), codex_agent_message(&reply)] {
+            std::fs::write(&log, codex_champion_reply_log(SWEEP, ITEM, &output)).unwrap();
+            let (span, record) =
+                champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&no_writes));
+            assert_eq!(span["loom.step.outcome.class"], "none", "{output}");
+            assert_eq!(class_reason(&record), ("failed", "unclassified"), "{output}");
+            assert_eq!(record.detail.as_deref(), Some(diagnostic), "{output}");
+            assert_eq!(record.step.ledger_class.as_deref(), Some("failed"), "{output}");
+            assert_eq!(record.step.ledger_reason.as_deref(), Some("unclassified"), "{output}");
+
+            let (_, record) = champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&release));
+            if diagnostic == "no_step_line" {
+                assert_eq!(class_reason(&record), ("noop", "ci_pending"), "{output}");
+                assert_eq!(record.detail.as_deref(), Some("ci_pending"), "{output}");
+            } else {
+                assert_eq!(class_reason(&record), ("failed", "unclassified"), "{output}");
+                assert_eq!(record.detail.as_deref(), Some(diagnostic), "{output}");
+            }
+        }
+    }
+}
+
+#[test]
+fn interrupted_champion_replies_leave_room_for_the_typed_release() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    const QUOTED: &str = "The previous run reported:\n\nCHAMPION-STEP mode=pr item=7 outcome=held";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let no_writes = journal(vec![]);
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: ITEM,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+
+    let ended = champion_test_step(&log, SWEEP, ITEM);
+    let codex = codex_agent_message(QUOTED);
+    let commentary = serde_json::json!({
+        "type": "item.completed",
+        "item": {"type": "agent_message", "phase": "commentary", "text": QUOTED}
+    });
+    let command = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"done"}}"#;
+    let failed = r#"{"type":"turn.failed","error":{"message":"connection lost"}}"#;
+    let claude = serde_json::json!({
+        "type": "assistant", "message": {"content": [{"type": "text", "text": QUOTED}]}
+    });
+    let claude_tool = serde_json::json!({
+        "type": "assistant",
+        "message": {"content": [
+            {"type": "text", "text": QUOTED},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}
+        ]}
+    });
+    let claude_error =
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"connection lost"}"#;
+    for (name, runtime, output) in [
+        ("interrupted-codex-commentary", "codex", format!("{codex}\n{commentary}")),
+        ("failed-codex-turn", "codex", format!("{codex}\n{command}\n{failed}")),
+        ("codex-failure-alone", "codex", format!("{codex}\n{failed}")),
+        ("codex-unfinished-turn", "codex", format!("{codex}\n{command}")),
+        ("failed-claude-turn", "claude", format!("{claude_tool}\n{claude_error}")),
+        ("claude-error-alone", "claude", format!("{claude}\n{claude_error}")),
+        ("claude-unfinished-tool", "claude", claude_tool.to_string()),
+    ] {
+        let body = if runtime == "codex" {
+            format!(
+                "{}# LOOM_CLI_START runtime=codex output_format=json\n{output}\n",
+                champion_dispatch_header(SWEEP, ITEM)
+            )
+        } else {
+            claude_champion_reply_log(SWEEP, ITEM, &output)
+        };
+        std::fs::write(&log, body).unwrap();
+
+        assert!(crate::step_dispatch::step_end::outcome_line(&ended).is_none(), "{name}");
+        let (span, record) =
+            champion_span_and_verdict_at_exit(&log, SWEEP, ITEM, runtime, 1, Some(&no_writes));
+        assert_eq!(span["loom.step.outcome.class"], "none", "{name}");
+        assert_eq!(class_reason(&record), ("failed", "unclassified"), "{name}");
+        assert_eq!(record.detail.as_deref(), Some("no_step_line"), "{name}");
+
+        let (_, record) = champion_span_and_verdict(&log, SWEEP, ITEM, runtime, Some(&release));
+        assert_eq!(class_reason(&record), ("noop", "ci_pending"), "{name}");
+        assert_eq!(record.detail.as_deref(), Some("ci_pending"), "{name}");
+    }
+}
+
+#[test]
+fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
+    use crate::step_dispatch::{
+        outcome_ledger::{effect_of, Effect},
+        step_end,
+    };
+    use std::{fs, io::Write};
+
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let held = format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}");
+    let claude_result = |text: &str| {
+        serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text})
+            .to_string()
+    };
+    let stream = "output_format=stream-json";
+    let closed_block = serde_json::json!({
+        "type": "assistant",
+        "message": {"stop_reason": null, "content": [
+            {"type": "text", "text": format!("Previous hold:\n{held}")}
+        ]}
+    });
+    let quote = format!("CI is pending. A previous run reported:\n{}", codex_agent_message(&held));
+    let with_header = format!(
+        "I checked the previous dispatch:\n{}\nCurrent result:\n{held}",
+        champion_dispatch_header("previous", ITEM)
+    );
+    let verbose = |result: serde_json::Value| {
+        serde_json::json!([
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": held}]}},
+            result,
+        ])
+    };
+    let success =
+        serde_json::json!({"type": "result", "subtype": "success", "result": with_header});
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: ITEM,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let no_writes = journal(vec![]);
+    let ended = champion_test_step(&log, SWEEP, ITEM);
+    let post = step_end::post_state(ended.role, &["loom:pr".into()], false);
+
+    let text = "stdout_capture=capture-1 capture_lines=1";
+    let json = "output_format=json";
+    for (format, reply, exit_code, relay_failed, expect_hold) in [
+        (stream, closed_block.to_string(), 143, false, false),
+        (
+            stream,
+            format!("{closed_block}\n{}", claude_result("Still checking CI.")),
+            0,
+            false,
+            false,
+        ),
+        (stream, format!("{closed_block}\n{}", claude_result(&held)), 0, false, true),
+        (json, claude_result(&quote), 0, false, false),
+        (text, quote.clone(), 0, false, false),
+        (text, format!("Previous Claude run:\n{}", claude_result(&held)), 0, false, false),
+        (text, held.clone(), 0, true, true),
+        (text, with_header, 0, true, true),
+        (text, format!("{held}\nThanks for reviewing."), 0, false, false),
+        (text, held.clone(), 23, false, false),
+        (text, String::new(), 0, false, false),
+        (json, verbose(success.clone()).to_string(), 0, false, true),
+        (json, serde_json::to_string_pretty(&verbose(success)).unwrap(), 0, true, true),
+        (
+            json,
+            verbose(serde_json::json!({"type":"result","is_error":true})).to_string(),
+            0,
+            false,
+            false,
+        ),
+        (
+            json,
+            verbose(serde_json::json!({"type":"result","subtype":"success","result":quote}))
+                .to_string(),
+            0,
+            false,
+            false,
+        ),
+        (json, claude_result(&held), 0, false, true),
+        (json, claude_result(&held), 0, true, true),
+        (
+            "output_format=stream-json",
+            format!("{}\n{}", claude_result(&held), codex_agent_message("foreign event")),
+            0,
+            true,
+            true,
+        ),
+    ] {
+        let mut sink = fs::File::create(&log).unwrap();
+        sink.write_all(champion_dispatch_header(SWEEP, ITEM).as_bytes())
+            .unwrap();
+        writeln!(sink, "# LOOM_CLI_START runtime=claude {format}\n{reply}\nCLI diagnostic")
+            .unwrap();
+        if format == text && exit_code == 0 {
+            let last = reply
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            writeln!(
+                sink,
+                "\n# LOOM_CLAUDE_STDOUT_BEGIN capture-1\n{last}\n# LOOM_CLAUDE_STDOUT_END capture-1"
+            )
+            .unwrap();
+        }
+        if relay_failed {
+            // The host supervisor reports a failed drain on stderr after
+            // the session's stdout has finished, without changing its exit.
+            writeln!(
+                sink,
+                "{}test-seat (docker exec exited 125: simulated engine failure)",
+                crate::session_exec::journal_relay::DRAIN_FAILURE_PREFIX
+            )
+            .unwrap();
+        }
+
+        // A genuine subsequent dispatch is present even when the first
+        // launch failed before it could publish a reply.
+        writeln!(
+            sink,
+            "{}# LOOM_CLI_START runtime=claude output_format=text\n{held}",
+            champion_dispatch_header("later", ITEM)
+        )
+        .unwrap();
+        let (span, row) = champion_span_and_verdict_at_exit(
+            &log,
+            SWEEP,
+            ITEM,
+            "claude",
+            exit_code,
+            Some(if expect_hold { &no_writes } else { &release }),
+        );
+        let line = step_end::outcome_line(&ended);
+        let run = step_end::run_of(&ended, line.as_ref(), Some(post));
+        let effect = effect_of(ended.role, &run.outcome, ended.ran_for, &Default::default());
+        if expect_hold {
+            assert_eq!(span["loom.step.outcome.reason"], "held", "{format}: {reply}");
+            assert_eq!(class_reason(&row), ("noop", "held"), "{format}: {reply}");
+            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{format}: {reply}");
+            assert_eq!(effect, Effect::ForgeLadder, "{format}: {reply}");
+        } else {
+            assert_eq!(span["loom.step.outcome.class"], "none", "{format}: {reply}");
+            assert_eq!(class_reason(&row), ("noop", "ci_pending"), "{format}: {reply}");
+            assert_eq!(line, None, "{format}: {reply}");
+            assert_eq!(effect, Effect::FastFailWindow, "{format}: {reply}");
+        }
+    }
+}
+
+fn champion_test_step(
+    log: &Path,
+    sweep_id: &str,
+    item: u32,
+) -> crate::sweep_registry::step_spawn::ended::EndedStep {
+    use crate::sweep_registry::step_spawn::ended::EndedStep;
+    use std::time::Duration;
+
+    EndedStep {
+        sweep_id: sweep_id.into(),
+        item,
+        role: StepRole::ChampionMerge,
+        log_path: log.to_owned(),
+        ran_for: Duration::from_secs(20),
+        timed_out: false,
+        provider_refusal: None,
+        launch_rejection: None,
+        sandbox_unavailable: false,
+        attempt: Default::default(),
+    }
+}
+
+// Freehand's CLI returns JSON, but its launcher has already decoded the summary.
+#[cfg(unix)]
+#[test]
+fn freehand_summary_is_read_once_by_all_champion_consumers() {
+    use crate::step_dispatch::step_end;
+    use std::{fs, io::Write, process::Command};
+
+    const SWEEP: &str = "step-champion_merge-7-1";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-freehand.sh");
+    let cli = dir.path().join("freehand");
+    crate::exec_test_support::write_executable(
+        &cli,
+        "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$EVENT\"\n",
+    );
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={HEAD}");
+    let release = journal(vec![JournalEntry::Released {
+        at: t(3),
+        number: 7,
+        outcome: "skipped".into(),
+        reason: Some("ci_pending".into()),
+    }]);
+    let ended = champion_test_step(&log, SWEEP, 7);
+    for (summary, expected) in [
+        (
+            format!("CI is pending. Previous run:\n{}", codex_agent_message(&held)),
+            "ci_pending",
+        ),
+        (format!("Checked the current PR.\n{held}"), "held"),
+    ] {
+        let mut sink = fs::File::create(&log).unwrap();
+        sink.write_all(champion_dispatch_header(SWEEP, 7).as_bytes())
+            .unwrap();
+        let event = serde_json::json!({"type": "result", "status": "ok", "summary": summary});
+        let exit = Command::new("bash")
+            .arg(&adapter)
+            .args(["-p", "/loom:champion --pr 7"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("LOOM_WORKSPACE", dir.path())
+            .env("LOOM_FREEHAND_BIN", &cli)
+            .env("EVENT", event.to_string())
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink)
+            .status()
+            .unwrap();
+        assert!(exit.success(), "{}", fs::read_to_string(&log).unwrap());
+        let output = fs::read_to_string(&log).unwrap();
+        let start = "# LOOM_CLI_START runtime=freehand";
+        let declared = format!("{start} output_format=text");
+        assert!(output.lines().any(|line| line == declared));
+        for body in [&output, &output.replacen(&declared, start, 1)] {
+            fs::write(&log, body).unwrap();
+            let (span, row) = champion_span_and_verdict(&log, SWEEP, 7, "freehand", Some(&release));
+            assert_eq!(class_reason(&row), ("noop", expected));
+            let line = step_end::outcome_line(&ended);
+            if expected == "held" {
+                assert_eq!(span["loom.step.outcome.reason"], "held");
+                assert_eq!(line.unwrap().evaluated_head.as_deref(), Some(HEAD));
+            } else {
+                assert_eq!(span["loom.step.outcome.class"], "none");
+                assert_eq!(line, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_claude_result_cannot_displace_the_terminal_assistant_line() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let reply = format!("{}\nCHAMPION-STEP mode=pr item=7 outcome=held", "x".repeat(MAX_LOG_TAIL));
+    let assistant = serde_json::json!({
+        "type": "assistant",
+        "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": reply}]}
+    });
+    let result = serde_json::json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": reply
+    });
+    std::fs::write(&log, claude_champion_reply_log(SWEEP, ITEM, &format!("{assistant}\n{result}")))
+        .unwrap();
+    let (span, record) =
+        champion_span_and_verdict(&log, SWEEP, ITEM, "claude", Some(&journal(vec![])));
+    assert_eq!(span["loom.step.outcome.class"], "noop");
+    assert_eq!(span["loom.step.outcome.reason"], "held");
+    assert_eq!(class_reason(&record), ("noop", "held"));
+    assert_eq!(record.detail, None);
+    assert_eq!(record.step.ledger_reason.as_deref(), Some("held"));
+}
+
+#[test]
+fn champion_tab_separated_fields_survive_json_framing() {
+    const ITEM: u32 = 7;
+    const SWEEP: &str = "step-champion_merge-7-1797148285";
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    let reply = "Done.\n\nCHAMPION-STEP\tmode=pr\titem=7\toutcome=held";
+    let with_json = format!(
+        "{}\n{}",
+        codex_agent_message(reply),
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#
+    );
+    let long_reply = format!("{}\n\n{reply}", "Summary. ".repeat(MAX_LOG_TAIL / 8));
+    let with_long_json = codex_agent_message(&long_reply);
+    let final_answer = serde_json::json!({
+        "type": "item.completed",
+        "item": {"type": "agent_message", "phase": "final_answer", "text": reply}
+    })
+    .to_string();
+    let journal = journal(vec![]);
+    for output in [reply, &with_json, &with_long_json, &final_answer] {
+        std::fs::write(&log, codex_champion_reply_log(SWEEP, ITEM, output)).unwrap();
+        let (span, record) = champion_span_and_verdict(&log, SWEEP, ITEM, "codex", Some(&journal));
+        assert_eq!(span["loom.step.outcome.class"], "noop", "{output}");
+        assert_eq!(span["loom.step.outcome.reason"], "held", "{output}");
+        assert_eq!(class_reason(&record), ("noop", "held"), "{output}");
+        assert_eq!(record.detail, None, "{output}");
+        assert_eq!(record.step.ledger_class.as_deref(), Some("noop"), "{output}");
+        assert_eq!(record.step.ledger_reason.as_deref(), Some("held"), "{output}");
+    }
+}
+
+#[test]
+fn champion_span_and_verdict_join_preserves_stop_gates_and_rejection_criteria() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step-champion_merge-11.log");
+    let sweep_id = "step-champion_merge-11-1797148290";
+
+    for (name, runtime, body, span_reason, span_gate, verdict_reason, raw_detail, ledger_reason) in [
+        (
+            "codex-skipped-ci-pending",
+            "codex",
+            codex_champion_reply_log(
+                sweep_id,
+                11,
+                r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"CI still running.\n\nCHAMPION-STEP mode=pr item=11 outcome=skipped reason=ci_pending"}}"#,
+            ),
+            "skipped",
+            Some("ci_pending"),
+            "ci_pending",
+            "ci_pending",
+            "skipped",
+        ),
+        (
+            "claude-requeued-merge-rc7",
+            "claude",
+            claude_champion_reply_log(
+                sweep_id,
+                11,
+                "Merge retried.\n\n`CHAMPION-STEP mode=pr item=11 outcome=requeued reason=merge_rc7`",
+            ),
+            "requeued",
+            Some("merge_rc7"),
+            "merge_rc7",
+            "merge_rc7",
+            "requeued",
+        ),
+        (
+            "codex-skipped-broker-unavailable",
+            "codex",
+            codex_champion_reply_log(
+                sweep_id,
+                11,
+                "`CHAMPION-STEP mode=pr item=11 outcome=skipped reason=broker_unavailable`",
+            ),
+            "broker_unavailable",
+            None,
+            "broker_unavailable",
+            "broker_unavailable",
+            "broker_unavailable",
+        ),
+    ] {
+        std::fs::write(&log, body).unwrap();
+        let (span_attrs, rec) = champion_span_and_verdict(&log, sweep_id, 11, runtime, None);
+        assert_eq!(span_attrs["loom.step.outcome.class"], "noop", "{name}");
+        assert_eq!(span_attrs["loom.step.outcome.reason"], span_reason, "{name}");
+        assert_eq!(
+            span_attrs.get("loom.step.outcome.gate").map(String::as_str),
+            span_gate,
+            "{name}"
+        );
+        assert_eq!(class_reason(&rec), ("noop", verdict_reason), "{name}");
+        assert_eq!(rec.detail.as_deref(), Some(raw_detail), "{name}");
+        assert_ne!(rec.detail.as_deref(), Some("no_step_line"), "{name}");
+        assert_eq!(rec.step.ledger_class.as_deref(), Some("noop"), "{name}");
+        assert_eq!(rec.step.ledger_reason.as_deref(), Some(ledger_reason), "{name}");
+        assert_eq!(rec.step.sweep_id.as_deref(), Some(sweep_id), "{name}");
+    }
+
+    let rejected_log = codex_champion_reply_log(
+        sweep_id,
+        11,
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"CI red.\n\n`CHAMPION-STEP mode=pr item=11 outcome=rejected`"}}"#,
+    );
+    std::fs::write(&log, &rejected_log).unwrap();
+    let j = journal(vec![marker(1, 11, true, CI_MARKER, Some("abc1234"))]);
+    let (span_attrs, rec) = champion_span_and_verdict(&log, sweep_id, 11, "codex", Some(&j));
+    assert_eq!(span_attrs["loom.step.outcome.class"], "verdict");
+    assert_eq!(span_attrs["loom.step.outcome.reason"], "rejected");
+    assert_eq!(class_reason(&rec), ("refused", "ci_failing"));
+    assert_eq!(rec.step.criterion_key.as_deref(), Some("ci-status"));
+    assert_eq!(rec.step.reason_key.as_deref(), Some("Lint,Rust Unit Tests"));
+    assert_eq!(rec.step.head_sha.as_deref(), Some("abc1234"));
+    assert_eq!(rec.detail, None);
+    assert!(rec.applied);
+
+    let (span_attrs, rec) =
+        champion_span_and_verdict(&log, sweep_id, 11, "codex", Some(&journal(vec![])));
+    assert_eq!(span_attrs["loom.step.outcome.class"], "verdict");
+    assert_eq!(span_attrs["loom.step.outcome.reason"], "rejected");
+    assert_eq!(class_reason(&rec), ("refused", "unknown"));
+    assert_eq!(rec.detail, None);
+}
+
+#[test]
+fn wrapped_champion_promotion_lines_project_like_bare_ones() {
+    for (line, expected) in [
+        ("`CHAMPION-STEP mode=issue item=42 outcome=promoted`", ("verdict", "promoted")),
+        (
+            r#"{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=issue item=42 outcome=failed\n"}"#,
+            ("failed", "failed"),
+        ),
+    ] {
+        let source = Source::Step(StepSource {
+            sweep_id: "step-champion_promote-42-1".into(),
+            step: StepRole::ChampionPromote,
+            item: 42,
+            end: StepEnd::Exited(Some(0)),
+            log_text: Some(format!("{line}\n")),
+            hold_auth_before: None,
+        });
+        let r = one(&source, Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
+        assert_eq!(class_reason(&r), expected, "{line}");
     }
 }
