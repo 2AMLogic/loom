@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Stateful gh fixture for the workflow commands. Reject every unexpected mutation."""
 
+import fcntl
 import json
 import os
 import sys
@@ -36,6 +37,29 @@ def objects(names):
     return [{"name": name} for name in names]
 
 
+def apply_changes(directory):
+    if directory.is_dir():
+        for change in directory.iterdir():
+            change.replace(root / change.name)
+        directory.rmdir()
+
+
+# Publish the queued fixture change on the first forge call made under the
+# writer's real repository lock. This avoids sleeps or process scheduling races.
+after_lock = root / "after-lock"
+if after_lock.is_dir():
+    for path in root.rglob("unpark-notices/*/lock"):
+        with path.open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                apply_changes(after_lock)
+        break
+
+if args[:2] == ["issue", "list"] and (root / "split-child-state").exists():
+    assert '"loom:parent #12" in:body' in args
+    print("RAW 0")
+    sys.exit(0)
 if args[:2] == ["pr", "list"]:
     if "merged" in args and (root / "merged-prs").exists():
         reply(json.loads((root / "merged-prs").read_text()))
@@ -43,18 +67,43 @@ if args[:2] == ["pr", "list"]:
 if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
     assert args[2] == "12" and args[args.index("--repo") + 1] == repo
     if args[1] == "edit":
-        assert args[3:7] == [
-            "--remove-label",
-            "loom:blocked",
-            "--add-label",
-            "loom:curated",
-        ]
         if (root / "fail-edit").exists():
             sys.exit(1)
-        save([n for n in labels() if n != "loom:blocked"] + ["loom:curated"])
+        names = labels()
+        edits = args[3:args.index("--repo")]
+        if edits == ["--add-label", "loom:curated"]:
+            assert "loom:blocked" in names, args
+            save(names + ["loom:curated"])
+        elif edits == ["--remove-label", "loom:curated"]:
+            assert {"loom:blocked", "loom:triage", "loom:curated"} <= set(names), args
+            names.remove("loom:curated")
+            if (root / "triage-removed-during-stage-edit").exists():
+                names.remove("loom:triage")
+            save(names)
+        else:
+            assert edits[:2] == ["--remove-label", "loom:blocked"], args
+            assert len(edits) % 2 == 0, args
+            for flag, name in zip(edits[::2], edits[1::2]):
+                assert flag == "--remove-label", args
+                assert name in ("loom:blocked", "loom:issue"), args
+                # Asked only where the label is present (#11795).
+                assert name in names, args
+                names.remove(name)
+            assert ("loom:curated" in names) != ("loom:triage" in names), args
+            save(names)
+            if (root / "labels-after-edit").exists():
+                save(json.loads((root / "labels-after-edit").read_text()))
+            if (root / "lose-release-reply").exists():
+                sys.exit(1)
+        if edits[-1] == "loom:curated":
+            apply_changes(root / "after-stage-edit")
     else:
+        if (root / "reject-comment").exists():
+            sys.exit(1)
         with (root / "comments").open("a") as f:
             print(json.dumps(args[args.index("--body") + 1]), file=f)
+        if (root / "lose-comment-reply").exists():
+            sys.exit(1)
     sys.exit(0)
 
 assert args[0] == "api"
@@ -129,15 +178,35 @@ if path == f"{prefix}/issues":
         else []
     )
 if path == f"{prefix}/issues/10":
+    if (root / "labels-during-blocker-read").exists():
+        save(json.loads((root / "labels-during-blocker-read").read_text()))
+    if (root / "reopen-blocker-after-first-read").exists():
+        seen = root / "blocker-read-once"
+        if seen.exists():
+            reply({"number": 10, "state": "open", "labels": []})
+        seen.write_text("")
     reply({"number": 10, "state": "closed", "labels": []})
+if path == f"{prefix}/issues/11":
+    reply({"number": 11, "state": "open", "labels": []})
+if path == f"{prefix}/issues/12/sub_issues" and (root / "split-child-state").exists():
+    assert "--jq" in args
+    print("13", (root / "split-child-state").read_text())
+    sys.exit(0)
 if path == f"{prefix}/issues/12":
+    if "--jq" in args and '.body // ""' in args:
+        print((root / "body").read_text())
+        sys.exit(0)
+    if (root / "fail-read-after-release").exists() and "loom:blocked" not in labels():
+        sys.exit(1)
     reply(
         {
             "number": 12,
+            "state": "open",
             "body": (root / "body").read_text(),
             "user": {"login": "maintainer"},
             "author_association": "OWNER",
             "labels": objects(labels()),
+            "comments": len(comments),
         }
     )
 if path.endswith("/comments") and (root / "calibration-comments").exists():

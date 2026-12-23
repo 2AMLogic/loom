@@ -428,6 +428,25 @@ fn gather_filtered_for(
     }
 }
 
+/// Rebuild an issue's cited blockers under the local unpark lock. Closing
+/// PRs describe what closes the dependent and do not authorize an unpark.
+pub(crate) fn recheck_issue_blockers(
+    forge: &mut dyn StaleBlockedForge,
+    fleet: &FleetLogins,
+    row: RestIssue,
+) -> Result<(extract::Input, Evidence)> {
+    let mut guard = Guard::new(Floor::default());
+    let (park, input) = read_text(forge, fleet, Artifact::Issue, row, &mut guard, false);
+    let input = input.ok_or_else(|| match &park.failed {
+        Some(error) => anyhow!("{error}"),
+        None => anyhow!("issue thread unavailable"),
+    })?;
+    let states = read_states(forge, std::slice::from_ref(&park), &mut guard);
+    let evidence =
+        evidence_for(forge, &park, &states, &mut guard, false).map_err(|error| anyhow!(error))?;
+    Ok((input, evidence))
+}
+
 /// Body (from the listing row) and comments (read only when there are any),
 /// and every reference the text cites. The text is returned too, `None` when
 /// its read failed.
