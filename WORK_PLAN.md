@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T21:24:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T22:53:16Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,7 +15,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
-- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -62,7 +61,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#17653**: seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -95,14 +94,18 @@ Issues currently being built (`loom:building`).
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **#17653**: seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone
 - **#17654**: worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it
+- **#17660**: Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held)*
+- **#17659**: worktree-reaper: keep a fixed-name build folder that holds a Git repository
+- **#17661**: fix(seat-reclaim): recheck the budget before a clone removal starts
 
 ## Approved (Awaiting Merge)
 
@@ -111,7 +114,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
-- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -245,6 +247,7 @@ Issues carrying `loom:curated`.
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders *(curated)*
 - **#17653**: seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone *(curated)*
 - **#17654**: worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it *(curated)*
+- **#17660**: Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -264,15 +267,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 3 |
 | Very important | 4 |
 | Important | 27 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 34 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 128 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 13 |
+| Held, no other bucket | 35 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 129 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

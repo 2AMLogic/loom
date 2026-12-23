@@ -99,7 +99,7 @@ fn facts_reach_the_classifier() {
     ];
     let facts = IssueFacts {
         landed: HashMap::from([(5, 50)]),
-        red_fix: HashSet::new(),
+        ..IssueFacts::default()
     };
     let items = classify_rows(&rows, &facts);
     assert_eq!(items[0].verdict, Verdict::Step(Step::CuratorKeepOrClose));
@@ -110,6 +110,60 @@ fn facts_reach_the_classifier() {
     let items = classify_rows(&rows, &IssueFacts::default());
     assert_eq!(items[0].verdict, Verdict::Step(Step::Builder));
     assert_eq!(items[1].verdict, Verdict::Step(Step::ChampionReevaluate));
+}
+
+/// The worker's half of the #17660 table, from listing rows: the unlabeled,
+/// fleet-authored digest passes as `digest` and the three other unlabeled
+/// rows (an ordinary issue, an untrusted author's copy of the title, another
+/// of the marker) are each a Curator step.
+#[test]
+fn a_trusted_hold_digest_is_never_a_curator_step() {
+    use crate::stale_blocked::digest::{fixtures, trusted_digests};
+    let rows = fixtures::rows();
+    let facts = IssueFacts {
+        digests: trusted_digests(&rows, &fixtures::policy()),
+        ..IssueFacts::default()
+    };
+    let verdicts: Vec<(Option<u32>, Verdict)> = classify_rows(&rows, &facts)
+        .iter()
+        .map(|i| (i.issue, i.verdict))
+        .collect();
+    let mut expected = vec![(Some(fixtures::DIGEST), Verdict::Pass(PassReason::Digest))];
+    expected.extend(fixtures::CURATOR_OWNED.map(|n| (Some(n), Verdict::Step(Step::Curator))));
+    assert_eq!(verdicts, expected);
+    // Without the fact (nobody vouched for the author) it is an unlabeled
+    // issue like the others: the pre-#17660 answer.
+    let unvouched = classify_rows(&rows, &IssueFacts::default());
+    assert_eq!(unvouched[0].verdict, Verdict::Step(Step::Curator));
+}
+
+/// The digest is not work under any label it may carry: the `loom:blocked`
+/// Champion creates it with, or a `loom:triage` an older intake pass left.
+#[test]
+fn a_trusted_hold_digest_passes_whatever_its_labels() {
+    use crate::stale_blocked::digest::{fixtures, trusted_digests};
+    for labels in [
+        &["loom:blocked"][..],
+        &["loom:triage"],
+        &["loom:curated"],
+        &["loom:issue"],
+    ] {
+        let mut rows = fixtures::rows();
+        for r in &mut rows {
+            r.labels = labels.iter().map(ToString::to_string).collect();
+        }
+        let facts = IssueFacts {
+            digests: trusted_digests(&rows, &fixtures::policy()),
+            ..IssueFacts::default()
+        };
+        let items = classify_rows(&rows, &facts);
+        assert_eq!(items[0].issue, Some(fixtures::DIGEST));
+        assert_eq!(items[0].verdict, Verdict::Pass(PassReason::Digest), "{labels:?}");
+        // The same labels on the copies keep their ordinary answer.
+        for item in &items[1..] {
+            assert_ne!(item.verdict, Verdict::Pass(PassReason::Digest), "{labels:?}");
+        }
+    }
 }
 
 #[test]
