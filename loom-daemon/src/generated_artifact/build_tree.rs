@@ -370,12 +370,18 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Git's output with every pathspec read as the plain path it is, whatever
+/// pathspec settings the environment holds. Git refuses to combine the others
+/// with `--literal-pathspecs`, so they are dropped.
 fn git(worktree: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)
         .arg("--literal-pathspecs")
         .args(args)
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .output()
         .ok()?;
     out.status.success().then_some(out.stdout)
@@ -423,13 +429,103 @@ pub(crate) fn checkout_git_dir(worktree: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Entries of a `.git` directory that hold no commit and no name for one.
+const GIT_STAND_IN: &[&str] = &["HEAD", "config", "description", "hooks", "info"];
+
+/// Whether the `.git` directory in `dir` serves no checkout but `dir`, so its
+/// history can go when `dir` does. `false` when Git cannot say.
+///
+/// `core.worktree` can name a checkout elsewhere, which Git resolves. After
+/// `git init --separate-git-dir` only that checkout's own gitfile records the
+/// link, and Git takes `dir` for the working tree. What gives it away is an
+/// index that lists files of which none is here.
+///
+/// Tests also fake a repository with a bare `.git` directory. One holding
+/// nothing but [`GIT_STAND_IN`] entries has no history to lose.
+pub(crate) fn owns_its_git_dir(dir: &Path) -> bool {
+    let stand_in = fs::read_dir(dir.join(".git")).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                GIT_STAND_IN
+                    .iter()
+                    .any(|name| entry.file_name() == OsStr::new(name))
+            })
+        })
+    });
+    if stand_in {
+        return true;
+    }
+    if checkout_git_dir(dir).is_none() {
+        return false;
+    }
+    git(dir, &["ls-files", "-z"]).is_some_and(|files| {
+        files.is_empty() || paths(&files).any(|file| fs::symlink_metadata(dir.join(file)).is_ok())
+    })
+}
+
+/// The paths of a NUL-terminated Git listing.
+fn paths(listing: &[u8]) -> impl Iterator<Item = &Path> {
+    listing
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| Path::new(OsStr::from_bytes(path)))
+}
+
+/// The worktree-relative files at `rel` that make the checkout dirty as
+/// untracked, or `None` when Git cannot list them.
+pub(crate) fn untracked_files_under(worktree: &Path, rel: &str) -> Option<Vec<PathBuf>> {
+    git(
+        worktree,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            rel,
+        ],
+    )
+    .map(|listing| paths(&listing).map(Path::to_path_buf).collect())
+}
+
+/// Whether the index or HEAD records a submodule at a directory above `rel`.
+/// Its files are tracked in its own index, so the outer one lists nothing
+/// below it. With its `.git` missing, that record is the only sign of it.
+fn below_a_submodule(worktree: &Path, rel: &str) -> Option<bool> {
+    let above: Vec<&str> = rel.match_indices('/').map(|(i, _)| &rel[..i]).collect();
+    // Git would list everything without a pathspec.
+    if above.is_empty() {
+        return Some(false);
+    }
+    for query in [
+        &["ls-files", "--stage", "-z", "--"][..],
+        &["ls-tree", "-z", "--full-tree", "HEAD", "--"][..],
+    ] {
+        // Both print `<mode> <object...>\t<path>`.
+        let records = git(worktree, &[query, &above[..]].concat())?;
+        let submodule = records.split(|&byte| byte == 0).any(|record| {
+            record.starts_with(b"160000 ")
+                && above.iter().any(|dir| {
+                    record
+                        .strip_suffix(dir.as_bytes())
+                        .is_some_and(|rest| rest.ends_with(b"\t"))
+                })
+        });
+        if submodule {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Git's cached-path listing for the fixed-name artifact sweep.
 pub(crate) fn index_tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     git(worktree, &["ls-files", "-z", "--", rel]).map(|paths| !paths.is_empty())
 }
 
 /// Whether the worktree's index or HEAD tracks anything at `rel`.
-/// An unavailable index or an inconclusive Git query returns `None`.
+/// An unavailable index or an inconclusive Git query returns `None`, and so
+/// does a path below a recorded submodule, which has an index of its own.
 #[must_use]
 pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     // ls-files can succeed with an empty listing when the index is missing.
@@ -443,6 +539,9 @@ pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     }
     if index_tracks_files_under(worktree, rel)? {
         return Some(true);
+    }
+    if below_a_submodule(worktree, rel)? {
+        return None;
     }
     // A staged removal leaves paths tracked in HEAD even when the index
     // no longer lists them. A tree entry suffices without listing its files.

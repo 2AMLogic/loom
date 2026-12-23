@@ -191,7 +191,8 @@ use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
 use crate::fs_util::git_metadata_absent;
 use crate::generated_artifact::build_tree::{
-    discover_own_build_roots, generated_dirs, tracks_files_under,
+    discover_own_build_roots, generated_dirs, owns_its_git_dir, tracks_files_under,
+    untracked_files_under,
 };
 use crate::step_role::StepRole;
 use crate::worktree_ops::clean::check_grace_period;
@@ -950,7 +951,8 @@ fn removal_bytes(path: &Path, eligible: impl Fn(&Path, &std::fs::Metadata) -> bo
 
 /// Step and build trees cannot contain another checkout. Pytest's own
 /// single-checkout fixture repositories can go with a run, while gitfiles,
-/// shared administration directories and bare owners stay.
+/// shared administration directories, bare owners and the history of a
+/// checkout elsewhere ([`owns_its_git_dir`]) stay.
 fn scratch_git_safe(dir: &Path, kind: ScratchKind) -> bool {
     if kind != ScratchKind::Pytest {
         return git_metadata_absent(dir);
@@ -961,12 +963,14 @@ fn scratch_git_safe(dir: &Path, kind: ScratchKind) -> bool {
     }
     let git = dir.join(".git");
     match git.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => ["commondir", "worktrees"].iter().all(|name| {
-            matches!(
-                git.join(name).symlink_metadata(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            )
-        }),
+        Ok(meta) if meta.is_dir() => {
+            ["commondir", "worktrees"].iter().all(|name| {
+                matches!(
+                    git.join(name).symlink_metadata(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                )
+            }) && owns_its_git_dir(dir)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_metadata_absent(dir),
         _ => false,
     }
@@ -1220,24 +1224,12 @@ fn reap_build_trees(
 /// pass removes nothing from a build root but its generated folders, so the
 /// file elsewhere is still there. `false` when Git cannot say.
 fn checkout_stays_dirty_without(worktree: &Path, rel: &str, folders: &[PathBuf]) -> bool {
-    let mut inside = Vec::new();
-    let mut elsewhere = vec![format!(":(top,literal){rel}")];
-    for folder in folders {
-        let Some(folder) = folder.strip_prefix(worktree).ok().and_then(Path::to_str) else {
-            return false;
-        };
-        inside.push(format!(":(top,literal){folder}"));
-        elsewhere.push(format!(":(top,literal,exclude){folder}"));
-    }
-    let reported = |pathspecs: &[String]| {
-        let mut args = vec!["ls-files", "--others", "--exclude-standard", "--"];
-        args.extend(pathspecs.iter().map(String::as_str));
-        repository::git(worktree, &args).map(|files| !files.is_empty())
+    let goes = |file: &PathBuf| {
+        let file = worktree.join(file);
+        folders.iter().any(|folder| file.starts_with(folder))
     };
-    // Without a pathspec Git would list the whole checkout.
-    inside.is_empty()
-        || matches!(reported(&inside), Ok(false))
-        || matches!(reported(&elsewhere), Ok(true))
+    untracked_files_under(worktree, rel)
+        .is_some_and(|reported| reported.is_empty() || !reported.iter().all(goes))
 }
 
 // ============================================================================
@@ -6083,6 +6075,72 @@ mod tests {
         assert_eq!(std::fs::read_to_string(tag).unwrap(), edited);
     }
 
+    /// A submodule that lost its `.git` file looks like a plain directory, and
+    /// the outer index and `HEAD` list nothing below it. Either one's record of
+    /// the submodule is enough to keep the tracked edits inside.
+    #[test]
+    fn build_reclaim_preserves_a_submodule_whose_gitfile_is_missing() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        std::fs::create_dir_all(volume.repo().join(".git/info")).unwrap();
+        std::fs::write(volume.repo().join(".git/info/exclude"), "target/\n").unwrap();
+        let now = Utc::now();
+        // (checkout, submodule path, recorded in the index, recorded in HEAD)
+        let cases = [
+            ("pr-20", "vendor", true, true),
+            ("pr-21", "third/vendor", true, false),
+            ("pr-22", "third/vendor", false, true),
+        ];
+        let mut edits = Vec::new();
+        for (name, path, in_index, in_head) in cases {
+            let pr = detached_pr(&volume, name);
+            let remote = volume.remote.to_str().unwrap();
+            raw_git(
+                &pr,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    remote,
+                    path,
+                ],
+            );
+            let vendor = pr.join(path);
+            let target = vendor.join("target");
+            cargo_tree(&target);
+            let input = target.join("debug/deps/input.txt");
+            build_file(&input, b"committed");
+            raw_git(&vendor, &["add", "-f", "target/debug/deps/input.txt"]);
+            raw_git(&vendor, &["commit", "-m", "track an input"]);
+            raw_git(&pr, &["add", path]);
+            if in_head {
+                raw_git(&pr, &["commit", "-m", "add a submodule"]);
+            }
+            if !in_index {
+                raw_git(&pr, &["rm", "-q", "--cached", path]);
+            }
+            build_file(&input, b"unpublished edit");
+            std::fs::rename(vendor.join(".git"), pr.join("saved-gitfile")).unwrap();
+            // Beside the submodule, an ordinary tree is still freed.
+            let own = pr.join("target");
+            cargo_tree(&own);
+            for tree in [&target, &own] {
+                age_tree(tree, now - Duration::hours(48));
+            }
+            edits.push((input, own));
+        }
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        for (input, own) in edits {
+            let kept = std::fs::read(&input).ok();
+            assert_eq!(kept.as_deref(), Some(&b"unpublished edit"[..]), "{outcome:?}");
+            assert!(!own.join("debug/deps").exists(), "{outcome:?}");
+        }
+        assert_eq!(outcome.build_trees_removed, cases.len(), "{outcome:?}");
+    }
+
     #[test]
     fn build_reclaim_requires_the_linked_worktree_index() {
         let _fork = super::super::tests::fork_guard();
@@ -6761,6 +6819,27 @@ mod tests {
         }
     }
 
+    /// The pass inherits its environment, and Git reads pathspec settings from
+    /// it. None may change which build trees stay, on any pass. The case runs
+    /// in a process of its own per setting: this one's environment is shared.
+    #[test]
+    fn inherited_pathspec_settings_never_change_which_build_trees_stay() {
+        let _fork = super::super::tests::fork_guard();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let case =
+            format!("{module}::freeing_a_build_tree_never_makes_a_dirty_checkout_look_clean");
+        for setting in ["LITERAL", "GLOB", "NOGLOB", "ICASE"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &case])
+                .env(format!("GIT_{setting}_PATHSPECS"), "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{setting}: {stdout}");
+            assert!(stdout.contains("1 passed"), "{setting} ran no test: {stdout}");
+        }
+    }
+
     /// #17445: step scratch under `work/` is reclaimed like `cache/`
     /// scratch, and nothing else under `work/` is — a recorded clone even
     /// when its slug reads like `<role>-<n>`, an unrecorded git repository,
@@ -7096,6 +7175,63 @@ mod tests {
                 in_tmp.display().to_string(),
             ])
         );
+    }
+
+    /// A `.git` directory inside a run can be the only object store of a
+    /// checkout elsewhere: `core.worktree` names it, or nothing does (`git init
+    /// --separate-git-dir` leaves only the checkout's own gitfile). Such a run
+    /// stays, as does one whose repository Git cannot read. An ordinary
+    /// fixture and a `.git` that holds no history still go.
+    #[test]
+    fn pytest_sweep_preserves_the_history_of_a_checkout_outside_the_run() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let cache = volume.root.join("cache");
+        let outside = volume._temp.path().canonicalize().unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let tool = |user: &str| cache.join(format!("pytest-of-{user}/pytest-0/tool"));
+        let commit = |checkout: &Path| {
+            build_file(&checkout.join("notes.md"), b"unpublished");
+            raw_git(checkout, &["add", "."]);
+            raw_git(checkout, &["commit", "-q", "-m", "local"]);
+            raw_git(checkout, &["rev-parse", "HEAD"])
+        };
+
+        let mut owners = Vec::new();
+        for user in ["worktree", "separate"] {
+            let (checkout, git_dir) = (outside.join(user), tool(user).join(".git"));
+            std::fs::create_dir_all(tool(user)).unwrap();
+            let separate = format!("--separate-git-dir={}", git_dir.display());
+            raw_git(&outside, &["init", "-q", "-b", "main", &separate, user]);
+            if user == "worktree" {
+                raw_git(&checkout, &["config", "core.worktree", checkout.to_str().unwrap()]);
+            }
+            let tip = commit(&checkout);
+            owners.push((checkout, tip));
+        }
+        for user in ["unreadable", "fixture"] {
+            std::fs::create_dir_all(tool(user)).unwrap();
+            raw_git(&tool(user), &["init", "-q", "-b", "main"]);
+            commit(&tool(user));
+        }
+        std::fs::write(tool("unreadable").join(".git/config"), "[core\n").unwrap();
+        std::fs::create_dir_all(tool("empty").join(".git")).unwrap();
+        build_file(&tool("standin").join(".git/HEAD"), b"ref: refs/heads/main\n");
+        build_file(&tool("standin").join(".git/config"), b"[core]\n");
+        let now = Utc::now();
+        age_tree(&cache, now - Duration::days(2));
+
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        for (checkout, tip) in owners {
+            let found = git_out(&checkout, &["cat-file", "-e", &tip]);
+            assert!(found.status.success(), "{} lost {tip}: {outcome:?}", checkout.display());
+        }
+        assert!(tool("unreadable").join("notes.md").is_file(), "{outcome:?}");
+        for user in ["fixture", "empty", "standin"] {
+            assert!(!tool(user).exists(), "{user}: {outcome:?}");
+        }
+        assert_eq!((outcome.pytest_scanned, outcome.pytest_removed), (6, 3), "{outcome:?}");
     }
 
     #[test]

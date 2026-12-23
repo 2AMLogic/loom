@@ -252,6 +252,34 @@ fn a_root_git_tracks_is_not_build_output() {
     assert!(has_untracked_user_work(wt));
 }
 
+/// The outer index and HEAD list nothing below a submodule. Its record in
+/// either one, at any depth above the path, means tracking is unknown.
+#[test]
+fn a_path_below_a_recorded_submodule_is_not_known_to_be_untracked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    seeded_repo(wt);
+    let entry = format!("160000,{},a/vendor", git(wt, &["rev-parse", "HEAD"]));
+    git(wt, &["update-index", "--add", "--cacheinfo", &entry]);
+    let answers = || {
+        [
+            "a/vendor/target",
+            "a/vendor/x/target",
+            "a/vendored/target",
+            "a/target",
+            "target",
+        ]
+        .map(|rel| tracks_files_under(wt, rel))
+    };
+    let below = [None, None, Some(false), Some(false), Some(false)];
+    assert_eq!(answers(), below, "in the index only");
+    git(wt, &["commit", "-q", "-m", "add a submodule"]);
+    git(wt, &["rm", "-q", "--cached", "a/vendor"]);
+    assert_eq!(answers(), below, "in HEAD only");
+    git(wt, &["commit", "-q", "-m", "drop it"]);
+    assert_eq!(answers(), [Some(false); 5], "in neither");
+}
+
 #[test]
 fn a_non_git_directory_reports_no_user_work() {
     let tmp = tempfile::tempdir().unwrap();

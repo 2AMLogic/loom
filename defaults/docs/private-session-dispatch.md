@@ -434,7 +434,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     and Cargo's creator line. Git must resolve the listed checkout, its
     administration directory and its backlink to the same registration. Its
     index must be readable, and both that index and `HEAD` must show no
-    tracked paths under the directory. Discovery opens nothing through a
+    tracked paths under the directory and no submodule above it, so a
+    submodule that lost its `.git` file keeps its trees. Discovery opens nothing through a
     symlink, stops when a maintenance turn's budget does, and stops at nested
     Git repositories, including submodules. A generated folder stays when it holds
     Git metadata (`.git`, or `HEAD` with `objects` or `commondir`), or when any directory on the way to it does: the marked
@@ -455,8 +456,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     covered); `kind = "pytest"`. The root needs numbered `pytest-<n>` runs
     and may contain pytest's current-run link and cleanup directories. Git
     repositories at the root are kept. Self-contained fixture repositories
-    inside runs are reclaimed with the runs. Gitfiles and repositories with
-    linked worktrees keep their enclosing pytest tree. Discovery uses real scan roots and skips
+    inside runs are reclaimed with the runs. Gitfiles, repositories with
+    linked worktrees, and a `.git` directory that serves a checkout elsewhere
+    (`core.worktree`, `git init --separate-git-dir`) or that Git cannot read
+    keep their enclosing pytest tree. Discovery uses real scan roots and skips
     Git repositories, `.loom`, `.identity`, `.claude`, `.git`, `node_modules`
     and `.venv`.
   - **Step scratch under `work/`.** Real `<role>-<n>.<rand>` directories
