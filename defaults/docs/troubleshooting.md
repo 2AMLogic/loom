@@ -96,6 +96,12 @@ A *lost executable bit alone never denies*: `hook-wiring.sh` runs that hook via
 deny means the script is genuinely absent from both `.loom/hooks/` and the
 machine-level checkout.
 
+A deny that says **"No generic command guard can run in this checkout"** comes
+from `guard-destructive.sh` itself: the hook is installed, but the Repo Skills
+guard is missing or incompatible and Loom's vendored copy is not there either
+(#17668). Run `.loom/scripts/resync-installed.sh` from a terminal to restore the
+vendored copy, and commit it if the repo tracks `.loom/hooks/`.
+
 **If you need the session back before you can repair it**, set the escape hatch
 in the environment and relaunch:
 
@@ -3221,7 +3227,8 @@ This is a **detect → fix** pair:
   differ (#17473). Once they match and the canonical Repo Skills guard
   (`.claude/skills/repo/hooks/guard-destructive.sh`) passes the running
   release’s compatibility probes, resync can remove an untracked vendored
-  copy. Git-tracked copies remain in place.
+  copy. Git-tracked copies remain in place. If `.claude/skills/repo` is a
+  symlink, resync always installs or keeps the vendored copy (#17668).
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`

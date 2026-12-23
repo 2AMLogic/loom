@@ -2742,6 +2742,10 @@ remove_retired_files() {
 # `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
 # firing entirely.
 
+# #17668: only a COPIED canonical guard counts. Behind a linked
+# `.claude/skills/repo` the guard is whatever this machine's channel holds, so the
+# vendored one is synced like any other hook: installed, refreshed, never removed.
+
 # Read the two hooks as data, including during --dry-run. Only load code
 # shipped alongside the running resync, just like its other script libraries.
 _incoming_dispatcher="$DEFAULTS_DIR/hooks/guard-destructive.sh"
@@ -2754,7 +2758,7 @@ if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
         # shellcheck source=lib/guard-probes.sh
         source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" &&
             _guard_dispatcher_matches_probes "$_incoming_dispatcher" &&
-            _canonical_guard_compatible "$_canonical_guard"
+            _canonical_guard_replaces_vendored "$REPO_ROOT"
     ); then
     CANONICAL_GUARD_PRESENT=1
 fi
@@ -4885,6 +4889,8 @@ if [[ -x "$GUARD_CHECK_SCRIPT" ]]; then
     case "$guard_rc" in
         0)
             note "  ${GREEN}unchanged${NC} guard-hook install (every hook wired in .claude/settings.json is runnable)"
+            # Runnable, but the checker still had a problem to report (#17668).
+            [[ -z "$guard_output" ]] || printf '%b\n' "$guard_output" >&2
             ;;
         *)
             warn "BROKEN GUARD INSTALL: a hook wired in .claude/settings.json is missing or not executable. PreToolUse tool calls are DENIED in this workspace until it is repaired (#7761)."

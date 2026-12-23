@@ -54,6 +54,8 @@
 #       the vendored copy survives the upgrade, and exactly one engine decides
 #   (p4) (#17473) recovery from the first upgrade: the dispatcher verifies the
 #       canonical guard on its own, and resync restores the fallback if needed
+#   (u) LINKED canonical guard -> vendored guard installed, refreshed or kept, never
+#       removed (#17668)
 # Worktree-isolation refusal (#4563):
 #   (q) invoked from a linked worktree -> non-zero exit, NOTHING written to main
 #   (r) --allow-worktree / LOOM_RESYNC_ALLOW_WORKTREE=1 -> permitted (warns)
@@ -2106,6 +2108,33 @@ else
     fail "(#13680) mistyped pin not reported dead (canonical absent)"
 fi
 
+# --- (#17668) linked canonical guard: never replaces the vendored guard -----
+# `.claude/skills/repo` is a symlink, so the compatible guard behind it belongs to
+# this machine and not to the repo.
+echo "Test group 15i: LINKED canonical guard -> vendored guard in place, whatever its state before (#17668)"
+for STATE in tracked untracked missing; do
+    REPO="$(make_fixture)"
+    stage_dispatchers "$REPO" || exit 1
+    write_canonical_guard "$REPO" || exit 1
+    CHANNEL="$(mktemp -d "$WORKDIR/channel.XXXXXX")"
+    mv "$REPO/.claude/skills/repo" "$CHANNEL/repo" &&
+        ln -s "$CHANNEL/repo" "$REPO/.claude/skills/repo" || exit 1
+    write_vendored_source "$REPO" current || exit 1
+    GENERIC="$REPO/.loom/hooks/guard-destructive-generic.sh"
+    [[ "$STATE" == missing ]] || printf '#!/usr/bin/env bash\necho older\n' > "$GENERIC"
+    if [[ "$STATE" == tracked ]]; then
+        # A routine install subject, so the refresh is not held as a local fix.
+        git -C "$REPO" add "$GENERIC" && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
+    fi
+    RC=0; OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)" || RC=$?
+    assert_eq 0 "$RC" "(#17668) linked, $STATE vendored guard: apply exits 0"
+    if cmp -s "$GENERIC" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
+        pass "(#17668) linked, $STATE vendored guard: in place and current"
+    else
+        fail "(#17668) linked, $STATE vendored guard: missing or stale after resync: $OUT"
+    fi
+done
+
 # --- (#4894) capability-gap canonical guard: vendored guard must be KEPT ----
 # The canonical guard carries the repo#29 VERSION marker but NOT the
 # write-confinement CAPABILITY marker (the Repo Skills 0.7.0 shape that
@@ -2185,12 +2214,14 @@ stage_quick_install() {
         cp "$HELPERS_DIR/lib/repo-root.sh" "$repo/.loom/scripts/lib/"
 }
 
-# engine_in_repo <repo> -> canonical | vendored | none | MULTI: which engine the
+# engine_in_repo <repo> -> canonical | vendored | none (which includes the
+# dispatcher's own no-engine deny, #17668) | MULTI: which engine the
 # REAL dispatcher installed in <repo> decides with for a destructive payload.
 engine_in_repo() {
     local repo="$1" engine_out ran_canonical=no ran_vendored=no
     engine_out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$danger" "$repo" \
         | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
+    if grep -q 'No generic command guard can run' <<<"$engine_out"; then echo none; return; fi
     grep -q 'CANON-RAN' <<<"$engine_out" && ran_canonical=yes
     grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$engine_out" && ran_vendored=yes
     if [[ "$ran_canonical" == yes && "$ran_vendored" == yes ]]; then echo MULTI

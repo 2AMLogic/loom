@@ -28,6 +28,25 @@ _canonical_guard_compatible() {
     return 0
 }
 
+# True when <root>'s Repo Skills guard is reached through a symlink. Linked mode
+# commits `.claude/skills/repo` as a link, so which guard it reaches, if any, is
+# a property of the machine and not of the commit (#17668).
+_canonical_guard_linked() {
+    local path="$1" part
+    for part in .claude skills repo hooks guard-destructive.sh; do
+        path+="/$part"
+        [[ -L "$path" ]] && return 0
+    done
+    return 1
+}
+
+# True when an installer may leave the vendored guard out of <root>: the Repo
+# Skills guard there is compatible, and is a copy rather than a link.
+_canonical_guard_replaces_vendored() {
+    ! _canonical_guard_linked "$1" &&
+        _canonical_guard_compatible "$1/.claude/skills/repo/hooks/guard-destructive.sh"
+}
+
 # When sourced from the extracted library, verify an incoming dispatcher
 # carries these exact rules without executing any of its code.
 _guard_dispatcher_matches_probes() {
@@ -109,5 +128,23 @@ if [[ -r "$VENDORED_GUARD" ]]; then
     exec bash "$VENDORED_GUARD"
 fi
 
-# Neither guard is available — allow (fail-open).
+# Neither guard can run (#17668). An allow here would look exactly like a guard
+# that ran and approved, so deny, as hook-wiring.sh does for a missing hook
+# (#7761), with the same environment-only way out. The text is fixed and free of
+# quotes and backslashes, so it needs neither jq nor escaping.
+if [[ -e "$CANONICAL_GUARD" ]]; then
+    PROBLEM="the Repo Skills guard (.claude/skills/repo) is unreadable or lacks a check Loom requires"
+elif _canonical_guard_linked "$CANONICAL_ROOT"; then
+    PROBLEM="the Repo Skills link (.claude/skills/repo) leads to no guard on this machine"
+else
+    PROBLEM="there is no Repo Skills guard (.claude/skills/repo)"
+fi
+MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks."
+echo "[loom] BROKEN GUARD INSTALL: $MSG" >&2
+if [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" ]]; then
+    printf '{"systemMessage":"%s"}\n' "Commands are running unguarded (LOOM_GUARD_WIRING_FAILOPEN=1). $MSG"
+else
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
+        "BLOCKED: $MSG To allow commands until then, set LOOM_GUARD_WIRING_FAILOPEN=1 in the environment that starts the session."
+fi
 exit 0
