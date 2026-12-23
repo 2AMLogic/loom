@@ -325,16 +325,24 @@ pub(crate) enum ProtectedHold {
     Bound(Option<String>),
 }
 
-pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
-    let (notice, update) = match kind {
+/// The first line of a hold's notice and of a later protected-merge update to
+/// it. A ratification hold has neither: its own keys release it.
+pub(crate) fn protected_markers(kind: HoldKind) -> Option<(&'static str, &'static str)> {
+    match kind {
         HoldKind::MergeRisk => {
-            (MERGE_RISK_HOLD_MARKER, "<!-- champion:protected-assessment kind=merge-risk -->")
+            Some((MERGE_RISK_HOLD_MARKER, "<!-- champion:protected-assessment kind=merge-risk -->"))
         }
-        HoldKind::CriticalFile => (
+        HoldKind::CriticalFile => Some((
             CRITICAL_FILE_HOLD_MARKER,
             "<!-- champion:protected-assessment kind=critical-file -->",
-        ),
-        HoldKind::Ratification => return ProtectedHold::Bound(None),
+        )),
+        HoldKind::Ratification => None,
+    }
+}
+
+pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
+    let Some((notice, update)) = protected_markers(kind) else {
+        return ProtectedHold::Bound(None);
     };
     let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
         return ProtectedHold::Bound(None);
@@ -702,7 +710,7 @@ pub(crate) fn doctor_may_work_since_release<L: AsRef<str>, C: AsRef<str>>(
 }
 
 /// Whether one park record is a Champion hold's own reason-only record.
-fn is_hold_record(r: &crate::park_record::ParkRecord) -> bool {
+pub(crate) fn is_hold_record(r: &crate::park_record::ParkRecord) -> bool {
     r.blocker.is_none() && r.reason.as_deref().is_some_and(is_hold_reason)
 }
 

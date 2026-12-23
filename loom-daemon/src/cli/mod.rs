@@ -145,6 +145,7 @@ mod merge_pr_dirty_guard;
 mod merge_pr_discovered_worktree;
 mod merge_pr_hold_state;
 mod merge_pr_issue_close_gate;
+mod merge_pr_kept_set;
 mod merge_pr_labels;
 mod merge_pr_loom_pr_guard;
 mod merge_pr_loom_pr_override_comment;

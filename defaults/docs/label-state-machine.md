@@ -268,7 +268,9 @@ all-role rule they moved to `loom:blocked`:
 strips `loom:pr` from it, `pr-queue --role champion` serves it (the one park
 Champion's queue keeps), and `merge-pr.sh` still refuses to merge it: the hold
 is a hold. A `loom:pr` + `loom:blocked` PR with no standing marker is another
-actor's park; Champion skips it.
+actor's park; Champion skips it. The one hold `merge-pr.sh` ends itself is the
+one its own protected-file gate wrote, once the evidence is there
+([kept-set-gate](kept-set-gate.md), #17672).
 
 **Exit rule.** The hold is cleared when the artifact **materially changes** —
 never merely because Champion re-read the same diff and changed its mind. The
@@ -294,6 +296,12 @@ and the procedure is two commands in either order, with no tick to beat:
 gh pr edit <N> --remove-label "loom:blocked"
 ./.loom/scripts/merge-pr.sh <N>
 ```
+
+**Not for a PR that changes a protected (kept-set) file** (#17672). There a
+removed label releases nothing: `merge-pr.sh` holds the PR again until a second
+runtime approves the head. Release it with
+`./.loom/scripts/merge-pr.sh <N> --release-hold`
+([kept-set-gate](kept-set-gate.md)).
 
 - **Critical-file hold** (the `critical-files` criterion): the release is scoped to the **diff**,
   not to a commit id (#9416). Champion acknowledges it once, behind a

@@ -12,9 +12,11 @@ use std::cell::{Cell, RefCell};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 
-use super::authz::{CheckConclusion, DenyReason, HandoffError, REQUIRED_CHECK_CONTEXT};
+use super::authz::{
+    evaluate, AuthzDecision, CheckConclusion, DenyReason, HandoffError, REQUIRED_CHECK_CONTEXT,
+};
 use super::events::{EventKind, EventSink, FileEventSink, MemoryEventSink, QueueEvent};
-use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent};
+use super::forge::{read_facts, GroupRun, LifecycleForge, PrSnapshot, RemovalEvent};
 use super::grants::{latest_record, GrantRecord};
 use super::group_authz::{StatusApi, StatusState};
 use super::lifecycle::*;
@@ -61,6 +63,8 @@ struct Gh {
     calls: Cell<u32>,
     /// GitHub's `headCommit` for a queued entry can be the merge-group commit.
     entry_reports_group_commit: Cell<bool>,
+    /// Whether the protected-file gate holds the PR (#17672).
+    kept_set: RefCell<Result<bool, String>>,
 }
 
 impl Gh {
@@ -83,6 +87,7 @@ impl Gh {
             push_during_enqueue: RefCell::new(None),
             calls: Cell::new(0),
             entry_reports_group_commit: Cell::new(false),
+            kept_set: RefCell::new(Ok(false)),
         }
     }
     fn tick(&self) {
@@ -255,6 +260,19 @@ impl LifecycleForge for Gh {
         self.tick();
         self.group_runs.borrow().clone()
     }
+    fn kept_set_held(&self, _pr: u32, _head: &str) -> Result<bool, String> {
+        self.kept_set.borrow().clone()
+    }
+    fn kept_set_handoff(&self, _pr: u32, head: &str) -> Result<String, String> {
+        match self.kept_set.borrow().clone() {
+            Ok(false) => Ok(format!("<!-- loom:merge-decision head={head} kept-set=none -->")),
+            Ok(true) => {
+                self.add_label("loom:blocked");
+                Err("protected files".into())
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn ctx<'a>(gh: &'a Gh, ev: &'a dyn EventSink, mode: MergeMode, at: DateTime<Utc>) -> Ctx<'a> {
@@ -321,6 +339,54 @@ fn enqueue_is_not_merge_and_merge_is_confirmed_once() {
     );
     assert_eq!(kinds(&ev), vec![EventKind::Enqueued, EventKind::Merged]);
     assert_eq!(gh.issue_cleanups.get(), 1, "only the first confirmed merge cleans issues");
+}
+
+// ---------------------------------------------------- protected files (#17672)
+
+#[test]
+fn a_held_protected_file_pr_is_refused_before_any_grant() {
+    for (held, blocked) in [(Ok(true), true), (Err("HTTP 502".to_string()), false)] {
+        let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+        *gh.kept_set.borrow_mut() = held;
+        let refused = hand(&gh, &ev);
+        assert!(matches!(refused, Err(HandoffFailure::KeptSet(_))));
+        assert_eq!(
+            super::lifecycle_cli::render_handoff(PR, SHA1, &refused).stdout[0],
+            format!("LOOM-MERGE-QUEUE-REFUSED pr={PR} reason=kept_set")
+        );
+        assert!(gh.queued.borrow().is_none());
+        assert!(kinds(&ev).is_empty());
+        assert!(gh.head_status.borrow().is_empty(), "no authorization was posted");
+        // The hold is recorded for a refusal, never for a failed read.
+        assert_eq!(gh.has_label("loom:blocked"), blocked);
+        // The required check denies on its own, whatever enqueued the PR.
+        let denied = match read_facts(&gh, PR).map(|f| evaluate(&f, SHA1)).unwrap() {
+            AuthzDecision::Denied(why) => why,
+            AuthzDecision::Authorized => Vec::new(),
+        };
+        let expected = if blocked {
+            DenyReason::KeptSetHeld
+        } else {
+            DenyReason::Undeterminable("protected files")
+        };
+        assert!(denied.contains(&expected), "{denied:?}");
+    }
+}
+
+#[test]
+fn a_queued_merge_records_its_decision_once() {
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    let decisions = |gh: &Gh| {
+        gh.comments
+            .borrow()
+            .iter()
+            .filter(|c| c.contains("loom:merge-decision"))
+            .count()
+    };
+    hand(&gh, &ev).unwrap();
+    assert_eq!(decisions(&gh), 1);
+    assert!(matches!(hand(&gh, &ev), Ok(EnqueueOutcome::AlreadyQueued { .. })));
+    assert_eq!(decisions(&gh), 1);
 }
 
 #[test]

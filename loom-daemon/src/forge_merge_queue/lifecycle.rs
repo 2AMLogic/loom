@@ -127,6 +127,7 @@ fn why_token(why: &[DenyReason]) -> String {
         DenyReason::ReviewingClaim => "reviewing-claim",
         DenyReason::HumanHold => "human-hold",
         DenyReason::Contradiction => "contradiction",
+        DenyReason::KeptSetHeld => "kept-set-held",
         DenyReason::Undeterminable(_) => "undeterminable",
         DenyReason::NoGrant => "no-grant",
         DenyReason::GrantForOtherHead { .. } => "grant-for-other-head",
@@ -442,6 +443,9 @@ pub enum HandoffFailure {
     /// The ruleset does not require [`REQUIRED_CHECK_CONTEXT`], so a
     /// revocation would not be enforced forge-side. Refused, never degraded.
     AuthzCheckNotRequired { required: Vec<String> },
+    /// The protected-file gate refused (#17672); nothing was granted. The
+    /// hold is on the PR, or the text says why it is not.
+    KeptSet(String),
     /// The authorization protocol refused or rolled back.
     Authz(HandoffError),
     /// The `Enqueued` record could not be written. `sweep` finds queued PRs
@@ -466,6 +470,7 @@ impl std::fmt::Display for HandoffFailure {
                     required.join(", ")
                 }
             ),
+            HandoffFailure::KeptSet(why) => write!(f, "[KEPT_SET] {why}"),
             HandoffFailure::Authz(HandoffError::WriterCannotPostStatuses(why)) => write!(
                 f,
                 "[WRITER_CANNOT_POST_STATUSES] {why}; no grant was written or revoked and any \
@@ -501,15 +506,25 @@ impl std::fmt::Display for HandoffFailure {
 /// (#16588); the first stdout line carries the typed reason beside it.
 pub const BROKER_UNAVAILABLE_CODE: &str = "BROKER_UNAVAILABLE";
 
+/// The `reason=` token of a handoff the protected-file gate refused (#17672).
+pub const KEPT_SET_REASON: &str = "kept_set";
+
 impl HandoffFailure {
     /// The typed `reason=` token a Champion names for this failure (#16588):
     /// `Some("broker_unavailable")` when the status broker the target
     /// requires could not be resolved or probed in this execution context —
-    /// a session-placement miss, never `unspecified`; `None` otherwise.
+    /// a session-placement miss, never `unspecified`;
+    /// [`KEPT_SET_REASON`] when the protected-file gate refused (#17672),
+    /// which has already said so on the PR; `None` otherwise.
     #[must_use]
     pub fn stop_reason(&self) -> Option<&'static str> {
-        matches!(self, HandoffFailure::Authz(HandoffError::BrokerUnavailable(_)))
-            .then_some(super::status_route::BROKER_UNAVAILABLE_REASON)
+        match self {
+            HandoffFailure::Authz(HandoffError::BrokerUnavailable(_)) => {
+                Some(super::status_route::BROKER_UNAVAILABLE_REASON)
+            }
+            HandoffFailure::KeptSet(_) => Some(KEPT_SET_REASON),
+            _ => None,
+        }
     }
 }
 
@@ -534,6 +549,10 @@ pub fn handoff(
     if !required.iter().any(|c| c == REQUIRED_CHECK_CONTEXT) {
         return Err(HandoffFailure::AuthzCheckNotRequired { required });
     }
+    let decision = ctx
+        .forge
+        .kept_set_handoff(pr, approved_sha)
+        .map_err(HandoffFailure::KeptSet)?;
     let store = ctx.store("handoff-rollback");
     let out = authorize_and_enqueue(
         ctx.mode,
@@ -566,6 +585,13 @@ pub fn handoff(
                 revoke_then_dequeue(ctx.mode, ctx.execution_enabled, ctx.queue, &store, pr);
             withdraw_head_status(ctx.statuses, pr, approved_sha);
             return Err(HandoffFailure::Telemetry { error, revoked });
+        }
+    }
+    if matches!(out, EnqueueOutcome::Enqueued { .. }) {
+        if let Err(e) = ctx.forge.post_comment(pr, &decision) {
+            log::warn!(
+                "merge-queue: PR #{pr} is queued, but its merge decision was NOT recorded: {e}"
+            );
         }
     }
     Ok(out)

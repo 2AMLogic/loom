@@ -1,0 +1,111 @@
+# The protected-file (kept-set) gate
+
+A PR that changes a **protected file** merges only with approvals from two
+different runtimes, or an operator's release, at the head being merged. Since
+#17672 that rule is code on the merge path itself, asked for every merge:
+
+- `merge-pr.sh` calls `loom-daemon merge-pr kept-set` after its other gates and
+  before the first merge call.
+- `loom-daemon forge merge-queue step` asks the same function before it
+  enqueues a PR, and refuses with `reason=kept_set`. The queue's required check
+  denies such a PR too, whatever enqueued it.
+
+Before that, the rule lived only in Champion's full prompt, so a pass running
+the minimal prompt merged such PRs on one approval. No prompt can skip it now.
+The ruling it enforces is #16708 / #16712.
+
+## What is protected
+
+The list is `KEPT_SET` in
+`loom-daemon/src/fleet_sync/workspace_resync/waiver.rs`, the same one as
+`KEPT_SET_PATTERNS` in `champion-pr-merge.md`: the merge gate and its prompts,
+guard hooks, credential and token selection, installers and updaters, worktree
+and branch deletion, label schema, migrations. Both the new and the **previous**
+name of a renamed file count. No config narrows the list.
+
+The patterns are broad on purpose (`*guard*`, `*account*`), and they match
+against the whole path, so in a consumer repo a product file such as
+`src/account_page.ts` is protected too.
+
+## What lets a protected PR merge
+
+Checked in this order, at the exact head SHA the merge call is pinned to:
+
+| Basis | What it needs |
+|---|---|
+| `operator-release` | A trusted, non-bot comment recording a release of this head (below), or of a head this one was reached from only by clean merges of the base branch |
+| `resync-waiver` | `forge resync-waiver` finds the PR a byte-exact Loom resync (#13096) |
+| `additive-migrations` | An opted-in `additiveMigrations` class clears the PR, and migrations are its only protected files (#13102) |
+| `two-runtimes` | Two Judge approvals of this head, bound to sessions on different runtimes (`forge distinct-runtime-approvals`, #16709), and no permission increase |
+
+A permission increase (`forge grant-widening`) is the operator's alone: two
+approvals do not lift it. An approval of an older head never counts. A PR with
+no protected file is admitted without any of these reads.
+
+`loom:auto-merge-ok` and `--allow-unapproved` are **not** exceptions, and there
+is no flag that skips the gate. It does not ask for the post-merge revert watch
+(#16710) or `forge revert-safety`: Champion's full prompt still does, for its
+own admission.
+
+## What a refusal does
+
+| Outcome | `merge-pr.sh` | Written on the PR |
+|---|---|---|
+| Held: the evidence is not there, or the forge truncated the file list | exit `10`, `LOOM-KEPT-SET-HELD pr=N` | The hold, once per head |
+| Unreadable: a read failed | exit `5`, `LOOM-KEPT-SET-UNREADABLE pr=N` | Nothing |
+| The head moved | exit `3` | Nothing |
+| The daemon has no `kept-set` verb | exit `1`, with the roll command | Nothing |
+
+The hold is the ordinary Champion hold: `loom:blocked` beside `loom:pr`, a
+reason-only park record, and a notice with a `champion:protected-merge` marker.
+In that state the dispatcher sends a Judge on a runtime that has not approved
+yet, and `--release-hold` accepts the PR. Another pass at the same head posts
+nothing.
+
+A hold the gate opened (`<!-- champion:kept-set-gate -->`) is the gate's to end:
+when the evidence arrives, the next merge attempt admits the PR and clears it.
+`loom-daemon champion-hold classify` prints `detail=kept-set` for one, which
+tells Champion the merge is worth attempting. On a hold Champion opened itself,
+the gate only records the new head; Champion's release rules still apply.
+
+Removing `loom:blocked` by hand releases nothing. The next attempt reads the
+evidence again and puts the label back.
+
+## Releasing one as the operator
+
+```bash
+./.loom/scripts/merge-pr.sh <N> --release-hold
+```
+
+It records the release and merges. Where that flag is unavailable (Gitea), post
+a comment with this line on its own, then run `merge-pr.sh <N>`:
+
+```
+<!-- champion:hold-released-by-operator head=<full head SHA> -->
+```
+
+Only a comment from a trusted, non-bot author counts
+([comment-trust](comment-trust.md)), and only for that head.
+
+**An operator release is the only way through** where two runtimes cannot
+approve: an install whose Judges all run on one runtime, and any Gitea repo
+(permission evidence is read only from GitHub, so it stays unproven there).
+
+## The decision record
+
+After every merge `merge-pr.sh` comments what let the PR through:
+
+```
+<!-- loom:merge-decision head=<sha> kept-set=<basis> -->
+```
+
+`<basis>` is `none` for a PR with no protected file, else a name from the table
+above. On the queue route the comment is posted when the PR is enqueued. If it
+could not be posted, the merge step prints
+`merge decision was NOT recorded` with the text; the merge stands.
+
+## Rollout
+
+The verb ships in `loom-daemon` 0.20.171. An older daemon refuses **every** merge
+through the new script, protected or not, and prints the roll command, so roll
+the daemon with the scripts.

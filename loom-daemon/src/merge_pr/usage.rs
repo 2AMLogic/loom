@@ -60,7 +60,7 @@ mod tests {
         // after `$(...)` strips it, so a second one would print a blank line.
         assert!(USAGE.ends_with('\n'));
         assert!(!USAGE.ends_with("\n\n"));
-        assert_eq!(USAGE.lines().count(), 230);
+        assert_eq!(USAGE.lines().count(), 231);
     }
 
     #[test]
@@ -93,6 +93,7 @@ mod tests {
             "3 = PR head moved past the SHA",
             "4 = retired (#12063)",
             "7 = held by a sequencing order",
+            "10 = held: the PR changes a protected file",
         ] {
             assert!(USAGE.contains(needle), "usage text lost {needle:?}");
         }

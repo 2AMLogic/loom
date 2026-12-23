@@ -1050,6 +1050,13 @@ pub(crate) enum MergePrCommand {
     /// Emits `LEVEL\ttext` records ending in a `LOOM-PRE-MERGE-GUARDS `
     /// terminator, exiting 0 (every guard passed) or 1 (one refused).
     PreMergeGuards(super::merge_pr_pre_merge_guards::PreMergeGuardsArgs),
+
+    /// The protected-file gate (#17672), asked before every merge: a PR that
+    /// changes a kept-set file needs approvals from two runtimes, an operator
+    /// release, or an existing carve-out, all at the head being merged. Exit
+    /// 0+`LOOM-KEPT-SET-OK` = merge, 10 = held (the hold is recorded on the
+    /// PR), 5 = unreadable (nothing written), 3 = the head moved.
+    KeptSet(super::merge_pr_kept_set::KeptSetArgs),
 }
 
 impl MergePrCommand {
@@ -1098,6 +1105,7 @@ impl MergePrCommand {
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
             MergePrCommand::PreMergeGuards(args) => args.run(),
+            MergePrCommand::KeptSet(args) => args.run(),
         }
     }
 }

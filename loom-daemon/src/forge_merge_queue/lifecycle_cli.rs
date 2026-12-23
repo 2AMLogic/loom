@@ -17,7 +17,7 @@
 //! | `LOOM-MERGE-QUEUE-DROPPED` | 7 | GitHub dropped it; reason commented and routed |
 //! | `LOOM-MERGE-QUEUE-HANDED-OFF` | 7 | enqueued (not merged) |
 //! | `LOOM-MERGE-QUEUE-UNDETERMINED` | 3 | a needed read/write failed: do not merge |
-//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode). `reason=broker_unavailable` (#16588): the status broker the target requires cannot be resolved or probed from this execution context — a placement miss, nothing written; the Champion records `broker_unavailable`, never an unspecified skip |
+//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode). `reason=broker_unavailable` (#16588): the status broker the target requires cannot be resolved or probed from this execution context — a placement miss, nothing written; the Champion records `broker_unavailable`, never an unspecified skip. `reason=kept_set` (#17672): the protected-file gate refused; a hold it recorded is already on the PR |
 
 use super::authz::{CheckConclusion, HandoffError};
 use super::events::FileEventSink;

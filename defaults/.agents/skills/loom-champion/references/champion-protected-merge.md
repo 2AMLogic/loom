@@ -36,6 +36,14 @@ a separate admission, not a class. Repo-declared critical paths
 hold (its own keys, `champion-ratification-hold.md`) are not touched by it. `judge-approval`,
 `mergeable`, `recency` and `ci-green` still run and gate the merge as before.
 
+**Enforced at the merge too (#17672).** For a kept-set PR, `merge-pr.sh` and
+`forge merge-queue step` check the two approvals (or an operator release) again
+at the head they merge, and refuse without them (`.loom/docs/kept-set-gate.md`).
+That gate is the floor. An `ADMIT` here does not bypass it, and this evaluation
+stays stricter: it also asks for `revert-safety` and the revert watch. A hold
+that gate wrote carries `<!-- champion:kept-set-gate -->`; judge it like any
+other merge-risk hold (a new Judge review after it is release path (d)).
+
 ## Order (each step can only stop the admission)
 
 1. **Head pinned.** The head this pass judged (`headRefOid` of "0. PR facts"); a moved head

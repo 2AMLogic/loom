@@ -203,6 +203,7 @@ test-mcp-pnpm-selfrepair.sh
 test-memory-budget.sh
 test-merge-pr-app-permission-fallback.sh
 test-merge-pr-expected-head.sh
+test-merge-pr-kept-set-gate.sh
 test-merge-pr-pr-state.sh
 test-merge-pr-daemon-version-floor.sh
 test-merge-pr-stacked-child-branch-delete.sh

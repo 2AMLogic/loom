@@ -299,6 +299,11 @@ echo "Testing the merge-pr floor covers every fail-closed sub-subcommand (#8967)
 # tree-checks (#10026) is `open` BY CONSTRUCTION: _check_tree_checks only calls it when .loom/config.json
 # declares merge.treeChecks (opt-in), so no repo that has not opted in is gated on a daemon carrying it; an
 # opted-in repo on an older binary is refused (fail closed) and told to roll the host.
+# kept-set (#17672) is `closed`: it is the only place the merge itself checks for a second
+# runtime's approval of a protected file, so a binary without it must not merge. Its row and the
+# marker name the VERSION it was merged at, 0.20.170, because check-daemon-subcommand-versions.sh
+# admits nothing above VERSION. The release that carries it is the next one: REQUIRES_DAEMON says
+# 0.20.171, and so does the refusal. Raise the row and the marker once that release exists.
 # pre-merge-guards (#8191 orchestrator slice) is `open`: a binary without the verb, or one that
 # is dispatched and gives no result, hands the merge-ordering, version-policy and workflow-scope
 # guards back to their retained shell functions -- each of which already failed open on a fault
@@ -309,6 +314,7 @@ tree-checks open -
 loom-pr-guard closed 0.19.375
 classify-response closed 0.19.456
 partial-conflict closed 0.19.464
+kept-set closed 0.20.170
 hold-state open -
 stacked-children open -
 retarget-children open -
@@ -363,7 +369,7 @@ CALLED_VERBS="$(grep -oE '(loom-daemon\}" |base=\()merge-pr [a-z][a-z0-9-]*' "$M
 # If the invocation idiom is ever refactored, the scan above could come back
 # empty and every assertion below would vacuously pass. Pin the three verbs
 # that are fail-closed TODAY so that refactor fails loudly instead.
-for _known in verdict-contradiction loom-pr-guard classify-response partial-conflict; do
+for _known in verdict-contradiction loom-pr-guard classify-response partial-conflict kept-set; do
     assert_contains "$CALLED_VERBS" "$_known" \
       "the invocation scan still finds 'merge-pr $_known' in merge-pr.sh"
 done

@@ -99,6 +99,21 @@ pub trait LifecycleForge {
     ///
     /// The runs, or the job detail behind a failed one, could not be read.
     fn group_check_runs(&self, commit: &str) -> Result<Vec<GroupRun>, String>;
+    /// Whether the protected-file gate holds the PR at `head` (#17672).
+    /// Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The gate could not decide.
+    fn kept_set_held(&self, pr: u32, head: &str) -> Result<bool, String>;
+    /// The same gate at the handoff, with its writes: a refusal records the
+    /// hold on the PR, an admission ends the gate's own hold. `Ok` is the
+    /// decision comment to post once the PR is queued.
+    ///
+    /// # Errors
+    ///
+    /// Why the PR may not be handed off.
+    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, String>;
 }
 
 fn has(labels: &[String], wanted: &[&str]) -> bool {
@@ -106,7 +121,8 @@ fn has(labels: &[String], wanted: &[&str]) -> bool {
 }
 
 /// Derive the live authorization facts from one snapshot and the trusted
-/// comment bodies. Pure.
+/// comment bodies. Pure. `kept_set_held` needs more than these inputs, so it
+/// stays unknown here, which denies.
 ///
 /// `verdict_current` requires the newest trusted `verdict=approved` marker
 /// to name the current head (a 7–40 hex prefix, as Judge and the equivalence
@@ -134,6 +150,17 @@ pub fn facts_from(snap: &PrSnapshot, bodies: &[String]) -> AuthzFacts {
         reviewing_claim: Fact::Known(has(&snap.labels, &CLAIM_LABELS)),
         human_hold: Fact::Known(has(&snap.labels, &VERDICT_HOLD_LABELS)),
         contradiction: Fact::Known(has(&snap.labels, &CONTRADICTION_LABELS)),
+        kept_set_held: Fact::Unknown("not read".to_string()),
+    }
+}
+
+/// [`facts_from`] plus the fact only the PR's file list can answer.
+fn all_facts(forge: &dyn LifecycleForge, snap: &PrSnapshot, bodies: &[String]) -> AuthzFacts {
+    AuthzFacts {
+        kept_set_held: forge
+            .kept_set_held(snap.number, &snap.head_sha)
+            .map_or_else(Fact::Unknown, Fact::Known),
+        ..facts_from(snap, bodies)
     }
 }
 
@@ -149,7 +176,7 @@ pub fn read_facts(forge: &dyn LifecycleForge, pr: u32) -> Result<AuthzFacts, Str
         return Err(format!("PR #{pr} is {}", snap.state.as_str()));
     }
     let bodies = forge.trusted_comments(pr)?;
-    Ok(facts_from(&snap, &bodies))
+    Ok(all_facts(forge, &snap, &bodies))
 }
 
 /// [`read_facts`] for a merge-group member: a merged PR is reported as
@@ -169,7 +196,7 @@ pub fn read_member_facts(forge: &dyn LifecycleForge, pr: u32) -> Result<MemberFa
         }),
         PrState::Open => {
             let bodies = forge.trusted_comments(pr)?;
-            Ok(MemberFacts::Open(facts_from(&snap, &bodies)))
+            Ok(MemberFacts::Open(all_facts(forge, &snap, &bodies)))
         }
         other => Err(format!("PR #{pr} is {}", other.as_str())),
     }

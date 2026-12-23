@@ -7,6 +7,7 @@
 //! | verb | stdout | exit |
 //! |---|---|---|
 //! | `classify --pr N` | `LOOM-CHAMPION-HOLD state=<s> pr=<N> detail=<d>` | 0 |
+//! | `classify`, a hold `merge-pr.sh`'s protected-file gate opened (#17672) | `state=champion-hold … detail=kept-set` | 0 |
 //! | `classify`, a hold with `loom:operator`, events unreadable | `state=champion-hold` (no repair this pass) | 0 |
 //! | `classify`, labels or (blocked PR) comments unreadable | (nothing) | 3 |
 //! | `classify`, a clear PR's base unreadable | (nothing) | 3 |
@@ -24,8 +25,8 @@
 //! on a failed read it skips the PR.
 
 use crate::champion_hold::classify::{
-    classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
-    stray_operator_candidate, with_stacked_base, PrClass,
+    classify_operator, fetch_operator_adder, line_with_trusted, merge_failed_notice_due,
+    needs_comments, stacked_base, stray_operator_candidate, with_stacked_base, PrClass,
 };
 use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
@@ -256,7 +257,7 @@ impl ChampionHoldCommand {
                 } else {
                     class
                 };
-                println!("{}", class.line(t.pr));
+                println!("{}", line_with_trusted(&class, &trusted, t.pr));
                 Ok(())
             }
             ChampionHoldCommand::SelfReleaseCalibration {

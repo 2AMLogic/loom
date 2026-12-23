@@ -227,6 +227,8 @@
 #       pending or red (#12063 slice 2). On a strict base, merge-exec may
 #       update a BEHIND head once before this hold so CI runs on the new head
 #       (#17231). The shell fallback leaves the branch update to its owner.
+#       Also: evidence the protected-file gate needs could not be read
+#       (#17672, `LOOM-KEPT-SET-UNREADABLE`); nothing written.
 #   7 = held by a sequencing order (#11330): the PR carries loom:pr +
 #       loom:sequenced and no other blocker. Prints `LOOM-SEQUENCED-HOLD
 #       pr=<N> after=<M>`; the predecessor landing clears it (#9378). Re-queue
@@ -235,6 +237,11 @@
 #       caller evaluated. Prints `LOOM-EXPECTED-HEAD-MISMATCH pr=<N>
 #       expected=<sha> actual=<sha|unknown>`. Nothing written; the caller's
 #       evaluation is stale, so re-evaluate the new head, never retry blind.
+#  10 = held by the protected-file gate (#17672): the PR changes a kept-set
+#       file and this head has neither two Judge approvals from different
+#       runtimes nor an operator release. Prints `LOOM-KEPT-SET-HELD pr=<N>`
+#       and records the hold on the PR, once per head. See
+#       defaults/docs/kept-set-gate.md.
 
 set -euo pipefail
 
@@ -979,7 +986,7 @@ _check_loom_pr_label
 # build-stampede guard (#8252). The refusal named neither the version nor the
 # roll command. That is what these markers and the hint below fix.
 #
-# requires-daemon: merge-pr >= 0.19.464   the NEWEST fail-closed verb in this family, not the oldest (#8967): partial-conflict (#9246); the other fail-closed verbs are classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
+# requires-daemon: merge-pr >= 0.20.170   the NEWEST fail-closed verb in this family, not the oldest (#8967): kept-set (#17672, the protected-file gate), merged at 0.20.170 and first released after it (a marker cannot name a VERSION this repo has not reached; REQUIRES_DAEMON says 0.20.171); the other fail-closed verbs are partial-conflict >= 0.19.464 (#9246), classify-response >= 0.19.456 (#9228), loom-pr-guard >= 0.19.375 (#7419/#8926) and verdict-contradiction >= 0.19.172 (#8112/#8124). #12063 slice 1 LOWERED it from 0.19.763 by deleting ci-result (#10444) and stale-checks (#8248), and slice 2 from 0.19.465 by deleting checks-failure: removing a verb never makes an older binary refuse. One marker covers the whole `merge-pr` family, so it MUST name the highest of them — a host that satisfied an older floor but not the newest fail-closed verb had every merge refused while the hint quoted a floor it already met. Fail-open verbs (required-checks — a binary without it warns and leaves branch protection as the guard (#10688); tree-checks — opt-in, called only when merge.treeChecks is declared, then refusing on an older binary (#10026); hold-state, delete-branch, stacked-children, retarget-children — any non-0 exit keeps the merged parent's remote branch rather than deleting it (#9372), pr-state — no verdict falls back to the retired PR_MERGED/PR_STATE predicate (#8191 slice), merge-exec — an unavailable verb on the read-only capability probe falls back to the retired shell merge loop during rollout (#8191 orchestrator slice), version-policy, post-merge-bookkeeping (the attended no-daemon one-shot, #15714: a binary without the verb changes no issue and warns), partial-reset, partial-comment, loom-pr-override-comment, closed-building, issue-close-gate, dirty-guard, worktree-preserve, worktree-contains, cleanup-paths — partial-comment and loom-pr-override-comment each render a POST-merge audit comment and skip the note rather than posting an empty one; the last four decline only the post-merge worktree removal, never the merge; worktree-preserve preserves the worktree when the verb is missing, worktree-contains declines --worktree-path's override cleanup and keeps that path when it is missing, and cleanup-paths leaves the cleanup targets unnamed so nothing is removed; post-merge-cleanup (#8191 orchestrator slice 1) folds all of those into one in-process verb and fails the same way: a binary lacking it, or exiting without its DONE terminator, removes no worktree and deletes no local branch and warns, because the merge itself already succeeded) deliberately do NOT raise it; the fail-direction table in tests/test-merge-pr-daemon-version-floor.sh enforces both halves.
 # requires-daemon: merge-pr-refs >= 0.19.170   closing-reference analysis (#8191, landed in #8199)
 # requires-daemon: forge optional   --merge-method validation (#8845); command -v probes first, and any non-0/1 exit (older daemon lacking the subcommand, or a Gitea decline) falls back to the unvalidated request with a warning
 # The `merge-pr >=` floor above covers the whole subcommand group, including
@@ -1018,6 +1025,68 @@ _release_champion_hold() { [[ "$RELEASE_HOLD" == "true" ]] || return 0; local op
 _release_champion_hold
 # #14101: the deferred forge writes of _release_champion_hold; a no-op unless it decided to release (never in --dry-run).
 _apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || return 0; forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_HOLD_RELEASE_COMMENT" 1 || error "--release-hold: could not post the audit comment on PR #$PR_NUMBER; loom:blocked was NOT removed."; forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || error "--release-hold: audit comment posted but could not remove loom:blocked from PR #$PR_NUMBER; remove it and re-run."; success "Released Champion hold on PR #$PR_NUMBER as @$_HOLD_RELEASE_OP"; _HOLD_RELEASE_PENDING=false; }
+
+# ---------------------------------------------------------------------------
+# Protected-file (kept-set) gate (#17672).
+#
+# A PR that changes a protected file merges only with approvals from two
+# runtimes, an operator release, or an existing carve-out, all at the head
+# being merged. `loom-daemon merge-pr kept-set` decides, for every PR, and on a
+# refusal puts the PR on the hold that dispatches the second Judge and that
+# --release-hold accepts. See .loom/docs/kept-set-gate.md.
+#
+# Neither --allow-unapproved nor loom:auto-merge-ok is an exception, and a
+# daemon without the verb refuses the merge.
+# ---------------------------------------------------------------------------
+_KEPT_SET_DECISION=""; _KEPT_SET_SETTLES=false
+# The gate's own hold (loom:pr + loom:blocked) is the gate's to end, so it is
+# not a contradiction here; _check_kept_set still decides before the merge.
+# The label stays on the forge until then. Any other hold is refused below.
+_admit_kept_set_hold() {
+  [[ "$RELEASE_HOLD" != "true" && $'\n'"$PR_LABELS"$'\n' == *$'\n'"loom:pr"$'\n'* && $'\n'"$PR_LABELS"$'\n' == *$'\n'"loom:blocked"$'\n'* ]] || return 0
+  [[ "$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr kept-set --own-hold --pr "$PR_NUMBER" --repo "$REPO_NWO" --repo-root "$REPO_ROOT" 2>/dev/null)" == "LOOM-KEPT-SET-OWN-HOLD" ]] || return 0
+  PR_LABELS="$(grep -vx 'loom:blocked' <<<"$PR_LABELS" || true)"
+}
+# Called once, after every other gate and before the first merge call of
+# either route, which both merge exactly $MERGE_PRECONDITION_SHA.
+_check_kept_set() {
+  local out rc=0 first rest flags=()
+  if [[ "$DRY_RUN" == "true" ]]; then
+    [[ "$RELEASE_HOLD" != "true" ]] || { info "[dry-run] The operator release would satisfy the protected-file gate"; return 0; }
+    flags=(--dry-run)
+  elif [[ "$RELEASE_HOLD" == "true" ]]; then
+    flags=(--expect-release)
+  fi
+  out="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr kept-set --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$MERGE_PRECONDITION_SHA" --repo-root "$REPO_ROOT" ${flags[@]+"${flags[@]}"})" || rc=$?
+  first="${out%%$'\n'*}"; rest="${out#*$'\n'}"
+  case "$rc:$first" in
+    "0:LOOM-KEPT-SET-OK settles="*)
+      _KEPT_SET_DECISION="$rest"
+      [[ "$first" != *" settles=true" ]] || _KEPT_SET_SETTLES=true
+      return 0 ;;
+    10:LOOM-KEPT-SET-HELD | 5:LOOM-KEPT-SET-UNREADABLE | "3:LOOM-KEPT-SET-HEAD-MOVED "*) ;;
+    *)
+      rc=1
+      rest="Merge blocked: PR #$PR_NUMBER's protected-file gate (#17672) could not run: '${LOOM_DAEMON_BIN:-loom-daemon} merge-pr kept-set' gave no verdict. A gate that cannot run refuses the merge. The verb first ships in 0.20.171. $(_mp_daemon_roll_hint merge-pr "$(command -v "${LOOM_DAEMON_BIN:-loom-daemon}" 2>/dev/null || true)")" ;;
+  esac
+  [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would not merge PR #$PR_NUMBER (exit $rc): $rest"; return 0; }
+  case "$rc" in
+    3) error_head_moved "$rest" "$MERGE_PRECONDITION_SHA" "${first#* }" ;;
+    5 | 10) echo "$first pr=$PR_NUMBER"; warning "$rest"; warning "Exiting $rc: not merged this pass. Not a failure." >&2; exit "$rc" ;;
+    *) error "$rest" ;;
+  esac
+}
+# After the confirmed merge, on either route: say on the PR why it merged. A
+# merge that already happened never fails on this; a decision that was not
+# recorded is reported.
+_record_merge_decision() {
+  local rc=0
+  [[ -n "$_KEPT_SET_DECISION" ]] || { warning "PR #$PR_NUMBER's merge decision was NOT recorded: the protected-file gate returned no text for it."; return 0; }
+  forge_gh_comment_rl_safe "$REPO_NWO" "$PR_NUMBER" "$_KEPT_SET_DECISION" 1 || rc=$?
+  [[ "$rc" -eq 0 ]] || { warning "PR #$PR_NUMBER's merge decision was NOT recorded on the PR (exit $rc). It was: $_KEPT_SET_DECISION"; return 0; }
+  [[ "$_KEPT_SET_SETTLES" != "true" ]] || forge_gh_remove_label_rl_safe "$REPO_NWO" "$PR_NUMBER" "loom:blocked" || warning "Could not remove loom:blocked from merged PR #$PR_NUMBER."
+}
+_admit_kept_set_hold
 _check_verdict_label_contradiction
 
 # The #8248 required-check freshness guard, its #8508 re-date remedy (exit 4),
@@ -1533,6 +1602,7 @@ _MPS_FRESH_SHA="$(echo "$_MPS_JSON" | jq -r '.head.sha // empty' 2>/dev/null || 
 [[ -n "$_MPS_FRESH_SHA" ]] && MERGE_PRECONDITION_SHA="$_MPS_FRESH_SHA"; _check_expected_head "$MERGE_PRECONDITION_SHA"; MERGE_PRECONDITION_SHA="${EXPECTED_HEAD_SHA:-$MERGE_PRECONDITION_SHA}"
 unset _MPS_JSON _MPS_FRESH_SHA; _check_required_checks
 _apply_champion_hold_release  # #14101: release writes only once the required-context gate passed
+_check_kept_set  # #17672: last, so a release posted just above counts, and at the SHA both merge routes below send
 
 # Re-pin refs/loom/parent/<branch> to the SHA actually being merged (#8010
 # item 3), when the merge-ordering guard above pinned one. That guard pinned
@@ -1757,6 +1827,7 @@ fi
 # BEFORE a ref is deleted (the stacked-children guard and parent pin, the
 # partial-increment close-conflict guard, `retarget-children` below), and the
 # cleared-blocker advisory (#9102, #10150).
+_record_merge_decision || true
 _post_merge_follow_up || true
 
 # Close-triggered loom:blocked re-check (#9102). Same confirmed-merge choke

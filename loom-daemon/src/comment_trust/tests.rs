@@ -297,6 +297,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.
         ("merge_pr/hold_release.rs", "parses already-filtered bodies"),
+        // #17672: the protected-file gate. `Source::comments` returns only what
+        // `forge_verdict_cmd::read_trusted_comments` kept through `TrustPolicy::for_root`.
+        // It names the marker to refuse a Judge's verdict comment as an operator release.
+        ("merge_pr/kept_set.rs", "parses already-filtered records"),
+        ("merge_pr/kept_set/tests.rs", "test fixture"),
         // #13673: the daemon-landing gate. It reads only `forge.trusted_comments(pr)`,
         // which `gh_lifecycle.rs` filters through `TrustPolicy::for_root`. It
         // fetches nothing itself.

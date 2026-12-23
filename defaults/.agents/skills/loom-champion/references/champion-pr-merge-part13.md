@@ -70,7 +70,9 @@ Never the failure exit **1**; each means "the merge did not happen":
   lacked the `EXPECTED_HEAD` its live pin names, so nothing ran. The pin was
   lost, not the merge.
 - **10** — Step 3's `CHAMPION-HOLD-SKIP` (#11932): not `state=clear`, so no
-  merge attempt (a hold or another actor's park).
+  merge attempt (a hold or another actor's park). Or the protected-file gate
+  refused (#17672): `LOOM-KEPT-SET-HELD` from `merge-pr.sh`, `reason=kept_set`
+  from the queue step. It recorded the hold itself: post nothing, add no label.
 
 **Do not follow the 5 failure steps above for any of these outcomes:**
 

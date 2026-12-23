@@ -126,6 +126,21 @@ impl PrClass {
     }
 }
 
+/// [`PrClass::line`], except that a hold `merge-pr.sh`'s protected-file gate
+/// opened itself (#17672) prints `detail=kept-set`: that gate, not Champion's
+/// criteria, ends it, so the merge is worth attempting. The state stays
+/// `champion-hold` for every reader that must leave the label alone.
+#[must_use]
+pub fn line_with_trusted<C: AsRef<str>>(class: &PrClass, trusted: &[C], pr: u64) -> String {
+    let line = class.line(pr);
+    if *class == PrClass::ChampionHold(HoldKind::MergeRisk)
+        && crate::merge_pr::kept_set::gate_owned(trusted)
+    {
+        return line.replace("detail=merge-risk", "detail=kept-set");
+    }
+    line
+}
+
 /// Whether the trusted comments are needed to classify `labels`: only a
 /// `loom:blocked` PR asks whose park it is.
 #[must_use]

@@ -2326,7 +2326,9 @@ fn is_sha(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
+/// The whole verdict for one PR, read from the forge. Also asked by the
+/// kept-set merge gate (#17672).
+pub(crate) fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     let pr = args.pr;
     let pr_path = format!("repos/{repo}/pulls/{pr}");
     let read_pr_shas = || -> Result<(String, String), String> {
