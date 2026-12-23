@@ -274,13 +274,14 @@ pub(crate) fn read_regular_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// True when the directory has neither a `.git` entry nor the `HEAD` and
-/// `objects` entries of a bare repository. Symlinks and inspection errors
-/// are treated as possible Git metadata.
+/// True when the directory has neither a `.git` entry nor a Git directory's
+/// `HEAD` with `objects` or `commondir`: one can keep its objects elsewhere
+/// and still hold private refs. Symlinks and inspection errors are treated
+/// as possible Git metadata.
 #[must_use]
 pub(crate) fn git_metadata_absent(dir: &Path) -> bool {
     let absent = |name| matches!(fs::symlink_metadata(dir.join(name)), Err(error) if error.kind() == io::ErrorKind::NotFound);
-    absent(".git") && (absent("HEAD") || absent("objects"))
+    absent(".git") && (absent("HEAD") || (absent("objects") && absent("commondir")))
 }
 
 /// Best-effort byte size of `path`, which may be a file or a directory tree:

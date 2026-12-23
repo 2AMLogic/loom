@@ -19,6 +19,28 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17649**: chore(deps): Bump hono from 4.13.18 to 4.13.28 in /mcp-loom
+- **PR #17647**: test(seat-reclaim): assert the admission turn's budget without a wall-clock tolerance
+- **Issue #17640** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **PR #17645**: fix(tests): match freshness-suite captures on a here-string, not a pipe
+- **PR #17643**: test(resync): compare stamp and user-scope suites against the physical source path
+- **PR #17636**: Record runs of the four no-caller operator scripts (#17622)
+- **Issue #17642** (closed): Intermittent test-check-main-freshness.sh failures in the hermetic shell shard
+- **Issue #17641** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #17622** (closed): Record invocations of no-caller operator scripts from the daemon so retirement is decided on usage
+- **PR #17634**: fix(scripts): resolve six entry points' root through lib/repo-root.sh
+- **PR #17631**: docs(scripts): record why four exec stubs stay hand-rolled; drop stale shepherd comments
+- **Issue #17625** (closed): Replace six private find_repo_root copies with lib/repo-root.sh
+- **Issue #17624** (closed): Convert hand-rolled exec stubs to the shared helper and drop stale bash-4 and shepherd comments
+- **PR #17619**: step dispatch: retry a rate-limited step in its worktree (#16601)
+- **PR #17621**: chore: remove unreferenced logo.svg and restart-daemon.sh
+- **Issue #16562** (closed): Z.ai 1302 rate limit mid-run ends as exit-1: classify as rate-limited, back off exponentially, retry the step
+- **Issue #16601** (closed): Retry a rate-limited role step in its existing worktree with bounded runtime fallback
+- **PR #17618**: docs: fix stale README paths and index ADR-0023
+- **PR #17613**: docs(fleet-dispatch): call 1,209 the replay input and leave the App's limit unspecified
+- **Issue #17611** (closed): Write-budget docs infer an App rate limit from an upper estimate of demand
+- **PR #17615**: docs: clarify fleet hold signals when write pacing is off
+- **Issue #17614** (closed): Clarify which fleet hold signals still appear when write pacing is off
 - **PR #17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
 - **Issue #16963** (closed): Pool marks file changes shape when backoff state exists, so an older daemon reads the whole pool as ineligible
 - **Issue #16600** (closed): Increase the local Z.ai key cooldown after consecutive transient refusals

@@ -491,6 +491,9 @@ pub struct RefuseRequest {
     /// other reason; an older captain ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
+    /// The next local cooldown of a reserved relaunch that did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_in_s: Option<u64>,
 }
 
 /// `POST /v1/release`: the step ended. `outcome` is the step's outcome class
@@ -509,6 +512,11 @@ pub struct ReleaseRequest {
     /// The step kind of the run ([`ClaimRequest::kind`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// #16601: seconds until the owning host can reclaim the worktree
+    /// relaunch. The captain adds a bounded pickup window. Absent on every
+    /// other release and on a rate limit with no key mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_in_s: Option<u64>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order
@@ -1063,6 +1071,7 @@ mod tests {
             assignment_id: "a-1".into(),
             reason: crate::writer_limit::CONTENT_BLOCK_OUTCOME.into(),
             retry_after_s: Some(120),
+            relaunch_in_s: None,
         };
         let wire = serde_json::to_value(&new).unwrap();
         assert_eq!(

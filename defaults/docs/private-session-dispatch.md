@@ -437,7 +437,7 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     tracked paths under the directory. Discovery opens nothing through a
     symlink, stops when a maintenance turn's budget does, and stops at nested
     Git repositories, including submodules. A generated folder stays when it holds
-    Git metadata, or when any directory on the way to it does: the marked
+    Git metadata (`.git`, or `HEAD` with `objects` or `commondir`), or when any directory on the way to it does: the marked
     child, the profile directory or the root itself. The newest mtime anywhere beneath the tree must be past
     the age floor, so one recent note keeps all of it.
     One `reaper.removal` span per tree,

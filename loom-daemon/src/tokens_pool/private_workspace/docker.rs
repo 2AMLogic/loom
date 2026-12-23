@@ -1427,6 +1427,22 @@ fn verb_budget_ms(budget: Duration) -> u128 {
         .as_millis()
 }
 
+#[test]
+fn verb_budget_reserves_two_seconds_but_keeps_half_of_short_windows() {
+    for (remaining_ms, expected_ms) in [
+        (30_000, 28_000),
+        (4_000, 2_000),
+        (3_000, 1_500),
+        (1_001, 500),
+    ] {
+        assert_eq!(
+            verb_budget_ms(Duration::from_millis(remaining_ms)),
+            expected_ms,
+            "{remaining_ms} ms left"
+        );
+    }
+}
+
 /// Exec the verb once with `clone_windows`: the value of each of
 /// [`CLONE_FLAG_SINCE`], in that order, as many of them as given. `budget`
 /// is [`Some`] for an admission's maintenance turn (#17486): the exec's

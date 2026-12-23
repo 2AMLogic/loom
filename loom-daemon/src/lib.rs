@@ -438,6 +438,7 @@ pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
 pub mod script_helpers;
+pub mod script_invocation;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;
 pub mod self_spawn_log;

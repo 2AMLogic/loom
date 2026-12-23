@@ -214,7 +214,9 @@ impl PickSkipReason {
                 P::Sequenced => Self::OverlapChain,
                 P::Blocked => Self::Blocked,
                 P::CapabilityMissing | P::HostSkipLabel => Self::HostConstraint,
-                P::Epic | P::Tracker | P::Proposal | P::NoStage | P::Draft => Self::NoStep,
+                P::Epic | P::Tracker | P::Digest | P::Proposal | P::NoStage | P::Draft => {
+                    Self::NoStep
+                }
                 P::CiPending
                 | P::BackstopHeld
                 | P::HeldAtHead

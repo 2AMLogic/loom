@@ -79,6 +79,88 @@ fn a_noop_cools_locally_per_item_step() {
     assert!((3590..=3600).contains(&left), "{left}");
 }
 
+/// A refusal before spawn leaves the worktree retry intact, including the
+/// runtime budget. An ended session on the same pair consumes the retry.
+#[test]
+#[serial]
+fn spawn_refusals_preserve_the_relaunch_and_its_budget() {
+    use crate::step_dispatch::{
+        rate_limit_retry::SAME_RUNTIME_RELAUNCHES, step_end::record_refusal,
+    };
+    use crate::sweep_registry::step_spawn::{
+        ended::{AttemptEvidence, RateLimitCooldown},
+        StepRefusal, StepSpawnRequest,
+    };
+
+    let dir = tempdir().unwrap();
+    let registry = Arc::new(std::sync::Mutex::new(fixture_registry(dir.path()).0));
+    let item = 42;
+    let step = StepRole::Judge;
+    let mut limited = run(item, step, OutcomeClass::Refused, RATE_LIMITED, 5);
+    limited.attempt = Some(AttemptEvidence {
+        runtime: Some("claude".to_owned()),
+        rate_limit: Some(RateLimitCooldown {
+            key: "seat".to_owned(),
+            resets_at: Some(0),
+        }),
+        ..Default::default()
+    });
+    let record = |run: &StepRun| {
+        registry
+            .lock()
+            .unwrap()
+            .record_step_outcome(run, &mut FakeForge::default())
+    };
+    let refuse = |reason| {
+        record_refusal(
+            dir.path(),
+            &registry,
+            &StepSpawnRequest::new(item, step),
+            Some(&StepRefusal::new(reason, "contended")),
+            false,
+        )
+    };
+    let plan = || registry.lock().unwrap().step_relaunch(item, step);
+
+    record(&limited);
+    for _ in 0..SAME_RUNTIME_RELAUNCHES {
+        refuse("claimed");
+        assert_eq!(
+            plan(),
+            Some(RelaunchPlan::Pinned {
+                runtime: "claude".to_owned()
+            })
+        );
+        record(&limited);
+    }
+    let wait =
+        refuse("spawn_failed").expect("the captain reservation follows the refusal cooldown");
+    assert!((590..=600).contains(&wait), "{wait}");
+    assert_eq!(
+        plan(),
+        Some(RelaunchPlan::Fallback {
+            excluded: vec!["claude".to_owned()]
+        })
+    );
+    assert!(registry
+        .lock()
+        .unwrap()
+        .step_cooldowns(Utc::now())
+        .is_cooling(item, step, Utc::now()));
+
+    let restored = fixture_registry(dir.path()).0;
+    assert_eq!(restored.step_relaunch(item, step), plan());
+    assert_eq!(
+        restored.step_cooldowns(Utc::now()).cause(item, step),
+        Some(CooldownCause::Refused)
+    );
+
+    let mut cancelled = run(item, step, OutcomeClass::Failed, "cancelled", 0);
+    cancelled.attempt = Some(AttemptEvidence::default());
+    record(&cancelled);
+    assert_eq!(plan(), None, "even a zero-duration session can end the retry");
+}
+
 /// #12042: a `ci_pending` no-op waited on CI, not on the item, so it cools
 /// for the short refusal window (10 min).
 #[test]

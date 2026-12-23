@@ -6201,11 +6201,17 @@ mod tests {
         let nested = target.join("debug/deps/draft");
         build_file(&nested.join("notes.md"), b"unpublished");
         raw_git(&nested, &["init", "-q", "-b", "main"]);
+        // A Git directory that keeps its objects elsewhere still has private
+        // refs. The host reaper keeps one too (`nested_repository`).
+        let shared = target.join("debug/build/shared.git");
+        build_file(&shared.join("HEAD"), b"ref: refs/heads/draft\n");
+        build_file(&shared.join("commondir"), b"/elsewhere/.git\n");
         let now = Utc::now();
         age_tree(&target, now - Duration::hours(48));
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
         assert_eq!(std::fs::read(nested.join("notes.md")).unwrap(), b"unpublished");
+        assert!(shared.join("HEAD").exists(), "{outcome:?}");
         assert!(!target.join("debug/incremental").exists(), "{outcome:?}");
     }
 

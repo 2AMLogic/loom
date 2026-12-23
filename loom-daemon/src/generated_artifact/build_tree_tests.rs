@@ -294,3 +294,102 @@ fn generated_dirs_name_only_cargos_folders() {
     with_triple.push("x86_64-unknown-linux-gnu/release/deps".into());
     assert_eq!(rel(generated_dirs(&root, &|| false)), with_triple);
 }
+
+/// #17654: the edges of the nested-repository walk the reaper's end-to-end
+/// fixtures do not reach.
+#[test]
+fn nested_repository_goes_by_name_and_never_through_a_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    let elsewhere = wt.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    seeded_repo(&elsewhere);
+
+    // A symlink to a repository is not walked into.
+    write(&wt.join("target/debug/x.d"), b"x");
+    symlink(&elsewhere, wt.join("target/debug/linked")).unwrap();
+    assert_eq!(nested_repository(wt, "target"), Ok(None));
+
+    // A `.git` that is itself a symlink still marks its directory: the
+    // working tree beside it is real and would go.
+    fs::create_dir_all(wt.join("target/debug/checkout")).unwrap();
+    symlink(elsewhere.join(".git"), wt.join("target/debug/checkout/.git")).unwrap();
+    assert_eq!(
+        nested_repository(wt, "target"),
+        Ok(Some("target/debug/checkout (`.git` entry)".to_string()))
+    );
+
+    // A directory that cannot be listed proves nothing.
+    let missing = nested_repository(wt, "node_modules").unwrap_err();
+    assert!(missing.starts_with("cannot list node_modules:"), "{missing}");
+}
+
+/// True when the volume holding `dir` resolves a name whatever its case
+/// (APFS and HFS+ by default). The tests that depend on it assert the
+/// volume's own answer either way.
+pub(crate) fn volume_folds_case(dir: &Path) -> bool {
+    fs::write(dir.join("CaseProbe"), b"").unwrap();
+    let folds = dir.join("caseprobe").exists();
+    fs::remove_file(dir.join("CaseProbe")).unwrap();
+    folds
+}
+
+/// The name lookup of a case-insensitive, case-preserving volume, which a
+/// case-sensitive test host cannot provide: the entry whose stored name
+/// matches ignoring ASCII case.
+fn folding_lookup(dir: &Path, name: &str) -> io::Result<Option<fs::FileType>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
+            return entry.file_type().map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// #17654 review: Git opens `.git`, `HEAD` and `objects` by name, so on a
+/// case-insensitive volume it finds them under any stored case. The walk puts
+/// the same question to the volume instead of comparing the spellings a
+/// listing returned.
+#[test]
+fn nested_repository_resolves_git_names_the_way_the_volume_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    let folds = volume_folds_case(wt);
+
+    // A linked worktree whose gitfile is stored as `.GiT`. Its Git directory
+    // is elsewhere, so no `HEAD` and `objects` pair marks the checkout.
+    write(&wt.join("coverage/src/work.txt"), b"uncommitted edit\n");
+    write(&wt.join("coverage/src/.GiT"), b"gitdir: /elsewhere/.git/worktrees/src\n");
+    // A bare repository stored as `head` and `Objects/`.
+    write(&wt.join("node_modules/pkg/bare/head"), b"ref: refs/heads/main\n");
+    fs::create_dir_all(wt.join("node_modules/pkg/bare/Objects")).unwrap();
+
+    assert_eq!(
+        nested_repository_with(wt, "coverage", &folding_lookup),
+        Ok(Some("coverage/src (`.git` file)".to_string()))
+    );
+    assert_eq!(
+        nested_repository_with(wt, "node_modules", &folding_lookup),
+        Ok(Some("node_modules/pkg/bare (bare: `HEAD` and `objects`)".to_string()))
+    );
+    // On the volume this test runs on, the answer is that volume's.
+    for dir in ["coverage", "node_modules"] {
+        assert_eq!(nested_repository(wt, dir).map(|found| found.is_some()), Ok(folds), "{dir}");
+    }
+
+    // The protections do not depend on the lookup. A symlink to a repository
+    // is still not walked into,
+    fs::create_dir_all(wt.join("elsewhere/.GIT")).unwrap();
+    write(&wt.join("target/debug/x.d"), b"x");
+    symlink(wt.join("elsewhere"), wt.join("target/debug/linked")).unwrap();
+    assert_eq!(nested_repository_with(wt, "target", &folding_lookup), Ok(None));
+    // and a name the volume cannot answer for leaves the directory unproven.
+    let refused = |_: &Path, _: &str| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    let why = nested_repository_with(wt, "target", &refused).unwrap_err();
+    assert!(why.starts_with("cannot look up target/.git:"), "{why}");
+}

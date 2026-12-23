@@ -33,10 +33,16 @@
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
 //! output from *counting as* untracked user work; every other gate (sentinel,
 //! processes, editable installs, PR state, grace, tracked changes) still runs.
+//!
+//! Beside them sit the two questions the reaper asks of any directory it is
+//! about to remove by name, cargo's or not: does the worktree's index track a
+//! file under it (`index_tracks_files_under`), and does it hold a Git repository
+//! of its own, which the index cannot see ([`nested_repository`], #17654).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirEntry};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -442,6 +448,107 @@ pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
     // no longer lists them. A tree entry suffices without listing its files.
     let head_entries = git(worktree, &["ls-tree", "-z", "--full-tree", "HEAD", "--", rel])?;
     Some(!head_entries.is_empty())
+}
+
+/// What `name` resolves to inside `dir`, without following it when it is a
+/// symlink, or `None` when the volume resolves no such name.
+///
+/// This is the volume's own lookup, the one Git performs when it opens
+/// `.git`, so the stored spelling does not have to match byte for byte: on a
+/// case-insensitive, case-preserving volume a gitfile stored as `.GiT` is
+/// found here exactly as Git finds it (#17654 review).
+fn resolve_name(dir: &Path, name: &str) -> io::Result<Option<fs::FileType>> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Git metadata at or below the directory `rel` of `worktree`, in the forms
+/// the worktree's own index says nothing about ([`tracks_files_under`]
+/// answers "nothing tracked" for every one of them, #17654):
+///
+/// - a `.git` in a directory: a directory (an ordinary checkout), a file (a
+///   linked worktree or submodule checkout, whose uncommitted edits sit
+///   beside it), or anything else by that name;
+/// - a directory holding `HEAD` with either `objects` or `commondir`: a
+///   Git directory can keep its objects elsewhere and still hold private refs.
+///
+/// `Ok(Some(_))` names the first one met, as its worktree-relative directory
+/// and its form; `Ok(None)` means every directory was listed and none holds
+/// any. Whether a directory holds one of those names is the volume's answer
+/// ([`resolve_name`]), never a comparison against the spellings the listing
+/// returned: Git resolves the same names through the same lookup. Names alone
+/// decide. Nothing is opened or validated, so a damaged repository counts,
+/// and so does one that is nobody's work (a dependency's fixture, a tool's
+/// cache clone, a leftover test fixture): nothing on disk tells those from a
+/// person's unpublished commits.
+///
+/// A symlink is never followed, since what is behind one is not removed with
+/// the directory. The walk sets no depth or entry bound of its own: the
+/// caller's size measurement already visits every entry of the same tree, and
+/// a bound would keep exactly the largest directories for good.
+///
+/// # Errors
+///
+/// The walk could not finish (a directory could not be listed, an entry's
+/// type could not be read, or the volume could not say whether a Git name
+/// resolves), so the directory is not proven free of a repository. Callers
+/// keep it.
+pub fn nested_repository(worktree: &Path, rel: &str) -> Result<Option<String>, String> {
+    nested_repository_with(worktree, rel, &resolve_name)
+}
+
+/// [`nested_repository`] with the name lookup injected, so a test on a
+/// case-sensitive volume can stand in a case-insensitive one.
+fn nested_repository_with(
+    worktree: &Path,
+    rel: &str,
+    resolve: &dyn Fn(&Path, &str) -> io::Result<Option<fs::FileType>>,
+) -> Result<Option<String>, String> {
+    let root = worktree.join(rel);
+    let meta = fs::symlink_metadata(&root).map_err(|e| format!("cannot list {rel}: {e}"))?;
+    if meta.is_symlink() {
+        return Err(format!("cannot list {rel}: symlink"));
+    }
+    let mut stack = vec![(root, rel.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let unlisted = |e: io::Error| format!("cannot list {rel}: {e}");
+        let mut subdirs = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(unlisted)? {
+            let entry = entry.map_err(unlisted)?;
+            let child_rel = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("cannot stat {child_rel}: {e}"))?;
+            if file_type.is_dir() {
+                subdirs.push((entry.path(), child_rel));
+            }
+        }
+        let resolved = |name: &str| {
+            resolve(&dir, name).map_err(|e| format!("cannot look up {rel}/{name}: {e}"))
+        };
+        if let Some(file_type) = resolved(".git")? {
+            let form = if file_type.is_dir() {
+                "directory"
+            } else if file_type.is_file() {
+                "file"
+            } else {
+                "entry"
+            };
+            return Ok(Some(format!("{rel} (`.git` {form})")));
+        }
+        if resolved("HEAD")?.is_some() {
+            for marker in ["objects", "commondir"] {
+                if resolved(marker)?.is_some() {
+                    return Ok(Some(format!("{rel} (bare: `HEAD` and `{marker}`)")));
+                }
+            }
+        }
+        stack.extend(subdirs);
+    }
+    Ok(None)
 }
 
 /// The outermost proper ancestor directory of `path` (worktree-relative)

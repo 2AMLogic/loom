@@ -182,25 +182,25 @@ _FLUSH_PRE_LOG_LINES=0     # Log file line count before CLI started
 
 # Retry state file for external observability (see issue #2296).
 # When TERMINAL_ID is set, the wrapper writes its retry/backoff state to this
-# file so agent-wait-bg.sh and the shepherd can distinguish "wrapper retrying"
-# from "claude actively working".
+# file so "wrapper retrying" can be told apart from "claude actively working".
+# Nothing in-tree reads it today (docs/design/persistence-inventory.md, E11).
 RETRY_STATE_DIR="${WORKSPACE}/.loom/retry-state"
 RETRY_STATE_FILE=""
 if [[ -n "${TERMINAL_ID}" ]]; then
     RETRY_STATE_FILE="${RETRY_STATE_DIR}/${TERMINAL_ID}.json"
 fi
 
-# Sidecar exit code file for shepherd visibility (issue #2737).
+# Sidecar exit code file (issue #2737).
 # When agent-wait returns 0 (shell idle, no claude process), the wrapper's
-# actual exit code is lost.  This file preserves it so run_worker_phase()
-# can detect failures that agent-wait missed.
+# actual exit code is lost.  This file preserves it.
+# Nothing in-tree reads it today (docs/design/persistence-inventory.md, E12).
 _EXIT_CODE_SIDECAR=""
 if [[ -n "${TERMINAL_ID}" ]]; then
     _EXIT_CODE_SIDECAR="${WORKSPACE}/.loom/exit-codes/${TERMINAL_ID}.exit"
 fi
 
 # Write the wrapper's exit code to the sidecar file.  Called on every exit
-# path (normal, pre-flight failure, signal kill) so the shepherd always has
+# path (normal, pre-flight failure, signal kill) so the sidecar always holds
 # the real exit code regardless of how the tmux session ended.
 _write_exit_sidecar() {
     local code="${1:-1}"
@@ -302,14 +302,14 @@ _flush_output_on_signal() {
     rm -f "$_FLUSH_TEMP_OUTPUT" 2>/dev/null || true
     _FLUSH_TEMP_OUTPUT=""
 
-    # Write sidecar exit code (1 = killed by signal) so the shepherd
-    # detects this wasn't a clean exit.  See issue #2737.
+    # Write sidecar exit code (1 = killed by signal) to record that
+    # this wasn't a clean exit.  See issue #2737.
     _write_exit_sidecar 1
 }
 
 # Write retry state to a JSON file for external observability (issue #2296).
-# Called when entering backoff or starting a new attempt so the shepherd
-# and agent-wait-bg.sh can see what the wrapper is doing.
+# Called when entering backoff or starting a new attempt so the file shows
+# what the wrapper is doing.
 write_retry_state() {
     if [[ -z "${RETRY_STATE_FILE}" ]]; then
         return
@@ -1463,7 +1463,7 @@ check_auth_status() {
         fi
 
         # Unset CLAUDECODE to avoid nested-session guard when running inside
-        # a Claude Code session (e.g., during testing or shepherd-spawned builds).
+        # a Claude Code session (e.g., during testing or from its Bash tool).
         # Use timeout to prevent hanging after a long first attempt leaves
         # auth in a bad state (see issue #2472).
         auth_output=$(timeout 15 bash -c 'CLAUDECODE="" claude auth status --json 2>&1') || auth_exit_code=$?
@@ -2175,8 +2175,8 @@ start_output_monitor() {
                 # to "Youveused100ofyourweeklylimit...".  Unlike the plan-limit
                 # prompt, this does NOT show an interactive modal — the CLI just
                 # keeps spinning indefinitely.  Kill immediately and write the
-                # RATE_LIMIT_ABORT sentinel so the shepherd classifies this as
-                # non-retryable (same as the plan-limit case).
+                # RATE_LIMIT_ABORT sentinel, which `loom-daemon retry-classify`
+                # treats as non-retryable (same as the plan-limit case).
                 if echo "${normalized}" | grep -qi "Youveused100ofyourweeklylimit" 2>/dev/null; then
                     log_warn "Output monitor: Claude weekly usage limit exhausted (100%) — killing claude"
                     echo "# RATE_LIMIT_ABORT" >&2
@@ -2650,8 +2650,8 @@ run_with_retry() {
         #    Run claude directly with tee for error detection.
         start_output_monitor "${temp_output}" "${monitor_pid_file}"
         start_startup_monitor "${temp_output}" "${startup_monitor_pid_file}"
-        # Write sentinel marker so _is_low_output_session() in the shepherd can
-        # distinguish wrapper pre-flight output from actual Claude CLI output.
+        # Write sentinel marker so loom-daemon (sweep_registry::crash_signals)
+        # can tell a death in wrapper pre-flight from one after the CLI started.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
         if [[ -z "$_reply_id" ]]; then
@@ -2671,7 +2671,7 @@ run_with_retry() {
             export TMPDIR
         fi
         # Detect slash command prompt in arguments (e.g., "/loom:judge 2434").
-        # On-demand workers spawned by the shepherd receive a slash command
+        # Workers spawned by `loom-daemon` receive a slash command
         # as a positional prompt argument.  This flag is used for log-capture
         # heuristics (fallback append when pipe-pane misses output).
         # Note: we do NOT switch to --print mode for slash commands because
@@ -2987,8 +2987,8 @@ run_preflight_checks() {
             log_warn "Authentication pre-flight check failed (non-fatal in --dangerously-skip-permissions mode)"
         else
             log_error "Authentication pre-flight check failed"
-            # Write sentinel so the shepherd can distinguish auth failures from
-            # generic low-output sessions and avoid futile retries.  See issue #2508.
+            # Write sentinel so loom-daemon's role_runner can classify this as an
+            # auth pre-flight failure and avoid futile retries.  See issue #2508.
             echo "# AUTH_PREFLIGHT_FAILED" >&2
             return 1
         fi
@@ -2997,8 +2997,8 @@ run_preflight_checks() {
     log_info "Running MCP server pre-flight check..."
     if ! check_mcp_server; then
         log_error "MCP server pre-flight check failed"
-        # Write sentinel so the shepherd can distinguish MCP pre-flight failures
-        # from generic low-output sessions.  Mirrors AUTH_PREFLIGHT_FAILED.
+        # Write sentinel so loom-daemon's role_runner and sweep_registry classify
+        # this as an MCP pre-flight failure.  Mirrors AUTH_PREFLIGHT_FAILED.
         # See issue #2706.
         echo "# MCP_PREFLIGHT_FAILED" >&2
         return 1

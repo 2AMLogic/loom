@@ -712,10 +712,11 @@ async fn startup_applies_the_refresh_period_and_stays_off_without_a_usable_mirro
         (merge(mirror_config(), 120), false, &key_bad),
         (merge(mirror_config(), 120), true, &key_ok),
     ];
+    let workspace = tempfile::tempdir().unwrap();
     for (effective, feed_runs, read_key) in cases {
         let clock = Arc::new(ManualClock::default());
         let s = server(identity(A), Arc::clone(&clock));
-        let handle = start_queue_feed(&s, &effective, read_key);
+        let handle = start_queue_feed(&s, &effective, workspace.path(), read_key);
         assert_eq!(handle.is_some(), feed_runs);
         if let Some(h) = handle {
             h.abort();
@@ -851,11 +852,13 @@ async fn the_feed_follows_changes_refreshes_in_full_on_period_and_recovers_a_los
         Duration::from_secs(600),
         Duration::from_secs(1),
     );
+    let workspace = tempfile::tempdir().unwrap();
     let feed = spawn_queue_feed(
         Arc::clone(&s),
         active,
         crate::forge_mirror::client::build_http().unwrap(),
         format!("http://{addr}"),
+        workspace.path().to_path_buf(),
     );
     let worklist_calls = |status: Option<u16>| {
         let st = state.lock().unwrap();
@@ -906,6 +909,52 @@ async fn the_feed_follows_changes_refreshes_in_full_on_period_and_recovers_a_los
         st.changes = stream_page(json!([]), (5, true));
     }
     until("the lossy-stream recovery", || s.queue_len() == 3).await;
+    feed.abort();
+}
+
+/// #17660, end to end on the captain: the feed classifies under its
+/// workspace's trust rules, so the unlabeled hold digest a fleet App wrote is
+/// never queued, while an outsider's copy of it is queued for Curator.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_feed_never_queues_the_fleets_hold_digest() {
+    use crate::stale_blocked::digest::{DIGEST_MARKER, DIGEST_TITLE};
+    let body = format!("{DIGEST_MARKER}\n| PR | Hold reason |\n");
+    let item = |number: u64, author: &str| {
+        json!({"number": number, "type": "issue", "state": "open", "labels": [],
+               "title": DIGEST_TITLE, "body": body, "author": author,
+               "author_association": "CONTRIBUTOR",
+               "created_at": "2026-10-19T10:00:00Z", "updated_at": "2026-10-19T10:00:00Z"})
+    };
+    let mut listed = worklist(&[], &[]);
+    listed["repos"]["acme/w"]["items"] = json!([
+        item(6877, "loom-fleet-dispatch[bot]"),
+        item(6878, "mallory")
+    ]);
+    let state: Mirror = Arc::new(std::sync::Mutex::new(MirrorState {
+        version: 1,
+        worklist: listed,
+        changes: stream_page(json!([]), (10, false)),
+        log: Vec::new(),
+    }));
+    let addr = fake_mirror(Arc::clone(&state));
+    let s = server(identity(A), Arc::new(ManualClock::default()));
+    let active = crate::forge_mirror::Active::with_key(
+        format!("http://{addr}"),
+        "2ge_captain_key_0123456789abcdef".to_string(),
+        Duration::from_secs(600),
+        Duration::from_secs(1),
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let feed = spawn_queue_feed(
+        Arc::clone(&s),
+        active,
+        crate::forge_mirror::client::build_http().unwrap(),
+        format!("http://{addr}"),
+        workspace.path().to_path_buf(),
+    );
+    until("the first full refresh", || !s.queue_refresh_due()).await;
+    let queued: Vec<(u32, StepRole)> = s.queue().entries().map(|e| (e.item, e.step)).collect();
+    assert_eq!(queued, vec![(6878, StepRole::Curator)]);
     feed.abort();
 }
 

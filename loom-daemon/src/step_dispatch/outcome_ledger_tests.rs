@@ -1442,3 +1442,231 @@ LOOM_STEP_OUTCOME role=judge target=4 class=verdict reason=reviewed
     let indented = "  ==== loom-daemon dispatch: t sweep_id=j-1 ====\noutcome line\n";
     assert_eq!(dispatch_section(indented, "j-1"), Headerless(indented));
 }
+
+// ------------------------------------------------- #16601: the rate-limit retry
+
+fn cooldown(resets_at: u64) -> crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+    crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+        key: "zai-1".to_string(),
+        resets_at: Some(resets_at),
+    }
+}
+
+/// A rate-limited end arms the pair's relaunch: the pair waits for the
+/// refused key's own deadline — never a fixed delay — and nothing is charged
+/// for it: no run, no fast-fail streak, no refusal streak.
+#[test]
+fn a_rate_limited_end_arms_the_relaunch_and_waits_for_the_key() {
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    let now = t0();
+    let deadline = (now + mins(7)).timestamp();
+    let mut ledger = OutcomeLedger::default();
+    let refused = out(OutcomeClass::Refused, RATE_LIMITED);
+    let rec = ledger.record(42, StepRole::Builder, &refused, SLOW, now);
+    assert_eq!(rec.effect, Effect::Uncharged);
+    assert_eq!(rec.cooling_until, None, "the outcome alone arms no window");
+    assert_eq!(
+        ledger.relaunch(42, StepRole::Builder, now),
+        None,
+        "no mark named a deadline, so there is nothing to wait for"
+    );
+    let until = ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(u64::try_from(deadline).unwrap()),
+        now,
+    );
+    assert_eq!(until, now + mins(7), "the window is the key's deadline");
+    assert_eq!(
+        ledger.cooling_cause(42, StepRole::Builder, now),
+        Some(CooldownCause::RateLimitRetry)
+    );
+    assert!(ledger
+        .snapshot(now + mins(6))
+        .is_cooling(42, StepRole::Builder, now + mins(6)));
+    assert!(!ledger
+        .snapshot(now + mins(7))
+        .is_cooling(42, StepRole::Builder, now + mins(7)));
+    let relaunch = ledger
+        .relaunch(42, StepRole::Builder, now)
+        .expect("pending");
+    assert_eq!(
+        relaunch.plan(),
+        RelaunchPlan::Pinned {
+            runtime: "claude".into()
+        }
+    );
+    assert_eq!(relaunch.until(now), now + mins(7));
+    assert_eq!(relaunch.key, "zai-1");
+    let durable = ledger.persisted(now);
+    let [pair] = durable.as_slice() else {
+        panic!("one pair: {durable:?}")
+    };
+    assert!(pair.runs.is_empty(), "no item-failure attempt is charged");
+    assert_eq!(
+        pair.cause,
+        Some(CooldownCause::Refused),
+        "an older daemon reads a plain refusal's window"
+    );
+}
+
+/// Explicit abandonment clears the retry and a verdict clears the item's history.
+#[test]
+fn abandonment_or_a_verdict_ends_the_relaunch() {
+    let now = t0();
+    let deadline = u64::try_from((now + mins(7)).timestamp()).unwrap();
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    assert!(ledger.clear_relaunch(42, StepRole::Builder), "abandoning a pending retry");
+    assert!(!ledger.clear_relaunch(42, StepRole::Builder), "once");
+    assert_eq!(ledger.relaunch(42, StepRole::Builder, now), None);
+    // The window already in force stands: nothing may relaunch before the key.
+    assert_eq!(ledger.cooling_until(42, StepRole::Builder, now), Some(now + mins(7)));
+
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    let verdict = out(OutcomeClass::Verdict, "pr_opened");
+    ledger.record(42, StepRole::Builder, &verdict, SLOW, now + mins(1));
+    assert_eq!(
+        ledger.relaunch(42, StepRole::Builder, now),
+        None,
+        "the item's completion ends it"
+    );
+}
+
+/// Three consecutive rate limits on one runtime give it up: the relaunch is
+/// then the walk's next eligible runtime, with the given-up one left out,
+/// and a rate limit on the new runtime starts that runtime's own count.
+#[test]
+fn three_relaunches_on_one_runtime_move_the_retry_to_the_fallback_walk() {
+    use crate::step_dispatch::rate_limit_retry::{RelaunchPlan, SAME_RUNTIME_RELAUNCHES};
+    let now = t0();
+    let mut ledger = OutcomeLedger::default();
+    let deadline_after = |at: DateTime<Utc>| u64::try_from((at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(deadline_after(now)),
+        now,
+    );
+    for i in 1..SAME_RUNTIME_RELAUNCHES {
+        let again = now + mins(i64::from(i) * 10);
+        let deadline = deadline_after(again);
+        ledger.arm_rate_limit_retry(
+            42,
+            StepRole::Builder,
+            Some("claude"),
+            &cooldown(deadline),
+            again,
+        );
+        assert_eq!(
+            ledger
+                .relaunch(42, StepRole::Builder, again)
+                .map(|r| r.plan()),
+            Some(RelaunchPlan::Pinned {
+                runtime: "claude".into()
+            }),
+            "relaunch {i} is still on the runtime it ran on"
+        );
+    }
+    let spent_at = now + mins(40);
+    let deadline = u64::try_from((spent_at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("claude"),
+        &cooldown(deadline),
+        spent_at,
+    );
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, spent_at)
+            .map(|r| r.plan()),
+        Some(RelaunchPlan::Fallback {
+            excluded: vec!["claude".into()]
+        })
+    );
+    // The fallback walk landed on codex, which the provider limited too.
+    let moved_at = now + mins(60);
+    let deadline = u64::try_from((moved_at + mins(5)).timestamp()).unwrap();
+    ledger.arm_rate_limit_retry(
+        42,
+        StepRole::Builder,
+        Some("codex"),
+        &cooldown(deadline),
+        moved_at,
+    );
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, moved_at)
+            .map(|r| r.plan()),
+        Some(RelaunchPlan::Pinned {
+            runtime: "codex".into()
+        })
+    );
+}
+
+#[test]
+fn an_undated_repeat_waits_from_the_latest_rate_limit() {
+    let mut ledger = OutcomeLedger::default();
+    let cooldown = crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+        key: "seat".into(),
+        resets_at: None,
+    };
+    let now = t0();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, now);
+    let later = now + mins(20);
+    let until =
+        ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, later);
+    assert_eq!(until, later + mins(10));
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, later)
+            .unwrap()
+            .armed_at,
+        now
+    );
+}
+
+/// The retry is durable with its window, and ends with its lifetime.
+#[test]
+fn the_relaunch_survives_a_restart_and_ends_with_its_lifetime() {
+    use crate::step_dispatch::rate_limit_retry::RETRY_LIFETIME;
+    let now = t0();
+    let deadline = u64::try_from((now + mins(7)).timestamp()).unwrap();
+    let mut ledger = OutcomeLedger::default();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
+    let mut restarted = OutcomeLedger::default();
+    restarted.restore(ledger.persisted(now), now + mins(1));
+    assert_eq!(
+        restarted.relaunch(42, StepRole::Builder, now + mins(1)),
+        ledger.relaunch(42, StepRole::Builder, now)
+    );
+    assert_eq!(
+        restarted.cooling_cause(42, StepRole::Builder, now + mins(1)),
+        Some(CooldownCause::RateLimitRetry),
+        "the restored window is the retry's"
+    );
+    assert_eq!(
+        restarted.cooling_until(42, StepRole::Builder, now + mins(1)),
+        Some(now + mins(7))
+    );
+    let life = chrono::Duration::from_std(RETRY_LIFETIME).unwrap();
+    assert_eq!(restarted.relaunch(42, StepRole::Builder, now + life), None, "outlived");
+    restarted.prune(now + life);
+    assert!(restarted.persisted(now + life).is_empty(), "and dropped");
+}
+
+/// An exhausted seat (1310) stays the provider-exhaustion path: uncharged,
+/// with no relaunch and no window.
+#[test]
+fn an_exhausted_seat_schedules_no_relaunch() {
+    let now = t0();
+    let mut ledger = OutcomeLedger::default();
+    let exhausted = out(OutcomeClass::Refused, PROVIDER_EXHAUSTED);
+    let rec = ledger.record(42, StepRole::Builder, &exhausted, SLOW, now);
+    assert_eq!(rec.effect, Effect::Uncharged);
+    assert_eq!(ledger.relaunch(42, StepRole::Builder, now), None);
+    assert_eq!(ledger.cooling_until(42, StepRole::Builder, now), None);
+}
