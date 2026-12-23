@@ -143,7 +143,7 @@ What the captain is **not**: an owner of work, a forge writer, or a second lease
 `{"host_id", "repo", "item", "step"}` → one of:
 
 - `{"granted": true, "assignment_id": "a-…", "ttl_s": 1200}`: run today's pre-claim and forge lease path, unchanged. A **duplicate claim from the same host for the same `(item, step)`** is an idempotent re-grant: the same `assignment_id`, with the TTL refreshed. A claim for a **different** step on an item the host already holds is a new assignment: it goes through the full policy (the per-repo Champion merge lock, `roles_ok`), and only a grant replaces the old row, under a new `assignment_id`.
-- `{"granted": false, "reason": "held" | "grace" | "not_eligible" | "cap", "held_by": "<host id>"?, "retry_after_s": 60}`: for `held` and `not_eligible`, a **free pass with zero forge calls**; the item leaves this tick's pool. `grace` is the exception (below).
+- `{"granted": false, "reason": "held" | "grace" | "not_eligible" | "cap", "held_by": "<host id>"?, "retry_after_s": 60}`: for `held` and `not_eligible`, a **free pass with zero forge calls**; the item leaves this tick's pool. `grace` is the exception (below). A refusal by a no-progress hold that stored a step kind (section 5.4) also carries it as `hold_kind`, so the worker can report which step armed the hold (#17408, `gate_arming_step` on `eta.dispatch_state`). It is optional both ways: a time-only hold and an older captain send none, an older worker ignores it, and it changes no decision.
 
 | Reason | Meaning |
 |---|---|

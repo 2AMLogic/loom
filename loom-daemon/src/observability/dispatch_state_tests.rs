@@ -24,6 +24,8 @@ fn row(ws_idx: usize, number: u32) -> StateRow {
         exclusion: None,
         operator_hold_issue: None,
         gate_until: None,
+        gate_source: None,
+        gate_arming_step: None,
         reeval_rung: None,
         reeval_next: None,
         iw: Some(10),
@@ -92,6 +94,13 @@ fn each_signature_field_change_emits() {
     let mut c = base.clone();
     c.gate_until = Some(at(900));
     cases.push(("gate_until", c));
+    // #17408: the end is unchanged, only what armed the window.
+    let mut c = base.clone();
+    c.gate_source = Some("captain_hold".into());
+    cases.push(("gate_source", c));
+    let mut c = base.clone();
+    c.gate_arming_step = Some("champion_merge".into());
+    cases.push(("gate_arming_step", c));
     let mut c = base.clone();
     c.reeval_rung = Some(3);
     cases.push(("rung", c));

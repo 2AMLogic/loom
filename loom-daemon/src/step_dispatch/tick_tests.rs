@@ -2350,7 +2350,7 @@ fn a_tick_walks_past_an_inherited_red_doctor_row_and_the_cooldown_keeps_it_out()
         .iter()
         .find(|e| e.item.target() == Some(130))
         .expect("the inherited-red row is excluded");
-    assert_eq!(excluded.gate_until, Some(until));
+    assert_eq!(excluded.gate.map(|g| g.until), Some(until));
     assert_eq!(ws2.weighing.pool.len(), 14);
 
     let mut spawner2 = FakeSpawner::default();

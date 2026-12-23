@@ -3364,7 +3364,7 @@ tick used to re-state a whole classified set at once and overflow the shared
 export queue. A row left out stays due and a later tick emits it, changed rows
 first. A row
 is emitted when the item is first seen, or when any of (`in_pool`, `exclusion`,
-`gate_until`, `reeval_rung`) changes since its last emission
+`gate_until`, `gate_source`, `gate_arming_step`, `reeval_rung`) changes since its last emission
 (`transition: changed`), and every item is re-stated by a periodic full
 reconciliation (`transition: refresh`, default 10 min,
 `LOOM_DISPATCH_STATE_REFRESH_SECS`). A halted or unlisted workspace is neither
@@ -3385,6 +3385,29 @@ scheduler reads the helper again on the next tick with eligible Builders.
 Like `pool_exhausted`, `build_backoff`, `merge_in_flight`, `review_lane_parked`
 and `host_constraint`, it has no per-item end and carries no `gate_until`.
 
+**Which gate, and which step armed it** (#17408). Several windows can hold one
+item at once; `gate_until` is the end of the last of them and `gate_source`
+names that one. Every `cooling_down` row has both, and no other row has either.
+`gate_source` is a closed set (`CooldownCause::as_str`):
+
+| `gate_source` | The gate |
+|---|---|
+| `captain_hold` | the fleet-dispatch captain refused the claim and said until when |
+| `forge_ladder` | the Champion re-evaluation ladder: the rung in the item's body, or this host's copy of the one it just wrote |
+| `forge_ladder_fallback` | a rung whose write to the forge failed, held on this host |
+| `noop`, `refused`, `fast_fail`, `landed`, `repeat_cap`, `rate_limit_retry` | this host's outcome ledger, by the outcome that armed the window |
+| `unknown` | nothing recorded a cause (a window restored from an older ledger file) |
+
+`gate_arming_step` is set only on a `captain_hold`, when the captain's hold
+recorded the step kind of the run that armed it. The captain records one only
+for a release that carried its inputs, so it is often absent: a time-only hold,
+or an older captain. Compare it with `step`, which is what the item needs
+*now*: `step=champion_merge` with `gate_arming_step=champion_hold_reevaluate` is
+a hold from before an operator's release, and with
+`gate_arming_step=champion_merge` a run after the release armed it again. The
+dispatcher's `champion_merge not drawn ... (#16798)` log line names the same
+gate as the row of the same tick.
+
 Envelopes carry `schema_version: 12`. The body is the record's JSON;
 `loom.repo`, `loom.repo.visibility` and `loom.issue` (or `loom.pr_number` for a
 PR row) ride as attributes, with the promoted
@@ -3399,6 +3422,8 @@ attribute).
 | `in_pool` | whether the item was in the draw pool this tick. |
 | `exclusion` | why it was out of the pool (absent when pooled). |
 | `gate_until` | when the gate lifts, where it has a per-item end (a `cooling_down` window). |
+| `gate_source` | which gate ends at `gate_until` (the table above). Present exactly when `gate_until` is; a row from before #17408 has `gate_until` alone. |
+| `gate_arming_step` | the step (`Step::as_str`) whose run armed a `captain_hold`; absent when the captain did not say, and for every other source. |
 | `reeval_rung` / `reeval_next` | the Champion re-evaluation ladder rung and `next` from the item's body marker (`champion_merge` on a PR, `champion_promote` on an issue); absent without a marker. |
 | `iw` / `weight` | when pooled: the item weight (priority × age term) and its weight in the host-wide draw (`iw` scaled by its repo's terms). |
 | `claimed_since` | when this daemon first observed the item `claimed` (a role session is treating it), kept while it stays claimed. A **lower bound** on the claim start (a restart or a claim between ticks is first observed late), never the exact start. Absent when not claimed. Body only. |
@@ -3412,6 +3437,79 @@ The Doctor's park state is already a row: `exclusion: blocked` is parked and
 prediction made earlier can join without that later total. The park *cause*
 is not exported here (it is free text in the issue body, which this
 no-forge-call record does not read).
+
+**Query: merges held past their rung, by gate** (#17408). A PR that waits for
+`champion_merge`, whose ladder rung is over, and which a gate still holds. Each
+host reports the PR separately, so `rows` counts host views and `prs` counts
+PRs. `at` is the instant to look at; the 30 minutes before it cover several of
+the ten-minute re-states, so an item with no row there has left the open set
+or its host is silent. Take the latest row **before** filtering: filtering
+first would bring back a PR's old gate after it was drawn.
+
+```sql
+WITH toDateTime64('2026-12-23 12:00:00', 9, 'UTC') AS at
+SELECT gate_source, arming_step, count() AS rows, uniqExact(repo, pr) AS prs
+FROM (
+  SELECT
+    JSONExtractString(body, 'host')                                AS host,
+    attributes_string['loom.repo']                                 AS repo,
+    JSONExtractUInt(body, 'number')                                AS pr,
+    attributes_string['loom.eta.dispatch_state.step']              AS step,
+    attributes_string['loom.eta.dispatch_state.exclusion']         AS exclusion,
+    attributes_string['loom.eta.dispatch_state.reeval_next']       AS reeval_next,
+    attributes_string['loom.eta.dispatch_state.gate_source']       AS gate_source,
+    attributes_string['loom.eta.dispatch_state.gate_arming_step']  AS arming_step
+  FROM signoz_logs.distributed_logs_v2
+  WHERE attributes_string['loom.kind'] = 'eta.dispatch_state'
+    AND attributes_string['loom.eta.dispatch_state.artifact'] = 'pr'
+    AND timestamp >  toUnixTimestamp64Nano(at - INTERVAL 30 MINUTE)
+    AND timestamp <= toUnixTimestamp64Nano(at)
+  ORDER BY timestamp DESC
+  LIMIT 1 BY host, repo, pr
+)
+WHERE step = 'champion_merge'
+  AND exclusion = 'cooling_down'
+  AND parseDateTime64BestEffortOrNull(reeval_next, 9, 'UTC') < at
+GROUP BY gate_source, arming_step
+ORDER BY rows DESC
+```
+
+An empty `arming_step` is an absent one. An empty `gate_source` is a row from a
+daemon older than #17408, so during a rollout one result shows both.
+
+Rows from before #17408 have no source to group by. For a before/after
+comparison use the form below on both sides: it reads only fields both have.
+A rung that is over cannot be what holds the PR, so every row counted is held by
+some other gate; `over_6h` counts those with more than six hours still to wait.
+
+```sql
+WITH toDateTime64('2026-12-23 12:00:00', 9, 'UTC') AS at
+SELECT
+  count()                                                                AS rows,
+  uniqExact(repo, pr)                                                    AS prs,
+  countIf(parseDateTime64BestEffortOrNull(gate_until, 9, 'UTC')
+          > at + INTERVAL 6 HOUR)                                        AS over_6h
+FROM (
+  SELECT
+    JSONExtractString(body, 'host')                                AS host,
+    attributes_string['loom.repo']                                 AS repo,
+    JSONExtractUInt(body, 'number')                                AS pr,
+    attributes_string['loom.eta.dispatch_state.step']              AS step,
+    attributes_string['loom.eta.dispatch_state.exclusion']         AS exclusion,
+    attributes_string['loom.eta.dispatch_state.gate_until']        AS gate_until,
+    attributes_string['loom.eta.dispatch_state.reeval_next']       AS reeval_next
+  FROM signoz_logs.distributed_logs_v2
+  WHERE attributes_string['loom.kind'] = 'eta.dispatch_state'
+    AND attributes_string['loom.eta.dispatch_state.artifact'] = 'pr'
+    AND timestamp >  toUnixTimestamp64Nano(at - INTERVAL 30 MINUTE)
+    AND timestamp <= toUnixTimestamp64Nano(at)
+  ORDER BY timestamp DESC
+  LIMIT 1 BY host, repo, pr
+)
+WHERE step = 'champion_merge'
+  AND exclusion = 'cooling_down'
+  AND parseDateTime64BestEffortOrNull(reeval_next, 9, 'UTC') < at
+```
 
 ### `eta.stage_occupancy` — items still waiting in a pre-ready stage
 

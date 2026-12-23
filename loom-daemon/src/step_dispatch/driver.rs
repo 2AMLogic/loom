@@ -405,6 +405,9 @@ impl SpawnContext {
                         request.role,
                         secs,
                         request.inputs.as_ref(),
+                        e.downcast_ref::<StepRefusal>()
+                            .and_then(|r| r.captain.as_ref())
+                            .and_then(|captain| captain.hold_kind),
                     );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
@@ -556,9 +559,9 @@ impl ChampionGates {
     fn from_weighing(
         now: DateTime<Utc>,
         gathered: &super::gather::Gathered,
-        cooldowns: &super::outcome_ledger::StepCooldowns,
         weighing: &super::item_draw::Weighing,
     ) -> Self {
+        use super::outcome_ledger::CooldownCause;
         use crate::work_finder::step_item::ItemState;
 
         let head_of = |pr: u32| gathered.heads.get(&pr).map_or("unknown", String::as_str);
@@ -577,30 +580,28 @@ impl ChampionGates {
             if !champion {
                 continue;
             }
-            let reason = if e.exclusion == Exclusion::CoolingDown {
-                let cause = match cooldowns.cause(pr, StepRole::ChampionMerge) {
-                    Some(cause) => format!("{} cooldown", cause.as_str()),
-                    None => gathered
+            // The gate the item's `eta.dispatch_state` row names (#17408).
+            let reason = match e.gate {
+                Some(gate) => {
+                    let name = gathered
                         .reevals
                         .get(&pr)
                         .filter(|r| {
-                            r.binds_at(gathered.heads.get(&pr).map(String::as_str))
-                                && Some(r.due_at(now)) == e.gate_until
+                            gate.source == CooldownCause::ForgeLadder
+                                && r.binds_at(gathered.heads.get(&pr).map(String::as_str))
+                                && r.due_at(now) == gate.until
                         })
                         .map_or_else(
-                            || "cooldown".into(),
+                            || format!("{} cooldown", gate.source.as_str()),
                             |r| format!("re-evaluation ladder rung {}", r.rung),
-                        ),
-                };
-                match e.gate_until {
-                    Some(until) => format!(
-                        "{cause} holds until {}",
-                        until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                    ),
-                    None => cause,
+                        );
+                    format!(
+                        "{name} holds until {}",
+                        gate.until
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    )
                 }
-            } else {
-                e.exclusion.as_str().to_owned()
+                None => e.exclusion.as_str().to_owned(),
             };
             messages.insert(
                 pr,
@@ -961,10 +962,7 @@ impl StepDriver {
             exclude_incompatible_builders(&mut weighing, registry);
             champion_gates.insert(
                 idx,
-                (
-                    repo.clone(),
-                    ChampionGates::from_weighing(now, &gathered, &ctx.cooldowns, &weighing),
-                ),
+                (repo.clone(), ChampionGates::from_weighing(now, &gathered, &weighing)),
             );
             // #13029: the merge lane's per-PR waits, from what the shape just did.
             crate::observability::lane_wait::observe(&repo, &weighing, &claims);
