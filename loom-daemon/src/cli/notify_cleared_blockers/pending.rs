@@ -155,7 +155,9 @@ impl Notice {
     }
 
     /// True for a new POST or its dry-run preview. On an unknown outcome keep the
-    /// receipt. Retrying reads live state and comments and never edits labels.
+    /// receipt. Retiring it for an issue that moved past the recorded stage is
+    /// reported as an error, like the other retirements, and posts nothing.
+    /// Retrying reads live state and comments and never edits labels.
     pub(super) fn deliver(
         &self,
         store: &Store,
@@ -195,6 +197,15 @@ impl Notice {
                 store.retire(number)?;
             }
             anyhow::bail!("unpark deferred: issue closed, re-blocked, or park changed");
+        }
+        if let Some(later) = self.edit.superseded_by(&labels) {
+            if mode != Delivery::Preview {
+                store.retire(number)?;
+            }
+            anyhow::bail!(
+                "unpark notice superseded: the issue has moved from {} to {later}",
+                self.edit.destination.label()
+            );
         }
         ensure!(
             self.edit.confirmed(&labels) && !unpark_protected(&labels),
