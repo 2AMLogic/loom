@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17731**: fix(replay): read namespace ids from the procfs link text
+- **PR #17726**: perf(seat-reclaim): give the routine seat walk a 6 h cadence
+- **Issue #17724** (closed): Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
 - **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
 - **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
 - **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
