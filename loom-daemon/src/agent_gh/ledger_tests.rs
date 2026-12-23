@@ -142,6 +142,10 @@ fn the_repo_comes_from_the_argv_then_gh_repo_then_the_checkout() {
         plan_with(&["pr", "view", "1", "--repo", "github.com/o/r"], None, Some("z/w")),
         got("o/r", "target")
     );
+    assert_eq!(
+        plan_with(&["api", "repos/{owner}/{repo}/pulls"], Some("github.com/x/y"), Some("z/w")),
+        got("x/y", "target")
+    );
     // gh's placeholder is not a repo; a URL-shaped --repo is not a slug.
     assert_eq!(
         plan_with(&["api", "repos/{owner}/{repo}/pulls"], None, Some("z/w")),

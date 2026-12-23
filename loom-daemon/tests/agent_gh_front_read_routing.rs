@@ -336,6 +336,16 @@ fn a_repo_search_and_a_host_qualified_read_never_use_the_writer() {
         ok(&sb.gh(args, &env));
         assert_eq!(sb.dirs_for(logged), [gateway.clone(), gateway.clone(), gateway, reader]);
     }
+
+    // Doctor runs `worktree.sh` under the same value in `GH_REPO`.
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let env = [
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("GH_REPO", Path::new("github.com/acme/widget")),
+    ];
+    ok(&sb.gh(&["api", "repos/{owner}/{repo}/pulls/42"], &env));
+    assert_eq!(sb.dirs_for("api repos/{owner}/{repo}/pulls/42"), [gateway]);
 }
 
 #[test]

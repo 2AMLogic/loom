@@ -196,9 +196,10 @@ pub fn plan(
             Some(repo) => (Some(repo.to_string()), "target"),
             None => (None, "none"),
         }
-    } else if let Some(repo) =
-        repo_in_api_path(&words).or_else(|| session.gh_repo.clone().filter(|r| valid_slug(r)))
-    {
+    } else if let Some(repo) = repo_in_api_path(&words).or_else(|| {
+        let slug = super::read_route::github_slug(session.gh_repo.as_deref()?)?;
+        Some(slug.to_string())
+    }) {
         (Some(repo), "target")
     } else if let Some(repo) = remote() {
         (Some(repo), "remote")
