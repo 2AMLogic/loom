@@ -86,6 +86,9 @@ use crate::host_wide_cooldown::PerRepoCooldown;
 mod mount_boundary;
 mod process_activity;
 
+#[cfg(target_os = "linux")]
+pub(crate) use process_activity::directory_in_use_in_namespace;
+
 /// The topic published for every (planned) root removal.
 pub const EVENT_TOPIC: &str = "daemon.scratch_root.reaped";
 

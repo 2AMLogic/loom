@@ -1,0 +1,661 @@
+//! [`super::super::cargo_target`] (#17678): one keep case per rule, and every
+//! data-loss fixture from the reviews of #17446 that can reach a checkout's
+//! own `target/`. Each runs the whole seat pass twice, because a first pass
+//! that only makes a dirty checkout look clean loses the files in the second.
+
+use std::os::unix::fs::symlink;
+
+use super::super::cargo_target::{free_idle_targets, IdleRule};
+use super::*;
+
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+                   # This file is a cache directory tag created by cargo.\n\
+                   # For information about cache directory tags see https://bford.info/cachedir/\n";
+const WORK: &str = "only copy";
+
+fn put(path: &Path, text: &str) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    path.to_path_buf()
+}
+
+/// A linked checkout named `name` with an ordinary built `target/`.
+fn checkout(volume: &Volume, name: &str) -> PathBuf {
+    let path = volume.worktree(name, true).canonicalize().unwrap();
+    build(&path.join("target"));
+    path
+}
+
+fn build(target: &Path) {
+    put(&target.join("CACHEDIR.TAG"), TAG);
+    for profile in ["debug", "release"] {
+        for folder in [".fingerprint", "build", "deps", "incremental"] {
+            put(&target.join(profile).join(folder).join("generated"), "output");
+        }
+    }
+}
+
+/// Ignore `pattern` in every checkout of the clone, without a tracked file.
+fn ignore(volume: &Volume, pattern: &str) {
+    std::fs::write(volume.repo().join(".git/info/exclude"), pattern).unwrap();
+}
+
+/// A volume that ignores `target/`, and one built checkout in it.
+fn ignored() -> (Volume, PathBuf) {
+    let volume = Volume::new();
+    ignore(&volume, "target/\n");
+    let path = checkout(&volume, "issue-1");
+    (volume, path)
+}
+
+/// Two days on, so everything a fixture wrote is past every idle window.
+fn later() -> DateTime<Utc> {
+    Utc::now() + Duration::days(2)
+}
+
+/// One seat pass. `merged` offers the checkout for whole removal too, which
+/// only its being dirty prevents.
+fn pass(volume: &Volume, merged: bool) -> SeatReclaimOutcome {
+    pass_with(volume, merged, &Budget(None), &open_handles)
+}
+
+/// The container's own probe needs every process on the machine to be
+/// readable, which holds in a seat and not on a developer's or CI host.
+fn open_handles(target: &Path) -> Option<bool> {
+    crate::target_orphan_reclaim::production_open_handles(target)
+}
+
+fn pass_with(
+    volume: &Volume,
+    merged: bool,
+    budget: &Budget,
+    in_use: &dyn Fn(&Path) -> Option<bool>,
+) -> SeatReclaimOutcome {
+    let lookup = |_: &Path, _: &str, _: &str, _: &str| {
+        if merged {
+            PrAtHead::Merged(merged_days_ago(30))
+        } else {
+            PrAtHead::Open
+        }
+    };
+    let args = args(86_400, 3600);
+    seat_reclaim_with(&volume.root, &args, &lookup, &no_pr, later(), budget, in_use).unwrap()
+}
+
+fn targets_freed(outcome: &SeatReclaimOutcome) -> usize {
+    let targets = outcome.removed.iter().filter(|item| item.kind == "target");
+    targets.count()
+}
+
+/// Two passes leave `files` as they are, free no target, and say `reason`.
+fn assert_kept(volume: &Volume, merged: bool, files: &[PathBuf], reason: &str) {
+    let before: Vec<_> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    for round in 1..=2 {
+        let outcome = pass(volume, merged);
+        assert_eq!(targets_freed(&outcome), 0, "{reason}, pass {round}: {outcome:?}");
+        if !reason.is_empty() {
+            let said = outcome.trees_preserved.join("\n");
+            assert!(said.contains(reason), "{reason}, pass {round}: {outcome:?}");
+        }
+        for (file, bytes) in files.iter().zip(&before) {
+            let now = std::fs::read(file).ok();
+            assert_eq!(now.as_ref(), Some(bytes), "{} after pass {round}", file.display());
+        }
+    }
+}
+
+/// A checkout with no other rule against it, whose `target` is changed by
+/// `change`, keeps the files `change` returns.
+fn keeps(reason: &str, change: impl FnOnce(&Path) -> Vec<PathBuf>) {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let mut files = change(&path);
+    files.push(path.join("target/debug/deps/generated"));
+    assert_kept(&volume, false, &files, reason);
+}
+
+// --- What is freed ------------------------------------------------------
+
+/// Everything outside the four generated folders stays: the notes, rustdoc
+/// pages and archives the reviews of #17446 found deleted.
+#[test]
+fn an_idle_ignored_target_is_freed_and_what_sits_beside_the_output_stays() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let target = path.join("target");
+    let triple = target.join("x86_64-unknown-linux-gnu/release/deps/generated");
+    build(&target.join("x86_64-unknown-linux-gnu"));
+    build(&volume.repo().join("target"));
+    let kept: Vec<PathBuf> = [
+        "CACHEDIR.TAG",
+        "review-notes.md",
+        "manual-review/doc/field-notes.md",
+        "doc/field-notes.md",
+        "doc/api/review-notes.html",
+        "debug/libbench_2026.a",
+        "debug/libcalibration_notes.a",
+        "debug/notes/deps/input.txt",
+        "candidate/debug/deps/input.txt",
+    ]
+    .iter()
+    .map(|name| put(&target.join(name), WORK))
+    .collect();
+    put(&target.join("CACHEDIR.TAG"), TAG);
+
+    let outcome = pass(&volume, false);
+
+    assert_eq!(targets_freed(&outcome), 2, "{outcome:?}");
+    assert_eq!(outcome.bytes, 6 * 8 * 2);
+    assert_eq!(outcome.bytes, outcome.scratch_bytes);
+    let mut paths: Vec<_> = outcome.removed.iter().map(|r| r.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["repo/.loom/worktrees/issue-1/target", "repo/target"]);
+    pass(&volume, false);
+    for file in &kept {
+        assert!(file.exists(), "{}", file.display());
+    }
+    assert!(triple.exists(), "other profile folders are not in scope");
+    for profile in ["debug", "release"] {
+        for folder in [".fingerprint", "build", "deps", "incremental"] {
+            assert!(!target.join(profile).join(folder).exists());
+        }
+    }
+}
+
+/// The two-pass loss of #17446: the checkout is dirty and its PR merged, so
+/// only its being dirty keeps it.
+#[test]
+fn freeing_a_target_leaves_a_dirty_checkout_as_dirty_as_it_was() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let draft = put(&path.join("draft.md"), WORK);
+    let notes = put(&path.join("target/review-notes.md"), WORK);
+    let status = raw_git(&path, &["status", "--porcelain", "-uall"]);
+
+    assert_eq!(targets_freed(&pass(&volume, true)), 1);
+    assert_eq!(raw_git(&path, &["status", "--porcelain", "-uall"]), status);
+    let second = pass(&volume, true);
+    assert_eq!(second.worktrees_removed, 0, "{second:?}");
+    assert!(draft.exists() && notes.exists());
+}
+
+/// A real build, with a dependency and a build script, by the Cargo that
+/// runs this test.
+#[test]
+fn the_output_of_a_real_cargo_build_is_freed_and_can_be_rebuilt() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    ignore(&volume, "target/\n");
+    let path = volume.worktree("issue-1", true).canonicalize().unwrap();
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    };
+    let manifest = package("app") + "[dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n";
+    put(&path.join("Cargo.toml"), &manifest);
+    put(&path.join("build.rs"), "fn main() {}\n");
+    put(&path.join("src/main.rs"), "fn main() { helper::f() }\n");
+    put(&path.join("helper/Cargo.toml"), &package("helper"));
+    put(&path.join("helper/src/lib.rs"), "pub fn f() {}\n");
+    let cargo = || {
+        let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(&path)
+            .args(["build", "--offline", "--quiet", "--target-dir", "target"])
+            .env_remove("CARGO_BUILD_TARGET")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    cargo();
+
+    let outcome = pass(&volume, false);
+    assert_eq!(targets_freed(&outcome), 1, "{outcome:?}");
+    assert!(!path.join("target/debug/deps").exists());
+    assert!(path.join("target/debug/app").exists(), "the finished binary stays");
+    cargo();
+    assert!(path.join("target/debug/deps").exists());
+}
+
+/// A finished binary is a hard link out of `deps`, so its space is not freed.
+#[test]
+fn only_the_bytes_that_come_back_are_counted() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let debug = path.join("target/debug");
+    let linked = put(&debug.join("deps/app-1"), &"x".repeat(1000));
+    std::fs::hard_link(&linked, debug.join("app")).unwrap();
+    let inside = put(&debug.join("deps/lib-1"), &"x".repeat(100));
+    std::fs::hard_link(&inside, debug.join("deps/lib-2")).unwrap();
+    assert_eq!(pass(&volume, false).bytes, 6 * 8 + 100);
+}
+
+// --- What Git says ------------------------------------------------------
+
+#[test]
+fn a_target_git_does_not_ignore_as_a_whole_is_kept() {
+    let _fork = super::super::super::tests::fork_guard();
+    for pattern in [
+        "",
+        "target/*\n",
+        "target/debug/\ntarget/release/\n",
+        "target/*\n!target/debug/\n",
+        // The only file Git reports is generated output; the notes and the
+        // tag are ignored. Removing that file made the checkout look clean.
+        "review-notes.md\nCACHEDIR.TAG\nbuild/\nincremental/\n.fingerprint/\nrelease/\n",
+    ] {
+        let volume = Volume::new();
+        ignore(&volume, pattern);
+        let path = checkout(&volume, "issue-1");
+        let files = [
+            put(&path.join("target/review-notes.md"), WORK),
+            path.join("target/debug/deps/generated"),
+        ];
+        // Not merged where everything inside is ignored: such a checkout is
+        // clean, and removing it whole is not this pass's question.
+        let merged = !matches!(pattern.lines().next(), Some("target/*"));
+        assert_kept(&volume, merged, &files, "not ignored by Git as a whole");
+    }
+}
+
+/// `git add -f` and what can become of the entry since: edited, staged only,
+/// dropped from the index, or the whole index missing.
+#[test]
+fn a_tracked_file_in_target_keeps_it() {
+    let _fork = super::super::super::tests::fork_guard();
+    for case in ["edited", "staged", "unindexed", "no index", "hidden"] {
+        let (volume, path) = ignored();
+        let input = put(&path.join("target/debug/deps/input.txt"), "committed");
+        raw_git(&path, &["add", "-f", "target/debug/deps/input.txt"]);
+        if case != "staged" {
+            raw_git(&path, &["commit", "-m", "input"]);
+        }
+        std::fs::write(&input, WORK).unwrap();
+        match case {
+            "unindexed" => {
+                raw_git(&path, &["rm", "--cached", "-q", "target/debug/deps/input.txt"]);
+            }
+            "no index" => {
+                let index = raw_git(&path, &["rev-parse", "--git-path", "index"]);
+                std::fs::remove_file(path.join(index)).unwrap();
+            }
+            "hidden" => {
+                raw_git(
+                    &path,
+                    &[
+                        "update-index",
+                        "--assume-unchanged",
+                        "target/debug/deps/input.txt",
+                    ],
+                );
+            }
+            _ => {}
+        }
+        let reason = match case {
+            "no index" => "no index",
+            _ => "tracked by Git",
+        };
+        assert_kept(&volume, true, &[input], reason);
+    }
+}
+
+/// A submodule at `target` whose own `.git` is gone: only the outer index or
+/// `HEAD` still says these files belong to another repository.
+#[test]
+fn a_gitlink_at_target_keeps_it_without_its_git_directory() {
+    let _fork = super::super::super::tests::fork_guard();
+    for only_in_head in [false, true] {
+        let (volume, path) = ignored();
+        let tip = raw_git(&path, &["rev-parse", "HEAD"]);
+        let gitlink = format!("160000,{tip},target");
+        raw_git(&path, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        raw_git(&path, &["commit", "-m", "submodule"]);
+        if only_in_head {
+            raw_git(&path, &["update-index", "--force-remove", "target"]);
+        }
+        let input = put(&path.join("target/debug/deps/input.txt"), WORK);
+        assert_kept(&volume, true, &[input], "tracked by Git");
+    }
+}
+
+/// A `target/` inside a submodule is another repository's, with or without
+/// the submodule's gitfile. It is not at a checkout root, so nothing looks.
+#[test]
+fn a_submodules_own_target_is_never_a_candidate() {
+    let _fork = super::super::super::tests::fork_guard();
+    for gitfile in [true, false] {
+        let (volume, path) = ignored();
+        std::fs::remove_dir_all(path.join("target")).unwrap();
+        let vendor = path.join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        raw_git(&vendor, &["init", "-q", "-b", "main"]);
+        configure(&vendor);
+        build(&vendor.join("target"));
+        let input = put(&vendor.join("target/debug/deps/input.txt"), "committed");
+        raw_git(&vendor, &["add", "-f", "."]);
+        raw_git(&vendor, &["commit", "-m", "vendor"]);
+        let tip = raw_git(&vendor, &["rev-parse", "HEAD"]);
+        let gitlink = format!("160000,{tip},vendor");
+        raw_git(&path, &["update-index", "--add", "--cacheinfo", &gitlink]);
+        raw_git(&path, &["commit", "-m", "submodule"]);
+        std::fs::write(&input, WORK).unwrap();
+        if !gitfile {
+            std::fs::rename(vendor.join(".git"), volume.root.join("moved-git")).unwrap();
+        }
+        assert_kept(&volume, false, &[input], "");
+    }
+}
+
+/// The checkout's own metadata has to resolve to the checkout itself.
+#[test]
+fn a_checkout_git_resolves_elsewhere_is_kept() {
+    let _fork = super::super::super::tests::fork_guard();
+    // `core.worktree` names another directory.
+    let (volume, path) = ignored();
+    let elsewhere = volume.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    raw_git(&path, &["config", "extensions.worktreeConfig", "true"]);
+    let to = elsewhere.to_string_lossy().into_owned();
+    raw_git(&path, &["config", "--worktree", "core.worktree", &to]);
+    let input = put(&path.join("target/debug/deps/input.txt"), WORK);
+    let entry = |path: &Path| repository::WorktreeEntry {
+        path: path.to_path_buf(),
+        locked: false,
+        head: None,
+    };
+    let kept = free_directly(&volume.repo(), entry(&path));
+    assert!(kept.contains("resolves the checkout to another directory"), "{kept}");
+
+    // The gitfile is gone, so Git answers for the clone around it.
+    let (volume, path) = ignored();
+    std::fs::remove_file(path.join(".git")).unwrap();
+    let kept = free_directly(&volume.repo(), entry(&path));
+    assert!(kept.contains("registration cannot be verified"), "{kept}");
+    assert!(input.exists() && path.join("target/debug/deps/generated").exists());
+}
+
+/// Every form of Git metadata inside, at any depth: nothing in the checkout's
+/// own index or status mentions the repository or its unpublished work.
+#[test]
+fn git_metadata_inside_target_keeps_it() {
+    for (at, form) in [
+        ("target", "init"),
+        ("target/debug", "init"),
+        ("target/candidate", "init"),
+        ("target/debug/deps/tool", "init"),
+        ("target/debug/deps/tool", "bare"),
+        ("target/debug/deps/tool", "commondir"),
+        ("target/debug/deps/tool", "gitfile"),
+        ("target/debug/deps/tool", "external worktree"),
+    ] {
+        keeps("holds a Git repository", |path| {
+            let dir = path.join(at);
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = put(&dir.join("input.txt"), "committed");
+            match form {
+                "bare" => drop(raw_git(&dir, &["init", "-q", "--bare"])),
+                "commondir" => {
+                    put(&dir.join("HEAD"), "ref: refs/heads/main\n");
+                    put(&dir.join("commondir"), "/nowhere\n");
+                }
+                "gitfile" => drop(put(&dir.join(".git"), "gitdir: /nowhere\n")),
+                _ => {
+                    raw_git(&dir, &["init", "-q", "-b", "main"]);
+                    configure(&dir);
+                    raw_git(&dir, &["add", "-f", "input.txt"]);
+                    raw_git(&dir, &["commit", "-m", "input"]);
+                }
+            }
+            if form == "external worktree" {
+                let outside = path.join("outside");
+                std::fs::create_dir(&outside).unwrap();
+                raw_git(&dir, &["config", "core.worktree", &outside.to_string_lossy()]);
+            }
+            std::fs::write(&input, WORK).unwrap();
+            vec![input]
+        });
+    }
+}
+
+#[test]
+fn a_registered_checkout_inside_target_keeps_it_even_without_its_gitfile() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let inner = path.join("target/debug/deps/inner");
+    raw_git(&path, &["worktree", "add", "--detach", &inner.to_string_lossy()]);
+    raw_git(&path, &["worktree", "lock", &inner.to_string_lossy()]);
+    let draft = put(&inner.join("draft.md"), WORK);
+    std::fs::remove_file(inner.join(".git")).unwrap();
+    assert_kept(&volume, false, &[draft], "contains a registered worktree");
+}
+
+// --- What the folder is -------------------------------------------------
+
+#[test]
+fn only_a_tag_cargo_wrote_counts() {
+    let pytest = TAG.replace("created by cargo", "created by pytest");
+    let huge = format!("{TAG}{}", "#".repeat(8192));
+    for text in [
+        "",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+        &pytest,
+        &huge,
+    ] {
+        keeps("no CACHEDIR.TAG written by Cargo", |path| {
+            vec![put(&path.join("target/CACHEDIR.TAG"), text)]
+        });
+    }
+    keeps("no CACHEDIR.TAG written by Cargo", |path| {
+        let tag = path.join("target/CACHEDIR.TAG");
+        std::fs::rename(&tag, path.join("target/real-tag")).unwrap();
+        symlink("real-tag", tag).unwrap();
+        vec![path.join("target/real-tag")]
+    });
+    keeps("no CACHEDIR.TAG written by Cargo", |path| {
+        let tag = path.join("target/CACHEDIR.TAG");
+        std::fs::remove_file(&tag).unwrap();
+        // Opening a FIFO for reading waits for a writer that never comes.
+        assert!(Command::new("mkfifo").arg(&tag).status().unwrap().success());
+        Vec::new()
+    });
+}
+
+/// A link at any level leads to files that are not this checkout's.
+#[test]
+fn nothing_is_removed_through_a_symlink() {
+    let _fork = super::super::super::tests::fork_guard();
+    for link in ["target", "target/debug", "target/debug/deps"] {
+        let (volume, path) = ignored();
+        ignore(&volume, "target\n");
+        let shared = volume.root.join("shared");
+        let link = path.join(link);
+        std::fs::rename(&link, &shared).unwrap();
+        symlink(&shared, &link).unwrap();
+        let input = put(&shared.join("input.txt"), WORK);
+        let listing = |dir: &Path| crate::fs_util::newest_mtime_and_size(dir).unwrap();
+        let before = listing(&shared);
+        pass(&volume, false);
+        pass(&volume, false);
+        assert!(input.exists());
+        assert_eq!(listing(&shared), before, "{}", link.display());
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+    }
+}
+
+// --- Idle ---------------------------------------------------------------
+
+#[test]
+fn a_recent_write_anywhere_in_target_keeps_it() {
+    keeps("used recently", |path| {
+        let fresh = put(&path.join("target/debug/build/api-1/out/generated.rs"), WORK);
+        set_mtime(&fresh, later() - Duration::hours(2));
+        vec![fresh]
+    });
+}
+
+#[test]
+fn a_checkout_someone_is_editing_keeps_its_target() {
+    keeps("checkout in use", |path| {
+        let source = put(&path.join("src/main.rs"), WORK);
+        set_mtime(&source, later() - Duration::minutes(5));
+        vec![source]
+    });
+}
+
+#[test]
+fn a_locked_checkout_keeps_its_target() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    raw_git(&path, &["worktree", "lock", &path.to_string_lossy()]);
+    assert_kept(&volume, true, &[path.join("target/debug/deps/generated")], "");
+}
+
+#[test]
+fn a_file_another_process_has_open_keeps_the_target() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let open = path.join("target/debug/deps/generated");
+    let mut holder = Command::new("sleep")
+        .arg("300")
+        .stdin(std::fs::File::open(&open).unwrap())
+        .spawn()
+        .unwrap();
+    let kept =
+        std::panic::catch_unwind(|| assert_kept(&volume, false, &[open], "a process uses it"));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    kept.unwrap();
+    assert_eq!(targets_freed(&pass(&volume, false)), 1);
+}
+
+#[test]
+fn an_unanswered_process_check_keeps_the_target() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let outcome = pass_with(&volume, false, &Budget(None), &|_| None);
+    assert_eq!(targets_freed(&outcome), 0);
+    let said = outcome.trees_preserved.join("\n");
+    assert!(said.contains("cannot be ruled out"), "{said}");
+    assert!(path.join("target/debug/deps/generated").exists());
+}
+
+/// The budget runs out in the last question asked before a removal.
+#[test]
+fn a_budget_spent_during_inspection_starts_no_removal() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
+    let outcome = pass_with(&volume, false, &Budget(Some(deadline)), &|_| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Some(false)
+    });
+    assert!(outcome.budget_exhausted);
+    assert_eq!(targets_freed(&outcome), 0, "{outcome:?}");
+    assert!(outcome.trees_preserved.is_empty(), "every rule held: {outcome:?}");
+    assert!(path.join("target/debug/.fingerprint/generated").exists());
+}
+
+// --- Inherited Git settings ---------------------------------------------
+
+/// Offer one checkout to the target pass alone, and return why it was kept,
+/// or `freed`.
+fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
+    let clone = clone.canonicalize().unwrap();
+    let root = clone.parent().unwrap().to_path_buf();
+    let clones = [VolumeClone {
+        path: clone,
+        repository: String::new(),
+        identity_record: root.join("identity.json"),
+        is_primary: true,
+        entries: vec![entry],
+    }];
+    let rule = IdleRule {
+        max_age_secs: 86_400,
+        now: later(),
+        budget: &Budget(None),
+        in_use: &open_handles,
+    };
+    let mut outcome = SeatReclaimOutcome::default();
+    free_idle_targets(&root, &clones, &BTreeSet::new(), &rule, &mut outcome);
+    match targets_freed(&outcome) {
+        0 => outcome.trees_preserved.join("\n"),
+        _ => "freed".into(),
+    }
+}
+
+const CLONE_ENV: &str = "LOOM_TEST_CARGO_TARGET_CLONE";
+const CHECKOUT_ENV: &str = "LOOM_TEST_CARGO_TARGET_CHECKOUT";
+
+/// Not a test of its own: the child [`inherited_git_settings_change_no_answer`]
+/// starts under each setting, so this process's environment stays untouched.
+#[test]
+fn inherited_git_settings_child() {
+    let (Some(clone), Some(path)) = (std::env::var_os(CLONE_ENV), std::env::var_os(CHECKOUT_ENV))
+    else {
+        return;
+    };
+    let entry = repository::WorktreeEntry {
+        path: path.into(),
+        locked: false,
+        head: None,
+    };
+    println!("verdict: {}", free_directly(Path::new(&clone), entry));
+}
+
+/// `GIT_LITERAL_PATHSPECS=1` made #17446 read its pathspecs as file names and
+/// take the empty listing for proof. The others name another repository,
+/// directory or index, here one that tracks nothing and ignores everything.
+#[test]
+fn inherited_git_settings_change_no_answer() {
+    let _fork = super::super::super::tests::fork_guard();
+    let decoy = tempfile::tempdir().unwrap();
+    raw_git(decoy.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(decoy.path().join(".git/info/exclude"), "*\n").unwrap();
+    configure(decoy.path());
+    raw_git(decoy.path(), &["commit", "--allow-empty", "-m", "empty"]);
+    let decoy_git = decoy.path().join(".git").to_string_lossy().into_owned();
+    let decoy_index = format!("{decoy_git}/index");
+    let excludes = format!("{decoy_git}/info/exclude");
+    let settings: &[&[(&str, &str)]] = &[
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+        &[("GIT_GLOB_PATHSPECS", "1"), ("GIT_ICASE_PATHSPECS", "1")],
+        &[("GIT_DIR", &decoy_git)],
+        &[("GIT_DIR", &decoy_git), ("GIT_WORK_TREE", ".")],
+        &[("GIT_INDEX_FILE", &decoy_index)],
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+            ("GIT_CONFIG_VALUE_0", &excludes),
+        ],
+    ];
+    for setting in settings {
+        for (case, expected) in [
+            ("tracked", "tracked by Git"),
+            ("reported", "not ignored by Git as a whole"),
+            ("ordinary", "freed"),
+        ] {
+            let (volume, path) = ignored();
+            let input = put(&path.join("target/debug/deps/input.txt"), WORK);
+            match case {
+                "tracked" => drop(raw_git(&path, &["add", "-f", "target/debug/deps/input.txt"])),
+                "reported" => ignore(&volume, "CACHEDIR.TAG\n"),
+                _ => {}
+            }
+            let me = std::thread::current().name().unwrap().to_owned();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{me}_child").replace("_change_no_answer", ""),
+                    "--nocapture",
+                ])
+                .env(CLONE_ENV, volume.repo())
+                .env(CHECKOUT_ENV, &path)
+                .envs(setting.iter().copied())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{setting:?} {case}: {said}");
+            assert!(said.contains("verdict: "), "the child did not run: {said}");
+            assert!(said.contains(expected), "{setting:?} {case}: {said}");
+            assert_eq!(input.exists(), case != "ordinary", "{setting:?} {case}");
+        }
+    }
+}

@@ -176,6 +176,8 @@ use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, 
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::PrAtHead;
 
+mod cargo_target;
+
 // ============================================================================
 // The verb (container side)
 // ============================================================================
@@ -226,7 +228,7 @@ pub struct SeatReclaimArgs {
 /// ever seeing a host path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedItem {
-    /// `worktree`, `scratch`, `tree`, or `clone`.
+    /// `worktree`, `scratch`, `target`, `tree`, or `clone`.
     pub kind: String,
     /// The item's path relative to the seat volume.
     pub path: String,
@@ -347,9 +349,12 @@ pub struct SeatReclaimOutcome {
     /// Bytes freed by worktree removals, scratch removals, and clone
     /// working-tree evictions.
     pub bytes: u64,
-    /// Step-scratch entries removed (cache and top-level).
+    /// Step-scratch entries removed (cache and top-level), and checkouts
+    /// whose Cargo output was freed (#17678): `removed` tells them apart by
+    /// kind. Both count as scratch so that a host of any version charges
+    /// their bytes to the reclaim phase, not to worktree removals.
     pub scratch_removed: usize,
-    /// Step-scratch entries evaluated (shape-matched candidates).
+    /// Step-scratch entries (shape-matched) and Cargo targets evaluated.
     pub scratch_scanned: usize,
     /// Bytes freed by scratch removals alone.
     pub scratch_bytes: u64,
@@ -486,7 +491,9 @@ pub(super) fn seat_reclaim(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<SeatReclaimOutcome> {
-    seat_reclaim_with(root, args, pr_at_head, pr_by_number, now, &Budget::from_env())
+    let budget = Budget::from_env();
+    let in_use = &cargo_target::target_in_use;
+    seat_reclaim_with(root, args, pr_at_head, pr_by_number, now, &budget, in_use)
 }
 
 /// [`seat_reclaim`] over an explicit [`Budget`]: none for the periodic pass,
@@ -498,6 +505,7 @@ fn seat_reclaim_with(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
     budget: &Budget,
+    target_in_use: &dyn Fn(&Path) -> Option<bool>,
 ) -> anyhow::Result<SeatReclaimOutcome> {
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
@@ -507,6 +515,13 @@ fn seat_reclaim_with(
     reclaim_scratch(&root, args.max_age_secs, now, budget, &mut outcome);
     match reap_merged_worktrees(&root, args, pr_at_head, pr_by_number, now, budget, &mut outcome) {
         Ok((clones, surviving_paths)) => {
+            let rule = cargo_target::IdleRule {
+                max_age_secs: args.max_age_secs,
+                now,
+                budget,
+                in_use: target_in_use,
+            };
+            cargo_target::free_idle_targets(&root, &clones, &surviving_paths, &rule, &mut outcome);
             evict_idle_trees(&root, &clones, &surviving_paths, args, now, budget, &mut outcome);
         }
         Err(error) => {
@@ -3018,6 +3033,8 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 
 #[cfg(test)]
 mod tests {
+    mod cargo_target;
+
     use super::*;
     use crate::test_git_helpers::{configure, git_out, run as raw_git};
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
@@ -8792,6 +8809,7 @@ mod tests {
             &no_pr,
             Utc::now(),
             &Budget::parse(None),
+            &|_| None,
         )
         .unwrap();
         assert!(!unbounded.budget_exhausted, "the periodic pass is never budget-stopped");
@@ -8806,6 +8824,7 @@ mod tests {
             &no_pr,
             Utc::now(),
             &Budget::parse(Some("0")),
+            &|_| None,
         )
         .unwrap();
         assert!(outcome.budget_exhausted, "{outcome:?}");

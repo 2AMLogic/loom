@@ -348,6 +348,21 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   re-materializes the working tree from `.git` before running
   `clean_worktrees`, while `accounts session recover` and `accounts session
   rebind` treat an evicted clone as clean.
+- **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
+  `deps` and `incremental` under `target/debug` and `target/release` of a
+  checkout it keeps, a clone's own or a linked worktree. Everything else in
+  `target/` stays, notes and finished binaries included; a file saved inside
+  one of those four folders goes with it. It applies only when Git resolves
+  the checkout to that exact directory, ignores `target/` as a whole, and
+  neither tracks nor reports anything there, so freeing it cannot make a dirty
+  checkout look clean. `target` must also be a real directory with the
+  `CACHEDIR.TAG` Cargo writes, hold no Git metadata or registered checkout,
+  be past the scratch age floor, and be used by no process; the checkout must
+  be unlocked and idle. Any failed or unanswered question keeps it, with the
+  reason in the reclaim pass's preserved list. Each freed target is one
+  `reaper.removal` span (`kind = "target"`, path `<checkout>/target`) and is
+  counted with scratch. Other target names, `target/<triple>/`, and the shared
+  `/workspace/cache/target` are left alone.
 - **Whole idle clone removal** (#16145). An additional clone whose tree an
   earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
   last preparation is older still — at least

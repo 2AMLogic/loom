@@ -3213,7 +3213,7 @@ fn worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
 pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
-    head: Option<String>,
+    pub(super) head: Option<String>,
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
