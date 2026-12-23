@@ -15,7 +15,8 @@
 //! The journal check runs after the 2.6 open-PR guard. An issue whose PR is
 //! still open therefore gets `OpenPrDispatchError`, as before #11429: the
 //! review-stall and mid-build watchdogs key on that error, and the
-//! review-stall watchdog converts it to a PrSet dispatch (#7649). A cancelled
+//! review-stall watchdog reports it as "PR left to the step engine" (#11911;
+//! it converted it to a PrSet dispatch until then, #7649). A cancelled
 //! review-phase sweep journals `landed` just before that re-dispatch.
 //!
 //! A crash resume of the issue's own sweep (`resume_bypass_pr`) is not
