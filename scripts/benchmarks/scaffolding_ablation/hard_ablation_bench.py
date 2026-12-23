@@ -37,6 +37,7 @@ from run_ablation import (
     SPAWN_CLAUDE,
     _next_claude_seat,
     _next_codex_home,
+    prompt_digest,
 )
 from tasks import _git, _init_git_repo, _populate_heavy_loom_scaffolding
 
@@ -1355,6 +1356,7 @@ def run_claude_factorized(ws: pathlib.Path, model: str, arm: str, prompt: str, t
     in_cr = int(u.get("cache_read_input_tokens") or 0)
     return {
         "status": "error" if result_obj.get("is_error") else "ok",
+        "model_usage": sorted((result_obj.get("modelUsage") or {}).keys()),
         "num_turns": int(result_obj.get("num_turns") or 0),
         "wall_s": round(wall_s, 2),
         "total_context_input_tokens": in_u + in_cw + in_cr,
@@ -1443,6 +1445,7 @@ def run_one(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "tier": tier,
         "arm": arm,
         "prompt_bytes": len(prompt.encode("utf-8")),
+        "prompt_digest": prompt_digest(prompt),
         "telemetry": tel,
         "grade": grade,
     }
