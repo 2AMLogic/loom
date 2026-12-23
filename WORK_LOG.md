@@ -19,6 +19,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **Issue #16989** (closed): guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
+- **PR #17722**: test(guard): pin a tracked pushd/popd behind a prefix word
+- **Issue #17058** (closed): guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement)
+- **PR #17075**: fix(guard): judge each mv source as a write target in confinement
+- **PR #17723**: feat(benchmarks): make the role-prompt ablation repeatable
 - **PR #17676**: fix(guard): never leave a repository silently without a generic guard
 - **PR #17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
 - **Issue #17668** (closed): guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
