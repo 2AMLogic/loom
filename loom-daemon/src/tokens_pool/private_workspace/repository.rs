@@ -3300,7 +3300,7 @@ pub(super) enum NestedRepository {
 /// initialized under an ignored `target/` — or inside a tracked directory —
 /// leaves the checkout clean while its commits and edits exist nowhere else.
 ///
-/// Two shapes count, anywhere below the checkout's own `.git`:
+/// These shapes count, anywhere below the checkout's own `.git`:
 ///
 /// - an entry named `.git`, whatever its type: a repository's directory, the
 ///   gitfile of a checkout whose Git directory is elsewhere, or a link to
@@ -3308,10 +3308,12 @@ pub(super) enum NestedRepository {
 /// - a bare repository, including one with linked or separate storage. Both
 ///   storage directories (`objects` and `refs`) also protect a repository
 ///   with a damaged `HEAD`. With only one directory or with storage links,
-///   look for a Git `HEAD` to distinguish the layout from build output.
+///   look for a Git `HEAD` to distinguish the layout from build output;
+/// - `HEAD` beside `commondir`, whose objects and refs live in the Git
+///   directory that file names. Neither file is read.
 ///
-/// A bare fixture is exempt only if the parent can restore its files and
-/// its refs resolve using just the committed object store.
+/// Committed bare fixtures count too: no parent commit vouches for what a
+/// repository can reach, so their checkouts are never reclaimed.
 pub(super) fn nested_repository(checkout: &Path) -> Option<NestedRepository> {
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
@@ -3322,7 +3324,7 @@ pub(super) fn nested_repository(checkout: &Path) -> Option<NestedRepository> {
                 relative.as_os_str()
             })
         };
-        match directory_keeps_checkout(checkout, &relative, &mut pending) {
+        match directory_holds_repository(checkout, &relative, &mut pending) {
             Ok(true) => return Some(NestedRepository::Found(shown())),
             Ok(false) => {}
             Err(error) => {
@@ -3336,7 +3338,7 @@ pub(super) fn nested_repository(checkout: &Path) -> Option<NestedRepository> {
     None
 }
 
-fn directory_keeps_checkout(
+fn directory_holds_repository(
     checkout: &Path,
     relative: &Path,
     pending: &mut Vec<PathBuf>,
@@ -3344,6 +3346,7 @@ fn directory_keeps_checkout(
     let dir = checkout.join(relative);
     let nested = !relative.as_os_str().is_empty();
     let mut head = None;
+    let mut common_dir = false;
     let mut storage_dirs = 0;
     let mut linked_storage = false;
     for entry in std::fs::read_dir(&dir)? {
@@ -3358,6 +3361,7 @@ fn directory_keeps_checkout(
         let kind = entry.file_type()?;
         match name.to_str() {
             Some("HEAD") => head = Some(kind),
+            Some("commondir") => common_dir = true,
             Some("objects" | "refs") if kind.is_symlink() => linked_storage = true,
             Some("objects" | "refs") if kind.is_dir() => storage_dirs += 1,
             _ => {}
@@ -3366,135 +3370,10 @@ fn directory_keeps_checkout(
             pending.push(relative.join(name));
         }
     }
-    let bare = nested
-        && (storage_dirs == 2 || (storage_dirs > 0 || linked_storage) && has_git_head(&dir, head)?);
-    Ok(bare && !restorable_bare_fixture(checkout, relative)?)
-}
-
-/// Verify a conventional fixture without using its configuration or following
-/// its links. Unknown ref backends, operation state, alternates and indirect
-/// object stores are grounds to keep the checkout.
-fn restorable_bare_fixture(checkout: &Path, relative: &Path) -> Result<bool> {
-    const FIXTURE_ENTRIES: &[&str] = &[
-        "HEAD",
-        "refs",
-        "objects",
-        "logs",
-        "packed-refs",
-        "config",
-        "description",
-        "branches",
-        "hooks",
-        "info",
-    ];
-    let root = checkout.join(relative);
-    let blobs = committed_fixture_blobs(checkout, relative)?;
-    if blobs.is_empty() {
-        return Ok(false);
-    }
-    let mut verified_files = Vec::new();
-    let mut pending = vec![root.clone()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            let name = entry.file_name();
-            if dir == root && !name.to_str().is_some_and(|s| FIXTURE_ENTRIES.contains(&s)) {
-                return Ok(false);
-            }
-            if name == ".git"
-                || path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("promisor"))
-            {
-                return Ok(false);
-            }
-            if kind.is_dir() {
-                pending.push(path);
-            } else if kind.is_file() {
-                let Some(oid) = blobs.get(&path) else {
-                    return Ok(false);
-                };
-                verified_files.push((path, oid));
-            } else {
-                return Ok(false);
-            }
-        }
-    }
-
-    // Clean filters can make status report a file as clean even when the
-    // committed bytes differ. Check regular files in batches, without filters.
-    for batch in verified_files.chunks(32) {
-        let hashes = git_command(checkout, &["hash-object", "--no-filters", "--"])
-            .args(batch.iter().map(|(path, _)| path))
-            .output()?;
-        if !hashes.status.success()
-            || hashes
-                .stdout
-                .trim_ascii_end()
-                .split(|&b| b == b'\n')
-                .ne(batch.iter().map(|(_, oid)| oid.as_slice()))
-        {
-            return Ok(false);
-        }
-    }
-
-    fixture_objects_are_connected(&root, verified_files.iter().map(|(path, _)| path.as_path()))
-}
-
-/// An inner command can override GIT_OBJECT_DIRECTORY even when the conventional
-/// objects directory exists. Check its graph in an isolated Git directory that
-/// exposes only the verified files and cannot load the fixture's configuration.
-fn fixture_objects_are_connected<'a>(
-    root: &Path,
-    files: impl Iterator<Item = &'a Path>,
-) -> Result<bool> {
-    if !root.join("objects").is_dir() {
-        return Ok(false);
-    }
-    // The walk ruled out links. Ask the filesystem for the same names Git
-    // opens so this also refuses alternates on case-insensitive volumes.
-    for name in ["objects/info/alternates", "objects/info/http-alternates"] {
-        if root.join(name).try_exists()? {
-            return Ok(false);
-        }
-    }
-    let view = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    std::fs::create_dir(view.path().join("refs"))?;
-    for path in files {
-        let rel = path.strip_prefix(root)?;
-        if rel == Path::new("HEAD")
-            || rel == Path::new("packed-refs")
-            || rel.starts_with("refs")
-            || rel.starts_with("logs")
-        {
-            let dest = view.path().join(rel);
-            std::fs::create_dir_all(
-                dest.parent()
-                    .context("fixture metadata must have a parent")?,
-            )?;
-            std::fs::copy(path, dest)?;
-        }
-    }
-    let status = Command::new("git")
-        .current_dir(view.path())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_OBJECT_DIRECTORY", root.join("objects"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .arg("--git-dir")
-        .arg(view.path())
-        .args(["fsck", "--full", "--no-dangling"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(status.success())
+    Ok(nested
+        && (storage_dirs == 2
+            || common_dir && head.is_some()
+            || (storage_dirs > 0 || linked_storage) && has_git_head(&dir, head)?))
 }
 
 /// Git writes HEAD as a symbolic ref or a detached object ID. Older Git
@@ -3512,37 +3391,6 @@ fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<
         || head
             .strip_prefix(b"ref:")
             .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
-}
-
-/// Only blobs in the parent's commit can restore individual files. A gitlink
-/// names another commit and supplies no evidence about files on disk below it.
-fn committed_fixture_blobs(checkout: &Path, relative: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let output = git_command(checkout, &["--literal-pathspecs", "ls-tree", "-rz", "HEAD", "--"])
-        .arg(relative)
-        .env_remove("GIT_GLOB_PATHSPECS")
-        .env_remove("GIT_ICASE_PATHSPECS")
-        .output()
-        .context("list committed files in possible bare fixture")?;
-    if !output.status.success() {
-        bail!("could not list committed files in possible bare fixture");
-    }
-    Ok(output
-        .stdout
-        .split(|&b| b == 0)
-        .filter_map(|entry| {
-            // The default -z record is "mode type oid<TAB>raw path<NUL>".
-            let mut fields = entry.splitn(2, |&b| b == b'\t');
-            let mut header = fields.next()?.split(|&b| b == b' ');
-            let mode = header.next()?;
-            let kind = header.next()?;
-            let oid = header.next()?;
-            let path = fields.next()?;
-            (matches!(mode, b"100644" | b"100755") && kind == b"blob")
-                .then(|| (checkout.join(OsStr::from_bytes(path)), oid.to_vec()))
-        })
-        .collect())
 }
 
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {

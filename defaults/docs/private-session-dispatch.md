@@ -313,14 +313,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   traverses their targets. A repository with both storage directories also
   counts if its `HEAD` is damaged or missing. A build manifest named
   `HEAD` beside a directory of object files can still be reclaimed.
-  For a conventional bare fixture, the pass compares each regular file's
-  unfiltered bytes with its blob in the parent commit. It then checks that
-  the fixture's HEAD, refs and reflogs resolve using only its own object
-  directory. The check runs without the fixture's configuration or ambient
-  Git settings. A gitlink, a symlink within the fixture, an alternate
-  object store, or an unrecognized repository layout keeps the checkout.
-  This also protects refs written with a separate `GIT_OBJECT_DIRECTORY`
-  when their objects are missing from the committed fixture.
+  A `HEAD` beside `commondir` counts too, even with no local `objects` or
+  `refs`. A committed bare fixture is not exempt, so a repository that
+  commits one never has its worktrees reclaimed.
   If the search cannot read a directory or inspect a
   candidate's `HEAD`, it keeps the checkout as `nested Git repository check
   incomplete (<path>: <error>)`. The report shows up to 64 characters of
