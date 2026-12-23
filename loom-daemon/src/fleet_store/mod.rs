@@ -31,6 +31,10 @@
 //! - [`state`] — this host's desired run state from `fleet.json`.
 //! - [`floor`] — the fleet-wide minimum Loom version, `loom_min_version`
 //!   (#10711), from `fleet.json`.
+//! - [`burst`] — the fleet's burst definition (#17557), from `fleet.json`:
+//!   the overlay, the default and longest interval and, optionally, the
+//!   calendar the captain runs on its own (#17559). The captain keeps
+//!   whether one is running ([`crate::fleet_burst`]).
 //! - [`propose`] — the one *write* path: open a PR against the store instead
 //!   of hand-editing it (#9599).
 //! - [`reload`] — classify a changed config path as live-reloadable or
@@ -42,6 +46,7 @@
 //! §"Fleet store".
 
 pub mod admins;
+pub mod burst;
 pub mod compiled;
 pub mod dispatchers;
 pub mod fetch;
@@ -193,7 +198,9 @@ fn validate_repo(repo: &str) -> Result<()> {
             && r != ".."
     });
     if !ok {
-        bail!("fleet store `{repo}` is not OWNER/REPO");
+        // Fixed text: the rejected value is never echoed (it may carry a
+        // credential), and the setting to fix is named (#17045).
+        bail!("fleet store setting `{FLEET_REPO_KEY}` / `{FLEET_REPO_ENV}` is not OWNER/REPO");
     }
     Ok(())
 }
@@ -205,7 +212,11 @@ pub(crate) fn validate_ref(reference: &str) -> Result<()> {
         && !reference.starts_with('/')
         && reference.chars().all(|c| is_name_char(c) || c == '/');
     if !ok {
-        bail!("fleet store ref `{reference}` is not a plain branch, tag or commit name");
+        // Fixed text, as in `validate_repo`: never the rejected value.
+        bail!(
+            "fleet store ref setting `{FLEET_REF_KEY}` / `{FLEET_REF_ENV}` is not a plain \
+             branch, tag or commit name"
+        );
     }
     Ok(())
 }

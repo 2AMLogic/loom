@@ -134,57 +134,122 @@ pub(super) fn histogram_point(record: &CiDurationRecord) -> HistogramDataPoint {
 mod tests {
     use std::collections::BTreeSet;
 
+    use chrono::{DateTime, Utc};
     use opentelemetry_proto::tonic::common::v1::any_value;
     use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 
     use super::super::{build_logs_request, build_metrics_request};
     use super::DURATION_BOUNDS_MS;
-    use crate::ci_telemetry::records::{
-        job_envelopes, run_envelopes, JobCreationBaseline, JobJson, RepoJson, RunJson,
-    };
     use crate::observability::otlp::{signal_for, transport::Signal};
-    use crate::telemetry::ci::{CI_LOG_ATTRIBUTE_KEYS, CI_METRIC_LABEL_KEYS};
-    use crate::telemetry::TelemetryEnvelope;
+    use crate::telemetry::ci::{
+        CiDurationMetric, CiDurationRecord, CiJobLogRecord, CiJobRecord, CiRunRecord,
+        CI_LOG_ATTRIBUTE_KEYS, CI_METRIC_LABEL_KEYS,
+    };
+    use crate::telemetry::{RepoVisibility, TelemetryEnvelope, TelemetryRecord};
 
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn duration(
+        metric: CiDurationMetric,
+        job: Option<&CiJobRecord>,
+        started_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+        duration_ms: i64,
+    ) -> CiDurationRecord {
+        CiDurationRecord {
+            metric,
+            repo: "org/alpha".into(),
+            visibility: RepoVisibility::Private,
+            run_id: 7,
+            run_attempt: 1,
+            job_id: job.map(|job| job.job_id),
+            workflow: "CI".into(),
+            job: job.map(|job| job.job.clone()),
+            runner: job.and_then(|job| job.runner.clone()),
+            conclusion: job.and_then(|job| job.conclusion.clone()),
+            started_at,
+            completed_at,
+            duration_ms,
+            observed_at: None,
+        }
+    }
+
+    /// One completed run of `org/alpha` and one of its jobs, as the four
+    /// `ci.*` envelopes a producer emits for them: the `ci.run` and `ci.job`
+    /// records and their two `ci.duration` samples (2 min for the run, 45 s
+    /// for the job).
     fn envelopes() -> Vec<TelemetryEnvelope> {
-        let repo = RepoJson {
-            name: "alpha".into(),
-            full_name: "org/alpha".into(),
-            private: true,
-            archived: false,
+        let run = CiRunRecord {
+            repo: "org/alpha".into(),
+            visibility: RepoVisibility::Private,
+            run_id: 7,
+            run_attempt: 1,
+            workflow: "CI".into(),
+            git_ref: Some("main".into()),
+            head_sha: "abc".into(),
+            event: "push".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            triggered_by: Some("octocat".into()),
+            started_at: at("2026-09-20T09:00:10Z"),
+            completed_at: at("2026-09-20T09:02:10Z"),
+            duration_ms: 120_000,
+            queued_ms: Some(10_000),
+            trigger_reason: Some("new_commit".into()),
+            observed_at: None,
         };
-        let run: RunJson = serde_json::from_value(serde_json::json!({
-            "id": 7, "name": "CI", "head_branch": "main", "head_sha": "abc", "event": "push",
-            "status": "completed", "conclusion": "failure", "run_attempt": 1,
-            "created_at": "2026-09-20T09:00:00Z", "run_started_at": "2026-09-20T09:00:10Z",
-            "updated_at": "2026-09-20T09:02:10Z", "triggering_actor": {"login": "octocat"}
-        }))
-        .unwrap();
-        let job: JobJson = serde_json::from_value(serde_json::json!({
-            "id": 71, "name": "test", "status": "completed", "conclusion": "timed_out",
-            "started_at": "2026-09-20T09:00:10Z", "completed_at": "2026-09-20T09:00:55Z",
-            "labels": ["ubuntu-latest"], "run_attempt": 1
-        }))
-        .unwrap();
-        let mut out = job_envelopes(&repo, &run, &job, JobCreationBaseline::default(), "host-a");
-        out.extend(run_envelopes(&repo, &run, "host-a"));
-        out
+        let job = CiJobRecord {
+            repo: "org/alpha".into(),
+            visibility: RepoVisibility::Private,
+            run_id: 7,
+            job_id: 71,
+            workflow: "CI".into(),
+            job: "test".into(),
+            runner: Some("ubuntu-latest".into()),
+            attempts: 1,
+            status: "completed".into(),
+            conclusion: Some("timed_out".into()),
+            timed_out: true,
+            started_at: at("2026-09-20T09:00:10Z"),
+            completed_at: at("2026-09-20T09:00:55Z"),
+            duration_ms: 45_000,
+            queued_ms: None,
+            dependency_wait_ms: Some(59_000),
+            shard_index: None,
+            shard_total: None,
+            shard_kind: "none".into(),
+            observed_at: None,
+        };
+        let run_duration = duration(
+            CiDurationMetric::Run,
+            None,
+            run.started_at,
+            run.completed_at,
+            run.duration_ms,
+        );
+        let job_duration = duration(
+            CiDurationMetric::Job,
+            Some(&job),
+            job.started_at,
+            job.completed_at,
+            job.duration_ms,
+        );
+        vec![
+            TelemetryEnvelope::new("host-a", TelemetryRecord::CiRun(run)),
+            TelemetryEnvelope::new("host-a", TelemetryRecord::CiDuration(run_duration)),
+            TelemetryEnvelope::new("host-a", TelemetryRecord::CiJob(job)),
+            TelemetryEnvelope::new("host-a", TelemetryRecord::CiDuration(job_duration)),
+        ]
     }
 
     #[test]
-    fn ci_records_route_to_logs_metrics_and_traces() {
+    fn ci_records_route_to_logs_and_metrics() {
         let signals: Vec<Signal> = envelopes().iter().map(signal_for).collect();
-        assert_eq!(
-            signals,
-            vec![
-                Signal::Logs,
-                Signal::Metrics,
-                Signal::Traces,
-                Signal::Logs,
-                Signal::Metrics,
-                Signal::Traces
-            ]
-        );
+        assert_eq!(signals, vec![Signal::Logs, Signal::Metrics, Signal::Logs, Signal::Metrics]);
     }
 
     #[test]
@@ -208,7 +273,6 @@ mod tests {
                     ci_keys.insert(kv.key.clone());
                 }
             }
-            assert!(!record.trace_id.is_empty(), "CI logs correlate to their span");
         }
         let declared: BTreeSet<String> = CI_LOG_ATTRIBUTE_KEYS
             .iter()
@@ -216,7 +280,7 @@ mod tests {
             .collect();
         assert!(ci_keys.is_subset(&declared));
         let job = records.iter().find(|r| r.event_name == "ci.job").unwrap();
-        let completed = chrono::DateTime::parse_from_rfc3339("2026-09-20T09:00:55Z").unwrap();
+        let completed = at("2026-09-20T09:00:55Z");
         assert_eq!(
             job.time_unix_nano,
             u64::try_from(completed.timestamp_nanos_opt().unwrap()).unwrap()
@@ -230,23 +294,42 @@ mod tests {
     /// here would make it ambiguous which of the two is authoritative.
     #[test]
     fn ci_job_log_chunks_become_log_records_whose_body_is_the_raw_chunk_text() {
-        // Two lines, chunked at a size that fits one of them, so the
-        // multi-chunk reconstruction path is what is asserted.
-        let text = "09:00:11 token: ghp_FIXTUREAAAAAAAAAAAA\n09:00:12 done\n";
-        let target = crate::ci_telemetry::logs::LogTarget {
-            repo: "org/alpha".into(),
-            visibility: crate::telemetry::RepoVisibility::Private,
-            run_id: 7,
-            job_id: 71,
-            attempt: 1,
-            workflow: "CI".into(),
-            job: "test".into(),
-            completed_at: chrono::DateTime::parse_from_rfc3339("2026-09-20T09:00:55Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc),
-        };
-        let chunked = crate::ci_telemetry::logs::chunk(text, 1024, 48);
-        let envelopes = crate::ci_telemetry::logs::log_envelopes(&target, &chunked, "host-a");
+        // Three chunks of one log, so the multi-chunk reconstruction path is
+        // what is asserted.
+        let chunks = [
+            "09:00:11 token: ghp_FIXTUREAAAAAAAAAAAA\n".to_string(),
+            "09:00:12 done\n".to_string(),
+            "[truncated at 1024 bytes]\n".to_string(),
+        ];
+        let completed_at = at("2026-09-20T09:00:55Z");
+        let count = u32::try_from(chunks.len()).unwrap();
+        let envelopes: Vec<TelemetryEnvelope> = chunks
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let index = u32::try_from(index).unwrap();
+                let is_marker = index + 1 == count;
+                let record = CiJobLogRecord {
+                    repo: "org/alpha".into(),
+                    visibility: RepoVisibility::Private,
+                    run_id: 7,
+                    job_id: 71,
+                    workflow: "CI".into(),
+                    job: "test".into(),
+                    chunk_index: index,
+                    chunk_count: count,
+                    log_bytes_total: 2048,
+                    // Every chunk of a capped log reads as truncated, not just
+                    // the marker: one record read in isolation must never look
+                    // like a complete log.
+                    truncated: true,
+                    truncation_note: is_marker.then(|| "per-job log cap".to_string()),
+                    completed_at,
+                    text: text.clone(),
+                };
+                TelemetryEnvelope::new("host-a", TelemetryRecord::CiJobLog(record))
+            })
+            .collect();
         assert!(envelopes.len() > 1, "the fixture must exercise more than one chunk");
         assert!(envelopes.iter().all(|env| signal_for(env) == Signal::Logs));
         assert!(
@@ -257,18 +340,17 @@ mod tests {
         let request = build_logs_request(&envelopes).unwrap();
         let records = request.resource_logs[0].scope_logs[0].log_records.clone();
         assert_eq!(records.len(), envelopes.len());
-        let completed = u64::try_from(target.completed_at.timestamp_nanos_opt().unwrap()).unwrap();
+        let completed = u64::try_from(completed_at.timestamp_nanos_opt().unwrap()).unwrap();
         let mut body = String::new();
         for (index, record) in records.iter().enumerate() {
             assert_eq!(record.event_name, "ci.job.log");
             assert_eq!(record.time_unix_nano, completed, "chunks land at job completion");
-            assert!(!record.trace_id.is_empty(), "chunks correlate to their job span");
             let Some(any_value::Value::StringValue(chunk)) =
                 record.body.as_ref().and_then(|body| body.value.clone())
             else {
                 panic!("chunk {index} has no string body");
             };
-            assert_eq!(chunk, chunked.chunks[index], "the body IS the chunk text");
+            assert_eq!(chunk, chunks[index], "the body IS the chunk text");
             body.push_str(&chunk);
             for kv in &record.attributes {
                 assert!(
@@ -293,7 +375,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(body, text, "ordering by chunk_index reproduces the log");
+        assert_eq!(body, chunks.concat(), "ordering by chunk_index reproduces the log");
         assert!(body.contains("ghp_FIXTUREAAAAAAAAAAAA"), "the daemon does not scrub");
     }
 

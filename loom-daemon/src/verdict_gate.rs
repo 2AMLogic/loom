@@ -42,12 +42,14 @@
 //!   start is the dispatch epoch ([`dispatch_epoch`]) or the PR's judge lease
 //!   ([`lease_start`]), never later than the agent's `--review-started`
 //!   ([`resolve_start`]); an approval with no resolvable start is refused.
+//!   A linked issue may sit in another repository (`Part of OWNER/REPO#N`,
+//!   [`IssueRef`], #16539): it is read there and named so in a refusal.
 //!
 //! - [`independent`] — the runtime record on each verdict comment and the
 //!   two-runtime proof a protected merge consumes (#16709). A same-head
-//!   approval from a *different*, known runtime is an independent review, so
-//!   [`decide`] does not dedupe it and [`reconcile`] does not withdraw it;
-//!   every other case is unchanged.
+//!   approval can add independent review evidence. For a dispatched Judge on
+//!   a waiting protected hold, [`decide`] compares counted runtimes.
+//!   [`reconcile`] retains a racing bound approval when that hold needs its evidence.
 //!
 //! The exact-head CI read (#10485) is deliberately NOT here: that gate reads
 //! check runs through `forge wait-checks`. This one only reads what the forge
@@ -56,9 +58,11 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use pulldown_cmark::{Event, Parser, Tag};
 use serde_json::Value;
 
 use crate::claim_reconciliation::VerdictKind;
+use crate::worktree_ops::gh::LinkageKind;
 
 pub mod independent;
 
@@ -174,6 +178,21 @@ pub fn same_sha(a: &str, b: &str) -> bool {
 /// SHAs are ignored: a verdict on another tree says nothing about this one.
 #[must_use]
 pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
+    latest_marker_record_for(records, sha).map(|(marker, _)| marker)
+}
+
+pub(crate) fn latest_marker_record_for<'a>(
+    records: &'a [Value],
+    sha: &str,
+) -> Option<(PriorMarker, &'a Value)> {
+    latest_marker_record(records, sha, true)
+}
+
+fn latest_marker_record<'a>(
+    records: &'a [Value],
+    sha: &str,
+    include_pending: bool,
+) -> Option<(PriorMarker, &'a Value)> {
     let re = regex::Regex::new(
         r"<!-- loom:verdict-sha sha=([0-9a-f]{7,40}) verdict=(approved|changes-requested) -->",
     )
@@ -191,12 +210,21 @@ pub fn latest_marker_for(records: &[Value], sha: &str) -> Option<PriorMarker> {
         for cap in re.captures_iter(body) {
             if same_sha(&cap[1], sha) {
                 if let Some(verdict) = parse_verdict(&cap[2]) {
-                    latest = Some(PriorMarker {
-                        sha: cap[1].to_string(),
-                        verdict,
-                        created_at,
-                        runtime: independent::attribution(body).map(|a| a.runtime),
-                    });
+                    if !include_pending
+                        && verdict == VerdictKind::Approved
+                        && independent::approval_pending(body)
+                    {
+                        continue;
+                    }
+                    latest = Some((
+                        PriorMarker {
+                            sha: cap[1].to_string(),
+                            verdict,
+                            created_at,
+                            runtime: independent::attribution(body).map(|a| a.runtime),
+                        },
+                        record,
+                    ));
                 }
             }
         }
@@ -274,6 +302,8 @@ pub enum Reconciled {
     Duplicate(u64),
     /// The re-read failed. Never treated as stable.
     Unread,
+    /// A racing approval may supply protected proof, but the live hold labels are unknown.
+    UnreadLabels,
     /// The re-read **succeeded** but does not list this caller's own comment
     /// (the carried nonce): the write was accepted, yet the forge's
     /// read-after-write lag keeps it invisible (#15992). Not a failed read —
@@ -300,6 +330,9 @@ impl Reconciled {
             ),
             Self::Unread => {
                 (format!("{RECONCILE_SENTINEL} UNREAD the PR's comments could not be re-read"), 1)
+            }
+            Self::UnreadLabels => {
+                (format!("{RECONCILE_SENTINEL} UNREAD the PR's labels could not be re-read"), 1)
             }
             // Same `UNREAD` token and exit code as a failed read, so a caller
             // that only knows that shape still fails closed; the sub-token
@@ -338,10 +371,10 @@ impl Reconciled {
 /// either wrote (two hosts share no lock). `seen_opposite` is the number of
 /// opposite-verdict same-head markers the caller's gate saw; any extra now
 /// arrived concurrently. Deterministic: changes-requested wins over approval,
-/// and among identical verdicts the lowest comment id wins, so whichever order
-/// the writes interleave, every caller converges on the same outcome. Each
-/// caller writes before it re-reads, so at least one of two racing callers
-/// sees the other.
+/// and among equivalent verdicts the lowest comment id wins. Approvals from
+/// different runtimes may each stand. A waiting protected hold also retains a
+/// dispatch-bound approval that adds missing evidence. Each caller writes
+/// before it re-reads, so at least one of two racing callers sees the other.
 ///
 /// `own_nonce` is the token this caller put in its comment (empty when it
 /// posted nothing, e.g. a deduped caller); `seen_same_max_id` is the newest
@@ -354,6 +387,7 @@ pub fn reconcile(
     seen_same_max_id: u64,
     own_nonce: &str,
     comments: Option<&[Value]>,
+    read_labels: impl FnOnce() -> Option<Vec<String>>,
 ) -> Reconciled {
     let Some(comments) = comments else {
         return Reconciled::Unread;
@@ -392,35 +426,51 @@ pub fn reconcile(
         // impossible until the comment is visible, so never stable.
         return Reconciled::OwnNotVisible(own_nonce.to_string());
     };
-    // #16709: an approval recorded by a different, known runtime is a second
-    // independent review, not a concurrent duplicate of this one, so it never
-    // makes this caller withdraw its comment. Unattributed rivals, and any
-    // rival of an unattributed caller, keep the pre-#16709 arbitration.
-    let runtime_of = |id: u64| {
+    let mut earlier = marker_ids(comments, sha, verdict)
+        .into_iter()
+        .filter(|id| *id > seen_same_max_id && *id < own)
+        .peekable();
+    if earlier.peek().is_none() {
+        return Reconciled::Stable;
+    }
+    if verdict != VerdictKind::Approved {
+        return Reconciled::Duplicate(own);
+    }
+
+    let attribution_of = |id: u64| {
         comments
             .iter()
             .find(|r| r.get("id").and_then(Value::as_u64) == Some(id))
-            .and_then(independent::comment_runtime)
+            .and_then(independent::comment_attribution)
     };
-    let own_runtime = runtime_of(own);
-    let rival_first = marker_ids(comments, sha, verdict)
-        .into_iter()
-        .filter(|id| *id > seen_same_max_id && *id < own)
-        .any(|id| {
-            verdict != VerdictKind::Approved
-                || !independent::independent(own_runtime.as_deref(), runtime_of(id).as_deref())
-        });
-    if rival_first {
-        Reconciled::Duplicate(own)
-    } else {
-        Reconciled::Stable
+    let own_attribution = attribution_of(own);
+    let own_runtime = own_attribution.as_ref().map(|a| a.runtime.as_str());
+    let rival_first = earlier.any(|id| {
+        let rival = attribution_of(id);
+        !independent::independent(own_runtime, rival.as_ref().map(|a| a.runtime.as_str()))
+    });
+    if !rival_first {
+        return Reconciled::Stable;
     }
+    if own_attribution.is_some_and(|a| {
+        independent::bound_review_adds_evidence(comments, sha, &a.session, &a.runtime, Some(own))
+            == Some(true)
+    }) {
+        // Only a race for missing protected evidence needs a live label read.
+        let Some(labels) = read_labels() else {
+            return Reconciled::UnreadLabels;
+        };
+        if independent::approved_hold_labels(&labels) {
+            return Reconciled::Stable;
+        }
+    }
+    Reconciled::Duplicate(own)
 }
 
 /// [`reconcile`] against the forge until this caller's own comment is listed
 /// or the wait budget is spent (#15992).
 ///
-/// `read` fetches the trusted comment listing (`None` when the read failed).
+/// `read` arbitrates a fresh trusted comment listing.
 /// It is called again, after [`OWN_VISIBILITY_BACKOFF`] (`sleep`), **only**
 /// while the previous read succeeded without listing `own_nonce`: the forge
 /// accepted the comment, but a listing read right after the write can still
@@ -436,22 +486,14 @@ pub fn reconcile(
 /// was needed, which [`Reconciled::render_after_reads`] turns into the
 /// ` listed-after=N` suffix on a quiet answer.
 pub fn reconcile_until_visible(
-    verdict: VerdictKind,
-    sha: &str,
-    seen_opposite: usize,
-    seen_same_max_id: u64,
-    own_nonce: &str,
-    mut read: impl FnMut() -> Option<Vec<Value>>,
+    mut read: impl FnMut() -> Reconciled,
     mut sleep: impl FnMut(Duration),
 ) -> (Reconciled, u32) {
-    let arbitrate = |comments: Option<&[Value]>| {
-        reconcile(verdict, sha, seen_opposite, seen_same_max_id, own_nonce, comments)
-    };
-    let mut outcome = arbitrate(read().as_deref());
+    let mut outcome = read();
     let mut reads = 1;
     while matches!(outcome, Reconciled::OwnNotVisible(_)) && reads < OWN_VISIBILITY_ATTEMPTS {
         sleep(OWN_VISIBILITY_BACKOFF);
-        outcome = arbitrate(read().as_deref());
+        outcome = read();
         reads += 1;
     }
     (outcome, reads)
@@ -461,8 +503,11 @@ pub fn reconcile_until_visible(
 /// `body` / `comments` are `None` when the read failed.
 #[derive(Debug, Clone)]
 pub struct IssueSnapshot {
+    /// The repository the issue is in: `None` is the PR's own, `Some` an
+    /// `OWNER/REPO` another one names (#16539).
+    pub repo: Option<String>,
     pub number: u64,
-    /// The hash of the body the Judge reviewed (`--issue-body-sha N=HASH`).
+    /// The hash of the body the Judge reviewed (`--issue-body-sha`).
     pub expected_body_sha: Option<String>,
     /// The body as it is now.
     pub body: Option<String>,
@@ -471,6 +516,14 @@ pub struct IssueSnapshot {
     /// The body's edit history (GraphQL `userContentEdits`); `None` when it
     /// could not be read, which is never a pass.
     pub edits: Option<Vec<BodyEdit>>,
+}
+
+impl IssueSnapshot {
+    /// `#N` for the PR's own repository, `OWNER/REPO#N` for another one.
+    #[must_use]
+    pub fn render(&self) -> String {
+        issue_label(self.repo.as_deref(), self.number)
+    }
 }
 
 /// One edit of an issue body (#12714). REST has no edit time (`updated_at`
@@ -509,7 +562,7 @@ pub fn lease_start(pr_comments: &[Value]) -> Option<DateTime<Utc>> {
                 .and_then(Value::as_str)
                 .is_some_and(|b| b.contains("<!-- loom:pr-lease role=judge "))
         })
-        .filter_map(comment_time)
+        .filter_map(crate::comment_trust::records::created_at)
         .max()
 }
 
@@ -553,31 +606,227 @@ fn body_sha_matches(expected: &str, body: &str) -> bool {
         || expected.eq_ignore_ascii_case(&hex::encode(Sha256::digest(format!("{body}\n"))))
 }
 
-/// The issue numbers a PR body closes or contributes to (`Closes #N`,
-/// `Fixes: #N`, `Resolves #N` and their inflections, plus `Part of #N` and
-/// `Contributes to #N`, #12714), ascending and deduplicated.
-#[must_use]
-pub fn closing_issues(pr_body: &str) -> Vec<u64> {
-    let Ok(re) = regex::Regex::new(
-        r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of|contributes?\s+to)\s*:?\s+#(\d+)",
-    ) else {
-        return Vec::new();
+/// An issue a PR body links or a `--issue-body-sha` key names. `repo` is
+/// `None` for a bare `#N` — the PR's own repository — and `Some` for a
+/// qualified reference or an issue URL that names its repository. Identity is the repository,
+/// case-insensitive as GitHub is, plus the number.
+#[derive(Debug, Clone)]
+pub struct IssueRef {
+    /// `owner/repo`, or `None` for the PR's own repository.
+    pub repo: Option<String>,
+    pub number: u64,
+}
+
+impl IssueRef {
+    /// `#N`, or `OWNER/REPO#N` for another repository: how a refusal names it.
+    #[must_use]
+    pub fn render(&self) -> String {
+        issue_label(self.repo.as_deref(), self.number)
+    }
+
+    /// The same issue as a target of a PR in `pr_repo`: a qualified reference
+    /// to that very repository is the PR's own, the same target as the bare
+    /// `#N`.
+    #[must_use]
+    pub fn in_pr_repo(self, pr_repo: &str) -> Self {
+        Self {
+            repo: self.repo.filter(|r| !r.eq_ignore_ascii_case(pr_repo)),
+            number: self.number,
+        }
+    }
+
+    fn key(&self) -> (Option<String>, u64) {
+        (self.repo.as_deref().map(str::to_ascii_lowercase), self.number)
+    }
+}
+
+impl PartialEq for IssueRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for IssueRef {}
+
+impl PartialOrd for IssueRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IssueRef {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl std::hash::Hash for IssueRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+/// `#N` for the PR's own repository, `OWNER/REPO#N` for another one.
+fn issue_label(repo: Option<&str>, number: u64) -> String {
+    match repo {
+        None => format!("#{number}"),
+        Some(repo) => format!("{repo}#{number}"),
+    }
+}
+
+/// One `--issue-body-sha` value: `N=HASH`, an issue in the PR's own
+/// repository, or `OWNER/REPO#N=HASH`, one in another repository (#16539), so
+/// a Judge that read the body through `gh api repos/OWNER/REPO/issues/N`
+/// names exactly the issue it read. `Err` carries the message to print.
+pub fn parse_issue_body_sha(arg: &str) -> Result<(IssueRef, String), String> {
+    let bad = || format!("--issue-body-sha must be N=HASH or OWNER/REPO#N=HASH, got {arg:?}");
+    let (key, hash) = arg.split_once('=').ok_or_else(bad)?;
+    let key = key.trim();
+    let (repo, number) = match key.split_once('#') {
+        // No `#` at all: the bare `N`. A leading one (`#N`) is the same key.
+        None => (None, key),
+        Some(("", n)) => (None, n.trim_start_matches('#')),
+        Some((slug, n)) if crate::forge_slug::valid_slug(slug) => (Some(slug.to_string()), n),
+        Some(_) => return Err(bad()),
     };
-    let mut out: Vec<u64> = re
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let number = number.parse().map_err(|_| bad())?;
+    Ok((IssueRef { repo, number }, hash.trim().to_string()))
+}
+
+/// The issues a GitHub PR body closes or contributes to (`Closes #N`, `Fixes: #N`,
+/// `Resolves #N` and their inflections, plus `Part of #N` and
+/// `Contributes to #N`, #12714), each `#N` in the PR's own repository or
+/// `OWNER/REPO#N` or a full GitHub issue URL carrying a repository (#16539),
+/// ascending and deduplicated by repository (case-insensitive) and number.
+#[must_use]
+pub fn closing_issues(pr_body: &str) -> Vec<IssueRef> {
+    declared_links(pr_body, true)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// A `github.com` URL can declare a link when the PR's forge is GitHub.com.
+/// Repository slugs alone do not distinguish GitHub from other forge hosts.
+pub(crate) fn github_issue_urls(root: &std::path::Path) -> bool {
+    !crate::gitea_read::on_gitea(root)
+        && crate::forge_etag_store::host_scope(&Default::default())
+            .eq_ignore_ascii_case("github.com")
+}
+
+/// [`closing_issues`] with the declaring family: a closing keyword is
+/// [`LinkageKind::Closes`], `Part of` / `Contributes to` is
+/// [`LinkageKind::PartOf`]. Emphasized keywords count and Markdown code is
+/// skipped. Targets are sorted, with the first spelling of each kept.
+#[must_use]
+pub fn declared_links(pr_body: &str, github_issue_urls: bool) -> Vec<(IssueRef, LinkageKind)> {
+    // Underscores can start Markdown emphasis, so a word boundary is too
+    // strict. The captured declaration excludes the preceding delimiter.
+    #[allow(clippy::expect_used)] // A broken static pattern must not erase every link.
+    static DECLARATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[^\pL\pN])(?P<declaration>",
+            r"(?:(?P<closing>close[sd]?|fix(?:e[sd])?|resolve[sd]?)|part\s+of|contributes?\s+to)",
+            r"(?:[*_:\s]*#|[*_:\s]*?\s+(?:(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#",
+            r"|https://github\.com/(?P<url_repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/))",
+            r"(?P<number>[1-9][0-9]*))",
+        ))
+        .expect("valid issue declaration pattern")
+    });
+    // Match the original source so skipping an example cannot join prose on
+    // its two sides into a new declaration. Both iterators are in source order.
+    let mut code = Parser::new(pr_body)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
+        })
+        .peekable();
+    let mut out: Vec<(IssueRef, LinkageKind)> = DECLARATION
         .captures_iter(pr_body)
-        .filter_map(|c| c[1].parse().ok())
+        .filter_map(|c| {
+            let declaration = c.name("declaration")?;
+            while code
+                .peek()
+                .is_some_and(|range| range.end <= declaration.start())
+            {
+                code.next();
+            }
+            if code
+                .peek()
+                .is_some_and(|range| range.start < declaration.end())
+            {
+                return None;
+            }
+            let url_repo = c.name("url_repo");
+            if url_repo.is_some() {
+                // A URL must end at the issue number, optionally followed by prose punctuation.
+                let after = pr_body[declaration.end()..].trim_start_matches([
+                    '.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '*', '_',
+                ]);
+                if !github_issue_urls
+                    || !(after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    return None;
+                }
+            }
+            let repo = url_repo.or_else(|| c.name("repo")).map(|m| m.as_str());
+            if repo.is_some_and(|slug| !crate::forge_slug::valid_slug(slug)) {
+                return None;
+            }
+            let kind = if c.name("closing").is_some() {
+                LinkageKind::Closes
+            } else {
+                LinkageKind::PartOf
+            };
+            Some((
+                IssueRef {
+                    repo: repo.map(str::to_owned),
+                    number: c["number"].parse().ok()?,
+                },
+                kind,
+            ))
+        })
         .collect();
-    out.sort_unstable();
-    out.dedup();
+    // Stable: among equal targets the first spelling in the body is kept.
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0;
+        if same {
+            kept.1 = kept.1.min(dup.1);
+        }
+        same
+    });
     out
 }
 
-fn comment_time(c: &Value) -> Option<DateTime<Utc>> {
-    ["created_at", "createdAt"]
-        .iter()
-        .find_map(|k| c.get(*k).and_then(Value::as_str))
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
+/// Every issue an approval is checked against, ascending and deduplicated by
+/// repository (case-insensitive) and number, each with the hash the Judge
+/// reviewed it under (`--issue-body-sha`), if any: the PR body's links plus
+/// the hash keys (#16539). A bare `#N` and a qualified reference to `pr_repo`
+/// itself are one target; a hash key alone still names one, so a body that
+/// links nothing the vocabulary recognizes does not leave a reviewed body
+/// unchecked.
+#[must_use]
+pub fn linked_targets(
+    pr_body: &str,
+    hashes: &[(IssueRef, String)],
+    pr_repo: &str,
+    github_issue_urls: bool,
+) -> Vec<(IssueRef, Option<String>)> {
+    let mut targets: std::collections::BTreeMap<IssueRef, Option<String>> = Default::default();
+    for (r, _) in declared_links(pr_body, github_issue_urls) {
+        targets.entry(r.in_pr_repo(pr_repo)).or_insert(None);
+    }
+    for (r, hash) in hashes {
+        targets
+            .entry(r.clone().in_pr_repo(pr_repo))
+            .or_insert(None)
+            .get_or_insert_with(|| hash.clone());
+    }
+    targets.into_iter().collect()
 }
 
 /// Comments the stale-read check must not count (#13134): the Judge's own
@@ -635,7 +884,7 @@ fn human_comment_after(
                 .is_some_and(|b| b.contains("<!-- loom:"))
         })
         .filter_map(|c| {
-            let at = comment_time(c).filter(|t| *t > started)?;
+            let at = crate::comment_trust::records::created_at(c).filter(|t| *t > started)?;
             let who = c
                 .pointer("/user/login")
                 .and_then(Value::as_str)
@@ -689,25 +938,30 @@ pub fn stale_read(
         return Some(why.join("; "));
     };
     for issue in issues {
-        let n = issue.number;
+        // `#12509`, or `2AMLogic/loom#16495` for another repository (#16539).
+        let n = issue.render();
         let (Some(body), Some(comments), Some(edits)) =
             (issue.body.as_deref(), issue.comments.as_deref(), issue.edits.as_deref())
         else {
             why.push(format!(
-                "issue #{n}'s body, edit history or comments could not be read, so a mid-review \
+                "issue {n}'s body, edit history or comments could not be read, so a mid-review \
                  rescope cannot be ruled out; an unread state is never a pass — retry"
             ));
             continue;
         };
         if let Some(expected) = issue.expected_body_sha.as_deref() {
             if !body_sha_matches(expected, body) {
+                // The recipe names the issue's own repository when it is in
+                // another one; the PR's is the Judge's to substitute.
+                let repo = issue.repo.as_deref().unwrap_or("OWNER/REPO");
                 why.push(format!(
-                    "issue #{n}'s body changed since this review started (it no longer matches \
+                    "issue {n}'s body changed since this review started (it no longer matches \
                      the body you reviewed) — or the hash form is wrong: the gate accepts the \
                      sha256 of the body you read, trailing newlines trimmed, and also the raw \
                      body with or without one trailing newline. Recompute yours and retry in \
                      this dispatch with: printf %s \"$(gh \
-                     api repos/OWNER/REPO/issues/{n} --jq .body)\" | sha256sum | cut -d' ' -f1"
+                     api repos/{repo}/issues/{number} --jq .body)\" | sha256sum | cut -d' ' -f1",
+                    number = issue.number
                 ));
             }
         }
@@ -717,14 +971,14 @@ pub fn stale_read(
             .max_by_key(|e| e.at)
         {
             why.push(format!(
-                "issue #{n}'s body was edited by {} at {} after this review started ({at})",
+                "issue {n}'s body was edited by {} at {} after this review started ({at})",
                 e.editor,
                 e.at.to_rfc3339()
             ));
         }
         if let Some(d) = human_comment_after(comments, started, ignore) {
             why.push(format!(
-                "a human comment landed on issue #{n} after this review started ({at}): {d}"
+                "a human comment landed on issue {n} after this review started ({at}): {d}"
             ));
         }
     }
@@ -744,6 +998,8 @@ pub struct GateInput<'a> {
     pub comments: Option<&'a [Value]>,
     pub labels: Option<&'a [String]>,
     pub overrule: &'a str,
+    /// The writer verified it is resuming the latest approval at this head.
+    pub resuming_approval: bool,
     pub now: DateTime<Utc>,
     pub window_secs: i64,
     /// When this review began, from [`resolve_start`] (#12614, #12714). `None`
@@ -808,26 +1064,51 @@ pub fn decide(input: &GateInput<'_>) -> Decision {
             return Decision::Refuse(why);
         }
     }
-    let prior = input.comments.and_then(|c| latest_marker_for(c, input.sha));
+    let prior = input
+        .comments
+        .and_then(|c| latest_marker_record(c, input.sha, input.resuming_approval))
+        .map(|(marker, _)| marker);
     let Some(prior) = prior else {
         return Decision::Proceed(format!("no earlier verdict at {}", input.sha));
     };
     let age = prior.created_at.map(|t| (input.now - t).num_seconds());
     // An unknown age counts as recent: for a dedupe that is the harmless side.
     let recent = age.is_none_or(|a| a < input.window_secs);
-    // #16709: a same-head approval from another known runtime is the second,
-    // independent review a protected merge needs, not a repeat of this one.
-    let independent_review = approving
-        && prior.verdict == input.verdict
-        && independent::independent(input.own_runtime, prior.runtime.as_deref());
-    if independent_review {
-        return Decision::Proceed(format!(
-            "the approval at {} was recorded by runtime {}; this is an independent review by \
-             runtime {} (#16709)",
-            prior.sha,
-            prior.runtime.as_deref().unwrap_or(independent::UNKNOWN),
-            input.own_runtime.unwrap_or(independent::UNKNOWN)
-        ));
+    if approving && prior.verdict == input.verdict {
+        let bound_evidence =
+            if recent && input.labels.is_some_and(independent::approved_hold_labels) {
+                input
+                    .own_sweep
+                    .zip(input.own_runtime)
+                    .and_then(|(session, runtime)| {
+                        independent::bound_review_adds_evidence(
+                            input.comments.unwrap_or_default(),
+                            input.sha,
+                            session,
+                            runtime,
+                            None,
+                        )
+                    })
+            } else {
+                None
+            };
+        if bound_evidence == Some(true) {
+            return Decision::Proceed(format!(
+                "dispatch-bound approval adds runtime evidence for protected head {}",
+                input.sha
+            ));
+        }
+        if bound_evidence.is_none()
+            && independent::independent(input.own_runtime, prior.runtime.as_deref())
+        {
+            return Decision::Proceed(format!(
+                "the approval at {} was recorded by runtime {}; this is an independent review by \
+                 runtime {} (#16709)",
+                prior.sha,
+                prior.runtime.as_deref().unwrap_or(independent::UNKNOWN),
+                input.own_runtime.unwrap_or(independent::UNKNOWN)
+            ));
+        }
     }
     if prior.verdict == input.verdict && recent {
         return Decision::Dedupe(format!(
@@ -897,32 +1178,26 @@ pub fn label_problems(verdict: VerdictKind, labels: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The single command that repairs a half-applied transition by hand.
+/// Retry a half-applied transition only while the reviewed head and verdict stand.
 #[must_use]
-pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind) -> String {
-    let (add, remove) = transition(verdict);
-    // A hint printed for a human, not a call: kept out of the forge-call scanner.
-    let gh = "gh";
-    let mut cmd = format!("{gh} pr edit {pr} --repo {repo}");
-    for l in add {
-        cmd.push_str(&format!(" --add-label \"{l}\""));
-    }
-    for l in remove {
-        cmd.push_str(&format!(" --remove-label \"{l}\""));
-    }
-    cmd
+pub fn repair_command(pr: u64, repo: &str, verdict: VerdictKind, sha: &str) -> String {
+    format!(
+        "loom-daemon forge verdict-labels {pr} --repo {repo} --verdict {} --expected-head-sha {sha} --repair",
+        verdict.marker_token()
+    )
 }
 
 /// Label names from a REST `issues/{n}/labels` (or issue object) document.
 #[must_use]
 pub fn label_names(doc: &Value) -> Option<Vec<String>> {
     let items = doc.as_array().or_else(|| doc.get("labels")?.as_array())?;
-    Some(
-        items
-            .iter()
-            .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect(),
-    )
+    items
+        .iter()
+        .map(|label| {
+            let name = label.get("name")?.as_str()?;
+            (!name.trim().is_empty()).then(|| name.to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]

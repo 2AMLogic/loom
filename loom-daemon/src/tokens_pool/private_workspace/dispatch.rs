@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The seat writer state `roles draw --explain` reports (#14936).
 pub(crate) use super::forge_auth::WriterView;
@@ -18,6 +19,26 @@ pub(super) const NO_IDLE_SEAT: &str = "no idle seat";
 pub(super) const NO_SEAT_SERVES_REPOSITORY: &str = "no seat serves this repository";
 pub(super) const WRONG_ACCOUNT: &str =
     "private dispatch account or profile does not match the named account";
+
+/// Champion is not started on a seat whose image answers
+/// `champion.standingAuthorizations` from the clone's committed config (#17695):
+/// a prompt older than that image's fix would merge under it. A stock seat is
+/// rolled to this daemon's release once idle (#14112); a configured override
+/// image has to be rebuilt.
+pub(super) const STALE_STANDING_AUTH_IMAGE: &str =
+    "seat image too old for Champion: it cannot read the dispatched \
+     champion.standingAuthorizations; roll or rebuild the session image";
+
+/// How many seats may fail to read the repository before one walk stops
+/// offering it more (#17684). Every seat reads the same repository, so the
+/// rest would very likely fail too, at 20-odd seconds each. One failure proves
+/// nothing (a damaged clone or a full disk also fails a fetch), and with a
+/// limit of two a single broken seat would let one transient error end the walk.
+const REPOSITORY_READ_FAILURES_MAX: usize = 3;
+
+/// A preparation that succeeded but took at least this long is logged
+/// (#17684): the failed ones took 22 to 23 s each.
+const SLOW_PREPARATION: Duration = Duration::from_secs(10);
 
 /// The one descriptor a private dispatch hands its account lease down on.
 /// Also the only value `roll_pause::resume::release_inherited_lease` accepts.
@@ -196,29 +217,74 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The error for a walk that exhausted every eligible seat.
-fn exhausted_error(passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
-    let busy = passed_over
-        .iter()
-        .filter(|(_, outcome)| matches!(outcome, SeatOutcome::Busy))
-        .count();
-    let detail = passed_over
+/// Whether a seat's preparation failed on reading the repository itself: the
+/// clone, the fetch, or the relay's refusal of either (#17684).
+///
+/// Read from the refusal's text, because the worker that wrote it is the
+/// session image's and can be older than this daemon.
+pub(super) fn repository_read_failed(reason: &str) -> bool {
+    let Some(refusal) = reason.strip_prefix(docker::PREPARE_REFUSED) else {
+        return false;
+    };
+    // The recovery of a clone whose mirror is gone wraps its own clone's error.
+    let read = refusal
+        .split_once("could not be staged from origin (")
+        .map_or(refusal, |(_, inner)| inner);
+    read.starts_with("workspace Git fetch failed (")
+        || read.starts_with("workspace Git clone failed (")
+        // `relay <host> …` is the relay's answer. `relay Git …` is a refusal
+        // of the route's configuration, made before anything is read.
+        || (read.starts_with("relay ") && !read.starts_with("relay Git "))
+}
+
+/// Each tried seat and why it was passed over.
+fn passed_over_detail(passed_over: &[(String, SeatOutcome)]) -> String {
+    passed_over
         .iter()
         .map(|(name, outcome)| match outcome {
             SeatOutcome::Busy => format!("{name} busy"),
             SeatOutcome::Failed(error) => format!("{name} failed: {error}"),
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// The error for a walk that exhausted every eligible seat.
+fn exhausted_error(passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
+    let busy = passed_over
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, SeatOutcome::Busy))
+        .count();
     NoEligibleSeat {
         summary: format!(
             "no eligible seat could be prepared ({} of {} eligible seats idle): {}",
             passed_over.len() - busy,
             passed_over.len(),
-            detail
+            passed_over_detail(passed_over)
         ),
         all_busy: busy == passed_over.len(),
     }
+}
+
+/// The error for a walk stopped with eligible seats left, because
+/// `unreadable` seats could not read the repository (#17684). It gives no pool
+/// size: the walk never learned how many of the others were idle.
+fn unreadable_error(unreadable: usize, passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
+    NoEligibleSeat {
+        summary: format!(
+            "no eligible seat could be prepared (stopped: {unreadable} seats could not read the \
+             repository, others untried): {}",
+            passed_over_detail(passed_over)
+        ),
+        all_busy: false,
+    }
+}
+
+/// The log line for a seat that prepared, when it was slow to (#17684).
+fn slow_preparation(seat: &str, repository: &str, took: Duration) -> Option<String> {
+    (took >= SLOW_PREPARATION).then(|| {
+        format!("Codex seat {seat}: preparing {repository} took {:.1}s", took.as_secs_f64())
+    })
 }
 
 #[cfg(test)]
@@ -252,6 +318,7 @@ impl Selection {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -327,6 +394,7 @@ impl Selection {
             owner,
             SeatPolicy::Existing { role },
             need,
+            false,
         )
     }
 
@@ -342,6 +410,7 @@ impl Selection {
         role: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
+        probe: bool,
     ) -> Result<Option<Self>> {
         let selection = Self::prepare_with(
             root,
@@ -352,6 +421,7 @@ impl Selection {
             owner,
             SeatPolicy::Idle { role, host_only },
             need,
+            probe,
         )?;
         // A launch without a selection can draw again in worker_spawn. Only
         // leave that choice open when the inventory has no private seats.
@@ -370,6 +440,11 @@ impl Selection {
     /// pins keep binding: they never walk. The winning proof is carried on
     /// the returned selection (#14626): admission consumes it through
     /// [`Selection::proof_for_admission`] instead of re-proving the seat.
+    ///
+    /// `probe` is a read-only diagnostic reserving the seat to answer a
+    /// question (`roles draw --explain`), never to begin a job: it takes no
+    /// maintenance turn and spends none of its time on the lookup (#17486).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_contained(
         root: &Path,
         model: Option<&str>,
@@ -378,6 +453,7 @@ impl Selection {
         owner: &str,
         role: &str,
         need: ForgeNeed,
+        probe: bool,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -388,6 +464,7 @@ impl Selection {
             owner,
             SeatPolicy::Contained { role },
             need,
+            probe,
         )
     }
 
@@ -402,7 +479,17 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(root, "codex", None, kind, issue, owner, SeatPolicy::Named(config), need)
+        Self::prepare_with(
+            root,
+            "codex",
+            None,
+            kind,
+            issue,
+            owner,
+            SeatPolicy::Named(config),
+            need,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +502,7 @@ impl Selection {
         owner: &str,
         policy: SeatPolicy<'_>,
         need: ForgeNeed,
+        probe: bool,
     ) -> Result<Option<Self>> {
         export::check_runtime(root, issue, runtime)?;
         if runtime == "codex" {
@@ -456,6 +544,22 @@ impl Selection {
         use crate::runtime_preference::codex_guard;
 
         let try_idle_seats = matches!(policy, SeatPolicy::Idle { .. });
+        // #17486: one bounded maintenance window for the whole admission,
+        // however many seats it tries, resolved before any lease is taken. A
+        // probe reserves a seat to answer a question, never to begin a job:
+        // it takes no turn, and spends none of its time on the lookup.
+        let maintenance = if probe {
+            super::seat_reclaim::Maintenance::OFF
+        } else {
+            super::seat_reclaim::Maintenance::resolve(root)
+        };
+        let turn_deadline = Cell::new(None);
+        let champion = match policy {
+            SeatPolicy::Existing { role } => role.map(str::to_owned),
+            SeatPolicy::Idle { role, .. } | SeatPolicy::Contained { role } => Some(role.to_owned()),
+            SeatPolicy::Named(_) => std::env::var("LOOM_ROLE").ok(),
+        }
+        .is_some_and(|role| crate::runtime_admission::canonical_role(&role) == Some("champion"));
         let prepare = |name, profile: PathBuf| -> Result<Self> {
             // Explicit pins may confirm a named launch. A conflicting pin
             // cannot substitute a different account before we take a lease.
@@ -464,8 +568,19 @@ impl Selection {
                     bail!("{WRONG_ACCOUNT}");
                 }
             }
-            let mut selection =
-                Self::prepare_profile(root, name, profile, kind, issue, owner, need, host_only)?;
+            let mut selection = Self::prepare_profile(
+                root,
+                name,
+                profile,
+                kind,
+                issue,
+                owner,
+                need,
+                champion,
+                host_only,
+                &maintenance,
+                &turn_deadline,
+            )?;
             match policy {
                 // A guarded read-only reservation must already prove
                 // containment for its own seat (#14481).
@@ -533,6 +648,12 @@ impl Selection {
         let logical = logical_repository(root);
         let mut tried = std::collections::BTreeSet::new();
         let mut passed_over: Vec<(String, SeatOutcome)> = Vec::new();
+        let mut unreadable = 0;
+        // For the log only: the identity's URL never carries a credential.
+        let repository = logical
+            .as_deref()
+            .and_then(|url| identify(url).ok())
+            .map_or_else(|| "an unidentified repository".to_owned(), |id| id.url);
         loop {
             // A previous preparation establishes a match even if that
             // account disappears from a later selection snapshot. Unknown
@@ -604,20 +725,40 @@ impl Selection {
                 }
                 other => other?,
             };
-            let AccountBinding::CodexHome { directory } = account.binding;
-            match prepare(account.id.name.clone(), directory) {
-                Ok(selection) => return Ok(Some(selection)),
-                Err(error) => {
-                    log::debug!("Codex seat {} could not be prepared: {error}", account.id.name);
-                    let outcome = if error.is::<super::AccountBusy>() {
-                        SeatOutcome::Busy
-                    } else {
-                        SeatOutcome::Failed(one_line(&error.to_string()))
-                    };
-                    passed_over.push((account.id.name.clone(), outcome));
-                    tried.insert(account.id.name);
-                }
+            // Checked only once another eligible seat is in hand, so a walk that
+            // ran out of seats still reports an exhausted pool.
+            if unreadable >= REPOSITORY_READ_FAILURES_MAX {
+                return Err(unreadable_error(unreadable, &passed_over).into());
             }
+            let AccountBinding::CodexHome { directory } = account.binding;
+            let name = account.id.name;
+            let started = Instant::now();
+            let prepared = prepare(name.clone(), directory);
+            let took = started.elapsed();
+            let outcome = match prepared {
+                Ok(selection) => {
+                    if let Some(line) = slow_preparation(&name, &repository, took) {
+                        log::info!("{line}");
+                    }
+                    return Ok(Some(selection));
+                }
+                Err(error) if error.is::<super::AccountBusy>() => {
+                    log::debug!("Codex seat {name} could not be prepared: {error}");
+                    SeatOutcome::Busy
+                }
+                Err(error) => {
+                    log::info!(
+                        "Codex seat {name}: preparing {repository} failed after {:.1}s: {}",
+                        took.as_secs_f64(),
+                        one_line(&format!("{error:#}"))
+                    );
+                    let reason = one_line(&error.to_string());
+                    unreadable += usize::from(repository_read_failed(&reason));
+                    SeatOutcome::Failed(reason)
+                }
+            };
+            passed_over.push((name.clone(), outcome));
+            tried.insert(name);
         }
     }
 
@@ -630,7 +771,10 @@ impl Selection {
         issue: Option<u64>,
         owner: &str,
         need: ForgeNeed,
+        champion: bool,
         host_only: Option<&str>,
+        maintenance: &super::seat_reclaim::Maintenance,
+        turn_deadline: &Cell<Option<std::time::Instant>>,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -681,6 +825,26 @@ impl Selection {
                 AccountBusy("private account session is busy; workspace was not claimed").into()
             );
         }
+        // Before any work in the seat, so a walk passes over it cheaply.
+        if champion
+            && !docker::supports_dispatched_standing_auth(
+                state["Id"].as_str().context("container ID missing")?,
+            )
+        {
+            bail!("{STALE_STANDING_AUTH_IMAGE}");
+        }
+        // One bounded maintenance turn before the job begins (#17486): the
+        // seat is leased and idle, so nothing in flight is preempted. It
+        // returns the seat's fresh idle state for the job, or refuses.
+        let state = super::seat_reclaim::admission_turn(
+            root,
+            maintenance,
+            &config,
+            &dir,
+            &state,
+            turn_deadline,
+        )?
+        .unwrap_or(state);
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {
             owner: owner.into(),
@@ -694,6 +858,7 @@ impl Selection {
             repository: job_repository(&target),
         };
         lease.begin(&job)?;
+        docker::reclaim_legacy_uv_venv(&state, id)?;
         // The issue helper owns creation of its worktree/branch in the clone.
         job.base_revision = docker::prepare_target(&config, root, &target, id, None)?;
         docker::setup(&config)?;
@@ -1015,12 +1180,23 @@ mod tests {
             volume: workspace_volume_name(name),
             profile: profile.canonicalize().unwrap(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
         };
         save(&dir.join("workspace.json"), &config).unwrap();
         profile
+    }
+
+    #[test]
+    fn only_a_slow_successful_preparation_is_logged() {
+        let line = |took| slow_preparation("agent-4", "https://forge.example/a/b", took);
+        assert_eq!(line(Duration::from_millis(9_900)), None);
+        assert_eq!(
+            line(Duration::from_millis(12_340)).as_deref(),
+            Some("Codex seat agent-4: preparing https://forge.example/a/b took 12.3s")
+        );
     }
 
     #[test]
@@ -1381,6 +1557,7 @@ mod tests {
                 "fixture",
                 "builder",
                 ForgeNeed::of_role("builder"),
+                false,
             )
             .err()
             .expect("containment requires a matching private clone")
@@ -1392,6 +1569,74 @@ mod tests {
             std::fs::remove_file(dir.join("workspace.json")).unwrap();
         }
         assert_eq!(refusal(), contained_refusal(Some(missing), 4));
+    }
+
+    /// The Docker fixture's bare-host shape (#15356): the registry names
+    /// accounts, but none is provisioned under the acting profile root, so the
+    /// inventory is empty. A `LOOM_CODEX_PROFILE` pin keeps binding and never
+    /// walks, so it is refused for the pin itself; only an unpinned draw
+    /// reaches the walk that names the pool's missing registration.
+    #[test]
+    #[serial_test::serial]
+    fn a_contained_draw_on_an_unprovisioned_root_refuses_for_the_pin_or_the_pool() {
+        use super::super::super::paths::SHARED_ACCOUNTS_ROOT_ENV;
+        let _fork = super::super::tests::fork_guard();
+        let here = "https://github.com/2AMLogic/gf180-parasynth";
+        let ws = workspace_with_origin(&format!("{here}.git"));
+        let shared_root = tempfile::tempdir().unwrap();
+        let accounts = ["unprovisioned-a", "unprovisioned-b"]
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"provider":"codex","name":"{name}","credential_kind":"codex_home","credential_reference":"{name}","enabled":true}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::create_dir_all(ws.path().join(".loom")).unwrap();
+        std::fs::write(
+            ws.path().join(".loom/accounts.json"),
+            format!(r#"{{"version":1,"accounts":[{accounts}]}}"#),
+        )
+        .unwrap();
+        let manifests = ws.path().join(".loom/runtimes");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(manifests.join("codex.json"), r#"{"accountProvider":"codex"}"#).unwrap();
+        let _shared =
+            crate::env_test_support::EnvGuard::set(SHARED_ACCOUNTS_ROOT_ENV, shared_root.path());
+        let _pins = crate::env_test_support::EnvGuard::clear(&[
+            "CODEX_HOME",
+            "LOOM_CODEX_HOME",
+            "LOOM_CODEX_PROFILE",
+            "LOOM_CODEX_NO_EXEC",
+            "LOOM_PRIVATE_LEASE_FD",
+            "LOOM_SPAWN_NO_EXPORT",
+        ]);
+        let empty = tempfile::tempdir().unwrap();
+        let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(empty.path());
+        let refusal = || {
+            Selection::prepare_contained(
+                ws.path(),
+                None,
+                JobKind::Role,
+                None,
+                "fixture",
+                "builder",
+                ForgeNeed::of_role("builder"),
+                false,
+            )
+            .err()
+            .expect("containment requires a provisioned private clone")
+            .to_string()
+        };
+        // The pinned account is not provisioned under this root: the pin is
+        // refused for itself, exactly as on a pool that does own clones.
+        let _pin = crate::env_test_support::EnvGuard::set("LOOM_CODEX_PROFILE", "unprovisioned-a");
+        assert_eq!(refusal(), "Codex account not found");
+        drop(_pin);
+        // Unpinned: the walk diagnoses the pool. Nothing registers the
+        // repository, and no host-mode seat was offered to count either.
+        assert_eq!(refusal(), contained_refusal(logical_repository(ws.path()).as_deref(), 0));
     }
     fn fixture_config() -> Config {
         Config {
@@ -1406,6 +1651,7 @@ mod tests {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

@@ -154,7 +154,8 @@ fn post_comment_surveys_stderr_on_failure() {
 /// graphql` calls answer the node-id lookup and the mutation — or fail too,
 /// when `graphql_ok` is false. Every call's `--input <file>` body lands in
 /// `gh.stdin.<n>` (n = 1-based call index) so the bodies can be compared byte
-/// for byte.
+/// for byte, and the credential it ran under in `gh.cred.<n>` (the reader's
+/// `GH_CONFIG_DIR`, else `writer`).
 fn temp_stub_gh_rest_limited(rest_stderr: &str, graphql_ok: bool) -> StubGh {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
@@ -171,6 +172,8 @@ fn temp_stub_gh_rest_limited(rest_stderr: &str, graphql_ok: bool) -> StubGh {
         "#!/bin/sh
 echo \"$@\" >> {d}/gh.args
 n=$(wc -l < {d}/gh.args | tr -d ' ')
+echo \"${{GH_CONFIG_DIR:-writer}}\" > {d}/gh.cred.$n
+echo \"$GH_REPO\" > {d}/gh.repo.$n
 in={d}/gh.stdin.$n
 prev=
 for a in \"$@\"; do [ \"$prev\" = --input ] && cat \"$a\" > \"$in\"; prev=\"$a\"; done
@@ -210,6 +213,12 @@ fn rest_rate_limit_falls_back_to_graphql_add_comment_byte_identically() {
     assert!(calls[1].starts_with("api graphql --input "), "{args}");
     assert!(calls[2].starts_with("api graphql --input "), "{args}");
 
+    // REST and the fallback mutation must both scope their writer to the
+    // vetted repository, even when the GraphQL argv has no repository slug.
+    for call in [1, 3] {
+        let repo = std::fs::read_to_string(stub.path().join(format!("gh.repo.{call}"))).unwrap();
+        assert_eq!(repo.trim(), "o/r");
+    }
     let lookup = recorded_json(&stub, 2);
     assert_eq!(lookup["variables"]["owner"], "o");
     assert_eq!(lookup["variables"]["name"], "r");
@@ -228,6 +237,74 @@ fn rest_rate_limit_falls_back_to_graphql_add_comment_byte_identically() {
 
     let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(parsed["html_url"], "https://github.com/o/r/issues/42#issuecomment-7");
+}
+
+/// #16870: on a reader-routed host the writer is never used for reads
+/// (#12394), and the fallback's node-id lookup is a read whose argv names no
+/// repository (`gh api graphql --input <file>`), so the facade has no route to
+/// offer a reader and sheds it — the `addComment` mutation was never reached
+/// while the REST pool was exhausted. The lookup is about the `nwo`
+/// `post_comment` already holds, so it must be routed for it.
+#[test]
+fn rest_rate_limit_falls_back_to_graphql_on_a_reader_routed_host() {
+    use crate::forge_identity::{Placement, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{self, TestRouting};
+
+    let _env = DefaultDashboardEnv::hold();
+    let stub = temp_stub_gh_rest_limited("HTTP 403: API rate limit exceeded for user ID 1.", true);
+    // The fixture hands `post_comment` a checkout of the repo, as a daemon
+    // caller does: with no route of its own, the read is attributed to the
+    // checkout's `origin`, and a host with a reader pool for that owner sheds
+    // it instead of spending the writer (the reported symptom).
+    let checkout = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| crate::test_git_helpers::run(checkout.path(), args);
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    let reader = tempfile::tempdir().unwrap();
+    let routing = test_routing::install_with_program(
+        TestRouting {
+            decision: RouteDecision::Reader {
+                dir: reader.path().to_path_buf(),
+                app_id: "fixture-reader".into(),
+                placement: Placement::Home,
+            },
+            env: DeriveEnv::default(),
+            checkout: CwdAnswer::Unresolved,
+        },
+        stub.path().join("gh"),
+    );
+
+    let response =
+        post_comment(stub.path().join("gh"), Some(checkout.path()), "o/r", 42, false, "b")
+            .expect("GraphQL fallback answers on a reader-routed host");
+    let attempts = test_routing::seen();
+    drop(routing);
+
+    let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(parsed["html_url"], "https://github.com/o/r/issues/42#issuecomment-7");
+
+    let ops: Vec<&str> = attempts.iter().map(|a| a.op).collect();
+    assert_eq!(
+        ops,
+        [
+            "comment.post",
+            "comment.graphql_subject_id",
+            "comment.graphql_add"
+        ],
+        "REST POST, the node-id lookup, the mutation: {attempts:?}"
+    );
+    let lookup = &attempts[1];
+    assert_eq!(lookup.route_slug.as_deref(), Some("o/r"), "routed for nwo: {lookup:?}");
+    assert!(!lookup.shed, "the lookup must reach a reader: {lookup:?}");
+    let credential = std::fs::read_to_string(stub.path().join("gh.cred.2"))
+        .expect("the lookup ran, under a named credential");
+    assert_eq!(credential.trim(), reader.path().to_str().unwrap());
+    // Read-only: the mutation stays on the writer.
+    assert_eq!(attempts[2].route_slug, None, "{:?}", attempts[2]);
+    assert!(!attempts[2].shed, "{:?}", attempts[2]);
+    let mutation = recorded_json(&stub, 3);
+    assert_eq!(mutation["variables"]["subjectId"], "I_node42");
 }
 
 #[test]
@@ -678,4 +755,43 @@ fn basic_auth_credential_forms_are_redacted_from_error_text() {
     assert!(error.contains("[redacted]"), "{error}");
     request.join().unwrap();
     clear_gitea_env();
+}
+
+// ---------------------------------------------------------------------------
+// #17578: the comment POST asks the captain for its permit first.
+// ---------------------------------------------------------------------------
+
+/// Held or queued: `post_comment` — the one POST every daemon comment and
+/// `forge comment` takes — sends nothing to GitHub and returns the
+/// deferral, which the CLI turns into exit 75.
+#[test]
+#[serial_test::serial]
+fn a_held_comment_is_not_sent_and_says_so() {
+    use crate::fleet_dispatch::proto;
+    use crate::fleet_dispatch::test_server::TestServer;
+    use crate::fleet_dispatch::write_permit::Settled;
+    let _env = DefaultDashboardEnv::hold();
+    crate::fleet_dispatch::worker::reset_for_test();
+    crate::fleet_dispatch::write_permit::enable_for_test();
+    let stub = temp_stub_gh();
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(move |path, _| match path {
+        proto::WRITE_PERMIT_PATH => (
+            200,
+            serde_json::json!({"server_epoch":"e1","granted":false,"reason":"write_queued","retry_after_s":3600}),
+        ),
+        _ => (200, serde_json::json!({"server_epoch":"e1","known":false})),
+    });
+    crate::sweep_registry::test_support::write_config(
+        dir.path(),
+        &serde_json::json!({"fleetDispatch": {"enabled": true, "url": server.url()}}).to_string(),
+    );
+    let error =
+        post_comment(stub.path().join("gh"), Some(dir.path()), "o/r", 42, true, "the verdict")
+            .expect_err("nothing is posted while the captain says to wait");
+    assert!(Settled::is_deferral(&error), "{error}");
+    assert!(error.contains("write_queued") && error.contains("retry after 3600s"), "{error}");
+    assert!(!stub.path().join("gh.args").exists(), "no gh was spawned: no GitHub write");
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 1);
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH)[0]["class"], "verdict");
 }

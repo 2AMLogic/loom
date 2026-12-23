@@ -1962,25 +1962,37 @@ pub fn spawn_periodic_reconciliation_task(
         "claim_reconciliation: periodic pass enabled (interval={}s, #4348/#4431)",
         interval.as_secs()
     );
+    // First fire one interval from now: the startup pass already ran moments
+    // ago in `main.rs`, so re-running instantly is redundant.
+    let first = tokio::time::Instant::now() + interval;
+    spawn_periodic("claim_reconciliation", first, interval, move || {
+        // `is_startup = false`: this is the periodic tick, not the
+        // daemon-startup pass — the #6615 immediate no-evidence fast path must
+        // never fire here (see `run_reconciliation_pass`'s doc comment).
+        run_reconciliation_pass(&fallback_root, false);
+    })
+}
+
+/// Run `pass` on a blocking thread at `first` and then every `interval`, one
+/// at a time, for the life of the daemon. A panicking pass is logged under
+/// `name` and the loop continues. Shared by this module's periodic pass and
+/// the merge-group authorization pass
+/// ([`crate::forge_merge_queue::group_schedule`], #17666).
+pub(crate) fn spawn_periodic(
+    name: &'static str,
+    first: tokio::time::Instant,
+    interval: Duration,
+    pass: impl Fn() + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let pass = std::sync::Arc::new(pass);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+        let mut ticker = tokio::time::interval_at(first, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate first fire: the startup pass already ran
-        // moments ago in `main.rs`, so re-running instantly is redundant.
-        ticker.tick().await;
         loop {
             ticker.tick().await;
-            let root = fallback_root.clone();
-            // `is_startup = false`: this is the periodic tick, not the
-            // daemon-startup pass — the #6615 immediate no-evidence fast
-            // path must never fire here (see `run_reconciliation_pass`'s doc
-            // comment).
-            if let Err(e) =
-                tokio::task::spawn_blocking(move || run_reconciliation_pass(&root, false)).await
-            {
-                log::error!(
-                    "claim_reconciliation: periodic pass panicked ({e}); continuing to the next tick"
-                );
+            let pass = pass.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || pass()).await {
+                log::error!("{name}: periodic pass panicked ({e}); continuing to the next tick");
             }
         }
     })
@@ -2030,7 +2042,7 @@ mod unanchored_verdict;
 /// hardened by #14516) — a trusted human's `loom:changes-requested` label at
 /// an unmoved head pins the verdict to that head — a sibling file, so the
 /// I/O stays out of [`decide_verdict`].
-mod verdict_send_back;
+pub(crate) mod verdict_send_back;
 
 pub mod merge_sequence;
 /// The #8922 base-conflict pass for `loom:review-requested` PRs — a sibling

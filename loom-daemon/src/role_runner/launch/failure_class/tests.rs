@@ -467,3 +467,21 @@ fn only_the_allowlisted_classes_are_deterministic() {
     let recoverable = classify_exit(CLI_START, Some(TerminalClassification::Recoverable), 1);
     assert!(!is_deterministic(&recoverable), "{recoverable}");
 }
+
+/// #17686: the run span's class is the attempt's own ladder over the same
+/// section, and each half of the evidence stands in for a missing other.
+#[test]
+fn a_run_exit_reads_its_region_then_its_code() {
+    let expired = format!("{CLI_START}\n{}", terminal("TOKEN_EXPIRED", 1));
+    for (region, code, want) in [
+        (Some(expired.as_str()), Some(1), Some("credential-expired")),
+        (Some("# AUTH_PREFLIGHT_FAILED"), Some(1), Some("preflight-auth-failed")),
+        (Some(CLI_START), Some(1), Some("exit-1")),
+        (None, Some(2), Some("exit-2")),
+        (Some(expired.as_str()), None, Some("credential-expired")),
+        (Some(CLI_START), None, None),
+        (None, None, None),
+    ] {
+        assert_eq!(run_exit_class(region, code).as_deref(), want, "{region:?} / {code:?}");
+    }
+}

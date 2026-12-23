@@ -214,6 +214,7 @@ fn opts(timeout: u64) -> Opts {
     Opts {
         timeout: Duration::from_secs(timeout),
         required_only: false,
+        require_configured: false,
         settle_red: false,
         base: None,
         min_interval: DEFAULT_MIN_INTERVAL,
@@ -474,6 +475,35 @@ fn required_only_settles_on_required_checks_and_ignores_informational_red() {
     f.runs(SHA, &[run("Backend", "completed", Some("timed_out"))]);
     let red = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
     assert_eq!(red.sentinel(), format!("LOOM-CHECKS-RED {SHA} Backend"));
+}
+
+#[test]
+fn protected_ci_requires_a_report_from_every_configured_ci_context() {
+    let f = Forge::new();
+    let mut o = opts(0);
+    o.required_only = true;
+    o.require_configured = true;
+    let auth = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    f.runs(
+        SHA,
+        &[
+            run("CI", "completed", Some("success")),
+            run(auth, "completed", Some("failure")),
+        ],
+    );
+    for empty in [&[][..], &[auth][..]] {
+        f.required(empty);
+        assert!(matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Error(_)));
+    }
+    f.required(&["CI", "lint", auth]);
+    assert!(
+        matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Timeout { pending, .. } if pending == ["lint"])
+    );
+    f.required(&["CI", auth]);
+    assert_eq!(
+        go(&f, Selector::Pr(42), &o, &mut FakeClock::new()),
+        Outcome::Green { sha: SHA.into() }
+    );
 }
 
 #[test]
@@ -1247,6 +1277,136 @@ fn an_outstanding_run_keeps_the_wait_pending() {
 }
 
 // ---------------------------------------------------------------------------
+// #17354: a later skipped run must not hide an earlier failure
+// ---------------------------------------------------------------------------
+
+const SMOKE: &str = "PDK-gated harness smoke test";
+
+/// The sky130-ldo#982 records: a label-gated job failed on the run its label
+/// fired (48547433580); a later label write ran the workflow again and
+/// skipped the job (48547476435). The newer `skipped` row replaced the failed
+/// one, and the wait settled GREEN on a red head.
+#[test]
+fn a_later_skipped_run_never_hides_an_earlier_failure() {
+    let job_url = "https://github.com/o/r/actions/runs/48547433580/job/1";
+    for old in ["failure", "timed_out"] {
+        for o in [opts(0), settled(0)] {
+            let f = Forge::new();
+            f.runs(
+                SHA,
+                &[
+                    job(SMOKE, old, 1, 48547433580, 1),
+                    job(SMOKE, "skipped", 2, 48547476435, 2),
+                ],
+            );
+            serve_flows(
+                &f,
+                vec![
+                    flow(48547433580, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+                    flow(48547476435, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+                ],
+            );
+            let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+            assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} {SMOKE}"), "{old}");
+            // The detail names the failed job's own run, not its skipped sibling.
+            assert_eq!(got.detail(), vec![format!("{SMOKE}\t{job_url}\t48547433580")], "{old}");
+        }
+    }
+}
+
+/// Per ROW, not per run: the later run succeeded overall, but skipped the job
+/// that failed. Nothing re-reported that job, so its failure stands.
+#[test]
+fn a_skipped_job_in_a_successful_later_run_still_reads_red() {
+    for flip in [false, true] {
+        let f = Forge::new();
+        let (mut rows, mut flows) = (
+            vec![
+                job(SMOKE, "failure", 1, 100, 1000),
+                job("Lint", "success", 1, 100, 1001),
+                job(SMOKE, "skipped", 2, 101, 1010),
+                job("Lint", "success", 2, 101, 1011),
+            ],
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+            ],
+        );
+        if flip {
+            rows.reverse();
+            flows.reverse();
+        }
+        f.runs(SHA, &rows);
+        serve_flows(&f, flows);
+        let got = go(&f, Selector::Pr(42), &settled(0), &mut FakeClock::new());
+        let Outcome::Red { failed, .. } = got else {
+            panic!("expected RED, got {got:?}");
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].name.as_str(), failed[0].run_id.as_str()), (SMOKE, "100"));
+    }
+}
+
+/// The case #17354 left open, decided: a skipped run is not the re-run that
+/// settles a cancellation. The cancelled row stays and holds the wait —
+/// `TIMEOUT`, never GREEN and never RED — as for any unreplaced cancellation.
+#[test]
+fn a_later_skipped_run_does_not_settle_a_cancellation() {
+    for o in [opts(0), settled(0)] {
+        let f = Forge::new();
+        f.runs(
+            SHA,
+            &[
+                job(SMOKE, "cancelled", 1, 100, 1000),
+                job(SMOKE, "skipped", 2, 101, 1010),
+            ],
+        );
+        serve_flows(
+            &f,
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            ],
+        );
+        let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+        assert_eq!(
+            got,
+            Outcome::Timeout {
+                sha: SHA.into(),
+                pending: vec![SMOKE.into()]
+            }
+        );
+    }
+}
+
+/// #14571 still holds beside the new rule: once a later run actually reports
+/// the job green, the cancelled and the skipped rows both stand behind it.
+#[test]
+fn a_real_replacement_still_settles_green_after_a_skipped_run() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            job(SMOKE, "cancelled", 1, 100, 1000),
+            job(SMOKE, "skipped", 2, 101, 1010),
+            job(SMOKE, "failure", 3, 102, 1020),
+            job(SMOKE, "success", 4, 103, 1030),
+        ],
+    );
+    serve_flows(
+        &f,
+        vec![
+            flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+            flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            flow(102, 3, "2026-12-10T10:00:09Z", "completed", Some("failure")),
+            flow(103, 4, "2026-12-10T10:00:13Z", "completed", Some("success")),
+        ],
+    );
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got, Outcome::Green { sha: SHA.into() });
+}
+
+// ---------------------------------------------------------------------------
 // #13940: a startup-failed run owns no check runs — RED, not an absence
 // ---------------------------------------------------------------------------
 
@@ -1282,17 +1442,22 @@ fn startup_failed_run_with_no_check_runs_is_red_not_none() {
 }
 
 /// The vanished workflow fails the wait beside passing checks from other
-/// workflows: RED names the failed workflow, never GREEN.
+/// workflows: RED names the failed workflow, never GREEN. (The passing run is
+/// of ANOTHER workflow: a completed twin of the failed run's own group
+/// vouches for the commit instead, see
+/// `a_newer_jobless_startup_failure_does_not_pin_a_green_head_red`.)
 #[test]
 fn startup_failed_run_beside_passing_checks_is_red() {
     let f = Forge::new();
     let mut ok = run("build", "completed", Some("success"));
     ok["check_suite"] = json!({"id": 2});
     f.runs(SHA, &[ok]);
+    let mut other_workflow = wrun(300, 2, "completed", Some("success"));
+    other_workflow["workflow_id"] = json!(8);
     f.serve(
         &actions_runs_url(SHA),
         &json!({"total_count": 2, "workflow_runs": [
-            wrun(300, 2, "completed", Some("success")),
+            other_workflow,
             wrun(301, 9, "completed", Some("startup_failure"))]}),
     );
     let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
@@ -1357,6 +1522,174 @@ fn startup_failed_twin_superseded_by_a_newer_success_is_not_vanished() {
     );
     let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
     assert_eq!(o, Outcome::Green { sha: SHA.into() });
+}
+
+/// #17279: the failed twin is the NEWER run and started no job, and the run
+/// that produces the checks cannot out-order it by age — a re-run keeps
+/// `created_at`. Three heads, one verdict: the live run re-run after the
+/// failed twin was created; before it (the measured shape on
+/// klayout-tools#9368, where the fold pinned a green head RED for good); and
+/// the one-push twin, both created in the same second and the failed run
+/// newer by id. The twin that ran is the verdict.
+#[test]
+fn a_newer_jobless_startup_failure_does_not_pin_a_green_head_red() {
+    for (live_created, live_started) in [
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:20:00Z"),
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:10:05Z"),
+        ("2026-12-07T20:12:38Z", "2026-12-07T20:12:38Z"),
+    ] {
+        let f = Forge::new();
+        let mut ok = run("Daemon Checks", "completed", Some("success"));
+        ok["check_suite"] = json!({"id": 2});
+        f.runs(SHA, &[ok]);
+        let mut live = wrun(200, 2, "completed", Some("success"));
+        live["created_at"] = json!(live_created);
+        live["run_started_at"] = json!(live_started);
+        let mut dead = wrun(201, 9, "completed", Some("startup_failure"));
+        dead["created_at"] = json!("2026-12-07T20:12:38Z");
+        dead["run_started_at"] = json!("2026-12-07T20:12:38Z");
+        f.serve(
+            &actions_runs_url(SHA),
+            &json!({"total_count": 2, "workflow_runs": [live, dead]}),
+        );
+        let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(o, Outcome::Green { sha: SHA.into() }, "{live_started}");
+        assert_eq!(f.polls(), 1, "{live_started}");
+    }
+}
+
+/// #17279's waiver needs a decisive verdict row: run A concluded `success`
+/// but its only row is `skipped`, `neutral` or `cancelled`, and run B is a
+/// newer jobless `startup_failure`. No run of the workflow reported a
+/// decisive result about the commit, so the head is RED (as on `main`),
+/// never GREEN — the #17354 class reached through the age waiver.
+#[test]
+fn a_jobless_failure_beside_a_twin_with_no_verdict_row_is_red() {
+    for only in ["skipped", "neutral", "cancelled"] {
+        let f = Forge::new();
+        let mut job = run("Job", "completed", Some(only));
+        job["check_suite"] = json!({"id": 2});
+        f.runs(SHA, &[job]);
+        let mut a = wrun(200, 2, "completed", Some("success"));
+        a["created_at"] = json!("2026-12-07T19:00:00Z");
+        let mut b = wrun(201, 9, "completed", Some("startup_failure"));
+        b["created_at"] = json!("2026-12-07T20:00:00Z");
+        f.serve(&actions_runs_url(SHA), &json!({"total_count": 2, "workflow_runs": [a, b]}));
+        let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"), "{only}");
+    }
+}
+
+/// A newer jobless failure remains RED when its older twin failed overall,
+/// even though the visible job passed.
+#[test]
+fn a_failed_workflow_with_a_passing_job_cannot_clear_a_newer_jobless_failure() {
+    let f = Forge::new();
+    f.runs(SHA, &[job("Job", "success", 2, 200, 2000)]);
+    let mut twin = wrun(200, 2, "completed", Some("failure"));
+    twin["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut dead = wrun(201, 9, "completed", Some("startup_failure"));
+    dead["created_at"] = json!("2026-12-07T20:00:00Z");
+    serve_flows(&f, vec![twin, dead]);
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
+    assert_eq!(
+        got.detail(),
+        vec!["Daemon Checks\thttps://github.com/o/r/actions/runs/201\t201"]
+    );
+}
+
+/// A failure row can be dropped by the normal name-matching replacement
+/// rule. That row cannot then justify clearing a newer jobless failure.
+#[test]
+fn a_neutral_replacement_cannot_hide_a_jobless_failure_via_an_older_failed_job() {
+    for conclusion in ["failure", "success"] {
+        let f = Forge::new();
+        f.runs(
+            SHA,
+            &[
+                job("Job", "failure", 2, 200, 2000),
+                job("Job", "neutral", 3, 201, 2010),
+            ],
+        );
+        let mut twin = wrun(200, 2, "completed", Some(conclusion));
+        twin["created_at"] = json!("2026-12-07T19:00:00Z");
+        let mut neutral = wrun(201, 3, "completed", Some("success"));
+        neutral["created_at"] = json!("2026-12-07T19:30:00Z");
+        let mut dead = wrun(202, 9, "completed", Some("startup_failure"));
+        dead["created_at"] = json!("2026-12-07T20:00:00Z");
+        serve_flows(&f, vec![twin, neutral, dead]);
+        let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"), "{conclusion}");
+    }
+}
+
+/// Only an authoritative successful twin may waive the age rule. A later
+/// failed run with green job rows supersedes the earlier successful run;
+/// the jobless failure still needs to be reported.
+#[test]
+fn a_superseded_successful_workflow_cannot_clear_a_newer_jobless_failure() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            job("Job", "success", 2, 200, 2000),
+            job("Job", "success", 3, 201, 2010),
+        ],
+    );
+    let mut passed = wrun(200, 2, "completed", Some("success"));
+    passed["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut failed = wrun(201, 3, "completed", Some("failure"));
+    failed["created_at"] = json!("2026-12-07T19:30:00Z");
+    let mut dead = wrun(202, 9, "completed", Some("startup_failure"));
+    dead["created_at"] = json!("2026-12-07T20:00:00Z");
+    serve_flows(&f, vec![passed, failed, dead]);
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
+}
+
+/// The same shape with the twin's only row still queued: never GREEN — the
+/// wait holds on the unsettled row (PENDING), so a zero deadline ends
+/// `TIMEOUT` on it.
+#[test]
+fn a_jobless_failure_beside_a_twin_whose_row_is_queued_is_not_green() {
+    let f = Forge::new();
+    let mut job = run("Job", "queued", None);
+    job["check_suite"] = json!({"id": 2});
+    f.runs(SHA, &[job]);
+    let mut a = wrun(200, 2, "completed", Some("success"));
+    a["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut b = wrun(201, 9, "completed", Some("startup_failure"));
+    b["created_at"] = json!("2026-12-07T20:00:00Z");
+    f.serve(&actions_runs_url(SHA), &json!({"total_count": 2, "workflow_runs": [a, b]}));
+    let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_ne!(o, Outcome::Green { sha: SHA.into() });
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-TIMEOUT {SHA} Job"));
+}
+
+/// #17279's fail direction: when EVERY run of the group died at startup (a
+/// broken workflow file fails both one-push twins the same way), neither
+/// reported anything, so neither may supersede the other. The workflow's
+/// failure stays on the head beside an unrelated green workflow: RED, never
+/// GREEN.
+#[test]
+fn two_jobless_startup_failures_of_one_group_stay_red() {
+    let f = Forge::new();
+    let mut ok = run("build", "completed", Some("success"));
+    ok["check_suite"] = json!({"id": 77});
+    f.runs(SHA, &[ok]);
+    let mut other_workflow = wrun(300, 77, "completed", Some("success"));
+    other_workflow["workflow_id"] = json!(8);
+    let mut older = wrun(301, 11, "completed", Some("startup_failure"));
+    older["created_at"] = json!("2026-12-07T20:12:38Z");
+    let mut newer = wrun(302, 12, "completed", Some("startup_failure"));
+    newer["created_at"] = json!("2026-12-07T20:12:39Z");
+    f.serve(
+        &actions_runs_url(SHA),
+        &json!({"total_count": 3, "workflow_runs": [other_workflow, older, newer]}),
+    );
+    let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
 }
 
 /// A failed or unreadable workflow-runs read leaves the verdict as it was —

@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::script_helpers;
+use crate::tools_mode::Entry;
 
 use super::CurationCompleteArgs;
 #[path = "record_rework.rs"]
@@ -53,6 +54,11 @@ pub(crate) enum TelemetryCommand {
     TelemetryFixture(telemetry_fixture::FixtureArgs),
     /// Measure what lifecycle instrumentation costs on a representative run.
     TelemetryOverhead(telemetry_overhead::OverheadArgs),
+    /// Convert a stopped exporter's journal and loss ledger for an older daemon.
+    TelemetryQueueRollback {
+        /// Path to the offline queue JSONL file.
+        journal: PathBuf,
+    },
     /// Send a bounded JSONL fixture to an explicit OTLP Collector endpoint.
     TelemetryExport(telemetry_export::TelemetryExportArgs),
     /// Provision this host's SigNoz identity and prove a probe lands under
@@ -166,9 +172,6 @@ pub(crate) enum TelemetryCommand {
     /// matching size/mtime on a later run. Opt-in and operator-driven — never
     /// started automatically.
     ArchiveTranscripts(super::transcript_archive_cli::ArchiveTranscriptsArgs),
-
-    // Issue #8824 — help text lives on `CiTelemetryArgs` itself.
-    CiTelemetry(super::ci_telemetry_cli::CiTelemetryArgs),
 }
 
 impl TelemetryCommand {
@@ -180,10 +183,15 @@ impl TelemetryCommand {
     /// it exits with the process code `check-usage.sh` branches on.
     pub(crate) async fn run(self) -> Result<()> {
         match self {
-            TelemetryCommand::CurationComplete(args) => args.run(),
+            TelemetryCommand::CurationComplete(args) => args.run_gated(Entry::Daemon),
             TelemetryCommand::TelemetryLiveCanary(args) => args.run(),
             TelemetryCommand::TelemetryFixture(args) => args.run(),
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
+            TelemetryCommand::TelemetryQueueRollback { journal } => {
+                crate::observability::queue::prepare_rollback(&journal)?;
+                println!("Prepared {} for rollback", journal.display());
+                Ok(())
+            }
             TelemetryCommand::TelemetryExport(args) => args.run().await,
             TelemetryCommand::TelemetryJoin(args) => args.run().await,
             TelemetryCommand::TelemetryHoldTransitions(args) => args.run(),
@@ -206,7 +214,6 @@ impl TelemetryCommand {
             TelemetryCommand::CodexUsage(args) => args.run(),
             TelemetryCommand::PiUsage(args) => args.run(),
             TelemetryCommand::ArchiveTranscripts(args) => args.run(),
-            TelemetryCommand::CiTelemetry(args) => args.run(),
         }
     }
 }

@@ -61,20 +61,18 @@ pub enum Job {
     RoleRunner,
     EpicSupervisor,
     QuarantineReconciliation,
-    CiTelemetry,
     OutcomeJournal,
     Other,
 }
 
 impl Job {
     /// Every value, in label order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::WorkFinder,
         Self::ClaimReconciliation,
         Self::RoleRunner,
         Self::EpicSupervisor,
         Self::QuarantineReconciliation,
-        Self::CiTelemetry,
         Self::OutcomeJournal,
         Self::Other,
     ];
@@ -87,7 +85,6 @@ impl Job {
             Self::RoleRunner => "role_runner",
             Self::EpicSupervisor => "epic_supervisor",
             Self::QuarantineReconciliation => "quarantine_reconciliation",
-            Self::CiTelemetry => "ci_telemetry",
             Self::OutcomeJournal => "outcome_journal",
             Self::Other => "other",
         }
@@ -109,8 +106,6 @@ impl Job {
             Self::EpicSupervisor
         } else if prefixed("quarantine_reconciliation") || prefixed("quarantine_release") {
             Self::QuarantineReconciliation
-        } else if prefixed("ci_telemetry") {
-            Self::CiTelemetry
         } else if prefixed("sweep_outcome") || prefixed("outcome_journal") {
             Self::OutcomeJournal
         } else {

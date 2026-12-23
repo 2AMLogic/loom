@@ -166,7 +166,10 @@
 //! skip the dependent mutation and leave the pass unmarked for a retry —
 //! the discovery listing, the close targets, or a state that is neither
 //! `open` nor `closed` each defer the record wholesale rather than read
-//! "no answer" as "no targets".
+//! "no answer" as "no targets". The AC classifier is read the same way
+//! (#17154): one that could not run says nothing about the issue, so the
+//! issue is left as found — never reopened and held on a host fault — and
+//! a hold whose notice cannot be posted is not applied at all.
 
 use std::path::{Path, PathBuf};
 
@@ -553,12 +556,12 @@ pub trait Forge {
     fn trusted_evidence(&self, repo: &str, number: u64, with_body: bool) -> Vec<String>;
     /// `classify-ac-verification.sh` hermetically: exit code and stdout.
     /// `None` when the script could not run at all — the caller treats that
-    /// as rc 1 (fail closed).
+    /// like rc 1: no verdict, so the record is deferred, never held (#17154).
     fn classify_ac(&self, body: &str, evidence: &str, head: &str) -> Option<(i32, String)>;
     /// One `lib/forge-helpers.sh` writer; true on exit 0.
     fn helper(&self, func: &str, args: &[&str]) -> bool;
-    /// `gh issue close <n> --reason completed --comment <body>`; true on ok.
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool;
+    /// `gh issue close <n> --reason completed --comment <body>`.
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close;
     /// `gh issue edit <n> --add-label <label>`; true on ok.
     fn add_label(&self, repo: &str, issue: &str, label: &str) -> bool;
 }
@@ -585,7 +588,7 @@ impl<F: Forge> Host for AsHost<'_, F> {
             self.0.helper(func, args)
         }
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         self.0.close_issue(repo, issue, comment)
     }
     fn label_events(&self, repo: &str, issue: &str) -> Option<String> {
@@ -1210,8 +1213,10 @@ fn partial_reset_observed(
 /// (configured switch, current-head evidence marker), the negation-aware
 /// reopen, and the belt-and-suspenders close.
 ///
-/// Returns false when a target's state could not be read at all — the close
-/// it would have needed is left for a later tick rather than lost.
+/// Returns false when a fact this pass needed could not be established — a
+/// target's state unreadable, the classifier unable to run (#17154), or a
+/// hold whose notice did not post — so the close or hold it would have
+/// applied is left for a later tick rather than lost or applied blind.
 fn close_check(
     f: &impl Forge,
     rec: &MergeRecord,
@@ -1248,8 +1253,26 @@ fn close_check(
             let (rc, report) = f
                 .classify_ac(&issue_body_from_json(&issue_json), &evidence, &rec.head)
                 .unwrap_or((1, String::new()));
-            if matches!(rc, 12 | 13 | 1) {
-                hold_for_unverified_ac(f, rec, &n_s, &view, rc, &report, out);
+            // A classifier that could not run is a host fault, not evidence
+            // about the issue (#17154): no hold, no reopen, no close. The
+            // record stays incomplete and a later tick retries, bounded by
+            // the record TTL like any other unestablished fact.
+            if rc == 1 {
+                complete = false;
+                out.push(mk_rec(
+                    "WARNING",
+                    format!(
+                        "Issue #{n_s}: the acceptance-criteria classifier could not run for PR \
+                         #{pr_s}'s merge — leaving the issue as found and retrying on a later \
+                         pass (#17154)"
+                    ),
+                ));
+                continue;
+            }
+            if let Some(hold) = AcHold::from_rc(rc) {
+                if !hold_for_unverified_ac(f, rec, &n_s, &view, hold, &report, out) {
+                    complete = false;
+                }
                 continue;
             }
         }
@@ -1345,19 +1368,31 @@ fn close_check(
                             "Closed by PR #{pr_s} (merge observed by Loom post-merge bookkeeping, \
                              #14902)."
                         );
-                        if f.close_issue(&rec.repo, &n_s, &comment) {
-                            out.push(mk_rec(
+                        match f.close_issue(&rec.repo, &n_s, &comment) {
+                            bookkeeping::Close::Closed => out.push(mk_rec(
                                 "SUCCESS",
                                 format!("Issue #{n_s}: closed (linked to merged PR #{pr_s})"),
-                            ));
-                        } else {
-                            out.push(mk_rec(
+                            )),
+                            bookkeeping::Close::Failed => out.push(mk_rec(
                                 "WARNING",
                                 format!(
                                     "Could not close issue #{n_s} after observing PR #{pr_s}'s \
                                      merge"
                                 ),
-                            ));
+                            )),
+                            // #17578: nothing was sent; the next tick re-reads
+                            // the state (closed by then: INFO) and closes once.
+                            bookkeeping::Close::Deferred => {
+                                complete = false;
+                                out.push(mk_rec(
+                                    "WARNING",
+                                    format!(
+                                        "Issue #{n_s}: close after PR #{pr_s}'s merge deferred \
+                                         by the fleet write budget -- nothing was sent; a later \
+                                         tick retries it (#17578)"
+                                    ),
+                                ));
+                            }
                         }
                     }
                     Some(true) => out.push(mk_rec(
@@ -1394,39 +1429,78 @@ fn close_check(
     complete
 }
 
-/// The out-of-band AC hold (#6883): reopen if the merge already closed the
-/// issue, post the marker-idempotent notice, and add `loom:operator`. The
-/// notice goes through [`comment_once`], keyed on its `pr=`/`sha=` marker, so
-/// a hold for this PR and head already on the issue — an earlier pass's,
+/// The two classifier verdicts that hold an issue open (#6883) — and only
+/// those two. A classifier that could not run (rc 1) is a host fault, not a
+/// verdict: [`close_check`] defers the record on it, so no path reaches the
+/// hold with it (#17154).
+#[derive(Clone, Copy)]
+enum AcHold {
+    /// rc 12: out-of-band criteria, and no `loom:ac-verified` marker.
+    Unverified,
+    /// rc 13: a marker, but for a different tree than the merged head.
+    StaleMarker,
+}
+
+impl AcHold {
+    /// The hold a classifier exit code calls for; `None` for every other
+    /// code — the clear codes and the error code alike.
+    fn from_rc(rc: i32) -> Option<Self> {
+        match rc {
+            12 => Some(Self::Unverified),
+            13 => Some(Self::StaleMarker),
+            _ => None,
+        }
+    }
+
+    fn rc(self) -> i32 {
+        match self {
+            Self::Unverified => 12,
+            Self::StaleMarker => 13,
+        }
+    }
+
+    /// The reason sentence of the hold notice.
+    fn reason(self, rec: &MergeRecord) -> String {
+        match self {
+            Self::Unverified => {
+                format!("no `loom:ac-verified` marker was found on this issue or on PR #{}", rec.pr)
+            }
+            Self::StaleMarker => format!(
+                "a `loom:ac-verified` marker exists, but it names a different tree than the \
+                 merged head `{}`",
+                rec.head
+            ),
+        }
+    }
+}
+
+/// The out-of-band AC hold (#6883): post the marker-idempotent notice, reopen
+/// if the merge already closed the issue, then add `loom:operator`.
+///
+/// The notice comes first and gates the rest (#17154): a hold whose reason is
+/// not on the issue is a silent `loom:operator` hold that neither the
+/// operator nor any role can act on. When the notice cannot be posted,
+/// nothing is held — the issue stays as found and the caller leaves the close
+/// check unmarked, so a later tick retries.
+///
+/// The notice goes through [`comment_once`], keyed on its `pr=`/`sha=` marker,
+/// so a hold for this PR and head already on the issue — an earlier pass's,
 /// another host's, or Champion's pre-#14905 one, whose marker is
 /// byte-identical — is recognized and never re-posted (#16871). The reopen and
 /// the label are applied on every pass that reaches the hold; only the
 /// comment is skipped.
+///
+/// Returns false when the notice did not post and nothing was held.
 fn hold_for_unverified_ac(
     f: &impl Forge,
     rec: &MergeRecord,
     issue: &str,
     view: &IssueView,
-    rc: i32,
+    hold: AcHold,
     report: &str,
     out: &mut Vec<bookkeeping::Record>,
-) {
-    if view.state == "closed" && !f.helper("forge_gh_reopen_issue_rl_safe", &[&rec.repo, issue]) {
-        out.push(mk_rec(
-            "WARNING",
-            format!("Could not reopen issue #{issue} to hold it open for out-of-band verification"),
-        ));
-    }
-    let reason = match rc {
-        12 => format!("no `loom:ac-verified` marker was found on this issue or on PR #{}", rec.pr),
-        13 => format!(
-            "a `loom:ac-verified` marker exists, but it names a different tree than the merged \
-             head `{}`",
-            rec.head
-        ),
-        _ => "the acceptance-criteria classifier could not complete, so this gate fails closed"
-            .to_string(),
-    };
+) -> bool {
+    let reason = hold.reason(rec);
     let quoted = report
         .lines()
         .filter_map(|l| {
@@ -1453,7 +1527,17 @@ fn hold_for_unverified_ac(
     if !comment_once(f, &rec.repo, issue, &body) {
         out.push(mk_rec(
             "WARNING",
-            format!("Could not post the AC-hold notice on issue #{issue}"),
+            format!(
+                "Could not post the AC-hold notice on issue #{issue} — not holding it this pass; \
+                 a later pass retries"
+            ),
+        ));
+        return false;
+    }
+    if view.state == "closed" && !f.helper("forge_gh_reopen_issue_rl_safe", &[&rec.repo, issue]) {
+        out.push(mk_rec(
+            "WARNING",
+            format!("Could not reopen issue #{issue} to hold it open for out-of-band verification"),
         ));
     }
     if !f.add_label(&rec.repo, issue, "loom:operator") {
@@ -1463,10 +1547,12 @@ fn hold_for_unverified_ac(
         "SUCCESS",
         format!(
             "Issue #{issue}: held open — unverified out-of-band acceptance criterion (PR #{}, \
-             classifier rc {rc})",
-            rec.pr
+             classifier rc {})",
+            rec.pr,
+            hold.rc()
         ),
     ));
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,7 +1860,7 @@ impl Forge for GhForge<'_> {
         self.bookkeeping.helper(func, args)
     }
 
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         self.bookkeeping.close_issue(repo, issue, comment)
     }
 

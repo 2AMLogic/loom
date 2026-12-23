@@ -110,7 +110,7 @@ pub(crate) mod surfaces;
 
 use super::file_ops::force_merge_dir_with_report_filtered;
 use super::repo_owned::OwnershipBoundary;
-use super::scaffolding::load_internal_skip_list;
+use super::scaffolding::{load_internal_skip_list, AGENTS_HOOKS_JSON_REL};
 use super::{install_payload_files, is_transient_artifact, InitReport, LOOM_TREE_SCAFFOLDED_FILES};
 use crate::install_compat::{
     classify, Compat, DaemonCompat, InstallMeta, Version, INSTALL_METADATA_PATH, REQUIRES_DAEMON,
@@ -598,20 +598,29 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
     // see in the workspace itself. Symlinks are never copied (a dogfood
     // symlink would make the installer write through it, out of staging) and
     // their paths are left out of the diff.
-    let mut skipped: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
     // Roots behind a symlinked directory (#11426): one that resolves inside
     // the repo is staged at its logical path (where the installer writes it)
     // but read from, diffed against and written to its real path; one that
     // cannot be reached is skipped and reported.
     let mut aliases: Vec<(String, String)> = Vec::new();
-    let mut unreachable: Vec<surfaces::Skipped> = Vec::new();
+    let mut skipped_surfaces = Vec::new();
     let mut held: Vec<String> = Vec::new();
     for rel in roots
         .iter()
         .map(String::as_str)
         .chain([INSTALL_METADATA_PATH, RESYNC_IGNORE_PATH])
     {
-        let real = match linked_roots::locate(dest, rel) {
+        let location = linked_roots::locate(dest, rel);
+        // Antigravity hook bundles can be local to the checkout. Exclude the
+        // entire root before seeding so a skipped copy cannot become a removal.
+        if rel == AGENTS_HOOKS_JSON_REL
+            && (!matches!(location, linked_roots::RootPath::Direct) || workspace_ignores(dest, rel))
+        {
+            excluded.push(rel.to_string());
+            continue;
+        }
+        let real = match location {
             linked_roots::RootPath::Direct => rel.to_string(),
             linked_roots::RootPath::InRepo(real)
                 if !roots.iter().any(|other| {
@@ -625,26 +634,37 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             }
             linked_roots::RootPath::InRepo(real) => {
                 let why = format!("resolves onto another resync root ({real})");
-                note_unreachable(rel, &why, &mut skipped, &mut held, &mut unreachable);
+                note_unreachable(rel, &why, &mut excluded, &mut held, &mut skipped_surfaces);
                 continue;
             }
             linked_roots::RootPath::Unreachable { link, why } => {
                 let why = format!("{link} is {why}");
-                note_unreachable(rel, &why, &mut skipped, &mut held, &mut unreachable);
+                note_unreachable(rel, &why, &mut excluded, &mut held, &mut skipped_surfaces);
                 continue;
             }
         };
-        seed(&dest.join(&real), &stage.join(rel), rel, &mut skipped)
-            .with_context(|| format!("stage {rel}"))?;
+        match seed(&dest.join(&real), &stage.join(rel), rel, &mut excluded) {
+            Err(e)
+                if rel == AGENTS_HOOKS_JSON_REL && e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                excluded.push(rel.to_string());
+                skipped_surfaces.push(surfaces::Skipped::unusable(rel, &e.to_string()));
+            }
+            result => result.with_context(|| format!("stage {rel}"))?,
+        }
     }
 
     let mut shipped =
         install_into(payload.defaults(), stage).map_err(|e| anyhow!("stage the payload: {e}"))?;
-    let mut skipped_surfaces = Vec::new();
-    surfaces::stage_extras(payload.defaults(), stage, dest, &mut shipped, &mut skipped_surfaces)
-        .map_err(|e| anyhow!("stage the extra surfaces: {e}"))?;
-
-    skipped_surfaces.extend(unreachable);
+    surfaces::stage_extras(
+        payload.defaults(),
+        stage,
+        dest,
+        &excluded,
+        &mut shipped,
+        &mut skipped_surfaces,
+    )
+    .map_err(|e| anyhow!("stage the extra surfaces: {e}"))?;
 
     let ownership = OwnershipBoundary::load(dest);
     // A surface the repo pinned in `.loom/resync-ignore` is its own to keep,
@@ -673,6 +693,9 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
     let mut staged = BTreeMap::new();
     let mut installed = BTreeMap::new();
     for rel in &roots {
+        if excluded.contains(rel) {
+            continue;
+        }
         let real = diff
             .aliases
             .iter()
@@ -683,7 +706,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
     }
     let paths: BTreeSet<&String> = staged.keys().chain(installed.keys()).collect();
     for path in paths {
-        if diff_excludes(path, &skipped, &ownership) {
+        if diff_excludes(path, &excluded, &ownership) {
             continue;
         }
         match (staged.get(path), installed.get(path)) {
@@ -698,7 +721,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             _ => {}
         }
     }
-    diff.stale = stale_manifest_entries(dest, &roots, &staged, &installed, &skipped, &ownership);
+    diff.stale = stale_manifest_entries(dest, &roots, &staged, &installed, &excluded, &ownership);
     relocate_aliases(&mut diff)?;
     Ok(diff)
 }
@@ -1027,6 +1050,21 @@ fn seed(src: &Path, dst: &Path, rel: &str, skipped: &mut Vec<String>) -> io::Res
     Ok(())
 }
 
+/// Match the shell's `git check-ignore -q`. Only a confirmed ignore match
+/// excludes the path. Fleet classification also materializes Git archive trees
+/// without an index, then filters the diff against the registered checkout.
+fn workspace_ignores(workspace: &Path, rel: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["check-ignore", "-q", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Regular files under `root` (a file or a directory), keyed by repo-relative
 /// path. Symlinks are not followed and not listed.
 fn collect_files(root: &Path, rel: &str, out: &mut BTreeMap<String, PathBuf>) -> io::Result<()> {
@@ -1047,8 +1085,8 @@ fn collect_files(root: &Path, rel: &str, out: &mut BTreeMap<String, PathBuf>) ->
     Ok(())
 }
 
-/// Left out of the diff: under a symlink the workspace keeps, or pinned in
-/// `.loom/resync-ignore` (never overwritten, never removed).
+/// Leave out paths under an excluded root or symlink and paths the workspace
+/// pinned in `.loom/resync-ignore`.
 fn diff_excludes(path: &str, skipped: &[String], ownership: &OwnershipBoundary) -> bool {
     skipped.iter().any(|s| {
         path == s

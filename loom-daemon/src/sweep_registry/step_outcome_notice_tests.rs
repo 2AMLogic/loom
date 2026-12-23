@@ -243,6 +243,9 @@ fn with_attempt(
         launch_rejected: false,
         memory_ceiling: None,
         runtime: None,
+        pr_recovery: None,
+        hold_observation: None,
+        rate_limit: None,
     });
     run
 }

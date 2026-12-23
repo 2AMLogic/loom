@@ -351,6 +351,74 @@ fn the_per_repo_fleet_tier_beats_the_committed_config_and_loses_to_local() {
     assert_eq!(Layer::FleetRepo.as_str(), "fleet-repo");
 }
 
+/// #17558: the burst overlay is a layer above the per-repo fleet tier and
+/// below the host-local one, and its rows are per-attempt like any tier's: a
+/// partial row replaces only the attempts it names, so a host-local override
+/// of one attempt stands while another is left to the burst.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_burst_layer_sits_between_the_fleet_tier_and_the_host_local_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |rel: &str, v: &Value| {
+        let p = dir.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, v.to_string()).unwrap();
+    };
+    write(
+        FLEET_REPO_CONFIG_REL,
+        &json!({"runtimes": {"excludeProviders": ["opencode"],
+            "roleDraw": {"judge": {"1": {"claude/opus": 100}, "2": {"claude/fable": 100}}}}}),
+    );
+    write(
+        LOCAL_CONFIG_REL,
+        &json!({"runtimes": {"roleDraw": {"judge": {"2": {"codex": 100}}}}}),
+    );
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
+    let overlay = |v: Value| crate::fleet_burst::overlay::BurstState {
+        interval: "20261221T090000Z-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::hours(1),
+        overlay: v,
+    };
+
+    let baseline = DrawConfig::load(dir.path());
+    assert_eq!(baseline.table_for("judge", 1).unwrap().layer, Layer::FleetRepo);
+    assert_eq!(baseline.table_for("judge", 2).unwrap().layer, Layer::Local);
+    assert_eq!(Layer::Burst.as_str(), "fleet-burst");
+
+    // Attempt 1 only: the burst replaces it and leaves attempt 2 to the tiers.
+    assert!(crate::fleet_burst::overlay::apply(
+        dir.path(),
+        Some(overlay(json!({
+            "runtimes": {"roleDraw": {"judge": {"1": {"claude/sonnet": 100, "codex": 100}}}}
+        })))
+    ));
+    let cfg = DrawConfig::load(dir.path());
+    let a1 = cfg.effective_for("judge", 1, &[]).unwrap();
+    assert_eq!(a1.layer, Layer::Burst);
+    assert_eq!(
+        a1.active
+            .iter()
+            .map(|(c, w)| (c.key.as_str(), *w))
+            .collect::<Vec<_>>(),
+        vec![("claude/sonnet", 100), ("codex", 100)]
+    );
+    assert_eq!(
+        cfg.table_for("judge", 2).unwrap().layer,
+        Layer::Local,
+        "the host's own override stands"
+    );
+    assert_eq!(cfg.exclude_layer, Some(Layer::FleetRepo), "unnamed settings are inherited");
+
+    // A burst cannot clear the fleet's provider exclusions. An invalid answer
+    // rejects the complete burst, including its otherwise valid draw row.
+    assert!(crate::fleet_burst::overlay::apply(
+        dir.path(),
+        Some(overlay(json!({"runtimes": {"roleDraw": {"judge": {"1": {"codex": 100}}},
+            "excludeProviders": []}})))
+    ));
+    assert_eq!(DrawConfig::load(dir.path()), baseline);
+}
+
 #[test]
 fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
     // #11782: `excludeProviders: ["codex"]` empties the attempt-1 table; a skip
@@ -362,7 +430,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
             {"attempt": 2, "draw": {"claude": 100}},
         ]}}}),
     )]);
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.attempt, 2);
     assert_eq!(table.active[0].0.key, "claude");
     let drawn = plan("judge", 1, &table, 1, None);
@@ -379,7 +447,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
             {"attempt": 2, "draw": {"codex": 5, "claude": 0}},
         ]}}}),
     )]);
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.attempt, 1);
     assert!(table.active.is_empty());
 }
@@ -388,7 +456,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
 fn overflowing_weights_saturate_and_are_not_reported_empty() {
     let config = judge_config(&json!([{"attempt": 1, "draw":
         {"claude": u64::MAX, "codex": 1}}]));
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.total(), u64::MAX);
     let drawn = plan("judge", 1, &table, 9, None);
     assert!(!drawn.record.diagnostic_suffix().contains("EMPTY"));

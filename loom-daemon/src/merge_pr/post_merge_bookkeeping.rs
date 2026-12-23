@@ -144,12 +144,25 @@ impl Need {
 pub enum Outcome {
     Need(Need),
     Done(Vec<Record>),
-    /// A fact the pass could not establish made it do nothing (#15145):
-    /// today only the observation-driven branch close's reopen timeline
-    /// being unreadable. The synchronous shell protocol never produces it
-    /// (its caller sets no `merged_at`, so the gate never runs) — the
-    /// observation caller leaves the pass unmarked and retries later.
+    /// The pass did nothing it must not skip, and a later run should try
+    /// again: the observation-driven branch close's reopen timeline was
+    /// unreadable (#15145), or the close itself was deferred by the
+    /// captain's write budget (#17578 — nothing was sent). The observation
+    /// caller leaves the pass unmarked and retries it on a later tick.
     Defer(Vec<Record>),
+}
+
+/// What [`Host::close_issue`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Close {
+    /// `gh` exited 0: the issue is closed and the comment posted.
+    Closed,
+    /// `gh` ran and failed, or may have reached GitHub: not retried, so a
+    /// comment that did post is never posted twice.
+    Failed,
+    /// Not run (#17578): the captain's write budget said to wait, so no
+    /// request was sent — neither the comment nor the close. Retryable.
+    Deferred,
 }
 
 /// Everything the pass does to the outside world.
@@ -165,7 +178,7 @@ pub trait Host {
     /// Run one `lib/forge-helpers.sh` function; true on exit 0.
     fn helper(&self, func: &str, args: &[&str]) -> bool;
     /// `gh issue close <n> --repo <nwo> --reason completed --comment <body>`.
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool;
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> Close;
     /// The issue's timeline JSON (`repos/<nwo>/issues/<n>/timeline`, label
     /// and reopen events); `None` when unreadable. Consulted only by the
     /// observation-driven branch close (its caller sets `Inputs::merged_at`)
@@ -405,20 +418,31 @@ fn branch_close_pass(inputs: &Inputs, facts: &Facts, host: &dyn Host) -> Outcome
     let comment = format!(
         "Closing: PR #{pr} merged from `{branch}` without a closing keyword or a `Part of #{issue}` partial-increment reference, so this issue's work is delivered (#12615). If more work remains, reopen it and have the follow-up PR declare `Part of #{issue}`."
     );
-    let rec_ = if host.close_issue(repo, issue, &comment) {
-        rec(
+    let rec_ = match host.close_issue(repo, issue, &comment) {
+        Close::Closed => rec(
             "SUCCESS",
             format!(
                 "Issue #{issue}: closed (merged from {branch} with no closing keyword, #12615)"
             ),
-        )
-    } else {
-        rec(
+        ),
+        Close::Failed => rec(
             "WARNING",
             format!(
                 "Could not close issue #{issue} after merging {branch} -- may need manual: gh issue close {issue} --repo {repo}"
             ),
-        )
+        ),
+        // #17578: nothing was sent. Left unmarked, a later pass re-reads the
+        // issue's state (closed by then: done) and closes it once.
+        Close::Deferred => {
+            return Outcome::Defer(vec![rec(
+                "WARNING",
+                format!(
+                    "Issue #{issue}: close after merging {branch} deferred by the fleet write \
+                     budget -- nothing was sent; a later pass retries it, or close it manually: \
+                     gh issue close {issue} --repo {repo} (#17578)"
+                ),
+            )]);
+        }
     };
     done(vec![rec_])
 }
@@ -652,8 +676,8 @@ impl Host for SystemHost {
             .is_ok_and(|s| s.success())
     }
 
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
-        gh_call::output(self.gh_inv(
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> Close {
+        let result = gh_call::output(self.gh_inv(
             self.ops.issue_close,
             AccessIntent::Write,
             repo,
@@ -668,8 +692,15 @@ impl Host for SystemHost {
                 "--comment",
                 comment,
             ],
-        ))
-        .is_ok_and(|o| o.status.success())
+        ));
+        match result {
+            Ok(o) if o.status.success() => Close::Closed,
+            // The facade's `Unavailable::WriteDeferred`: no request was sent.
+            Err(e) if crate::fleet_dispatch::write_permit::Settled::is_deferral(&e.to_string()) => {
+                Close::Deferred
+            }
+            _ => Close::Failed,
+        }
     }
 
     fn timestamp(&self) -> String {

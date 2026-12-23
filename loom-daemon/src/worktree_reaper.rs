@@ -966,6 +966,7 @@ fn publish_reap(repo_root: &Path, report: &ReapReport, class: &str) {
                 .iter()
                 .map(|(_, record)| record.ref_name.as_str())
                 .collect(),
+            incomplete: false,
         },
     );
 }
@@ -985,6 +986,7 @@ fn publish_reclaim(repo_root: &Path, report: &ReclaimReport, class: &str) {
             bytes: report.bytes_freed(),
             backed_up: 0,
             backup_refs: Vec::new(),
+            incomplete: false,
         },
     );
 }
@@ -1146,6 +1148,8 @@ pub fn spawn_multi_worktree_reaper_task(
                 &fallback_root,
             );
 
+            // Registered roots share the same machine-level Codex history.
+            let mut codex_sessions_reported = false;
             for root in roots.clone() {
                 // Orphaned *process* trees first (#5110): a runaway driver
                 // inside an issue worktree pins the worktree's "active
@@ -1163,6 +1167,12 @@ pub fn spawn_multi_worktree_reaper_task(
                 // traffic, and one loop per registered root is simpler to
                 // reason about than three.
                 crate::primary_checkout_reaper::reap_primary_checkout_for(&root).await;
+
+                crate::codex_session_reaper::reap_codex_sessions_for(
+                    &root,
+                    &mut codex_sessions_reported,
+                )
+                .await;
 
                 let config = read_worktree_reaper_config(&root);
                 if !resolve_enabled(&config) {

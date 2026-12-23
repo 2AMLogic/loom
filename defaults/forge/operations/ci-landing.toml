@@ -135,7 +135,7 @@ retry = "backoff-safe"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::ci-landing::ci-workflow-runs-for-sha"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "daemon-landing"
 risk = "high"
 high_risk_cases = ["queued-hidden-ci"]
 github = { commands = [
@@ -152,12 +152,6 @@ unknowns = [
   "Gitea Actions documents behavioral differences from GitHub Actions; the run list is the ONLY way to see a queued workflow, so its completeness is a landing-safety property",
   "whether a required run must execute on Gitea Actions or an explicitly integrated external runner reporting back to the primary forge",
 ]
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/api.rs"
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/suites.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/gh_state_probe.rs"
@@ -289,7 +283,7 @@ summary = "Server-side update of a PR branch from its base."
 profile = "required-ci-landing"
 disposition = "optional"
 class = "write"
-inputs = ["owner", "repo", "number", "expected_head_sha"]
+inputs = ["owner", "repo", "number", "head_repo", "expected_head_sha"]
 outputs = ["message", "url"]
 required_fields = []
 actor = "daemon"
@@ -323,6 +317,11 @@ unknowns = [
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/lib/forge-helpers.sh"
+symbol = "forge_update_branch_pinned"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/strict_base.rs"
+symbol = "recover"
 
 [[operation]]
 id = "branch.delete-after-merge"

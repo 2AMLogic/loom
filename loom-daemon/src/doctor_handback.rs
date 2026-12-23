@@ -141,6 +141,10 @@ pub fn decide(read: Option<&Snapshot>, expected_head: &str) -> Plan {
 pub trait Forge {
     /// A fresh (uncached) read of the PR's labels and head.
     fn read(&mut self) -> Option<Snapshot>;
+    /// Bind a granted pass to the verified head before queuing its review.
+    fn record_grant_head(&mut self, _head: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Try the exact held-approval route where the ordinary decision sees an
     /// advanced verdict label. Other shapes retain the ordinary handback.
     fn held_approval(&mut self, _expected_head: &str) -> Option<Outcome> {
@@ -176,9 +180,11 @@ pub trait Forge {
     /// re-read after the write confirmed it, or — when nothing was written —
     /// the pre-read did. Not reported for a same-SHA hand-back (#13936): no
     /// commit was pushed, so there is no repaired head to name, nor for any
-    /// outcome that stood down. The value is the forge's spelling, never the
-    /// caller's `--expected-head-sha`, so it string-equals the `--sha` a
-    /// verdict journals.
+    /// outcome that stood down. A hand-back that then fails its verification
+    /// has still reported it: the head is a fact about the push, not about
+    /// whether the labels held (#17555). The value is the forge's spelling,
+    /// never the caller's `--expected-head-sha`, so it string-equals the
+    /// `--sha` a verdict journals.
     fn pushed_head(&mut self, _head: &str) {}
 }
 
@@ -298,19 +304,6 @@ impl Outcome {
             Self::Failed(why) => (format!("{SENTINEL} FAILED {why}"), EXIT_FAILED),
         }
     }
-
-    /// Whether the run confirmed the PR is at the pushed head on its way
-    /// here (#16102): the four outcomes reached only past that check, so the
-    /// one case a journal entry names a head. A `Failed` that passed the
-    /// re-read and then found the write did not hold is still not one: the
-    /// PR is not on review at that head by this hand-back's account.
-    #[must_use]
-    pub fn at_pushed_head(&self) -> bool {
-        matches!(
-            self,
-            Self::HandedBack | Self::HeldReview | Self::AlreadyAdvanced(_) | Self::Raced(_)
-        )
-    }
 }
 
 /// The lock-wait expiry outcome (#14165): a *named* reason — lock held, plus
@@ -369,7 +362,13 @@ fn release_claim(forge: &mut impl Forge) -> Result<(), String> {
 /// Read, decide, write add-first, re-read and verify.
 pub fn run(forge: &mut impl Forge, expected_head: &str) -> Outcome {
     let pre = forge.read();
-    match decide(pre.as_ref(), expected_head) {
+    let plan = decide(pre.as_ref(), expected_head);
+    if matches!(plan, Plan::HandBack | Plan::AlreadyAdvanced(_)) {
+        if let Err(why) = forge.record_grant_head(expected_head) {
+            return Outcome::Failed(why);
+        }
+    }
+    match plan {
         Plan::Unreadable => {
             Outcome::Failed("the PR's labels or head could not be read; wrote nothing".into())
         }
@@ -573,7 +572,8 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
         return stand_down_head_moved(forge, &post, changes_removed, ci_failure_removed);
     }
     // The re-read confirmed the PR is at the pushed SHA (#16102); whether the
-    // write then held is the outcome's to say. A same-SHA hand-back pushed
+    // write then held is the outcome's to say, and a `Failed` below keeps
+    // this head for the step's record (#17555). A same-SHA hand-back pushed
     // nothing, so it names no repaired head.
     if !same_sha_verdict {
         forge.pushed_head(&post.head_sha);

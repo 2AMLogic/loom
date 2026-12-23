@@ -1488,9 +1488,13 @@ impl SweepRegistry {
         // (`resolve_lease_order_with`), never taken as an answer; a peer's
         // earlier lease the read misses is the confirmation re-reads' job, and
         // the writer would read a peer's write no fresher.
+        let query = crate::forge_check_claim::lease_comments_query_suffix(
+            Utc::now(),
+            crate::claim_reconciliation::resolve_lease_ttl_minutes(),
+        );
         let mut cmd = self.gh_inv("guard.lease_comments", AccessIntent::Read, &gh);
         cmd = cmd.arg("api")
-            .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments"))
+            .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments{query}"))
             .arg("--paginate")
             .arg("--jq")
             .arg(format!(
@@ -2669,12 +2673,14 @@ exit 0
         let cwds: Vec<_> = recorded.lines().filter(|l| !l.is_empty()).collect();
         assert_eq!(
             cwds.len(),
-            5,
+            6,
             "expected the flip (1 call) + restore (#11480's one issue-signals read for the \
              shared veto and #9463's closed state — the fake `gh` prints nothing, so it fails \
              open, and #11852's open-PR probe is skipped for an unverified state — Issue \
              #4653's `is_pr` `resolve_owner_repo` lookup, which bails, Issue #10955's \
-             label-history read, then the edit — 4 calls) to invoke gh 5 times; got cwds: \
+             label-history read, then Issue #17222's split-state probe — its own \
+             `resolve_owner_repo` lookup, which bails the same way, a failed resolve never \
+             being cached — then the edit — 5 calls) to invoke gh 6 times; got cwds: \
              {cwds:?}"
         );
         for cwd in &cwds {

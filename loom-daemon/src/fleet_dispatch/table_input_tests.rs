@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::fleet_dispatch::proto::RefusalReason;
-use crate::step_dispatch::input_fingerprint::{labels_field, trusted_field};
+use crate::step_dispatch::input_fingerprint::{
+    checks_field, labels_field, reviews_field, trusted_field, trusted_from_comments,
+    trusted_from_reviews, trusted_inputs, CiSeen, Comparison,
+};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -28,6 +31,7 @@ fn hb(host: &str) -> HeartbeatRequest {
         free_slots: 8,
         roles_ok: ROLES.iter().map(|r| (*r).to_string()).collect(),
         codex_holds: None,
+        codex_releases: None,
     }
 }
 
@@ -46,7 +50,15 @@ fn fp() -> InputFingerprint {
         base: Some("base-1".into()),
         labels: Some(labels_field(["loom:pr"])),
         checks: Some("p0:aaaa".into()),
-        trusted: Some(trusted_field([("c1", "LGTM")])),
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM")]),
+            &reviews_field([("r9", "APPROVED")]),
+            Some("auth"),
+        )),
+        ci: CiSeen::default(),
+        released_hold: false,
+        hold_observation: None,
+        sequenced: false,
     }
 }
 
@@ -255,7 +267,11 @@ fn a_changed_input_grants_at_once_even_inside_the_hold_and_resets_the_streak() {
         (
             "a same-head new trusted review",
             InputFingerprint {
-                trusted: Some(trusted_field([("c1", "LGTM"), ("r5", "Approved")])),
+                trusted: Some(trusted_inputs(
+                    &trusted_field([("c1", "LGTM")]),
+                    &reviews_field([("r9", "APPROVED"), ("r5", "APPROVED")]),
+                    Some("auth"),
+                )),
                 ..fp()
             },
         ),
@@ -350,6 +366,31 @@ fn a_ci_wait_hold_rearms_flat_on_unchanged_inputs_so_green_ci_is_seen_within_it(
     assert!(stored(&t, 9, "judge").is_none());
 }
 
+#[test]
+fn a_missing_required_context_retries_at_expiry_even_if_the_rollup_stays_green() {
+    let mut t = table(100);
+    let kind = "champion_merge";
+    let green = inputs(
+        kind,
+        InputFingerprint {
+            checks: Some(crate::step_dispatch::input_fingerprint::checks_field(
+                "success", false, None,
+            )),
+            ..fp()
+        },
+    );
+    let release = crate::fleet_dispatch::worker::release_inputs(
+        Some(&green),
+        CI_WAIT_OUTCOME,
+        Some("requeued"),
+        Some("merge_rc5"),
+    );
+    run(&mut t, 100, A, 9, kind, CI_WAIT_OUTCOME, release);
+    assert_eq!(refused_as(&claim(&mut t, 101, B, 9, kind, Some(&green))).0, RefusalReason::Held);
+    t.heartbeat(at(400), B, &hb(B));
+    granted(&claim(&mut t, 400, B, 9, kind, Some(&green)));
+}
+
 /// A wait that ends on time, not on an input (2am#6467: a head whose CI never
 /// starts keeps the same summary forever, and the Judge only re-triggers or
 /// parks it past two hours): the same host's claims on unchanged inputs are
@@ -439,10 +480,12 @@ fn a_missing_or_incomplete_fingerprint_keeps_the_time_only_hold() {
 }
 
 #[test]
-fn another_kind_on_the_same_role_is_not_compared() {
+fn the_champion_merge_claim_requires_evidence_of_a_label_transition() {
     let mut t = table(100);
-    // A hold re-evaluation's no-progress run says nothing about an ordinary
-    // merge of the same PR: both run as `champion_merge`.
+    let held = InputFingerprint {
+        labels: Some(labels_field(["loom:pr", "loom:blocked"])),
+        ..fp()
+    };
     run(
         &mut t,
         100,
@@ -450,12 +493,33 @@ fn another_kind_on_the_same_role_is_not_compared() {
         9,
         "champion_merge",
         "noop",
-        Some(inputs("champion_hold_reevaluate", fp())),
+        Some(inputs("champion_hold_reevaluate", held.clone())),
     );
-    let merge = inputs("champion_merge", fp());
-    let (reason, _) = refused_as(&claim(&mut t, 200, B, 9, "champion_merge", Some(&merge)));
-    assert_eq!(reason, RefusalReason::Held, "time-only inside the hold");
-    granted(&claim(&mut t, 100 + RUNGS[0], B, 9, "champion_merge", Some(&merge)));
+    for unknown in [
+        inputs("champion_merge", held),
+        inputs("champion_merge", fp()),
+        inputs("champion_merge", InputFingerprint { head: None, ..fp() }),
+        inputs("doctor", fp()),
+    ] {
+        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, "champion_merge", Some(&unknown)));
+        assert_eq!(reason, RefusalReason::Held);
+    }
+    // Another crew claims the approved PR as an ordinary merge five minutes later.
+    granted(&claim(
+        &mut t,
+        400,
+        B,
+        9,
+        "champion_merge",
+        Some(&inputs(
+            "champion_merge",
+            InputFingerprint {
+                released_hold: true,
+                ..fp()
+            },
+        )),
+    ));
+    assert!(stored(&t, 9, "champion_merge").is_none());
 }
 
 #[test]
@@ -473,6 +537,169 @@ fn a_release_without_inputs_makes_the_hold_time_only_again() {
         "judge",
         Some(&inputs("judge", fp())),
     ));
+}
+
+#[test]
+fn a_verified_champion_release_only_ends_a_champion_hold() {
+    let step = "champion_merge";
+    for (kind, complete) in [(step, true), ("champion_hold_reevaluate", false)] {
+        let initial = inputs(kind, fp());
+        let released = inputs(
+            kind,
+            InputFingerprint {
+                head: initial.fingerprint.head.clone(),
+                released_hold: true,
+                hold_observation: Some(crate::step_dispatch::reeval_ladder::HoldObservation {
+                    release: 1,
+                    reviews: Some(2),
+                    inputs: None,
+                    thread: None,
+                }),
+                ..if complete {
+                    fp()
+                } else {
+                    InputFingerprint::default()
+                }
+            },
+        );
+        for outcome in [
+            CHAMPION_HELD,
+            "champion_first_hold",
+            "failed",
+            FAST_FAIL_OUTCOME,
+            "noop",
+            CI_WAIT_OUTCOME,
+        ] {
+            let mut t = table(100);
+            run(&mut t, 100, A, 9, step, outcome, None);
+            for unverified in [
+                initial.clone(),
+                inputs("doctor", released.fingerprint.clone()),
+                inputs(
+                    kind,
+                    InputFingerprint {
+                        head: None,
+                        ..released.fingerprint.clone()
+                    },
+                ),
+            ] {
+                let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&unverified)));
+                assert_eq!(reason, RefusalReason::Held);
+            }
+            let decision = claim(&mut t, 200, B, 9, step, Some(&released));
+            if matches!(outcome, CHAMPION_HELD | "champion_first_hold") {
+                granted(&decision);
+                assert!(stored(&t, 9, step).is_none());
+            } else {
+                assert_eq!(refused_as(&decision).0, RefusalReason::Held);
+            }
+        }
+    }
+}
+
+/// #17697: the run a release bought ended `held`, so the captain stored the
+/// release it evaluated, by head and thread. The operator releases again at
+/// the same head. A new thread lifts the hold before its time; the same
+/// thread is the release that run already evaluated and keeps the timer, and
+/// so is a thread not read (a claim that carries the release alone, from an
+/// older worker or a draw that could not read comments).
+#[test]
+fn a_second_release_at_the_same_head_is_told_apart_by_its_thread() {
+    use crate::step_dispatch::reeval_ladder::HoldObservation;
+    let step = "champion_merge";
+    let seen = |thread: Option<u64>, complete: bool| {
+        inputs(
+            step,
+            InputFingerprint {
+                released_hold: true,
+                hold_observation: Some(HoldObservation {
+                    release: 1,
+                    reviews: None,
+                    inputs: complete.then_some(7),
+                    thread,
+                }),
+                ..if complete {
+                    fp()
+                } else {
+                    InputFingerprint::default()
+                }
+            },
+        )
+    };
+    // What a `champion_held` merge sends: the release it evaluated, alone.
+    let evaluated = seen(Some(10), false);
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CHAMPION_HELD, Some(evaluated.clone()));
+    assert_eq!(stored(&t, 9, step).unwrap().until, at(100 + RUNGS[0]));
+    // The same release, seen whole or alone, and a thread not read.
+    for same in [
+        evaluated,
+        seen(Some(10), true),
+        seen(None, true),
+        seen(None, false),
+    ] {
+        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&same)));
+        assert_eq!(reason, RefusalReason::Held, "{same:?}");
+    }
+    // A new thread is a new release: the hold and its streak are gone.
+    granted(&claim(&mut t, 200, B, 9, step, Some(&seen(Some(11), true))));
+    assert!(stored(&t, 9, step).is_none());
+}
+
+#[test]
+fn a_merge_queue_read_failure_retries_even_when_the_pr_inputs_are_identical() {
+    const RETRY: u64 = 300;
+    let step = "champion_merge";
+    let claimed = inputs(step, fp());
+    let at_exit = |gate| {
+        crate::fleet_dispatch::worker::release_inputs(
+            Some(&claimed),
+            CI_WAIT_OUTCOME,
+            Some("requeued"),
+            Some(gate),
+        )
+    };
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("merge_rc7"));
+    assert!(stored(&t, 9, step).unwrap().inputs.is_none());
+    t.heartbeat(at(100 + RETRY), B, &hb(B));
+    granted(&claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed)));
+
+    // When the label was in the saved set, removing it is a positive
+    // change: an equal claim stays held and the eligible one runs at once.
+    let sequenced = inputs(
+        step,
+        InputFingerprint {
+            labels: Some(labels_field(["loom:pr", "loom:sequenced"])),
+            sequenced: true,
+            ..fp()
+        },
+    );
+    let release = crate::fleet_dispatch::worker::release_inputs(
+        Some(&sequenced),
+        CI_WAIT_OUTCOME,
+        Some("requeued"),
+        Some("sequenced_hold"),
+    );
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release);
+    assert_eq!(
+        refused_as(&claim(&mut t, 101, B, 9, step, Some(&sequenced))).0,
+        RefusalReason::Unchanged
+    );
+    granted(&claim(&mut t, 102, B, 9, step, Some(&claimed)));
+
+    // A label applied after this claim can trip the sequencing guard.
+    // Removing just that label restores precisely the claim-time inputs.
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, at_exit("sequenced_hold"));
+    assert!(stored(&t, 9, step).unwrap().inputs.is_none());
+    assert_eq!(
+        refused_as(&claim(&mut t, 101, B, 9, step, Some(&claimed))),
+        (RefusalReason::Held, RETRY - 1)
+    );
+    t.heartbeat(at(100 + RETRY), B, &hb(B));
+    granted(&claim(&mut t, 100 + RETRY, B, 9, step, Some(&claimed)));
 }
 
 #[test]
@@ -572,4 +799,177 @@ fn inputs_need_both_halves_of_the_wire_pair() {
     assert_eq!(Inputs::from_wire(Some("x\u{7f}<script>"), Some(&f)), None);
     assert_eq!(Inputs::from_wire(Some(" doctor "), Some(&f)), Some(inputs("doctor", f.clone())));
     assert_eq!(Inputs::from_wire(Some("judge"), Some(&f)), Some(inputs("judge", f)));
+}
+
+/// The stall this slice ends (#16722): Champion re-read a hold at head H and
+/// kept it, so the captain holds the step for 30 minutes and more. A trusted
+/// operator then posts a release at the same head. The worker's marker read
+/// sees a newer input and no standing record, so the held-at-head pass draws
+/// the PR; the claim's inputs differ from the stored ones, and the captain
+/// drops the hold and grants well before its time is up.
+#[test]
+fn a_trusted_release_at_the_held_head_is_granted_before_the_hold_ends() {
+    use crate::work_finder::step_item::{PullMarkers, TrustedComments};
+    use serde_json::json;
+    // The launch role several Champion kinds share, and the kind compared.
+    let (step, kind) = ("champion_merge", "champion_hold_reevaluate");
+    let comment = |id: u64, at: &str, body: &str| {
+        json!({
+            "id": id, "body": body, "created_at": at, "updated_at": at,
+            "user": {"login": "maintainer"}, "author_association": "MEMBER",
+        })
+    };
+    let mut thread = vec![
+        comment(1, "2026-12-03T09:00:00Z", "Approved at this head."),
+        comment(
+            2,
+            "2026-12-03T10:00:00Z",
+            "<!-- champion:critical-file-hold -->\n<!-- champion:hold-state head=abcdef0 -->\n\
+             <!-- champion:protected-merge state=operator head=abcdef0 -->",
+        ),
+    ];
+    let seen = |thread: &[serde_json::Value]| {
+        inputs(
+            kind,
+            InputFingerprint {
+                trusted: Some(trusted_inputs(
+                    &trusted_from_comments(thread).unwrap(),
+                    &trusted_from_reviews(&[]).unwrap(),
+                    Some("auth"),
+                )),
+                ..fp()
+            },
+        )
+    };
+    let markers = |thread: &[serde_json::Value]| {
+        let policy = crate::comment_trust::TrustPolicy::default();
+        PullMarkers::from_trusted(&TrustedComments::filtered(&policy, thread.to_vec()), R, 9)
+    };
+
+    // The hold stands at its recorded head with nothing after it.
+    let standing = markers(&thread);
+    assert_eq!(standing.hold_head.as_deref(), Some("abcdef0"));
+    assert!(!standing.newer_hold_input);
+    let held = seen(&thread);
+    let release =
+        crate::fleet_dispatch::worker::release_inputs(Some(&held), "noop", Some("held"), None);
+    assert_eq!(release, Some(held.clone()));
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, "noop", release);
+    assert_eq!(stored(&t, 9, step).unwrap().until, at(100 + RUNGS[0]));
+    let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&held)));
+    assert!(
+        matches!(reason, RefusalReason::Held | RefusalReason::Unchanged),
+        "an unchanged thread stays held: {reason:?}"
+    );
+
+    // The operator releases the hold at the same head.
+    thread.push(comment(3, "2026-12-03T10:05:00Z", "clear the hold"));
+    let released = markers(&thread);
+    assert!(released.newer_hold_input, "the release is a newer trusted input");
+    assert_eq!(released.hold_head, None, "no unreleased record stands: the PR is drawn");
+    let now = seen(&thread);
+    assert_eq!(held.fingerprint.compare(&now.fingerprint, kind), Comparison::Changed);
+    granted(&claim(&mut t, 220, B, 9, step, Some(&now)));
+    assert!(stored(&t, 9, step).is_none(), "the hold and its streak are dropped");
+}
+
+/// A role that waited on CI the claim never saw running (#16722): the draw
+/// read a green summary, a re-run was pending while the step ran, and it
+/// finished green before the next draw. Both draws read the same value, so
+/// the release sends none and the wait ends on the flat timer. A claim that
+/// did see the run pending stores that state, and green CI reads as a change.
+#[test]
+fn a_ci_wait_the_claim_did_not_see_pending_ends_on_the_flat_timer() {
+    const CI_WAIT: u64 = 300;
+    let observed = |kind: &str, state: &str| {
+        inputs(
+            kind,
+            InputFingerprint {
+                checks: Some(checks_field(state, false, None)),
+                ci: CiSeen::from_summary_state(state),
+                ..fp()
+            },
+        )
+    };
+    for (kind, reason, gate) in [
+        ("champion_merge", "requeued", Some("ci_pending")),
+        ("champion_hold_reevaluate", "requeued", Some("ci_pending")),
+        ("judge", "ci_pending", None),
+    ] {
+        let release = |claimed: &Inputs| {
+            crate::fleet_dispatch::worker::release_inputs(
+                Some(claimed),
+                CI_WAIT_OUTCOME,
+                Some(reason),
+                gate,
+            )
+        };
+        // The launch role: both Champion kinds run as `champion_merge`.
+        let step = if kind == "judge" {
+            kind
+        } else {
+            "champion_merge"
+        };
+        let green = observed(kind, "success");
+        assert_eq!(release(&green), None, "{kind}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release(&green));
+        t.heartbeat(at(100 + CI_WAIT), B, &hb(B));
+        granted(&claim(&mut t, 100 + CI_WAIT, B, 9, step, Some(&green)));
+
+        let pending = observed(kind, "pending");
+        assert_eq!(release(&pending), Some(pending.clone()), "{kind}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, step, CI_WAIT_OUTCOME, release(&pending));
+        t.heartbeat(at(100 + CI_WAIT), B, &hb(B));
+        let (still, _) = refused_as(&claim(&mut t, 100 + CI_WAIT, B, 9, step, Some(&pending)));
+        assert_eq!(still, RefusalReason::Unchanged, "{kind}");
+        t.heartbeat(at(101 + CI_WAIT), B, &hb(B));
+        granted(&claim(&mut t, 101 + CI_WAIT, B, 9, step, Some(&green)));
+    }
+}
+
+/// A Doctor that stopped beside CI that is not green may have stopped on a
+/// failure inherited from the base branch (#16722). A re-run of the base
+/// workflow at the same base SHA moves no input, so that release sends none
+/// and the next crew is granted when the timed hold ends.
+#[test]
+fn a_doctor_stop_beside_ci_that_is_not_green_is_retried_on_the_timer() {
+    let kind = "doctor";
+    let observed = |state: &str| {
+        inputs(
+            kind,
+            InputFingerprint {
+                checks: Some(checks_field(state, false, None)),
+                ci: CiSeen::from_summary_state(state),
+                ..fp()
+            },
+        )
+    };
+    let release = |claimed: &Inputs| {
+        crate::fleet_dispatch::worker::release_inputs(
+            Some(claimed),
+            "noop",
+            Some("no_fix_needed"),
+            None,
+        )
+    };
+    for state in ["failure", "pending"] {
+        let red = observed(state);
+        assert_eq!(release(&red), None, "{state}");
+        let mut t = table(100);
+        run(&mut t, 100, A, 9, kind, "noop", release(&red));
+        assert_eq!(refused_as(&claim(&mut t, 101, B, 9, kind, Some(&red))).0, RefusalReason::Held);
+        t.heartbeat(at(100 + RUNGS[0]), B, &hb(B));
+        granted(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&red)));
+    }
+    // Beside green CI the stop rests on the review thread, which is compared.
+    let green = observed("success");
+    assert_eq!(release(&green), Some(green.clone()));
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, kind, "noop", release(&green));
+    t.heartbeat(at(100 + RUNGS[0]), B, &hb(B));
+    let (reason, _) = refused_as(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&green)));
+    assert_eq!(reason, RefusalReason::Unchanged);
 }

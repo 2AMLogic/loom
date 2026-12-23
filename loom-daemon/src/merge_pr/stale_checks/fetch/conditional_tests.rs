@@ -584,7 +584,7 @@ fn a_hold_file_older_than_the_horizon_is_pruned_whatever_it_says() {
 #[test]
 fn paginated_check_runs_projects_settled_in_progress_and_agrees_with_stdin() {
     use crate::merge_pr::checks_failure::required::{
-        assess, parse_check_runs, status_disagreements, Verdict,
+        assess, parse_check_runs, status_disagreements, Bypassed, Verdict,
     };
 
     let mut page1_rows: Vec<serde_json::Value> = (0..99)
@@ -662,28 +662,31 @@ fn paginated_check_runs_projects_settled_in_progress_and_agrees_with_stdin() {
     assert_eq!(live_runs, stdin_runs, "live projection and stdin fixture path must agree");
 
     for runs in [&live_runs, &stdin_runs] {
-        assert_eq!(assess(&["lint".into()], runs, &[], &[]), Verdict::Clean);
+        assert_eq!(assess(&["lint".into()], runs, &[], &[], &[]), Verdict::Clean);
         let notes = status_disagreements("430", SHA, &["lint".into()], runs);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("in_progress"), "{}", notes[0]);
 
         assert_eq!(
-            assess(&["red-gate".into()], runs, &[], &[]),
+            assess(&["red-gate".into()], runs, &[], &[], &[]),
             Verdict::Refuse {
                 red: vec![("red-gate".into(), "failure".into())],
-                bypassed: vec![]
+                bypassed: Bypassed::default(),
             }
         );
         assert_eq!(
-            assess(&["red-gate".into()], runs, &[], &["red-gate".into()]),
-            Verdict::Bypassed(vec![("red-gate".into(), "failure".into())])
+            assess(&["red-gate".into()], runs, &[], &["red-gate".into()], &[]),
+            Verdict::Bypassed(Bypassed {
+                red: vec![("red-gate".into(), "failure".into())],
+                missing: vec![],
+            })
         );
         for pending in ["null-conc", "no-ts", "rerunning"] {
             assert_eq!(
-                assess(&[pending.into()], runs, &[], &[]),
+                assess(&[pending.into()], runs, &[], &[], &[]),
                 Verdict::Hold {
                     waiting: vec![(pending.into(), "in_progress".into())],
-                    bypassed: vec![]
+                    bypassed: Bypassed::default(),
                 },
                 "{pending} must stay on hold"
             );

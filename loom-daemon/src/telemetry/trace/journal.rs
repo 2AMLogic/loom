@@ -12,6 +12,9 @@ use std::{
 
 /// #16148: the model a closing `loom.role_attempt` carries, off its run spans.
 pub mod role_model;
+/// #16652: the runtime session identity a closing `loom.role_attempt` carries,
+/// off its run spans.
+pub mod role_session;
 
 /// #16653: the forge outputs a closing `loom.role_attempt` carries.
 pub mod forge_output;
@@ -34,6 +37,41 @@ fn count_barrier(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>
     counter.with(|slot| slot.set(slot.get() + 1));
 }
 
+/// Test-only daemon stops inside [`Journal::recover_abandoned`] (#15911): a
+/// test arms one, and the pass returns there as if the process had died,
+/// leaving exactly the lines a crash at that point leaves. Thread-local, so
+/// parallel tests never stop one another's recovery.
+#[cfg(test)]
+pub(crate) mod recovery_stop {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stop {
+        /// The markers are owed; no span has closed.
+        AfterMarkersOwed,
+        /// The spans are closed; no marker is paid.
+        AfterSpansClosed,
+    }
+
+    thread_local! {
+        static ARMED: std::cell::Cell<Option<Stop>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Stop the next recovery on this thread at `stop`.
+    pub(crate) fn arm(stop: Stop) {
+        ARMED.with(|slot| slot.set(Some(stop)));
+    }
+
+    /// Whether the armed stop is `at`; disarms it when it is.
+    pub(super) fn reached(at: Stop) -> bool {
+        ARMED.with(|slot| {
+            let hit = slot.get() == Some(at);
+            if hit {
+                slot.set(None);
+            }
+            hit
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveSpan {
     pub record: SpanRecord,
@@ -48,7 +86,7 @@ pub struct ActiveSpan {
     pub supervisor_observed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "span")]
 enum Entry {
     Started(ActiveSpan),
@@ -86,6 +124,11 @@ impl Journal {
     /// from under the descriptor it had just locked (#15911).
     const LINK_RETRIES: usize = 3;
     fn lock(&self) -> Result<File> {
+        let file = self.lock_file()?;
+        anyhow::ensure!(file.metadata()?.len() <= MAX_JOURNAL_BYTES, "trace journal full");
+        Ok(file)
+    }
+    fn lock_file(&self) -> Result<File> {
         let parent = self.path.parent().context("journal has no parent")?;
         std::fs::create_dir_all(parent)?;
         // #15911: `retire_if_drained` unlinks a drained journal while holding
@@ -125,7 +168,6 @@ impl Journal {
                 #[cfg(test)]
                 count_barrier(&PARENT_DIR_SYNCS);
             }
-            anyhow::ensure!(len <= MAX_JOURNAL_BYTES, "trace journal full");
             return Ok(file);
         }
         anyhow::bail!("trace journal retired while being locked")
@@ -297,6 +339,7 @@ impl Journal {
         record.attributes.extend(attributes);
         if active.record.name == SpanName::RoleAttempt {
             Self::carry_launched(&mut record, &role_model::by_parent(&entries));
+            Self::carry_launched_session(&mut record, &role_session::by_parent(&entries));
         }
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
@@ -383,6 +426,45 @@ impl Journal {
         Self::append(&mut file, &Entry::Started(span))?;
         Ok(true)
     }
+
+    /// The model and effort this journal's `loom.runtime.run` spans agreed on
+    /// (#16734), or `None` when they named neither. A step's `loom.sweep`
+    /// close reads them to say which model ran: its runs are all the one
+    /// launch's, whatever span they sit under, so every run in the journal
+    /// counts here and not only the ones under one parent.
+    pub fn launch_facts(&self) -> Result<Option<role_model::LaunchFacts>> {
+        self.step_failure_facts().map(|(launch, _)| launch)
+    }
+
+    /// `(launch_facts, build_gate_failed)` from one pass over the journal
+    /// (#16734): `build_gate_failed` is `true` when the latest completed
+    /// `build_gate.run` span in the journal closed with `SpanStatus::Error`.
+    pub fn step_failure_facts(&self) -> Result<(Option<role_model::LaunchFacts>, bool)> {
+        if !self.path.exists() {
+            return Ok((None, false));
+        }
+        let mut file = self.lock()?;
+        let mut runs: Vec<SpanRecord> = Vec::new();
+        let mut build_gate_failed = false;
+        for entry in Self::entries(&mut file)? {
+            match entry {
+                Entry::Started(active) if active.record.name == SpanName::RuntimeRun => {
+                    runs.push(active.record);
+                }
+                Entry::Completed(record) => {
+                    if record.name == SpanName::BuildGateRun {
+                        build_gate_failed =
+                            record.status == crate::telemetry::trace::SpanStatus::Error;
+                    } else if record.name == SpanName::RuntimeRun {
+                        runs.push(record);
+                    }
+                }
+                Entry::Started(_) | Entry::Owner { .. } | Entry::Supervisor { .. } => {}
+            }
+        }
+        let facts = role_model::launch_facts(runs.iter());
+        Ok(((!facts.is_empty()).then_some(facts), build_gate_failed))
+    }
     /// Every completed span still in the journal (drained or not), oldest
     /// first.
     pub fn completed(&self) -> Result<Vec<SpanRecord>> {
@@ -407,14 +489,124 @@ impl Journal {
         let mut file = self.lock()?;
         Ok(Self::entries(&mut file)?.iter().any(|entry| matches!(entry, Entry::Completed(span) if span.attributes.get("loom.timing_source").is_some_and(|v| matches!(v.as_str(), "checkpoint_write_observed" | "owned_start_checkpoint_completion")))))
     }
+    /// The journal's open spans. A usage-owed marker (see [`Self::owe_usage`])
+    /// is not a span anyone runs or closes, so it is never listed here.
     pub fn active(&self) -> Result<Vec<ActiveSpan>> {
         let mut file = self.lock()?;
         Ok(Self::active_entries(Self::entries(&mut file)?))
     }
     fn active_entries(entries: Vec<Entry>) -> Vec<ActiveSpan> {
+        Self::fold_open(&entries)
+            .into_values()
+            .filter(|span| !Self::is_owed_marker(&span.record))
+            .collect()
+    }
+
+    /// Whether an open record is a usage-owed marker (#15911): the
+    /// `loom.runtime.usage_missing` span the owed close pass would otherwise
+    /// write, journalled as `Started`. No other writer starts a span of that
+    /// name: every real one is journalled already complete.
+    fn is_owed_marker(record: &SpanRecord) -> bool {
+        record.name == SpanName::RuntimeUsageMissing
+    }
+
+    /// The usage this journal still owes (#15911): each usage-owed marker that
+    /// nothing has satisfied. A marker is satisfied by a completed
+    /// `loom.runtime.usage` or `loom.runtime.usage_missing` span under the
+    /// same parent — one of them carries the marker's own span id, because a
+    /// close pass's `usage_missing` span and the marker are derived from the
+    /// same parent and scope — so the single append that records the usage,
+    /// or why it is missing, is also the one that clears the debt. There is
+    /// no separate clearing write for a crash to fall between.
+    fn owed_entries(entries: &[Entry]) -> Vec<ActiveSpan> {
+        let satisfied: std::collections::BTreeSet<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Completed(record)
+                    if matches!(
+                        record.name,
+                        SpanName::RuntimeUsage | SpanName::RuntimeUsageMissing
+                    ) =>
+                {
+                    record.parent_span_id.as_ref().map(|p| p.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        Self::fold_open(entries)
+            .into_values()
+            .filter(|span| {
+                Self::is_owed_marker(&span.record)
+                    && span
+                        .record
+                        .parent_span_id
+                        .as_ref()
+                        .is_none_or(|parent| !satisfied.contains(parent.as_str()))
+            })
+            .collect()
+    }
+
+    /// The usage-owed markers still unsatisfied (#15911), with their owners.
+    pub fn owed(&self) -> Result<Vec<ActiveSpan>> {
+        let mut file = self.lock()?;
+        Ok(Self::owed_entries(&Self::entries(&mut file)?))
+    }
+
+    /// Record, durably and before the spans it guards close, that a close
+    /// pass owes `marker`'s parent its usage (#15911). `marker` is the
+    /// `loom.runtime.usage_missing` span recovery writes if that close pass
+    /// never runs, so it already names the reason (`run_interrupted`); this
+    /// process owns it. Until a usage or `usage_missing` span under the same
+    /// parent is journalled the journal does not retire, and once this
+    /// process is gone recovery completes `marker` as it stands. Returns
+    /// `false`, writing nothing, when the debt is already recorded or paid.
+    pub fn owe_usage(&self, marker: SpanRecord) -> Result<bool> {
+        anyhow::ensure!(
+            Self::is_owed_marker(&marker),
+            "a usage-owed marker is a loom.runtime.usage_missing span"
+        );
+        marker.validate().map_err(anyhow::Error::msg)?;
+        let mut file = self.lock()?;
+        let entries = Self::entries(&mut file)?;
+        let recorded = entries.iter().any(|entry| match entry {
+            Entry::Started(span) => span.record.context == marker.context,
+            Entry::Completed(record) => {
+                record.context == marker.context
+                    || (matches!(
+                        record.name,
+                        SpanName::RuntimeUsage | SpanName::RuntimeUsageMissing
+                    ) && record.parent_span_id == marker.parent_span_id)
+            }
+            Entry::Owner { .. } | Entry::Supervisor { .. } => false,
+        });
+        if recorded {
+            return Ok(false);
+        }
+        Self::append(&mut file, &Entry::Started(Self::owned_by_this_process(marker)))?;
+        Ok(true)
+    }
+
+    /// `record` as an open entry this process owns and supervises. A
+    /// usage-owed marker always names the daemon's own pid, never the
+    /// containerized `0` [`Self::start_linked`] writes for a child: the debt
+    /// is the daemon's, and a pid recovery cannot judge would never be paid.
+    fn owned_by_this_process(record: SpanRecord) -> ActiveSpan {
+        let observed_at = Some(Utc::now());
+        ActiveSpan {
+            record: record.bounded(),
+            owner_pid: std::process::id(),
+            owner_observed_at: observed_at,
+            supervisor_pid: Some(std::process::id()),
+            supervisor_observed_at: observed_at,
+        }
+    }
+
+    /// Every record still open after folding `entries` in order, keyed by
+    /// span id, with owner and supervisor transfers applied.
+    fn fold_open(entries: &[Entry]) -> BTreeMap<String, ActiveSpan> {
         let mut active = BTreeMap::new();
         for entry in entries {
-            match entry {
+            match entry.clone() {
                 Entry::Started(mut a) => {
                     // Legacy journals already persisted the original creator in
                     // Started, before any Owner transfer. Preserve that identity.
@@ -449,34 +641,135 @@ impl Journal {
                 }
             }
         }
-        active.into_values().collect()
+        active
     }
     /// Recovery and supervisor adoption serialize on the same journal lock.
     /// Never complete from a stale snapshot taken before an adoption or finish.
+    ///
+    /// Returns `true` when this call closed or settled anything, `false`
+    /// when the locked re-check found an open span or a usage debt still
+    /// owned (or nothing to do).
+    ///
+    /// Test-only (#15911): it names no unread run, so it is recovery without
+    /// the markers. Production recovery is [`Self::recover_abandoned`], which
+    /// owes those markers before it closes anything.
+    #[cfg(test)]
     pub fn finish_abandoned(
         &self,
         abandoned: impl Fn(&ActiveSpan) -> bool,
         attributes: TraceAttributes,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.recover_abandoned(abandoned, attributes, |_| Vec::new())
+    }
+
+    /// Recovery's one locked pass over a journal whose every owner and
+    /// supervisor is gone (#15911). `abandoned` is applied, under the lock, to
+    /// each open span and each unpaid usage-owed marker; any one still owned
+    /// leaves the journal untouched — a live supervisor's run is never closed
+    /// or marked. Otherwise, in this order, each line synced before the next:
+    ///
+    /// 1. `unread` is shown every span as it will stand once closed and names
+    ///    the `usage_missing` markers the runs no close pass read are owed;
+    ///    each new one is journalled as owed by this process
+    ///    ([`Self::owe_usage`]) **before** any span closes;
+    /// 2. the open spans close with `attributes`;
+    /// 3. every owed marker — the ones just written and any a dead close pass
+    ///    or an earlier, interrupted recovery left — is completed as it stands,
+    ///    which pays it.
+    ///
+    /// A stop after step 1 leaves open spans and owed markers; after step 2,
+    /// owed markers alone. Either way the journal cannot retire, and the next
+    /// recovery (the owner, this process, being gone by then) finishes the
+    /// rest. A marker already recorded or paid is not written again, so two
+    /// recoveries of one journal, serialized on this lock, leave one marker
+    /// per run, never two.
+    pub fn recover_abandoned(
+        &self,
+        abandoned: impl Fn(&ActiveSpan) -> bool,
+        attributes: TraceAttributes,
+        unread: impl FnOnce(&[SpanRecord]) -> Vec<SpanRecord>,
+    ) -> Result<bool> {
         let mut file = self.lock()?;
         let entries = Self::entries(&mut file)?;
         let launched = role_model::by_parent(&entries);
+        let launched_sessions = role_session::by_parent(&entries);
+        let mut owed = Self::owed_entries(&entries);
+        let completed: Vec<SpanRecord> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Completed(record) => Some(record.clone()),
+                _ => None,
+            })
+            .collect();
+        let open_markers: std::collections::BTreeSet<String> = Self::fold_open(&entries)
+            .into_values()
+            .filter(|span| Self::is_owed_marker(&span.record))
+            .map(|span| span.record.context.span_id.as_str().to_owned())
+            .collect();
         let active = Self::active_entries(entries);
-        if active.is_empty() || !active.iter().all(abandoned) {
-            return Ok(());
+        if (active.is_empty() && owed.is_empty())
+            || !active.iter().all(&abandoned)
+            || !owed.iter().all(&abandoned)
+        {
+            return Ok(false);
         }
         let now = Utc::now();
-        for span in active {
-            let mut record = span.record;
-            record.ended_at = now.max(record.started_at);
-            record.status = SpanStatus::Unset;
-            record.attributes.extend(attributes.clone());
-            if record.name == SpanName::RoleAttempt {
-                Self::carry_launched(&mut record, &launched);
+        let closing: Vec<SpanRecord> = active
+            .into_iter()
+            .map(|span| {
+                let mut record = span.record;
+                record.ended_at = now.max(record.started_at);
+                record.status = SpanStatus::Unset;
+                record.attributes.extend(attributes.clone());
+                if record.name == SpanName::RoleAttempt {
+                    Self::carry_launched(&mut record, &launched);
+                    Self::carry_launched_session(&mut record, &launched_sessions);
+                }
+                record.bounded()
+            })
+            .collect();
+        let mut closed = completed.clone();
+        closed.extend(closing.iter().cloned());
+        // Already-owed markers are counted as recorded, so `unread` and
+        // this check together never name one run twice.
+        closed.extend(owed.iter().map(|span| span.record.clone()));
+        let known: std::collections::BTreeSet<&str> = completed
+            .iter()
+            .map(|record| record.context.span_id.as_str())
+            .collect();
+        for marker in unread(&closed) {
+            let id = marker.context.span_id.as_str();
+            if !Self::is_owed_marker(&marker)
+                || known.contains(id)
+                || open_markers.contains(id)
+                || owed
+                    .iter()
+                    .any(|span| span.record.context == marker.context)
+                || marker.validate().is_err()
+            {
+                continue;
             }
+            let marker = Self::owned_by_this_process(marker);
+            Self::append(&mut file, &Entry::Started(marker.clone()))?;
+            owed.push(marker);
+        }
+        #[cfg(test)]
+        if recovery_stop::reached(recovery_stop::Stop::AfterMarkersOwed) {
+            return Ok(true);
+        }
+        for record in closing {
+            Self::append(&mut file, &Entry::Completed(record))?;
+        }
+        #[cfg(test)]
+        if recovery_stop::reached(recovery_stop::Stop::AfterSpansClosed) {
+            return Ok(true);
+        }
+        for span in owed {
+            let mut record = span.record;
+            record.status = SpanStatus::Ok;
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
-        Ok(())
+        Ok(true)
     }
     /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
     /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`
@@ -502,6 +795,24 @@ impl Journal {
                 .attributes
                 .entry(role_model::POOL_KEY.to_owned())
                 .or_insert_with(|| label.clone());
+        }
+    }
+    /// #16652: mirror of [`Self::carry_launched`] for runtime session
+    /// metadata (`loom.runtime.session_id` and `loom.runtime.session_store`).
+    fn carry_launched_session(
+        record: &mut SpanRecord,
+        sessions: &BTreeMap<String, Option<role_session::RuntimeSession>>,
+    ) {
+        // Make this decision under the same lock as the close. Only a
+        // childless attempt can supply its own identity.
+        match sessions.get(record.context.span_id.as_str()) {
+            Some(Some(session)) => session.stamp(&mut record.attributes),
+            Some(None) => {
+                for key in role_session::KEYS {
+                    record.attributes.remove(key);
+                }
+            }
+            None => {}
         }
     }
     fn drain_lock(&self) -> Result<File> {
@@ -535,16 +846,24 @@ impl Journal {
     }
 
     /// Called only by the daemon after drain: retire completed executions once
-    /// every completed span is durably in its queue. Active work is retained.
+    /// every completed span is durably in its queue. Active work is retained,
+    /// and so is a journal that still owes a run its usage (#15911): the
+    /// debt is paid by a span in this very file, which retiring would lose.
     pub fn retire_if_drained(&self) -> Result<bool> {
         let _drain_lock = self.drain_lock()?;
         let mut file = self.lock()?;
         let entries = Self::entries(&mut file)?;
+        if !Self::owed_entries(&entries).is_empty() {
+            return Ok(false);
+        }
         let mut active = std::collections::BTreeSet::new();
         let mut started = std::collections::BTreeSet::new();
         let mut completed_parents = Vec::new();
         for entry in entries {
             match entry {
+                // A paid usage-owed marker is no open span; an unpaid one
+                // already kept the journal above.
+                Entry::Started(span) if Self::is_owed_marker(&span.record) => {}
                 Entry::Started(span) => {
                     let id = span.record.context.span_id.as_str().to_owned();
                     started.insert(id.clone());
@@ -598,7 +917,7 @@ impl Journal {
         quarantine_after: std::time::Duration,
     ) -> Result<bool> {
         let _drain_lock = self.drain_lock()?;
-        let file = self.lock()?;
+        let mut file = self.lock()?;
         let meta = file.metadata()?;
         let idle = meta
             .modified()?
@@ -623,12 +942,29 @@ impl Journal {
             File::open(parent)?.sync_all()?;
             return Ok(true);
         }
+        if idle < quarantine_after {
+            return Ok(false);
+        }
         let cursor = std::fs::read_to_string(&cursor_path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
-        if idle < quarantine_after || cursor != Some(meta.len()) {
+        if cursor != Some(meta.len()) {
             return Ok(false);
         }
+        // #15911: an unpaid usage debt keeps the journal where recovery
+        // looks; `stale/` is never scanned, so the debt would go unpaid. A
+        // journal whose lines do not parse holds no debt recovery could pay
+        // (it reads through the same parser), so it is quarantined as before.
+        if Self::entries(&mut file).is_ok_and(|entries| !Self::owed_entries(&entries).is_empty()) {
+            return Ok(false);
+        }
+        self.quarantine()?;
+        Ok(true)
+    }
+
+    /// Move the journal and sidecars together under the drain and writer locks.
+    fn quarantine(&self) -> Result<()> {
+        let parent = self.path.parent().context("journal has no parent")?;
         let stale = parent.join("stale");
         std::fs::create_dir_all(&stale)?;
         let name = self
@@ -641,7 +977,8 @@ impl Journal {
             tag = format!("-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
         }
         std::fs::rename(&self.path, stale.join(format!("{name}{tag}.jsonl")))?;
-        for (sidecar, ext) in [(&json_path, "json"), (&cursor_path, "cursor")] {
+        for ext in ["json", "cursor"] {
+            let sidecar = self.path.with_extension(ext);
             match std::fs::rename(sidecar, stale.join(format!("{name}{tag}.{ext}"))) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -650,7 +987,7 @@ impl Journal {
         }
         let _ = std::fs::remove_file(self.path.with_extension("drain-lock"));
         File::open(parent)?.sync_all()?;
-        Ok(true)
+        Ok(())
     }
 
     /// Atomically replace the byte cursor and durably link the replacement:
@@ -682,8 +1019,45 @@ impl Journal {
     /// `(kind, sweep_id)` — `trace.span` has no such index, so a replayed span
     /// duplicates its row. The at-most-one-replayed-record contract therefore
     /// stays exactly as it was.
-    pub fn drain(&self, mut accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
+    pub fn drain(&self, accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
         let _drain_lock = self.drain_lock()?;
+        self.drain_batch(accept)
+    }
+
+    /// Backfill may quarantine a failed drain while it still owns the batch.
+    /// A competing drainer can never advance the cursor between failure and
+    /// quarantine. A lock timeout only defers this pass. Returns `None` when
+    /// the journal was quarantined.
+    pub(crate) fn drain_or_quarantine(
+        &self,
+        accept: impl FnMut(SpanRecord) -> Result<()>,
+        quarantine_after: std::time::Duration,
+        running_step: impl FnOnce() -> bool,
+    ) -> Result<Option<usize>> {
+        let _drain_lock = self.drain_lock()?;
+        let error = match self.drain_batch(accept) {
+            Ok(n) => return Ok(Some(n)),
+            Err(error) if error.is::<std::fs::TryLockError>() => return Err(error),
+            Err(error) => error,
+        };
+
+        // Even an oversized or empty journal can have a failed batch. Keep
+        // the bytes and the cursor together for the full retry window.
+        let file = self.lock_file()?;
+        if file.metadata()?.modified()?.elapsed().unwrap_or_default() < quarantine_after
+            || running_step()
+        {
+            return Err(error);
+        }
+        self.quarantine()?;
+        log::warn!(
+            "observability: retired stale undrainable trace journal {}: drain rejected its contents",
+            self.path.display()
+        );
+        Ok(None)
+    }
+
+    fn drain_batch(&self, mut accept: impl FnMut(SpanRecord) -> Result<()>) -> Result<usize> {
         let mut file = self.lock()?;
         let cursor_path = self.path.with_extension("cursor");
         let cursor = std::fs::read_to_string(&cursor_path)

@@ -119,6 +119,8 @@ fn shared_and_queue_verbs_are_served() {
                 "o/r",
                 "--verdict",
                 "approved",
+                "--sha",
+                "0123456789abcdef0123456789abcdef01234567",
             ],
             true,
         ),

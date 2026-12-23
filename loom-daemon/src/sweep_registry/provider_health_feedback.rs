@@ -25,7 +25,7 @@
 //! for #8058 Phase 2's class-scoped `class_cooldowns` marks.
 
 use super::*;
-use crate::sweep_registry::step_spawn::ended::ProviderRefusal;
+use crate::sweep_registry::step_spawn::ended::{ProviderRefusal, RateLimitCooldown};
 use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 
 /// One live sweep's in-run watcher and the mark it wrote, if any (#11286).
@@ -286,8 +286,19 @@ impl SweepRegistry {
                 .get(sweep_id)
                 .is_some_and(|info| matches!(info.kind, SweepKind::Step { .. }))
             {
+                // #16601: a terminal rate limit's mark names the key and the
+                // cooldown the relaunch waits for.
+                let cooldown = feedback.mark.as_ref().map(|mark| RateLimitCooldown {
+                    key: mark.name.clone(),
+                    resets_at: mark.resets_at,
+                });
                 crate::sweep_registry::step_spawn::capture::note_step_provider_refusal(
-                    sweep_id, refusal,
+                    sweep_id,
+                    refusal,
+                    match refusal {
+                        ProviderRefusal::RateLimited => cooldown,
+                        ProviderRefusal::Exhausted => None,
+                    },
                 );
             }
         }

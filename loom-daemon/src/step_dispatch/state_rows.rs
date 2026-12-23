@@ -81,6 +81,8 @@ pub fn state_rows(
             in_pool: true,
             exclusion: None,
             gate_until: None,
+            gate_source: None,
+            gate_arming_step: None,
             reeval_rung: reeval.map(|(rung, _)| rung),
             reeval_next: reeval.map(|(_, next)| next),
             iw: Some(c.terms.weight),
@@ -104,7 +106,12 @@ pub fn state_rows(
                 step: e.item.step().map(|s| s.as_str().to_string()),
                 in_pool: false,
                 exclusion: Some(e.exclusion.as_str().to_string()),
-                gate_until: e.gate_until,
+                gate_until: e.gate.map(|g| g.until),
+                gate_source: e.gate.map(|g| g.source.as_str().to_string()),
+                gate_arming_step: e
+                    .gate
+                    .and_then(|g| g.arming_step)
+                    .map(|s| s.as_str().to_string()),
                 reeval_rung: reeval.map(|(rung, _)| rung),
                 reeval_next: reeval.map(|(_, next)| next),
                 iw: None,

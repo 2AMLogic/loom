@@ -1,5 +1,5 @@
 use crate::errors::DaemonError;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,6 +32,15 @@ pub enum Request {
     /// it asks here instead of requiring an exported variable. Answered
     /// with [`Response::PrimaryWorkspaceRoot`]; carries only the path.
     GetPrimaryWorkspaceRoot,
+    /// Run one `loom-daemon burst` verb on this host (#17560): the captain's
+    /// switch, for an attended MCP session. Answered in `handle_client` (it
+    /// needs `fallback_root`, the daemon's own workspace) with
+    /// [`Response::Burst`]: what the CLI would print and the code it would
+    /// exit with, from the same `crate::cli::burst_cmd::execute` the CLI runs.
+    /// The captain gate, the store's bounds and the ledger are the CLI's, so
+    /// a crew daemon cannot establish an interval of its own here. The
+    /// payload is the verb itself: `{"verb":"on","reason":"…"}`.
+    Burst(BurstVerb),
     CreateTerminal {
         config_id: String,
         name: String,
@@ -362,30 +371,8 @@ pub enum Request {
         sections: Vec<crate::status_section::StatusSection>,
     },
     // ========================================================================
-    // Workspace Registry Requests (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Register a repo as a managed workspace in the machine-level registry
-    /// (`~/.loom/workspaces.json`). `root` is any path to the repo root; the
-    /// daemon normalizes it (canonicalize/absolutize) before storing, so
-    /// relative or symlinked paths dedup correctly. Idempotent — re-registering
-    /// an already-present workspace is a no-op success.
-    ///
-    /// `config_overrides` is stored verbatim as opaque JSON (per-repo config
-    /// overrides). It is only applied on a genuine insert; a re-register does
-    /// not overwrite existing overrides.
-    RegisterWorkspace {
-        root: String,
-        #[serde(default)]
-        config_overrides: Option<serde_json::Value>,
-    },
-    /// Deregister a managed workspace by root. Normalized the same way as
-    /// [`Request::RegisterWorkspace`]. Removing an absent workspace is a no-op
-    /// success (`was_present: false`).
-    DeregisterWorkspace {
-        root: String,
-    },
-    /// List the managed workspaces in the machine-level registry.
-    ListWorkspaces,
     /// Read one issue's OPEN/CLOSED state for a managed repo under the
     /// daemon's own forge routing (#8876). The only inputs are a registered
     /// root, the `owner/repo` slug of its `origin` remote, and an issue
@@ -538,6 +525,8 @@ pub enum Response {
     PrimaryWorkspaceRoot {
         path: String,
     },
+    /// Result of [`Request::Burst`] (#17560).
+    Burst(BurstReply),
     TerminalCreated {
         id: TerminalId,
     },
@@ -733,28 +722,8 @@ pub enum Response {
         then_exit: bool,
     },
     // ========================================================================
-    // Workspace Registry Responses (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Result of a `RegisterWorkspace` request. `root` is the normalized root
-    /// actually stored; `already_present` is `true` when the workspace was
-    /// already registered (no-op).
-    WorkspaceRegistered {
-        root: PathBuf,
-        already_present: bool,
-        /// Whether the directory looks like a Loom-managed repo (has `.git`
-        /// and/or `.loom`) — a soft advisory, not a rejection.
-        looks_like_workspace: bool,
-    },
-    /// Result of a `DeregisterWorkspace` request. `was_present` is `false` when
-    /// no matching workspace was registered (no-op success).
-    WorkspaceDeregistered {
-        root: PathBuf,
-        was_present: bool,
-    },
-    /// Result of a `ListWorkspaces` request.
-    WorkspaceList {
-        workspaces: Vec<crate::workspace_registry::Workspace>,
-    },
     /// Result of a `ReadIssueState` request (#8876): a validated state and a
     /// non-secret route label, never a credential.
     IssueState(crate::issue_state_read::IssueStateReply),
@@ -1097,6 +1066,86 @@ impl AgentResidueStatus {
             failed_scope: 0,
             dry_run_planned: 0,
             last_reap_at: None,
+        }
+    }
+}
+
+/// A `loom-daemon burst` verb as [`Request::Burst`] carries it (#17560): the
+/// CLI's `on`, `off` and `status`, with the flags an attended session gives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum BurstVerb {
+    /// Start a burst, or extend the one that is running. `hours` is
+    /// `--hours` (the store's default when absent).
+    On {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hours: Option<f64>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// End the running burst now.
+    Off {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Whether a burst is running, in the form `burst status` prints.
+    Status {
+        /// `burst status --json`; absent on the wire when `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        json: bool,
+    },
+}
+
+/// What a [`Request::Burst`] came to (#17560): `loom-daemon burst`'s own
+/// answer, as the CLI prints it and exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstReply {
+    /// The code the CLI exits with: `0` done; `2` an unusable flag, or a
+    /// workspace, store or ledger that could not be read or written; `3` this
+    /// host is not the captain; `4` no captain is configured; `5` refused by
+    /// the store's definition (none, malformed, over its maximum, or an `on`
+    /// that would not move the deadline later).
+    pub code: i32,
+    /// What the CLI prints on stdout.
+    pub stdout: String,
+    /// What the CLI prints on stderr: a refusal's or an error's wording.
+    pub stderr: String,
+}
+
+/// The fleet burst as this daemon applies it (#17560): what the captain's
+/// last answer said, as the crew sees it, or the baseline.
+///
+/// Rides [`DaemonStatusReport::burst`] (read live on every status build, so
+/// a deadline this host's clock has passed reads as baseline whether or not
+/// the captain answers again) and [`WorkFinderTickSummary::burst`] (a
+/// snapshot of the tick that completed, never re-read). The captain's own
+/// view is `loom-daemon burst status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstView {
+    /// Whether the captain's burst overlay is in force for new launches.
+    pub active: bool,
+    /// The interval's id in the captain's history, while active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    /// The absolute deadline this host applies: at this instant the overlay
+    /// is over, whatever the captain says next. `None` at baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl BurstView {
+    /// The burst in one phrase, as `loom-daemon status` and the work
+    /// finder's tick line print it: `active until 2026-12-21T10:00:00Z`
+    /// (the instant exactly as `burst status` writes it) or `baseline`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self.until {
+            Some(until) if self.active => {
+                format!("active until {}", until.to_rfc3339_opts(SecondsFormat::Secs, true))
+            }
+            _ => "baseline".to_string(),
         }
     }
 }
@@ -1561,6 +1610,14 @@ pub struct DaemonStatusReport {
     /// computed one. `#[serde(default)]` keeps that wire data compatible.
     #[serde(default)]
     pub safehouse: Option<SafehouseStatus>,
+    /// The fleet burst as this daemon applies it (#17560): the overlay the
+    /// captain's last answer put in force for this host and its absolute
+    /// deadline, read live from [`crate::fleet_burst::overlay`] on every
+    /// build against the daemon's own workspace (`active: false` with no
+    /// deadline at baseline). `None` only for a pre-#17560 wire payload from
+    /// an older daemon binary — never misread as "no burst".
+    #[serde(default)]
+    pub burst: Option<BurstView>,
     /// Whether the autonomous work-finder loop is enabled for THIS running
     /// daemon process (Issue #4693), via
     /// [`crate::work_finder::resolve_enabled`] read from the daemon's own

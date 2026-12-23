@@ -10,14 +10,13 @@ use std::time::Duration;
 
 use super::authz::HandoffError;
 use super::events::FileEventSink;
-use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent};
+use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent, TrustedComment};
 use super::github::{safe_detail, GhQueueApi};
 use super::group_github::{group_transition_line, revoke_for_transition_groups};
 use super::lifecycle::{handoff, reconcile_pr, sweep, Ctx, HandoffFailure, Reconciled};
 use super::mode::{resolve_merge_mode, MergeMode};
 use super::ops::PrState;
 use super::status_command::StatusCommand;
-use crate::cmd_out::CmdOutcome;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,11 +35,10 @@ pub const REMOVALS_QUERY: &str = "query($owner: String!, $name: String!, $number
 pub struct GhLifecycleForge {
     gh: String,
     root: PathBuf,
-    /// The trusted status-route root (#14632): the registered workspace for
-    /// the exact target when this machine has one, else `root` when it is
-    /// itself a checkout of the target, else `root`. Broker probe/post
-    /// invocations and the writer-identity read run with this root.
-    command_root: PathBuf,
+    /// Checkout verified for the exact target. Grants and verdicts require its
+    /// comment policy, even when the invocation ran in a clone of the same repo.
+    trusted_root: Option<PathBuf>,
+    pub(super) publisher_app_id: Option<u64>,
     owner: String,
     name: String,
     /// `forge.mergeQueue.statusCommand` as read at construction **from the
@@ -119,15 +117,14 @@ impl GhLifecycleForge {
         match GhTarget::repo(nwo) {
             Ok(GhTarget::Repo { owner, repo }) => {
                 let route = super::status_route::resolve_declaring(root, nwo, registered, declared);
+                let publisher_app_id = route.publisher_app_id(&owner);
                 let route_obs = super::status_route::observe(root, &route, nwo);
                 super::status_route::record(root, &route, nwo);
                 Ok(Self {
                     gh: gh.to_string(),
                     root: root.to_path_buf(),
-                    command_root: route
-                        .trusted_root
-                        .clone()
-                        .unwrap_or_else(|| root.to_path_buf()),
+                    publisher_app_id,
+                    trusted_root: route.trusted_root,
                     owner,
                     name: repo,
                     status_command: route.command,
@@ -154,7 +151,7 @@ impl GhLifecycleForge {
     /// The root broker invocations run from (#14632): the trusted root for
     /// the exact target, falling back to the invocation root.
     pub(super) fn command_root(&self) -> &Path {
-        &self.command_root
+        self.trusted_root.as_deref().unwrap_or(&self.root)
     }
 
     /// Remember the PR and head of the handoff in progress (#14636).
@@ -199,25 +196,31 @@ impl GhLifecycleForge {
         format!("{}/{}", self.owner, self.name)
     }
 
-    fn call(&self, op: &'static str, intent: AccessIntent, args: &[String]) -> CmdOutcome {
-        let target = GhTarget::Repo {
-            owner: self.owner.clone(),
-            repo: self.name.clone(),
-        };
-        GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
-            .program(&self.gh)
-            .current_dir(&self.root)
-            .args(args)
-            .run()
-    }
-
     pub(super) fn ok(
         &self,
         op: &'static str,
         intent: AccessIntent,
         args: &[String],
     ) -> Result<String, String> {
-        let out = self.call(op, intent, args);
+        self.ok_in(&self.root, op, intent, args)
+    }
+
+    pub(super) fn ok_in(
+        &self,
+        root: &Path,
+        op: &'static str,
+        intent: AccessIntent,
+        args: &[String],
+    ) -> Result<String, String> {
+        let target = GhTarget::Repo {
+            owner: self.owner.clone(),
+            repo: self.name.clone(),
+        };
+        let out = GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
+            .program(&self.gh)
+            .current_dir(root)
+            .args(args)
+            .run();
         if out.succeeded() {
             Ok(out.stdout_trimmed())
         } else {
@@ -227,10 +230,61 @@ impl GhLifecycleForge {
             ))
         }
     }
+
+    /// The comments of `pr` by trusted authors only, oldest first, each with
+    /// the forge's own fields (`comment_trust` filters before any marker is
+    /// read). Shared by the body-only and the dated listing.
+    fn trusted_listing(&self, pr: u32) -> Result<Vec<serde_json::Value>, String> {
+        let root = self.trusted_root.as_deref().ok_or_else(|| {
+            format!("no verified checkout for the comment trust policy of {}", self.nwo())
+        })?;
+        let text = self.ok_in(
+            root,
+            "merge_queue.pr_comments",
+            AccessIntent::Read,
+            &[
+                s("api"),
+                format!("repos/{}/issues/{pr}/comments?per_page=100", self.nwo()),
+                s("--paginate"),
+            ],
+        )?;
+        crate::comment_trust::TrustPolicy::for_root(root)
+            .trusted_listing(text.as_bytes())
+            .ok_or_else(|| "comment listing could not be parsed".to_string())
+    }
 }
 
 fn s(v: &str) -> String {
     v.to_string()
+}
+
+/// Decode an already trusted comment listing into dated comments. A comment
+/// without a body is an error; one without a creation time keeps `None`, so
+/// its markers never count as newer than anything (#17709). Pure.
+///
+/// # Errors
+///
+/// A trusted record has no `body`.
+pub fn parse_dated_comments(
+    records: Vec<serde_json::Value>,
+) -> Result<Vec<TrustedComment>, String> {
+    records
+        .into_iter()
+        .map(|c| {
+            let body = c
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("trusted comment without a body")?
+                .to_string();
+            Ok(TrustedComment {
+                body,
+                created_at: c
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_str)
+                    .map(s),
+            })
+        })
+        .collect()
 }
 
 /// Decode `GET repos/<nwo>/pulls/<n>`. Pure.
@@ -307,18 +361,15 @@ impl LifecycleForge for GhLifecycleForge {
     }
 
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String> {
-        let text = self.ok(
-            "merge_queue.pr_comments",
-            AccessIntent::Read,
-            &[
-                s("api"),
-                format!("repos/{}/issues/{pr}/comments?per_page=100", self.nwo()),
-                s("--paginate"),
-            ],
-        )?;
-        crate::comment_trust::TrustPolicy::for_root(&self.root)
-            .trusted_bodies(text.as_bytes())
-            .ok_or_else(|| "comment listing could not be parsed".to_string())
+        Ok(self
+            .trusted_listing(pr)?
+            .into_iter()
+            .filter_map(|c| c.get("body").and_then(serde_json::Value::as_str).map(s))
+            .collect())
+    }
+
+    fn trusted_comments_dated(&self, pr: u32) -> Result<Vec<TrustedComment>, String> {
+        parse_dated_comments(self.trusted_listing(pr)?)
     }
 
     fn post_comment(&self, pr: u32, body: &str) -> Result<(), String> {
@@ -561,14 +612,17 @@ fn with_live<R>(
     Live::Ran(f(&ctx, &forge))
 }
 
+/// The merge-group authorization pass for one workspace: evaluate every live
+/// group and publish its status. No-op in direct mode. Called on its own
+/// schedule ([`super::group_schedule`]), not by the claim pass (#17666).
+pub(super) fn group_tick(gh: &Path, root: &Path) {
+    with_live(gh, root, |_, f| super::group_run::tick_groups(&gh.to_string_lossy(), f));
+}
+
 /// The daemon's periodic pass: reconcile every pending queued PR so a drop or
 /// a merge is seen within one successful tick. No-op in direct mode.
 pub fn daemon_tick(gh: &Path, root: &Path) {
-    let gh_s = gh.to_string_lossy().to_string();
-    let Live::Ran(res) = with_live(gh, root, |c, f| {
-        super::group_run::tick_groups(&gh_s, f);
-        sweep(c)
-    }) else {
+    let Live::Ran(res) = with_live(gh, root, |c, _| sweep(c)) else {
         return;
     };
     match res {
@@ -602,6 +656,9 @@ pub fn unresolved_line(why: &str) -> String {
 #[must_use]
 pub fn revoke_for_root(gh: &Path, root: &Path, pr: u32, reason: &str) -> Option<String> {
     match with_live(gh, root, |ctx, forge| {
+        // The group pass runs on another thread: without this, a group it
+        // read as granted could get its `success` posted over this re-fail.
+        let _writes = super::group_run::lock_group_writes();
         revoke_for_transition_groups(ctx, forge, pr, reason).map(|rev| group_transition_line(&rev))
     }) {
         Live::Direct => None,

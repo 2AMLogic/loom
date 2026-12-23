@@ -14,7 +14,9 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 
 use super::authz::{CheckConclusion, DenyReason, HandoffError, REQUIRED_CHECK_CONTEXT};
 use super::events::{EventKind, EventSink, FileEventSink, MemoryEventSink, QueueEvent};
-use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent};
+use super::forge::{
+    latest_approval_at, GroupRun, LifecycleForge, PrSnapshot, RemovalEvent, TrustedComment,
+};
 use super::grants::{latest_record, GrantRecord};
 use super::group_authz::{StatusApi, StatusState};
 use super::lifecycle::*;
@@ -45,6 +47,13 @@ struct Gh {
     state: Cell<PrState>,
     labels: RefCell<Vec<String>>,
     comments: RefCell<Vec<String>>,
+    /// Creation time of each comment, parallel to `comments`; `None` when
+    /// the forge gave none (#17709).
+    comment_times: RefCell<Vec<Option<String>>>,
+    /// What `post_comment` stamps on what it posts.
+    clock: Cell<DateTime<Utc>>,
+    /// Only the dated comment listing is unreadable.
+    times_down: Cell<bool>,
     queued: RefCell<Option<String>>,
     check: RefCell<Option<CheckConclusion>>,
     removals: RefCell<Vec<RemovalEvent>>,
@@ -70,6 +79,9 @@ impl Gh {
             state: Cell::new(PrState::Open),
             labels: RefCell::new(vec!["loom:pr".into()]),
             comments: RefCell::new(vec![verdict(SHA1)]),
+            comment_times: RefCell::new(vec![Some(ts(t0()))]),
+            clock: Cell::new(t0()),
+            times_down: Cell::new(false),
             queued: RefCell::new(None),
             check: RefCell::new(None),
             removals: RefCell::new(Vec::new()),
@@ -96,6 +108,20 @@ impl Gh {
     }
     fn has_label(&self, l: &str) -> bool {
         self.labels.borrow().iter().any(|x| x == l)
+    }
+    /// A trusted comment the forge created at `at` (`None`: no time given).
+    fn add_comment(&self, body: String, at: Option<DateTime<Utc>>) {
+        self.comments.borrow_mut().push(body);
+        self.comment_times.borrow_mut().push(at.map(ts));
+    }
+    /// The bodies of the comments carrying `needle`.
+    fn find(&self, needle: &str) -> Vec<String> {
+        self.comments
+            .borrow()
+            .iter()
+            .filter(|c| c.contains(needle))
+            .cloned()
+            .collect()
     }
     /// GitHub evaluates the required check on the merge group.
     fn run_check(&self) {
@@ -225,12 +251,29 @@ impl LifecycleForge for Gh {
         }
         Ok(self.comments.borrow().clone())
     }
+    fn trusted_comments_dated(&self, _pr: u32) -> Result<Vec<TrustedComment>, String> {
+        self.tick();
+        if self.comments_down.get() || self.times_down.get() {
+            return Err("HTTP 502".into());
+        }
+        let times = self.comment_times.borrow();
+        Ok(self
+            .comments
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(i, body)| TrustedComment {
+                body: body.clone(),
+                created_at: times.get(i).cloned().flatten(),
+            })
+            .collect())
+    }
     fn post_comment(&self, _pr: u32, body: &str) -> Result<(), String> {
         self.tick();
         if self.comments_down.get() {
             return Err("HTTP 502".into());
         }
-        self.comments.borrow_mut().push(body.into());
+        self.add_comment(body.into(), Some(self.clock.get()));
         Ok(())
     }
     fn edit_labels(&self, _pr: u32, add: &[&str], remove: &[&str]) -> Result<(), String> {
@@ -906,6 +949,219 @@ fn a_removal_older_than_the_grant_is_not_this_drop() {
     ));
 }
 
+// --------------------------------------------- stale removals (#17709)
+
+const CONFLICT: &str = "merge_conflict";
+
+/// A grant at `SHA1`, dropped by GitHub for `reason` at `t0()+3m`, with the
+/// fix pushed as `SHA2` before Loom gets to the removal.
+fn moved_head_drop(reason: &str) -> (Gh, MemoryEventSink) {
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    hand(&gh, &ev).unwrap();
+    gh.github_drops(Some(reason), t0() + Duration::minutes(3));
+    *gh.head.borrow_mut() = SHA2.into();
+    (gh, ev)
+}
+
+fn revoke_comments(gh: &Gh) -> Vec<String> {
+    gh.find("loom:merge-queue-revoke")
+}
+
+#[test]
+fn a_late_removal_for_an_earlier_head_keeps_the_new_heads_approval() {
+    for reason in [CONFLICT, FAILED_CHECKS] {
+        let (gh, ev) = moved_head_drop(reason);
+        gh.add_comment(verdict(SHA2), Some(t0() + Duration::minutes(31)));
+        let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+        let r = reconcile_pr(&c, PR);
+        assert!(matches!(r, Reconciled::Continue(Some(_))), "{reason:?}: {r:?}");
+        let rep = render_reconciled(PR, &r);
+        assert_eq!(rep.code, 0);
+        assert!(
+            rep.stdout[0].starts_with("LOOM-MERGE-QUEUE-CONTINUE"),
+            "the verdict `step` hands off on: {:?}",
+            rep.stdout
+        );
+        assert_eq!(*gh.labels.borrow(), vec!["loom:pr".to_string()], "{reason:?}");
+        let revoke = revoke_comments(&gh);
+        assert_eq!(revoke.len(), 1, "{reason:?}");
+        assert!(
+            revoke[0].contains(&format!("earlier head (`{SHA1}`)"))
+                && revoke[0].contains(&format!("current head (`{SHA2}`)"))
+                && revoke[0].contains("labels are unchanged"),
+            "{}",
+            revoke[0]
+        );
+        assert!(!revoke[0].contains("Doctor"), "{}", revoke[0]);
+        assert_eq!(revoke[0].matches("Classified as").count(), 1);
+        // No longer pending for that grant: a second pass posts nothing.
+        assert_eq!(kinds(&ev), vec![EventKind::Enqueued, EventKind::Removed]);
+        assert!(ev.pending().unwrap().is_empty());
+        let posted = gh.comments.borrow().len();
+        assert_eq!(reconcile_pr(&c, PR), Reconciled::Continue(None));
+        assert_eq!(gh.comments.borrow().len(), posted);
+        assert_eq!(*gh.labels.borrow(), vec!["loom:pr".to_string()]);
+        // On CONTINUE, `step` hands the new head off in the same call.
+        let out = handoff(&c, PR, SHA2, &required_ok);
+        assert!(matches!(out, Ok(EnqueueOutcome::Enqueued { .. })), "{reason:?}: {out:?}");
+        assert_eq!(gh.queued.borrow().as_deref(), Some(SHA2));
+        assert_eq!(gh.count("loom:merge-queue-grant"), 2, "a fresh grant, not the old one");
+    }
+}
+
+#[test]
+fn a_late_removal_for_an_earlier_head_leaves_a_head_awaiting_review_alone() {
+    let (gh, ev) = moved_head_drop(CONFLICT);
+    // The staleness pass already swapped the approval for a review request.
+    *gh.labels.borrow_mut() = vec!["loom:review-requested".into()];
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+    assert!(matches!(reconcile_pr(&c, PR), Reconciled::Continue(Some(_))));
+    assert_eq!(*gh.labels.borrow(), vec!["loom:review-requested".to_string()]);
+    assert_eq!(revoke_comments(&gh).len(), 1);
+}
+
+#[test]
+fn a_same_head_removal_approved_again_after_it_leaves_the_labels_alone() {
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    hand(&gh, &ev).unwrap();
+    gh.github_drops(Some(CONFLICT), t0() + Duration::minutes(3));
+    gh.add_comment(verdict(SHA1), Some(t0() + Duration::minutes(50)));
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+    assert!(matches!(reconcile_pr(&c, PR), Reconciled::Continue(Some(_))));
+    assert!(gh.has_label("loom:pr") && !gh.has_label("loom:changes-requested"));
+    let revoke = revoke_comments(&gh);
+    assert_eq!(revoke.len(), 1);
+    let approved_at = ts(t0() + Duration::minutes(50));
+    assert!(
+        revoke[0].contains(&format!("approved again at {approved_at}"))
+            && revoke[0].contains("labels are unchanged"),
+        "{}",
+        revoke[0]
+    );
+    assert!(!revoke[0].contains("Doctor"), "{}", revoke[0]);
+    assert_eq!(kinds(&ev), vec![EventKind::Enqueued, EventKind::Removed]);
+    assert!(matches!(
+        handoff(&c, PR, SHA1, &required_ok),
+        Ok(EnqueueOutcome::Enqueued { .. })
+    ));
+}
+
+#[test]
+fn a_removal_with_only_an_older_approval_is_routed_as_today_for_every_kind() {
+    let cases = [
+        (CONFLICT, RemovalKind::Conflict),
+        (FAILED_CHECKS, RemovalKind::CheckFailure),
+        ("checks_timed_out", RemovalKind::Timeout),
+        ("the head was updated", RemovalKind::HeadChanged),
+        ("manual", RemovalKind::Manual),
+        ("queue_cleared", RemovalKind::QueueCleared),
+        ("some_new_token", RemovalKind::Unknown),
+    ];
+    for (reason, kind) in cases {
+        // The fixture's approval was written at `t0`, before the removal.
+        let (gh, ev, r) = drop_with(Some(reason));
+        assert!(
+            matches!(r, Reconciled::Dropped { kind: k, route_error: None, .. } if k == kind),
+            "{reason:?}: {r:?}"
+        );
+        let route = super::removal::route(kind);
+        for l in route.add {
+            assert!(gh.has_label(l), "{reason:?}");
+        }
+        for l in route.remove {
+            assert!(!gh.has_label(l), "{reason:?}");
+        }
+        let revoke = revoke_comments(&gh);
+        assert_eq!(revoke.len(), 1, "{reason:?}");
+        assert!(revoke[0].contains(route.handler), "{reason:?}: {}", revoke[0]);
+        assert_eq!(kinds(&ev), vec![EventKind::Enqueued, EventKind::Removed]);
+    }
+}
+
+#[test]
+fn unreadable_approval_times_never_count_as_superseded() {
+    let later = t0() + Duration::minutes(50);
+    // The dated listing alone is unreadable.
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    hand(&gh, &ev).unwrap();
+    gh.github_drops(Some(CONFLICT), t0() + Duration::minutes(3));
+    gh.add_comment(verdict(SHA1), Some(later));
+    gh.times_down.set(true);
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+    assert!(is_kind(&reconcile_pr(&c, PR), RemovalKind::Conflict));
+    assert!(gh.has_label("loom:changes-requested") && !gh.has_label("loom:pr"));
+    // The approval carries no forge creation time.
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    hand(&gh, &ev).unwrap();
+    gh.github_drops(Some(CONFLICT), t0() + Duration::minutes(3));
+    gh.add_comment(verdict(SHA1), None);
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+    assert!(is_kind(&reconcile_pr(&c, PR), RemovalKind::Conflict));
+    assert!(gh.has_label("loom:changes-requested") && !gh.has_label("loom:pr"));
+}
+
+#[test]
+fn an_unknown_removal_still_asks_a_human_after_a_head_move() {
+    let (gh, ev) = moved_head_drop("some_new_token");
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0() + Duration::hours(1));
+    assert!(is_kind(&reconcile_pr(&c, PR), RemovalKind::Unknown));
+    assert!(gh.has_label("loom:operator"));
+    assert_eq!(revoke_comments(&gh).len(), 1);
+}
+
+#[test]
+fn the_newest_approval_of_the_head_is_dated_or_there_is_none() {
+    let dated = |body: &str, at: Option<&str>| TrustedComment {
+        body: body.into(),
+        created_at: at.map(str::to_string),
+    };
+    let (older, newer) = (ts(t0()), ts(t0() + Duration::minutes(50)));
+    // A 7-hex prefix names the head, as Judge writes it; an unmarked comment
+    // in between is not an approval.
+    let two = vec![
+        dated(&verdict("0123456"), Some(&older)),
+        dated("no marker here", Some(&newer)),
+    ];
+    assert_eq!(latest_approval_at(&two, SHA1), Some(t0()));
+    assert_eq!(latest_approval_at(&two, SHA2), None);
+    // The newest approval names another head: there is none for this one.
+    let three = vec![
+        two[0].clone(),
+        two[1].clone(),
+        dated(&verdict(SHA2), Some(&newer)),
+    ];
+    assert_eq!(latest_approval_at(&three, SHA1), None);
+    assert_eq!(latest_approval_at(&three, SHA2), Some(t0() + Duration::minutes(50)));
+    for none in [
+        dated(&verdict(SHA1), None),
+        dated(&verdict(SHA1), Some("yesterday")),
+        dated(&verdict("012345"), Some(&newer)),
+        dated(
+            "<!-- loom:verdict-sha sha=0123456789abcdef0123456789abcdef01234567 \
+             verdict=changes-requested -->",
+            Some(&newer),
+        ),
+    ] {
+        assert_eq!(latest_approval_at(&[none], SHA1), None);
+    }
+    assert_eq!(latest_approval_at(&[], SHA1), None);
+}
+
+#[test]
+fn a_dated_listing_keeps_a_missing_creation_time_as_none() {
+    use super::gh_lifecycle::parse_dated_comments;
+    let dated = parse_dated_comments(vec![
+        serde_json::json!({"body": "a", "created_at": "2026-10-06T10:00:00Z"}),
+        serde_json::json!({"body": "b", "created_at": null}),
+    ])
+    .unwrap();
+    assert_eq!(dated.len(), 2);
+    assert_eq!(dated[0].body, "a");
+    assert_eq!(dated[0].created_at.as_deref(), Some("2026-10-06T10:00:00Z"));
+    assert_eq!(dated[1].created_at, None);
+    assert!(parse_dated_comments(vec![serde_json::json!({"created_at": "x"})]).is_err());
+}
+
 // -------------------------------------------------------------- known gap
 
 #[test]
@@ -1204,7 +1460,7 @@ impl GroupForge for Groups {
         self.calls.set(self.calls.get() + 1);
         self.found.clone()
     }
-    fn latest_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
+    fn latest_writer_status(&self, _c: &str) -> Result<Option<(StatusState, String)>, String> {
         Ok(None)
     }
 }

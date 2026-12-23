@@ -822,6 +822,7 @@ pub fn role_record(
             }
             // #12027: read by `step_verdict`, not by the pick record.
             JournalEntry::Marker { .. }
+            | JournalEntry::DoctorProof { .. }
             | JournalEntry::Applied { .. }
             | JournalEntry::Hold { .. }
             | JournalEntry::Released { .. }

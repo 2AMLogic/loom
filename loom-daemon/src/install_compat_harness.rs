@@ -55,6 +55,12 @@
 //! the same cache, so a prompt that adopts a verb newer than
 //! `REQUIRES_DAEMON` fails direction B and names the prompt.
 //!
+//! Direction B also runs the installed files themselves (#16935,
+//! `role_migration`): `resync-installed.sh` moves a consumer's custom role
+//! to `.loom-project/roles/`, which only a daemon of 0.20.93 or later reads,
+//! and no probe for a verb can see that. The floor daemon is asked for the
+//! role before and after the real move.
+//!
 //! A violated claim is a [`Report::violations`] entry, and the CLI exits 1.
 //!
 //! A sibling of [`crate::install_compat`], not a child of it, on purpose:
@@ -71,6 +77,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 mod prompt_calls;
+mod role_migration;
 pub use prompt_calls::CommandTree;
 
 /// Where the release's own copy of this module lives, for reading an old
@@ -430,6 +437,10 @@ fn direction_b(
         record_gaps(&label, &daemon, &gaps, new_tree, report);
         report.notes.push(calls.summary(&label, &gaps));
     }
+    let resync = new_tree.join("scripts").join("resync-installed.sh");
+    if resync.is_file() {
+        role_migration::check(&daemon, &resync, &label, report)?;
+    }
     Ok(())
 }
 
@@ -556,7 +567,7 @@ fn record_gaps(label: &str, daemon: &Path, gaps: &Gaps, tree: &Path, report: &mu
     for (sub, files) in &gaps.missing {
         let users: Vec<String> = files.iter().map(|f| display(f, tree)).collect();
         report.violations.push(format!(
-            "{label}: daemon {} has no `{sub}` subcommand, called by {}",
+            "{label}: daemon {} does not support `{sub}`, called by {}",
             daemon.display(),
             users.join(", ")
         ));
@@ -679,7 +690,18 @@ impl Probe {
             .arg("--help")
             .stdin(Stdio::null());
         let outcome = crate::proc_exec::output(&mut cmd);
-        let result = classify_probe(&outcome);
+        let result = match (&outcome, classify_probe(&outcome)) {
+            // Bare-verb probes allow custom help exits (e.g. gh-shim). A
+            // clap option probe must parse the full argv successfully.
+            (Ok(out), Probed::Present) if sub.contains(" --") && !out.status.success() => {
+                if String::from_utf8_lossy(&out.stderr).contains("error: unexpected argument") {
+                    Probed::Missing
+                } else {
+                    Probed::Broken(format!("failed ({})", out.status))
+                }
+            }
+            (_, result) => result,
+        };
         match (&outcome, &result) {
             (Err(_), Probed::Broken(why)) => {
                 self.unusable.insert(key.0, why.clone());
@@ -706,10 +728,7 @@ impl Probe {
                             daemon.display()
                         )
                     } else {
-                        format!(
-                            "`{} {sub} --help` {why}; a crash does not show that `{sub}` exists",
-                            daemon.display()
-                        )
+                        format!("inconclusive probe: `{} {sub} --help` {why}", daemon.display())
                     };
                     if self.reported.insert(text.clone()) {
                         gaps.broken.push(text);

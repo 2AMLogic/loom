@@ -32,6 +32,9 @@
 //! | Per-account concurrency cap, enforced at selection (#8424) | [`limits`], [`inflight`], [`select`] |
 //! | Reset-aligned cooldowns: provider-reported reset, else the configured plan window (#11286) | [`reset`], [`limits`] |
 //! | In-run exhaustion marking for a live daemon-dispatched sweep (#11286) | [`live_watch`] |
+//! | A shared key's automatic mark published to the fleet and every host's honoured before launch (#16597) | [`fleet`] |
+//! | A later provider success releasing the automatic marks it proves over, on every host (#16597) | [`fleet`], [`bad_marks::release_for_class`] |
+//! | A Z.ai key's transient refusals at the egress proxy backing off per key, reset by an admitted request (#16600) | [`bad_marks::backoff`], [`reset::local_backoff_secs`] |
 //!
 //! Two rows stay open, both documented where they bite rather than hidden: no
 //! health probe exists for an opaque API key, so [`select`] leaves its ranking
@@ -41,6 +44,7 @@
 
 pub mod bad_marks;
 pub mod classify;
+pub mod fleet;
 pub mod inflight;
 pub mod ingest;
 pub mod limits;
@@ -53,10 +57,11 @@ pub mod select;
 pub mod sync;
 
 pub use bad_marks::{
-    escalate_bad_for_class, is_bad_for_class, mark_bad, mark_bad_for_class, unmark,
-    unmark_for_class, BadMark, MarkWrite,
+    escalate_bad_for_class, is_bad_for_class, mark_bad, mark_bad_for_class, release_for_class,
+    unmark, unmark_for_class, BadMark, MarkWrite, Release, ReleaseOutcome,
 };
 pub use classify::{classify, Classification};
+pub use fleet::{reconcile, recovered, Captain, Link, Site, Snapshot};
 pub use ingest::{ingest_launch_log, LaunchFeedback};
 pub use limits::{AccountLimits, ConfiguredLimits, LimitSource};
 pub use paths::PoolReadError;

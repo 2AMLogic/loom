@@ -70,12 +70,38 @@
 //! tick at `pass_limit` with its slots empty. The ledger cools each refused
 //! pair, so the same PR is not drawn again before the cooldown ends.
 //!
+//! An **excluded-runtime refusal** ([`REFUSAL_RUNTIME_EXCLUDED`], #17336: an
+//! independent second review drawn on a runtime the first approval already
+//! used, #16709) is a cheap pass on its own bound,
+//! [`MAX_FREE_RUNTIME_EXCLUDED_PER_TICK`]. It is refused at spawn before any
+//! lock, claim or session, and while every other runtime is out of quota the
+//! same Judge PRs stay at the top of the weighted draw: charged as ordinary
+//! passes, ~32 of them ended every tick at `pass_limit` with Claude-eligible
+//! work behind them unreached. The refusal is still counted in
+//! [`TickReport`]'s pass counts and reads as a `HostConstraint` row. The ledger
+//! cools each refused pair (`step_end::ledger_reason`), so steady state is one
+//! draw per pair per cooldown, not one per tick.
+//!
 //! An **unverifiable claim** ([`REFUSAL_CLAIM_UNVERIFIED`]) is the exception
 //! to "draw again" (#12260): the pre-claim's lease reads and post run on the
 //! forge owner's writer installation, so when one cannot be verified (in
 //! practice, that installation is rate-limited) every other draw of the
 //! same owner fails the same way. Every workspace of that owner leaves the
 //! draw for the rest of the tick; other owners keep drawing.
+//!
+//! A **content-creation block** (#17575, [`REFUSAL_CONTENT_BLOCKED`]: the
+//! pre-claim's lease comment was refused because GitHub blocked content
+//! creation) is the fleet's, not one owner's: the refusal told the captain,
+//! which holds every host's claim, and every workspace leaves the draw for
+//! the rest of the tick. So does the captain's own [`REFUSAL_CAPTAIN_WRITE_HELD`]
+//! while that hold stands, and its [`REFUSAL_CAPTAIN_WRITE_QUEUED`] while the
+//! writer identity's content-creation budget is out (#17578) — cheap passes,
+//! since no forge call ran.
+//!
+//! A **spawn that outlasts the tick's wait** ([`SpawnResult::Pending`],
+//! #14560, [`super::spawn_wait`]) ends the tick's draws and keeps its slot. Its
+//! workspace waits in later ticks ([`StepWorkspace::spawn_pending`]) until the
+//! attempt settles.
 //!
 //! Pure over its inputs: the listing, the classification and the weighing
 //! happen before ([`super::gather`]), and the spawn is the caller's. That
@@ -88,6 +114,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::item_draw::{
     Candidate, DrawError, DrawRecord, ItemDraw, PoolKnobs, RepoTerms, SeedKey, Weighing,
 };
+use super::spawn_wait::SPAWN_PENDING;
 use crate::observability::pick_decision::{item_draw_record, ItemDrawPool, ItemDrawWorkspace};
 use crate::step_role::StepRole;
 use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
@@ -98,6 +125,9 @@ use crate::work_finder::ready_queue::TickQueueRow;
 use crate::work_finder::step_item::{Lane, PassReason};
 use crate::work_finder::RepoDepth;
 use crate::work_finder::{PriorityCandidate, TickReport};
+
+/// The checkout's installed helper cannot enforce Builder worktree ownership.
+pub(crate) const REFUSAL_INSTALL_INCOMPATIBLE: &str = "install_incompatible";
 
 /// At most this many item draws fill one slot (design §4.2 step 4).
 pub const MAX_DRAWS_PER_SLOT: u32 = 8;
@@ -135,6 +165,18 @@ pub const REFUSAL_CI_PENDING: &str = crate::sweep_registry::step_spawn::CI_PENDI
 /// failure (#12700) in another coat. Its own bound: more than a lost claim's
 /// (no claim subprocess), fewer than a captain's (a forge read each).
 pub const MAX_FREE_CI_PENDING_PER_TICK: u32 = 64;
+/// The spawn refusal when no runtime on this host can serve an independent review:
+/// a host constraint, and a cheap pass like a captain refusal (#17336).
+pub const REFUSAL_RUNTIME_EXCLUDED: &str = "runtime_excluded";
+/// At most this many [`REFUSAL_RUNTIME_EXCLUDED`] refusals in one tick are
+/// free (#17336): they spend no pass and no slot draw. The refusal is made
+/// before any lock, claim or forge call, so, like a captain refusal, its bound
+/// is larger than a lost claim's. When every non-Claude runtime is out of
+/// quota the 2026-12-09 incident saw ~80 such PRs per host sit at the top of
+/// the draw; a bound above that reaches the Claude-eligible work behind them,
+/// and draws stay without replacement, so the tick still ends when its pool
+/// drains.
+pub const MAX_FREE_RUNTIME_EXCLUDED_PER_TICK: u32 = 128;
 /// The reason a second Champion merge in one repo is held back (design §6):
 /// the queue row's detail. Since #12494 it is not a pass: the item leaves the
 /// pool before the draw ([`exclude_claimed`], [`ItemDraw::close_steps`]).
@@ -178,6 +220,22 @@ pub const REFUSAL_CLAIM_UNVERIFIED: &str = "claim_unverified";
 /// and the route hold armed from the handoff keeps the owner out of the next
 /// ticks' pools until its reset.
 pub const REFUSAL_WRITER_LIMITED: &str = crate::writer_limit::OUTCOME;
+/// The spawn refusal of a lease comment GitHub refused as content creation
+/// (`sweep_registry::step_spawn`, #17575): the block is the writer
+/// identity's, not this route's, so every workspace leaves the draw for the
+/// rest of the tick, and the refusal told the captain, which holds the fleet.
+pub const REFUSAL_CONTENT_BLOCKED: &str = crate::writer_limit::CONTENT_BLOCK_OUTCOME;
+/// The fleet-dispatch server's refusal while its fleet-wide hold on
+/// content-creating writes stands (#17575): a cheap pass like
+/// [`REFUSAL_CAPTAIN_HELD`] (no forge call ran), and every later claim this
+/// tick would be refused the same way, so the draw ends.
+pub const REFUSAL_CAPTAIN_WRITE_HELD: &str = "captain_write_held";
+/// The fleet-dispatch server's refusal while the writer identity's
+/// content-creation budget has no permit for the claim's lease comment
+/// (#17578): a cheap pass like [`REFUSAL_CAPTAIN_WRITE_HELD`], and the
+/// budget is the identity's, so every later claim this tick would be
+/// refused the same way and the draw ends.
+pub const REFUSAL_CAPTAIN_WRITE_QUEUED: &str = "captain_write_queued";
 /// The spawn refusal of a claim a peer won first: a cheap pass (module docs,
 /// #12410).
 pub const REFUSAL_CLAIM_LOST: &str = "claim_lost";
@@ -282,6 +340,27 @@ fn close_owner(
     resolved
 }
 
+/// [`close_owner`] for every workspace at once: the reason is the fleet's,
+/// not one owner's (#17575: GitHub blocked content creation, or the captain
+/// holds the fleet for it), so the rest of the tick draws nothing.
+fn close_fleet(
+    workspaces: &[StepWorkspace],
+    draw: &mut ItemDraw,
+    rows: &mut [TickQueueRow],
+    reason: &str,
+) -> usize {
+    let mut resolved = 0usize;
+    for w in workspaces {
+        draw.close_repo(w.idx);
+    }
+    for row in rows.iter_mut().filter(|r| r.disposition.is_none()) {
+        row.disposition = Some(Qd::DeferredCapacity);
+        row.detail = Some(reason.to_string());
+        resolved += 1;
+    }
+    resolved
+}
+
 static TICK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The next value of this process's tick counter, the `loom-draw/v3` seed's
@@ -328,6 +407,20 @@ pub struct StepWorkspace {
     /// writer wait instead of drawing and being refused. `None` while the
     /// route is usable or unknown.
     pub writer_hold: Option<WriterHold>,
+    /// A spawn an earlier tick stopped waiting for still runs here (#14560):
+    /// the workspace waits, so it never has two at once.
+    pub spawn_pending: bool,
+}
+
+impl StepWorkspace {
+    /// Why the workspace's candidates wait before the draw, and until when
+    /// if that is known: its queue rows' `detail` and `held_until`.
+    fn draw_hold(&self) -> Option<(&str, Option<i64>)> {
+        match &self.writer_hold {
+            Some(hold) => Some((&hold.detail, Some(hold.until_epoch))),
+            None => self.spawn_pending.then_some((SPAWN_PENDING, None)),
+        }
+    }
 }
 
 /// A workspace's writer route hold (#13746): why its write-needing
@@ -394,6 +487,11 @@ pub enum SpawnResult {
     /// A gate or the claim refused it: a pass, with its closed reason token
     /// (`loom.dispatch.step`'s `loom.dispatch.reason`).
     Refused(String),
+    /// Still running when the tick stopped waiting for it (#14560): it settles
+    /// on its own thread, and holds its slot and its workspace until then. A
+    /// spawner answers this only once its wait has ended, and from then on is
+    /// [`StepSpawner::held`], so no later round meets the workspace.
+    Pending,
 }
 
 /// Spawns one step in workspace `idx`.
@@ -404,10 +502,11 @@ pub trait StepSpawner {
     /// answer **in `batch` order**. The tick applies the answers in that
     /// order, so a spawner may run them concurrently. The default runs them
     /// one after another.
-    /// Whether spawning must stop for the rest of the tick (#12298): the
-    /// shared GitHub rate-limit breaker tripped since the tick started, so
-    /// every pre-claim would be a failed forge call. Asked before each
-    /// round's batch. The default never stops.
+    /// Whether spawning must stop for the rest of the tick: the shared GitHub
+    /// rate-limit breaker tripped since the tick started, so every pre-claim
+    /// would be a failed forge call (#12298), or the tick's wait on its spawns
+    /// ended (#14560). Asked before each round's batch. The default never
+    /// stops.
     fn held(&mut self) -> Option<&'static str> {
         None
     }
@@ -456,8 +555,7 @@ pub struct StepTick {
 }
 
 /// The inputs a step on `item` sends the captain (#16722): its kind (the
-/// step's wire name) and the fingerprint its gather computed, or `None` when
-/// the kind is not compared by input or the gather set none. Pure.
+/// step's wire name) and the fingerprint its gather computed. Pure.
 #[must_use]
 pub fn step_inputs(
     step: crate::work_finder::step_item::Step,
@@ -485,6 +583,12 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #13746: a writer rate limit is a waiting state, not an error — the
         // route holds until its reset, and the row names it.
         REFUSAL_WRITER_LIMITED => Qd::DeferredCapacity,
+        // #17575: GitHub blocked content creation (this host's write), or the
+        // captain holds the fleet for it — a wait for the block to lift, on
+        // every route at once. So is #17578's budget: a wait for a permit.
+        REFUSAL_CAPTAIN_WRITE_HELD | REFUSAL_CAPTAIN_WRITE_QUEUED | REFUSAL_CONTENT_BLOCKED => {
+            Qd::DeferredCapacity
+        }
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
@@ -494,6 +598,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // The installed helper may have changed since the pool was shaped.
+        REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
         // #16709: an independent second review refused because this draw
         // admitted a runtime the first approval already used
         // (`runtime_excluded`) waits for another runtime or host, like
@@ -502,11 +608,13 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
-        | "runtime_excluded"
+        | REFUSAL_RUNTIME_EXCLUDED
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
-        "workspace_commands_missing" => Qd::WorkspaceCommandsMissing,
+        "workspace_commands_missing" | crate::sweep_registry::step_spawn::UNRESOLVED => {
+            Qd::WorkspaceCommandsMissing
+        }
         crate::sweep_registry::ALREADY_LANDED_REASON => Qd::AlreadyLanded,
         PASS_MERGE => Qd::LeaseHeld,
         _ => Qd::DispatchError,
@@ -567,7 +675,7 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
         taken.push(ExcludedItem {
             item: c.item.clone(),
             exclusion,
-            gate_until: None,
+            gate: None,
         });
         false
     });
@@ -586,34 +694,18 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
 /// repo's open-PR listing failed, so a PR linked only by its branch is
 /// invisible and a Builder step could duplicate it. Pure.
 pub fn exclude_builders(w: &mut Weighing) -> usize {
-    use super::item_draw::{ExcludedItem, Exclusion};
-    let before = w.pool.len();
-    let mut taken: Vec<ExcludedItem> = Vec::new();
-    w.pool.retain(|c| {
-        if c.step != crate::work_finder::step_item::Step::Builder {
-            return true;
-        }
-        taken.push(ExcludedItem {
-            item: c.item.clone(),
-            exclusion: Exclusion::Pass(PassReason::SharedPr),
-            gate_until: None,
-        });
-        false
-    });
-    w.excluded_items.extend(taken);
-    let removed = before - w.pool.len();
-    if removed > 0 {
-        *w.excluded
-            .entry(Exclusion::Pass(PassReason::SharedPr))
-            .or_default() += removed;
-    }
-    removed
+    w.exclude_where(super::item_draw::Exclusion::Pass(PassReason::SharedPr), |c| {
+        c.step == crate::work_finder::step_item::Step::Builder
+    })
 }
 
 /// The closed-set skip reason a spawn refusal reads as on `pick.decision`.
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
         Qd::LeaseHeld => PickSkipReason::InFlight,
+        Qd::HostConstraint if reason == REFUSAL_INSTALL_INCOMPATIBLE => {
+            PickSkipReason::HostConstraint
+        }
         Qd::HostConstraint => PickSkipReason::Quota,
         Qd::DeferredCapacity => PickSkipReason::Cap,
         Qd::AlreadyLanded => PickSkipReason::AlreadyLanded,
@@ -633,9 +725,10 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 &mut report.skipped_in_flight
             }
             E::Pass(PassReason::SharedPr) => &mut report.skipped_pr_open,
-            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted | E::HostConstraint => {
-                &mut report.skipped_host_constraint
-            }
+            E::Pass(PassReason::CapabilityMissing)
+            | E::PoolExhausted
+            | E::InstallIncompatible
+            | E::HostConstraint => &mut report.skipped_host_constraint,
             E::BuildBackoff => &mut report.deferred_build_backoff,
             E::CoolingDown
             | E::Pass(
@@ -645,6 +738,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::AuthorGateHeld
                 | PassReason::Conflicting
                 | PassReason::Stacked
+                | PassReason::OrphanStackMarkersUnknown
                 | PassReason::OperatorLinkUnverified
                 | PassReason::QueueMembershipUnknown,
             ) => &mut report.skipped_noop_cooldown,
@@ -658,6 +752,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::Blocked
                 | PassReason::Epic
                 | PassReason::Tracker
+                | PassReason::Digest
                 | PassReason::Proposal
                 | PassReason::NoStage
                 | PassReason::Draft
@@ -752,12 +847,28 @@ pub fn run_with_offers(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
 ) -> StepTick {
-    run_with_role_holds(workspaces, limits, seed, knobs, spawner, offers, &BTreeSet::new())
+    run_with_role_holds(
+        workspaces,
+        limits,
+        seed,
+        knobs,
+        spawner,
+        offers,
+        &BTreeSet::new(),
+        &mut |_| {},
+    )
 }
 
 /// As above, also skip worker-held roles in the local draw. A fresh captain
 /// offer may still take its candidate through the ordinary gates.
-#[allow(clippy::too_many_lines)] // one loop, kept whole so the pass rules read in order.
+///
+/// `on_listed` runs once, before the first spawn, with the report as it
+/// stands once every workspace's pool is seeded and the holds known before
+/// the draw are applied (#14560): every pooled row is there, the ones no
+/// draw has reached yet with no disposition. The spawns are the tick's slow
+/// part, so the loop publishes the queue count from that snapshot instead
+/// of waiting for the draws.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one loop, kept whole so the pass rules read in order.
 pub(crate) fn run_with_role_holds(
     mut workspaces: Vec<StepWorkspace>,
     limits: StepTickLimits,
@@ -766,6 +877,7 @@ pub(crate) fn run_with_role_holds(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
     local_role_holds: &BTreeSet<&str>,
+    on_listed: &mut dyn FnMut(&mut TickReport),
 ) -> StepTick {
     let mut pass_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut draws_taken = 0usize;
@@ -797,13 +909,14 @@ pub(crate) fn run_with_role_holds(
             // #13746: a workspace whose writer route is confirmed exhausted
             // waits before the draw — no draw, no spawn, no refusal span.
             // Its row names the reason and the reset instead.
-            if let Some(hold) = &ws.writer_hold {
+            // A workspace whose earlier spawn still runs waits the same way.
+            if let Some((detail, until)) = ws.draw_hold() {
                 report.queue.push(TickQueueRow {
                     key: key_of(ws, c),
                     disposition: Some(Qd::DeferredCapacity),
-                    detail: Some(hold.detail.clone()),
+                    detail: Some(detail.to_string()),
                     updated_at: None,
-                    held_until: chrono::DateTime::from_timestamp(hold.until_epoch, 0),
+                    held_until: until.and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
                     story_points: c.item.story_points,
                     step: Some(c.step),
                 });
@@ -820,10 +933,10 @@ pub(crate) fn run_with_role_holds(
                 step: Some(c.step),
             });
         }
-        // A writer-held workspace contributes no candidates to the draw
-        // (before the captain's offers are taken, too), so its route is
-        // never asked to write this tick (#13746).
-        if !ws.halted && ws.writer_hold.is_none() {
+        // A held workspace contributes no candidates to the draw (before the
+        // captain's offers are taken, too), so its writer route is never
+        // asked to write this tick (#13746).
+        if !ws.halted && ws.draw_hold().is_none() {
             repos.insert(
                 ws.idx,
                 RepoTerms {
@@ -855,6 +968,8 @@ pub(crate) fn run_with_role_holds(
             }
         }
     }
+    // #14560: the count is known here; the draws below only spend time.
+    on_listed(&mut report);
     let mut draw = ItemDraw::new(
         pool,
         repos,
@@ -908,6 +1023,7 @@ pub(crate) fn run_with_role_holds(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            hold_observation: c.item.hold_observation,
             inputs: step_inputs(c.step, &c.item),
             exclude_runtimes: c
                 .item
@@ -915,6 +1031,7 @@ pub(crate) fn run_with_role_holds(
                 .as_ref()
                 .map(|r| r.exclude_runtimes.clone())
                 .unwrap_or_default(),
+            cycle_grant: c.item.cycle_grant.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -941,6 +1058,10 @@ pub(crate) fn run_with_role_holds(
                 report.dispatched += 1;
                 offered_spawned += 1;
             }
+            SpawnResult::Pending => {
+                note_pending(&mut report, &key);
+                offered_spawned += 1;
+            }
             SpawnResult::Refused(reason) => {
                 let disposition = disposition_of(&reason);
                 if disposition == Qd::DispatchError {
@@ -965,6 +1086,15 @@ pub(crate) fn run_with_role_holds(
                     report.deferred_capacity +=
                         close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
                 }
+                if reason == REFUSAL_CONTENT_BLOCKED
+                    || reason == REFUSAL_CAPTAIN_WRITE_HELD
+                    || reason == REFUSAL_CAPTAIN_WRITE_QUEUED
+                {
+                    // #17575: the block is the fleet's; nothing else may
+                    // ask the captain for a lease comment this tick.
+                    report.deferred_capacity +=
+                        close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
+                }
                 *pass_counts.entry(reason).or_default() += 1;
             }
         }
@@ -983,11 +1113,13 @@ pub(crate) fn run_with_role_holds(
     // head of the next round.
     let concurrency = limits.spawn_concurrency.max(1);
     // Each open slot's draws and, of those, the free ones (`claim_lost`,
-    // captain and running-CI refusals), in the order the slots opened.
+    // captain, running-CI and excluded-runtime refusals), in the order the
+    // slots opened.
     let mut open: Vec<(u32, u32)> = Vec::new();
     let mut free_losses = 0u32;
     let mut free_captain = 0u32;
     let mut free_ci_pending = 0u32;
+    let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
@@ -1083,6 +1215,7 @@ pub(crate) fn run_with_role_holds(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        hold_observation: picked.item.hold_observation,
                         inputs: step_inputs(picked.step, &picked.item),
                         exclude_runtimes: picked
                             .item
@@ -1090,6 +1223,7 @@ pub(crate) fn run_with_role_holds(
                             .as_ref()
                             .map(|r| r.exclude_runtimes.clone())
                             .unwrap_or_default(),
+                        cycle_grant: picked.item.cycle_grant.clone(),
                     },
                     key,
                 });
@@ -1171,6 +1305,11 @@ pub(crate) fn run_with_role_holds(
                     report.dispatched += 1;
                     done.insert(p.slot);
                 }
+                // The slot is taken: the attempt may yet spawn into it.
+                SpawnResult::Pending => {
+                    note_pending(&mut report, &key);
+                    done.insert(p.slot);
+                }
                 SpawnResult::Refused(reason) => {
                     let disposition = disposition_of(&reason);
                     if disposition == Qd::DispatchError {
@@ -1190,17 +1329,26 @@ pub(crate) fn run_with_role_holds(
                             | REFUSAL_CAPTAIN_COOLDOWN
                             | REFUSAL_SKIPPED_UNCHANGED
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
+                            | REFUSAL_CAPTAIN_WRITE_HELD
+                            | REFUSAL_CAPTAIN_WRITE_QUEUED
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
+                    // An excluded-runtime refusal (#17336) has its own too.
+                    let runtime_excluded = reason == REFUSAL_RUNTIME_EXCLUDED;
                     let (spent, bound) = if captain {
                         (&mut free_captain, MAX_FREE_CAPTAIN_REFUSALS_PER_TICK)
                     } else if ci_pending {
                         (&mut free_ci_pending, MAX_FREE_CI_PENDING_PER_TICK)
+                    } else if runtime_excluded {
+                        (&mut free_runtime_excluded, MAX_FREE_RUNTIME_EXCLUDED_PER_TICK)
                     } else {
                         (&mut free_losses, MAX_FREE_CLAIM_LOST_PER_TICK)
                     };
                     let free_pass = !limits.fallback
-                        && (captain || ci_pending || reason == REFUSAL_CLAIM_LOST)
+                        && (captain
+                            || ci_pending
+                            || runtime_excluded
+                            || reason == REFUSAL_CLAIM_LOST)
                         && *spent < bound;
                     if free_pass {
                         *spent += 1;
@@ -1239,6 +1387,17 @@ pub(crate) fn run_with_role_holds(
                         };
                         report.deferred_capacity +=
                             close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
+                    }
+                    if reason == REFUSAL_CONTENT_BLOCKED
+                        || reason == REFUSAL_CAPTAIN_WRITE_HELD
+                        || reason == REFUSAL_CAPTAIN_WRITE_QUEUED
+                    {
+                        // #17575: GitHub blocked content creation, or the
+                        // captain holds the fleet for it: every repo leaves
+                        // the draw for the rest of the tick, and the rows
+                        // name the wait.
+                        report.deferred_capacity +=
+                            close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
                     }
                     if reason == REFUSAL_CAPTAIN_CAP {
                         // The captain holds this host at its cap: every repo
@@ -1363,6 +1522,12 @@ pub(crate) fn run_with_role_holds(
         merges_in_flight,
         draws_unspawned,
     }
+}
+
+/// The attempt on `key` outlasted the tick (#14560): its item still waits.
+fn note_pending(report: &mut TickReport, key: &PriorityCandidate) {
+    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(SPAWN_PENDING.to_string()));
+    report.deferred_capacity += 1;
 }
 
 /// Resolve the still-open queue row of `key` (the first one: an item has

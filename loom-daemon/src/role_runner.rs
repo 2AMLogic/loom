@@ -100,11 +100,13 @@
 //!   "env-var / built-in default").
 //! - **Precedence env > config > default** for `enabled`, the role subset,
 //!   and the cadence.
-//! - **One task per role**, each with its own ticker at that role's resolved
+//! - **One task per role**, each with its own timer at that role's resolved
 //!   interval (defaults mirror the commented-out `cron:` schedules in
 //!   `.github/workflows/loom-*.yml`: champion 10m, curator 5m, judge 5m,
 //!   auditor 10m, guide 15m) — so a fast-cadence role (curator) is not forced
-//!   onto a slow role's tick.
+//!   onto a slow role's tick. The timer follows the interval as it resolves
+//!   now ([`Cadence`], #17558): a burst overlay that quickens a role moves
+//!   its next tick, and its end moves the cadence back, with no restart.
 //! - **Multi-workspace** ([`spawn_multi_role_task`]): re-reads the workspace
 //!   registry each tick and, for every registered repo that has this role
 //!   enabled, runs one invocation — exactly like
@@ -893,6 +895,14 @@ pub trait RoleInvocationRunner {
     fn last_output(&self) -> Option<String> {
         None
     }
+
+    /// The workspace this runner invokes in, where a session's close-of-tick
+    /// telemetry is journalled. `None` for a runner with no workspace: the
+    /// ratification lane (#15911) then has nowhere to close a session's
+    /// record. Defaulted so a test double is unaffected.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The concrete [`RoleInvocationRunner`]: shells out to
@@ -1075,6 +1085,7 @@ fn note_pre_spawn_skip(logs_dir: &Path, role: &str, reason: &str) {
 }
 
 mod launch;
+pub(crate) use launch::failure_class::run_exit_class;
 use launch::run_role_with_timeout;
 
 /// SIGTERM the timed-out child's process group, give it [`TERMINATE_GRACE`]
@@ -1099,6 +1110,7 @@ pub(crate) fn terminate_timed_out(
     script: &Path,
     log_path: &Path,
     load_per_core: Option<f64>,
+    on_terminated: impl FnOnce(bool),
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
@@ -1116,9 +1128,7 @@ pub(crate) fn terminate_timed_out(
             Err(_) => break false,
         }
     };
-    if observed_exit {
-        crate::observability::lifecycle::role_child_exited("timeout");
-    }
+    on_terminated(observed_exit);
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
         Some(lpc) if lpc.is_finite() && lpc >= ROLE_TIMEOUT_LOAD_SATURATION_THRESHOLD => {
@@ -1135,19 +1145,93 @@ pub(crate) fn terminate_timed_out(
     }
 }
 
-/// Read the full contents of `path` (a role's own log file), for failure-
-/// detail construction that needs more than the retained tail — e.g.
-/// [`find_failure_sentinel`]'s full-file search (issues #6757, #8123). Empty string
-/// if unreadable, never panics — mirrors [`tail_of_file`]'s existing
-/// fail-safe read (the same underlying read this function factors out of).
+/// Read only the bytes appended to `path` after `cursor`, falling back to a
+/// full read from byte 0 if the file was truncated, replaced, or overwritten
+/// (`CursorAction::Reset`). Returns an empty string without opening `path`
+/// when the file is unchanged (`CursorAction::Unchanged`).
+#[must_use]
+fn read_role_log_since(
+    path: &Path,
+    cursor: &crate::observability::ops::quota::tail::FileCursor,
+    tick_anchor: &str,
+) -> String {
+    use crate::observability::ops::quota::tail::CursorAction;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    if cursor.classify(&meta) == CursorAction::Unchanged {
+        return String::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if let CursorAction::Append(offset) = cursor.classify(&meta) {
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        let section = String::from_utf8_lossy(&buf);
+        if let Some(invocation) = model_resolution::role_log_invocation(&section, tick_anchor) {
+            return invocation.to_owned();
+        }
+        // Truncation and regrowth may put this tick's header before the old EOF.
+        if file.rewind().is_err() {
+            return String::new();
+        }
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    model_resolution::role_log_invocation(&String::from_utf8_lossy(&buf), tick_anchor)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Read the full contents of `path` (a role's own log file) for unit tests
+/// that drive file-path wrappers directly.
+#[cfg(test)]
 #[must_use]
 fn read_role_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line.
+/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line
+/// by seeking near EOF instead of reading the entire append-only role log.
 fn tail_of_file(path: &Path) -> String {
-    truncate_tail(&read_role_log(path))
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    // +4 bytes covers any broken multi-byte UTF-8 sequence at the seek point
+    // while keeping `len - MAX_OUTPUT_TAIL_BYTES` at the exact same offset as
+    // a full-file read.
+    let window = (MAX_OUTPUT_TAIL_BYTES + 4) as u64;
+    let start = len.saturating_sub(window);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(window).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    truncate_tail(&String::from_utf8_lossy(&buf))
 }
 
 /// Truncate captured output to the last [`MAX_OUTPUT_TAIL_BYTES`] bytes (the
@@ -1195,6 +1279,15 @@ pub struct RoleRunnerConfig {
     /// uniformly to every enabled role's cadence (a zero/invalid value is
     /// dropped to `None`, falling through to that role's own default).
     pub interval_secs: Option<u64>,
+    /// `autonomous.roleRunner.roleIntervalSecs` — a per-role cadence,
+    /// `{"<role>": N}` (#17558), above the uniform [`interval_secs`](Self::interval_secs)
+    /// and below the env var, exactly as `roleModels` sits above `model`.
+    /// Keys are lower-cased and trimmed; a zero, negative or non-integer
+    /// value is dropped **per entry**, so one bad row never silences the
+    /// others; an absent or non-object map is empty and changes nothing.
+    /// This is the key a burst overlay names to quicken some roles and leave
+    /// the rest at their cadence.
+    pub role_interval_secs: BTreeMap<String, u64>,
     /// `autonomous.roleRunner.onIdle` — the subset of [`DEFAULT_ROLES`] (by
     /// name) to fire on the work-finder **idle edge** (#4364), in addition to
     /// (never replacing) the interval cadence. Unlike [`roles`](Self::roles),
@@ -1449,6 +1542,25 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
         })
         .unwrap_or_default();
 
+    // `roleIntervalSecs` (#17558): a `{ "<role>": <seconds> }` object, the
+    // per-entry soft-fail contract `roleEfforts` uses.
+    let role_interval_secs = block
+        .get("roleIntervalSecs")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim().to_ascii_lowercase();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let secs = v.as_u64().filter(|&secs| secs > 0)?;
+                    Some((key, secs))
+                })
+                .collect::<BTreeMap<String, u64>>()
+        })
+        .unwrap_or_default();
+
     // `effort` / `roleEfforts` (#8054) — parsed by the module that resolves
     // them (`role_runner/model_resolution.rs`), with the identical
     // trim/blank-is-unset/per-entry-soft-fail contract `roleModels` uses above.
@@ -1465,6 +1577,7 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
             .filter(|&s| s > 0),
         on_idle,
         on_idle_max_wait,
+        role_interval_secs,
         model,
         role_models,
         effort,
@@ -2009,10 +2122,11 @@ pub fn resolve_on_idle_max_wait_status(
 /// Which tier of the interval precedence chain actually supplied a role's
 /// resolved tick interval (#6204).
 ///
-/// Only [`IntervalSource::BuiltIn`] is *per-role*: both override tiers are
-/// uniform, so when either is set every role logs the same number and the
-/// per-role cadence diversity in [`DEFAULT_ROLES`] is entirely inert. That is
-/// exactly the state #6204 was filed against — a host whose daemon inherited
+/// [`IntervalSource::BuiltIn`] and [`IntervalSource::RoleConfig`] are
+/// *per-role*; the other two are uniform, so when either of those is set
+/// every role logs the same number and the per-role cadence diversity in
+/// [`DEFAULT_ROLES`] is entirely inert. That is exactly the state #6204 was
+/// filed against — a host whose daemon inherited
 /// `LOOM_ROLE_RUNNER_INTERVAL_SECS` from its launchd plist logged a uniform
 /// interval for all eight roles, which read as a bug in the built-ins (the
 /// documented 5–15 min per-role defaults) because the log named no source.
@@ -2022,12 +2136,15 @@ pub enum IntervalSource {
     /// the **daemon's own process environment**, which on a launchd/systemd
     /// host is not the operator's interactive shell environment.
     Env,
+    /// `autonomous.roleRunner.roleIntervalSecs.<role>` (#17558) — this role
+    /// alone, from whichever config tier set it (a burst overlay included).
+    RoleConfig,
     /// `autonomous.roleRunner.intervalSecs` — uniform across every role, from
     /// whichever config tier `config_resolver` resolved it out of (which may
     /// be a private/shared defaults file, not the repo's committed config).
     Config,
-    /// That role's own [`RoleSpec::default_interval_secs`] — the only per-role
-    /// tier, and the only one under which the shipped 5–15 min cadence
+    /// That role's own [`RoleSpec::default_interval_secs`] — the per-role
+    /// default, and the tier under which the shipped 5–15 min cadence
     /// diversity is observable.
     BuiltIn,
 }
@@ -2043,11 +2160,18 @@ impl IntervalSource {
 
 /// Resolve a single role's tick interval with precedence **env
 /// ([`ROLE_RUNNER_INTERVAL_ENV`], applied uniformly to every role) > config
-/// (`autonomous.roleRunner.intervalSecs`, also uniform) > that role's own
-/// [`RoleSpec::default_interval_secs`]**.
+/// for this role (`autonomous.roleRunner.roleIntervalSecs.<role>`, #17558) >
+/// config for every role (`autonomous.roleRunner.intervalSecs`, also
+/// uniform) > that role's own [`RoleSpec::default_interval_secs`]**.
 #[must_use]
 pub fn resolve_interval_for_role(spec: &RoleSpec, config: &RoleRunnerConfig) -> Duration {
     resolve_interval_for_role_with_source(spec, config).0
+}
+
+/// The dotted key of `role`'s per-role cadence (`roleIntervalSecs.<role>`),
+/// for the tier label.
+fn role_interval_key(role: &str) -> String {
+    format!("autonomous.roleRunner.roleIntervalSecs.{role}")
 }
 
 /// [`resolve_interval_for_role`] plus the tier that produced the value
@@ -2060,6 +2184,9 @@ pub fn resolve_interval_for_role_with_source(
 ) -> (Duration, IntervalSource) {
     if let Some(secs) = crate::env_flag::env_positive(ROLE_RUNNER_INTERVAL_ENV) {
         return (Duration::from_secs(secs), IntervalSource::Env);
+    }
+    if let Some(secs) = config.role_interval_secs.get(spec.name) {
+        return (Duration::from_secs(*secs), IntervalSource::RoleConfig);
     }
     if let Some(secs) = config.interval_secs {
         return (Duration::from_secs(secs), IntervalSource::Config);
@@ -2091,6 +2218,12 @@ pub fn resolved_interval_log_line(
     let source_label = match source {
         IntervalSource::Env => format!(
             "env:{ROLE_RUNNER_INTERVAL_ENV} (uniform override; per-role built-in {}s not used)",
+            spec.default_interval_secs
+        ),
+        IntervalSource::RoleConfig => format!(
+            "config:{} from {} (per-role override of the built-in {}s)",
+            role_interval_key(spec.name),
+            config_tier_label(repo_root, &role_interval_key(spec.name), "no file tier sets it"),
             spec.default_interval_secs
         ),
         IntervalSource::Config => format!(
@@ -2924,9 +3057,9 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
 ) -> invocation::InvocationOutcome {
     crate::role_collision::probe_before_tick(root, role, interval);
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
-    let outcome = runner.invoke(role, prompt);
+    let invocation = invocation::InvocationOutcome::invoke(runner, role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    invocation::InvocationOutcome::capture(outcome, runner)
+    invocation
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its
@@ -3253,6 +3386,72 @@ pub fn spawn_multi_role_task(
     )
 }
 
+/// The loop's timer (#17558): the next tick is one resolved interval after
+/// the last one, and the interval is resolved again whenever the burst
+/// overlay changes, so a burst that quickens this role takes effect on the
+/// very next tick and its end restores the cadence without a restart. An overdue
+/// tick runs immediately and the following interval starts from that tick.
+struct Cadence {
+    spec: RoleSpec,
+    root: PathBuf,
+    interval: Duration,
+    last_tick: tokio::time::Instant,
+    changes: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Cadence {
+    /// A cadence starting at `interval`, its first tick one interval from now.
+    fn new(spec: RoleSpec, root: PathBuf, interval: Duration) -> Self {
+        Self {
+            spec,
+            root,
+            interval,
+            last_tick: tokio::time::Instant::now(),
+            changes: crate::fleet_burst::overlay::subscribe(),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Resolve the interval from the daemon workspace's config as it stands
+    /// now; `true` when it moved.
+    fn resolve(&mut self) -> bool {
+        let config = read_role_runner_config(&self.root);
+        let now = resolve_interval_for_role(&self.spec, &config);
+        if now == self.interval {
+            return false;
+        }
+        log::info!(
+            "role_runner: {} interval {}s -> {}s (its resolved cadence changed, #17558)",
+            self.spec.name,
+            self.interval.as_secs(),
+            now.as_secs()
+        );
+        self.interval = now;
+        true
+    }
+
+    /// Wait for the next tick, re-arming it whenever the cadence changes.
+    async fn wait(&mut self) {
+        let mut deadline = (self.last_tick + self.interval).max(tokio::time::Instant::now());
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.last_tick = tokio::time::Instant::now();
+                    return;
+                }
+                _ = self.changes.changed() => {
+                    if self.resolve() {
+                        deadline = self.last_tick + self.interval;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The runner seam behind [`spawn_multi_role_task`] (#13832): the identical
 /// production loop with the invocation runner factory injected, so tests
 /// drive the loop the daemon actually runs instead of a second hand-maintained
@@ -3262,6 +3461,9 @@ pub fn spawn_multi_role_task(
 /// fake. Everything else — the drain gate, the rate-limit cooldown, the
 /// registry re-read, missing-root and hold filtering, admission, concurrent
 /// dispatch, reaping and outcome logging — is the production path unchanged.
+///
+/// `interval` is the cadence at startup; from then on the loop follows the
+/// interval resolved from `fallback_root`'s config ([`Cadence`], #17558).
 pub(crate) fn spawn_multi_role_task_with(
     spec: RoleSpec,
     fallback_root: PathBuf,
@@ -3277,12 +3479,12 @@ pub(crate) fn spawn_multi_role_task_with(
         interval.as_secs()
     );
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // skip immediate first tick (see module docs)
+        // The loop's first wait is the skipped immediate first tick (see
+        // module docs): the first tick falls one interval from now.
+        let mut cadence = Cadence::new(spec, fallback_root.clone(), interval);
 
         // #10414: liveness beats once per tick, from spawn on.
-        crate::task_liveness::beat_role(spec.name, interval);
+        crate::task_liveness::beat_role(spec.name, cadence.interval());
         // Missing-root warn-once-per-period state (#4326), shared discipline
         // with `work_finder` via `filter_missing_roots`.
         let mut missing_roots_warned: HashSet<PathBuf> = HashSet::new();
@@ -3314,7 +3516,11 @@ pub(crate) fn spawn_multi_role_task_with(
                     }
                     continue;
                 }
-                _ = ticker.tick() => crate::task_liveness::beat_role(spec.name, interval),
+                _ = cadence.wait() => {
+                    crate::task_liveness::beat_role(spec.name, cadence.interval());
+                    // The collision window (#4623) follows the cadence too.
+                    dispatcher.set_interval(cadence.interval());
+                }
             }
             dispatcher.reap_finished();
 
@@ -3872,11 +4078,13 @@ pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
 // `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
-// `role_runner/ratification_gate.rs` (#15870).
+// `role_runner/ratification_gate.rs` (#15870), and the operator's request to
+// run the keys at a head is `role_runner/ratification_request.rs` (#17493).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_request;
 pub mod ratification_settled;
 
 #[cfg(test)]

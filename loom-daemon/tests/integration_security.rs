@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{cleanup_all_loom_sessions, TestClient, TestDaemon, IPC_RESPONSE_TIMEOUT};
+use common::{
+    cleanup_all_loom_sessions, connect_stream, TestClient, TestDaemon, IPC_RESPONSE_TIMEOUT,
+};
 use serial_test::serial;
 
 /// Cleanup helper to run before/after each test.
@@ -178,13 +180,15 @@ async fn test_terminal_isolation_between_clients() {
 async fn test_reject_malicious_json() {
     // Import required traits and types
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
     setup();
 
     let daemon = TestDaemon::start().await.expect("Failed to start daemon");
 
-    let mut stream = UnixStream::connect(daemon.socket_path())
+    // A raw stream, to send bytes `TestClient::send_request` cannot — but still
+    // through the shared retry: the daemon's socket file exists before it
+    // listens (#17690).
+    let mut stream = connect_stream(daemon.socket_path())
         .await
         .expect("Failed to connect");
 

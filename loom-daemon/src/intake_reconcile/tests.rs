@@ -51,7 +51,7 @@ fn rows_from_listing_keeps_issues_with_their_facts() {
         ]"#,
     )
     .unwrap();
-    let rows = rows_from_listing(rows);
+    let rows = rows_from_listing(rows, &crate::comment_trust::TrustPolicy::default());
     assert_eq!(rows.iter().map(|r| r.number).collect::<Vec<_>>(), [5, 7]);
     assert_eq!(rows[0].labels, vec!["bug", "loom:issue"]);
     assert_eq!(rows[0].author.as_deref(), Some("alice"));
@@ -110,6 +110,55 @@ esac
     assert_eq!(lists.lines().count(), 1, "{lists}");
     assert!(lists.contains("sort=created&direction=asc"), "{lists}");
     assert!(!lists.contains("--paginate"), "{lists}");
+}
+
+/// The intake half of the #17660 table, from listing rows: the unlabeled,
+/// fleet-authored hold digest is not an intake row at all, and the three
+/// other unlabeled rows (an ordinary issue, an untrusted author's copy of the
+/// title, another of the marker) are selected for `loom:triage`.
+#[test]
+fn the_trusted_hold_digest_is_not_an_intake_row() {
+    use crate::stale_blocked::digest::fixtures;
+    let rows = rows_from_listing(fixtures::rows(), &fixtures::policy());
+    assert_eq!(rows.iter().map(|r| r.number).collect::<Vec<_>>(), fixtures::CURATOR_OWNED);
+    assert_eq!(select_unlabeled(&rows, now(), 50), fixtures::CURATOR_OWNED);
+    // It takes none of the pass's capacity either.
+    assert_eq!(select_unlabeled(&rows, now(), 1), [fixtures::ORDINARY]);
+    // Opened past intake by its trusted author, it is not demoted to triage.
+    let mut promoted = fixtures::rows();
+    promoted[0].labels = vec!["loom:issue".to_string()];
+    let rows = rows_from_listing(promoted, &fixtures::policy());
+    assert!(rows.iter().all(|r| r.number != fixtures::DIGEST));
+}
+
+/// The same table through the inline pass, from the listing the forge
+/// answers to the label requests it makes: the digest gets no `loom:triage`.
+#[test]
+fn run_once_never_triages_the_trusted_hold_digest() {
+    use crate::stale_blocked::digest::fixtures;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let listing = listing_reply(dir.path(), &fixtures::listing_json());
+    let script = format!(
+        r#"#!/bin/bash
+case "$*" in
+  *"-X POST"*) echo "$*" >> {d}/posts.log ;;
+  *"issues?state=open"*) {listing} ;;
+  *) exit 1 ;;
+esac
+"#
+    );
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, script).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(run_once(&gh, dir.path(), now(), 50), fixtures::CURATOR_OWNED.len());
+    let posts = std::fs::read_to_string(dir.path().join("posts.log")).unwrap();
+    assert_eq!(posts.lines().count(), fixtures::CURATOR_OWNED.len(), "{posts}");
+    for n in fixtures::CURATOR_OWNED {
+        assert!(posts.contains(&format!("issues/{n}/labels")), "#{n}: {posts}");
+    }
+    assert!(!posts.contains(&format!("issues/{}/", fixtures::DIGEST)), "{posts}");
 }
 
 #[test]

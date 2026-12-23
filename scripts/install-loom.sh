@@ -2004,11 +2004,18 @@ echo ""
 # Issue #3326: use `git check-ignore -v` so we can surface the specific
 # `<gitignore-file>:<line>:<pattern>` triple and offer an actionable fix
 # instead of a generic "commonly '.loom/' or '.loom/scripts/'" hint.
+#
+# Issue #17481: the verdict comes from plain `git check-ignore`, which lists
+# only paths whose final decision is "ignored"; `-v` runs afterwards on that
+# list purely for the diagnostics. With `-v` a path re-included by a `!` rule
+# is also printed (and exits 0), so using it for the verdict aborted installs
+# whose lib files were perfectly trackable.
 if [[ -d ".loom/scripts/lib" ]]; then
   info "Checking that installed lib/*.sh files are not gitignored..."
-  # -v emits "<gitignore>:<line>:<pattern>\t<file>" for each match.
-  IGNORED_LIB_FILES=$(git check-ignore -v .loom/scripts/lib/*.sh 2>/dev/null || true)
-  if [[ -n "$IGNORED_LIB_FILES" ]]; then
+  IGNORED_LIB_PATHS=$(git check-ignore .loom/scripts/lib/*.sh 2>/dev/null || true)
+  if [[ -n "$IGNORED_LIB_PATHS" ]]; then
+    # --stdin decodes the quoted paths emitted by the first check.
+    IGNORED_LIB_FILES=$(git check-ignore -v --stdin 2>/dev/null <<<"$IGNORED_LIB_PATHS" || true)
     # Parse first match to extract gitignore path, line, and pattern for the
     # suggested-fix block. Subsequent matches are still listed verbatim below.
     first_match=$(echo "$IGNORED_LIB_FILES" | head -1)

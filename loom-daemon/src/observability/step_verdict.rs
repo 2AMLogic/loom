@@ -24,18 +24,28 @@
 //!
 //! # The ledger's view, record-only
 //!
-//! A step record also carries the outcome ledger's own classification
-//! (`ledger_class` / `ledger_reason`): `outcome_ledger::parse_outcome_line`
-//! and `classify`, both pure, are called here and nowhere else in
-//! production. Nothing the ledger *does* is applied: no effect, no cooldown,
-//! no broadcast. The two can disagree (a red-CI rejection is `refused
-//! ci_failing` here and `failed unclassified` to the ledger, which reads an
-//! unchanged item with a verdict line as a failure), and the record shows
-//! both. The post-state comes from the run's own journaled writes (moved =
-//! any write on the item); with no readable journal, or writes the front
-//! could not see, it is `None` (`failed probe_failed`), never a default.
-//! `closed` and `claim_held` are not observable from the journal and read
-//! `false`.
+//! A step record also carries a record-only reconstruction of the outcome
+//! ledger's classification (`ledger_class` / `ledger_reason`), computed here
+//! by calling pure `outcome_ledger::parse_outcome_line` and `classify` against
+//! a post-state inferred solely from the run's pick journal. Nothing the
+//! ledger *does* is applied here: no effect, no cooldown, no forge read. The
+//! two can disagree (a red-CI rejection is `refused ci_failing` here and
+//! `failed unclassified` to the ledger, which reads an unchanged item with a
+//! verdict line as a failure), and the record shows both. The journal-derived
+//! post-state marks `moved` on any non-marker event on the item. A readable
+//! journal with `front_expected=true` can observe zero writes and supply an
+//! unchanged post-state. An absent, unreadable or unobservable journal
+//! supplies no post-state. `closed` and `claim_held` read `false` when the
+//! journal supplies a post-state.
+//!
+//! Live control paths do not consume these record-only fields:
+//! `sweep_registry::step_spawn::capture::end_step` reads the step's own
+//! dispatch section once for the captain release and `loom.sweep` close, and
+//! `step_dispatch::step_end::settle` separately settles the local outcome
+//! ledger from the dispatch-local line and the claim release's noted
+//! post-state or a fresh forge read. A `failed / probe_failed` in
+//! `pass.verdict`'s `ledger_*` therefore reports a missing or unobservable
+//! pick journal, never a settlement forge-probe failure or failure cooldown.
 //!
 //! # Volume
 //!
@@ -59,6 +69,9 @@ use crate::step_dispatch::outcome_ledger;
 use crate::step_role::StepRole;
 use crate::telemetry::kinds::pass::{PassMode, PassVerdictRecord, StepFacts};
 use crate::telemetry::provenance::Provenance;
+
+/// Every staged step names its end, so the type is reachable where they are.
+pub use crate::sweep_registry::step_spawn::capture::StepEnd;
 
 pub mod champion;
 pub mod curator;
@@ -116,6 +129,12 @@ pub struct Evidence {
     pub reason: Option<String>,
     /// A step end (always projected), not a role-runner tick.
     pub step_path: bool,
+    /// How the step's process ended (step path only, #17686).
+    pub end: Option<StepEnd>,
+    /// The step's own section of its log was read, so an absent `outcome` is
+    /// a line the session never wrote rather than one nobody could look for
+    /// (step path only, #17686).
+    pub section_read: bool,
     /// The item's labels as the run's listings served them.
     pub pre_labels: Vec<String>,
     /// The head a verdict was evaluated against, when the run said so at the
@@ -223,7 +242,9 @@ pub struct StepSource {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
-    /// The session's own section of its log, `None` when unreadable.
+    /// How the step's process ended (#17686).
+    pub end: StepEnd,
+    /// The session's own log tail or its terminal Champion status marker.
     pub log_text: Option<String>,
     /// The digest the item's hold recorded when it was drawn (#13029).
     pub hold_auth_before: Option<String>,
@@ -242,25 +263,36 @@ pub struct StagedStep {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
+    /// How the step's process ended (#17686).
+    pub end: StepEnd,
     pub log: PathBuf,
     /// The digest the item's hold recorded when it was drawn (#13029).
     pub hold_auth_before: Option<String>,
 }
 
 impl StagedStep {
-    /// Read the step's own dispatch's section of its log — from its dispatch
-    /// header to the next one or end of log (#14874) — its last
-    /// [`MAX_LOG_TAIL`] bytes. `None` when the log is unreadable or carries
-    /// no section of this sweep.
+    /// Read the step's own log evidence (#14874). Select the terminal
+    /// Champion marker before bounding the log, since later JSON metadata
+    /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail of
+    /// the dispatch section, reaching back to its last outcome line when
+    /// that sits above the bound: a line cut off here would be reported as
+    /// one the session never wrote (#17686).
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes).into_owned();
+            if self.step.role_name() == "champion" {
+                return outcome_ledger::champion_dispatch_marker(&text, &self.sweep_id)
+                    .map(std::borrow::Cow::into_owned);
+            }
             let section = match outcome_ledger::dispatch_section(&text, &self.sweep_id) {
                 outcome_ledger::DispatchSection::Section(section) => section,
                 _ => return None,
             };
             let mut cut = section.len().saturating_sub(MAX_LOG_TAIL);
+            if let Some(at) = section.rfind(outcome_ledger::OUTCOME_LINE_PREFIX) {
+                cut = cut.min(section[..at].rfind('\n').map_or(0, |newline| newline + 1));
+            }
             while !section.is_char_boundary(cut) {
                 cut += 1;
             }
@@ -270,6 +302,7 @@ impl StagedStep {
             sweep_id: self.sweep_id,
             step: self.step,
             item: self.item,
+            end: self.end,
             log_text,
             hold_auth_before: self.hold_auth_before,
         }
@@ -395,7 +428,8 @@ fn events(journal: &Journal) -> Vec<(u32, Option<bool>, Event)> {
             | JournalEntry::Hold { .. }
             // #14898: the reviewed head, read as evidence below — not a
             // write, so it is not an event and never moves the item.
-            | JournalEntry::Reviewed { .. } => None,
+            | JournalEntry::Reviewed { .. }
+            | JournalEntry::DoctorProof { .. } => None,
         })
         .collect()
 }
@@ -452,6 +486,8 @@ fn step_evidence(projector: &Projector, step: &StepSource, journal: Option<&Jour
             step.item,
         ),
         step_path: true,
+        end: Some(step.end),
+        section_read: step.log_text.is_some(),
         pre_labels: labels.get(&step.item).cloned().unwrap_or_default(),
         reviewed_head: reviewed_head(&read.entries, step.item, None),
     }
@@ -562,7 +598,7 @@ pub fn records_for(
 /// The Judge verdict of record of one step, for its `loom.sweep` close
 /// (#14898): the same projection the detached drain's `pass.verdict` record
 /// will carry — a confirmed write's `approved` / `changes_requested` under
-/// `judge_v1`, or the line-only `reviewed` under `judge_step_v1` — with the
+/// `judge_v1`, or the line-only `reviewed` under `judge_step_v2` — with the
 /// head the verdict was evaluated against. Built from the same step-scoped
 /// evidence ([`step_evidence`]): the step's journal (read, not taken; the
 /// drain still consumes it) and the step's own dispatch's section of its

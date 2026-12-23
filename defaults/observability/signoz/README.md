@@ -360,6 +360,100 @@ host readings, a genuine reset, 1 s reset jitter, two interleaved windows, an
 owner-less legacy point). Queries 0–4 have also been run read-only against the
 live store (PR #10565); the one-hour 10 % reconciliation is #10343's Slice 3.
 
+### Guard soak review
+
+`guard-soak.sql` (#17569, part of #17177) reads the two spans the
+destructive-command guards write — the bash guard's `guard.verdict` (one per
+ask or deny it enforced) and the Rust guard's `guard.shadow` (one per call it
+would act on, could not fully read, or disagrees with bash about) — and lays
+out the rows behind the four switch-over gates of
+[#17242](https://github.com/2AMLogic/loom/issues/17242) beside the per-rule
+review the operator's addendum asked for. It judges nothing: two of the four
+gates pass on a zero, so the file exists to make each zero legible. Section 0
+is the arrival preflight; sections 1–10 are the review, which the saved-view
+table's one row for it summarises. The command below binds UTC window bounds
+by setting the ClickHouse session time zone to UTC.
+
+```console
+docker compose --env-file /absolute/private/signoz.env -f pours/deployment/compose.yaml exec -T loom-signoz-telemetrystore-clickhouse-0-0 clickhouse-client --multiquery --session_timezone=UTC --param_since='2026-12-14 00:00:00' --param_until='2026-12-21 00:00:00' < guard-soak.sql
+```
+
+(`loom-daemon telemetry-query --sql-file <path> --param since=… --param until=…`
+runs one statement through the telemetry reader, so feed it one numbered
+section at a time. ClickHouse reads those bounds in the reader's session time
+zone.)
+
+Several properties of this family make it easy to query wrongly, each returning a
+plausible number instead of an error. The file's header states them and
+`loom-daemon/tests/signoz_guard_soak_queries.rs` **demonstrates** each one by
+executing the committed SQL verbatim against the same pinned ClickHouse
+(25.12.5) the telemetry store runs:
+
+- **Two "Rust decisions".** `loom.guard.verdict` on a shadow row is what Rust
+  *enforces* today — `allow` for nearly every call while rules ship in `log`
+  mode; `loom.guard.would` is what a fired log-mode rule would do. The
+  *effective* decision is the enforced one, else `would`, else `allow`.
+  #17242's false-deny gate is on the **enforced** decision (section 2);
+  agreement, the missed-catastrophic gate and the promotion figures are on the
+  **effective** one. A query that compared bash's deny with
+  `loom.guard.verdict` alone reports as missed every catastrophic deny whose
+  Rust rule is still in log mode; the test runs that misreading as a
+  counterfactual and watches a match turn into a miss.
+- **The shadow records unusual calls only.** There is no row for an agreed
+  clean allow, so the store has no count of evaluated calls. Sections 6–8
+  (latency, parse status, construct classes) are therefore triage lists over
+  the recorded calls, **not rates**, and print no share: the "under 1 % of
+  evaluated calls" gate and the p99 over all evaluated calls need the
+  denominator #17568 will record.
+- **Rule ids are mapped and the engines do not share them.** Both spans carry
+  a rule through the same mapping (a command-derived or regex suffix becomes
+  its leading word plus `h` and a 12-hex sha256), but bash's
+  `catastrophic:<pattern>` and Rust's `catastrophic:rm-root` are different
+  ids. "Per rule" is per engine (sections 9 and 10), and the two spans join on
+  the execution **and** the command hash, `(trace_id, loom.guard.command_sha)`;
+  the test shows the hash alone matching another execution's deny.
+- **Per-rule Rust figures are selected-rule counts.** When several Rust rules
+  match one call, the pinned engine keeps every match but exports only the
+  highest-ranked one (an enforcing rule before a log-mode one, deny before
+  ask) as `loom.guard.rule` / `loom.guard.would`. Sections 2, 3 and 10 count
+  the calls on which a rule was **selected** (section 10's column is
+  `selected_calls`), not every call it matched: a rule can match every
+  recorded call and still have no row of its own. A rule-promotion review must
+  not read "never fired" from these sections.
+- **A retry is a second invocation, and order matters.** Sections 4 and 5
+  count each bash catastrophic deny once against the shadow rows of its
+  execution and command hash. The bash hook records its verdict before its
+  EXIT trap runs the shadow, so a shadow row can answer only for a deny at or
+  before it, and for one deny at most; an earlier call's shadow row never
+  clears a later deny. Within that, the counts are the worst case for the
+  gate, and a pairing the spans cannot resolve is listed as `ambiguous`.
+  A window with `catastrophic_denies = 0` did not exercise the gate.
+- **Absence is not zero.** A bash deny with no shadow row is counted apart
+  from one where Rust disagreed (sections 4 and 5); a denied step whose
+  `loom.sweep` result is missing is left out of the failed-step share.
+  Section 9 also excludes roll and host interruptions (`steps_rolled` and
+  `steps_host_lost`) from the share, as specified in
+  [the tracing contract](../../docs/tracing.md).
+  A `process_lost` close records a step that died unobserved and counts as a
+  failure. `steps_counted` is the sum of successful and failed steps. The
+  share is NULL when that count is zero.
+- **Every span attribute is a string**, `loom.guard.eval_us` included. The
+  test's negative control reads it from `attributes_number` and observes 0 on
+  every row, no error.
+
+Delivery is at least once, so every section de-duplicates on
+`(trace_id, span_id)`; the fixture delivers one shadow span twice and no
+section counts it twice. The per-rule sections have no workaround column: the
+workaround signal (addendum item 2) is not recorded yet.
+
+`signoz_trial_artifacts.rs` additionally fails in ordinary CI if any guard key
+drifts from `verdict_span` / `shadow_span` / `Identity::stamp`, if a span name
+drifts from `SpanName`, or if the documented invocation stops binding exactly
+the parameters the statements use.
+
+Executed against the pinned ClickHouse with a synthetic fixture, not yet
+against the live store.
+
 ### Export coverage and drops
 
 `host-export-queries.sql` (#11124) answers "which hosts are losing telemetry,
@@ -502,7 +596,7 @@ a live SigNoz over real canary data.
 ### CI retro queries
 
 `ci-queries.sql` is the standing build/CI retro (#8826): numbered sections over
-what `loom-daemon ci-telemetry` captures — duration trend, regression
+the CI telemetry in the store — duration trend, regression
 spotlight, outcome mix, top slow jobs, failed run → logs, run waterfall, the
 per-issue ship breakdown, CI time per trigger reason, and (#9089) job queue
 wait, shard imbalance, step timings, slowest suites, suite-level rebalance and
@@ -540,21 +634,19 @@ return 0 on every row instead of erroring. Policy and pipeline:
 | Host/token gauges | Metrics Explorer: the actual emitted names and units — the shared fixture emits `loom.tokens.usage_fraction` and `loom.tokens.exhausted` only, labelled by `account`. An absent series is not a measured zero: the fixture's `synthetic-unknown` account intentionally has no `usage_fraction` point while `synthetic-zero` has `0.0` (`fixture-queries.sql` 7) |
 | Subscription quota utilization | Dashboards → New dashboard `Loom quota` → Time series panel. Metric `loom.tokens.usage_fraction` (5-hour window) and a second query on `loom.tokens.usage_fraction_weekly` (rolling 7-day window, #9005), aggregation **Max**, group by `provider`, `account`; time range 7 days. Providers with no utilization source (Codex, OpenCode/Z.ai, Kimi) have no series at all — a gap, never a `0`. Last week's used fraction per provider and the idle headroom thrown away at each weekly reset need window functions, so they live in SQL only (`quota-utilization.sql` 1–3) |
 | GitHub bucket shadow spend | Dashboards → `Loom quota` → Time series panel. Metric `github.ratelimit.used`, aggregation **Max**, group by `account`, `owner`, `resource` (`owner = '-'` is an operator's ambient login; a pre-#10571 daemon's label set can carry two interleaved windows, so the panel is a browsing surface). The per-hour increments, the attributed `loom.forge.calls` and the shadow band need window functions and a join, so they live in SQL only (`github-shadow.sql` 1–5) |
+| Guard soak gates | Trace Explorer: filter span name `guard.shadow`, group by `loom.guard.bash_verdict` and `loom.guard.verdict`; then `guard.verdict` by `loom.guard.category` and `loom.guard.rule`. A browsing surface only: `loom.guard.would` (what a log-mode rule would do) is a third column, rule ids are hashed per engine, and the missed-catastrophic join needs the execution and command hash, so the four #17242 gates and the per-rule review live in SQL only (`guard-soak.sql` 0–10) |
 | Ready-queue dwell | Dashboards → New dashboard `Loom queue` → Time series panel. Metric `loom.queue.oldest_wait`, aggregation **Max**, group by `host.id`, `state`; time range 7 days. A second panel on `loom.queue.starved` (Max, group by `host.id`, `state`) is the alert's own signal. Disposition reasons, mean dispatch wait and one issue's admission trail need `JSONExtractString`/span reads and stay SQL-only (`queue-dwell.sql` 1–5) |
 | Queue starvation alert | Alerts → Import `alerts/queue-starvation.json`. Fires when `loom.queue.starved` for `state = 'ready'` stays above threshold for the 15-minute eval window on any one host; the alert's own query is `queue-dwell.sql` 1 narrowed to that state, minus its `HAVING starved > 0` so SigNoz can still see the series recover. The embedded query plus the committed threshold are executed against the pinned ClickHouse by `signoz_queue_starvation_alert.rs` (see "Queue dwell and starvation queries" above); no rule evaluator or notification has run ([#9006](https://github.com/2AMLogic/loom/issues/9006)) |
 | Host disk alerts | Alerts → Import `alerts/host-disk-low.json` (warning) and `alerts/host-disk-critical.json` (critical). Both read the direct OTLP gauges `loom.host.worktree_root_free_gb` and `loom.host.worktree_volume.{free,total}_bytes` (no loom-ui d1-export hop), one row per host labelled `host.name`, falling back to `host.id` for series whose `host.name` is empty, over a 60-minute window. Level arm: every free-GB reading in the last 10 minutes breaches (the window's `max` is under the threshold, so one healthy reading clears it). Warning: < 30 GB or < 10% of the volume, or a least-squares slope of free GB over the hour (at least 4 readings spanning 30 minutes, the latest within 10) projecting the volume full in < 6 h; critical: < 5 GB (so 0 included) or < 3%, or full in < 1 h. The percent arm needs the byte gauges; a host without them is judged on GB alone, and a host with no free-space gauge is unknown, never 0 GB. Executed against the pinned ClickHouse over a replay of free GB falling to 0, a 20 GB/h drain (warning only), a recovering host and a host alternating 0 GB and recovered readings within each minute (must not page), by `signoz_ops_alerts.rs`; no rule evaluator or notification has run (#10973) |
 | Host export silent alert | Alerts → Import `alerts/host-export-silent.json` after rendering its roster (see "Export coverage and drops"). Fires per roster host with no `host.export` past 900 s (`always`) or 86400 s (`when_awake`) in a 48 h window; the `state` label separates `exporter_silent` from `host_silent`. Replay-tested by `signoz_host_export_queries.rs`; no rule evaluator or notification has run (#11198) |
-| Work finder stale alert | Alerts → Import `alerts/work-finder-stale.json`. Fires for a host still heartbeating (`loom.host.uptime_seconds` within 10 minutes) whose last `loom.queue.issues` sample (exported once per work-finder tick, zeros included) is older than 2x that host's own tick interval, learned as the median gap between its ticks in the 24 h window (60 s with fewer than 3), floored at 300 s. A host whose finder never ticked in the window (disabled) or that stopped heartbeating (dead, not stalled) is not judged. Replay-tested by `signoz_ops_alerts.rs`: the 2026-10-08 stall at 14:04Z pages at 14:10Z (#10973) |
-| CI telemetry export lagging alert | Alerts → Import `alerts/ci-telemetry-export-lagging.json` (`state = export_lagging`). Fires for a host whose `loom.ci_telemetry.export_lag` (seconds since the oldest unexported CI journal line) stayed above 7200 for every sample in a 30-minute window. Lag is 0 when caught up and no point is emitted for an unreadable journal, so that failure is left to the arrival alert. Replay-tested by `signoz_ci_telemetry_alerts.rs`: healthy, the 2026-10-15 captain shape (cursor stuck at ~2.3 GB of a 4.9 GB journal, lag growing monotonically), a recovering host and a host with no poller; no rule evaluator or notification has run (#12908) |
-| CI telemetry poll failing alert | Alerts → Import `alerts/ci-telemetry-poll-failing.json` (`state = poll_failing`). Fires for a host with `loom.ci_telemetry.cycles` points across a 2-hour window (the latest within 30 minutes) and none with `outcome = 'ok'`. A host with no cycles (no poller), or a poller that started inside the window, is not judged. Replay-tested by `signoz_ci_telemetry_alerts.rs`; no rule evaluator or notification has run (#12908) |
-| CI telemetry arrival silent alert | Alerts → Import `alerts/ci-telemetry-arrival-silent.json` (`state = arrival_silent`). End-to-end check: fires for a host that emitted `loom.ci_telemetry.cycles` in the 12-hour window, has a `host.export` log within 30 minutes, and whose last `ci.run` log was observed (`observed_timestamp`) more than 6 hours ago; the value is the seconds past that limit. A host whose `host.export` is also silent is left to the host export alert. Replay-tested by `signoz_ci_telemetry_alerts.rs`; no rule evaluator or notification has run (#12908) |
+| Work finder stale alert | Alerts → Import `alerts/work-finder-stale.json`. Fires for a host still heartbeating (`loom.host.uptime_seconds` within 10 minutes) whose last completed tick is older than 2x its own tick interval, floored at 300 s. The interval is the median gap between `loom.dispatch.max_concurrent` samples in the 24 h window (60 s with fewer than 3). This gauge is emitted once per completion, including when the queue is empty, on both old and new daemons. **Before deploying #14560, update any existing imported stale-finder rule to this JSON.** The prior rule learned from `loom.queue.issues` and can falsely page a healthy host after paired emissions begin. Both queue snapshots carry `loom.dispatch.candidates` for Fleet’s listed count, so neither queue samples nor candidate samples are cadence signals. The rule evaluates hosts with at least one completion in the window and a recent heartbeat. `signoz_ops_alerts.rs` replays the 2026-10-08 stall and paired queue batches on healthy and stalled ten-minute finders. |
 | Step dispatch stalled alert | Alerts → Import `alerts/step-dispatch-stalled.json`. Critical. Keyed by repo: fires when a repo had items the step tick could draw (`loom.step.actionable{repo}`, weight > 0 after the live claims, so parked and held work does not count) in every tick of 15 minutes, a host dispatching for it had a free slot, and no `loom.dispatch.step` was spawned for the repo. The step tick is the only item dispatch path (#11909). Static checks and a replay in `signoz_step_alerts.rs` |
 | Step draws passing alert | Alerts → Import `alerts/step-draw-pass-rate.json`. Warning. Fires when more than 80% of a host's `loom.dispatch.step` attempts in 30 minutes (at least 10) were refused by the pool gate (`pool_exhausted`, `no_token_pool`, `token_selection_failed`) or the claim (`claimed`, `claim_lost`) (#11909) |
 | Step slots idle alert | Alerts → Import `alerts/step-slots-idle.json`. Warning. Keyed by repo: fires when a repo had drawable items (`loom.step.actionable` > 0) in every tick of 30 minutes while the busiest host dispatching for it stayed below half its `loom.dispatch.max_concurrent` (#11909) |
 | Role-runner item tick alert | Alerts → Import `alerts/role-runner-item-tick.json`. Warning. Fires on any Curator, Judge or Doctor `role_tick.outcome` in 30 minutes that is not a step (`loom.role_tick.source` != `step`, #11988): after the cutover those roles run only as steps, so the host runs a pre-cutover daemon or a surviving interval loop (#11909) |
 | Loom measured usage | Trace Explorer: filter `name = 'loom.runtime.usage'`, group by `loom.model` with **Sum** over the token counters, and separately by `loom.role` / `loom.runtime`. The UI reads these attributes as STRINGS (they are exported as strings, like every span attribute), so a numeric aggregation of them belongs in SQL — and the scope resolution a correct total needs cannot be expressed as an Explorer filter at all. Treat the panel as a browsing surface and the SQL as the figures (`usage-queries.sql` 1 and 2) |
 | Usage coverage | Trace Explorer: filter `name = 'loom.role_attempt'` and compare against the usage spans beneath each. An attempt with **no** `loom.runtime.usage` child has usage UNKNOWN; one whose child reports `loom.tokens.total = '0'` is a measured zero. Never impute one from the other — the split is SQL-only (`usage-queries.sql` 3) |
-| Unpriced models and rate-card provenance | Trace Explorer: filter `name = 'loom.runtime.usage'` and add `loom.cost.usd_estimate`, `loom.pricing.source`, `loom.pricing.verified_on` as columns. A blank estimate is a model the rate card does not know, never a $0 model — and since #16149 the span says so with `loom.pricing.source = unpriced`, so the gap is countable rather than a blank column (GLM-5.4 is the live case: no published list price, so read its quota burn from `loom.cost.plan_credits_estimate`, a Z.ai credit count, never dollars). It must be excluded from spend explicitly, and fixing it is a rate-card change, not a query change. Two `verified_on` values in one window mean the fleet rolled a card mid-window (`usage-queries.sql` 4 and 5) |
+| Unpriced models and rate-card provenance | Trace Explorer: filter `name = 'loom.runtime.usage'` and add `loom.cost.usd_estimate`, `loom.pricing.source`, `loom.pricing.verified_on` as columns. A blank estimate is a model the rate card does not know, never a $0 model — and since #16149 the span says so with `loom.pricing.source = unpriced`, so the gap is countable rather than a blank column (GLM-5.4 was the live case from #16149 until #16193 put its published list price on the card; a span that still carries the marker alongside `loom.cost.plan_credits_estimate` has quota burn but unknown dollars — read the Z.ai credit count, never dollars). It must be excluded from spend explicitly, and fixing it is a rate-card change, not a query change. Two `verified_on` values in one window mean the fleet rolled a card mid-window (`usage-queries.sql` 4 and 5) |
 | Cache composition | Trace Explorer: filter `name = 'loom.runtime.usage'` and add `loom.tokens.input`, `loom.tokens.cache_read`, `loom.tokens.cache_write_5m`, `loom.tokens.cache_write_1h`. The four are DISJOINT — `input` is uncached input, so input-side total is their sum — and the two cache-write horizons stay apart because they are priced differently (`usage-queries.sql` 6) |
 | Delivery health | Scrape the neutral gateway's own Prometheus endpoint (`config.yaml` publishes `detailed` telemetry on port 8888) and read `otelcol_exporter_*` series filtered to `exporter="otlp_http/signoz"` — queue size, sent, send-failed and enqueue-failed. These series are **not** exported into SigNoz through the OTLP pipeline, so they are unavailable in the UI and must be captured beside it. Backend readiness is not delivery evidence |
 | In-progress sweep | Compare partial child spans before the root completes, then query again after completion; do not infer success from a missing root/end span (`fixture-queries.sql` 5, which lists every trace with children but no `loom.sweep` root) |

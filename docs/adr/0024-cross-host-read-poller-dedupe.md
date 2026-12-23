@@ -2,26 +2,30 @@
 
 ## Status
 
-**Superseded (pending rollout), 2026-10-13**, by the GitHub state mirror:
-daemon discovery reads from an operator-run mirror and wakes from its change
-stream (`forge.mirror`; 2AMLogic/2am#4367 P5, which also names the read
-gateway's shared cache, P2 and P4, as the other half of the fix). This ADR's
-publisher was never built. It is superseded once `forge.mirror` is rolled out
-across the fleet; until then its problem stands and this design stays on
-record.
+**Superseded, 2026-10-13** (status confirmed 2026-12-14, #12320). The GitHub
+state mirror's worklist (#12311) replaces the proposed captain-published
+snapshot. The publisher was never built. Workers opt into the worklist with
+`forge.mirror.discovery = "worklist"`. The December 4 fleet measurement used
+direct discovery. Measuring the reduction in duplicate reads requires a
+worklist rollout. [Rollout record](https://github.com/2AMLogic/loom/issues/12304#issuecomment-7417943023)
 
 **The mechanism that replaces it.** No host publishes for the others. A
 mirror service, outside this repo, holds every repo's issues and PRs from
-GitHub App webhooks and a slow reconcile, and stamps each answer with a
-freshness watermark. Each daemon's discovery listings (`work_finder`'s
-candidates and `stage_dwell`'s stage listings; `star_liveness` was removed by
-#11104) read the mirror when the repo's watermark is within
-`forge.mirror.maxStalenessSecs` (capped at ADR-0021's 15 minutes) and fall back
-to their own conditional reads otherwise, which is decision 3 below with the
-mirror in place of the captain's snapshot. Decision 4 holds unchanged: claim,
-label-transition and merge reads never read the mirror. Wakes come from the
-mirror's change stream (loom#10892), so the polling floor stays where ADR-0021
-puts it. See [`forge-events.md` §8](../../defaults/docs/forge-events.md).
+GitHub App webhooks and a slow reconcile, and stamps each repo with a
+freshness watermark. In worklist mode each worker makes one
+`GET /v1/mirror/worklist` per step tick. It uses rows for repos with status
+`ok` and a watermark that vouches for them. For the others it falls back to
+per-repo listings, with gateway routing by owner. A vouched, `ok` repo
+can supply discovery rows past `forge.mirror.maxStalenessSecs`. Stale rows
+hold Builder dispatch for that repo. Claim, label-transition and merge
+checks continue to read the forge.
+
+Workers pull the change stream to measure latency on their polling cadence
+(#12809). The captain runs its own feed. Between full refreshes it fetches
+the worklist and updates its queue for the repos named by the stream.
+The mirror and the read gateway's shared cache are tracked in
+2AMLogic/2am#4367 (P5 and P2/P4 respectively).
+See [`forge-events.md`](../../defaults/docs/forge-events.md).
 
 Why not the captain snapshot: the captain would still be one GitHub reader per
 repo paying a `200` for every change, with its staleness bounded by its own

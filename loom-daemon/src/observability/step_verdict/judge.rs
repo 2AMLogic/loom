@@ -1,4 +1,4 @@
-//! Judge's projection: what a Judge step did to one PR (`judge_step_v1`,
+//! Judge's projection: what a Judge step did to one PR (`judge_step_v2`,
 //! #13274), a closed, versioned reason set; a new reason is a new version,
 //! never a silent addition. Plus the review verdict itself (`judge_v1`,
 //! #12362) when the run made one. Telemetry only: nothing here is read back by
@@ -18,34 +18,44 @@
 //! taken, so a head that moved after the evaluation cannot misattribute
 //! the reviewed commit.
 //!
-//! `judge_step_v1`:
+//! `judge_step_v2`:
 //!
 //! | class     | reasons                      |
 //! |-----------|------------------------------|
 //! | `verdict` | `reviewed`                   |
 //! | `noop`    | `no_change`                  |
 //! | `refused` | `ci_red`, `ci_incomplete`, `declined` |
-//! | `failed`  | `failed`                     |
+//! | `failed`  | `failed`, `no_outcome_line`, `log_unreadable`, `timeout`, `exit_nonzero`, `cancelled`, `exit_unobserved` |
+//!
+//! `failed` is the session's own word (`class=failed`). The other six are
+//! ends with no line at all, named from how the step ended (`unlined_reason`,
+//! #17686); `judge_step_v1` recorded every one of them as `failed`.
 //!
 //! `judge_v1` (a verdict write): class `verdict`, reason `approved` or
 //! `changes_requested`.
 
-use super::{Event, Evidence, Projection, Projector};
+use super::{Event, Evidence, Projection, Projector, StepEnd};
 
 /// The Judge step's reason set.
-pub const REASON_SET: &str = "judge_step_v1";
+pub const REASON_SET: &str = "judge_step_v2";
 
 /// The reason set of a verdict the run wrote (#12362).
 pub const VERDICT_REASON_SET: &str = "judge_v1";
 
 /// Every reason of [`REASON_SET`].
-pub const REASONS: [&str; 6] = [
+pub const REASONS: [&str; 12] = [
     "reviewed",
     "no_change",
     "ci_red",
     "ci_incomplete",
     "declined",
     "failed",
+    "no_outcome_line",
+    "log_unreadable",
+    "timeout",
+    "exit_nonzero",
+    "cancelled",
+    "exit_unobserved",
 ];
 
 /// The marker `forge journal-ci-refusal` journals; the class follows the
@@ -91,6 +101,21 @@ fn verdict_of(event: &Event) -> Option<(&str, Option<&str>, chrono::DateTime<chr
             Some((action.as_str(), head_sha.as_deref(), *at))
         }
         _ => None,
+    }
+}
+
+/// Why a step that left no outcome line failed (#17686): how its process
+/// ended, and for a clean exit whether its log section was there to read. An
+/// end that explains itself (a timeout, a cancel, a non-zero exit) needs no
+/// log, so an unreadable one changes only the clean exit's reason.
+fn unlined_reason(e: &Evidence) -> &'static str {
+    match e.end {
+        Some(StepEnd::TimedOut) => "timeout",
+        Some(StepEnd::Cancelled) => "cancelled",
+        Some(StepEnd::Exited(Some(0))) if e.section_read => "no_outcome_line",
+        Some(StepEnd::Exited(Some(0))) => "log_unreadable",
+        Some(StepEnd::Exited(Some(_))) => "exit_nonzero",
+        Some(StepEnd::Exited(None)) | None => "exit_unobserved",
     }
 }
 
@@ -147,7 +172,8 @@ fn project(e: &Evidence) -> Option<Projection> {
         },
         Some("noop") => super::projection("noop", "no_change", REASON_SET),
         Some("refused") => super::projection("refused", "declined", REASON_SET),
-        _ => super::projection("failed", "failed", REASON_SET),
+        Some(_) => super::projection("failed", "failed", REASON_SET),
+        None => super::projection("failed", unlined_reason(e), REASON_SET),
     };
     Some(Projection {
         detail: e.reason.as_deref().map(super::sanitize_detail),

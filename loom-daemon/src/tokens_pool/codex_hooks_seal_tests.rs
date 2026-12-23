@@ -90,6 +90,28 @@ fn an_untrusted_but_sealed_session_seat_is_ready_only_when_the_caller_opts_in() 
 }
 
 #[test]
+fn replay_registration_requires_the_packaged_command_and_file_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (profile, _) = sealed(tmp.path());
+    let replay_command = "exec /bin/bash /bundle/hooks/guard-codex-bridge.sh --replay-protected";
+    let verify = || vet_registration(&profile, &profile, replay_command, &[], true);
+    assert!(verify().unwrap_err().contains("registered command"));
+
+    let mut hooks = loom_hooks();
+    hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = json!(replay_command);
+    write_hooks(&profile, &hooks);
+    std::fs::write(
+        profile.join(RECEIPT),
+        json!({"loomManagedHook": {"commandSha256": sha256_hex(replay_command.as_bytes())}})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(verify().unwrap_err().contains("reserved OpenAI profile"));
+    std::fs::write(profile.join("config.toml"), "cli_auth_credentials_store = 'file'").unwrap();
+    assert!(verify().is_ok());
+}
+
+#[test]
 fn the_host_never_gets_the_waiver() {
     let tmp = tempfile::tempdir().unwrap();
     let (profile, repo) = sealed(tmp.path());

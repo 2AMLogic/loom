@@ -347,6 +347,8 @@ fn a_complete_proof_the_labels_do_not_back_is_incomplete() {
     assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
     let q = with_labels(p(), Some(&labels(&["loom:pr", "loom:changes-requested"])));
     assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
+    let q = with_labels(p(), Some(&labels(&["loom:pr", "loom:review-requested"])));
+    assert!(reason(&q).starts_with("labels-not-approved"), "{q:?}");
     assert!(matches!(with_labels(p(), None), Proof::Unread(_)));
 }
 
@@ -355,7 +357,7 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
     let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
     let cs = dispatched(std::slice::from_ref(&first));
     assert_eq!(
-        second_review_wanted(&cs),
+        second_review_wanted(&cs, HEAD),
         Some(SecondReview {
             head: HEAD.into(),
             exclude_runtimes: vec!["claude".into()]
@@ -366,20 +368,517 @@ fn a_bound_approval_one_runtime_short_asks_for_a_second_review() {
         first.clone(),
         verdict(20, HEAD, "approved", Some("codex"), "step-judge-7-200"),
     ]);
-    assert_eq!(second_review_wanted(&cs), None);
+    assert_eq!(second_review_wanted(&cs, HEAD), None);
     // The newest verdict is a rejection: the Doctor's turn, not a Judge's.
     let cs = dispatched(&[
         first.clone(),
         verdict(20, HEAD, "changes-requested", Some("codex"), "step-judge-7-200"),
     ]);
-    assert_eq!(second_review_wanted(&cs), None);
-    // An unbound (attended, legacy) approval asks for nothing.
-    assert_eq!(second_review_wanted(std::slice::from_ref(&first)), None);
-    assert_eq!(second_review_wanted(&[verdict(10, HEAD, "approved", None, "")]), None);
+    assert_eq!(second_review_wanted(&cs, HEAD), None);
+    // A legacy approval needs its first bound review; any runtime can supply it.
+    for unbound in [&first, &verdict(10, HEAD, "approved", None, "")] {
+        assert_eq!(
+            second_review_wanted(std::slice::from_ref(unbound), HEAD),
+            Some(SecondReview {
+                head: HEAD.into(),
+                exclude_runtimes: vec![]
+            })
+        );
+    }
     // The newest approval is of a newer head: asked about that head.
     let cs = dispatched(&[
         verdict(5, OLD, "approved", Some("codex"), "step-judge-7-50"),
         first,
     ]);
-    assert_eq!(second_review_wanted(&cs).map(|r| r.head), Some(HEAD.to_string()));
+    assert_eq!(second_review_wanted(&cs, HEAD).map(|r| r.head), Some(HEAD.to_string()));
+}
+
+#[test]
+fn same_runtime_race_preserves_only_needed_evidence_on_a_still_held_pr() {
+    use crate::verdict_gate::{reconcile, Reconciled};
+
+    let session = "step-judge-7-200";
+    let mut comments = vec![
+        lease(1, session, "codex"),
+        json!({"id": 2, "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")}),
+        verdict(10, HEAD, "approved", Some("codex"), "attended"),
+        verdict(20, HEAD, "approved", Some("codex"), session),
+    ];
+    let check = |comments: &[Value], labels: Option<&[&str]>| {
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "n20", Some(comments), || {
+            labels.map(|ls| ls.iter().map(|l| (*l).to_owned()).collect())
+        })
+    };
+    let held: &[&str] = &["loom:pr", "loom:blocked"];
+    assert_eq!(check(&comments, Some(held)), Reconciled::Stable);
+    assert_eq!(check(&comments, Some(&["loom:pr"])), Reconciled::Duplicate(20));
+    assert_eq!(
+        check(&comments, Some(&["loom:pr", "loom:blocked", "loom:operator"])),
+        Reconciled::Duplicate(20)
+    );
+    assert_eq!(check(&comments, None), Reconciled::UnreadLabels);
+
+    // Once the earlier approval itself counts, the later bound approval is a duplicate.
+    comments.insert(1, lease(3, "step-judge-7-100", "codex"));
+    comments[3] = verdict(10, HEAD, "approved", Some("codex"), "step-judge-7-100");
+    assert_eq!(check(&comments, Some(held)), Reconciled::Duplicate(20));
+}
+
+#[test]
+fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let one_bound = dispatched(std::slice::from_ref(&first));
+    let mk_labels = |ls: &[&str]| ls.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let held_labels = mk_labels(&["loom:pr", "loom:blocked"]);
+    let hold_body =
+        "<!-- loom:park Blocked by: (unstated) by=champion reason=\"champion merge-risk hold\" -->";
+    let waiting_hold = |kind_marker: &str, state: &str, sha: &str| {
+        json!({
+            "id": 50,
+            "body": format!("{kind_marker}\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state={state} head={sha} -->"),
+        })
+    };
+    let eval = |cs: &[Value], ls: &[String], body: &str, rt: Option<&str>, thrash: usize| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(cs),
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(ls),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: Some(body),
+                for_runtime: rt,
+                thrash_heads: thrash,
+            },
+            || Ok(Default::default()),
+            || false,
+        )
+    };
+
+    // 1. Ordinary `loom:pr` without `loom:blocked` / hold: NOOP (exit 0).
+    let (line, rc) = eval(&one_bound, &mk_labels(&["loom:pr"]), "", Some("codex"), 5);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("NOOP"), "{line}");
+
+    // 2. Waiting merge-risk hold at live head + distinct runtime: INCOMPLETE (exit 10).
+    let mut waiting_cs = one_bound.clone();
+    waiting_cs.push(waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", HEAD));
+    let (line, rc) = eval(&waiting_cs, &held_labels, hold_body, Some("codex"), 5);
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+
+    // 3. Waiting critical-file hold with lowercase short SHA: INCOMPLETE (exit 10);
+    //    uppercase `champion:hold-state` markers are unseen by `hold_state::recorded_head`
+    //    and `step_dispatch`, so the gate stays faithful to dispatch (NOOP, exit 0).
+    let mut cf_cs = one_bound.clone();
+    cf_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &HEAD[..7]));
+    let (line, rc) = eval(&cf_cs, &held_labels, "", Some("codex"), 5);
+    assert_eq!(rc, 10, "{line}");
+
+    let mut upper_cs = one_bound.clone();
+    let upper_short = HEAD[..7].to_ascii_uppercase();
+    upper_cs.push(waiting_hold("<!-- champion:critical-file-hold -->", "waiting", &upper_short));
+    assert_eq!(eval(&upper_cs, &held_labels, "", Some("codex"), 5).1, 0);
+
+    // 4. Protected hold in `state=operator` or `state=independent`: NOOP (exit 0).
+    for non_waiting in ["operator", "independent"] {
+        let mut cs = one_bound.clone();
+        cs.push(waiting_hold("<!-- champion:merge-risk-hold -->", non_waiting, HEAD));
+        let (line, rc) = eval(&cs, &held_labels, hold_body, Some("codex"), 5);
+        assert_eq!(rc, 0, "{non_waiting}: {line}");
+        assert!(line.contains("not-waiting-protected-hold"), "{line}");
+    }
+
+    // 5. Waiting hold later reassessed to `state=operator` (including after an unknown state token).
+    let mut reassessed = waiting_cs.clone();
+    reassessed.push(json!({
+        "id": 60,
+        "body": format!("<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=operator head={HEAD} -->"),
+    }));
+    assert_eq!(eval(&reassessed, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut unknown_above_waiting = one_bound.clone();
+    unknown_above_waiting.push(json!({
+        "id": 50,
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=future-token head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    }));
+    assert_eq!(eval(&unknown_above_waiting, &held_labels, hold_body, Some("codex"), 5).1, 10);
+
+    // 6. Stale waiting hold head: NOOP (exit 0).
+    let mut stale_hold = one_bound.clone();
+    stale_hold.push(waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", OLD));
+    let (line, rc) = eval(&stale_hold, &held_labels, hold_body, Some("codex"), 5);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("stale-hold-head"), "{line}");
+
+    // 7. Doctor-cycle-capped (marker or legacy line) or review-thrash-stopped: NOOP (exit 0).
+    let mut capped = waiting_cs.clone();
+    capped.push(json!({"id": 70, "body": "<!-- loom:doctor-cycle-cap -->\ncapped"}));
+    assert_eq!(eval(&capped, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut legacy_capped = waiting_cs.clone();
+    legacy_capped.push(json!({
+        "id": 71,
+        "body": "PR #42 blocked: doctor cycle exhausted after 3 Doctor→Judge round(s)."
+    }));
+    assert_eq!(eval(&legacy_capped, &held_labels, hold_body, Some("codex"), 5).1, 0);
+
+    let mut thrash_cs = Vec::new();
+    thrash_cs.push(verdict(1, OLD, "changes-requested", Some("claude"), "step-judge-7-1"));
+    thrash_cs.extend(waiting_cs.clone());
+    thrash_cs.push(json!({
+        "id": 72,
+        "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=changes-requested block=owner/repo#42 sha={HEAD} reviewer=ee-bot date=2026-12-15 -->"
+        ),
+    }));
+    assert_eq!(eval(&thrash_cs, &held_labels, hold_body, Some("codex"), 2).1, 0);
+
+    // 8. Superseding human park record in PR body, or operator/frozen/review-requested label: NOOP (exit 0).
+    let human_park = format!(
+        "{hold_body}\n<!-- loom:park Blocked by: (unstated) by=human at=2026-12-15T00:00:00Z reason=\"hold for operator\" -->"
+    );
+    assert_eq!(eval(&waiting_cs, &held_labels, &human_park, Some("codex"), 5).1, 0);
+    for extra in [
+        "external",
+        "loom:operator",
+        "loom:frozen",
+        "loom:sequenced",
+        "loom:review-requested",
+        "loom:changes-requested",
+    ] {
+        assert_eq!(
+            eval(
+                &waiting_cs,
+                &mk_labels(&["loom:pr", "loom:blocked", extra]),
+                hold_body,
+                Some("codex"),
+                5
+            )
+            .1,
+            0,
+            "{extra}"
+        );
+    }
+
+    // 9. Same runtime or empty runtime: NOOP (exit 0).
+    assert_eq!(eval(&waiting_cs, &held_labels, hold_body, Some("claude"), 5).1, 0);
+    assert_eq!(eval(&waiting_cs, &held_labels, hold_body, Some(""), 5).1, 0);
+
+    // 10. First dispatch-bound review (`runtimes=none`, legacy approval) admitted ONLY on waiting hold.
+    let legacy_waiting = [
+        verdict(10, HEAD, "approved", None, ""),
+        waiting_hold("<!-- champion:merge-risk-hold -->", "waiting", HEAD),
+    ];
+    let (line, rc) = eval(&legacy_waiting, &held_labels, hold_body, Some("claude"), 5);
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("no-attributed-approval"), "{line}");
+    assert_eq!(
+        eval(
+            &[verdict(10, HEAD, "approved", None, "")],
+            &mk_labels(&["loom:pr"]),
+            "",
+            Some("claude"),
+            5
+        )
+        .1,
+        0
+    );
+
+    // 11. Unread inputs return UNREAD (exit 1).
+    assert_eq!(
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: None,
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: None,
+                for_runtime: Some("codex"),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default()),
+            || false,
+        )
+        .1,
+        1
+    );
+
+    // 12. A confirmed merge-queue entry at claim time stops an otherwise
+    // admissible review; an unconfirmed one does not.
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let hold = json!({
+        "id": 50,
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    });
+    let comments = dispatched(&[first]);
+    let comments: Vec<Value> = comments.into_iter().chain([hold]).collect();
+    let run = |queued: bool| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(&comments),
+                live_head: Some(HEAD),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: None,
+                for_runtime: Some("codex"),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default()),
+            || queued,
+        )
+    };
+    assert_eq!(run(false).1, 10, "{}", run(false).0);
+    let (line, rc) = run(true);
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("queued"), "{line}");
+
+    // 13. The label-only pre-check rules out ordinary approvals.
+    assert!(ordinary_approval_noop("o/r", 7, &mk_labels(&["loom:pr"])).is_some());
+    assert!(ordinary_approval_noop("o/r", 7, &held_labels).is_none());
+}
+
+/// #17488: a protected PR approved by one runtime, Champion's hold waiting at
+/// that head — the fixture a second-runtime Judge is drawn into.
+fn waiting_hold(sha: &str) -> Value {
+    json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state=waiting head={sha} -->"
+        ),
+    })
+}
+
+/// #17488: what a second-review pass still owes is read from the proof, not
+/// the labels. The first runtime's approval alone never settles a new pass;
+/// the pass's own bound approval does, even where the proof is still short.
+#[test]
+fn a_second_review_pass_is_owed_until_its_own_bound_approval_lands() {
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let codex = Reviewer {
+        session: "step-judge-7-200",
+        runtime: Some("codex"),
+    };
+    let owed = |cs: &[Value], who: &Reviewer<'_>| second_review_debt(Some(cs), HEAD, who);
+
+    let mut waiting = dispatched(std::slice::from_ref(&first));
+    waiting.push(waiting_hold(HEAD));
+    assert_eq!(owed(&waiting, &codex), SecondReviewDebt::Wanted);
+    // Another pass on the already-counted runtime owes the review too.
+    assert_eq!(
+        owed(
+            &waiting,
+            &Reviewer {
+                session: "step-judge-7-300",
+                runtime: Some("claude"),
+            }
+        ),
+        SecondReviewDebt::Wanted
+    );
+    // An approval of this session that nothing dispatches (no lease record
+    // before it) is no delivery: the proof counts it for nothing.
+    let mut unbound = waiting.clone();
+    unbound.push(verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&unbound, &codex), SecondReviewDebt::Wanted);
+    // Posted but not yet confirmed by the writer.
+    let mut pending = waiting.clone();
+    pending.push(lease(30, "step-judge-7-200", "codex"));
+    pending.push(json!({
+        "id": 40,
+        "body": format!(
+            "review\n<!-- loom:verdict-runtime-pending runtime=codex session=step-judge-7-200 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+        ),
+    }));
+    assert_eq!(owed(&pending, &codex), SecondReviewDebt::Wanted);
+    // An attended session has no runtime a dispatch record could bind.
+    assert_eq!(
+        owed(
+            &waiting,
+            &Reviewer {
+                session: "attended",
+                runtime: None,
+            }
+        ),
+        SecondReviewDebt::Wanted
+    );
+
+    // Delivered: the daemon's lease first, then this session's approval.
+    let mut done = waiting.clone();
+    done.push(lease(30, "step-judge-7-200", "codex"));
+    done.push(verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&done, &codex), SecondReviewDebt::Settled);
+    // The proof complete, no later pass owes anything either.
+    assert_eq!(
+        owed(
+            &done,
+            &Reviewer {
+                session: "step-judge-7-300",
+                runtime: Some("opencode"),
+            }
+        ),
+        SecondReviewDebt::Settled
+    );
+
+    // A legacy first approval: the proof still lacks a second runtime after
+    // this session's bound approval, but this pass delivered what it could.
+    let mut legacy = vec![
+        verdict(10, HEAD, "approved", None, ""),
+        waiting_hold(HEAD),
+        lease(30, "step-judge-7-200", "codex"),
+        verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"),
+    ];
+    assert_eq!(owed(&legacy, &codex), SecondReviewDebt::Settled);
+    // ...and before it delivered, the review was owed.
+    legacy.truncate(2);
+    assert_eq!(owed(&legacy, &codex), SecondReviewDebt::Wanted);
+
+    // Nothing is owed at a head the hold does not wait at: it moved.
+    let mut moved = dispatched(std::slice::from_ref(&first));
+    moved.push(waiting_hold(OLD));
+    assert_eq!(owed(&moved, &codex), SecondReviewDebt::Settled);
+    // ...or the hold was reassessed for the operator.
+    let mut reassessed = waiting.clone();
+    reassessed.push(json!({
+        "id": 60,
+        "body": format!(
+            "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=operator head={HEAD} -->"
+        ),
+    }));
+    assert_eq!(owed(&reassessed, &codex), SecondReviewDebt::Settled);
+    // ...or the PR carries no hold at all (a plain approval).
+    assert_eq!(
+        owed(&dispatched(std::slice::from_ref(&first)), &codex),
+        SecondReviewDebt::Settled
+    );
+    // A newest rejection is the Doctor's turn, not an owed review.
+    let mut rejected = waiting.clone();
+    rejected.push(verdict(40, HEAD, "changes-requested", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&rejected, &codex), SecondReviewDebt::Settled);
+
+    // Unread evidence is neither.
+    assert_eq!(
+        second_review_debt(None, HEAD, &codex),
+        SecondReviewDebt::Unread("the PR's trusted comments could not be read".into())
+    );
+}
+
+fn merge_risk_notice(sha: &str, protected: bool) -> Value {
+    json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={sha} -->{}",
+            if protected {
+                format!("\n<!-- champion:protected-merge state=waiting head={sha} -->")
+            } else {
+                String::new()
+            }
+        ),
+    })
+}
+
+fn merge_risk_recheck(state: &str, sha: &str) -> Value {
+    json!({
+        "id": 60,
+        "body": format!(
+            "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state={state} head={sha} -->\nChampion rechecked the merge-risk hold at `{sha}`."
+        ),
+    })
+}
+
+#[test]
+fn a_recheck_at_the_live_head_admits_the_second_review() {
+    let newer = "0000000000000000000000000000000000000001";
+    let held_labels = ["loom:pr", "loom:blocked"].map(String::from);
+    let eval = |cs: &[Value], live: &str, rt: &str| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(cs),
+                live_head: Some(live),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: None,
+                for_runtime: Some(rt),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default()),
+            || false,
+        )
+    };
+    let with_notice = |notice: Value, approved_by: &str| {
+        let first = verdict(10, HEAD, "approved", Some(approved_by), "step-judge-7-100");
+        let mut cs = dispatched(std::slice::from_ref(&first));
+        cs.push(notice);
+        cs
+    };
+    let thread = |notice: Value, approved_by: &str| {
+        let mut cs = with_notice(notice, approved_by);
+        cs.push(merge_risk_recheck("waiting", HEAD));
+        cs
+    };
+
+    let a = thread(merge_risk_notice(OLD, true), "codex");
+    let (line, rc) = eval(&a, HEAD, "claude");
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+    let (line, rc) = eval(&a, HEAD, "codex");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("runtime-already-counted"), "{line}");
+
+    let b = thread(merge_risk_notice(OLD, false), "claude");
+    let (line, rc) = eval(&b, HEAD, "codex");
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+    let (line, rc) = eval(&b, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("runtime-already-counted"), "{line}");
+
+    let (line, rc) = eval(&a, newer, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("stale-hold-head"), "{line}");
+
+    let mispinned = json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={OLD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+        ),
+    });
+    let (line, rc) = eval(&with_notice(mispinned, "codex"), HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(!line.contains("stale-hold-head"), "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
+
+    let mut bound = with_notice(merge_risk_notice(OLD, true), "codex");
+    bound.push(merge_risk_recheck("operator", HEAD));
+    let (line, rc) = eval(&bound, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
+
+    let mut closed = with_notice(merge_risk_notice(OLD, false), "codex");
+    closed.insert(closed.len() - 1, merge_risk_recheck("waiting", HEAD));
+    let (line, rc) = eval(&closed, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
 }

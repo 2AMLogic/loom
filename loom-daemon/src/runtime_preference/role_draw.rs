@@ -178,6 +178,10 @@ pub enum Layer {
     /// The per-repo fleet tier, `.loom-local/fleet-repo.json`, written by the
     /// fleet sync from the fleet config's `repos[].config` (#11738).
     FleetRepo,
+    /// The captain's burst overlay (#17558): the fleet store's
+    /// `burst.overlay`, in memory while the captain's answers say a burst is
+    /// running. Above the fleet tier, below the host-local one.
+    Burst,
     /// The workspace's ignored `.loom-local/local.json`.
     Local,
 }
@@ -191,6 +195,7 @@ impl Layer {
             Self::RepoConfig => "repo-config",
             Self::Project => "project",
             Self::FleetRepo => "fleet-repo",
+            Self::Burst => "fleet-burst",
             Self::Local => "local",
         }
     }
@@ -238,14 +243,23 @@ pub struct DrawConfig {
 }
 
 impl DrawConfig {
-    /// Read and merge every tier for `root`. Never fails: an unreadable tier
-    /// contributes nothing, a malformed entry is a warning.
+    /// Read and merge every tier for `root`, with the burst overlay
+    /// (#17558) between the fleet tier and the host-local one while one is in
+    /// force there. Never fails: an unreadable tier contributes nothing, a
+    /// malformed entry is a warning.
     #[must_use]
     pub fn load(root: &Path) -> Self {
-        let layers: Vec<(Layer, Value)> = tiers(root)
+        let mut layers: Vec<(Layer, Value)> = tiers(root)
             .into_iter()
             .map(|(layer, path)| (layer, soft_read_json_object(&path)))
             .collect();
+        if let Some(burst) = crate::fleet_burst::overlay::current_for(root) {
+            let local = layers
+                .iter()
+                .position(|(layer, _)| *layer == Layer::Local)
+                .unwrap_or(layers.len());
+            layers.insert(local, (Layer::Burst, burst.overlay.clone()));
+        }
         Self::from_layers(&layers)
     }
 
@@ -397,9 +411,14 @@ impl DrawConfig {
     /// table is empty too, the originally named (empty) table is returned so
     /// the skip still carries its record and the EMPTY diagnostic.
     #[must_use]
-    pub fn effective_for(&self, role: &str, attempt: u32) -> Option<EffectiveTable> {
+    pub fn effective_for(
+        &self,
+        role: &str,
+        attempt: u32,
+        exclude_runtimes: &[String],
+    ) -> Option<EffectiveTable> {
         let first = self.table_for(role, attempt)?;
-        let named = self.effective(first);
+        let named = self.effective_excluding(first, exclude_runtimes);
         if !named.active.is_empty() {
             return Some(named);
         }
@@ -409,7 +428,7 @@ impl DrawConfig {
                 .map(|(_, table)| table)
         });
         for table in later {
-            let effective = self.effective(table);
+            let effective = self.effective_excluding(table, exclude_runtimes);
             if !effective.active.is_empty() {
                 return Some(effective);
             }
@@ -428,6 +447,14 @@ impl DrawConfig {
     /// Apply exclusions and weight-0 to `table`.
     #[must_use]
     pub fn effective(&self, table: &AttemptTable) -> EffectiveTable {
+        self.effective_excluding(table, &[])
+    }
+
+    fn effective_excluding(
+        &self,
+        table: &AttemptTable,
+        exclude_runtimes: &[String],
+    ) -> EffectiveTable {
         let mut out = EffectiveTable {
             attempt: table.attempt,
             layer: table.layer,
@@ -441,6 +468,9 @@ impl DrawConfig {
                     "excluded by runtimes.excludeProviders ({})",
                     self.exclude_layer.map_or("unknown", Layer::as_str)
                 )),
+                Ok(candidate) if exclude_runtimes.contains(&candidate.runtime) => {
+                    Some("already reviewed this head".to_string())
+                }
                 Ok(_) if *weight == 0 => Some("weight 0 (off)".to_string()),
                 Ok(candidate) => {
                     out.active.push((candidate, *weight));
@@ -757,7 +787,13 @@ fn empty_table_first_sighting(
 /// ([`attempts::current`]); every other caller (sweep dispatch, phase runs,
 /// probes) draws attempt 1.
 #[must_use]
-pub fn prepare(root: &Path, role: &str, now: u64, role_tick: bool) -> Option<DrawPlan> {
+pub fn prepare(
+    root: &Path,
+    role: &str,
+    now: u64,
+    role_tick: bool,
+    exclude_runtimes: &[String],
+) -> Option<DrawPlan> {
     let config = DrawConfig::load(root);
     for warning in &config.warnings {
         log::debug!("role_draw: {warning} (#11726)");
@@ -767,8 +803,8 @@ pub fn prepare(root: &Path, role: &str, now: u64, role_tick: bool) -> Option<Dra
     } else {
         1
     };
-    let table = config.effective_for(role, attempt)?;
-    if table.active.is_empty() {
+    let table = config.effective_for(role, attempt, exclude_runtimes)?;
+    if table.active.is_empty() && exclude_runtimes.is_empty() {
         // A permanent config exclusion cannot change between ticks: WARN once
         // per (root, role, attempt, table-hash), DEBUG afterwards (#13463).
         let first = empty_table_first_sighting(root, role, attempt, &table);

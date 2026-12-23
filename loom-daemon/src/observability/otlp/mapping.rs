@@ -40,6 +40,7 @@ mod scope_memory;
 mod session_output;
 mod stage_entry;
 mod stage_occupancy;
+mod step_stderr;
 mod token_ranking;
 mod tokens_snapshot;
 mod work_started;
@@ -712,7 +713,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::MergeQueueRegime(_)
         | TelemetryRecord::DaemonExit(_)
         | TelemetryRecord::RunStateRequest(_)
-        | TelemetryRecord::ScopeMemory(_) => {
+        | TelemetryRecord::ScopeMemory(_)
+        | TelemetryRecord::StepStderr(_) => {
             // Issue #9764: the body is the producer-redacted readable text,
             // and these kinds override BOTH timestamps — the source event's
             // time and the producer's read time are separate facts here, and
@@ -735,7 +737,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| merge_lane_wait::log_parts(r))
                 .or_else(|| champion_run::log_parts(r))
                 .or_else(|| merge_queue_observed::log_parts(r))
-                .or_else(|| merge_queue_regime::log_parts(r))?;
+                .or_else(|| merge_queue_regime::log_parts(r))
+                .or_else(|| step_stderr::log_parts(r))?;
             time_unix_nano = parts.source_at;
             observed_time_unix_nano = parts.observed_at;
             body_override = Some(parts.body);
@@ -817,12 +820,14 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
 /// `host_id`. Returns `None` when the batch carries no lifecycle-kind
 /// envelope at all (e.g. an all-metrics batch), so the caller can skip the
 /// `/v1/logs` POST entirely.
-pub(super) fn build_logs_request(
+pub(super) fn build_logs_request_indexed(
     envelopes: &[TelemetryEnvelope],
+    mapped: &mut Vec<usize>,
 ) -> Option<ExportLogsServiceRequest> {
     let mut by_host: BTreeMap<&str, Vec<LogRecord>> = BTreeMap::new();
-    for envelope in envelopes {
+    for (index, envelope) in envelopes.iter().enumerate() {
         if let Some(log_record) = log_record_for(envelope) {
+            mapped.push(index);
             by_host
                 .entry(envelope.host_id.as_str())
                 .or_default()
@@ -851,7 +856,7 @@ pub(super) fn build_logs_request(
 // ============================================================================
 
 /// One measured field, ready to become a `Gauge` `NumberDataPoint` once
-/// grouped by (`host_id`, `name`) in [`build_metrics_request`].
+/// grouped by (`host_id`, `name`) in [`build_metrics_request_indexed`].
 struct MetricSample {
     name: &'static str,
     description: &'static str,
@@ -1213,8 +1218,9 @@ fn histogram_point_for(
 /// host. Returns `None` when the batch carries no host-level envelope at all
 /// (e.g. an all-lifecycle-events batch), so the caller can skip the
 /// `/v1/metrics` POST entirely.
-pub(super) fn build_metrics_request(
+pub(super) fn build_metrics_request_indexed(
     envelopes: &[TelemetryEnvelope],
+    mapped: &mut Vec<usize>,
 ) -> Option<ExportMetricsServiceRequest> {
     let mut daemon_version_by_host: BTreeMap<&str, &str> = BTreeMap::new();
     for envelope in envelopes {
@@ -1232,11 +1238,12 @@ pub(super) fn build_metrics_request(
     let mut histograms_by_host: BTreeMap<&str, HistogramsForHost> = BTreeMap::new();
     // Generic `metric.points` (Issue #8860), keyed the same way.
     let mut ops_by_host: BTreeMap<&str, ops::OpsMetricsForHost> = BTreeMap::new();
-    for envelope in envelopes {
+    for (index, envelope) in envelopes.iter().enumerate() {
         if let Some(points) = ops::points_for(envelope) {
             if points.is_empty() {
                 continue;
             }
+            mapped.push(index);
             let host_ops = ops_by_host.entry(envelope.host_id.as_str()).or_default();
             for (name, point) in points {
                 host_ops.entry(name).or_default().push(point);
@@ -1244,6 +1251,7 @@ pub(super) fn build_metrics_request(
             continue;
         }
         if let Some((name, description, point)) = histogram_point_for(envelope) {
+            mapped.push(index);
             histograms_by_host
                 .entry(envelope.host_id.as_str())
                 .or_default()
@@ -1258,6 +1266,7 @@ pub(super) fn build_metrics_request(
         if samples.is_empty() {
             continue;
         }
+        mapped.push(index);
         let host_metrics = by_host.entry(envelope.host_id.as_str()).or_default();
         for sample in samples {
             let (_, _, data_points) = host_metrics.entry(sample.name).or_insert((
@@ -1325,6 +1334,13 @@ pub(super) fn build_metrics_request(
             .collect();
     Some(ExportMetricsServiceRequest { resource_metrics })
 }
+
+#[cfg(test)]
+// `pub(crate)`: the step-span tests (#16734) export a `step.stderr` record
+// through the real logs encoder from outside this module.
+pub(crate) use tests::build_logs_request;
+#[cfg(test)]
+pub(super) use tests::build_metrics_request;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

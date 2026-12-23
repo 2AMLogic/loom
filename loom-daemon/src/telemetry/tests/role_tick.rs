@@ -38,6 +38,7 @@ pub(super) fn role_tick_outcome() -> TelemetryRecord {
             cache_write_5m: 900,
             cache_write_1h: 0,
             output: 3_400,
+            ..ModelUsageTotals::default()
         }]),
         models_used: Some(vec!["claude-sonnet-5".to_string()]),
         actions: Some(RoleTickActions {

@@ -18,8 +18,10 @@
 //! read an issue's cited blockers in all three shapes Loom writes them —
 //! a `## Dependencies` checklist item ([`named`]), a prose `Blocked by #N` /
 //! `Depends on #N` / `Requires #N` / `**Epic** #N` reference in the body or a
-//! non-bot comment ([`extract`] + [`premise`]), and a linked closing PR
-//! ([`recheck`]) — and it resolves each one's live state. What was missing was
+//! non-bot comment ([`extract`] + [`premise`]; the `**Epic**` link is a
+//! parent, not a blocker, on a `loom:epic-phase` issue, #17442), and a linked
+//! closing PR ([`recheck`]) — and it resolves each one's live state. What was
+//! missing was
 //! only a *trigger*: `curator.md` runs that check opportunistically, when a
 //! Curator pass happens to land on a specific issue, and both of its discovery
 //! queries explicitly exclude `loom:blocked`.
@@ -686,6 +688,10 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
 /// A linked closing PR is deliberately not consulted — that answers "what
 /// closes *this* issue", the opposite relation from "what does this issue cite
 /// as its own blocker".
+///
+/// A `loom:epic-phase` issue's `**Epic** #N` parent link is not a citation
+/// (#17442): the labels travel on [`extract::Input`], so this stays the same
+/// extractor [`Evidence::prose`] is built from.
 #[must_use]
 pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Vec<i64> {
     // A qualified park-record blocker is another repo's artifact; mask it so
@@ -693,6 +699,7 @@ pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Ve
     let masked = extract::Input {
         body: crate::park_record::mask_qualified(&input.body),
         comments: input.comments.clone(),
+        labels: input.labels.clone(),
     };
     let mut refs: Vec<i64> =
         extract::extract_with(&masked, &crate::forge_identity::FleetLogins::current())

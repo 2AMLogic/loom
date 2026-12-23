@@ -33,6 +33,14 @@
 //!   can call has heartbeated; a host not in fleet mode, or unresolved, never
 //!   calls, so waiting for it would only ever run the window to its time
 //!   bound.
+//! - **The content-creation budget's pacing** (#17578, #17602):
+//!   `fleetDispatch.writeBudgetPerHour` from `config.defaults` alone — every
+//!   host writes as the one dispatch App, so the rate is the fleet's, not a
+//!   host's, and the host tiers do not overlay it. A positive whole number
+//!   of writes an hour (to the budget's sanity bound), `false` or `"off"` to
+//!   stop pacing while the hold stands; absent is the default, and a
+//!   malformed value falls to it with a warning
+//!   ([`crate::fleet_dispatch::write_budget::pacing_from_config`]).
 //!
 //! The config tiers (`config.hosts.<name>`) are keyed by the host's name;
 //! the roster is keyed by its `host_id`, the id a caller's body carries.
@@ -47,6 +55,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
 use super::identity::TailnetNode;
+use super::write_budget::{self, Pacing};
 use crate::fleet_store::compiled::Compiled;
 use crate::fleet_store::dispatchers::{self, normalise_node as normalise};
 
@@ -61,16 +70,30 @@ pub struct RosterHost {
     pub fleet_mode: bool,
 }
 
-/// The host roster.
+/// The host roster, and the fleet-wide pacing of the captain's
+/// content-creation budget (#17578, #17602).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roster {
     hosts: BTreeMap<String, RosterHost>,
+    write_budget: Pacing,
+    write_budget_warning: Option<String>,
 }
 
 impl Roster {
-    /// A roster of `hosts` (tests and [`RosterSource`] implementations).
+    /// A roster of `hosts` (tests and [`RosterSource`] implementations) at
+    /// the default budget pacing.
     #[must_use]
     pub fn new(hosts: BTreeMap<String, RosterHost>) -> Self {
+        Self::with_write_budget(hosts, Pacing::default())
+    }
+
+    /// A roster of `hosts` whose captain paces content-creating writes under
+    /// `budget`: a rate per writer identity, or off.
+    #[must_use]
+    pub fn with_write_budget(
+        hosts: BTreeMap<String, RosterHost>,
+        budget: impl Into<Pacing>,
+    ) -> Self {
         Self {
             hosts: hosts
                 .into_iter()
@@ -79,7 +102,24 @@ impl Roster {
                     (id, h)
                 })
                 .collect(),
+            write_budget: budget.into(),
+            write_budget_warning: None,
         }
+    }
+
+    /// `fleetDispatch.writeBudgetPerHour`: a rate to the budget's bound, or
+    /// off.
+    #[must_use]
+    pub const fn write_budget(&self) -> Pacing {
+        self.write_budget
+    }
+
+    /// What the captain's log is told about the store's
+    /// `fleetDispatch.writeBudgetPerHour`: why it was not taken as it stood,
+    /// or that it switched the pacing off.
+    #[must_use]
+    pub fn write_budget_warning(&self) -> Option<&str> {
+        self.write_budget_warning.as_deref()
     }
 
     /// Read the roster from a compiled `fleet.json`. Fails when
@@ -103,7 +143,16 @@ impl Roster {
                 (d.id().to_string(), host)
             })
             .collect();
-        Ok(Self { hosts })
+        let (write_budget, write_budget_warning) = write_budget::pacing_from_config(
+            doc.fleet_defaults()
+                .get("fleetDispatch")
+                .and_then(|v| v.get("writeBudgetPerHour")),
+        );
+        Ok(Self {
+            hosts,
+            write_budget,
+            write_budget_warning,
+        })
     }
 
     /// The `host_id` `node` maps to, `None` when no entry names it.
@@ -303,6 +352,86 @@ mod tests {
         assert_eq!(roster.host_ids().len(), 4);
         assert_eq!(roster.callable(), 2);
         assert_eq!(roster.unresolved(), vec!["worker-c".to_string(), "worker-d".to_string()]);
+    }
+
+    /// A compiled store whose `config.defaults.fleetDispatch` is `fleet`.
+    fn compiled_with(fleet: Value) -> Compiled {
+        let doc = json!({
+            "_generated": {"schema_version": 1},
+            "root": "~/src",
+            "repos": [],
+            "state": {},
+            "dispatch": {"dispatchers": []},
+            "hosts": [],
+            "config": {"defaults": {"fleetDispatch": fleet}}
+        });
+        crate::fleet_store::compiled::parse(&doc.to_string()).unwrap()
+    }
+
+    /// #17578, #17602: the budget's pacing is the fleet's, from
+    /// `config.defaults` alone — the host tiers do not overlay it. A positive
+    /// whole number is honoured up to the bound (a larger one is clamped with
+    /// a warning), `false` and `"off"` switch it off and say so, and nothing
+    /// else can: a malformed value is the default, with a warning.
+    #[test]
+    fn the_write_budget_is_fleet_wide_and_only_explicitly_off() {
+        use super::super::write_budget::{Pacing, Rate, MAX_PER_HOUR, OFF};
+        let pacing = |budget: Value| {
+            Roster::from_compiled(&compiled_with(json!({
+                "enabled": false, "writeBudgetPerHour": budget
+            })))
+            .unwrap()
+        };
+        let bare = Roster::from_compiled(&compiled_with(json!({"enabled": false}))).unwrap();
+        assert_eq!(bare.write_budget(), Pacing::default());
+        assert_eq!(bare.write_budget_warning(), None);
+        let r = pacing(json!(300));
+        assert_eq!((r.write_budget(), r.write_budget_warning()), (Rate::new(300).into(), None));
+        // Above the old 400 cap, up to the bound.
+        let r = pacing(json!(1_200));
+        assert_eq!((r.write_budget(), r.write_budget_warning()), (Rate::new(1_200).into(), None));
+        let r = pacing(json!(MAX_PER_HOUR));
+        assert_eq!(r.write_budget(), Rate::new(MAX_PER_HOUR).into());
+        assert_eq!(r.write_budget_warning(), None);
+        let r = pacing(json!(50_000));
+        assert_eq!(r.write_budget(), Rate::new(MAX_PER_HOUR).into());
+        assert!(r.write_budget_warning().is_some());
+        // Explicitly off, and the log says so.
+        for raw in [json!(false), json!(OFF)] {
+            let r = pacing(raw.clone());
+            assert_eq!(r.write_budget(), Pacing::Off, "{raw}");
+            assert!(r.write_budget_warning().is_some_and(|w| w.contains(OFF)), "{raw}");
+        }
+        // Nothing else disables it.
+        for raw in [
+            json!(0),
+            json!(-5),
+            json!("300"),
+            json!(2.5),
+            json!(true),
+            json!("OFF"),
+        ] {
+            let r = pacing(raw.clone());
+            assert_eq!(r.write_budget(), Pacing::default(), "{raw}");
+            assert!(r.write_budget_warning().is_some(), "{raw}");
+        }
+        // The host tiers are a host's; the rate is the fleet's.
+        let doc = json!({
+            "_generated": {"schema_version": 1},
+            "root": "~/src", "repos": [], "state": {},
+            "dispatch": {"dispatchers": ["worker-a"]},
+            "hosts": [record("worker-a", "id-a", Some("n-a"))],
+            "config": {
+                "defaults": {"fleetDispatch": {"enabled": false}},
+                "hosts": {"worker-a": {"local": {"fleetDispatch": {
+                    "enabled": true, "writeBudgetPerHour": 100
+                }}}}
+            }
+        });
+        let doc = crate::fleet_store::compiled::parse(&doc.to_string()).unwrap();
+        let r = Roster::from_compiled(&doc).unwrap();
+        assert_eq!(r.write_budget(), Pacing::default(), "a host tier is not the fleet's rate");
+        assert!(r.host_for(&node("n-a")).is_some(), "the rest of the roster still reads");
     }
 
     #[test]

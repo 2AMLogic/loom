@@ -352,6 +352,25 @@ pub mod step {
         class: "step-no-outcome-line-pr-opened",
         message: "step exited cleanly and opened a PR but wrote no outcome line",
     };
+    /// #13521: the same clean exit with no line and no PR, but the harness
+    /// ended the run on the model's output-length cap, so the session never
+    /// reached its turn's end.
+    pub const NO_OUTCOME_LINE_LENGTH_CAPPED: StepSite = StepSite {
+        class: "step-no-outcome-line-length-capped",
+        message: "step ended on the model's output-length cap and wrote no outcome line",
+    };
+    /// #17036: the session pushed its branch and exited with no PR; before
+    /// the claim was released, the daemon opened one from that branch.
+    pub const PR_RECOVERED: StepSite = StepSite {
+        class: "step-pr-recovered",
+        message: "builder step pushed its branch without a PR; the daemon opened it",
+    };
+    /// #17036: the same branch, and the adopt path refused — the work stays
+    /// on the branch, out of review.
+    pub const NO_PR_PUSHED_BRANCH: StepSite = StepSite {
+        class: "step-no-pr-pushed-branch",
+        message: "builder step pushed its branch but opened no PR, and none could be opened",
+    };
     /// #13966: the step died because its api-key seat was exhausted — the
     /// provider refused the launch and the seat is marked to its reset.
     pub const PROVIDER_EXHAUSTED: StepSite = StepSite {
@@ -384,6 +403,9 @@ pub mod step {
         NO_PR,
         NO_OUTCOME_LINE,
         NO_OUTCOME_LINE_PR_OPENED,
+        NO_OUTCOME_LINE_LENGTH_CAPPED,
+        PR_RECOVERED,
+        NO_PR_PUSHED_BRANCH,
         PROVIDER_EXHAUSTED,
         RATE_LIMITED,
         MEMORY_CEILING,

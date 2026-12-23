@@ -1061,29 +1061,28 @@ fn bundled_agy_manifest_admits_worktree_mutating_and_loom_controlled_roles() {
     }
 }
 
-/// The bundled `agy` declaration #16158 landed, read from the manifest the
-/// daemon was built with: `worktreeIsolation` and `loomControl` are `"yes"`
-/// — the two requirements Builder, Doctor and Judge declare — and `mcp`
-/// stays `"no"`, because it declares Loom's operator MCP servers (none is
-/// wired for agy), not the guarded `loom_*` tool surface the worker policy
-/// registers. Every other tier-3 manifest still declares every capability
-/// `"no"`; agy is the one exception, and this is where it is stated.
+/// The bundled `agy` declaration (#17277 Tier-2 promotion over #16158):
+/// hook-guarded native harness (`tier == 2`) with `mcp`, `subagents`,
+/// `skills`, `worktreeIsolation`, and `loomControl` set to `"yes"`, `hooks`
+/// set to `"partial"` (timeout/SIGKILL fail-open residual gap), `launch.effortFlag`
+/// set to `"--effort"`, and `credentialPool: "gemini"` preserved.
 #[test]
 fn bundled_agy_manifest_declares_exactly_the_worker_policy_bought() {
     let bundled = bundled_runtime_manifest("agy").expect("agy ships a bundled manifest");
     let doc: serde_json::Value = serde_json::from_str(bundled).unwrap();
+    assert_eq!(doc["tier"], 2);
     assert_eq!(doc["capabilities"]["worktreeIsolation"], "yes");
     assert_eq!(doc["capabilities"]["loomControl"], "yes");
-    assert_eq!(doc["capabilities"]["mcp"], "no");
-    assert_eq!(doc["capabilities"]["subagents"], "no");
-    assert_eq!(doc["capabilities"]["hooks"], "no");
-    assert_eq!(doc["capabilities"]["skills"], "no");
+    assert_eq!(doc["capabilities"]["mcp"], "yes");
+    assert_eq!(doc["capabilities"]["subagents"], "yes");
+    assert_eq!(doc["capabilities"]["hooks"], "partial");
+    assert_eq!(doc["capabilities"]["skills"], "yes");
+    assert_eq!(doc["launch"]["effortFlag"], "--effort");
     // The pool obligation the flip must not touch.
     assert_eq!(doc["credentialPool"], "gemini");
     assert_eq!(doc["credentialEnv"], "GEMINI_API_KEY");
     // The other tier-3 manifest the binary bundles still declares every
-    // capability "no"; agy is the one exception, and this is where it is
-    // stated.
+    // capability "no"; agy is promoted to tier-2, and aider stays unverified tier-3.
     let aider: serde_json::Value =
         serde_json::from_str(bundled_runtime_manifest("aider").unwrap()).unwrap();
     assert_eq!(aider["capabilities"]["worktreeIsolation"], "no");

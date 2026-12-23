@@ -82,7 +82,7 @@ fn probe_on_this_host(
         crate::runtime_preference::DispatchContext {
             intent: crate::runtime_preference::Intent::Probe,
             role_tick: false,
-            escalation: None,
+            ..Default::default()
         },
         &mut preparer,
     )
@@ -121,6 +121,7 @@ fn admission_preparer<'a>(
             (!model.is_empty()).then_some(model)
         }),
     )
+    .probing()
 }
 
 /// The explain view as JSON (the `--json` form, and the source of the text).

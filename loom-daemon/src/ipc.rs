@@ -445,8 +445,7 @@ pub struct IpcServer {
     /// registry is seeded into it, and the autonomous loops provision the other
     /// managed repos' registries on demand. Threaded into the IPC handler so a
     /// request carrying an explicit `workspace_root` can observe/address a sweep
-    /// in a managed repo other than the default workspace, and so
-    /// `DeregisterWorkspace` can evict the in-memory entry.
+    /// in a managed repo other than the default workspace.
     workspace_pool: Arc<WorkspacePool>,
     /// The daemon's primary workspace root (`sweep_workspace`), used as the
     /// `effective_roots` fallback when the machine-level workspace registry is
@@ -755,6 +754,30 @@ async fn handle_client(
         if matches!(request, Request::GetPrimaryWorkspaceRoot) {
             let response = Response::PrimaryWorkspaceRoot {
                 path: fallback_root.display().to_string(),
+            };
+            let response_json = serde_json::to_string(&response)?;
+            writer.write_all(response_json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
+        // `burst` (#17560) needs `fallback_root` for the same reason: the
+        // daemon's own workspace is the one a shell's `loom-daemon burst`
+        // would resolve the captain gate, the store location and the ledger
+        // from, so an attended session and the shell share one ledger. The
+        // verb reads the store and writes the ledger, so it runs on the
+        // blocking pool; a panic in it still answers, as an error frame.
+        if let Request::Burst(verb) = request {
+            let workspace = fallback_root.clone();
+            let served = tokio::task::spawn_blocking(move || {
+                crate::cli::burst_cmd::serve(&workspace, verb, chrono::Utc::now())
+            })
+            .await;
+            let response = match served {
+                Ok(reply) => Response::Burst(reply),
+                Err(e) => Response::Error {
+                    message: format!("burst: the daemon could not run the verb: {e}"),
+                },
             };
             let response_json = serde_json::to_string(&response)?;
             writer.write_all(response_json.as_bytes()).await?;
@@ -1917,6 +1940,11 @@ pub fn build_daemon_status_for(
         // updated by the merged-PR reporter `start_merge_reporter` spawns, and
         // read back here on every status call (no second connection).
         safehouse: Some(workspace_pool.safehouse_status()),
+        // The fleet burst as this daemon applies it (#17560) — read live
+        // against the daemon's own workspace, the root every other host-level
+        // field here is resolved against, so a deadline this host's clock has
+        // passed reads as baseline whether or not the captain answers again.
+        burst: Some(crate::fleet_burst::overlay::view_for(workspace_root)),
         // Whether the work-finder loop is enabled for THIS running daemon
         // process (#4693) — read from this process's own env/config, the same
         // `wf_config` already resolved above for the dynamic-cap fields, so it
@@ -2459,6 +2487,13 @@ fn handle_request(
             message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
         },
 
+        // Structurally unreachable: `handle_client` answers it from
+        // `fallback_root` on the blocking pool before dispatching here
+        // (#17560).
+        Request::Burst(_) => Response::Error {
+            message: "Burst is answered by handle_client".into(),
+        },
+
         Request::CreateTerminal {
             config_id,
             name,
@@ -2960,18 +2995,6 @@ fn handle_request(
         }
 
         // ====================================================================
-        // Workspace Registry Handlers (Issue #3926 — phase 1 of #3835)
-        // ====================================================================
-        Request::RegisterWorkspace {
-            root,
-            config_overrides,
-        } => handle_register_workspace(&root, config_overrides),
-
-        Request::DeregisterWorkspace { root } => handle_deregister_workspace(&root, workspace_pool),
-
-        Request::ListWorkspaces => handle_list_workspaces(),
-
-        // ====================================================================
         // Durable Watch Registry Handlers (Issue #3971)
         // ====================================================================
         Request::RegisterWatch {
@@ -3027,132 +3050,10 @@ fn handle_request(
     }
 }
 
-/// Load, mutate, and persist the machine-level workspace registry for a
-/// `RegisterWorkspace` request. Both the CLI and this IPC handler operate on the
-/// same `~/.loom/workspaces.json` file, so an edit through either surface is
-/// visible to the other (hot-apply).
-fn handle_register_workspace(root: &str, config_overrides: Option<serde_json::Value>) -> Response {
-    use crate::workspace_registry::{default_registry_path, AddOutcome, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("register_workspace: {e}"),
-            }
-        }
-    };
-    let mut registry = match WorkspaceRegistry::load(&path) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::Error {
-                message: format!("register_workspace: load failed: {e}"),
-            }
-        }
-    };
-    match registry.add(Path::new(root), config_overrides) {
-        Ok(AddOutcome::AlreadyPresent { canonical }) => Response::WorkspaceRegistered {
-            root: canonical,
-            already_present: true,
-            looks_like_workspace: true,
-        },
-        Ok(AddOutcome::Added {
-            canonical,
-            looks_like_workspace,
-        }) => {
-            if let Err(e) = registry.save(&path) {
-                return Response::Error {
-                    message: format!("register_workspace: save failed: {e}"),
-                };
-            }
-            Response::WorkspaceRegistered {
-                root: canonical,
-                already_present: false,
-                looks_like_workspace,
-            }
-        }
-        Err(e) => Response::Error {
-            message: format!("register_workspace: {e}"),
-        },
-    }
-}
-
-/// Load, mutate, and persist the workspace registry for a `DeregisterWorkspace`
-/// request, then evict the deregistered repo's in-memory sweep registry from the
-/// [`WorkspacePool`] (Issue #3929) so its background reaper stops and it does not
-/// leak. The seeded default workspace is guarded inside [`WorkspacePool::evict`]
-/// (a no-op there), and a live sweep child is never killed — only the in-memory
-/// tracking goes away.
-fn handle_deregister_workspace(root: &str, workspace_pool: &Arc<WorkspacePool>) -> Response {
-    use crate::workspace_registry::{default_registry_path, normalize_path, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("deregister_workspace: {e}"),
-            }
-        }
-    };
-    let mut registry = match WorkspaceRegistry::load(&path) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::Error {
-                message: format!("deregister_workspace: load failed: {e}"),
-            }
-        }
-    };
-    let canonical = normalize_path(Path::new(root));
-    let was_present = registry.remove(Path::new(root));
-    if was_present {
-        if let Err(e) = registry.save(&path) {
-            return Response::Error {
-                message: format!("deregister_workspace: save failed: {e}"),
-            };
-        }
-    }
-    // Evict the in-memory pool entry (best-effort, idempotent). The pool keys on
-    // the same normalized root the registry stores, and guards the seeded
-    // default workspace internally.
-    let evicted = workspace_pool.evict(&canonical);
-    if evicted {
-        log::info!(
-            "deregister_workspace: evicted pooled sweep registry for {}",
-            canonical.display()
-        );
-    }
-    Response::WorkspaceDeregistered {
-        root: canonical,
-        was_present,
-    }
-}
-
-/// Load and return the workspace registry for a `ListWorkspaces` request.
-fn handle_list_workspaces() -> Response {
-    use crate::workspace_registry::{default_registry_path, WorkspaceRegistry};
-
-    let path = match default_registry_path() {
-        Ok(p) => p,
-        Err(e) => {
-            return Response::Error {
-                message: format!("list_workspaces: {e}"),
-            }
-        }
-    };
-    match WorkspaceRegistry::load(&path) {
-        Ok(registry) => Response::WorkspaceList {
-            workspaces: registry.workspaces,
-        },
-        Err(e) => Response::Error {
-            message: format!("list_workspaces: load failed: {e}"),
-        },
-    }
-}
-
 /// Register a durable watch (Issue #3971). Operates on the machine-level watches
-/// file (`~/.loom/watches.json`) directly — like [`handle_register_workspace`],
-/// the daemon's monitor loop re-reads the file each tick (hot-apply), so a watch
-/// added here is picked up without any in-memory registration.
+/// file (`~/.loom/watches.json`) directly: the daemon's monitor loop re-reads the
+/// file each tick (hot-apply), so a watch added here is picked up without any
+/// in-memory registration.
 fn handle_register_watch(
     kind: crate::watch_registry::WatchKind,
     number: u32,
