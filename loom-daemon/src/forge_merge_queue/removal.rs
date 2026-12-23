@@ -16,6 +16,11 @@
 //!   next pass like `merge-pr.sh` exit 5; a head change is left to the
 //!   verdict-staleness janitor, which owns head moves; an unknown reason is
 //!   a human decision (`loom:operator`).
+//! - **A removal handled late may be stale news** ([`Superseded`], #17709):
+//!   one that removed an earlier head than the PR's current one, or that a
+//!   Judge's later approval of the current head superseded, still revokes
+//!   the grant but is not routed — the labels belong to the current head's
+//!   own verdict. An `unknown` removal of an earlier head still asks a human.
 
 use super::forge::{GroupRun, APPROVED_LABEL, CHANGES_REQUESTED_LABEL, OPERATOR_LABEL};
 
@@ -218,9 +223,8 @@ pub fn route(kind: RemovalKind) -> Route {
     }
 }
 
-/// Explanation posted with the revoke marker for a drop.
-#[must_use]
-pub fn drop_prose(
+/// What GitHub reported about one removal, for the revoke comment.
+fn removal_facts(
     kind: RemovalKind,
     raw: Option<&str>,
     removed_at: Option<&str>,
@@ -233,13 +237,78 @@ pub fn drop_prose(
     let when = removed_at.map_or_else(String::new, |w| format!(" at {w}"));
     let detail = detail.map_or_else(String::new, |d| format!("\n\n{d}"));
     format!(
-        "GitHub removed this PR from the merge queue{when}. {said} Classified as **{}**{}.{detail}\n\n{}",
+        "GitHub removed this PR from the merge queue{when}. {said} Classified as **{}**{}.{detail}",
         kind.as_str(),
         if kind == RemovalKind::Unknown {
             " (unknown: not one of the reasons Loom recognises)"
         } else {
             ""
-        },
-        route(kind).handler
+        }
     )
+}
+
+/// Why a removal's label route is skipped although its grant is still
+/// revoked (#17709): handled late, the removal is no longer news about the
+/// PR's current head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Superseded {
+    /// GitHub removed an earlier head than the PR's current one. The head
+    /// move is the verdict-staleness janitor's to resolve; the removal says
+    /// nothing about the current head.
+    EarlierHead { removed: String, current: String },
+    /// A Judge approved the current head again after the removal.
+    LaterApproval { approved_at: String },
+}
+
+impl Superseded {
+    /// The sentence that replaces the route's handler line.
+    #[must_use]
+    pub fn explain(&self) -> String {
+        match self {
+            Superseded::EarlierHead { removed, current } => format!(
+                "The removal was for an earlier head (`{removed}`), not the current head \
+                 (`{current}`), so labels are unchanged. The revoked authorization covered that \
+                 earlier head and cannot be reused; the current head's own verdict stands, and \
+                 the next Champion pass re-runs every guard before any new handoff."
+            ),
+            Superseded::LaterApproval { approved_at } => format!(
+                "The current head was approved again at {approved_at}, after the removal, so \
+                 labels are unchanged. The earlier authorization is revoked; the next Champion \
+                 pass re-runs every guard and enqueues with a fresh authorization."
+            ),
+        }
+    }
+
+    /// The short form for the reconcile note.
+    #[must_use]
+    pub fn note(&self) -> &'static str {
+        match self {
+            Superseded::EarlierHead { .. } => "was for an earlier head",
+            Superseded::LaterApproval { .. } => "is superseded by a later approval",
+        }
+    }
+}
+
+/// Explanation posted with the revoke marker for a drop whose route is
+/// skipped: the removal is stale news for the current head.
+#[must_use]
+pub fn superseded_prose(
+    kind: RemovalKind,
+    raw: Option<&str>,
+    removed_at: Option<&str>,
+    detail: Option<&str>,
+    why: &Superseded,
+) -> String {
+    format!("{}\n\n{}", removal_facts(kind, raw, removed_at, detail), why.explain())
+}
+
+/// Explanation posted with the revoke marker for a drop.
+#[must_use]
+pub fn drop_prose(
+    kind: RemovalKind,
+    raw: Option<&str>,
+    removed_at: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    format!("{}\n\n{}", removal_facts(kind, raw, removed_at, detail), route(kind).handler)
 }
