@@ -146,7 +146,7 @@ elif _canonical_guard_linked "$CANONICAL_ROOT"; then
 else
     PROBLEM="there is no Repo Skills guard (.claude/skills/repo)"
 fi
-MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing, empty or unreadable. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks. If the file is there but unreadable, make it readable (chmod +r). If .loom/hooks is a link, resync changes nothing: the machine-level Loom install is damaged, so run install.sh --host from the Loom source and follow what it reports."
+MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing, empty or unreadable. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks. If the file is there but unreadable, make it readable (chmod +r). If .loom/hooks is a link, resync changes nothing: the machine-level Loom install it leads to is damaged. From the Loom source, run install.sh --host --root DIR --channel NAME, with the link_root and channel recorded in .loom/install-metadata.json, and follow what it reports."
 echo "[loom] BROKEN GUARD INSTALL: $MSG" >&2
 if [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" ]]; then
     printf '{"systemMessage":"%s"}\n' "Commands are running unguarded (LOOM_GUARD_WIRING_FAILOPEN=1). $MSG"

@@ -2144,27 +2144,32 @@ link_canonical_guard() {
 }
 
 echo "Test group 15j: LINKED canonical guard -> an uncommitted edit to a tracked vendored guard is kept (#17668)"
-for STAGED in no yes; do
+for CASE in "add no" "add yes" "delete no" "delete yes"; do
+    read -r EDIT STAGED <<<"$CASE"
     REPO="$(make_fixture)"
     stage_dispatchers "$REPO" && write_canonical_guard "$REPO" && link_canonical_guard "$REPO" &&
         write_vendored_source "$REPO" current || exit 1
     GENERIC="$REPO/.loom/hooks/guard-destructive-generic.sh"
-    printf '#!/usr/bin/env bash\necho older\n' > "$GENERIC"
+    # The committed copy is current, so only the edit differs from the source.
+    echo '# last line' >> "$REPO/defaults/hooks/guard-destructive-generic.sh"
+    cp "$REPO/defaults/hooks/guard-destructive-generic.sh" "$GENERIC"
     git -C "$REPO" add "$GENERIC" && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
-    echo '# local edit' >> "$GENERIC"
+    if [[ "$EDIT" == add ]]; then echo '# local edit' >> "$GENERIC"
+    else printf '#!/usr/bin/env bash\necho current\n' > "$GENERIC"; fi
+    cp "$GENERIC" "$WORKDIR/edited"
     [[ "$STAGED" == no ]] || git -C "$REPO" add "$GENERIC"
     OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
-    if grep -q '# local edit' "$GENERIC"; then
-        pass "(#17668) uncommitted edit kept (staged: $STAGED)"
+    if cmp -s "$GENERIC" "$WORKDIR/edited"; then
+        pass "(#17668) uncommitted edit kept ($EDIT, staged: $STAGED)"
     else
-        fail "(#17668) uncommitted edit overwritten (staged: $STAGED): $OUT"
+        fail "(#17668) uncommitted edit overwritten ($EDIT, staged: $STAGED): $OUT"
     fi
-    assert_contains "$OUT" "local fix would be lost" "(#17668) the kept edit is reported (staged: $STAGED)"
+    assert_contains "$OUT" "uncommitted edit would be lost" "(#17668) the kept edit is reported ($EDIT, staged: $STAGED)"
     OUT="$(cd "$REPO" && bash "$SCRIPT" --force 2>&1)"
     if cmp -s "$GENERIC" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
-        pass "(#17668) --force refreshes it (staged: $STAGED)"
+        pass "(#17668) --force refreshes it ($EDIT, staged: $STAGED)"
     else
-        fail "(#17668) --force left it stale (staged: $STAGED): $OUT"
+        fail "(#17668) --force left it stale ($EDIT, staged: $STAGED): $OUT"
     fi
 done
 

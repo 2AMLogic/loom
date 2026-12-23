@@ -102,9 +102,12 @@ guard is missing or incompatible and Loom's vendored copy is not there either
 (#17668). Run `.loom/scripts/resync-installed.sh` from a terminal to restore the
 vendored copy, and commit it if the repo tracks `.loom/hooks/`. If the file is
 there but unreadable, `chmod +r` it. If `.loom/hooks` is a link into a
-machine-level Loom install, resync changes nothing: that install is damaged, so
-run `install.sh --host` from the Loom source, which names the damaged files and
-what to do.
+machine-level Loom install, resync changes nothing: that install is damaged.
+From the Loom source, run `install.sh --host --root DIR --channel NAME`, with the
+`link_root` and `channel` recorded in `.loom/install-metadata.json`. That installs
+the source's version and points the channel at it, or, when that same version is
+the damaged one, names the damaged files and what to do. Without `--channel` the
+checkout stays on the damaged version.
 
 **If you need the session back before you can repair it**, set the escape hatch
 in the environment and relaunch:

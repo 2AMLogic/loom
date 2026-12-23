@@ -1948,15 +1948,18 @@ dst_last_touch_is_install_baseline() {
     return 0
 }
 
-# vendored_guard_has_uncommitted_edit <dst>
+# vendored_guard_has_uncommitted_edit <dst> <src>
 #   True (0) when $dst is the vendored generic guard, tracked, with a staged or
-#   unstaged edit. The commit-based rungs below cannot see such an edit. A
-#   linked Repo Skills guard used to keep resync away from this file, so
+#   unstaged edit. The local-divergence check in sync_one reads commits and
+#   counts added lines, so it cannot see such an edit, or one that only deletes.
+#   A linked Repo Skills guard used to keep resync away from this file, so
 #   refreshing it there (#17668) must not cost the edit. An empty file is damage
-#   to repair, not an edit.
+#   to repair, and bytes Loom shipped are an uncommitted resync: neither counts.
 vendored_guard_has_uncommitted_edit() {
-    [[ "${1##*/}" == guard-destructive-generic.sh && -s "$1" ]] || return 1
-    [[ -n "$(consumer_checkout_git "$WRITE_ROOT" diff --name-only HEAD -- "$1" 2>/dev/null)" ]]
+    local dst="$1" src="$2"
+    [[ "${dst##*/}" == guard-destructive-generic.sh && -s "$dst" ]] || return 1
+    [[ -n "$(consumer_checkout_git "$WRITE_ROOT" diff --name-only HEAD -- "$dst" 2>/dev/null)" ]] || return 1
+    ! dst_matches_installed_version "$src" "$dst"
 }
 
 # dst_diverged_from_resync_lineage <dst> [src]
@@ -1979,7 +1982,6 @@ vendored_guard_has_uncommitted_edit() {
 dst_diverged_from_resync_lineage() {
     local dst="$1" src="${2:-}" subject
     dst_matches_installed_version "$src" "$dst" && return 1
-    vendored_guard_has_uncommitted_edit "$dst" && return 0
     dst_last_touch_is_install_baseline "$dst" && return 1
     subject="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%s' -- "$dst" 2>/dev/null)"
     [[ -n "$subject" ]] || return 1
@@ -2249,7 +2251,17 @@ sync_one() {
     if [[ "$verb_past" == "updated" ]]; then
         local removed=0
         removed="$(removed_line_count "$src" "$dst")"
-        if [[ "${removed:-0}" -gt 0 ]] && dst_diverged_from_resync_lineage "$dst" "$src"; then
+        if vendored_guard_has_uncommitted_edit "$dst" "$src"; then
+            if [[ "$FORCE" -eq 1 ]]; then
+                warn "$rel: overwriting an uncommitted edit (--force)."
+            else
+                warn "$rel: the installed copy has an uncommitted edit, which this sync would overwrite."
+                warn "  Review it: git diff HEAD -- '$dst'. Commit or discard it, or re-run with --force to overwrite it."
+                record_blocked "$rel"
+                printf '%b\n' "  ${RED}${BOLD}blocked${NC}   $rel ${RED}(uncommitted edit would be lost — rerun with --force to override)${NC}"
+                return 0
+            fi
+        elif [[ "${removed:-0}" -gt 0 ]] && dst_diverged_from_resync_lineage "$dst" "$src"; then
             if [[ "$FORCE" -eq 1 ]]; then
                 warn "$rel: forcing past local-divergence protection — this overwrite removes $removed line(s) present only in the installed copy (--force)."
             else
