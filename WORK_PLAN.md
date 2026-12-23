@@ -7,15 +7,20 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T15:52:03Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T17:21:07Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#16776**: feat(daemon): watch required main CI for protected merges and revert on red *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
+- **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
+- **#17491**: fix: return a pre-curation Curator park to triage on unpark (#17441) *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held: champion merge-risk hold)*
+- **#17658**: fix: keep merged seat worktrees that hold a nested Git repository *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue *(held: champion merge-risk hold)*
@@ -82,7 +87,7 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure — open PR #16776 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
-- **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) — open PR #17075 (fix in progress)
+- **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) — open PR #17075 (in review)
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
 
 ## In Progress
@@ -91,29 +96,34 @@ Issues currently being built (`loom:building`).
 
 - **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
+- **#17224**: session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
+- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
 - **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict
-- **#17668**: guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
 - **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/
 - **#17680**: guards.genericGuard: remaining edge cases from the second review of #17674
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
+- **#17719**: Turn the role-prompt ablation into a repeatable benchmark
+- **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded
+- **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
+- **#17724**: Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held)*
-- **#17676**: fix(guard): never leave a repository silently without a generic guard
-- **#17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
+- **#17075**: fix(guard): judge each mv source as a write target in confinement
+- **#17722**: test(guard): pin a tracked pushd/popd behind a prefix word
+- **#17723**: feat(benchmarks): make the role-prompt ablation repeatable
 
 ## Approved (Awaiting Merge)
 
@@ -121,8 +131,13 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#16776**: feat(daemon): watch required main CI for protected merges and revert on red — closes #16710 *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
+- **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
+- **#17491**: fix: return a pre-curation Curator park to triage on unpark (#17441) — closes #17441 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points — closes #17626 *(held: champion merge-risk hold)*
+- **#17658**: fix: keep merged seat worktrees that hold a nested Git repository — closes #17651 *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts — closes #17667 *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ — closes #17678 *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue — closes #17672 *(held: champion merge-risk hold)*
@@ -162,7 +177,6 @@ Issues carrying `loom:curated`.
 - **#14841**: Judge steps on Claude often run about 8 minutes and end with no outcome line; the ledger then classes them from a post-state probe that fails *(curated)* *(held)*
 - **#14884**: Session-only mode: publish the gateway relay profiles so attended hosts keep Worker access *(curated)* *(held)*
 - **#15254**: Live-verify the fleet curation broker route on a real curation/notification event *(curated)* *(held)*
-- **#15486**: Live-verify the private seat image roll on a fleet host (#14112) *(curated)* *(held)*
 - **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(curated)* *(held)*
 - **#16216**: Live verification: whole-clone removal in the seat pass removes one 30d-idle tree-evicted clone (#16145) *(curated)* *(held)*
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude *(curated)*
@@ -229,7 +243,7 @@ Issues carrying `loom:curated`.
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook *(curated)*
 - **#17161**: guard-destructive-generic.sh: the git / gh command word and the git subcommand are compared by their bytes in the primary-checkout mutation guard (g''it commit -m z, "git" commit -m z, git "commit" -m z allow in a primary checkout) *(curated)* *(held)*
 - **#17170**: guard-destructive-generic.sh: the write scan reads an arithmetic shift '<< word' as a heredoc opener, so a later line equal to the operand hides the write after it (worktree confinement) *(curated)* *(held)*
-- **#17224**: session recover --publish fails 'workspace Git push failed' when run by the operator *(curated)* *(held)*
+- **#17224**: session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry *(curated)*
 - **#17261**: guard-destructive-generic.sh: sed in-place is recognised only as -i or a token starting with -i, so sed --in-place and sed -si on a main-checkout file allow (worktree confinement) *(curated)* *(held)*
 - **#17287**: guard-destructive-generic.sh: a cd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) cd MAIN; echo hi > f;; esac allows) (worktree confinement) *(curated)* *(held)*
 - **#17300**: write confinement: a cp/mv inside a `case` pattern body is never judged *(curated)* *(held)*
@@ -239,7 +253,7 @@ Issues carrying `loom:curated`.
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)* *(held)*
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
-- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
+- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)*
 - **#17548**: One shared host budget for step dispatch and the role runner *(curated)* *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(curated)* *(held)*
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(curated)*
@@ -250,7 +264,6 @@ Issues carrying `loom:curated`.
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders *(curated)*
 - **#17667**: Base-conflict pass posts the same changes-requested notice four times per conflict *(curated)*
-- **#17668**: guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything *(curated)*
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky *(curated)*
 - **#17673**: seat-reclaim: prune the uv cache on idle seats (split from #17446) *(curated)* *(held)*
 - **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/ *(curated)*
@@ -260,6 +273,10 @@ Issues carrying `loom:curated`.
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it *(curated)*
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
+- **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)*
+- **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded *(curated)*
+- **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported *(curated)*
+- **#17724**: Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -279,15 +296,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 11 |
+| Operator merge-risk holds | 16 |
 | Very important | 3 |
 | Important | 29 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 17 |
+| In Progress (`loom:building`) | 22 |
 | Held, no other bucket | 34 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 11 |
-| Curated | 125 |
+| Approved PRs awaiting merge | 16 |
+| Curated | 127 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

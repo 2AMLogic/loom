@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17676**: fix(guard): never leave a repository silently without a generic guard
+- **PR #17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
+- **Issue #17668** (closed): guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
+- **Issue #15486** (closed): Live-verify the private seat image roll on a fleet host (#14112)
 - **PR #17712**: fix(merge-queue): do not route a stale removal over a newer approval
 - **PR #17711**: fix(step-dispatch): tell two hold releases at the same head apart
 - **PR #17710**: fix(champion): use the dispatching host's standing authorizations in Codex seats
