@@ -278,6 +278,15 @@ run_in "$SPACED_LINKED" 4242
 assert_eq "SHUTDOWN:global" "$OUT" \
     "linked worktree, spaced main path: the marker still wins over an issue argument"
 
+# A caller's GIT_DIR and GIT_WORK_TREE (a git hook, a wrapper) describe the
+# linked worktree; they must not redirect the probe of the main checkout.
+GIT_DIR="$(git -C "$SPACED_LINKED" rev-parse --absolute-git-dir)"
+export GIT_DIR GIT_WORK_TREE="$SPACED_LINKED"
+run_in "$SPACED_LINKED"
+unset GIT_DIR GIT_WORK_TREE
+assert_eq "0|SHUTDOWN:global" "$RC|$OUT" \
+    "linked worktree with GIT_DIR and GIT_WORK_TREE set: the main checkout's stop marker is reported"
+
 # --- 10. A primary checkout whose .git is a FILE --------------------------------
 # A submodule and a `git init --separate-git-dir` repo keep their metadata
 # elsewhere, so their PRIMARY checkout has a `.git` file, as a linked worktree

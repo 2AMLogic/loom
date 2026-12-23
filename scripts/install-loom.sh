@@ -483,9 +483,12 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
   # Resolve to the main worktree root so .gitignore lands at the repo root, not
   # inside a linked worktree. A primary checkout whose .git is a file (a
   # submodule, --separate-git-dir) resolves to itself, never to its metadata
-  # directory.
+  # directory. A target inside git metadata resolves to the checkout that owns
+  # it; with no identifiable checkout there is nowhere safe to write.
   LOCAL_MAIN_WT=$(_find_main_checkout_root "$LOCAL_TARGET" || true)
-  if [[ -n "$LOCAL_MAIN_WT" ]] && [[ "$LOCAL_TARGET" != "$LOCAL_MAIN_WT" ]]; then
+  [[ -n "$LOCAL_MAIN_WT" ]] || \
+    error "No checkout can be identified for target: $LOCAL_TARGET (nothing was written)"
+  if [[ "$LOCAL_TARGET" != "$LOCAL_MAIN_WT" ]]; then
     info "Target is inside a worktree; resolving to main repository root: $LOCAL_MAIN_WT"
     LOCAL_TARGET="$LOCAL_MAIN_WT"
   fi
@@ -785,6 +788,9 @@ fi
 # the first record of `git worktree list` is not a checkout for a submodule
 # or a --separate-git-dir repo (#17626).
 MAIN_WORKTREE=$(_find_main_checkout_root "$TARGET_PATH" || true)
+if [[ -z "$MAIN_WORKTREE" ]] && [[ "$(git -C "$TARGET_PATH" rev-parse --is-inside-git-dir 2>/dev/null)" == "true" ]]; then
+  error "No checkout can be identified for target: $TARGET_PATH (nothing was written)"
+fi
 if [[ -n "$MAIN_WORKTREE" ]] && [[ "$TARGET_PATH" != "$MAIN_WORKTREE" ]]; then
   warning "Target path is inside a worktree: $TARGET_PATH"
   info "Resolving to main repository root: $MAIN_WORKTREE"

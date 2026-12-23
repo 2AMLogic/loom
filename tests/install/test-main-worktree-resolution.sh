@@ -157,6 +157,52 @@ assert_eq "local-mode dry run on a submodule names the submodule checkout's .git
 assert_eq "local-mode dry run on a submodule never names the metadata directory" \
   "0" "$(grep -cF ".git/modules" <<< "$dry_run")"
 
+# --- 5. Targets inside git metadata, and caller checkout overrides ---------------
+BARE="$WORK_DIR/bare.git"
+git init -q --bare "$BARE"
+
+expr="$(extract_expr "$INSTALL_SH" "LOCAL_MAIN_WT")"
+for spec in "the .git directory|$MAIN/.git|$EXPECTED" \
+            ".git/hooks|$MAIN/.git/hooks|$EXPECTED" \
+            "linked worktree metadata|$(git -C "$LINKED" rev-parse --absolute-git-dir)|$EXPECTED" \
+            "submodule metadata|$WORK_DIR/consumer/.git/modules/component|$SUB_EXPECTED" \
+            "separate git dir metadata|$WORK_DIR/separate meta|" \
+            "a bare repository|$BARE|"; do
+  IFS='|' read -r label dir want <<< "$spec"
+  assert_eq "install-loom.sh local mode resolves $label" \
+    "$want" "$(eval_expr "$expr" LOCAL_TARGET "$dir")"
+done
+
+LINKED_GIT_DIR="$(git -C "$LINKED" rev-parse --absolute-git-dir)"
+dry_run="$(cd "$LINKED" && GIT_DIR="$LINKED_GIT_DIR" GIT_WORK_TREE="$LINKED" \
+  bash "$INSTALL_SH" --local --dry-run "$LINKED" 2>&1)" || true
+assert_eq "dry run with GIT_DIR and GIT_WORK_TREE set names the main checkout's .gitignore" \
+  "1" "$(grep -cF "$EXPECTED/.gitignore" <<< "$dry_run")"
+
+dry_run="$(bash "$INSTALL_SH" --local --dry-run "$MAIN/.git/hooks" 2>&1)" || true
+assert_eq "dry run on .git/hooks names the checkout's .gitignore" \
+  "1" "$(grep -cF "$EXPECTED/.gitignore" <<< "$dry_run")"
+
+META_REPO="$WORK_DIR/metadata target"
+git init -q "$META_REPO"
+rc=0; bash "$INSTALL_SH" --yes --local "$META_REPO/.git" >/dev/null 2>&1 || rc=$?
+assert_eq "local install on a .git directory succeeds" "0" "$rc"
+rc=0; git -C "$META_REPO" check-ignore -q .loom/scripts/check-shutdown.sh || rc=$?
+assert_eq "local install on a .git directory makes the checkout ignore Loom paths" "0" "$rc"
+
+for dir in "$BARE" "$WORK_DIR/separate meta"; do
+  for mode in --local ""; do
+    rc=0; out="$(bash "$INSTALL_SH" --yes ${mode:+"$mode"} "$dir" 2>&1)" || rc=$?
+    assert_eq "install ${mode:-(full)} refuses $dir" "1" "$((rc != 0))"
+    if [[ -n "$mode" ]]; then
+      assert_eq "install $mode on $dir says no checkout was found" \
+        "1" "$(grep -cF "No checkout can be identified" <<< "$out")"
+    fi
+    assert_eq "install ${mode:-(full)} writes no .gitignore into $dir" \
+      "0" "$([[ -e "$dir/.gitignore" ]] && echo 1 || echo 0)"
+  done
+done
+
 echo
 echo "==================================="
 echo "Results: $PASS/$TOTAL passed, $FAIL failed"
