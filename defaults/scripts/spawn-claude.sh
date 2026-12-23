@@ -1541,9 +1541,10 @@ if [[ "$_loom_print_mode" == "true" ]]; then
     # Runs BEFORE `--exclude-dynamic-system-prompt-sections` so `freehand` mode's
     # injected `--system-prompt` suppresses dynamic-section exclusion identically
     # to a caller-supplied `--system-prompt`.
-    # Opt-in via `LOOM_PROMPT_PROFILE` or `.loom/config.json` `runtimes.promptProfile` /
-    # `runtimes.rolePromptProfiles.<role>` (`stock` | `slim-tools` | `minimal` | `freehand` | `auto`;
-    # default `stock` is byte-for-byte unchanged).
+    # `LOOM_PROMPT_PROFILE` or `.loom/config.json` `runtimes.promptProfile` /
+    # `runtimes.rolePromptProfiles.<role>` (`stock` | `slim-tools` | `minimal` | `freehand` | `auto`).
+    # Unset everywhere means `auto`: only a `/loom:<role>` launch whose role has a minimal
+    # contract changes (#17713); every other launch, and an explicit `stock`, is unchanged.
     if [[ -f "${_script_dir}/lib/expand-role-prompt.sh" ]]; then
         # shellcheck source=lib/expand-role-prompt.sh
         source "${_script_dir}/lib/expand-role-prompt.sh"
@@ -1575,7 +1576,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
         _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
         _reply_role="${_prof_role:-$_reply_role}"
         _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
-        _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
+        _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt" "${WORKSPACE:-$(pwd)}")"
         if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
             # Pass $_prof_eff ("slim-tools", "minimal", or "freehand") directly so
             # slim-tools keeps the stock role prompt body while receiving the 1-line
