@@ -23,6 +23,16 @@
 
 set -e
 
+# Usage record (#17622): this is an operator-manual tool with no in-repo
+# caller, so each run leaves one line in a host-local journal through
+# `loom-daemon script-invocation record`. Best-effort and silent: with no
+# daemon, an older one or an unwritable journal, this script's output and exit
+# code are the same.
+# shellcheck source=lib/script-helper.sh
+if source "$(dirname "${BASH_SOURCE[0]}")/lib/script-helper.sh" 2>/dev/null; then
+    loom_record_script_invocation "check-shutdown.sh" >/dev/null 2>&1 || true
+fi
+
 # Forge-agnostic issue/PR operations via the native `loom-daemon forge`
 # subcommand (port of the retired `loom-forge`). GitHub: passthrough to `gh`.
 # Gitea: declines (exit 3), degrading to the `gh` fallback. Fall back to `gh`

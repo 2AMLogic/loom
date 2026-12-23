@@ -117,6 +117,56 @@ fn the_head_rides_the_marker() {
     assert_eq!(rec.head, None);
 }
 
+/// #17697: an ordinary merge's rung names the release it evaluated by the
+/// trusted thread around it. The field rides the marker; a marker written
+/// before it, and a thread not read, each settle nothing on their own.
+#[test]
+fn the_release_thread_rides_the_marker() {
+    let seen = HoldObservation {
+        release: 1,
+        reviews: None,
+        inputs: Some(3),
+        thread: Some(4),
+    };
+    let line = render(&Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 2,
+        next: t0(),
+        head: Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532".into()),
+        observation: Some(seen),
+    });
+    assert_eq!(
+        line,
+        "<!-- loom:reeval step=champion_merge rung=2 next=2026-10-14T12:00:00Z \
+         head=a997bad5b1dd0aff89ab2f5b064ee26b376ea532 \
+         release=0000000000000001 inputs=0000000000000003 thread=0000000000000004 -->"
+    );
+    assert_eq!(parse(&line)[0].observation, Some(seen));
+    // A marker written before #17697 reads as one whose thread was not read.
+    let before = parse(&line.replace(" thread=0000000000000004", ""))[0]
+        .observation
+        .unwrap();
+    assert_eq!(before.thread, None);
+    assert!(!seen.changed_since(Some(seen)), "the same release");
+    assert!(
+        seen.changed_since(Some(HoldObservation {
+            thread: Some(5),
+            ..seen
+        })),
+        "a new thread is a new release"
+    );
+    assert!(
+        !seen.changed_since(Some(before)),
+        "nothing is concluded from a thread one side did not read"
+    );
+    assert!(!before.changed_since(Some(seen)));
+    // A malformed value is left out, not read as another release.
+    let junk = parse(&line.replace("thread=0000000000000004", "thread=not-a-number"))[0]
+        .observation
+        .unwrap();
+    assert_eq!(junk, before);
+}
+
 /// #12513: a marker written under the old 6 h-doubling ladder (rung 3 was
 /// 48 h; a `next` 4 d away) is further off than the new rung 3 delay (2 h),
 /// so it is due now, and the Champion's next verdict writes one on the new

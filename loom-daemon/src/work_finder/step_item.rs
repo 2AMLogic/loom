@@ -66,6 +66,7 @@
 //! | PR with none of those | Champion triage; a draft passes `draft` |
 //! | issue `loom:epic` | pass `epic` |
 //! | issue whose body carries the `<!-- loom:tracker -->` marker | pass `tracker` |
+//! | Champion's merge-risk hold digest (its title or leading marker, from a trusted author; #17660), whatever its labels | pass `digest` |
 //! | a proposal label (`loom:architect`, `loom:hermit`, `loom:auditor`) without `loom:curated` or `loom:issue` | pass `proposal` |
 //! | issue `loom:issue` + `loom:blocked`, capability-only park, every capability held | Builder (capability lane) |
 //! | the same, a capability not held | pass `capability_missing` |
@@ -221,6 +222,12 @@ pub struct IssueInput {
     /// a living tracker with no finite deliverable, never drawn as work.
     #[serde(default)]
     pub tracker: bool,
+    /// The issue is Champion's merge-risk hold digest, written by a trusted
+    /// author ([`crate::stale_blocked::digest::is_trusted_digest`], #17660):
+    /// an informational issue Champion overwrites every pass, never drawn as
+    /// work, with or without the `loom:blocked` it was created with.
+    #[serde(default)]
+    pub digest: bool,
 }
 
 /// A merged PR that references an issue.
@@ -539,6 +546,7 @@ pub enum ItemState {
     Blocked,
     Epic,
     Tracker,
+    Digest,
     Proposal,
     ReviewRequested,
     ChangesRequested,
@@ -650,6 +658,8 @@ pub enum PassReason {
     CapabilityMissing,
     Epic,
     Tracker,
+    /// Champion's merge-risk hold digest (#17660): informational, not work.
+    Digest,
     Proposal,
     NoStage,
     /// An open draft PR with no stage label (#12499): unfinished, never Judged.
@@ -709,6 +719,7 @@ impl PassReason {
             Self::CapabilityMissing => "capability_missing",
             Self::Epic => "epic",
             Self::Tracker => "tracker",
+            Self::Digest => "digest",
             Self::Proposal => "proposal",
             Self::NoStage => "no_stage",
             Self::Draft => "draft",
@@ -1209,6 +1220,12 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
     }
     if issue.tracker {
         return pass(ItemState::Tracker, PassReason::Tracker);
+    }
+    // Ahead of every stage row, the unlabeled one included: a maintainer may
+    // remove the digest's creation-time `loom:blocked`, and the issue is no
+    // more Curator's work without it (#17660).
+    if issue.digest {
+        return pass(ItemState::Digest, PassReason::Digest);
     }
     // A proposal that is already promoted (`loom:issue`) or curated is item
     // work; Champion's own proposal query skips those too (`champion.md`

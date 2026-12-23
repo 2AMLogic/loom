@@ -78,12 +78,19 @@ struct Capabilities {
     /// in-container and passes Codex the trust waiver, so a host may admit
     /// `Trust::Sealed` for a guarded role on this image.
     sealed_trust: bool,
+    /// `config get champion.standingAuthorizations` answers with the set the
+    /// dispatching host passed, never the clone's own tiers (#17695), so a
+    /// host may run Champion on this image.
+    dispatched_standing_auth: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
 /// the answer is a property of the code the container is already running.
 fn capabilities() -> Capabilities {
-    Capabilities { sealed_trust: true }
+    Capabilities {
+        sealed_trust: true,
+        dispatched_standing_auth: true,
+    }
 }
 
 #[derive(clap::Args)]
@@ -2708,9 +2715,10 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 ///    outside every enumeration and the next pass finishes it through
 ///    `sweep_abandoned_removals`.
 ///
-/// Returns the bytes the whole clone held, measured before the rename.
-pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<u64> {
-    let bytes = crate::fs_util::dir_size_bytes(clone).unwrap_or(0);
+/// Nothing here reads the clone before the rename: the caller measures what
+/// the removal frees and reads its budget before it calls, so no walk of the
+/// clone separates that read from the first change (#17653).
+pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<()> {
     let parent = clone.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
     })?;
@@ -2724,8 +2732,7 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::remove_dir_all(&removing)?;
-    Ok(bytes)
+    std::fs::remove_dir_all(&removing)
 }
 
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
@@ -2776,11 +2783,11 @@ pub(super) fn sweep_abandoned_removals(
 /// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
 /// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than
 /// misclassified as uncommitted deletions. Never follows symlinks.
-pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<u64> {
-    let bytes: u64 = entries
-        .iter()
-        .map(|p| crate::fs_util::tree_size_bytes(p))
-        .fold(0u64, u64::saturating_add);
+///
+/// The marker write is the first thing it does: what the eviction frees is
+/// [`working_tree_bytes`], which the caller measures before it reads its
+/// budget and calls (#17653).
+pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<()> {
     crate::fs_util::write_atomic(
         &repo.join(TREE_EVICTED_MARKER),
         b"1\n",
@@ -2798,7 +2805,17 @@ pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::R
         };
         res?;
     }
-    Ok(bytes)
+    Ok(())
+}
+
+/// The bytes [`evict_working_tree`] frees for `entries`: a recursive walk of
+/// each, never following symlinks. Read-only, and as slow as the working
+/// tree is large.
+pub(super) fn working_tree_bytes(entries: &[PathBuf]) -> u64 {
+    entries
+        .iter()
+        .map(|p| crate::fs_util::tree_size_bytes(p))
+        .fold(0u64, u64::saturating_add)
 }
 
 fn clone_state(path: &Path) -> Result<CloneState> {
@@ -3661,7 +3678,10 @@ mod capabilities_tests {
     #[test]
     fn the_report_names_sealed_trust_and_the_control_version_is_unchanged() {
         let report = serde_json::to_value(capabilities()).unwrap();
-        assert_eq!(report, serde_json::json!({"sealed_trust": true}));
+        assert_eq!(
+            report,
+            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+        );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.
         let control: serde_json::Value = serde_json::to_value(bundle::Report {

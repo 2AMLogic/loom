@@ -97,6 +97,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
         let refusal = Refusal {
             held_by: None,
             retry_after_s: Some(30),
+            hold_kind: None,
         };
         assert_eq!(claim(dir.path(), 7, StepRole::Judge, None), Ask::Refused(reason, refusal));
     }
@@ -127,7 +128,8 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
             RefusalReason::Cooldown,
             Refusal {
                 held_by: None,
-                retry_after_s: Some(30)
+                retry_after_s: Some(30),
+                hold_kind: None,
             }
         )
     );
@@ -135,6 +137,33 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
 
 /// `grace` claims as today and leaves the failure run alone: two failures,
 /// any number of graces, then one more failure enters fallback.
+/// #17408: a refusal says which step armed its hold, when the captain names
+/// one this worker knows. An older captain names none, and a newer one's
+/// unknown step reads as none rather than as a failed answer.
+#[test]
+fn a_refusal_names_the_step_that_armed_its_hold() {
+    let refusal = |kind: Option<&str>| {
+        let mut wire = json!({"server_epoch": "e1", "granted": false, "reason": "cooldown",
+                              "retry_after_s": 30});
+        if let Some(kind) = kind {
+            wire["hold_kind"] = json!(kind);
+        }
+        match decide(&serde_json::from_value(wire).unwrap()) {
+            Some(Decision::Refused(RefusalReason::Cooldown, refusal)) => refusal,
+            other => panic!("a cooldown refusal, not {other:?}"),
+        }
+    };
+    for (wire, step) in [
+        (Some("champion_hold_reevaluate"), Some(Step::ChampionHoldReevaluate)),
+        (Some("champion_merge"), Some(Step::ChampionMerge)),
+        (Some("a_step_from_a_newer_captain"), None),
+        (None, None),
+    ] {
+        let refusal = refusal(wire);
+        assert_eq!((refusal.hold_kind, refusal.retry_after_s), (step, Some(30)), "{wire:?}");
+    }
+}
+
 #[test]
 #[serial]
 fn grace_fails_open_without_touching_the_hysteresis() {
@@ -412,6 +441,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
             crate::fleet_dispatch::worker::Refusal {
                 held_by: None,
                 retry_after_s: Some(15),
+                hold_kind: None,
             }
         )
     );
@@ -433,6 +463,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
             crate::fleet_dispatch::worker::Refusal {
                 held_by: None,
                 retry_after_s: Some(45),
+                hold_kind: None,
             }
         )
     );
@@ -1232,7 +1263,8 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
                 Some(crate::step_dispatch::reeval_ladder::HoldObservation {
                     release: 1,
                     reviews: Some(2),
-                    inputs: None,
+                    inputs: Some(3),
+                    thread: Some(4),
                 });
         }
         let Ask::Granted(grant) =
@@ -1249,6 +1281,10 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
             assert_eq!(fp["head"], "abc123");
             assert_eq!(fp["hold_observation"]["release"], 1);
             assert_eq!(fp["hold_observation"]["reviews"], 2);
+            // #17697: which release it was rides beside the head; what else
+            // the run saw does not.
+            assert_eq!(fp["hold_observation"]["thread"], 4);
+            assert!(fp["hold_observation"]["inputs"].is_null());
             assert!(fp.get("checks").is_none());
         } else {
             assert!(release.get("fingerprint").is_none());

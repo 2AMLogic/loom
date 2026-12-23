@@ -666,9 +666,9 @@ fn a_captain_hold_arms_the_pair_until_it_ends() {
     let dir = tempdir().unwrap();
     let (mut reg, _) = fixture_registry(dir.path());
     let now = Utc::now();
-    reg.arm_captain_hold(9, StepRole::Judge, 0, None);
+    reg.arm_captain_hold(9, StepRole::Judge, 0, None, None);
     assert!(!reg.step_cooldowns(now).is_cooling(9, StepRole::Judge, now));
-    reg.arm_captain_hold(9, StepRole::Judge, 120, None);
+    reg.arm_captain_hold(9, StepRole::Judge, 120, None, None);
     let cooling = reg.step_cooldowns(now);
     assert!(cooling.is_cooling(9, StepRole::Judge, now));
     assert!(!cooling.is_cooling(9, StepRole::Doctor, now));
@@ -981,6 +981,7 @@ fn champion_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves
             sweep_id: SWEEP_ID.into(),
             step: StepRole::ChampionMerge,
             item: ITEM,
+            end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
             log: log_path.clone(),
             hold_auth_before: None,
         };

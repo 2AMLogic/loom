@@ -568,6 +568,10 @@ pub(crate) async fn run_daemon() -> Result<()> {
         daemon_startup_reconciliation::spawn_startup_passes(sweep_workspace.clone());
     let _claim_reconciliation_handle =
         claim_reconciliation::spawn_periodic_reconciliation_task(sweep_workspace.clone());
+    // #17666: live merge groups are authorized on their own interval, so a long
+    // claim-reconciliation interval does not hold a green group in the queue.
+    let _group_authorization_handle =
+        loom_daemon::forge_merge_queue::group_schedule::spawn(sweep_workspace.clone());
 
     let sweep_registry_startup::SweepRegistryStartup {
         sweep_registry,

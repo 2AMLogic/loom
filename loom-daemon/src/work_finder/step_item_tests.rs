@@ -589,6 +589,17 @@ fn a_tracker_marker_passes_whatever_the_labels() {
         assert_eq!(marked[0].step(), None, "{l:?}");
         assert_eq!(marked[0].verdict, Verdict::Pass(PassReason::Tracker), "{l:?}");
         assert_eq!(PassReason::Tracker.as_str(), "tracker");
+        // #17660: Champion's hold digest passes the same way, under its own name.
+        let digest = classify(&Inputs {
+            issues: vec![IssueInput {
+                digest: true,
+                ..issue(false)
+            }],
+            ..Inputs::default()
+        });
+        assert_eq!(digest[0].state, ItemState::Digest, "{l:?}");
+        assert_eq!(digest[0].verdict, Verdict::Pass(PassReason::Digest), "{l:?}");
+        assert_eq!(PassReason::Digest.as_str(), "digest");
         let plain = classify(&Inputs {
             issues: vec![issue(false)],
             ..Inputs::default()

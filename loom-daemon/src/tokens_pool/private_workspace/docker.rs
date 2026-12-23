@@ -1108,6 +1108,18 @@ fn observe_control(id: &str) -> Result<bundle::Report> {
 /// reads as unsupported, so the host never admits `Trust::Sealed` on the
 /// container's behalf.
 pub(super) fn supports_sealed_trust(id: &str) -> bool {
+    capability(id, "sealed_trust")
+}
+
+/// Whether the running container's `loom-daemon` answers
+/// `champion.standingAuthorizations` with the set the host passed (#17695).
+/// An older one answers from the clone's committed config. Fails closed like
+/// [`supports_sealed_trust`].
+pub(super) fn supports_dispatched_standing_auth(id: &str) -> bool {
+    capability(id, "dispatched_standing_auth")
+}
+
+fn capability(id: &str, name: &str) -> bool {
     let Ok(output) = command(&[
         "exec",
         id,
@@ -1119,7 +1131,7 @@ pub(super) fn supports_sealed_trust(id: &str) -> bool {
     };
     serde_json::from_str::<Value>(&output)
         .ok()
-        .and_then(|report| report["sealed_trust"].as_bool())
+        .and_then(|report| report[name].as_bool())
         .unwrap_or(false)
 }
 
@@ -1427,6 +1439,22 @@ fn verb_budget_ms(budget: Duration) -> u128 {
         .as_millis()
 }
 
+#[test]
+fn verb_budget_reserves_two_seconds_but_keeps_half_of_short_windows() {
+    for (remaining_ms, expected_ms) in [
+        (30_000, 28_000),
+        (4_000, 2_000),
+        (3_000, 1_500),
+        (1_001, 500),
+    ] {
+        assert_eq!(
+            verb_budget_ms(Duration::from_millis(remaining_ms)),
+            expected_ms,
+            "{remaining_ms} ms left"
+        );
+    }
+}
+
 /// Exec the verb once with `clone_windows`: the value of each of
 /// [`CLONE_FLAG_SINCE`], in that order, as many of them as given. `budget`
 /// is [`Some`] for an admission's maintenance turn (#17486): the exec's
@@ -1709,6 +1737,10 @@ pub(super) fn prepare_with(
     Ok(revision)
 }
 
+/// Opens the host's error for a preparation the in-container worker refused;
+/// the worker's own one-line text follows.
+pub(super) const PREPARE_REFUSED: &str = "private workspace preparation refused: ";
+
 fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(String, bool)> {
     let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
@@ -1726,7 +1758,7 @@ fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(
         report_reaped(path);
     }
     if let Some(error) = result["error"].as_str() {
-        bail!("private workspace preparation refused: {error}");
+        bail!("{PREPARE_REFUSED}{error}");
     }
     let revision = result["revision"]
         .as_str()
@@ -1804,6 +1836,8 @@ mod capabilities_probe_tests {
             Ok("{\"sealed_trust\":true}".into())
         });
         assert!(supports_sealed_trust(ID));
+        // An image that predates a capability does not name it (#17695).
+        assert!(!supports_dispatched_standing_auth(ID));
     }
 
     #[test]
