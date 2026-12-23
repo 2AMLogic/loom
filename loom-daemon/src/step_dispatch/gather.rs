@@ -766,12 +766,18 @@ fn champion_hold_label_matches(step: Step, row: &RestIssue) -> bool {
     crate::work_finder::is_blocked_hold(&row.labels) == (step == Step::ChampionHoldReevaluate)
 }
 
+/// What one read of a scoped step's inputs gave (#16722): its fingerprint,
+/// and for an ordinary merge the identity of the trusted thread around the
+/// release it would evaluate (#17697) — `None` for every other kind, and
+/// when the listing was not read.
+#[derive(Debug)]
+struct Observed {
+    fingerprint: super::input_fingerprint::InputFingerprint,
+    release_thread: Option<u64>,
+}
+
 impl InputSource<'_> {
-    fn fingerprint(
-        &mut self,
-        step: Step,
-        row: &RestIssue,
-    ) -> Result<super::input_fingerprint::InputFingerprint, StepInputSkip> {
+    fn fingerprint(&mut self, step: Step, row: &RestIssue) -> Result<Observed, StepInputSkip> {
         use super::input_fingerprint::{
             labels_field, needs_base, trusted_from_comments, CiSeen, InputFingerprint,
         };
@@ -825,23 +831,31 @@ impl InputSource<'_> {
             _ => trusted_from_comments(&listing),
         }
         .ok_or(StepInputSkip::UntrustedListing)?;
+        // #17697: which release an ordinary merge answers. Read from the
+        // listing this fingerprint already read; an unread one supplies none.
+        let release_thread = (step == Step::ChampionMerge)
+            .then(|| super::input_fingerprint::release_thread(&listing))
+            .flatten();
         let reviews = (self.reviews)(row).ok_or(StepInputSkip::Incomplete)?;
         let hold_auth = (step == Step::ChampionHoldReevaluate).then_some(self.auth);
         let trusted =
             super::input_fingerprint::trusted_inputs(&comments, &reviews.fingerprint, hold_auth);
-        Ok(InputFingerprint {
-            head: Some(head.clone()),
-            base,
-            labels: Some(labels_field(row.labels.iter().map(String::as_str))),
-            sequenced: row
-                .labels
-                .iter()
-                .any(|label| label == crate::merge_pr::labels::SEQUENCED),
-            checks: Some(checks),
-            trusted: Some(trusted),
-            released_hold: false,
-            hold_observation: None,
-            ci,
+        Ok(Observed {
+            fingerprint: InputFingerprint {
+                head: Some(head.clone()),
+                base,
+                labels: Some(labels_field(row.labels.iter().map(String::as_str))),
+                sequenced: row
+                    .labels
+                    .iter()
+                    .any(|label| label == crate::merge_pr::labels::SEQUENCED),
+                checks: Some(checks),
+                trusted: Some(trusted),
+                released_hold: false,
+                hold_observation: None,
+                ci,
+            },
+            release_thread,
         })
     }
 }
@@ -884,10 +898,12 @@ fn fill_step_inputs<'a>(
         };
         let stats = counts.entry(step.as_str()).or_default();
         match built {
-            Ok(mut fp) => {
+            Ok(observed) => {
+                let mut fp = observed.fingerprint;
                 fp.released_hold = release_head.is_some();
                 if let Some(seen) = &mut item.hold_observation {
                     seen.inputs = fp.revision(step.as_str());
+                    seen.thread = observed.release_thread;
                 }
                 fp.hold_observation = item.hold_observation;
                 item.inputs = Some(fp);
@@ -896,7 +912,8 @@ fn fill_step_inputs<'a>(
             Err(reason) => {
                 // A new verified release can lift a Champion hold even
                 // when CI, the base tip or a protected safeguard is unread.
-                // The partial claim cannot establish input equality.
+                // The partial claim cannot establish input equality, nor
+                // which release this is beyond its head (#17697).
                 item.inputs = release_head.map(|head| super::input_fingerprint::InputFingerprint {
                     head: Some(head.clone()),
                     released_hold: true,
@@ -913,6 +930,10 @@ fn fill_step_inputs<'a>(
 /// An approved PR classified for ordinary merge, with the hold label gone
 /// and the previous hold's rung still in its body. The rung distinguishes
 /// the operator's release from the unblocked draw that first placed the hold.
+/// The evidence is the step and the head alone, so it is complete even when
+/// nothing else could be read; which of several releases at that head it is
+/// ([`HoldObservation::thread`]) joins it from the listing, when one was
+/// read (#17697).
 fn unblocked_merge_observation(
     row: &RestIssue,
     head: &str,
@@ -933,6 +954,7 @@ fn unblocked_merge_observation(
         release: super::input_fingerprint::revision(&(Step::ChampionMerge.as_str(), head))?,
         reviews: None,
         inputs: None,
+        thread: None,
     })
 }
 
@@ -1054,6 +1076,8 @@ fn hold_at_recorded_head<'a>(
                 .filter(|_| predates != Some(true))
                 .and_then(|r| super::input_fingerprint::revision(&r.fingerprint)),
             inputs: None,
+            // The thread here is already part of `release`.
+            thread: None,
         });
     }
     result
