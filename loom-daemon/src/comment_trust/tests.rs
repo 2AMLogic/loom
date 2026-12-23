@@ -262,6 +262,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // issuer to prove the grant and verdict readers follow the target
         // checkout's comment policy; it reads no forge comments itself.
         ("forge_merge_queue/authz_tests.rs", "test fixture"),
+        // #17666: fixture only. A fake `gh` serves the canned verdict comment to
+        // the group pass, whose reader (`forge_merge_queue/gh_lifecycle.rs`)
+        // filters through `TrustPolicy::for_root`.
+        ("forge_merge_queue/group_schedule_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
