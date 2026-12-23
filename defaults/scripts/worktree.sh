@@ -31,7 +31,9 @@
 
 set -e
 
-# The --sparse always-included safety set (.claude .loom .githooks scripts, plus
+# The --sparse always-included safety set (.claude .loom .githooks scripts, then
+# .repo when the worktree's commit tracks it - the Repo Skills
+# install-metadata.json its SessionStart hooks read, #17675 - then
 # $LOOM_WORKTREE_ALWAYS_INCLUDE) lives with the rest of sparse mode in
 # `loom-daemon worktree-sparse` since #8195 slice 10 - see _worktree_sparse.
 
@@ -129,6 +131,12 @@ if ! declare -F loom_atomic_mkdir >/dev/null; then
     loom_atomic_mkdir() { mkdir "$1" 2>/dev/null; }
 fi
 
+# The project-root resolver (#16397): $LOOM_PROJECT_ROOT, else the cwd's git
+# root, read once below as the loom-tools backstop's root. Defensive like the
+# two sources above: with it absent that root is the cwd.
+# shellcheck source=lib/repo-root.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/repo-root.sh" 2>/dev/null || true
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -193,7 +201,7 @@ EOF
 # `git worktree add` is not safe to run concurrently against the same repo —
 # parallel invocations contend on the per-worktree administrative dir
 # (`.git/worktrees/issue-N/`) and on git's repo-global locks. The observed
-# failure mode in busy shepherd sessions is multi-minute hangs (10-20 min)
+# failure mode when invocations overlap is multi-minute hangs (10-20 min)
 # while a peer process holds an `index.lock` it will never release.
 #
 # We use a POSIX-atomic `mkdir`-based lock primitive — `flock` is not
@@ -1143,8 +1151,8 @@ Examples:
 
   pnpm worktree 42 --sparse src/lib defaults/scripts
     Creates a sparse worktree containing only the listed paths plus the
-    always-included safety set (.claude/, .loom/, .githooks/, scripts/, and
-    all tracked top-level files).
+    always-included safety set (.claude/, .loom/, .githooks/, scripts/, .repo/
+    when the commit tracks it, and all tracked top-level files).
 
   pnpm worktree 42 --full
     Converts an existing sparse worktree back to a full checkout
@@ -1537,9 +1545,13 @@ _WT_DAEMON_BIN="$(loom_resolve_self_daemon_bin 2>/dev/null || true)"
 # through the same handler (design §13.10, §15), so the guards stay in force.
 # Daemon first, as above: a host that has a loom-daemon resolves exactly what
 # it always did, and preferring the tools binary is the wrapper switch-over
-# (#14398). The `--help` probe skips a loom-tools predating the family. Same
-# script-relative root, for the same reason.
-[[ -n "$_WT_DAEMON_BIN" ]] || _WT_DAEMON_BIN="$(loom_tools_backstop_bin worktree-lock "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" 2>/dev/null || true)"
+# (#14398). The `--help` probe skips a loom-tools predating the family. The
+# root is the PROJECT root (lib/repo-root.sh, #16397) — $LOOM_PROJECT_ROOT,
+# else the cwd's git root, else the cwd; the rule lib/script-helper.sh's own
+# backstop follows — never this script's own location, which in a linked
+# install is the Loom payload (#16420). Resolved here, above the `cd` below, so
+# that cannot change its answer either.
+[[ -n "$_WT_DAEMON_BIN" ]] || _WT_DAEMON_BIN="$(loom_tools_backstop_bin worktree-lock "$(_find_repo_root 2>/dev/null || echo "$PWD")" 2>/dev/null || true)"
 
 # --sparse/--full need `loom-daemon worktree-sparse` (#8195 slice 10): refuse
 # HERE, before the cleanup, lock, lease or fetch below, so a host without one is

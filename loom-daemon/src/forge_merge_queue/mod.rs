@@ -18,6 +18,8 @@
 //!   deduplicated telemetry (#10256, Phase B2). Called by `merge-pr.sh`, the
 //!   daemon's claim-reconciliation pass and the verdict-invalidation paths,
 //!   all of which return before any forge call in `direct` mode.
+//! - [`group_schedule`] — the daemon's own interval for authorizing live merge
+//!   groups, independent of claim reconciliation (#17666).
 //! - [`handle`] — `loom-daemon forge merge-queue …`, for operators and tests.
 //!
 //! # Opt-in by `champion.mergeMode`
@@ -56,6 +58,7 @@ pub mod grants;
 pub mod group_authz;
 pub mod group_github;
 pub mod group_run;
+pub mod group_schedule;
 pub mod lifecycle;
 pub mod lifecycle_cli;
 pub mod mode;
@@ -188,10 +191,11 @@ pub enum MergeQueueCmd {
         #[arg(long, value_name = "NWO")]
         repo: Option<String>,
     },
-    /// #10256: evaluate and post `loom/merge-authorization` for the merge
-    /// group commit (run from the `merge_group` workflow or the daemon).
-    /// Exit 0 = success posted; 1 = failure posted; 6 = pending posted;
-    /// 3 = nothing confirmed posted. Every non-zero exit blocks the merge.
+    /// Evaluate `loom/merge-authorization` for a merge-group commit and
+    /// publish through the daemon's trusted writer or its enrolled broker.
+    /// Exit 0 means success, 1 failure, and 6 pending. Exit 3 means the
+    /// status is unconfirmed. A first publication may still be missing,
+    /// and an earlier success on the same SHA may still permit a merge.
     GroupCheck {
         #[arg(long, value_name = "SHA")]
         commit: String,

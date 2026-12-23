@@ -41,7 +41,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::account_registry::AccountProvider;
-use super::affinity::Affinity;
 use super::bad_tokens::{
     blocking_entry, blocking_entry_in_dir, blocking_entry_in_dir_for_class,
     exhaustion_cooldown_secs, is_bad_for_class, latest_block_was_session_limit,
@@ -302,9 +301,9 @@ pub(crate) fn usable_account_count(dir: &Path) -> usize {
 /// [`usable_account_count`], scoped to one model class (#13873): `.ranking`
 /// hard exclusions stay account-wide (exactly as [`select_token_for_class`]
 /// treats them), while a `.bad_tokens` mark scoped to a *different* class no
-/// longer removes the account — the same narrowing
-/// [`select_token_for_class_and_role`] applies to a real selection, so a
-/// preflight count can never disagree with what a spawn would discover.
+/// longer removes the account — the same narrowing [`select_token_for_class`]
+/// applies to a real selection, so a preflight count can never disagree with
+/// what a spawn would discover.
 pub(crate) fn usable_account_count_for_class(dir: &Path, model_class: &str) -> usize {
     let hard = ranking_hard_exclusions(dir, &dir.join(".ranking"));
     list_token_files(dir)
@@ -779,26 +778,6 @@ fn read_ranking(ranking_file: &Path) -> Vec<(String, String, Option<f64>)> {
         .collect()
 }
 
-/// `name`'s 5h-window utilization from this pool's `.ranking`, when the row
-/// carries one (issue #4195's optional third field). `None` for an unranked
-/// account, a legacy 2-field row, or an unparseable field — never coerced to
-/// `0.0`.
-///
-/// Read at **any** ranking age, unlike the tier-1 load gate, which only runs
-/// on a fresh `.ranking`. Its sole consumer is [`super::affinity`]'s quota
-/// guard (#8146), and there `None` **withdraws** the preference rather than
-/// waiving the guard — the opposite of the load gate's "unknown → not gated".
-/// The asymmetry is deliberate and is explained at
-/// [`super::affinity::under_quota_guard`]: gating on unknown can only ever
-/// fall back to ordinary rotation, whereas the load gate would shrink the
-/// candidate set.
-pub(super) fn ranking_util_5h(tokens_dir: &Path, name: &str) -> Option<f64> {
-    read_ranking(&tokens_dir.join(".ranking"))
-        .into_iter()
-        .find(|(row_name, _, _)| row_name == name)
-        .and_then(|(_, _, util)| util)
-}
-
 fn read_allowlist_lines(allowlist_file: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(allowlist_file) else {
         return Vec::new();
@@ -925,8 +904,7 @@ fn collect_ranked_candidates(
 }
 
 /// Strategy 1: read `.ranking`, rotate one-per-account across eligible
-/// entries — unless `affinity` names one of those same eligible entries
-/// (#8146), in which case the rotation cursor steps aside for it.
+/// entries.
 fn try_ranking(
     tokens_dir: &Path,
     ranking_file: &Path,
@@ -934,7 +912,6 @@ fn try_ranking(
     rng: &mut Rng,
     manifest: &HashMap<String, ManifestRow>,
     model_class: Option<&str>,
-    affinity: &Affinity,
 ) -> Option<SelectedToken> {
     let age = file_age_seconds(ranking_file)?;
     if age >= RANKING_FRESH_SECONDS {
@@ -968,15 +945,6 @@ fn try_ranking(
     }
     if eligible.is_empty() {
         return None;
-    }
-    // Cache affinity (#8146) reorders *within* `eligible` only — whatever the
-    // passes above refused (hard-excluded, bad-marked, non-Claude, over the
-    // load gate, outside the spread-top-N window) is not in this slice and
-    // therefore cannot be picked. The rotation cursor is deliberately left
-    // un-advanced: an affine pick is not a rotation, and consuming a cursor
-    // slot for it would skew the spread of the spawns that do rotate.
-    if let Some(index) = affinity.pick(&eligible, |token| token.name.clone()) {
-        return Some(eligible.swap_remove(index));
     }
     let index = next_rotation_index(tokens_dir, eligible.len(), rng);
     Some(eligible.swap_remove(index))
@@ -1028,7 +996,6 @@ fn try_allowlist(
     rng: &mut Rng,
     exclude: &HashSet<String>,
     model_class: Option<&str>,
-    affinity: &Affinity,
 ) -> Option<SelectedToken> {
     if !allowlist_file.is_file() {
         return None;
@@ -1043,13 +1010,6 @@ fn try_allowlist(
         return None;
     }
     rng.shuffle(&mut eligible);
-    // #8146: promote the affine account to the front of the already-filtered,
-    // already-shuffled list. `exclude` and the `is_bad` filter above have
-    // already run, so this can only reorder accounts this tier would have been
-    // willing to hand out anyway.
-    if let Some(index) = affinity.pick(&eligible, |file| stem(file)) {
-        eligible.swap(0, index);
-    }
     for token_file in eligible {
         let Ok(key) = read_token_file(&token_file) else {
             continue;
@@ -1078,7 +1038,6 @@ fn try_random(
     rng: &mut Rng,
     exclude: &HashSet<String>,
     model_class: Option<&str>,
-    affinity: &Affinity,
 ) -> Option<SelectedToken> {
     let mut candidates: Vec<PathBuf> = list_token_files(tokens_dir)
         .into_iter()
@@ -1090,11 +1049,6 @@ fn try_random(
         return None;
     }
     rng.shuffle(&mut candidates);
-    // #8146 — see `try_allowlist`: reordering only, within this tier's own
-    // already-filtered candidate set.
-    if let Some(index) = affinity.pick(&candidates, |file| stem(file)) {
-        candidates.swap(0, index);
-    }
     for token_file in candidates {
         let Ok(key) = read_token_file(&token_file) else {
             continue;
@@ -1128,7 +1082,7 @@ pub fn select_token(
     workspace: &Path,
     rng: Option<&mut Rng>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    select_token_for_class_and_role(workspace, rng, None, None)
+    select_token_for_class(workspace, rng, None)
 }
 
 /// [`select_token`], skipping only accounts bad-marked **for the model class
@@ -1160,7 +1114,20 @@ pub fn select_token_for_model(
     rng: Option<&mut Rng>,
     model: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    select_token_for_model_and_role(workspace, rng, model, None)
+    let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(raw) => match super::bad_tokens::model_class_of(raw) {
+            Some(class) => Some(class),
+            None => {
+                eprintln!(
+                    "warning: model '{raw}' is not a recognized Claude model class; \
+                     selecting account-wide (no per-class skip)"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    select_token_for_class(workspace, rng, model_class.as_deref())
 }
 
 /// [`select_token_for_model`] with an **already-normalized** class
@@ -1175,83 +1142,8 @@ pub fn select_token_for_class(
     rng: Option<&mut Rng>,
     model_class: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
-    select_token_for_class_and_role(workspace, rng, model_class, None)
-}
-
-/// [`select_token`], plus the `(workspace, role)` identity the prompt-cache
-/// affinity preference is keyed on (issue #8146).
-///
-/// `role` is the spawning role's name (`LOOM_ROLE`, e.g. `judge`,
-/// `sweep-lifecycle`), threaded in by `loom-daemon tokens select --role`.
-/// With `None` — or with affinity unconfigured, which is the default — this is
-/// bit-for-bit [`select_token`]: nothing is read, nothing is preferred, and no
-/// `.cache_affinity` file is written. See [`super::affinity`] for the bounds
-/// that apply when it *is* configured.
-///
-/// # Errors
-/// See [`select_token`].
-pub fn select_token_for_role(
-    workspace: &Path,
-    rng: Option<&mut Rng>,
-    role: Option<&str>,
-) -> Result<SelectedToken, EmptyTokenPoolError> {
-    select_token_for_class_and_role(workspace, rng, None, role)
-}
-
-/// [`select_token_for_class_and_role`] taking a **raw** model alias or pinned
-/// ID rather than an already-normalized class. This is `tokens select`'s own
-/// entry point: the CLI carries both `--model` (#8058) and the `LOOM_ROLE`-fed
-/// `--role` (#8146), and the two narrowings are orthogonal — the model class
-/// decides *which accounts are eligible*, the role only *reorders* accounts
-/// that are already eligible.
-///
-/// # Errors
-/// Same as [`select_token`].
-pub fn select_token_for_model_and_role(
-    workspace: &Path,
-    rng: Option<&mut Rng>,
-    model: Option<&str>,
-    role: Option<&str>,
-) -> Result<SelectedToken, EmptyTokenPoolError> {
-    let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(raw) => match super::bad_tokens::model_class_of(raw) {
-            Some(class) => Some(class),
-            None => {
-                eprintln!(
-                    "warning: model '{raw}' is not a recognized Claude model class; \
-                     selecting account-wide (no per-class skip)"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    select_token_for_class_and_role(workspace, rng, model_class.as_deref(), role)
-}
-
-/// The combined entry point both narrowings flow through: `model_class`
-/// (#8058) narrows the `.bad_tokens` skip to one model class, `role` (#8146)
-/// supplies the prompt-cache affinity key. Every other `select_token_*` above
-/// delegates here with one or both set to `None`, so the tier functions have
-/// exactly one signature to carry and the two features cannot drift apart.
-///
-/// Passing `None` for both reproduces [`select_token`] bit for bit.
-///
-/// # Errors
-/// Same as [`select_token`].
-pub fn select_token_for_class_and_role(
-    workspace: &Path,
-    rng: Option<&mut Rng>,
-    model_class: Option<&str>,
-    role: Option<&str>,
-) -> Result<SelectedToken, EmptyTokenPoolError> {
     let tokens_dir = resolve_tokens_dir(workspace);
-    let affinity = Affinity::resolve(workspace, &tokens_dir, role);
-    let selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
-    // Record only after a token is actually in hand, so a failed selection
-    // never rewrites the key and steals the next spawn's cache hit.
-    affinity.record(&tokens_dir, &selected.name);
-    Ok(selected)
+    select_inner(workspace, &tokens_dir, rng, model_class)
 }
 
 /// The inputs of the one `tokens select` that draws a Claude launch's seat
@@ -1262,9 +1154,6 @@ pub struct LaunchSeatRequest<'a> {
     /// Raw model alias or pinned ID this launch will run (`--model`, issue
     /// #8058), narrowing the `.bad_tokens` skip to that model's class.
     pub model: Option<&'a str>,
-    /// The spawning role (`LOOM_ROLE`), the prompt-cache affinity key's
-    /// second half (issue #8146).
-    pub role: Option<&'a str>,
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in; `None` selects as usual.
     pub pin_account: Option<&'a str>,
@@ -1289,11 +1178,9 @@ pub struct LaunchSeatRequest<'a> {
 ///   entries, so this only bounds the file.
 /// - **`pin_account`** (#14981) replaces the draw with one named account and
 ///   fails closed when it cannot be used; it never falls back to another.
-/// - Otherwise two orthogonal narrowings in one call: `model` (#8058) narrows
-///   the `.bad_tokens` skip to one model class — `None` or an unrecognized
-///   model degrades to account-wide, never an error — and `role` (#8146) only
-///   ever *reorders* accounts the tiers already found eligible. Both `None`
-///   is bit-for-bit [`select_token`].
+/// - Otherwise `model` (#8058) narrows the `.bad_tokens` skip to one model
+///   class — `None` or an unrecognized model degrades to account-wide, never
+///   an error. `None` is bit-for-bit [`select_token`].
 ///
 /// # Errors
 /// [`EmptyTokenPoolError`] when no account can be honoured — an empty pool,
@@ -1319,19 +1206,16 @@ pub fn select_launch_seat(
                 .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
             select_pinned_token(workspace, pin, class.as_deref())
         }
-        None => select_token_for_model_and_role(workspace, None, request.model, request.role),
+        None => select_token_for_model(workspace, None, request.model),
     }
 }
 
-/// The 3-tier algorithm proper. Split out of
-/// [`select_token_for_class_and_role`] so the affinity record is written at
-/// exactly one place rather than at each of the five success returns below.
+/// The 3-tier algorithm proper.
 fn select_inner(
     workspace: &Path,
     tokens_dir: &Path,
     rng: Option<&mut Rng>,
     model_class: Option<&str>,
-    affinity: &Affinity,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     if !tokens_dir.is_dir() {
         return Err(EmptyTokenPoolError(format!(
@@ -1372,7 +1256,7 @@ fn select_inner(
     let manifest = read_manifest_index(tokens_dir);
 
     if let Some(selected) =
-        try_ranking(tokens_dir, &ranking_file, workspace, rng, &manifest, model_class, affinity)
+        try_ranking(tokens_dir, &ranking_file, workspace, rng, &manifest, model_class)
     {
         return Ok(selected);
     }
@@ -1399,14 +1283,12 @@ fn select_inner(
     exclude.extend(hard.iter().cloned());
 
     if let Some(mut selected) =
-        try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &exclude, model_class, affinity)
+        try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &exclude, model_class)
     {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
-    if let Some(mut selected) =
-        try_random(tokens_dir, workspace, rng, &exclude, model_class, affinity)
-    {
+    if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &exclude, model_class) {
         selected.upstream_id = upstream_id_for(&manifest, &selected.name);
         return Ok(selected);
     }
@@ -1418,14 +1300,12 @@ fn select_inner(
     // non-Claude provider, is still never handed out.
     if exclude.len() > hard.len() {
         if let Some(mut selected) =
-            try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &hard, model_class, affinity)
+            try_allowlist(tokens_dir, &allowlist_file, workspace, rng, &hard, model_class)
         {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
-        if let Some(mut selected) =
-            try_random(tokens_dir, workspace, rng, &hard, model_class, affinity)
-        {
+        if let Some(mut selected) = try_random(tokens_dir, workspace, rng, &hard, model_class) {
             selected.upstream_id = upstream_id_for(&manifest, &selected.name);
             return Ok(selected);
         }
@@ -1466,12 +1346,6 @@ fn select_inner(
 #[cfg(test)]
 #[path = "select_tests.rs"]
 mod tests;
-
-/// Integration tests for the cache-affinity preference tier (#8146). A sibling
-/// of [`tests`] rather than a section of it.
-#[cfg(test)]
-#[path = "select_affinity_tests.rs"]
-mod affinity_tests;
 
 /// Account-pinned selection for a session resume (#14981). A child module so
 /// it reuses this file's private eligibility helpers.

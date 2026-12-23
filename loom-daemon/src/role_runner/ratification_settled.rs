@@ -13,18 +13,24 @@
 //!
 //! # What is remembered
 //!
-//! [`ratification::scan`] is a pure function of the files at the PR's head
+//! [`ratification::scan_complete`] is a pure function of the files at the PR's head
 //! and the hold's detector config, so its verdict for one `(repo, pr, head,
 //! base)` under one config is kept in process memory ([`SettledMemo`], inside
 //! [`LaneMemory`]) and answered from there ([`Recall`]):
 //!
-//! - **Clear**: nothing is read for the PR.
+//! - **Clear**: nothing is read for the PR, until its thread moves — an
+//!   operator's key request can select even a Clear PR (#17493), so the
+//!   comment history is read once whenever the listing's `updated_at` says
+//!   something was added to the thread since the last read, and then not
+//!   again until it moves once more.
 //! - **Hold**: the scanned files are kept, so the file list and head content
 //!   are not read again. The comment history still is, on every tick: whether
 //!   a key is missing, capped or backed off changes with time, not with the
 //!   head.
-//! - **Complete**: a Hold whose keys are both marked at this head. Nothing is
-//!   read.
+//! - **Complete**: both keys are marked at this head, even when the files
+//!   declare no obligation and an operator requested the reviews. The thread
+//!   is read again when it moves or the completion expires. The file verdict
+//!   can still be reused.
 //!
 //! A new head, a retargeted base or a changed detector config is a different
 //! question and is read from the forge: `pulls/{n}/files` is `base..head`, so
@@ -52,7 +58,7 @@
 //! marked Complete under that session.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource};
+use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource, Settled};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::cell::{Cell, RefCell};
@@ -87,8 +93,10 @@ pub enum Recall {
     Clear,
     /// They do; these are the files the hold scanned.
     Hold(Vec<ChangedFile>),
-    /// They do, and both keys are marked at this head.
+    /// Both keys are marked at this head.
     Complete,
+    /// The files are Clear, but the cached completion expired.
+    RefreshThread,
 }
 
 /// One remembered verdict.
@@ -149,10 +157,13 @@ impl SettledMemo {
         if entry.hold != *hold || entry.until <= now {
             return Recall::Unknown;
         }
+        if entry.complete_until.is_some_and(|u| u > now) {
+            return Recall::Complete;
+        }
         match &entry.held {
-            None => Recall::Clear,
-            Some(_) if entry.complete_until.is_some_and(|u| u > now) => Recall::Complete,
             Some(files) => Recall::Hold(files.clone()),
+            None if entry.complete_until.is_some() => Recall::RefreshThread,
+            None => Recall::Clear,
         }
     }
 
@@ -167,7 +178,7 @@ impl SettledMemo {
         files: &[ChangedFile],
         now: DateTime<Utc>,
     ) -> bool {
-        let held = match ratification::scan(files, hold) {
+        let held = match ratification::scan_complete(files, hold) {
             Verdict::Clear => None,
             // Exactly the files `scan` reads, so the kept list scans to the
             // same verdict.
@@ -200,17 +211,26 @@ impl SettledMemo {
         true
     }
 
-    /// Remember that both keys are marked at this head. Only a live Hold can
-    /// be complete; anything else keeps nothing.
+    /// Remember both keys for a live file verdict at this head.
     pub fn complete(&mut self, at: &PrAt<'_>, now: DateTime<Utc>) {
         let Some(base) = at.base() else {
             return;
         };
-        if let Some(entry) = self.entries.get_mut(&id(at, base)) {
-            if entry.held.is_some() && entry.until > now {
-                entry.complete_until = Some(now + TimeDelta::minutes(COMPLETE_MINUTES));
-            }
+        if let Some(entry) = self
+            .entries
+            .get_mut(&id(at, base))
+            .filter(|entry| entry.until > now)
+        {
+            entry.complete_until = Some(now + TimeDelta::minutes(COMPLETE_MINUTES));
         }
+    }
+
+    /// A changed thread can remove or replace a marker without changing
+    /// the PR files. Keep the detector verdict and recheck completion.
+    fn forget_completion(&mut self, at: &PrAt<'_>) -> bool {
+        at.base()
+            .and_then(|base| self.entries.get_mut(&id(at, base)))
+            .is_some_and(|entry| entry.complete_until.take().is_some())
     }
 
     /// Drop expired verdicts and, when `current` is given, `repo`'s verdicts
@@ -255,10 +275,17 @@ pub(super) struct Remembered<'a> {
     /// `pr -> (head lowercase, base)` of every PR the listing served this
     /// pass; a blank base is `None`.
     listed: RefCell<HashMap<u64, (String, Option<String>)>>,
+    /// `pr` -> the listing's `updated_at` this pass (`None`: the listing
+    /// showed none), the signal a Clear PR's thread is read on (#17493).
+    updated: RefCell<HashMap<u64, Option<String>>>,
     /// PRs answered from memory with no forge read this pass.
     settled: Cell<usize>,
     /// PRs with at least one forge read this pass.
     read: RefCell<HashSet<u64>>,
+    /// `pr` -> what memory answered its file list with this pass, with no
+    /// forge read (#17492). Selection reads an empty list for a settled
+    /// `Clear` and a settled `Complete` alike; this is what tells them apart.
+    answered: RefCell<HashMap<u64, Settled>>,
 }
 
 impl<'a> Remembered<'a> {
@@ -276,8 +303,10 @@ impl<'a> Remembered<'a> {
             lane_session,
             clock,
             listed: RefCell::default(),
+            updated: RefCell::default(),
             settled: Cell::new(0),
             read: RefCell::default(),
+            answered: RefCell::default(),
         }
     }
 
@@ -322,9 +351,19 @@ impl<'a> Remembered<'a> {
             .filter(|(head, _)| !head.is_empty())
             .cloned()
     }
+
+    /// The listing's `updated_at` for `pr` this pass; `None` when the
+    /// listing showed none.
+    fn updated_at(&self, pr: u64) -> Option<String> {
+        self.updated.borrow().get(&pr).cloned().flatten()
+    }
 }
 
 impl PrSource for Remembered<'_> {
+    fn live_head(&self, pr: u64) -> Result<String, String> {
+        self.inner.live_head(pr)
+    }
+
     fn open_prs(&self) -> Vec<OpenPr> {
         let prs = self.inner.open_prs();
         self.listed.borrow_mut().extend(prs.iter().map(|p| {
@@ -340,36 +379,68 @@ impl PrSource for Remembered<'_> {
                 ),
             )
         }));
+        self.updated
+            .borrow_mut()
+            .extend(prs.iter().map(|p| (p.number, p.updated_at.clone())));
         prs
     }
 
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        let Some((head, base)) = self.listed_at(pr) else {
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        let pr = at.pr;
+        if at.head_sha.is_empty() {
             self.read.borrow_mut().insert(pr);
-            return self.inner.files(pr, hold);
-        };
+            self.answered.borrow_mut().remove(&pr);
+            return Err("the listed PR has no head SHA".to_owned());
+        }
         let now = (self.clock)();
         let at = PrAt {
             repo: self.repo,
-            pr,
-            head_sha: &head,
-            base_ref: base.as_deref(),
+            ..at
         };
-        let recalled = lock(self.memory).settled.recall(&at, hold, now);
+        let thread_moved = self.thread_moved(pr);
+        let recalled = {
+            let mut memory = lock(self.memory);
+            if thread_moved {
+                memory.settled.forget_completion(&at);
+            }
+            let recalled = memory.settled.recall(&at, hold, now);
+            if matches!(recalled, Recall::RefreshThread | Recall::Unknown)
+                && memory.settled.forget_completion(&at)
+            {
+                // Even with the same listing timestamp, refresh the thread
+                // when its completion or the associated file verdict expires.
+                memory.thread_read_at.remove(&(
+                    self.repo.to_string(),
+                    pr,
+                    at.head_sha.to_ascii_lowercase(),
+                ));
+            }
+            recalled
+        };
         match recalled {
-            // No file to scan is `Clear` to selection: the PR is passed over
-            // and its comments are not read.
+            // A clear PR may have gained an operator request. Count it as
+            // settled only when selection can also skip the thread read.
             Recall::Clear | Recall::Complete => {
-                self.settled.set(self.settled.get() + 1);
+                if !thread_moved {
+                    self.settled.set(self.settled.get() + 1);
+                }
+                let verdict = if recalled == Recall::Complete {
+                    Settled::Complete
+                } else {
+                    Settled::Clear
+                };
+                self.answered.borrow_mut().insert(pr, verdict);
                 return Ok(Vec::new());
             }
+            Recall::RefreshThread => return Ok(Vec::new()),
             Recall::Hold(files) => return Ok(files),
             Recall::Unknown => {}
         }
         self.read.borrow_mut().insert(pr);
+        self.answered.borrow_mut().remove(&pr);
         // An `Err` returns here with nothing kept; so does a PR without a
         // base (`settle` keeps nothing it cannot key).
-        let files = self.inner.files(pr, hold)?;
+        let files = self.inner.files(at, hold)?;
         lock(self.memory).settled.settle(&at, hold, &files, now);
         Ok(files)
     }
@@ -387,9 +458,23 @@ impl PrSource for Remembered<'_> {
         // The same `block=` identity selection uses, so a PR is settled
         // as complete only when selection would also find it complete.
         let block_id = format!("{}#{}", self.inner.nwo().unwrap_or(""), pr);
+        let missing = missing_keys(&comments, &head, &block_id);
+        let requests = super::ratification_request::on_thread(&comments, &head);
+        let pending = requests
+            .standing
+            .iter()
+            .any(|request| request.keys.iter().any(|key| missing.contains(key)));
+        let memo_key = (self.repo.to_string(), pr, head.clone());
+        if pending {
+            // Backoff, failed claims and pre-launch refusals can end without
+            // changing the listing timestamp. Revisit until every key settles.
+            lock(self.memory).thread_read_at.remove(&memo_key);
+        } else if let Some(updated) = self.updated_at(pr) {
+            lock(self.memory).thread_read_at.insert(memo_key, updated);
+        }
         // With no base there is nothing to mark complete: the PR is read
         // again next tick.
-        if !built_here && missing_keys(&comments, &head, &block_id).is_empty() {
+        if !built_here && missing.is_empty() {
             let at = PrAt {
                 repo: self.repo,
                 pr,
@@ -405,7 +490,28 @@ impl PrSource for Remembered<'_> {
         self.inner.read_failure(pr, path)
     }
 
+    fn settled(&self, pr: u64) -> Option<Settled> {
+        self.answered.borrow().get(&pr).copied()
+    }
+
     fn nwo(&self) -> Option<&str> {
         self.inner.nwo()
+    }
+
+    /// The thread moved unless the PR's comments were last read under the
+    /// `updated_at` this pass's listing shows (#17493). A PR never read, or
+    /// a listing without `updated_at`, cannot vouch for its own thread.
+    fn thread_moved(&self, pr: u64) -> bool {
+        let Some(updated) = self.updated_at(pr) else {
+            return true;
+        };
+        let Some((head, _)) = self.listed_at(pr) else {
+            return true;
+        };
+        let read_at = lock(self.memory)
+            .thread_read_at
+            .get(&(self.repo.to_string(), pr, head))
+            .cloned();
+        read_at.as_deref() != Some(updated.as_str())
     }
 }

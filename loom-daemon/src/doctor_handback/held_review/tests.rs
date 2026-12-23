@@ -16,6 +16,7 @@ struct Fixture {
     fail_remove: bool,
     race: Option<Value>,
     writes: Vec<String>,
+    final_snapshot: Option<Snapshot>,
     /// The heads [`Forge::pushed_head`] reported, in order.
     confirmed: Vec<String>,
 }
@@ -44,6 +45,7 @@ impl Fixture {
             fail_remove: false,
             race: None,
             writes: Vec::new(),
+            final_snapshot: None,
             confirmed: Vec::new(),
         }
     }
@@ -52,10 +54,14 @@ impl Fixture {
 impl Forge for Fixture {
     fn observe(&mut self, mode: Mode) -> Option<Observation> {
         Some(Observation {
-            snapshot: self.snapshot()?,
+            snapshot: Snapshot {
+                labels: self.labels.clone(),
+                head_sha: self.head.clone(),
+            },
             park_body: self.park.clone(),
             trusted: self.trusted.clone(),
             can_act: self.owner == (mode == Mode::Doctor),
+            thrash_heads: champion_hold::review_thrash::DEFAULT_HEADS,
         })
     }
 
@@ -92,10 +98,10 @@ impl Forge for Fixture {
     }
 
     fn snapshot(&mut self) -> Option<Snapshot> {
-        Some(Snapshot {
+        Some(self.final_snapshot.take().unwrap_or_else(|| Snapshot {
             labels: self.labels.clone(),
             head_sha: self.head.clone(),
-        })
+        }))
     }
 
     fn pushed_head(&mut self, head: &str) {
@@ -135,6 +141,44 @@ fn verified_held_repairs_take_the_existing_judge_queue_with_the_hold_intact() {
         assert!(champion_hold::judge_may_review(&forge.labels, &trusted));
         assert_eq!(forge.labels, [BLOCKED, QUEUE]);
     }
+}
+
+/// #17167: a held approval whose last five reviewed heads each drew a
+/// blocking verdict is not routed back to Judge — the thrash bound stops
+/// Doctor here as the cycle cap does, with no cap record on the thread. The
+/// approval and the hold stay as they are.
+#[test]
+fn a_thrashing_held_repair_is_not_routed_back_to_judge() {
+    let rejected = |at: usize, head: String| {
+        json!({"id": at, "body": format!(
+            "<!-- loom:verdict-sha sha={head} verdict=changes-requested -->"
+        )})
+    };
+    let blocked = |at: usize, head: &str| {
+        json!({"id": at, "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=request-changes block=o/r#7 sha={head} reviewer=ee \
+             date=2026-12-06T00:00:00Z -->"
+        )})
+    };
+    let thread = || {
+        let mut forge = Fixture::new(HoldKind::Ratification);
+        let mut prior: Vec<Value> = (0..3).map(|n| rejected(n, format!("{n:040x}"))).collect();
+        prior.append(&mut forge.trusted);
+        forge.trusted = prior;
+        forge
+    };
+    // Three rejected heads, the approved head A and a rejected current head
+    // B: A is clear, so no streak, and the repair routes.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued);
+    // The ee key rejected A too: five reviewed heads, each blocked.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, A));
+    forge.trusted.push(blocked(11, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+    assert!(forge.writes.is_empty());
+    assert_eq!(forge.labels, [APPROVED, BLOCKED, CLAIM]);
 }
 
 #[test]
@@ -274,10 +318,9 @@ fn a_new_verdict_during_the_write_prevents_removing_approval() {
 }
 
 /// #16102: a requeued held repair reports the head its final read confirmed,
-/// from a Doctor pass and from the recovery that finishes an interrupted one;
-/// an interrupted pass reports none, however far it got.
+/// from a Doctor pass and from the recovery that finishes an interrupted one.
 #[test]
-fn a_requeued_held_repair_reports_the_confirmed_head_and_an_interrupted_one_none() {
+fn a_requeued_held_repair_reports_the_confirmed_head() {
     for kind in [
         HoldKind::Ratification,
         HoldKind::MergeRisk,
@@ -300,4 +343,24 @@ fn a_requeued_held_repair_reports_the_confirmed_head_and_an_interrupted_one_none
     idle.idle = false;
     assert_eq!(route(&mut idle, Mode::Doctor, B), Outcome::Interrupted);
     assert!(idle.confirmed.is_empty());
+}
+
+#[test]
+fn a_held_repair_with_a_lagging_claim_read_keeps_the_confirmed_head() {
+    for (head, confirmed) in [(B, &[B][..]), (C, &[][..])] {
+        let mut forge = Fixture::new(HoldKind::CriticalFile);
+        // The label removals landed, but the verification read still sees the claim.
+        forge.final_snapshot = Some(Snapshot {
+            labels: [BLOCKED, QUEUE, CLAIM].map(String::from).to_vec(),
+            head_sha: head.into(),
+        });
+
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+        assert_eq!(forge.confirmed, confirmed);
+        assert_eq!(
+            super::super::decide(forge.snapshot().as_ref(), B),
+            super::super::Plan::ClaimLost
+        );
+    }
 }

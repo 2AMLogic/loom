@@ -4,7 +4,8 @@
 //!
 //! Pure: no I/O, no wall-clock read. Every call takes `now` from the caller's
 //! **monotonic** clock ([`Mono`]), so the refresh age never depends on a
-//! timestamp from the forge, and tests drive time by hand. The worklist
+//! timestamp from the forge, and tests drive time by hand. The trust rules a
+//! classification needs arrive already resolved ([`Queue::set_trust`]). The worklist
 //! arrives as [`RepoSnapshot`]s from the slice-1 library API
 //! ([`crate::discovery::mirror::MirrorBackend::fetch_from`]); the change
 //! stream ([`crate::forge_mirror::wake`]) only says *which* repos to re-read.
@@ -41,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::table::Mono;
+use crate::comment_trust::TrustPolicy;
 use crate::discovery::snapshot::RepoSnapshot;
 use crate::forge_pull_listing::RestPull;
 use crate::step_dispatch::gather;
@@ -63,8 +65,12 @@ pub struct Entry {
 }
 
 /// The entries `snapshot` classifies into a step, in item order. Pure.
+///
+/// `trust` says whose issue counts as Champion's merge-risk hold digest
+/// (#17660): the same fact the worker's gather hands the classifier, so the
+/// captain does not queue a Curator step the worker would refuse.
 #[must_use]
-pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
+pub fn classify_repo(snapshot: &RepoSnapshot, trust: &TrustPolicy) -> Vec<Entry> {
     let pulls: Vec<_> = match &snapshot.pulls {
         Some(pulls) => pulls
             .iter()
@@ -80,8 +86,16 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
     let inputs = gather::build_inputs(
         &snapshot.rows,
         pulls,
-        &gather::IssueFacts::default(),
-        RepoInput::default(),
+        &gather::IssueFacts {
+            digests: crate::stale_blocked::digest::trusted_digests(&snapshot.rows, trust),
+            ..gather::IssueFacts::default()
+        },
+        RepoInput {
+            slug: snapshot.slug.clone(),
+            // The captain's mirror lists GitHub.com repositories.
+            github_issue_urls: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let updated: BTreeMap<u32, &str> = snapshot
@@ -93,13 +107,21 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
     step_item::classify(&inputs)
         .into_iter()
         .filter_map(|item| {
-            let step = item.step()?;
-            let target = item.target()?;
+            // The mirror carries the durable park on replaced originals. For an
+            // unheld conflict it can offer Doctor provisionally: take_offered
+            // admits the offer only from the worker's trusted-thread-checked
+            // pool, including while old replacements are being backfilled.
+            let (step, target) = match item.verdict {
+                step_item::Verdict::Pass(step_item::PassReason::OrphanStackMarkersUnknown) => {
+                    (StepRole::Doctor, item.pr?)
+                }
+                _ => (item.step()?.into(), item.target()?),
+            };
             let updated_at = at(item.issue).max(at(item.pr))?.to_string();
             Some(Entry {
                 repo: snapshot.slug.to_ascii_lowercase(),
                 item: target,
-                step: step.into(),
+                step,
                 updated_at,
             })
         })
@@ -129,6 +151,9 @@ fn pull_input(slug: &str, p: &RestPull) -> step_item::PullInput {
 #[derive(Debug, Clone)]
 pub struct Queue {
     refresh: Duration,
+    /// Whose issues count as trusted when a snapshot is classified
+    /// ([`classify_repo`]). The default believes repo insiders only.
+    trust: TrustPolicy,
     repos: BTreeMap<String, Vec<Entry>>,
     tombstones: BTreeMap<(String, u32), String>,
     /// When a full worklist read last answered (`200` or `304`).
@@ -141,6 +166,7 @@ impl Queue {
     pub fn new(refresh: Duration) -> Self {
         Self {
             refresh,
+            trust: TrustPolicy::default(),
             repos: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             last_full: None,
@@ -150,6 +176,12 @@ impl Queue {
     /// Change the full refresh's period; entries and age are kept.
     pub fn set_refresh(&mut self, refresh: Duration) {
         self.refresh = refresh;
+    }
+
+    /// Replace the trust rules the next refresh classifies under; entries
+    /// already held are kept until their repo is re-read.
+    pub fn set_trust(&mut self, trust: TrustPolicy) {
+        self.trust = trust;
     }
 
     /// Whether the full refresh is due: never done, or `refresh` old.
@@ -208,7 +240,7 @@ impl Queue {
         let repo = snapshot.slug.to_ascii_lowercase();
         let open: BTreeSet<u32> = snapshot.rows.iter().map(|r| r.number).collect();
         let mut entries = Vec::new();
-        for entry in classify_repo(snapshot) {
+        for entry in classify_repo(snapshot, &self.trust) {
             let key = (repo.clone(), entry.item);
             match self.tombstones.get(&key) {
                 Some(refused) if entry.updated_at.as_str() <= refused.as_str() => continue,

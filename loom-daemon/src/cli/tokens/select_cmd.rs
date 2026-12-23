@@ -1,9 +1,8 @@
 //! `loom-daemon tokens select` — the pool's token-selection entry point.
 //!
 //! Extracted from `cli/tokens.rs`'s inline `TokensAction::Select` match arm
-//! (issue #8146) so the parent file does not grow while this handler gains the
-//! `--role` argument that feeds the prompt-cache affinity preference
-//! (`tokens_pool::affinity`). Behavior is otherwise unchanged.
+//! (issue #8146) so the parent file does not grow while this handler gains
+//! arguments. Behavior is otherwise unchanged.
 
 use anyhow::{anyhow, Result};
 
@@ -38,8 +37,8 @@ pub(crate) struct SelectArgs {
     /// or a value the classifier does not recognize, selects account-wide.
     pub model: Option<String>,
     /// The spawning role's name (`LOOM_ROLE`), when the caller knows it.
-    /// Used for Codex guard readiness and Claude prompt-cache affinity; `None` —
-    /// the default, and every pre-#8146 caller — selects exactly as before.
+    /// Used for Codex guard readiness; `None` — the default, and every
+    /// pre-#8146 caller — selects exactly as before.
     pub role: Option<String>,
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in. `None` selects as before.
@@ -79,7 +78,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     eprintln!("Resolved workspace: {}", ws.display());
     if provider == crate::tokens_pool::AccountProvider::Codex {
         // #8277: the same `--model` this arm's Claude sibling already
-        // accepts (see `select_token_for_model_and_role` below) now also
+        // accepts (see `select_token_for_model`) now also
         // narrows Codex selection past a class-scoped
         // `MODEL_CREDITS_EXHAUSTED` hold (#8058 Phase 2).
         let selected = crate::runtime_preference::codex_guard::select(
@@ -129,7 +128,6 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
         &ws,
         select::LaunchSeatRequest {
             model: model.as_deref(),
-            role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin,
         },

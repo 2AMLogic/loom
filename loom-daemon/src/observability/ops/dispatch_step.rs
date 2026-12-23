@@ -67,6 +67,7 @@ pub struct StepDispatch<'a> {
     /// The admitted runtime the step launches on (`loom.runtime`); `None`
     /// when the step was refused before admission resolved one.
     pub runtime: Option<&'a str>,
+    pub claude_command_skipped: bool,
     /// The launch's reasoning effort (`loom.effort`), when one was resolved
     /// (#14167); `None` when the runtime keeps its session default.
     pub effort: Option<&'a str>,
@@ -147,6 +148,12 @@ pub fn span(step: &StepDispatch<'_>, repo: Option<(&str, &str)>, at: DateTime<Ut
     attributes.insert("loom.step.role".into(), step.role.as_str().to_string());
     if let Some(runtime) = step.runtime {
         attributes.insert("loom.runtime".into(), runtime.to_string());
+    }
+    if step.claude_command_skipped {
+        attributes.insert(
+            "loom.dispatch.claude_skip_reason".into(),
+            crate::sweep_registry::step_spawn::UNRESOLVED.into(),
+        );
     }
     if let Some(effort) = step.effort {
         attributes.insert("loom.effort".into(), effort.to_string());
@@ -295,6 +302,7 @@ mod tests {
             captain: None,
             models: None,
             runtime: Some("claude"),
+            claude_command_skipped: false,
             effort: Some("high"),
             role_draw: None,
             ci_gate: None,
@@ -928,6 +936,7 @@ mod tests {
         let captain = crate::fleet_dispatch::worker::Refusal {
             held_by: Some("host-b".into()),
             retry_after_s: Some(60),
+            hold_kind: None,
         };
         let at: DateTime<Utc> = "2026-10-17T12:00:00Z".parse().unwrap();
         let held = StepDispatch {

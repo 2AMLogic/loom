@@ -32,14 +32,24 @@
 //! - [`review_lane_park`]: the repo-level breaker over those holds — once K
 //!   PRs of a red repo are held for one cause, its Judge and Doctor steps
 //!   are parked and one operator item names the cause (#15971).
+//! - [`review_thrash`]: the multi-reviewer thrash bound's cap record (#17167)
+//!   — a held PR whose last N reviewed heads each drew a blocking verdict
+//!   gets the Doctor-cycle cap record, and Doctor is not drawn for it again.
+//! - [`doctor_grant`]: the operator's one-cycle Doctor grant (#17447) — its
+//!   consumption at the step spawn (what makes it single-use), the cap
+//!   record and operator routing a blocked close restores, and its
+//!   lifecycle spans.
 //! - [`glm_escalation`]: the per-issue count of failed GLM-route Builder
 //!   attempts that pins an issue's next Builder draw to Codex (#16802).
+//! - [`rate_limit_retry`]: the relaunch a rate-limited step waits for, in
+//!   the worktree its refused launch left (#16601).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
 //! This is the work finder's only item dispatch path (#11909): the
 //! `loom:issue`-only sweep finder is no longer called.
 
+pub mod doctor_grant;
 pub mod driver;
 pub mod gather;
 pub mod gather_budget;
@@ -49,9 +59,12 @@ pub mod input_fingerprint;
 pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;
+pub mod rate_limit_retry;
 pub mod reeval_ladder;
 pub mod review_lane_park;
+pub mod review_thrash;
 pub mod session_ledger;
+pub mod spawn_wait;
 pub mod stage_entry;
 pub mod state_rows;
 pub mod step_end;

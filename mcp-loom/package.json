@@ -1,6 +1,6 @@
 {
   "name": "@loom/mcp",
-  "version": "0.20.102",
+  "version": "0.20.172",
   "description": "Unified MCP server for Loom - combines logs, UI, and terminal tools",
   "type": "module",
   "engines": {
@@ -22,10 +22,10 @@
     "strip-ansi": "^7.2.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "esbuild": false

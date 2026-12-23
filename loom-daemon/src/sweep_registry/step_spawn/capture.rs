@@ -16,20 +16,25 @@
 //! (`targeted-role-invocation.md`, #11868), read from the step's log after
 //! its own dispatch header. The class rides the record's detail and the end
 //! log line; the outcome ledger (#11900) consumes it from
-//! [`read_outcome_line`]. The line is advisory: the ledger decides with the
+//! [`read_outcome_line`]. A text that carries the prefix but is not the
+//! step's line is refused for one named check ([`OutcomeLineReject`], #16938):
+//! [`outcome_line_verdict`] is the single test both the step's own read and
+//! the trace's record of a refused line go through, so they cannot disagree.
+//! The line is advisory: the ledger decides with the
 //! forge post-state, which this module does not read: the end queues the
 //! step ([`super::ended`]) and the work finder's step tick reads the
 //! post-state with the lock released (`step_dispatch::step_end`, #11909),
 //! passing `None` when that read fails, never a default (#11962), so a failed
 //! probe classifies as `failed`, not as the session's word.
 
+use super::failure_facts::{terminal_category, FailureCloseInputs, FailureEvidence, PrRead};
 use super::*;
 use crate::observability::lifecycle::RoleFailure;
 use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::TraceContext;
 
-use super::ended::ProviderRefusal;
+use super::ended::{PrRecovery, ProviderRefusal, RateLimitCooldown};
 
 /// The four outcome classes of a targeted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +97,31 @@ fn bound_reason(reason: &str) -> &str {
     }
 }
 
+/// The outcome-line fields of the text after [`OUTCOME_PREFIX`]: the parser's
+/// own checks in its own order, naming the first one a refused line fails
+/// (#16938), so a reader that says why a line was refused and the parser that
+/// refused it cannot disagree. Pure.
+fn outcome_line_fields(rest: &str) -> Result<StepOutcomeLine, OutcomeLineReject> {
+    let field = |key: &str| {
+        rest.split_whitespace()
+            .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+            .map(crate::step_dispatch::outcome_ledger::token_value)
+    };
+    let role = field("role").ok_or(OutcomeLineReject::Role)?;
+    let target = field("target").ok_or(OutcomeLineReject::TargetMissing)?;
+    let target = target
+        .parse()
+        .map_err(|_| OutcomeLineReject::TargetNotNumber)?;
+    let class = field("class").ok_or(OutcomeLineReject::Class)?;
+    let class = StepOutcomeClass::parse(class).ok_or(OutcomeLineReject::Class)?;
+    Ok(StepOutcomeLine {
+        role: role.to_string(),
+        target,
+        class,
+        reason: bound_reason(&field("reason").unwrap_or("").replace('-', "_")).to_string(),
+    })
+}
+
 /// Parse one outcome line. The prompt's own template
 /// (`class=<verdict|noop|refused|failed>`) is not one. The prefix may sit
 /// anywhere in the line — bare, backticked, or inside a JSON text event
@@ -100,17 +130,67 @@ fn bound_reason(reason: &str) -> &str {
 /// end the value instead of riding in it. Pure.
 #[must_use]
 pub fn parse_outcome_line(line: &str) -> Option<StepOutcomeLine> {
-    let rest = &line[line.find(OUTCOME_PREFIX)? + OUTCOME_PREFIX.len()..];
-    let field = |key: &str| {
-        rest.split_whitespace()
-            .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
-            .map(crate::step_dispatch::outcome_ledger::token_value)
-    };
-    Some(StepOutcomeLine {
-        role: field("role")?.to_string(),
-        target: field("target")?.parse().ok()?,
-        class: StepOutcomeClass::parse(field("class")?)?,
-        reason: bound_reason(&field("reason").unwrap_or("").replace('-', "_")).to_string(),
+    let at = line.find(OUTCOME_PREFIX)?;
+    outcome_line_fields(&line[at + OUTCOME_PREFIX.len()..]).ok()
+}
+
+/// Why a text carrying `LOOM_STEP_OUTCOME ` is not the outcome line of the
+/// step it was read for (#16938): the first check it failed. A closed
+/// vocabulary, small enough to `GROUP BY`, and the only thing recorded about a
+/// refused line — never the line's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeLineReject {
+    /// It names no `role`, or one other than the step's.
+    Role,
+    /// It carries no `target`.
+    TargetMissing,
+    /// Its `target` is not a number (`target=none`).
+    TargetNotNumber,
+    /// Its `target` is another item's than the step's.
+    TargetMismatch,
+    /// It carries no `class`, or one outside the four classes.
+    Class,
+}
+
+impl OutcomeLineReject {
+    /// The wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Role => "role",
+            Self::TargetMissing => "target_missing",
+            Self::TargetNotNumber => "target_not_number",
+            Self::TargetMismatch => "target_mismatch",
+            Self::Class => "class",
+        }
+    }
+}
+
+/// What one text carrying `LOOM_STEP_OUTCOME ` is to the `(role, item)` step
+/// it was read for (#16938).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeLineVerdict {
+    /// The step's outcome line: every parser check passed, for this role
+    /// and this item.
+    Accepted(StepOutcomeLine),
+    /// The parser refused it; [`OutcomeLineReject`] says which check it
+    /// failed, the role and target match included.
+    Rejected(OutcomeLineReject),
+}
+
+/// [`parse_outcome_line`]'s checks and [`read_outcome_line`]'s role and
+/// target match on one text, saying which check a refused text failed. `None`
+/// for a text that carries no `LOOM_STEP_OUTCOME ` prefix at all. Pure.
+#[must_use]
+pub fn outcome_line_verdict(text: &str, role: &str, item: u32) -> Option<OutcomeLineVerdict> {
+    let at = text.find(OUTCOME_PREFIX)?;
+    Some(match outcome_line_fields(&text[at + OUTCOME_PREFIX.len()..]) {
+        Ok(line) if line.role != role => OutcomeLineVerdict::Rejected(OutcomeLineReject::Role),
+        Ok(line) if line.target != item => {
+            OutcomeLineVerdict::Rejected(OutcomeLineReject::TargetMismatch)
+        }
+        Ok(line) => OutcomeLineVerdict::Accepted(line),
+        Err(reject) => OutcomeLineVerdict::Rejected(reject),
     })
 }
 
@@ -127,13 +207,27 @@ pub fn read_outcome_line(
     role: StepRole,
     item: u32,
 ) -> Option<StepOutcomeLine> {
+    use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    let section = match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
-        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => section,
-        _ => return None,
+    // A generic outcome line takes precedence over CHAMPION-STEP at span
+    // close. On a Champion step it too must come from the terminal reply.
+    let terminal;
+    let section = if role.role_name() == "champion" {
+        terminal = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
+        let line = terminal.trim_matches('`');
+        line.strip_prefix(OUTCOME_PREFIX)?;
+        line
+    } else {
+        match outcome_ledger::dispatch_section(&text, sweep_id) {
+            DispatchSection::Section(section) => section,
+            _ => return None,
+        }
     };
     section.lines().rev().find_map(|line| {
-        parse_outcome_line(line).filter(|l| l.role == role.role_name() && l.target == item)
+        match outcome_line_verdict(line, role.role_name(), item) {
+            Some(OutcomeLineVerdict::Accepted(line)) => Some(line),
+            _ => None,
+        }
     })
 }
 
@@ -178,6 +272,22 @@ pub(crate) fn sandbox_unavailable_in(log: &Path, sweep_id: &str) -> bool {
         result.provider == crate::tokens_pool::AccountProvider::Codex
             && result.category == crate::tokens_pool::TerminalClassification::SandboxUnavailable
     })
+}
+
+/// Whether the step `sweep_id`'s own dispatch section in `log` shows its
+/// OpenCode run ended on the model's output-length cap (#13521): the run's
+/// last harness event is a `step_finish` that said `reason=length`, so the
+/// session never reached its turn's end and no `LOOM_STEP_OUTCOME` line
+/// could follow. Read by [`crate::opencode_finish::run_ended_on_length_cap`],
+/// beside the reader of the step's `loom.runtime.finish` spans, so the class
+/// and the spans are built from the same events. `false` for another
+/// runtime, an unreadable log and a log with no section of this sweep.
+pub(crate) fn length_capped_in(log: &Path, sweep_id: &str, runtime: Option<&str>) -> bool {
+    if runtime != Some("opencode") {
+        return false;
+    }
+    crate::step_dispatch::outcome_ledger::read_dispatch_region(log, sweep_id)
+        .is_some_and(|region| crate::opencode_finish::run_ended_on_length_cap(&region))
 }
 
 /// The fast-fail window: the wider of `FAST_FAIL_WINDOW_SECS` and this
@@ -240,6 +350,30 @@ pub(crate) fn never_started_reason(
         Some(REASON_SANDBOX_UNAVAILABLE)
     } else {
         None
+    }
+}
+
+/// The Judge's own pre-claim admission result (#17488). A failed probe or
+/// a refusal at a kind, state or claim gate ends the session before review,
+/// even when the daemon pre-claimed its lease. Timeouts and cancellations
+/// still count.
+#[must_use]
+pub(crate) fn judge_admission_stop(
+    role: StepRole,
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+) -> Option<&'static str> {
+    use crate::pr_lease_reap::{pre_review_refusal, REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
+
+    if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let line = line?;
+    match (line.class, line.reason.as_str()) {
+        (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
+        (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
+        (StepOutcomeClass::Refused, reason) => pre_review_refusal(reason),
+        _ => None,
     }
 }
 
@@ -377,24 +511,22 @@ pub(crate) fn section_outcome(
     use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let bytes = std::fs::read(log).ok()?;
     let text = String::from_utf8_lossy(&bytes);
+    if role.role_name() == "champion" {
+        let line = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
+        let (outcome, raw) = outcome_ledger::parse_champion_reply(&line, role, item)?;
+        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
+            .then(|| crate::observability::step_verdict::champion::stop_reason(raw.as_deref()));
+        return Some(SectionOutcome { outcome, gate });
+    }
     // No section of this sweep in the log — none, or only other
     // dispatches' — so a later dispatch's outcome is not its own.
     let DispatchSection::Section(section) = outcome_ledger::dispatch_section(&text, sweep_id)
     else {
         return None;
     };
-    if role.role_name() != "champion" {
-        return outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| {
-            SectionOutcome {
-                outcome,
-                gate: None,
-            }
-        });
-    }
-    outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
-        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| crate::observability::step_verdict::champion::stop_reason(raw));
-        SectionOutcome { outcome, gate }
+    outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| SectionOutcome {
+        outcome,
+        gate: None,
     })
 }
 
@@ -426,34 +558,42 @@ pub(crate) fn release_class_fallback(
 /// `end_step`. An entry is taken (removed) by the step's own end; one no
 /// step consumed within an hour ages out, so a sweep that never ends
 /// cleanly cannot pin it forever.
-static STEP_PROVIDER_REFUSALS: std::sync::Mutex<
-    std::collections::BTreeMap<String, (ProviderRefusal, std::time::Instant)>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+type NotedRefusal = (ProviderRefusal, std::time::Instant, Option<RateLimitCooldown>);
+static STEP_PROVIDER_REFUSALS: std::sync::Mutex<std::collections::BTreeMap<String, NotedRefusal>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Note that `sweep_id`'s exit-time provider feedback said the api-key seat
 /// its launch ran against refused it — exhausted (#13966) or rate-limited
 /// past recovery (#16599). Called by the provider-health bridge, for step
-/// sweeps only.
-pub(crate) fn note_step_provider_refusal(sweep_id: &str, refusal: ProviderRefusal) {
+/// sweeps only. `cooldown` (#16601) is the rate limit's own mark on the key
+/// the launch ran against, which the relaunch waits for; `None` otherwise.
+pub(crate) fn note_step_provider_refusal(
+    sweep_id: &str,
+    refusal: ProviderRefusal,
+    cooldown: Option<RateLimitCooldown>,
+) {
     let mut entries = STEP_PROVIDER_REFUSALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    entries
-        .retain(|_, (_, noted)| now.duration_since(*noted) < std::time::Duration::from_secs(3600));
-    entries.insert(sweep_id.to_string(), (refusal, now));
+    entries.retain(|_, (_, noted, _)| {
+        now.duration_since(*noted) < std::time::Duration::from_secs(3600)
+    });
+    entries.insert(sweep_id.to_string(), (refusal, now, cooldown));
 }
 
 /// The provider refusal `sweep_id`'s feedback said its seat gave (#13966,
-/// #16599), or `None`. Removes the entry: the answer is read once, by the
-/// step's end.
+/// #16599), with the rate limit's cooldown on the key (#16601), or `None`.
+/// Removes the entry: the answer is read once, by the step's end.
 #[must_use]
-pub(crate) fn take_step_provider_refusal(sweep_id: &str) -> Option<ProviderRefusal> {
+pub(crate) fn take_step_provider_refusal(
+    sweep_id: &str,
+) -> Option<(ProviderRefusal, Option<RateLimitCooldown>)> {
     STEP_PROVIDER_REFUSALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(sweep_id)
-        .map(|(refusal, _)| refusal)
+        .map(|(refusal, _, cooldown)| (refusal, cooldown))
 }
 
 /// How a step's process ended.
@@ -532,6 +672,47 @@ pub(crate) fn no_outcome_line_with_pr(failure: RoleFailure) -> RoleFailure {
         step::NO_OUTCOME_LINE_PR_OPENED.failure(failure.exit_code())
     } else {
         failure
+    }
+}
+
+/// A `step-no-outcome-line` failure of a Builder step that opened no PR and
+/// whose run the harness ended on the model's output-length cap (#13521)
+/// becomes `step-no-outcome-line-length-capped`; any other failure is
+/// unchanged, so a PR known keeps its own class. The tick outcome stays a
+/// `Failure`: only the class splits, so the cap is countable apart from a
+/// session that ended its turn without the line.
+#[must_use]
+pub(crate) fn no_outcome_line_length_capped(failure: RoleFailure) -> RoleFailure {
+    use crate::observability::lifecycle::step;
+    if failure.class() == step::NO_OUTCOME_LINE.class {
+        step::NO_OUTCOME_LINE_LENGTH_CAPPED.failure(failure.exit_code())
+    } else {
+        failure
+    }
+}
+
+/// #17036: the failure of a Builder step whose pushed, PR-less branch its
+/// claim release tried to put in a PR. A PR the daemon opened is the step's
+/// result whatever the session wrote (`lifecycle::step::PR_RECOVERED`); a
+/// recovery that was refused only renames the no-PR classes the end already
+/// gave the exit (`lifecycle::step::NO_PR_PUSHED_BRANCH`) — a cause on
+/// record that says more, a provider refusal or the session's own `failed`,
+/// stays. The exit code rides along. Pure.
+#[must_use]
+pub(crate) fn recovered_pr_failure(failure: RoleFailure, recovery: PrRecovery) -> RoleFailure {
+    use crate::observability::lifecycle::step;
+    let code = failure.exit_code();
+    match recovery {
+        PrRecovery::Opened(_) => recovery.step_site().failure(code),
+        PrRecovery::Refused
+            if matches!(
+                failure.class(),
+                c if c == step::NO_PR.class || c == step::NO_OUTCOME_LINE.class
+            ) =>
+        {
+            recovery.step_site().failure(code)
+        }
+        PrRecovery::Refused => failure,
     }
 }
 
@@ -643,6 +824,9 @@ pub(crate) struct StepCapture {
     /// log a role tick reads is wrong for a step.
     pub(crate) log_path: PathBuf,
     pub(crate) runtime: Option<String>,
+    /// The usage the step's close read (#16734), reused by the per-model
+    /// usage spans; `None` when the close read none, and the capture reads.
+    pub(crate) usage: Option<crate::role_tick_telemetry::StepUsageRead>,
 }
 
 /// Emit the role tick's capture for one finished step: its journal drained
@@ -652,7 +836,7 @@ pub(crate) fn emit_step_capture(capture: &StepCapture) {
         &capture.root,
         crate::observability::pick_journal::step_path(&capture.root, &capture.sweep_id),
     );
-    crate::role_tick_telemetry::emit_for_step(
+    crate::role_tick_telemetry::emit_for_step_with_usage(
         &capture.root,
         capture.role.role_name(),
         capture.started_at,
@@ -668,6 +852,7 @@ pub(crate) fn emit_step_capture(capture: &StepCapture) {
             log_path: &capture.log_path,
             runtime: capture.runtime.as_deref(),
         },
+        capture.usage.clone(),
     );
 }
 
@@ -726,6 +911,9 @@ impl SweepRegistry {
             .launch_rejections
             .remove(sweep_id)
             .and_then(crate::worker_spawn::rejection::Receiver::reason);
+        // #17036: what the claim release did with a Builder's pushed, PR-less
+        // branch. Taken here, so the step's every record reads one answer.
+        let recovery = self.builder_pr_recoveries.remove(sweep_id);
         let info = self.entries.get(sweep_id);
         let log_path =
             info.map_or_else(|| self.compute_step_log_path(item, role), |i| i.log_path.clone());
@@ -734,6 +922,14 @@ impl SweepRegistry {
             step_exit_evidence(end, line.as_ref(), rejection, || {
                 sandbox_unavailable_in(&log_path, sweep_id)
             });
+        let mut reservation = self.pending_doctor_grants.remove(sweep_id);
+        let grant_refusal = super::settle_grant_preflight(
+            &mut reservation,
+            &log_path,
+            &format!("sweep_id={sweep_id}"),
+            matches!(end, StepEnd::Exited(_)),
+            launch_rejection.is_some(),
+        );
         let line = if sandbox_unavailable {
             Some(StepOutcomeLine {
                 role: role.role_name().to_string(),
@@ -752,8 +948,12 @@ impl SweepRegistry {
         // Update the fallback memo on every end, including an ordinary seat refusal.
         let model_limit_kill =
             self.observe_model_limit_kill(sweep_id, item, role, &log_path, end, line.as_ref());
-        let provider_refusal = take_step_provider_refusal(sweep_id)
-            .or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
+        let (noted, rate_limit) = take_step_provider_refusal(sweep_id)
+            .map_or((None, None), |(refusal, cooldown)| (Some(refusal), cooldown));
+        let provider_refusal = noted.or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
+        // #16601: only a rate limit's own cooldown waits for a relaunch.
+        let rate_limit =
+            rate_limit.filter(|_| provider_refusal == Some(ProviderRefusal::RateLimited));
         let refused =
             provider_refusal.map_or(String::new(), |r| format!(" (provider {})", r.label()));
         log::info!(
@@ -841,7 +1041,7 @@ impl SweepRegistry {
             ran_for,
             fast_fail_window(self.quarantine_config.insta_crash_secs),
         );
-        let release_class = fast_fail_release_class(
+        let mut release_class = fast_fail_release_class(
             role,
             release_class,
             line.as_ref().map(|l| l.reason.as_str()),
@@ -849,27 +1049,63 @@ impl SweepRegistry {
             self.quarantine_config.insta_crash_secs,
         );
         // #16722: the outcome line's reason (or its section's fold), which
-        // decides whether a no-progress release sends the claim's inputs. A
-        // seat or provider refusal has its own token and sends none.
-        let release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
+        // decides whether a no-progress release sends the claim's inputs, and
+        // a Champion `requeued` / `skipped` stop's gate: only a wait that
+        // ends on an input the fingerprint reads sends them. A seat or
+        // provider refusal has its own token and sends none.
+        let mut release_reason = if seat_busy.is_some() || provider_refusal.is_some() {
             None
         } else {
             line.as_ref()
                 .map(|l| l.reason.as_str())
                 .or_else(|| unlined.as_ref().map(|o| o.outcome.reason.as_str()))
         };
-        crate::fleet_dispatch::worker::release(sweep_id, release_class, release_reason);
-        if !self.config.skip_label_flip {
-            let reason = seat_busy.or(never_started).unwrap_or(match end {
-                StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
-                StepEnd::Cancelled => "cancelled",
-                StepEnd::Exited(_) => "exited",
+        // #17036: a PR the daemon opened from the session's pushed branch is
+        // the step's verdict, so the captain reads progress (#12450), never a
+        // no-progress release for an item that moved.
+        if let Some((class, reason)) = recovery.and_then(PrRecovery::release_outcome) {
+            release_class = class;
+            release_reason = Some(reason);
+        }
+        let release_gate = unlined.as_ref().and_then(|o| o.gate.as_deref());
+        // #16601: a rate-limited step's relaunch waits for the refused key's
+        // cooldown on this host, in the worktree the session left, so the
+        // captain holds the item for the host until then instead of ending
+        // the row. A 1310, a busy seat and an unknown cooldown end it as before.
+        let relaunch_in_s = (release_class == crate::fleet_dispatch::table::RATE_LIMITED_OUTCOME)
+            .then_some(rate_limit.as_ref())
+            .flatten()
+            .map(|cooldown| {
+                crate::step_dispatch::rate_limit_retry::wait_secs(
+                    cooldown.resets_at,
+                    Utc::now().timestamp(),
+                )
             });
+        crate::fleet_dispatch::worker::release_with_relaunch(
+            sweep_id,
+            release_class,
+            release_reason,
+            release_gate,
+            relaunch_in_s,
+        );
+        if !self.config.skip_label_flip {
+            let reason = grant_refusal
+                .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
+                .or(seat_busy)
+                .or(never_started)
+                // #17488: the Judge's own gate stopped it before its claim.
+                .or(judge_admission_stop(role, end, line.as_ref()))
+                .unwrap_or(match end {
+                    StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
+                    StepEnd::Cancelled => "cancelled",
+                    StepEnd::Exited(_) => "exited",
+                });
             if role == StepRole::Builder {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }
             self.reap_step_leases(sweep_id, reason);
         }
+        let hold_observation = self.step_hold_observations.remove(sweep_id);
         if !self.config.skip_label_flip {
             super::ended::push(
                 &self.config.workspace_root,
@@ -903,24 +1139,54 @@ impl SweepRegistry {
                         runtime: info
                             .map(|i| i.runtime.clone())
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
+                        pr_recovery: recovery,
+                        hold_observation,
+                        // #16601: the rate limit's cooldown on the key, for
+                        // the relaunch the ledger arms.
+                        rate_limit,
                     },
                 },
             );
         }
+        let outcome = tick_outcome(role, end, line.as_ref());
+        let failed = matches!(outcome, RoleTickOutcome::Failure(_));
         // #13169: a Builder step that reported a PR names it on its close.
         // #13521: so does a clean-exit Builder step that wrote no line, to
         // tell "PR opened, no line" from "no PR, no line". An unreadable PR
         // stays unknown, so that case keeps the `no-outcome-line` class.
-        let pr_number = (role == StepRole::Builder
-            && match line.as_ref() {
-                Some(l) => l.class == StepOutcomeClass::Verdict,
-                None => matches!(end, StepEnd::Exited(Some(0))),
-            })
-        .then(|| self.builder_pr(item))
+        // #16734: a failed Builder step reads it too — whether a PR is open
+        // is one of the artifact facts its close carries.
+        // #17036: a PR the claim release opened is known without a read.
+        let pr_read = (role == StepRole::Builder
+            && (failed
+                || match line.as_ref() {
+                    Some(l) => l.class == StepOutcomeClass::Verdict,
+                    None => matches!(end, StepEnd::Exited(Some(0))),
+                }))
+        .then(|| self.builder_pr_state(item))
         .flatten();
+        let pr_number = recovery
+            .and_then(PrRecovery::opened_pr)
+            .or_else(|| pr_read.and_then(PrRead::number));
         let mut failure = step_failure(role, end, line.as_ref(), provider_refusal);
         if pr_number.is_some() {
             failure = failure.map(no_outcome_line_with_pr);
+        }
+        if let Some(recovery) = recovery {
+            failure = failure.map(|f| recovered_pr_failure(f, recovery));
+        }
+        // #13521: no line and no PR reads how the run ended. A session the
+        // harness ended on the model's output-length cap never reached its
+        // turn's end: not a session that skipped the Completion step. A PR
+        // known, a pushed branch or a cause on record keeps its class;
+        // another runtime or an unreadable log keeps `no-outcome-line`.
+        let length_capped = role == StepRole::Builder
+            && line.is_none()
+            && pr_number.is_none()
+            && matches!(end, StepEnd::Exited(Some(0)))
+            && length_capped_in(&log_path, sweep_id, info.map(|i| i.runtime.as_str()));
+        if length_capped {
+            failure = failure.map(no_outcome_line_length_capped);
         }
         // #16273: a death at the scope's memory ceiling is `memory-ceiling`
         // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`
@@ -931,7 +1197,6 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             failure = Some(at_ceiling.clone());
         }
-        let outcome = tick_outcome(role, end, line.as_ref());
         // #12253: the step's `loom.sweep` span ends here, with the outcome
         // its `role_tick.outcome` reports, not at the next restart's orphan
         // recovery. Local journal writes only, so it runs under the lock.
@@ -952,6 +1217,7 @@ impl SweepRegistry {
                         sweep_id: sweep_id.to_string(),
                         step: role,
                         item,
+                        end,
                         log: log_path.clone(),
                         hold_auth_before: None,
                     },
@@ -972,6 +1238,7 @@ impl SweepRegistry {
             info.and_then(|i| i.effort.as_deref()),
             self.step_points(sweep_id),
             pr_number,
+            length_capped,
             provider_refusal,
             post,
             verdict.as_ref(),
@@ -987,9 +1254,97 @@ impl SweepRegistry {
         if let Some(at_ceiling) = &ceiling_failure {
             close.extend(at_ceiling.attributes());
         }
-        let evidence = self.session_evidence(sweep_id, Some(&log_path), handle);
-        let trace_context =
-            self.close_step_span(sweep_id, info.map(|i| i.pid), result, close, &evidence.as_ref());
+        let pid = info.map(|i| i.pid);
+        let roll_stopped =
+            pid.and_then(crate::observability::lifecycle::roll_interruption::take_stopped);
+        // #16652: this dispatch's own log region (header to the next header),
+        // read once here. #16734: the failure facts below — usage, launch
+        // settings and the stderr tail — read that same selection, so a
+        // retry never reads another attempt's lines.
+        let session = self.session_evidence(sweep_id, Some(&log_path), handle);
+        // #16734: a failure's close says why the step stopped, and a
+        // non-success Builder's close says whether it left work behind, which
+        // model ran, and what it cost. A planned roll interruption is not a
+        // failure, so it carries neither `failure_category` nor `step.stderr`.
+        let mut step_usage = None;
+        let facts_evidence = (failed && roll_stopped.is_none()).then(|| FailureEvidence {
+            cancelled: end == StepEnd::Cancelled,
+            timed_out: end == StepEnd::TimedOut,
+            memory_ceiling: memory_ceiling.is_some(),
+            model_limit_kill,
+            provider_refusal,
+            launch_rejection,
+            sandbox_unavailable,
+            build_gate_failed: false,
+            terminal: terminal_category(&log_path, sweep_id),
+            outcome_class: line.as_ref().map(|l| l.class),
+            outcome_reason: line.as_ref().map(|l| l.reason.as_str()),
+        });
+        if facts_evidence.is_some() || (roll_stopped.is_some() && role == StepRole::Builder) {
+            let (journal_launch, build_gate_failed) = self.step_journal_failure_facts(sweep_id);
+            let facts_evidence = facts_evidence.map(|evidence| FailureEvidence {
+                build_gate_failed,
+                ..evidence
+            });
+            let (attrs, usage) = self.failure_close_attributes(
+                FailureCloseInputs {
+                    sweep_id,
+                    role,
+                    item,
+                    log_path: &log_path,
+                    section: session.log_region.as_deref(),
+                    window: (started_at, Utc::now()),
+                    step_runtime: info.map(|i| i.runtime.as_str()),
+                },
+                facts_evidence.as_ref(),
+                pr_read,
+                journal_launch,
+            );
+            close.extend(attrs);
+            step_usage = usage;
+        }
+        if matches!(end, StepEnd::Exited(Some(0)))
+            && session.runtime.as_deref() == Some("claude")
+            && line.is_none()
+            && unlined.is_none()
+        {
+            let unresolved = !marker_noop
+                && verdict.is_none()
+                && pr_number.is_none()
+                && session
+                    .log_region
+                    .as_deref()
+                    .is_some_and(|section| super::span::only_command_error(section, role, item));
+            close.insert(
+                "loom.step.missing_outcome.reason".into(),
+                if unresolved {
+                    super::UNRESOLVED
+                } else {
+                    "no_outcome_line"
+                }
+                .into(),
+            );
+        }
+        let close_for_stderr = (failed && roll_stopped.is_none()).then(|| close.clone());
+        let trace_context = self.close_step_span_with_roll(
+            sweep_id,
+            pid,
+            roll_stopped,
+            result,
+            close,
+            &session.as_ref(),
+        );
+        if let Some(ref closed_attrs) = close_for_stderr {
+            self.emit_step_stderr(
+                sweep_id,
+                role,
+                item,
+                pr_number,
+                session.log_region.as_deref(),
+                closed_attrs,
+                trace_context.clone(),
+            );
+        }
         // Hermetic fixtures (no forge) keep their tests free of the detached
         // transcript scan; the capture itself is tested directly.
         if !self.config.skip_label_flip {
@@ -1008,12 +1363,14 @@ impl SweepRegistry {
                 stage: role.as_str().to_string(),
                 log_path: log_path.clone(),
                 runtime: info.map(|i| i.runtime.clone()),
+                usage: step_usage,
             };
             // #12027: the step's verdict record reads its log at the drain.
             let staged = crate::observability::step_verdict::StagedStep {
                 sweep_id: sweep_id.to_string(),
                 step: role,
                 item,
+                end,
                 log: log_path,
                 hold_auth_before: self.step_hold_auth(sweep_id),
             };

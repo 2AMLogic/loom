@@ -505,11 +505,22 @@ pub(crate) fn inherited_context(root: &Path) -> Option<(Journal, TraceContext, T
     Some((journal, saved.context, parent))
 }
 
+/// Whether `role` is one the step engine dispatches a worker under: every
+/// [`StepRole`]'s launch role, read from that enum rather than a hand-kept
+/// literal (#17194). The literal spelled the merge step `"merge"`, which no
+/// launcher sets — `StepRole::ChampionMerge` launches as `champion` — so a
+/// Champion merge step's worker ran with no `loom.role_attempt`, and
+/// `forge_output::record_ambient` (which only folds into an active
+/// `RoleAttempt` ancestor) dropped its `loom.output.merges`.
+fn step_launch_role(role: &str) -> bool {
+    crate::step_role::StepRole::ALL
+        .iter()
+        .any(|step| step.role_name() == role)
+}
+
 /// Semantic phase parenting is separate from the launcher tool's causal link.
 pub fn worker_attempt(root: &Path, role: &str) -> Option<Span> {
-    if !super::tracing::enabled(root)
-        || !matches!(role, "curator" | "builder" | "judge" | "doctor" | "merge")
-    {
+    if !super::tracing::enabled(root) || !step_launch_role(role) {
         return None;
     }
     let (journal, root_context, launcher) = inherited_context(root)?;
@@ -1282,15 +1293,25 @@ fn finish_owned_runtime(
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
-            if opencode && status == SpanStatus::Error {
+            if status == SpanStatus::Error {
                 let class = match result {
-                    "timeout" => "timeout-ceiling",
-                    "signal" => "killed-by-signal",
-                    _ => log
+                    "timeout" => Some("timeout-ceiling".to_owned()),
+                    "signal" => Some("killed-by-signal".to_owned()),
+                    _ if opencode => log
                         .and_then(|path| opencode::terminal_class(&span.record.context, path))
-                        .unwrap_or(UNCLASSIFIED),
-                };
-                finish.insert(FAILURE_CLASS.into(), class.into());
+                        .map(str::to_owned),
+                    // #17686: the launch's own log section and exit code, read
+                    // by the classifier its `loom.role_attempt` reports.
+                    _ => evidence.and_then(|ev| {
+                        crate::role_runner::run_exit_class(ev.log_region, ev.exit_code)
+                    }),
+                }
+                .unwrap_or_else(|| UNCLASSIFIED.to_owned());
+                finish.insert(
+                    crate::telemetry::trace::STATUS_MESSAGE.into(),
+                    format!("runtime run ended with {result} ({class})"),
+                );
+                finish.insert(FAILURE_CLASS.into(), class);
             }
             finish.extend(host.clone());
             if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {
@@ -1400,6 +1421,38 @@ fn running_step(root: &Path, journal: &Journal) -> bool {
         .is_some_and(|id| crate::sweep_registry::step_spawn::span::step_still_running(root, id))
 }
 
+/// A journal can be unreadable or empty, with no sweep span to name
+/// its owner. Step launches key their context file on the lock's sweep ID.
+fn running_step_owns_path(root: &Path, journal: &Journal) -> bool {
+    let locks = match std::fs::read_dir(root.join(".loom/locks")) {
+        Ok(locks) => locks,
+        // No locks directory means no claims.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        // Ownership cannot be established: keep the journal for retry.
+        Err(_) => return true,
+    };
+    let store = TraceStore::new(root);
+    for entry in locks {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let bytes = match std::fs::read(entry.path().join("owner.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Ok(owner) = serde_json::from_slice::<crate::sweep_registry::LockOwner>(&bytes) else {
+            return true;
+        };
+        if store.path(root, &owner.sweep_id).with_extension("jsonl") == journal.path()
+            && crate::sweep_registry::step_spawn::span::step_still_running(root, &owner.sweep_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The sweep id on a journal's open `loom.sweep` root, when it names a step.
 fn step_sweep_id(active: &[ActiveSpan]) -> Option<&str> {
     active
@@ -1416,6 +1469,40 @@ const STALE_JOURNAL_AGE: std::time::Duration = std::time::Duration::from_secs(24
 /// A zero-byte journal with no running step is removed once this old, so a
 /// journal just created by a live step is never raced.
 const EMPTY_JOURNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How often a pending trace journal retry is logged at `warn` per journal
+/// path; repeats within the window log at `debug` so a transient queue hold
+/// or in-grace journal does not flood `daemon.log`.
+const PENDING_JOURNAL_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn pending_journal_warn_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>> {
+    static LAST: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pending_journal_warn_due(path: &Path, now: std::time::Instant) -> bool {
+    let Ok(mut map) = pending_journal_warn_map().lock() else {
+        return false;
+    };
+    if map.len() > 256 {
+        map.retain(|_, &mut at| now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY);
+    }
+    match map.get(path) {
+        Some(&at) if now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY => false,
+        _ => {
+            map.insert(path.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+fn clear_pending_journal_warn(path: &Path) {
+    if let Ok(mut map) = pending_journal_warn_map().lock() {
+        map.remove(path);
+    }
+}
 
 pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
     if !super::tracing::enabled(root) {
@@ -1432,24 +1519,32 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
             continue;
         }
         let journal = Journal::from_path(path);
-        if !running_step(root, &journal) {
+        let journal_path = journal.path().to_path_buf();
+        let step_was_running = running_step(root, &journal);
+        if !step_was_running {
             roll_interruption::recover(&journal, &mut rolls);
         }
-        match journal.drain(|span| {
-            let context = span.context.clone();
-            let mut envelope = TelemetryEnvelope::new(
-                crate::sweep_registry::host_identity(),
-                TelemetryRecord::Span(span),
-            );
-            envelope.trace_context = Some(context);
-            queue.offer_durable(envelope)?;
-            Ok(())
-        }) {
-            Ok(n) => {
+        let step_owns_journal = || step_was_running || running_step_owns_path(root, &journal);
+        match journal.drain_or_quarantine(
+            |span| {
+                let context = span.context.clone();
+                let mut envelope = TelemetryEnvelope::new(
+                    crate::sweep_registry::host_identity(),
+                    TelemetryRecord::Span(span),
+                );
+                envelope.trace_context = Some(context);
+                queue.offer_durable(envelope)?;
+                Ok(())
+            },
+            STALE_JOURNAL_AGE,
+            step_owns_journal,
+        ) {
+            Ok(Some(n)) => {
+                clear_pending_journal_warn(&journal_path);
                 count += n;
                 let retired = journal.retire_if_drained();
                 if !matches!(retired, Ok(true))
-                    && !running_step(root, &journal)
+                    && !step_owns_journal()
                     && matches!(
                         journal.retire_stale(EMPTY_JOURNAL_GRACE, STALE_JOURNAL_AGE),
                         Ok(true)
@@ -1461,7 +1556,14 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
                     log::warn!("observability: completed trace journal retained");
                 }
             }
-            Err(_) => log::warn!("observability: trace journal remains pending for retry"),
+            Ok(None) => clear_pending_journal_warn(&journal_path),
+            Err(_) => {
+                if pending_journal_warn_due(&journal_path, std::time::Instant::now()) {
+                    log::warn!("observability: trace journal remains pending for retry");
+                } else {
+                    log::debug!("observability: trace journal remains pending for retry");
+                }
+            }
         }
     }
     count
@@ -1603,6 +1705,7 @@ pub fn role_invocation_classified(
 ) -> (crate::role_runner::RoleTickOutcome, Option<RoleTrace>, Option<RoleFailure>) {
     let started_at = Utc::now();
     let execution = role_execution_id(role, started_at);
+    let usage_owed = usage_owed::take();
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
@@ -1641,8 +1744,8 @@ pub fn role_invocation_classified(
         failure: failure.clone(),
         judge: judge.clone(),
     });
-    let (result, _) = crate::role_tick_telemetry::classify(&outcome);
-    let result = crate::role_tick_telemetry::result_label(result);
+    let (class, _) = crate::role_tick_telemetry::classify(&outcome);
+    let result = crate::role_tick_telemetry::result_label(class);
     // The fixed-reason admission attributes (deferred-for-load vs rejected vs
     // pool-gated vs mismatch) ride the finish alongside the host state there,
     // and a failure adds its class, exit code and status message (#10640).
@@ -1687,6 +1790,21 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
+    // #15911: once the root closes, nothing in the journal is open, so a stop
+    // before the caller's close pass would leave a run that recovery never
+    // sees and that retires with no usage record of either kind. The debt is
+    // made durable first; that close pass, or recovery, pays it.
+    //
+    // #17552: only for an outcome that close pass reads usage for. It writes
+    // a usage or `usage_missing` span for every `spawned()` result and
+    // neither for any other, so a debt owed on another outcome is one no
+    // live daemon would pay: the journal would be held until the next start
+    // and then marked `run_interrupted` for a run nothing interrupted.
+    if usage_owed && class.spawned() {
+        if let Some(trace) = &trace {
+            usage_owed::owe(&span, trace, role);
+        }
+    }
     finish_execution_inner(
         root,
         &execution,
@@ -1710,6 +1828,7 @@ pub mod role_runtime;
 pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
+pub mod usage_owed;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
     MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,

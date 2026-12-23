@@ -44,6 +44,8 @@ impl SweepRegistry {
             runtime_admission,
             selection,
             None,
+            None,
+            None,
         )?;
         Ok((spawned.child, spawned.header_anchor))
     }
@@ -57,7 +59,7 @@ impl SweepRegistry {
     /// freshly pinned id. Everything else (log, model, credentials, runtime
     /// pin, process group, provenance) is the ordinary dispatch.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub(crate) fn spawn_child_process_for(
+    pub(super) fn spawn_child_process_for(
         &self,
         kind: &SweepKind,
         log_path: &Path,
@@ -68,6 +70,8 @@ impl SweepRegistry {
         runtime_admission: Option<&crate::runtime_admission::ResolvedRuntime>,
         selection: Option<&crate::tokens_pool::private_workspace::dispatch::Selection>,
         resume: Option<&super::resume_handle::RollResumeLaunch>,
+        claude_command: Option<&super::step_spawn::claude_command::ClaudeCommand>,
+        cycle_grant: Option<(&crate::champion_hold::doctor_grant::Grant, uuid::Uuid)>,
     ) -> Result<SpawnedChild> {
         let spawn_bin = self.config.resolve_spawn_bin()?;
 
@@ -145,11 +149,23 @@ impl SweepRegistry {
             }
             // A step is one targeted role session (#11898): `/loom:<role> N`.
             // The claim is the daemon's, said by `LOOM_SWEEP_CLAIM_OWNED`
-            // (`child_env_markers`), so no prompt flag is needed.
-            SweepKind::Step { item, role } => role.prompt(*item),
+            // (`child_env_markers`), so no prompt flag is needed. A granted
+            // Doctor step's scope rides the same text (#17447): a flag and
+            // a block inside the `-p` string are in the session's context
+            // by construction, where an environment variable is not.
+            SweepKind::Step { item, role } => {
+                super::step_spawn::step_prompt(*item, *role, cycle_grant.map(|(grant, _)| grant))
+            }
         };
         let mut cmd = Command::new(&spawn_bin);
         cmd.env(crate::provenance::origin::ENV, "autonomous");
+        if let Some((grant, nonce)) = cycle_grant {
+            cmd.env(crate::session_exec::WORKER_REFUSAL_NONCE, nonce.to_string());
+            cmd.env("LOOM_DOCTOR_CYCLE_GRANT_ID", grant.id.to_string());
+        } else {
+            cmd.env_remove("LOOM_DOCTOR_CYCLE_GRANT_ID")
+                .env_remove(crate::session_exec::WORKER_REFUSAL_NONCE);
+        }
         match resume {
             None => {
                 cmd.arg("-p").arg(&prompt);
@@ -331,6 +347,18 @@ impl SweepRegistry {
         // divergence. Shared with `role_runner::launch`'s identical block —
         // the rationale for each pin lives in `launch_env`'s module doc.
         crate::launch_env::apply_launch_env(&mut cmd, runtime_admission, "sweep_registry");
+        // #17334: surface truthful wall-clock timeout & deadline signals so the
+        // worker can pace exploration and verification instead of hitting a blind SIGTERM.
+        let time_budget = match kind {
+            SweepKind::Step { role, .. } => {
+                super::step_spawn::step_timeout(&self.config.workspace_root, *role)
+            }
+            SweepKind::Issue(_) | SweepKind::PrSet(_) => {
+                let cfg = super::watchdog::read_startup_race_config(&self.config.workspace_root);
+                super::watchdog::resolve_stale_sweep_age(&cfg)
+            }
+        };
+        crate::launch_env::apply_time_budget_env(&mut cmd, Utc::now(), time_budget);
         // #9473: the LLM-gateway contract reaches this child only when it is
         // `spawn-worker.sh` and the admitted runtime is a mapped native
         // harness — never a Claude or Codex sweep.
@@ -437,12 +465,18 @@ impl SweepRegistry {
                 );
             }
         }
-        let standard_worker = [
-            ".loom/scripts/spawn-worker.sh",
-            "defaults/scripts/spawn-worker.sh",
-        ]
-        .iter()
-        .any(|path| spawn_bin == self.config.workspace_root.join(path));
+        // The same account pin that keeps a resume with its transcript keeps
+        // a fresh slash invocation with the command in its selected home.
+        if let Some(account) = claude_command.and_then(|command| command.account.as_deref()) {
+            cmd.env(crate::roll_pause::resume::RESUME_ACCOUNT_ENV, account);
+        }
+        let expected_seat = crate::session_exec::EXPECTED_CONTAINER_ENV;
+        // Only the fresh step that checked this instance carries the pin.
+        cmd.env_remove(expected_seat);
+        if let Some(id) = claude_command.and_then(|command| command.container_id.as_deref()) {
+            cmd.env(expected_seat, id);
+        }
+        let standard_worker = self.config.is_standard_spawn_worker(&spawn_bin);
         let rejection = rejection::Receiver::prepare(
             &mut cmd,
             matches!(kind, SweepKind::Step { .. }) && standard_worker,

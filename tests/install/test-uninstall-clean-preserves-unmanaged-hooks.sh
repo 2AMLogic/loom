@@ -22,7 +22,11 @@
 #     ship is preserved even without a declaration (it is an invoked extension
 #     point whose contents can never appear in the manifest);
 #   * elsewhere, --clean keeps its documented "including unknown files"
-#     contract -- the declaration is the opt-out.
+#     contract -- the declaration is the opt-out;
+#   * a pin on a path the current defaults/ ships is never reported as
+#     "preserving" (#16917). The uninstall step does leave the file alone, but
+#     the reinstall that follows copies the shipped version over it, so the
+#     output names the refresh and the discarded edit instead.
 # The Rust reinstall sweep (loom-daemon init) is strictly more conservative;
 # its half of the boundary is unit-tested in loom-daemon/src/init/.
 #
@@ -54,6 +58,14 @@
 #      but runs the repo's own hook, or a wrapper around Loom's launcher --
 #      survives byte-for-byte, even when it shares a matcher entry with a
 #      Loom entry that is stripped.
+#   9. In the installed_files loop, a pinned path the current defaults/
+#      ships is reported as refreshed on reinstall with its edit discarded,
+#      never as "preserving". Covers a managed-directory file and the .loom/
+#      payload the manifest translates from elsewhere (.loom/README.md,
+#      .loom/bin/loom). A pinned .loom/config.json keeps the "preserving"
+#      wording: the init merges that file instead of refreshing it.
+#  10. Under --clean the manifest loop and the directory sweep both reach
+#      such a file; the refresh is still reported once.
 #
 # Tests 7-8 need jq (the uninstaller's settings.json cleanup is a no-op
 # without it) and are skipped when it is unavailable.
@@ -70,6 +82,9 @@ source "$SCRIPT_DIR/lib/assert.sh"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# Exercise early matches in a long capture for the refresh and settings messages.
+printf -v output_tail '\n%262144s' ''
 
 # make_target <dir> — scaffold a minimal, valid uninstall target: a git repo
 # with a .loom/ tree and an install-metadata.json carrying an (empty)
@@ -108,7 +123,7 @@ assert_eq "stale Loom-shipped hooks/guard-destructive.sh is removed" \
   "$([[ -f "$TARGET1/.loom/hooks/guard-destructive.sh" ]] && echo yes || echo no)"
 assert_eq "removal output names the removed hook file" \
   "yes" \
-  "$(printf '%s' "$OUT1" | grep -qF '.loom/hooks/guard-destructive.sh' && echo yes || echo no)"
+  "$(grep -qF '.loom/hooks/guard-destructive.sh' <<< "$OUT1" && echo yes || echo no)"
 
 # ============================================================================
 # Test 2 (the reported incident, #5971): an unmanaged repo-owned hook file
@@ -139,7 +154,7 @@ assert_eq "survived file content is byte-for-byte unchanged" \
   "$(grep -qF "$MARKER" "$TARGET2/.loom/hooks/post-worktree.sh" 2>/dev/null && echo yes || echo no)"
 assert_eq "preservation is named in the script's output, not silent" \
   "yes" \
-  "$(printf '%s' "$OUT2" | grep -qF 'preserving .loom/hooks/post-worktree.sh' && echo yes || echo no)"
+  "$(grep -qF 'preserving .loom/hooks/post-worktree.sh' <<< "$OUT2" && echo yes || echo no)"
 
 # ============================================================================
 # Test 3: a file whose basename collides with a real Loom-shipped hook, but
@@ -166,9 +181,15 @@ assert_eq "resync-ignore-pinned hooks/guard-loom-workflow.sh survives --clean" \
 assert_eq "pinned file content is unchanged" \
   "yes" \
   "$(grep -qF "$FORK_MARKER" "$TARGET3/.loom/hooks/guard-loom-workflow.sh" 2>/dev/null && echo yes || echo no)"
-assert_eq "resync-ignore preservation is named in the script's output" \
+# defaults/hooks/ ships this name, so the reinstall's init refreshes the file
+# over the pin (#16917). The uninstall step itself still leaves it alone
+# (asserted above); the output just must not call that "preserving".
+assert_eq "pinned but shipped: the output never claims to preserve it" \
+  "no" \
+  "$(grep -qF 'preserving .loom/hooks/guard-loom-workflow.sh' <<< "$OUT3" && echo yes || echo no)"
+assert_eq "pinned but shipped: the output names the refresh and the discarded edit" \
   "yes" \
-  "$(printf '%s' "$OUT3" | grep -qF 'preserving .loom/hooks/guard-loom-workflow.sh (declared repo-owned in .loom/resync-ignore)' && echo yes || echo no)"
+  "$(grep -qF 'not removing .loom/hooks/guard-loom-workflow.sh (declared repo-owned in .loom/resync-ignore), but current defaults/ ships it: a reinstall refreshes it from defaults/ and the pinned edit is discarded' <<< "$OUT3" && echo yes || echo no)"
 
 # ============================================================================
 # Test 4: plain (non --clean) reinstall path also preserves the unmanaged
@@ -223,7 +244,7 @@ assert_eq "pinned custom role content is unchanged" \
   "$(grep -qF "$ROLE_MARKER" "$TARGET5/.loom/roles/pinned-role.md" 2>/dev/null && echo yes || echo no)"
 assert_eq "pinned-role preservation is named in the output" \
   "yes" \
-  "$(printf '%s' "$OUT5" | grep -qF 'preserving .loom/roles/pinned-role.md (declared repo-owned in .loom/resync-ignore)' && echo yes || echo no)"
+  "$(grep -qF 'preserving .loom/roles/pinned-role.md (declared repo-owned in .loom/resync-ignore)' <<< "$OUT5" && echo yes || echo no)"
 
 # ============================================================================
 # Test 6: a declared repo-owned path outranks the manifest. A legacy
@@ -250,7 +271,78 @@ assert_eq "manifest-listed but declared repo-owned file survives" \
   "$([[ -f "$TARGET6/.loom/scripts/project-local.sh" ]] && echo yes || echo no)"
 assert_eq "declared-ownership preservation is named in the output" \
   "yes" \
-  "$(printf '%s' "$OUT6" | grep -qF 'preserving .loom/scripts/project-local.sh (declared repo-owned in .loom/resync-ignore)' && echo yes || echo no)"
+  "$(grep -qF 'preserving .loom/scripts/project-local.sh (declared repo-owned in .loom/resync-ignore)' <<< "$OUT6" && echo yes || echo no)"
+
+# ============================================================================
+# Test 9 (#16917): the installed_files loop's pin handling. The uninstall
+# step never removes a pinned path, but when the current defaults/ ships it
+# the reinstall that follows copies the shipped version over the pinned
+# edit, so calling it "preserving" is false about what happens next. Such a
+# path is named as refreshed instead -- in a managed directory, and in the
+# .loom/ payload the manifest translates from elsewhere (.loom/README.md
+# comes from defaults/.loom-README.md, .loom/bin/loom from defaults/.loom/).
+# A pinned .loom/config.json keeps the "preserving" wording: the init merges
+# that file instead of refreshing it.
+# ============================================================================
+echo ""
+echo "=== a pinned path the current defaults/ ships is named as refreshed, never preserved ==="
+
+TARGET9="$WORK/target9"
+make_target "$TARGET9"
+mkdir -p "$TARGET9/.loom/roles" "$TARGET9/.loom/bin"
+EDIT_MARKER='# LOCAL EDIT of a file Loom ships'
+printf '%s\n' "$EDIT_MARKER" > "$TARGET9/.loom/roles/README.md"
+printf '%s\n' "$EDIT_MARKER" > "$TARGET9/.loom/README.md"
+printf '%s\n' "$EDIT_MARKER" > "$TARGET9/.loom/bin/loom"
+printf '{"edited": "%s"}\n' "$EDIT_MARKER" > "$TARGET9/.loom/config.json"
+printf '%s\n' 'roles/README.md' 'README.md' 'bin/loom' 'config.json' > "$TARGET9/.loom/resync-ignore"
+printf '{"installed_files": [".loom/roles/README.md", ".loom/README.md", ".loom/bin/loom", ".loom/config.json"]}\n' \
+  > "$TARGET9/.loom/install-metadata.json"
+git -C "$TARGET9" add -A
+git -C "$TARGET9" commit -q -m init
+
+OUT9="$("$UNINSTALL_SH" --yes --local "$TARGET9" 2>&1)"
+OUT9+="$output_tail"
+
+for refreshed in .loom/roles/README.md .loom/README.md .loom/bin/loom; do
+  assert_eq "$refreshed: the uninstall step itself still leaves it on disk" \
+    "yes" "$([[ -f "$TARGET9/$refreshed" ]] && echo yes || echo no)"
+  assert_eq "$refreshed: reported as refreshed on reinstall, its edit discarded" \
+    "yes" \
+    "$(grep -qF "not removing $refreshed (declared repo-owned in .loom/resync-ignore), but current defaults/ ships it: a reinstall refreshes it from defaults/ and the pinned edit is discarded" <<< "$OUT9" && echo yes || echo no)"
+  assert_eq "$refreshed: never called \"preserving\"" \
+    "no" "$(grep -qF "preserving $refreshed" <<< "$OUT9" && echo yes || echo no)"
+done
+assert_eq ".loom/config.json: consumer configuration the init merges, so still \"preserving\"" \
+  "yes" \
+  "$(grep -qF 'preserving .loom/config.json (declared repo-owned in .loom/resync-ignore)' <<< "$OUT9" && echo yes || echo no)"
+assert_eq "the refresh warning is printed once per path" \
+  "3" "$(printf '%s' "$OUT9" | grep -cF 'a reinstall refreshes it from defaults/ and the pinned edit is discarded')"
+
+# ============================================================================
+# Test 10 (#16917): under --clean the installed_files loop and the directory
+# sweep both reach a pinned shipped file. The refresh is reported once.
+# ============================================================================
+echo ""
+echo "=== under --clean a pinned shipped file is reported as refreshed once ==="
+
+TARGET10="$WORK/target10"
+make_target "$TARGET10"
+printf '%s\n' "$EDIT_MARKER" > "$TARGET10/.loom/roles/README.md"
+printf 'roles/README.md\n' > "$TARGET10/.loom/resync-ignore"
+printf '{"installed_files": [".loom/roles/README.md"]}\n' \
+  > "$TARGET10/.loom/install-metadata.json"
+git -C "$TARGET10" add -A
+git -C "$TARGET10" commit -q -m init
+
+OUT10="$("$UNINSTALL_SH" --yes --local --clean "$TARGET10" 2>&1)"
+
+assert_eq "clean: pinned shipped roles/README.md survives the uninstall step" \
+  "yes" "$([[ -f "$TARGET10/.loom/roles/README.md" ]] && echo yes || echo no)"
+assert_eq "clean: it is reported as refreshed exactly once" \
+  "1" "$(printf '%s' "$OUT10" | grep -cF 'not removing .loom/roles/README.md (declared repo-owned in .loom/resync-ignore), but current defaults/ ships it')"
+assert_eq "clean: it is never called \"preserving\"" \
+  "no" "$(grep -qF 'preserving .loom/roles/README.md' <<< "$OUT10" && echo yes || echo no)"
 
 # ============================================================================
 # Test 7 (#15764): .claude/settings.json -- every command shape a Loom writer
@@ -376,7 +468,7 @@ else
   assert_eq "all shapes: the unrelated project setting survives" \
     "true" "$(jq '.someProjectSetting == true' "$TARGET7/.claude/settings.json")"
   assert_eq "all shapes: no jq failure warning emitted" \
-    "no" "$(printf '%s' "$OUT7" | grep -qF 'Failed to process .claude/settings.json' && echo yes || echo no)"
+    "no" "$(grep -qF 'Failed to process .claude/settings.json' <<< "$OUT7" && echo yes || echo no)"
 
   # The same entries with nothing else in the file: it was entirely Loom's.
   TARGET7B="$WORK/target7b"
@@ -391,7 +483,7 @@ else
   assert_eq "all-Loom: settings.json removed (nothing but Loom hook entries in it)" \
     "no" "$([[ -f "$TARGET7B/.claude/settings.json" ]] && echo yes || echo no)"
   assert_eq "all-Loom: removal is named in the script's output" \
-    "yes" "$(printf '%s' "$OUT7B" | grep -qF '.claude/settings.json removed (was entirely Loom content)' && echo yes || echo no)"
+    "yes" "$(grep -qF '.claude/settings.json removed (was entirely Loom content)' <<< "$OUT7B" && echo yes || echo no)"
 fi
 
 # ============================================================================
@@ -457,6 +549,7 @@ EOF
     "10" "$(hook_commands "$TARGET8/.claude/settings.json" | grep -c .)"
 
   OUT8="$("$UNINSTALL_SH" --yes --local "$TARGET8" 2>&1)"
+  OUT8+="$output_tail"
 
   assert_eq "unmanaged: settings.json kept" \
     "yes" "$([[ -f "$TARGET8/.claude/settings.json" ]] && echo yes || echo no)"
@@ -471,7 +564,7 @@ EOF
   assert_eq "unmanaged: the unrelated project setting survives" \
     "true" "$(jq '.someProjectSetting == true' "$TARGET8/.claude/settings.json")"
   assert_eq "preservation is named in the script's output, not silent" \
-    "yes" "$(printf '%s' "$OUT8" | grep -qF '.claude/settings.json Loom hooks and permissions removed, project settings preserved' && echo yes || echo no)"
+    "yes" "$(grep -qF '.claude/settings.json Loom hooks and permissions removed, project settings preserved' <<< "$OUT8" && echo yes || echo no)"
 fi
 
 # ============================================================================

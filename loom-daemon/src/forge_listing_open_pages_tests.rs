@@ -198,7 +198,7 @@ fn a_comment_mid_walk_aborts_only_the_strict_walk() {
         } else {
             let rows = walked.unwrap();
             assert_eq!(rows.len(), 102);
-            assert_eq!(rows[0].comments, 1, "the revalidated rows are returned");
+            assert_eq!(rows[0].comments, Some(1), "the revalidated rows are returned");
         }
     }
 }

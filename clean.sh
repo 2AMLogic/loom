@@ -10,6 +10,13 @@
 # rebuild remedy instead of degrading into a stale-package error (#4384,
 # #5739).
 #
+# Not in `loom_exec_script_helper` form (.loom/scripts/lib/script-helper.sh)
+# on purpose (#17624): the helper does not probe, its refusals are different
+# text, and it resolves the repo root from $LOOM_PROJECT_ROOT or the cwd
+# where this wrapper uses its own directory. The refusals below are the same
+# text as .loom/scripts/clean.sh, and that text is pinned by
+# .loom/scripts/tests/test-clean-stale-binary.sh.
+#
 # Usage:
 #   ./clean.sh             # Interactive cleanup
 #   ./clean.sh --force     # Non-interactive cleanup

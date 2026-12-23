@@ -22,10 +22,12 @@ fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> It
         send_back: false,
         story_points: None,
         hold_auth: None,
+        hold_observation: None,
         pr_review: false,
         operator_hold_issue: None,
         inputs: None,
         second_review: None,
+        cycle_grant: None,
     }
 }
 
@@ -234,7 +236,7 @@ fn excluded_items_keep_identity_and_exclusion_per_variant() {
     let got: Vec<_> = w
         .excluded_items
         .iter()
-        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate_until))
+        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(
         got,
@@ -277,7 +279,7 @@ fn a_parked_review_lane_excludes_judge_and_doctor_but_not_a_red_main_fix() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::ReviewLaneParked)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(parked, vec![(Some(1), None), (Some(2), None)]);
     // A host-wide exhausted judge pool reports first — for the fix's own review too.
@@ -309,7 +311,7 @@ fn a_host_pinned_item_is_excluded_off_its_host_and_drawn_on_it() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::HostConstraint)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(skipped, vec![(Some(2), None)], "no per-item gate: nothing lifts it here");
 
@@ -819,15 +821,19 @@ fn a_chunked_record_with_a_closed_repo_replays() {
                 .unwrap()
         })
         .collect();
-    // The header is on every chunk, so it is read from one.
-    assert!(parsed
-        .iter()
-        .all(|c| c.repos.len() == 3 && c.closures.len() == 1));
+    // Scalar header fields ride on every chunk; list fields (`repos`,
+    // `closures`, `excluded`, `pools`, `draws`) are chunked once in order so
+    // a 200-repo fleet cannot push the header above CHUNK_BYTES.
     let mut joined = parsed.remove(0);
     for chunk in parsed {
+        joined.repos.extend(chunk.repos);
+        joined.closures.extend(chunk.closures);
+        joined.excluded.extend(chunk.excluded);
         joined.pools.extend(chunk.pools);
         joined.draws.extend(chunk.draws);
     }
+    assert_eq!(joined.repos.len(), 3);
+    assert_eq!(joined.closures.len(), 1);
     let replayed = replay_record(&joined).unwrap();
     let expected: Vec<Option<u32>> = draws.iter().map(|d| d.picked.item.issue).collect();
     assert_eq!(replayed.iter().map(|p| p.issue).collect::<Vec<_>>(), expected);

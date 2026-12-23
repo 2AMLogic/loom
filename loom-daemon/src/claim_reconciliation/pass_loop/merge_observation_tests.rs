@@ -74,6 +74,9 @@ struct FakeForge {
     fail_helpers: Vec<&'static str>,
     calls: RefCell<Vec<String>>,
     classify_calls: RefCell<usize>,
+    /// How many `close_issue` calls the captain's write budget defers
+    /// (#17578): each sends nothing — no close, no comment.
+    defer_closes: RefCell<usize>,
 }
 
 impl FakeForge {
@@ -183,13 +186,20 @@ fn fake_helper(f: &FakeForge, func: &str, args: &[&str]) -> bool {
     }
     true
 }
-fn fake_close_issue(f: &FakeForge, _repo: &str, issue: &str, comment: &str) -> bool {
+fn fake_close_issue(f: &FakeForge, _repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
     f.calls.borrow_mut().push(format!("close {issue}"));
+    {
+        let mut deferred = f.defer_closes.borrow_mut();
+        if *deferred > 0 {
+            *deferred -= 1;
+            return bookkeeping::Close::Deferred;
+        }
+    }
     if let Some(i) = f.issues.borrow_mut().get_mut(issue) {
         i.state = "closed".into();
         i.comments.push(comment.to_string());
     }
-    true
+    bookkeeping::Close::Closed
 }
 
 impl Forge for FakeForge {
@@ -244,7 +254,7 @@ impl Forge for FakeForge {
     fn helper(&self, func: &str, args: &[&str]) -> bool {
         fake_helper(self, func, args)
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         fake_close_issue(self, repo, issue, comment)
     }
     fn add_label(&self, _repo: &str, issue: &str, label: &str) -> bool {
@@ -276,7 +286,7 @@ impl bookkeeping::Host for FakeForge {
     fn helper(&self, func: &str, args: &[&str]) -> bool {
         fake_helper(self, func, args)
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         fake_close_issue(self, repo, issue, comment)
     }
     fn label_events(&self, repo: &str, issue: &str) -> Option<String> {
@@ -946,20 +956,102 @@ fn a_marker_for_a_different_head_holds_like_a_missing_one() {
     assert!(f.labels("3").contains(&"loom:operator".to_string()));
 }
 
+/// #17154: a classifier that could not run — the script missing or unable to
+/// spawn (`None`), or exiting 1 — is a host fault, not evidence about the
+/// issue. The old fail-closed hold reopened closed, merged issues and routed
+/// them to the operator by the hundred. Now the issue is left exactly as
+/// found, the fault is reported, and the close check stays unmarked so a
+/// later tick retries.
 #[test]
-fn a_classifier_that_cannot_run_fails_closed() {
+fn a_classifier_that_cannot_run_leaves_the_issue_as_found_and_retries() {
+    for script_missing in [true, false] {
+        let (mut f, dir) = close_target_fixture();
+        f.issues
+            .borrow_mut()
+            .insert("3".into(), FakeIssue::closed(&[]));
+        if script_missing {
+            f.classify_none.push("h1".into());
+        } else {
+            f.classify.insert("h1".into(), (1, String::new()));
+        }
+        let store = RecordStore::for_root(dir.path());
+        run(&f, &store, true);
+        // Neither held nor touched: still closed, unlabeled, no notice, and
+        // no reopen or label was even attempted.
+        assert_eq!(f.state("3"), "closed");
+        assert!(f.labels("3").is_empty());
+        assert_eq!(f.comment_count("3"), 0);
+        assert_eq!(*f.classify_calls.borrow(), 1, "script_missing={script_missing}");
+        for call in f.calls() {
+            assert!(
+                !call.contains("reopen")
+                    && !call.contains("add_label")
+                    && !call.contains("ac-hold"),
+                "script_missing={script_missing}: {call}"
+            );
+        }
+        // The fault is reported, naming the issue and the PR, and nothing
+        // reads as a hold.
+        let mut out = Vec::new();
+        let rec = rec_for(9, chrono::Duration::zero(), &[]);
+        assert!(!close_check(&f, &rec, "3\n", true, &mut out));
+        assert!(
+            out.iter().any(|(level, text)| level == "WARNING"
+                && text.contains("classifier could not run")
+                && text.contains("#3")
+                && text.contains("#9")),
+            "script_missing={script_missing}: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|(level, _)| level == "SUCCESS"),
+            "script_missing={script_missing}: {out:?}"
+        );
+        assert!(!store.load(9).unwrap().complete());
+        // The classifier working again lets the next tick finish the check —
+        // here with no AC checklist, so the issue simply stays closed.
+        f.classify_none.clear();
+        f.classify.insert("h1".into(), (10, String::new()));
+        run(&f, &store, true);
+        assert_eq!(f.state("3"), "closed");
+        assert!(f.labels("3").is_empty());
+        assert_eq!(f.comment_count("3"), 0);
+        assert!(store.load(9).unwrap().complete());
+    }
+}
+
+/// #17154: a hold without its reason on the issue is a silent `loom:operator`
+/// hold. When the notice cannot be posted the hold is skipped — no reopen, no
+/// label — and the close check stays unmarked, so the next pass retries once
+/// the comment can post.
+#[test]
+fn a_hold_notice_that_cannot_post_skips_the_hold_and_retries_later() {
     let (mut f, dir) = close_target_fixture();
     f.issues
         .borrow_mut()
         .insert("3".into(), FakeIssue::closed(&[]));
-    f.classify_none.push("h1".into());
+    f.classify
+        .insert("h1".into(), (12, "next run\tConfirm on the next real run".into()));
+    f.fail_helpers.push("forge_gh_comment_rl_safe");
     let store = RecordStore::for_root(dir.path());
     run(&f, &store, true);
-    // Held (reopened), not closed: "could not run" is not "criteria met".
+    // Nothing held: still closed, unlabeled, no notice, and no reopen or
+    // label was even attempted.
+    assert_eq!(f.state("3"), "closed");
+    assert!(f.labels("3").is_empty());
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 0);
+    assert_eq!(f.comment_count("3"), 0);
+    for call in f.calls() {
+        assert!(!call.contains("reopen") && !call.contains("add_label"), "{call}");
+    }
+    assert!(!store.load(9).unwrap().complete());
+    // The notice can post again: the next tick holds as on any pass.
+    f.fail_helpers.clear();
+    run(&f, &store, true);
     assert_eq!(f.state("3"), "open");
     assert!(f.labels("3").contains(&"loom:operator".to_string()));
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 1);
     assert!(f.issue("3").comments[0].starts_with("<!-- champion:ac-hold pr=9 sha=h1 -->"));
-    assert!(f.issue("3").comments[0].contains("could not complete"));
+    assert!(store.load(9).unwrap().complete());
 }
 
 #[test]
@@ -1165,6 +1257,73 @@ fn the_branch_derived_close_defers_on_an_unreadable_reopen_timeline() {
     f.reopened_at("42", BEFORE_MERGE);
     run(&f, &store, true);
     assert_eq!(f.state("42"), "closed");
+    assert!(store.load(9).unwrap().complete());
+}
+
+/// #17578: a branch close the captain's write budget deferred sent nothing,
+/// so the pass stays unmarked; the next tick closes the issue exactly once,
+/// with one comment.
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn a_deferred_branch_close_is_retried_and_closes_once() {
+    let mut f = FakeForge::default();
+    f.merged = vec![MergedPull {
+        body: String::new(),
+        ..merged_row()
+    }];
+    f.close_targets.borrow_mut().replace(String::new());
+    f.issues
+        .borrow_mut()
+        .insert("42".into(), FakeIssue::open(&["loom:building"]));
+    f.timeline_at("42", BEFORE_MERGE);
+    *f.defer_closes.borrow_mut() = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.state("42"), "open", "a deferred close sent nothing");
+    assert_eq!(f.comment_count("42"), 0);
+    let rec = store.load(9).unwrap();
+    assert!(!rec.complete());
+    assert!(
+        !rec.done.iter().any(|d| d == BRANCH_CLOSE),
+        "a deferral must not be recorded as done"
+    );
+    // Granted on the next tick: closed, once.
+    run(&f, &store, true);
+    assert_eq!(f.state("42"), "closed");
+    assert_eq!(f.comment_count("42"), 1);
+    assert!(store.load(9).unwrap().complete());
+    // A further tick has nothing left to do: still one close, one comment.
+    run(&f, &store, true);
+    assert_eq!(f.calls().iter().filter(|c| *c == "close 42").count(), 2);
+    assert_eq!(f.comment_count("42"), 1);
+}
+
+/// #17578: the same for the close check's linked-issue close (`Closes #N`).
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn a_deferred_linked_close_is_retried_and_closes_once() {
+    let mut f = FakeForge::default();
+    f.merged = vec![MergedPull {
+        body: "Closes #3\n".into(),
+        ..merged_row()
+    }];
+    f.close_targets.borrow_mut().replace("3\n".to_string());
+    f.issues
+        .borrow_mut()
+        .insert("3".into(), FakeIssue::open(&["loom:building"]));
+    f.timeline_at("3", BEFORE_MERGE);
+    *f.defer_closes.borrow_mut() = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.state("3"), "open", "a deferred close sent nothing");
+    assert_eq!(f.comment_count("3"), 0);
+    let rec = store.load(9).unwrap();
+    assert!(!rec.done.iter().any(|d| d == CLOSE_CHECK));
+    run(&f, &store, true);
+    assert_eq!(f.state("3"), "closed");
+    assert_eq!(f.comment_count("3"), 1);
     assert!(store.load(9).unwrap().complete());
 }
 
@@ -2206,7 +2365,10 @@ esac"#
         );
         assert_eq!(forge.read_issue("o/r", "5"), "");
         assert_eq!(forge.issue_kind("o/r", "5"), "");
-        assert!(forge.close_issue("o/r", "5", "closed by the merge"));
+        assert_eq!(
+            forge.close_issue("o/r", "5", "closed by the merge"),
+            bookkeeping::Close::Closed
+        );
     });
     let lines: Vec<String> = std::fs::read_to_string(&log)
         .unwrap()

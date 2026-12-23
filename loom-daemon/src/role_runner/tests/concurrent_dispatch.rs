@@ -600,7 +600,7 @@ fn row(number: u32, is_pr: bool, labels: &[&str]) -> crate::forge_listing::RestI
         author: None,
         author_association: None,
         is_pull_request: is_pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -1336,7 +1336,7 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
                 // and a stale claim. Only the full pass reads their verdict and
                 // label history to distinguish them from ordinary targeted work.
                 let mut approved = row(1, false, &["loom:curated"]);
-                approved.comments = 1;
+                approved.comments = Some(1);
                 let stale = row(2, false, &["loom:evaluating"]);
                 Ok([("loom:curated", approved), ("loom:evaluating", stale)]
                     .into_iter()
@@ -1839,4 +1839,72 @@ fn post_run_merge_probe_counts_unheld_prs_on_later_pages() {
             .total,
         1
     );
+}
+
+// -- #17552: an interval tick owes its usage before its root closes ------------
+
+/// The interval caller's cases, on the fixtures the idle caller's use
+/// (`role_runner/tests/usage_owed.rs`).
+mod usage_owed {
+    use super::*;
+    use crate::role_runner::tests::usage_owed as owed;
+    use crate::telemetry::trace::SpanName;
+
+    /// The reported loss, on the interval path: the dispatch task's
+    /// invocation (`run_gated`) returns with the run and the root closed, and
+    /// the daemon stops before the task's close-of-tick emit.
+    #[test]
+    #[serial]
+    fn an_interval_tick_stopped_before_its_close_pass_gets_one_run_interrupted_marker() {
+        owed::a_stop_before_the_close_pass_leaves_one_run_interrupted_marker(
+            "doctor",
+            |runner, root| {
+                run_gated(
+                    runner,
+                    Some(&queue_has_work()),
+                    root,
+                    "doctor",
+                    "/loom:doctor",
+                    Duration::from_secs(300),
+                    None,
+                )
+            },
+        );
+    }
+
+    /// The whole interval tick, through the dispatcher's own task: its
+    /// invocation owes the usage before the root closes, its close-of-tick
+    /// emit pays with the one usage span it measured, and the journal retires
+    /// with nothing for the next daemon to mark.
+    #[test]
+    #[serial]
+    #[serial(role_tick_ring)]
+    fn an_interval_tick_owes_its_usage_and_its_close_pass_pays() {
+        let rt = runtime();
+        let _enter = rt.enter();
+        let workspace = owed::TracedWorkspace::new();
+        let root = workspace.root();
+        let factory: RunnerFactory = Arc::new(|root| {
+            Box::new(owed::LaunchedRunner::new(&root, RoleTickOutcome::Success).with_transcript())
+        });
+        let mut d = dispatcher("doctor", factory, admit_only("doctor"));
+        let in_progress = new_in_progress_guard();
+
+        let report = d.dispatch_tick(vec![root.clone()], &in_progress);
+
+        assert_eq!(report.spawned.len(), 1, "the tick was admitted");
+        let (_, run) = join_one(&rt, &mut d).expect("the run's task did not panic");
+        assert_eq!(run.outcome, RoleTickOutcome::Success);
+        let journal = owed::only_journal(&root);
+        assert!(
+            owed::owed_before_root_closed(&journal, &owed::closed_root(&journal)),
+            "the interval tick owed its usage before its root closed"
+        );
+        let (attempt, exported) = owed::closed_then_backfilled(&root);
+        let usage = exported.named(&attempt, SpanName::RuntimeUsage);
+        assert_eq!(usage.len(), 1, "one usage span for the one model: {usage:?}");
+        assert_eq!(usage[0].attributes["loom.tokens.input"], "900");
+        assert_eq!(usage[0].attributes["loom.tokens.output"], "120");
+        assert!(exported.missing_reasons(&attempt).is_empty());
+    }
 }

@@ -16,12 +16,18 @@
 //!   `gh` front it is the agent's own command ([`set_front_command`]), not the
 //!   `gh api` the front sent for it.
 //!
+//! [`write_class`] (#17574) reads the same argv once more, with the site's
+//! declared intent, for `github.write_class`: `content_creating` (a comment,
+//! an issue, a PR or a review — what GitHub's secondary rate limit counts as
+//! content creation), `other_write` (any other write) or `read`.
+//!
 //! The vocabulary and the matching rules are gh-shim's (2AMLogic/2am
 //! `infra/ops/internal/ghquota/args.go`, runbook `github-quota.md`
 //! §"Route, resource and target"), so the two sources join on `route`. The
 //! content boundary is also gh-shim's: every span attribute is one of this
 //! file's constants. Raw endpoints and flag values stay inside the process.
 
+use super::AccessIntent;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -69,6 +75,190 @@ impl RouteFacts {
         }
         out
     }
+}
+
+/// What the call `args` (a `gh` argv without the program) does to GitHub's
+/// content (#17574), read from what is actually sent — never from the agent
+/// `gh` front's command, which a front's own `gh api` read only serves.
+///
+/// - [`WriteClass::ContentCreating`] when the argv creates content
+///   ([`creates_content`]), whatever was declared — it is what GitHub sees;
+///   or when a declared write to `/graphql` is booked under an inventoried
+///   creation (`forge_op`, [`CONTENT_FORGE_OPS`]): a mutation's route does
+///   not say what it creates, its site's inventory row does.
+/// - [`WriteClass::Read`] when the argv is a read shape the front already
+///   recognizes ([`crate::agent_gh::read_route::is_read`]), even under a
+///   blanket declared write (`loom-daemon forge pr view`).
+/// - Otherwise the declaration: [`WriteClass::OtherWrite`] on a write,
+///   [`WriteClass::Read`] on a read.
+///
+/// Telemetry only: nothing routes on this.
+#[must_use]
+pub fn write_class(args: &[String], intent: AccessIntent, forge_op: Option<&str>) -> WriteClass {
+    if creates_content(args) {
+        return WriteClass::ContentCreating;
+    }
+    match intent {
+        AccessIntent::Write
+            if forge_op.is_some_and(|op| CONTENT_FORGE_OPS.contains(&op))
+                && classify(args).route == ROUTE_GRAPHQL =>
+        {
+            WriteClass::ContentCreating
+        }
+        AccessIntent::Write if crate::agent_gh::read_route::is_read(args) => WriteClass::Read,
+        AccessIntent::Write => WriteClass::OtherWrite,
+        AccessIntent::Read => WriteClass::Read,
+    }
+}
+
+/// What a call does to GitHub's content: the closed `github.write_class`
+/// vocabulary (#17574).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteClass {
+    /// Creates content GitHub's secondary rate limit counts against a
+    /// writer: a comment, an issue, a PR or a review.
+    ContentCreating,
+    /// Any other write: a label change, an edit, a close, a merge.
+    OtherWrite,
+    /// A read.
+    Read,
+}
+
+impl WriteClass {
+    /// The `github.write_class` attribute value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentCreating => "content_creating",
+            Self::OtherWrite => "other_write",
+            Self::Read => "read",
+        }
+    }
+
+    /// Every value, for vocabulary tests and docs.
+    pub const ALL: [Self; 3] = [Self::ContentCreating, Self::OtherWrite, Self::Read];
+}
+
+/// The porcelain commands that create content, under every name gh accepts
+/// (gh 2.108's only aliases here are `issue new` and `pr new`). `pr revert`
+/// opens a revert PR. A verb is counted whole: `issue comment --edit-last`
+/// is a comment command.
+const CONTENT_COMMANDS: &[&str] = &[
+    "issue comment",
+    "issue create",
+    "issue new",
+    "pr comment",
+    "pr create",
+    "pr new",
+    "pr revert",
+    "pr review",
+];
+
+/// The commands that create content only when they leave a comment: gh's
+/// closing and reopening comment (`-c` / `--comment`). Without one they are
+/// a state change.
+const COMMENT_OPTION_COMMANDS: &[&str] = &["issue close", "issue reopen", "pr close", "pr reopen"];
+
+/// The comment option of [`COMMENT_OPTION_COMMANDS`]. Its presence is read,
+/// never its value.
+const COMMENT_OPTION_FLAGS: &[&str] = &["-c", "--comment"];
+
+/// The `gh api` endpoints whose `POST` creates the same content: an issue, a
+/// PR, an issue or PR comment, a review, an inline review comment, or a reply
+/// to one. (`/pulls/{n}/reviews/{id}/comments` only lists a review's
+/// comments: GitHub has no `POST` there.)
+const CONTENT_ROUTES: &[&str] = &[
+    "/repos/{owner}/{repo}/issues",
+    "/repos/{owner}/{repo}/pulls",
+    "/repos/{owner}/{repo}/issues/{n}/comments",
+    "/repos/{owner}/{repo}/pulls/{n}/reviews",
+    "/repos/{owner}/{repo}/pulls/{n}/comments",
+    "/repos/{owner}/{repo}/pulls/{n}/comments/{id}/replies",
+];
+
+/// The inventoried forge operations (`defaults/forge/operations/*.toml`) that
+/// create content: a `/graphql` write booked under one is counted as one.
+const CONTENT_FORGE_OPS: &[&str] = &["comment.create", "issue.create", "pr.create"];
+
+/// Whether the argv creates content: a porcelain command that does, a close
+/// or reopen that leaves a comment, or — for `gh api` alone, by gh's own
+/// method rule — a `POST` to an endpoint that does. A GraphQL mutation does
+/// not qualify on its argv: `/graphql` does not say what it creates.
+pub(crate) fn creates_content(args: &[String]) -> bool {
+    let (pos, flags) = split(args);
+    let command = command_of(&pos);
+    if CONTENT_COMMANDS.contains(&command) {
+        return true;
+    }
+    if COMMENT_OPTION_COMMANDS.contains(&command) {
+        return flags
+            .iter()
+            .any(|f| COMMENT_OPTION_FLAGS.contains(&f.name.as_ref()));
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("POST") && CONTENT_ROUTES.contains(&facts.route)
+}
+
+/// The content a write's permit is asked for (#17578), as the budget's wire
+/// token (`write_budget::Class::as_str`): the class of a content-creating
+/// argv ([`write_class`]) — `proposal` for an issue creation, `verdict` for
+/// everything else — and of a PR merge, which GitHub does not count as
+/// content creation but which Loom charges like one (#17602 keeps it so):
+/// the merge is a write by the same blocked identity, so it must pass the
+/// hold and answer its grant, and charging it the verdict's permit keeps one
+/// bucket and one ask on every path (the sanctioned orchestrator asks the
+/// same class before its first forge write, `merge_pr/merge_exec.rs`). A
+/// comment the merge flow leaves asks for its own permit, like any other.
+/// `None` for a read, a label or body edit, a close, and a GraphQL mutation
+/// no inventoried creation names.
+#[must_use]
+pub fn permit_class(
+    args: &[String],
+    intent: AccessIntent,
+    forge_op: Option<&str>,
+) -> Option<&'static str> {
+    match write_class(args, intent, forge_op) {
+        WriteClass::ContentCreating
+            if writes_an_issue(args) || forge_op == Some("issue.create") =>
+        {
+            Some("proposal")
+        }
+        WriteClass::ContentCreating => Some("verdict"),
+        WriteClass::OtherWrite if merges_a_pr(args) => Some("verdict"),
+        WriteClass::OtherWrite | WriteClass::Read => None,
+    }
+}
+
+/// The porcelain commands that create an issue.
+const ISSUE_COMMANDS: &[&str] = &["issue create", "issue new"];
+
+/// The one `gh api` route whose `POST` creates an issue.
+const ISSUE_ROUTE: &str = "/repos/{owner}/{repo}/issues";
+
+/// The `gh api` route that merges a PR (`PUT`).
+const MERGE_ROUTE: &str = "/repos/{owner}/{repo}/pulls/{n}/merge";
+
+/// Whether `args` creates an issue: the Architect, Hermit and Guide
+/// proposals, filed as issues (the budget's `proposal` class).
+#[must_use]
+pub fn writes_an_issue(args: &[String]) -> bool {
+    let (pos, _) = split(args);
+    if ISSUE_COMMANDS.contains(&command_of(&pos)) {
+        return true;
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("POST") && facts.route == ISSUE_ROUTE
+}
+
+/// Whether `args` merges a pull request: `gh pr merge`, or its `PUT`.
+#[must_use]
+pub fn merges_a_pr(args: &[String]) -> bool {
+    let (pos, _) = split(args);
+    if command_of(&pos) == "pr merge" {
+        return true;
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("PUT") && facts.route == MERGE_ROUTE
 }
 
 pub(super) struct Flag<'a> {

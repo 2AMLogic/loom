@@ -18,7 +18,7 @@ mod env_test_support;
 #[path = "test_log_capture.rs"]
 mod test_log_capture;
 
-/// Process entry point.
+/// The daemon's async body, entered from `main` once glibc's arenas are pinned.
 ///
 /// The real body lives in [`run_daemon`]; this wrapper exists so a startup
 /// failure **terminates the process itself** instead of returning `Err` out of
@@ -44,8 +44,21 @@ mod test_log_capture;
 /// destructors); the log file needs no such care because `env_logger` flushes
 /// each record as it writes it — the same assumption every other
 /// `std::process::exit` path in this daemon already makes.
+///
+/// `loom-daemon guard …` (epic #17177, ADR 0028) is dispatched first, before
+/// the tokio runtime and the jemalloc reader exist: it runs on every Bash
+/// call an agent makes, so its budget is process start alone.
+///
+/// glibc's arenas are then bounded for the C libraries' allocations before any
+/// thread exists (#16591).
+fn main() {
+    loom_daemon::guard_shadow::dispatch_if_guard();
+    loom_daemon::allocator::glibc::pin_c_library_arenas();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     loom_daemon::allocator::jemalloc::install_global_reader();
     if let Err(err) = daemon_service::run_daemon().await {
         eprintln!("Error: {err:?}");

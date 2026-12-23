@@ -163,7 +163,6 @@ pub mod capacity;
 /// The `loom:cargo-target-dir` guard: deny a cargo build into an unowned target dir (#11582).
 pub mod cargo_target_guard;
 pub mod champion_hold;
-pub mod ci_telemetry;
 /// Claim liveness from the label registry's `stale_after_minutes` (#11898).
 pub mod claim_liveness;
 pub mod claim_reconciliation;
@@ -215,6 +214,7 @@ pub mod fetch_headroom;
 pub mod filing_lock;
 pub mod fleet;
 pub mod fleet_alert;
+pub mod fleet_burst;
 pub mod fleet_captain;
 pub mod fleet_curation_broker;
 pub mod fleet_dispatch;
@@ -239,6 +239,7 @@ pub mod forge_disable_auto_merge;
 pub(crate) mod forge_etag_store;
 pub mod forge_gateway;
 pub(crate) mod forge_gitea_view;
+pub mod forge_grant_widening;
 pub mod forge_identity;
 pub mod forge_inventory;
 pub mod forge_listing;
@@ -257,11 +258,13 @@ pub mod forge_read_pool;
 pub(crate) mod forge_repo_facts;
 pub mod forge_rerun;
 pub mod forge_retry;
+pub mod forge_revert_safety;
 pub mod forge_slug;
 pub mod forge_suspect_critical_diff;
 pub mod forge_tree_unchanged;
 pub mod forge_version_only_diff;
 pub mod forge_wait_checks;
+pub mod forge_write_worker;
 pub mod fs_util;
 /// Generated content a quarantine must never stash: name-based artifacts and
 /// content-verified cargo build trees (#5690, #11075).
@@ -273,6 +276,11 @@ pub mod git_tmp_reclaim;
 pub mod git_utils;
 mod gitea_builder;
 pub(crate) mod gitea_read;
+/// `loom-daemon guard bash`: the Rust destructive-command guard, run in shadow
+/// beside the bash guard (epic #17177, ADR 0028).
+pub mod guard_shadow;
+/// `guard.verdict` spans for the generic destructive-command guard (epic #17177).
+pub mod guard_verdict;
 pub mod guard_wiring;
 pub mod guards_status;
 pub mod hard_exclusion;
@@ -347,6 +355,7 @@ pub mod observability;
 /// `VACUUM INTO` an archive, verify it, and replace the live file only in a
 /// moment no process holds it. Rides the scheduled `worktree_reaper` tick.
 pub mod opencode_db_rotation;
+pub mod opencode_finish;
 pub mod opencode_usage;
 pub mod operator_decision;
 pub mod operator_stop;
@@ -429,6 +438,7 @@ pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
 pub mod script_helpers;
+pub mod script_invocation;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;
 pub mod self_spawn_log;
@@ -835,7 +845,9 @@ mod tests {
     }
 }
 
+pub mod expand_prompt_cli;
 pub mod native_readiness;
 pub mod native_state_reclaim;
 pub mod native_tools;
+pub mod report_friction;
 pub mod session_exec;

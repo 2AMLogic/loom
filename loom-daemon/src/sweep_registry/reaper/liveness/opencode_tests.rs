@@ -55,7 +55,12 @@ fn assert_close(span: &serde_json::Value, result: &str, class: Option<&str>) {
     assert_eq!(attr("loom.result"), Some(result));
     assert_eq!(attr("loom.timing_source"), Some("child_exit_observed"));
     assert_eq!(span["status"]["code"], if result == "success" { 1 } else { 2 });
-    assert!(span["status"]["message"].as_str().unwrap_or("").is_empty());
+    let msg = span["status"]["message"].as_str().unwrap_or("");
+    if result == "success" {
+        assert!(msg.is_empty(), "success span must have empty message: {msg}");
+    } else {
+        assert_eq!(msg, format!("runtime run ended with {result} ({})", class.unwrap_or("")));
+    }
     assert!(!span.to_string().contains("PRIVATE_DIAGNOSTIC"));
 }
 
@@ -216,4 +221,72 @@ fn opencode_role_ceiling_closes_the_owned_runtime() {
         "timeout",
         Some("timeout-ceiling"),
     );
+}
+
+/// #17686: a Claude or Codex step reaped through the same close names its
+/// class from its own dispatch section and exit code, and quotes neither.
+#[test]
+#[serial_test::serial]
+fn claude_and_codex_step_runs_close_with_their_exit_class() {
+    let dir = root();
+    let root = dir.path();
+    let (mut registry, _) = crate::sweep_registry::test_support::fixture_registry(root);
+    let terminal = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=acct-1 \
+                    category=TOKEN_EXPIRED exit_code=1 model=gpt-5";
+    let started = "# LOOM_CLI_START runtime=x\nPRIVATE_DIAGNOSTIC";
+    for (id, runtime, body, class) in [
+        ("bare", "claude", Some(started.to_owned()), "exit-1"),
+        (
+            "transient",
+            "claude",
+            Some(format!("{started}\nExecution error")),
+            "execution-error",
+        ),
+        ("adapter", "codex", Some(format!("{started}\n{terminal}")), "credential-expired"),
+        (
+            "early",
+            "codex",
+            Some("PRIVATE_DIAGNOSTIC".to_owned()),
+            "preflight-no-cli-start",
+        ),
+        // No section to read: the exit code still says something.
+        ("silent", "claude", None, "exit-1"),
+    ] {
+        let sweep = lifecycle::begin(root, id, SpanName::Sweep, Default::default()).unwrap();
+        let run = sweep
+            .child(
+                SpanName::RuntimeRun,
+                lifecycle::attributes(&[("loom.runtime", runtime), ("loom.role", "judge")]),
+            )
+            .unwrap();
+        let child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+        let pid = child.id();
+        lifecycle::child_spawned(root, id, pid);
+        Journal::for_context(&TraceStore::new(root).path(root, id))
+            .set_owner(run.context(), pid)
+            .unwrap();
+        let log = root.join(format!("{id}.log"));
+        if let Some(body) = body {
+            // The next dispatch's own death is not this one's.
+            std::fs::write(
+                &log,
+                format!(
+                    "==== loom-daemon dispatch: t sweep_id={id} item=1 step=judge ====\n{body}\n\
+                     ==== loom-daemon dispatch: t sweep_id=later item=1 step=judge ====\n\
+                     # AUTH_PREFLIGHT_FAILED\n"
+                ),
+            )
+            .unwrap();
+        }
+        let mut info = SweepInfo::test_fixture(id, SweepKind::Issue(17686), pid, log);
+        info.runtime = runtime.into();
+        registry.entries.insert(id.into(), info);
+        registry.children.insert(id.into(), child);
+        let ended = std::time::Instant::now();
+        while !registry.poll_liveness(id, pid).0 {
+            assert!(ended.elapsed().as_secs() < 30, "{id}: the child never exited");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_close(&exported(root, id, run.context()), "failure", Some(class));
+    }
 }

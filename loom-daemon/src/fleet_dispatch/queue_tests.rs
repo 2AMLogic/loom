@@ -31,7 +31,7 @@ fn row(number: u32, labels: &[&str], updated_at: &str) -> RestIssue {
         author: None,
         author_association: None,
         is_pull_request: false,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -72,6 +72,100 @@ fn classifies_per_repo_from_the_worklist() {
     assert_eq!(steps(&q, REPO), vec![(1, StepRole::Builder), (2, StepRole::Curator)]);
     assert_eq!(steps(&q, OTHER), vec![(9, StepRole::ChampionPromote)]);
     assert_eq!(q.len(), 3);
+}
+
+#[test]
+fn stacked_conflicts_are_offered_until_the_original_is_parked() {
+    let repair = ["loom:changes-requested", "loom:merge-conflict"];
+    let rows: Vec<_> = [
+        (1, repair.as_slice()),
+        (2, &["loom:blocked"]),
+        (3, &["loom:pr"]),
+    ]
+    .into_iter()
+    .map(|(number, labels)| RestIssue {
+        is_pull_request: true,
+        ..row(number, labels, T1)
+    })
+    .collect();
+    let pulls = rows
+        .iter()
+        .map(|r| RestPull {
+            number: r.number,
+            state: "open".into(),
+            labels: r.labels.clone(),
+            base_ref: Some("feature/issue-42".into()),
+            head_ref: Some(format!("feature/issue-{}", r.number + 100)),
+            head_repo: Some(REPO.into()),
+            ..RestPull::default()
+        })
+        .collect();
+    let snapshot = RepoSnapshot {
+        pulls: Some(pulls),
+        ..snapshot(REPO, rows)
+    };
+    let entries = classify_repo(&snapshot, &TrustPolicy::default());
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].item, entries[0].step), (1, StepRole::Doctor));
+}
+
+/// The captain's half of the #17660 table, from listing rows: the unlabeled,
+/// fleet-authored hold digest is not queued, and the three other unlabeled
+/// rows (an ordinary issue, an untrusted author's copy of the title, another
+/// of the marker) are each queued for Curator.
+#[test]
+fn the_trusted_hold_digest_is_never_queued_for_curator() {
+    use crate::stale_blocked::digest::fixtures;
+    let mut q = Queue::new(Duration::from_secs(600));
+    q.set_trust(fixtures::policy());
+    q.refresh_all(mono(0), &[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO), fixtures::CURATOR_OWNED.map(|n| (n, StepRole::Curator)));
+}
+
+/// Both dispatch consumers answer the table alike: what the worker's gather
+/// and classifier step is exactly what the captain queues, so the captain
+/// never offers a Curator step the worker would refuse.
+#[test]
+fn the_captain_and_the_worker_agree_on_the_hold_digest() {
+    use crate::stale_blocked::digest::{fixtures, trusted_digests};
+    let (rows, policy) = (fixtures::rows(), fixtures::policy());
+    let inputs = gather::build_inputs(
+        &rows,
+        Vec::new(),
+        &gather::IssueFacts {
+            digests: trusted_digests(&rows, &policy),
+            ..gather::IssueFacts::default()
+        },
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    let worker: Vec<(u32, StepRole)> = step_item::classify(&inputs)
+        .into_iter()
+        .filter_map(|item| Some((item.target()?, item.step()?.into())))
+        .collect();
+    let captain: Vec<(u32, StepRole)> = classify_repo(&snapshot(REPO, rows), &policy)
+        .into_iter()
+        .map(|e| (e.item, e.step))
+        .collect();
+    assert_eq!(captain, worker);
+    assert!(captain.iter().all(|(item, _)| *item != fixtures::DIGEST));
+    assert_eq!(captain.len(), fixtures::CURATOR_OWNED.len());
+}
+
+/// The queue classifies under the rules it was last handed. Before any
+/// arrive it believes repo insiders only, so a fleet App's digest is queued
+/// as it was before #17660 rather than dropped on a guess; the next refresh
+/// after the rules arrive takes it out.
+#[test]
+fn the_queue_classifies_under_the_trust_it_was_handed() {
+    use crate::stale_blocked::digest::fixtures;
+    let mut q = Queue::new(Duration::from_secs(600));
+    q.refresh_all(mono(0), &[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO).first(), Some(&(fixtures::DIGEST, StepRole::Curator)));
+    q.set_trust(fixtures::policy());
+    assert_eq!(q.len(), 4, "held entries wait for their repo's next read");
+    q.refresh_repos(&[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO), fixtures::CURATOR_OWNED.map(|n| (n, StepRole::Curator)));
 }
 
 #[test]

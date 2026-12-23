@@ -254,6 +254,58 @@ fn sweep_identity_precedence() {
     // A live pid gives the stable attended id `lease ensure` uses.
     let me = std::process::id();
     assert!(resolve_sweep(None, Some(me), env(&[])).starts_with(&format!("sweep-insession-s{me}-")));
+
+    // Distinct Antigravity conversations sharing one watch_pid get distinct sweep IDs,
+    // while explicit overrides still outrank the conversation discriminator.
+    let conv_a = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+        ]),
+    );
+    let conv_b = resolve_sweep(
+        None,
+        Some(me),
+        env(&[
+            ("ANTIGRAVITY_AGENT", "1"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "99999999-2222-3333-4444-555555555555"),
+        ]),
+    );
+    assert!(conv_a.starts_with(&format!("sweep-insession-s{me}-")), "{conv_a}");
+    assert!(conv_b.starts_with(&format!("sweep-insession-s{me}-")), "{conv_b}");
+    assert_ne!(conv_a, conv_b);
+    assert_eq!(
+        resolve_sweep(
+            Some("explicit"),
+            Some(me),
+            env(&[("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555")]),
+        ),
+        "explicit"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_SWEEP_RUN_ID", "r"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "r"
+    );
+    assert_eq!(
+        resolve_sweep(
+            None,
+            Some(me),
+            env(&[
+                ("LOOM_TERMINAL_ID", "daemon-d"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "11111111-2222-3333-4444-555555555555"),
+            ]),
+        ),
+        "d"
+    );
 }
 
 #[test]
@@ -567,8 +619,8 @@ const AUTHOR: &str =
     r#""user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"author_association":"NONE""#;
 
 /// A fake `gh` keeping the PR's comments in `<dir>/rows` (NDJSON). A POST
-/// appends a row holding the body's marker line, and a PATCH replaces that
-/// comment's row (marker line, `updated_at` now); rows in `<dir>/late` join
+/// appends the full comment, and a PATCH replaces that comment's body and
+/// update time; rows in `<dir>/late` join
 /// the list after the first comments read (a peer racing the pre-check).
 /// `<dir>/pull` answers the PR read (already in its `--jq` shape) and
 /// `<dir>/checks` the head's check runs; without them both are unreadable.
@@ -578,13 +630,19 @@ const AUTHOR: &str =
 /// and `<dir>/fail_patch_404` fail it as those statuses (#16621). `<dir>/labels` logs every label
 /// write (the per-head bound's `loom:operator`, #15967); `<dir>/fail_label`
 /// fails each as a 403 and `<dir>/fail_label_404` as a 404 (already absent).
+/// `<dir>/post_id` answers a POST, exit 0, with that file's text in place of
+/// the id (empty: a forge that took the comment and named no number, #17280).
 /// `<dir>/bodies` holds the full body of every POST. `<dir>/reruns` logs each
 /// workflow rerun request (#17037; `<dir>/fail_rerun` fails it with that
 /// file's text as stderr), `<dir>/status` answers the legacy commit-status
 /// read, `<dir>/pullbody` the PR description read and `<dir>/pr_bodies` each
 /// PR description write (`<dir>/fail_pr_patch` fails it as a 403).
 /// Every call runs under a lock, so claimants on several threads see one
-/// consistent comment list, as they would on the forge.
+/// consistent comment list, as they would on the forge. A POST takes its
+/// comment id from `<dir>/next` and advances that counter by rename, so the
+/// file is never seen half-written; a counter it cannot read a number from
+/// fails the POST (exit 1, nothing recorded) rather than answering an empty
+/// id, which `claim` rightly reads as an unverified write (#17280).
 fn fake_gh(dir: &Path) -> PathBuf {
     let d = dir.display();
     let script = format!(
@@ -593,11 +651,27 @@ D="{d}"
 [ -f "$D/fail" ] && {{ echo 'HTTP 502' >&2; exit 1; }}
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
 trap 'rmdir "$D/lock"' EXIT
+# Keep the complete body. Lease markers open their comment, while a hold's
+# marker is on a later line, and verdict confirmation edits the existing id.
+comment_row() {{
+    jq -cn --argjson id "$1" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg body "$2" \
+        '{{id:$id,updated_at:$at,body:$body,{AUTHOR}}}'
+}}
 case " $* " in
   *"/issues/"*"/labels"*)
     echo "$*" >> "$D/labels"
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
     [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
+    if [ -f "$D/pull" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          "labels[]="*) label="${{arg#*=}}"; update='.labels |= (. + [$label] | unique)' ;;
+          */labels/*) label="${{arg##*/}}"; label="${{label//%3A/:}}"; update='.labels -= [$label]' ;;
+          *) continue ;;
+        esac
+        jq -c --arg label "$label" "$update" "$D/pull" > "$D/pull.tmp" && mv "$D/pull.tmp" "$D/pull" || exit 1
+      done
+    fi
     exit 0 ;;
   *" POST "*"/actions/runs/"*)
     echo "$*" >> "$D/reruns"
@@ -612,21 +686,28 @@ case " $* " in
       echo 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' >&2
       exit 1
     }}
+    [ -f "$D/fail_post_content_block" ] && {{
+      echo 'gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please wait a few minutes before you try again. (HTTP 403)' >&2
+      exit 1
+    }}
     [ -f "$D/fail_post_auth" ] && {{ echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }}
     prev=""; body=""
     for a in "$@"; do [ "$prev" = "-f" ] && body="${{a#body=}}"; prev="$a"; done
     first="${{body%%$'\n'*}}"
-    id=$(cat "$D/next"); echo $((id + 1)) > "$D/next"
-    printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows"
+    id=$(cat "$D/next")
+    case $id in ''|*[!0-9]*) echo "fake gh: comment id counter unreadable (${{id:-empty}}); comment not posted" >&2; exit 1 ;; esac
+    echo $((id + 1)) > "$D/next.tmp" && mv -f "$D/next.tmp" "$D/next"
+    comment_row "$id" "$body" >> "$D/rows" || exit 1
     echo "$first" >> "$D/posted"
     printf '%s\n--\n' "$body" >> "$D/bodies"
+    [ -f "$D/post_id" ] && {{ cat "$D/post_id"; echo; exit 0; }}
     echo "$id" ;;
   *" DELETE "*)
     echo "$*" >> "$D/deleted"
     [ -f "$D/fail_delete" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     cid=""
     for a in "$@"; do case "$a" in */issues/comments/*) cid="${{a##*/}}" ;; esac; done
-    grep -v "^{{\"id\":$cid," "$D/rows" > "$D/rows.tmp" || true
+    jq -c --argjson cid "$cid" 'select(.id != $cid)' "$D/rows" > "$D/rows.tmp" || exit 1
     mv "$D/rows.tmp" "$D/rows" ;;
   *" PATCH "*"/pulls/"*)
     prev=""; body=""
@@ -646,15 +727,22 @@ case " $* " in
       prev="$a"
     done
     first="${{body%%$'\n'*}}"
-    grep -v "^{{\"id\":$cid," "$D/rows" > "$D/rows.tmp" || true
-    printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$cid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows.tmp"
+    jq -c --argjson cid "$cid" 'select(.id != $cid)' "$D/rows" > "$D/rows.tmp" || exit 1
+    comment_row "$cid" "$body" >> "$D/rows.tmp" || exit 1
     mv "$D/rows.tmp" "$D/rows" ;;
+  *"/issues/comments/"*)
+    for a in "$@"; do case "$a" in */issues/comments/*) cid="${{a##*/}}" ;; esac; done
+    cat "$D/comment-$cid" ;;
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
   *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
   *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
   *"/pulls/"*)
     case " $* " in
       *" --jq .body ") [ -f "$D/pullbody" ] || exit 1; cat "$D/pullbody" ;;
+      *" --jq .comments ")
+        if [ -f "$D/count_rows" ]; then wc -l < "$D/rows"
+        elif [ -f "$D/pullcomments" ]; then cat "$D/pullcomments"
+        else exit 1; fi ;;
       *) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
     esac ;;
   *"/status"*) [ -f "$D/status" ] || exit 1; cat "$D/status" ;;
@@ -666,6 +754,11 @@ case " $* " in
     fi
     if [ "$n" -ge 1 ] && [ -f "$D/late" ]; then cat "$D/late" >> "$D/rows"; rm "$D/late"; fi
     cat "$D/rows" ;;
+  *"/issues/"*)
+    case " $* " in
+      *" --jq .comments ") [ -f "$D/issuecomments" ] || exit 1; cat "$D/issuecomments" ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 "#
@@ -793,6 +886,7 @@ fn a_ratelimited_post_is_a_writer_refusal_and_writes_nothing() {
     let limited = match err {
         PostFailure::WriterLimited(l) => l,
         PostFailure::Other(why) => panic!("not classified: {why}"),
+        PostFailure::ContentBlocked(_) => panic!("a primary limit is not a content block"),
     };
     assert_eq!(limited.stage, crate::writer_limit::WriterStage::LeasePost);
     assert_eq!(limited.status, Some(403));
@@ -816,11 +910,108 @@ fn a_secondary_or_auth_post_refusal_keeps_its_own_diagnostic() {
         match c.gh.post_detail(77, "x") {
             Err(PostFailure::Other(why)) => {
                 assert!(!why.contains("writer rate-limited"), "{fixture}: {why}");
+                assert!(!why.contains("content creation blocked"), "{fixture}: {why}");
                 assert!(!why.is_empty(), "{fixture} names its cause");
             }
             Err(PostFailure::WriterLimited(_)) => panic!("{fixture} must not classify"),
+            Err(PostFailure::ContentBlocked(_)) => {
+                panic!("{fixture} is not a content-creation block")
+            }
             Ok(_) => panic!("{fixture} must fail"),
         }
+    }
+}
+
+/// #17575: GitHub's content-creation block on the lease POST is its own
+/// typed handoff on stdout (so the daemon's preclaim tells the captain, and
+/// a vendor stderr line alone never does), with the public exit contract
+/// unchanged: unverified, nothing written.
+#[test]
+fn a_content_creation_block_hands_over_on_stdout_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail_post_content_block"), "").unwrap();
+    let c = ctx(dir.path(), who(Role::Judge, "s"));
+    assert_eq!(c.claim(), EXIT_UNVERIFIED, "the exit contract is unchanged");
+    assert!(posted(dir.path()).is_empty(), "no claim taken");
+    let block = match c.gh.post_detail(77, "x") {
+        Err(PostFailure::ContentBlocked(b)) => b,
+        Err(other) => panic!("not the content block: {other:?}"),
+        Ok(_) => panic!("the POST must fail"),
+    };
+    assert_eq!(block.stage, crate::writer_limit::WriterStage::LeasePost);
+    let line = block.stderr_line();
+    assert!(line.starts_with("content creation blocked: stage=comment_post"), "{line}");
+    assert!(line.ends_with("— no claim taken; stand down"), "{line}");
+    let handoff = block.handoff_line();
+    assert!(handoff.starts_with("loom-claim-content-blocked "), "{handoff}");
+    assert_eq!(crate::writer_limit::parse_content_block_handoff(&handoff), Some(block));
+}
+
+// ---- a POST that names no id (#17280) --------------------------------------
+
+/// A POST the forge accepted whose answer names no numeric id is no claim:
+/// the cause is kept, `claim` exits unverified, and nothing follows the one
+/// write it attempted — the answer CI's race test saw (exit 0, nothing where
+/// `--jq .id` prints), which must keep reading as a stand-down.
+#[test]
+fn a_post_that_names_no_id_takes_no_claim_and_fails_closed() {
+    for (answer, why) in [
+        ("", "the comment id was not a number ()"),
+        ("not-an-id", "the comment id was not a number (not-an-id)"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fs::write(dir.path().join("post_id"), answer).unwrap();
+        let me = who(Role::Judge, "s");
+        let c = ctx(dir.path(), me.clone());
+        assert_eq!(c.claim(), EXIT_UNVERIFIED, "{answer:?}: no claim taken");
+        assert_eq!(
+            posted(dir.path()),
+            vec![me.lease_marker()],
+            "{answer:?}: no yield, no second post"
+        );
+        assert!(!dir.path().join("labels").exists(), "{answer:?}: no label write");
+        assert_eq!(
+            c.gh.post_detail(77, "x"),
+            Err(PostFailure::Other(why.to_string())),
+            "{answer:?}: the cause is kept"
+        );
+    }
+}
+
+/// The fake never gives that answer itself: an id counter it cannot read
+/// fails the POST, names the counter, and records no comment, so a fault in
+/// the fixture reads as that fault — not as a forge that took a comment and
+/// named no number, which turned a race loser into `EXIT_UNVERIFIED`.
+#[test]
+fn an_unreadable_id_counter_fails_the_post_instead_of_answering_no_id() {
+    for (state, counter, shown) in [
+        ("an empty counter", Some(""), "empty"),
+        ("a non-numeric counter", Some("five hundred"), "five hundred"),
+        ("a missing counter", None, "empty"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        match counter {
+            Some(text) => fs::write(dir.path().join("next"), text).unwrap(),
+            None => fs::remove_file(dir.path().join("next")).unwrap(),
+        }
+        let c = ctx(dir.path(), who(Role::Judge, "s"));
+        assert_eq!(
+            c.gh.post_detail(77, "x"),
+            Err(PostFailure::Other(format!(
+                "fake gh: comment id counter unreadable ({shown}); comment not posted"
+            ))),
+            "{state}: the POST fails and names its cause"
+        );
+        assert!(posted(dir.path()).is_empty(), "{state}: no comment recorded");
+        assert_eq!(fs::read_to_string(dir.path().join("rows")).unwrap(), "", "{state}: no row");
+        assert_eq!(
+            ctx(dir.path(), who(Role::Judge, "s")).claim(),
+            EXIT_UNVERIFIED,
+            "{state}: no claim taken"
+        );
     }
 }
 
@@ -1337,6 +1528,7 @@ fn adjacent_workspaces_with_the_same_step_id_drain_only_their_own_journal() {
         sweep_id: sweep.to_string(),
         step: StepRole::ChampionMerge,
         item: 77,
+        end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
         log_text: None,
         hold_auth_before: None,
     });
@@ -1551,7 +1743,11 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
     for host in ["host-b", "host-c"] {
         assert_eq!(ctx(dir.path(), on(host, "run-2")).claim(), backstop::EXIT_BACKSTOP);
     }
-    assert_eq!(posted(dir.path()), vec![dead.lease_marker()], "no peer wrote a lease");
+    assert_eq!(
+        posted(dir.path()),
+        vec![dead.lease_marker_at(Some(HEAD))],
+        "no peer wrote a lease"
+    );
     // A Doctor's claim is untouched by the Judge backstop.
     let doctor = Identity {
         role: Role::Doctor,
@@ -1664,6 +1860,13 @@ fn a_timed_out_judge_run_counts_toward_the_three_per_day_cap() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     waiting_pr(dir.path());
+    // Exercise the windowed daily cap before the separate operator hold trips.
+    fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"hyperparameters":{"rework":{"noChangePassesPerHead":4}}}"#,
+    )
+    .unwrap();
     // Two earlier passes at this head ended without a verdict, 23 h and 6 h
     // ago: the 4 h cool-off after the second is over, so a third Judge runs.
     let fields = format!(" head={HEAD} verdict=none labels=review-requested");
@@ -1720,11 +1923,16 @@ fn two_hosts_reclaiming_one_stale_judge_claim_produce_one_winner() {
             .map(|(w, _)| w)
             .collect();
         assert_eq!(winners.len(), 1, "{results:?}");
+        // The fixture state rides along: a stand-down that is neither code
+        // says whether the fake allocated, recorded or printed the id (#17280).
         assert!(
             results
                 .iter()
                 .all(|(_, c)| *c == EXIT_HELD || *c == EXIT_PEER),
-            "{results:?}"
+            "{results:?}; rows: {:?}; posted: {:?}; next: {:?}",
+            fs::read_to_string(dir.path().join("rows")).unwrap_or_default(),
+            posted(dir.path()),
+            fs::read_to_string(dir.path().join("next")).unwrap_or_default()
         );
         // The fences agree: only the winner may write a verdict.
         for (me, _) in &results {
@@ -1834,7 +2042,11 @@ fn a_rate_limited_renewal_is_retried_without_moving_the_clock_until_the_margin()
 #[test]
 fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
     const GATE: &str = "[[ $? =~ ^[02]$ ]]";
-    let prompts: [(&str, &str, usize); 4] = [
+    // #13957 split judge.md into an always-read core plus on-demand
+    // sub-skills, so its seven gates are counted where each now lives. The
+    // total is unchanged: 2 (core) + 2 (claims) + 2 (merge conflicts) + 1
+    // (trivial fixes).
+    let prompts: [(&str, &str, usize); 10] = [
         (
             "doctor.md",
             include_str!("../../../../defaults/.claude/commands/loom/doctor.md"),
@@ -1844,7 +2056,22 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "judge.md",
             include_str!("../../../../defaults/.claude/commands/loom/judge.md"),
-            7, // the BEHIND push and its fence are gone (#12063 D6)
+            2,
+        ),
+        (
+            "judge-claims.md",
+            include_str!("../../../../defaults/.claude/commands/loom/judge-claims.md"),
+            2,
+        ),
+        (
+            "judge-merge-conflicts.md",
+            include_str!("../../../../defaults/.claude/commands/loom/judge-merge-conflicts.md"),
+            2, // the BEHIND push and its fence are gone (#12063 D6)
+        ),
+        (
+            "judge-trivial-fixes.md",
+            include_str!("../../../../defaults/.claude/commands/loom/judge-trivial-fixes.md"),
+            1,
         ),
         (
             "loom-doctor/SKILL.md",
@@ -1855,7 +2082,22 @@ fn prompt_lease_gates_proceed_only_on_exit_0_or_2() {
         (
             "loom-judge/SKILL.md",
             include_str!("../../../../defaults/.agents/skills/loom-judge/SKILL.md"),
-            7, // the BEHIND push and its fence are gone (#12063 D6)
+            2,
+        ),
+        (
+            "loom-judge/references/judge-claims.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-claims.md"),
+            2,
+        ),
+        (
+            "loom-judge/references/judge-merge-conflicts.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-merge-conflicts.md"),
+            2, // the BEHIND push and its fence are gone (#12063 D6)
+        ),
+        (
+            "loom-judge/references/judge-trivial-fixes.md",
+            include_str!("../../../../defaults/.agents/skills/loom-judge/references/judge-trivial-fixes.md"),
+            1,
         ),
     ];
     for (name, text, gates) in prompts {
@@ -2489,6 +2731,11 @@ mod no_change_hold;
 
 #[path = "cancelled_ci_tests.rs"]
 mod cancelled_ci;
+
+// ---- the protected second review's record (#17488) ----------------------
+
+#[path = "second_review_tests.rs"]
+mod second_review;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.
@@ -2589,9 +2836,31 @@ fn prune_keeps_live_leases_peers_and_the_newest_dead() {
     rows.push(lease(8, 1, &who(Role::Judge, "live")));
     rows.push(released(9, 5, &peer));
     rows.push(lease(10, 90, &peer));
-    let ids = prune_candidates(&rows, &me.host, now(), ttl(), 3);
+    let ids = prune_candidates(&rows, &me, now(), ttl(), 3, || unreachable!());
     assert_eq!(ids, vec![1, 2, 3, 4], "7 dead own records, newest 3 kept");
-    assert!(prune_candidates(&rows, &me.host, now(), ttl(), 50).is_empty());
+    assert!(prune_candidates(&rows, &me, now(), ttl(), 50, || unreachable!()).is_empty());
+}
+
+#[test]
+fn pruning_preserves_uncertain_bindings_and_the_reacquiring_dispatch() {
+    let judge =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), Some(StepRole::Judge))
+            .unwrap()
+            .with_runtime(Some("codex"));
+    let earlier = Identity {
+        sweep: "step-judge-7-0".into(),
+        ..judge.clone()
+    };
+    let rows = vec![
+        lease(1, 90, &judge),
+        released(2, 60, &earlier),
+        released(3, 40, &on("host-a", "attended")),
+    ];
+    assert_eq!(prune_candidates(&rows, &judge, now(), ttl(), 0, || None), vec![3]);
+    assert_eq!(
+        prune_candidates(&rows, &judge, now(), ttl(), 0, || Some(Default::default())),
+        vec![2, 3]
+    );
 }
 
 #[test]
@@ -2603,7 +2872,7 @@ fn prune_spares_a_yield_whose_lease_is_still_live() {
         row(2, 1, a.yield_marker(&peer)),
         row(3, 1, who(Role::Doctor, "gone").yield_marker(&peer)),
     ];
-    assert_eq!(prune_candidates(&rows, &a.host, now(), ttl(), 0), vec![3]);
+    assert_eq!(prune_candidates(&rows, &a, now(), ttl(), 0, || unreachable!()), vec![3]);
 }
 
 #[test]
@@ -2695,4 +2964,66 @@ fn a_ci_pending_release_on_a_required_context_that_never_registered_is_recorded(
             "{why}: the base's rules were read"
         );
     }
+}
+
+#[test]
+fn antigravity_judge_claim_check_and_release_match_across_direct_and_child_script_pids() {
+    use crate::cli::lease_ensure::session::{resolve_optional_watch_pid_with, ProcInfo};
+
+    let agy_pid = std::process::id();
+    let zsh_pid = agy_pid + 100_000;
+    let fake_tree = |pid: u32| -> Option<ProcInfo> {
+        if pid == zsh_pid {
+            Some(ProcInfo {
+                ppid: agy_pid,
+                comm: "zsh".into(),
+            })
+        } else if pid == agy_pid {
+            Some(ProcInfo {
+                ppid: 1,
+                comm: "agy".into(),
+            })
+        } else {
+            None
+        }
+    };
+    let conv_a = "11111111-2222-3333-4444-555555555555";
+    let conv_b = "99999999-2222-3333-4444-555555555555";
+    let env_a = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_a.into()),
+        _ => None,
+    };
+    let env_b = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some(conv_b.into()),
+        _ => None,
+    };
+
+    // Judge claims directly in `run_command` (`$PPID == agy_pid`).
+    let claim_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_a, fake_tree);
+    let claim_sweep = resolve_sweep(None, claim_pid, env_a);
+
+    // `post-verdict.sh` checks & releases from inside a child bash script (`$PPID == zsh_pid`).
+    let check_pid = resolve_optional_watch_pid_with(Some(zsh_pid), zsh_pid, true, env_a, fake_tree);
+    let check_sweep = resolve_sweep(None, check_pid, env_a);
+    assert_eq!(claim_pid, Some(agy_pid));
+    assert_eq!(check_pid, Some(agy_pid));
+    assert_eq!(claim_sweep, check_sweep);
+
+    // Parallel subagent sharing `agy_pid` has a distinct sweep ID and sees HeldByPeer.
+    let peer_pid = resolve_optional_watch_pid_with(Some(agy_pid), agy_pid, true, env_b, fake_tree);
+    let peer_sweep = resolve_sweep(None, peer_pid, env_b);
+    assert_ne!(claim_sweep, peer_sweep);
+
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let judge_claim = on(&published_host(), &claim_sweep);
+    let judge_check = on(&published_host(), &check_sweep);
+    let judge_peer = on(&published_host(), &peer_sweep);
+
+    assert_eq!(ctx(dir.path(), judge_claim).claim(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_check.clone()).check(), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), judge_peer).claim(), EXIT_PEER);
+    assert_eq!(ctx(dir.path(), judge_check).release(None, None, None), EXIT_HELD);
 }

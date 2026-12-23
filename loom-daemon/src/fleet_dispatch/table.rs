@@ -6,7 +6,7 @@
 //!
 //! # Rows
 //!
-//! One row per `(repo, item)`, in one of three states:
+//! One row per `(repo, item)`, in one of four states:
 //!
 //! - [`RowState::Granted`]: the captain granted it; the worker has not yet
 //!   listed it in a heartbeat.
@@ -23,6 +23,11 @@
 //! listing without a `release` or `refuse` is **not** dropped early: it ends
 //! with its TTL, so the captain never re-assigns an item before a forge lease
 //! posted for it could have lapsed.
+//!
+//! A [`RATE_LIMITED_OUTCOME`] release that carries a `relaunch_in_s` (#16601)
+//! reserves the row for its host ([`RowState::Relaunch`]). After the key
+//! cooldown the host has a bounded window to reclaim the same assignment in
+//! the worktree it edited. Other hosts wait until the reservation ends.
 //!
 //! # Policy
 //!
@@ -69,7 +74,7 @@
 //!
 //! # Inputs, not just time (#16722)
 //!
-//! A no-progress ([`INPUT_HOLD_OUTCOMES`]) or `ci_wait` release may carry
+//! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
 //! the step's [`Inputs`]: its kind (the step wire name, since several kinds
 //! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
 //! accepted) and an [`InputFingerprint`] of what the PR looked like after the
@@ -98,8 +103,17 @@
 //!   No hold kind holds an item forever.
 //! - **changed**: the triple's hold and streak are dropped and the claim
 //!   goes on, even before the hold's time is up.
-//! - **incomparable** (no inputs on either side, another kind, or a field
-//!   not read): the time-only behaviour above, unchanged.
+//! - **incomparable** (missing inputs or different kinds): use the timer.
+//!   One transition is a release in its own right: a held Champion PR becomes
+//!   an ordinary merge with changed labels and complete observations.
+//!   Champion can also report which hold release it evaluated, independently
+//!   of CI. New release evidence lifts that hold. Repeating the evidence
+//!   with an incomplete fingerprint leaves the retry on its timer.
+//!   The evidence is the release's head-bound value, and for an ordinary
+//!   merge the trusted thread around the release (#17697): a second release
+//!   at the same head differs from the first by a new hold notice or a new
+//!   trusted comment, never by Champion's own acknowledgement of the
+//!   release, and a thread one side did not read differs in nothing.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
@@ -181,6 +195,23 @@ const ENDED_ID_MAX_AGE: Duration = Duration::from_secs(3600);
 /// The most expired assignments buffered for the server to report between
 /// two drains (#12875).
 const EXPIRED_BUFFER_MAX: usize = 1024;
+/// The longest a `rate_limited` release may keep an item for its host's
+/// relaunch (#16601): the step ledger's own ceiling on a window, so the
+/// worker's figure cannot hold the item for longer than the host's ledger
+/// would wait.
+pub const RELAUNCH_HOLD_MAX_SECS: u64 = 24 * 3600;
+
+/// Time for the owning worker to draw again after the key becomes available.
+const RELAUNCH_PICKUP_SECS: u64 = 5 * 60;
+
+/// Total reservation lifetime on the captain and on the releasing worker.
+pub(super) fn relaunch_hold_duration(wait_secs: u64) -> Duration {
+    Duration::from_secs(
+        wait_secs
+            .saturating_add(RELAUNCH_PICKUP_SECS)
+            .min(RELAUNCH_HOLD_MAX_SECS),
+    )
+}
 
 /// `retry_after_s` of a `held` refusal, at most.
 const HELD_RETRY_MAX_SECS: u64 = 60;
@@ -207,6 +238,10 @@ pub const PROGRESS_OUTCOMES: [&str; 4] = ["verdict", "merged", "moved", "success
 /// progress nor a failure to find work. It arms [`Policy::ci_wait`], not the escalating
 /// ladder, and leaves the streak and the item's other holds alone.
 pub const CI_WAIT_OUTCOME: &str = "ci_wait";
+
+/// Champion placed or kept a hold. Only this outcome lets a new verified
+/// release lift the cooldown when either fingerprint is incomplete.
+pub const CHAMPION_HELD: &str = "champion_held";
 
 /// The `release` outcome of a step whose host was lost to an EC2 spot
 /// reclaim or rebalance (#12876). Not progress, but not the item's fault
@@ -251,6 +286,9 @@ pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 /// [`PROVIDER_EXHAUSTED_OUTCOME`], not the item's fault — the seat is marked
 /// for the limit's short cooldown and the draw falls through — so the row
 /// ends, nothing is held, and the item's failure history is left as it was.
+/// A release that also carries `relaunch_in_s` (#16601) keeps the row for
+/// the host instead, until the refused key is selectable again, so the
+/// relaunch runs there ([`Table::release_for_relaunch`]).
 pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
 
 /// The `release` outcome of a step whose runtime sandbox refused every tool
@@ -375,6 +413,10 @@ pub enum RowState {
     Granted,
     Live,
     Held,
+    /// Released by its host for a retry once the refused key is available.
+    Relaunch {
+        ready_at: Mono,
+    },
 }
 
 /// One `(repo, item)` row.
@@ -390,6 +432,15 @@ pub struct Row {
     /// set). A `claim_lost` on a granted row is the split-brain measure.
     pub granted: bool,
     pub deadline: Mono,
+}
+
+impl Row {
+    fn reserve_relaunch(&mut self, now: Mono, wait: u64) {
+        self.state = RowState::Relaunch {
+            ready_at: now.plus(Duration::from_secs(wait.min(RELAUNCH_HOLD_MAX_SECS))),
+        };
+        self.deadline = now.plus(relaunch_hold_duration(wait));
+    }
 }
 
 /// What the table last heard from a host.
@@ -470,6 +521,8 @@ pub enum RefuseOutcome {
     /// A stale reason, or `ci_pending` (which also arms the `ci_wait`
     /// hold): the row is gone.
     Dropped,
+    /// The host will retry this step in its own worktree.
+    Reserved,
     /// No such assignment for this host.
     Unknown,
 }
@@ -479,7 +532,7 @@ pub enum RefuseOutcome {
 pub struct Expired {
     /// Granted or live rows that hit their TTL.
     pub assignments: u32,
-    /// Held rows whose forge-TTL hold ended.
+    /// Holds that ended, including unclaimed relaunch reservations.
     pub holds: u32,
 }
 
@@ -576,6 +629,37 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// A worker with only the legacy release flag can lift the first hold.
+    /// Later holds need the identity of the evidence the new claim saw.
+    fn releases_hold(&self, previous: Option<&Self>) -> bool {
+        self.fingerprint.verified_hold_release(&self.kind)
+            && match self.fingerprint.hold_observation {
+                Some(seen) => {
+                    seen.changed_since(previous.and_then(|i| i.fingerprint.hold_observation))
+                }
+                None => previous.is_none(),
+            }
+    }
+
+    fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
+        if self.kind == claimed.kind {
+            return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
+        }
+        // Removing the hold label changes the classifier's kind while the
+        // two steps still share the same launch role and captain cooldown.
+        if role == "champion_merge"
+            && self.kind == "champion_hold_reevaluate"
+            && claimed.kind == "champion_merge"
+            && claimed.fingerprint.released_hold
+            && self.fingerprint.is_complete_for(&self.kind)
+            && claimed.fingerprint.is_complete_for(&claimed.kind)
+            && self.fingerprint.labels != claimed.fingerprint.labels
+        {
+            return Comparison::Changed;
+        }
+        Comparison::Incomparable
+    }
+
     /// Both halves of a request's optional pair, or `None`. The kind is a
     /// worker-supplied token that the hold stores and the captain later
     /// emits as `loom.fleet_dispatch.hold_kind`, so only a scoped kind
@@ -768,18 +852,14 @@ impl Table {
             }
         }
         for row in self.rows.values() {
-            let host = match (&row.host, row.state) {
-                (_, RowState::Held) | (None, _) => {
-                    gauges.held += 1;
-                    continue;
+            match (&row.host, row.state) {
+                (Some(host), RowState::Granted) => {
+                    gauges.hosts.entry(host.clone()).or_default().granted += 1;
                 }
-                (Some(host), _) => host,
-            };
-            let entry = gauges.hosts.entry(host.clone()).or_default();
-            match row.state {
-                RowState::Granted => entry.granted += 1,
-                RowState::Live => entry.live += 1,
-                RowState::Held => {}
+                (Some(host), RowState::Live) => {
+                    gauges.hosts.entry(host.clone()).or_default().live += 1;
+                }
+                _ => gauges.held += 1,
             }
         }
         gauges
@@ -814,6 +894,10 @@ impl Table {
             if let Some(row) = self.remove(&key) {
                 match row.state {
                     RowState::Held => expired.holds += 1,
+                    RowState::Relaunch { .. } => {
+                        expired.holds += 1;
+                        self.note_ended(&key, &row, PrevEnd::Released, now);
+                    }
                     RowState::Granted | RowState::Live => {
                         expired.assignments += 1;
                         self.note_ended(&key, &row, PrevEnd::Expired, now);
@@ -919,6 +1003,11 @@ impl Table {
     fn apply_live(&mut self, host: &str, live: &LiveStep, deadline: Mono) {
         let key = (live.repo.clone(), live.item);
         if let Some(row) = self.rows.get_mut(&key) {
+            // A delayed heartbeat from the released session must not turn
+            // its reservation back into a live assignment or shorten it.
+            if matches!(row.state, RowState::Relaunch { .. }) {
+                return;
+            }
             match row.host.as_deref() {
                 // A heartbeat naming another assignment, or an id-less step
                 // that differs from a fresh grant's, was read before this
@@ -1037,13 +1126,16 @@ impl Table {
         let Some(c) = self.cooldowns.get(&triple).cloned() else {
             return InputCheck::Unknown;
         };
-        let Some(stored) = c.inputs.as_ref().filter(|s| s.kind == inputs.kind) else {
-            return InputCheck::Unknown;
-        };
-        match stored
-            .fingerprint
-            .compare(&inputs.fingerprint, &inputs.kind)
-        {
+        let stored = c.inputs.as_ref();
+        let champion_hold =
+            matches!(c.set_by_outcome.as_str(), CHAMPION_HELD | "champion_first_hold");
+        let comparison =
+            if champion_hold && step == "champion_merge" && inputs.releases_hold(stored) {
+                Comparison::Changed
+            } else {
+                stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
+            };
+        match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
                 self.cooldowns.remove(&triple);
@@ -1109,16 +1201,20 @@ impl Table {
         // Whether this claim replaces the host's own row on the item with a
         // different step (see the module docs).
         let mut replaces_own = false;
-        let own_same_step = self.rows.get(&key).map(|row| {
-            (
-                row.host.as_deref() == Some(host) && row.state != RowState::Held,
-                row.step == step,
-            )
-        });
         // A grant offered through `next` (no inputs) is still refused when
         // the worker's own claim of it shows nothing changed since the last
         // no-progress run (#16722).
-        if own_same_step == Some((true, true)) {
+        if let Some(row) = self
+            .rows
+            .get(&key)
+            .filter(|row| row.host.as_deref() == Some(host) && row.step == step)
+        {
+            match row.state {
+                RowState::Relaunch { ready_at } if now < ready_at => {
+                    return held_by_row(row, now.secs_until(ready_at, 1));
+                }
+                _ => {}
+            }
             if let InputCheck::Unchanged(c) = self.check_inputs(now, repo, item, step, inputs) {
                 if let Some(old) = self.remove(&key) {
                     self.note_ended(&key, &old, PrevEnd::Released, now);
@@ -1133,7 +1229,12 @@ impl Table {
             if own && row.step == step {
                 // Idempotent: the same host asking again for the same
                 // (item, step) gets the same assignment id back, renewed.
-                row.deadline = row.deadline.max(now.plus(self.policy.assignment_ttl));
+                if matches!(row.state, RowState::Relaunch { .. }) {
+                    row.state = RowState::Granted;
+                    row.deadline = now.plus(self.policy.assignment_ttl);
+                } else {
+                    row.deadline = row.deadline.max(now.plus(self.policy.assignment_ttl));
+                }
                 return ClaimDecision::Granted {
                     assignment_id: row.assignment_id.clone(),
                     ttl_s: self.policy.assignment_ttl.as_secs(),
@@ -1254,6 +1355,19 @@ impl Table {
         assignment_id: &str,
         reason: &str,
     ) -> RefuseOutcome {
+        self.refuse_for_relaunch(now, host, assignment_id, reason, None)
+    }
+
+    /// An interrupted relaunch keeps its host reservation through the next
+    /// local cooldown. A lost forge claim still takes the external lease hold.
+    pub fn refuse_for_relaunch(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        reason: &str,
+        relaunch_in_s: Option<u64>,
+    ) -> RefuseOutcome {
         let Some(key) = self.own_key(host, assignment_id) else {
             return RefuseOutcome::Unknown;
         };
@@ -1267,6 +1381,12 @@ impl Table {
                 return RefuseOutcome::Held { granted };
             }
             return RefuseOutcome::Unknown;
+        }
+        if let Some(wait) = relaunch_in_s {
+            if let Some(row) = self.rows.get_mut(&key) {
+                row.reserve_relaunch(now, wait);
+                return RefuseOutcome::Reserved;
+            }
         }
         if let Some(row) = self.remove(&key) {
             self.note_ended(&key, &row, PrevEnd::Released, now);
@@ -1331,6 +1451,24 @@ impl Table {
         outcome: &str,
         inputs: Option<Inputs>,
     ) -> Released {
+        self.release_for_relaunch(now, host, assignment_id, outcome, inputs, None)
+    }
+
+    /// [`Self::release_with_inputs`] for a release that may also ask the
+    /// captain to keep the item for `host` for `relaunch_in_s` (#16601): a
+    /// [`RATE_LIMITED_OUTCOME`] release whose step the host will relaunch
+    /// in the worktree the refused launch left. The row stays the host's,
+    /// reserved through the cooldown and a bounded pickup window. The host
+    /// may reclaim it after the cooldown. `host_lost` ends it immediately.
+    pub fn release_for_relaunch(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+        inputs: Option<Inputs>,
+        relaunch_in_s: Option<u64>,
+    ) -> Released {
         let none = Released {
             known: false,
             park: false,
@@ -1338,6 +1476,15 @@ impl Table {
         let Some(key) = self.own_key(host, assignment_id) else {
             return none;
         };
+        if let Some(wait) = relaunch_in_s.filter(|_| outcome.trim() == RATE_LIMITED_OUTCOME) {
+            if let Some(row) = self.rows.get_mut(&key) {
+                row.reserve_relaunch(now, wait);
+                return Released {
+                    known: true,
+                    park: false,
+                };
+            }
+        }
         let Some(row) = self.remove(&key) else {
             return none;
         };
@@ -1452,7 +1599,8 @@ impl Table {
             return true;
         }
         let triple = (repo, item, row.step);
-        let inputs = inputs.filter(|_| INPUT_HOLD_OUTCOMES.contains(&outcome));
+        let inputs =
+            inputs.filter(|_| outcome == CHAMPION_HELD || INPUT_HOLD_OUTCOMES.contains(&outcome));
         let streak = self
             .cooldowns
             .get(&triple)

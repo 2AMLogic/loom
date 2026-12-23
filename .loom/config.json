@@ -19,7 +19,8 @@
     "cloudCli": false,
     "forceScope": "protected",
     "gitReadTree": "deny",
-    "decisionLog": true
+    "decisionLog": true,
+    "genericGuard": "vendored"
   },
   "branchProtection": {
     "_comment": "Read by scripts/install/setup-branch-protection.sh (#8103). Since #12106 the one required context is `CI Result`, the always-run aggregate that needs every ci.yml job and fails when any failed, was cancelled, or was skipped because Detect Changes did not run. The live ruleset must be switched to this list (rerun setup-branch-protection.sh) when the job merge that removed the Structural Checks / Daemon Checks contexts lands: a required context that never reports blocks every merge.",
@@ -77,5 +78,12 @@
       },
       "theme": "midnight"
     }
-  ]
+  ],
+  "runtimes": {
+    "promptProfile": "auto",
+    "rolePromptProfiles": {
+      "curator": "minimal",
+      "guide": "minimal"
+    }
+  }
 }

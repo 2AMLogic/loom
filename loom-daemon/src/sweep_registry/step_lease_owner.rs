@@ -130,6 +130,18 @@ pub struct RoleLeaseRow {
     pub body: String,
 }
 
+impl RoleLeaseRow {
+    pub(crate) fn from_comment(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_u64()?,
+            updated_at: DateTime::parse_from_rfc3339(value.get("updated_at")?.as_str()?)
+                .ok()?
+                .with_timezone(&Utc),
+            body: value.get("body")?.as_str()?.to_string(),
+        })
+    }
+}
+
 /// Parse the read's NDJSON (`{id, updated_at, body}` per line — never a
 /// `[...]` array, which `--paginate` corrupts, #4637). Malformed lines drop.
 #[must_use]
@@ -138,13 +150,7 @@ pub fn parse_role_lease_rows(ndjson: &[u8]) -> Vec<RoleLeaseRow> {
         .lines()
         .filter_map(|line| {
             let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            Some(RoleLeaseRow {
-                id: v.get("id")?.as_u64()?,
-                updated_at: DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
-                    .ok()?
-                    .with_timezone(&Utc),
-                body: v.get("body")?.as_str()?.to_string(),
-            })
+            RoleLeaseRow::from_comment(&v)
         })
         .collect()
 }
@@ -238,10 +244,14 @@ impl SweepRegistry {
         }
         let (owner, repo) = self.resolve_owner_repo()?;
         let gh = self.resolved_gh();
+        let query = crate::forge_check_claim::lease_comments_query_suffix(
+            Utc::now(),
+            crate::claim_reconciliation::resolve_lease_ttl_minutes(),
+        );
         let mut cmd = self.gh_inv("guard.role_lease_comments", AccessIntent::Read, &gh);
         cmd = cmd
             .arg("api")
-            .arg(format!("repos/{owner}/{repo}/issues/{item}/comments"))
+            .arg(format!("repos/{owner}/{repo}/issues/{item}/comments{query}"))
             .arg("--paginate")
             .arg("--jq")
             .arg(format!(
@@ -442,5 +452,22 @@ mod tests {
         let rows = parse_role_lease_rows(nd);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, 7);
+    }
+
+    #[test]
+    fn lease_comments_query_suffix_bounds_since_and_sets_per_page_100() {
+        let now = DateTime::parse_from_rfc3339("2026-12-21T17:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Default 15-minute TTL clamps up to the 48h minimum lookback.
+        assert_eq!(
+            crate::forge_check_claim::lease_comments_query_suffix(now, 15.0),
+            "?since=2026-12-19T17:00:00Z&per_page=100"
+        );
+        // A custom TTL whose 4x window exceeds 48h expands the lookback proportionally.
+        assert_eq!(
+            crate::forge_check_claim::lease_comments_query_suffix(now, 24.0 * 60.0),
+            "?since=2026-12-17T17:00:00Z&per_page=100"
+        );
     }
 }

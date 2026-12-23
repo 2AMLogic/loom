@@ -52,6 +52,200 @@ use crate::telemetry::trace::journal::Journal;
 use crate::telemetry::trace::store::TraceStore;
 use crate::telemetry::trace::{SpanName, SpanRecord, TraceAttributes};
 
+/// Classify an execution id into its dispatch lane (`loom.lane`) so
+/// `loom.runtime.usage` and `loom.sweep` consumers can group by lane without
+/// parsing `loom.sweep_id` prefixes.
+#[must_use]
+pub fn lane_for_execution(execution: &str) -> &'static str {
+    if execution.starts_with("step-") {
+        "step"
+    } else if execution.starts_with("role-ratification-") {
+        "ratification"
+    } else if execution.starts_with("role-") {
+        "role_tick"
+    } else {
+        "sweep"
+    }
+}
+
+/// Trace-wide work-item identity keys copied onto `loom.runtime.usage` so cost
+/// queries by repo, PR, issue, or story points need no cross-span join.
+/// Legitimately sparse across spans of one trace (e.g., `loom.pr_number` is
+/// absent before PR creation; `loom.story_points` lives on the root span).
+const TRACE_IDENTITY_KEYS: [&str; 4] = [
+    "loom.repo",
+    "loom.pr_number",
+    "loom.issue",
+    "loom.story_points",
+];
+
+/// Launch- and attempt-scoped routing keys. Unlike [`TRACE_IDENTITY_KEYS`],
+/// these must never be borrowed from another attempt or stamped onto an
+/// aggregate execution span from a subset of runs (cf. `llm_account::agreed_under`).
+const LAUNCH_SCOPED_KEYS: [&str; 3] = ["loom.effort", "loom.role", "loom.configured_model"];
+
+fn agreed_non_empty<'a>(
+    spans: impl IntoIterator<Item = &'a TraceAttributes>,
+    key: &str,
+) -> Option<String> {
+    let mut agreed: Option<&str> = None;
+    for attrs in spans {
+        let Some(val) = attrs.get(key).map(String::as_str).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        match agreed {
+            None => agreed = Some(val),
+            Some(prev) if prev == val => {}
+            Some(_) => return None,
+        }
+    }
+    agreed.map(str::to_owned)
+}
+
+/// Strict universal agreement: every span in `spans` (which must be non-empty)
+/// must carry the exact same non-empty value for `key`. If any span omits `key`
+/// or two spans disagree, returns `None` — never letting one launch speak for
+/// all launches in the set.
+fn all_agree_non_empty<'a>(
+    spans: impl IntoIterator<Item = &'a TraceAttributes>,
+    key: &str,
+) -> Option<String> {
+    let mut agreed: Option<&str> = None;
+    let mut any = false;
+    for attrs in spans {
+        let val = attrs
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())?;
+        if any && agreed != Some(val) {
+            return None;
+        }
+        any = true;
+        agreed = Some(val);
+    }
+    agreed.map(str::to_owned)
+}
+
+fn stamp_trace_identity(common: &mut TraceAttributes, trace_attrs: &[&TraceAttributes]) {
+    for key in TRACE_IDENTITY_KEYS {
+        if common.get(key).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        if let Some(val) = agreed_non_empty(trace_attrs.iter().copied(), key) {
+            common.insert(key.into(), val);
+        }
+    }
+}
+
+/// Copy execution-scoped context onto `common` without overwriting keys
+/// already set:
+/// - [`TRACE_IDENTITY_KEYS`] are resolved across `trace_spans` (sparse-tolerant
+///   when all non-empty occurrences agree).
+/// - [`LAUNCH_SCOPED_KEYS`] require universal agreement across `runs` (when any
+///   run carries the key), falling back to root spans (`parent_span_id.is_none()`)
+///   only when no run carries it, and are always withheld if any span in
+///   `trace_spans` carries a conflicting value.
+/// - If `loom.configured_model` is still absent and every run in `runs` agrees
+///   on `loom.model`, that launch alias/name is recorded as
+///   `loom.configured_model`.
+pub(crate) fn stamp_trace_context<'a>(
+    common: &mut TraceAttributes,
+    trace_spans: impl IntoIterator<Item = &'a SpanRecord>,
+    runs: &[SpanRecord],
+) {
+    let trace_list: Vec<&SpanRecord> = trace_spans.into_iter().collect();
+    let trace_attrs: Vec<&TraceAttributes> = trace_list.iter().map(|s| &s.attributes).collect();
+    let root_attrs: Vec<&TraceAttributes> = trace_list
+        .iter()
+        .filter(|s| s.parent_span_id.is_none())
+        .map(|s| &s.attributes)
+        .collect();
+    let run_attrs: Vec<&TraceAttributes> = runs.iter().map(|r| &r.attributes).collect();
+
+    stamp_trace_identity(common, &trace_attrs);
+
+    for key in LAUNCH_SCOPED_KEYS {
+        if common.get(key).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        let any_run_sets = run_attrs
+            .iter()
+            .any(|a| a.get(key).is_some_and(|v| !v.is_empty()));
+        let candidate = if any_run_sets {
+            all_agree_non_empty(run_attrs.iter().copied(), key)
+        } else {
+            agreed_non_empty(root_attrs.iter().copied(), key)
+        };
+        if let Some(val) = candidate {
+            let conflicts_with_trace = trace_attrs.iter().any(|a| {
+                a.get(key)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|v| v != val)
+            });
+            if !conflicts_with_trace {
+                common.insert(key.into(), val);
+            }
+        }
+    }
+    if !common
+        .get("loom.configured_model")
+        .is_some_and(|v| !v.is_empty())
+    {
+        if let Some(model) = all_agree_non_empty(run_attrs.iter().copied(), "loom.model") {
+            common.insert("loom.configured_model".into(), model);
+        }
+    }
+}
+
+/// Copy attempt-scoped context onto `common` for one `loom.role_attempt`:
+/// - [`TRACE_IDENTITY_KEYS`] come from `trace_spans` (shared work-item identity).
+/// - [`LAUNCH_SCOPED_KEYS`] and the `loom.model` → `loom.configured_model`
+///   fallback come strictly from `attempt_runs` (requiring universal agreement
+///   across the attempt's own runs) and `attempt.attributes` — never borrowing
+///   from sibling attempts or unrelated runs in `trace_spans`.
+pub(crate) fn stamp_attempt_context<'a>(
+    common: &mut TraceAttributes,
+    trace_spans: impl IntoIterator<Item = &'a SpanRecord>,
+    attempt: &SpanRecord,
+    attempt_runs: &[&SpanRecord],
+) {
+    let trace_attrs: Vec<&TraceAttributes> =
+        trace_spans.into_iter().map(|s| &s.attributes).collect();
+    let run_attrs: Vec<&TraceAttributes> = attempt_runs.iter().map(|r| &r.attributes).collect();
+
+    stamp_trace_identity(common, &trace_attrs);
+
+    for key in LAUNCH_SCOPED_KEYS {
+        if common.get(key).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        let any_run_sets = run_attrs
+            .iter()
+            .any(|a| a.get(key).is_some_and(|v| !v.is_empty()));
+        let candidate = if any_run_sets {
+            all_agree_non_empty(run_attrs.iter().copied(), key)
+        } else {
+            attempt
+                .attributes
+                .get(key)
+                .filter(|v| !v.is_empty())
+                .cloned()
+        };
+        if let Some(val) = candidate {
+            common.insert(key.into(), val);
+        }
+    }
+    if !common
+        .get("loom.configured_model")
+        .is_some_and(|v| !v.is_empty())
+    {
+        if let Some(model) = all_agree_non_empty(run_attrs.iter().copied(), "loom.model") {
+            common.insert("loom.configured_model".into(), model);
+        }
+    }
+}
+
 /// One execution's token totals, in Claude's disjoint vocabulary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -202,6 +396,7 @@ pub fn journal_missing(
         |parent: &crate::telemetry::trace::TraceContext, window, reason, runtime: Option<&str>| {
             let mut common = TraceAttributes::new();
             common.insert("loom.sweep_id".into(), execution.to_string());
+            common.insert("loom.lane".into(), lane_for_execution(execution).to_string());
             if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
                 common.insert("loom.runtime".into(), runtime.to_string());
             }
@@ -241,6 +436,63 @@ pub fn journal_missing(
     spans::append_new(&journal, markers)
 }
 
+/// The markers saying that no close pass ever read a journal's runs (#15911).
+/// Recovery passes `closed` — every span of a journal whose daemon exited
+/// first, as it stands once recovery closes it — and journals what this
+/// returns inside the same locked pass
+/// ([`Journal::recover_abandoned`]). Every `loom.runtime.run` span — the ones
+/// recovery closes and any that had closed before the loss — gets one
+/// `loom.runtime.usage_missing` marker for `reason`: a child of the run itself
+/// over the run's own interval, carrying the execution's id and the run's
+/// role and runtime. A run something already speaks for is left alone: a
+/// usage span (as [`runs_with_usage`] counts one), or a `usage_missing` span
+/// under the run, or under its attempt when that attempt has no other run —
+/// so a session whose close pass, or whose owed debt, already named a reason
+/// gets no second one. Pure: nothing is read, since the reader that would
+/// have measured these runs went down with its daemon.
+pub(crate) fn unread_runs(closed: &[SpanRecord], reason: missing::UsageMissing) -> Vec<SpanRecord> {
+    let runs = closed
+        .iter()
+        .filter(|span| span.name == SpanName::RuntimeRun)
+        .cloned()
+        .collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let execution = closed
+        .iter()
+        .find(|span| span.parent_span_id.is_none())
+        .and_then(|root| root.attributes.get("loom.sweep_id"));
+    let covered = covered_runs(
+        closed,
+        closed,
+        &runs,
+        &[SpanName::RuntimeUsage, SpanName::RuntimeUsageMissing],
+    );
+    runs.iter()
+        .filter(|run| !covered.contains(run.context.span_id.as_str()))
+        .map(|run| {
+            let mut common = TraceAttributes::new();
+            for (key, value) in [
+                ("loom.sweep_id", run.attributes.get("loom.sweep_id").or(execution)),
+                ("loom.role", run.attributes.get("loom.role")),
+                ("loom.runtime", run.attributes.get("loom.runtime")),
+            ] {
+                if let Some(value) = value {
+                    common.insert(key.to_owned(), value.clone());
+                }
+            }
+            missing::span(
+                &run.context,
+                (run.started_at, run.ended_at),
+                reason,
+                spans::UsageScope::Execution,
+                &common,
+            )
+        })
+        .collect()
+}
+
 /// Direct usage is evidence for its run. Attempt totals can cover a run
 /// only when the same association used to assign billing names exactly one.
 fn runs_with_usage(
@@ -250,11 +502,20 @@ fn runs_with_usage(
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut trace = completed.to_vec();
     trace.extend(journal.active()?.into_iter().map(|active| active.record));
+    Ok(covered_runs(&trace, completed, runs, &[SpanName::RuntimeUsage]))
+}
+
+/// [`runs_with_usage`] over records already in hand: the runs a completed
+/// span named in `names` speaks for — directly as the run's child, or as the
+/// child of an attempt `trace` associates with that run alone.
+fn covered_runs(
+    trace: &[SpanRecord],
+    completed: &[SpanRecord],
+    runs: &[SpanRecord],
+    names: &[SpanName],
+) -> BTreeSet<String> {
     let mut covered = BTreeSet::new();
-    for usage in completed
-        .iter()
-        .filter(|span| span.name == SpanName::RuntimeUsage)
-    {
+    for usage in completed.iter().filter(|span| names.contains(&span.name)) {
         let Some(parent) = usage.parent_span_id.as_ref() else {
             continue;
         };
@@ -264,12 +525,12 @@ fn runs_with_usage(
             .iter()
             .find(|span| span.name == SpanName::RoleAttempt && &span.context.span_id == parent)
         {
-            if let [run] = billing::runs_for_attempt(&trace, runs, attempt).as_slice() {
+            if let [run] = billing::runs_for_attempt(trace, runs, attempt).as_slice() {
                 covered.insert(run.context.span_id.as_str().to_owned());
             }
         }
     }
-    Ok(covered)
+    covered
 }
 
 /// One phase attempt's usage, exactly as `sweep.outcome`'s `phase_durations`
@@ -367,21 +628,22 @@ pub fn journal_phase_usage(
             continue;
         };
         let parent = &attempt.context;
+        let attempt_runs = billing::runs_for_attempt(&trace, &runs, attempt);
         let mut common = TraceAttributes::new();
         billing::attempt(&trace, &runs, attempt).stamp(&mut common);
         crate::observability::llm_account::stamp_agreed(
             &mut common,
-            billing::runs_for_attempt(&trace, &runs, attempt)
-                .into_iter()
-                .map(|run| &run.attributes),
+            attempt_runs.iter().map(|run| &run.attributes),
         );
         common.insert("loom.sweep_id".into(), execution.to_string());
+        common.insert("loom.lane".into(), lane_for_execution(execution).to_string());
         common.insert("loom.role".into(), phase.role.to_string());
         common.insert("loom.phase".into(), phase.role.to_string());
         common.insert("loom.attempt".into(), phase.attempt.to_string());
         if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
             common.insert("loom.runtime".into(), runtime.to_string());
         }
+        stamp_attempt_context(&mut common, &trace, attempt, &attempt_runs);
         spans.extend(spans::model_usage_spans(
             parent,
             phase.window,
@@ -440,13 +702,24 @@ pub fn journal_usage(
     }
     let saved = TraceStore::load(&path)?;
     let journal = Journal::for_context(&path);
-    let runs: Vec<SpanRecord> = journal
+    let completed: Vec<SpanRecord> = journal
         .completed()?
         .into_iter()
-        .filter(|span| {
-            span.name == SpanName::RuntimeRun && span.context.trace_id == saved.context.trace_id
-        })
+        .filter(|span| span.context.trace_id == saved.context.trace_id)
         .collect();
+    let runs: Vec<SpanRecord> = completed
+        .iter()
+        .filter(|span| span.name == SpanName::RuntimeRun)
+        .cloned()
+        .collect();
+    let mut trace = completed;
+    trace.extend(
+        journal
+            .active()?
+            .into_iter()
+            .map(|active| active.record)
+            .filter(|span| span.context.trace_id == saved.context.trace_id),
+    );
     // An execution total with several runs cannot be attributed to the last
     // run. Keep it at the root so it cannot stand in for run-level evidence.
     let (parent, started_at, ended_at) = match runs.as_slice() {
@@ -455,6 +728,7 @@ pub fn journal_usage(
     };
     let mut common = TraceAttributes::new();
     common.insert("loom.sweep_id".into(), execution.to_string());
+    common.insert("loom.lane".into(), lane_for_execution(execution).to_string());
     if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
         common.insert("loom.runtime".into(), runtime.to_string());
     }
@@ -465,6 +739,7 @@ pub fn journal_usage(
         &mut common,
         runs.iter().map(|run| &run.attributes),
     );
+    stamp_trace_context(&mut common, &trace, &runs);
     let spans = spans::model_usage_spans(
         parent,
         (started_at, ended_at),

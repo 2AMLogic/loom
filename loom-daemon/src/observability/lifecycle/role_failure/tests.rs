@@ -400,3 +400,98 @@ fn a_roll_stopped_failure_reports_roll_interrupted() {
     assert_eq!(for_roll_stopped(&failed).unwrap().class(), "roll-interrupted");
     assert_eq!(for_roll_stopped(&RoleTickOutcome::Success), None);
 }
+
+#[test]
+#[serial_test::serial]
+fn claude_and_codex_runtime_run_errors_carry_failure_class_and_status_message() {
+    use super::super::{
+        attributes, role_child_exited_with_evidence, role_child_spawned, role_command,
+        role_invocation, role_session::LaunchSessionEvidence, Journal, RoleSlot, ROLE_CONTEXT,
+    };
+    use crate::telemetry::trace::{store::TraceStore, SpanName, SpanStatus};
+    use std::process::Command;
+
+    const STARTED: &str = "# LOOM_CLI_START runtime=x\nPRIVATE_DIAGNOSTIC\n";
+    const TRANSIENT: &str = "# LOOM_CLI_START runtime=x\nExecution error\nPRIVATE_DIAGNOSTIC\n";
+    for (runtime, result, region, code, expected_class) in [
+        // #17686: the launch's own section and exit code name the class.
+        ("claude", "failure", Some(TRANSIENT), Some(1), "execution-error"),
+        ("codex", "failure", Some(TRANSIENT), Some(1), "execution-error"),
+        ("claude", "failure", Some(STARTED), Some(1), "exit-1"),
+        ("codex", "failure", Some(STARTED), Some(3), "exit-3"),
+        ("claude", "failure", None, Some(1), "exit-1"),
+        ("claude", "failure", Some(TRANSIENT), None, "execution-error"),
+        // Neither to read: the explicit fallback.
+        ("claude", "failure", None, None, UNCLASSIFIED),
+        ("codex", "failure", None, None, UNCLASSIFIED),
+        // An observed signal needs neither, and neither renames it.
+        ("claude", "signal", None, None, "killed-by-signal"),
+        ("codex", "signal", Some(TRANSIENT), None, "killed-by-signal"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom/config.json"),
+            r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+        )
+        .unwrap();
+
+        let (_, trace) = role_invocation(dir.path(), "judge", || {
+            let mut cmd = Command::new("true");
+            role_command(&mut cmd);
+            role_child_spawned(std::process::id());
+            ROLE_CONTEXT.with(|slot| {
+                let slot = slot.borrow();
+                let Some(RoleSlot::Open(attempt)) = slot.as_ref() else {
+                    panic!("attempt open");
+                };
+                let _run = attempt
+                    .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", runtime)]))
+                    .unwrap();
+            });
+            let evidence = LaunchSessionEvidence {
+                runtime: Some(runtime),
+                log_region: region,
+                exit_code: code,
+                ..Default::default()
+            };
+            role_child_exited_with_evidence(result, None, Some(&evidence));
+            RoleTickOutcome::Failure("boom".into())
+        });
+        let trace = trace.unwrap();
+        let store = TraceStore::new(dir.path());
+        let journal = Journal::for_context(&store.path(dir.path(), &trace.execution));
+        let mut spans = Vec::new();
+        journal
+            .drain(|s| {
+                spans.push(s);
+                Ok(())
+            })
+            .unwrap();
+        let run = spans
+            .into_iter()
+            .find(|s| s.name == SpanName::RuntimeRun)
+            .unwrap_or_else(|| panic!("expected RuntimeRun span for {runtime}/{result}"));
+        assert_eq!(run.status, SpanStatus::Error, "{runtime}/{result}");
+        assert_eq!(
+            run.attributes.get(FAILURE_CLASS).map(String::as_str),
+            Some(expected_class),
+            "{runtime}/{result} missing failure_class: {:?}",
+            run.attributes
+        );
+        assert!(
+            run.attributes
+                .get(STATUS_MESSAGE)
+                .is_some_and(|m| m.contains(expected_class)),
+            "{runtime}/{result} missing status_message: {:?}",
+            run.attributes
+        );
+        assert!(
+            run.attributes
+                .values()
+                .all(|v| !v.contains("PRIVATE_DIAGNOSTIC")),
+            "{runtime}/{result} put log text on the span: {:?}",
+            run.attributes
+        );
+    }
+}

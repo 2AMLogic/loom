@@ -26,6 +26,7 @@ fn the_cap_holds_at_7d_for_high_rungs() {
         step: StepRole::ChampionMerge,
         rung: 40,
         next: t0() + chrono::Duration::days(7),
+        observation: None,
         head: None,
     };
     assert_eq!(r.due_at(t0()), r.next);
@@ -43,6 +44,7 @@ fn a_pr_rung_binds_only_at_the_head_it_was_written_at() {
         step: StepRole::ChampionMerge,
         rung: 7,
         next: t0() + chrono::Duration::hours(48),
+        observation: None,
         head: Some(written.into()),
     };
     assert!(rung.binds_at(Some(written)), "the head it was written at: held");
@@ -80,6 +82,7 @@ fn the_head_rides_the_marker() {
         step: StepRole::ChampionMerge,
         rung: 3,
         next: t0(),
+        observation: None,
         head: Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532".into()),
     };
     let line = render(&r);
@@ -96,6 +99,7 @@ fn the_head_rides_the_marker() {
             step: StepRole::ChampionMerge,
             rung: 7,
             next: t0(),
+            observation: None,
             head: None
         }]
     );
@@ -105,12 +109,62 @@ fn the_head_rides_the_marker() {
         "not-a-sha; rm -rf /",
         "a997bad5b1dd0aff89ab2f5b064ee26b376ea532f",
     ] {
-        let (body, rec) = advance("", StepRole::ChampionMerge, t0(), Some(junk));
+        let (body, rec) = advance("", StepRole::ChampionMerge, t0(), Some(junk), None);
         assert_eq!(rec.head, None, "{junk:?} is no head");
         assert!(!body.contains("head="), "{junk:?} stays out of the marker");
     }
-    let (_, rec) = advance("", StepRole::ChampionMerge, t0(), None);
+    let (_, rec) = advance("", StepRole::ChampionMerge, t0(), None, None);
     assert_eq!(rec.head, None);
+}
+
+/// #17697: an ordinary merge's rung names the release it evaluated by the
+/// trusted thread around it. The field rides the marker; a marker written
+/// before it, and a thread not read, each settle nothing on their own.
+#[test]
+fn the_release_thread_rides_the_marker() {
+    let seen = HoldObservation {
+        release: 1,
+        reviews: None,
+        inputs: Some(3),
+        thread: Some(4),
+    };
+    let line = render(&Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 2,
+        next: t0(),
+        head: Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532".into()),
+        observation: Some(seen),
+    });
+    assert_eq!(
+        line,
+        "<!-- loom:reeval step=champion_merge rung=2 next=2026-10-14T12:00:00Z \
+         head=a997bad5b1dd0aff89ab2f5b064ee26b376ea532 \
+         release=0000000000000001 inputs=0000000000000003 thread=0000000000000004 -->"
+    );
+    assert_eq!(parse(&line)[0].observation, Some(seen));
+    // A marker written before #17697 reads as one whose thread was not read.
+    let before = parse(&line.replace(" thread=0000000000000004", ""))[0]
+        .observation
+        .unwrap();
+    assert_eq!(before.thread, None);
+    assert!(!seen.changed_since(Some(seen)), "the same release");
+    assert!(
+        seen.changed_since(Some(HoldObservation {
+            thread: Some(5),
+            ..seen
+        })),
+        "a new thread is a new release"
+    );
+    assert!(
+        !seen.changed_since(Some(before)),
+        "nothing is concluded from a thread one side did not read"
+    );
+    assert!(!before.changed_since(Some(seen)));
+    // A malformed value is left out, not read as another release.
+    let junk = parse(&line.replace("thread=0000000000000004", "thread=not-a-number"))[0]
+        .observation
+        .unwrap();
+    assert_eq!(junk, before);
 }
 
 /// #12513: a marker written under the old 6 h-doubling ladder (rung 3 was
@@ -126,6 +180,7 @@ fn a_marker_from_the_old_ladder_is_due_now_once() {
             step: StepRole::ChampionMerge,
             rung: 3,
             next: now + chrono::Duration::days(4),
+            observation: None,
             head: None,
         })
     );
@@ -134,7 +189,7 @@ fn a_marker_from_the_old_ladder_is_due_now_once() {
     cooldowns.insert(9, StepRole::ChampionMerge, due(&old, StepRole::ChampionMerge, now).unwrap());
     assert!(!cooldowns.is_cooling(9, StepRole::ChampionMerge, now), "drawable this tick");
 
-    let (rewritten, rec) = advance(&old, StepRole::ChampionMerge, now, None);
+    let (rewritten, rec) = advance(&old, StepRole::ChampionMerge, now, None, None);
     assert_eq!(rec.rung, 4);
     assert_eq!(rec.next, now + chrono::Duration::hours(4));
     assert_eq!(due(&rewritten, StepRole::ChampionMerge, now), Some(rec.next));
@@ -153,6 +208,7 @@ fn a_marker_within_its_rung_delay_is_honoured() {
         step: StepRole::ChampionPromote,
         rung: 0,
         next: now + chrono::Duration::minutes(30),
+        observation: None,
         head: None,
     });
     assert_eq!(
@@ -165,6 +221,7 @@ fn a_marker_within_its_rung_delay_is_honoured() {
         step: StepRole::ChampionPromote,
         rung: 0,
         next: now + chrono::Duration::minutes(64),
+        observation: None,
         head: None,
     };
     assert_eq!(skewed.due_at(now), skewed.next);
@@ -186,7 +243,7 @@ fn advance_appends_then_climbs_and_leaves_the_park_record_alone() {
     let park =
         "<!-- loom:park Blocked by: (unstated) by=champion reason=\"champion merge-risk hold\" -->";
     let body = format!("Fixes the thing.\n\n{park}\n");
-    let (b1, r1) = advance(&body, StepRole::ChampionMerge, t0(), None);
+    let (b1, r1) = advance(&body, StepRole::ChampionMerge, t0(), None, None);
     assert_eq!(r1.rung, 0);
     assert_eq!(r1.next, t0() + chrono::Duration::hours(1));
     assert!(b1.contains(park), "{b1}");
@@ -195,7 +252,7 @@ fn advance_appends_then_climbs_and_leaves_the_park_record_alone() {
     assert_eq!(due(&b1, StepRole::ChampionPromote, t0()), None);
 
     let later = t0() + chrono::Duration::hours(7);
-    let (b2, r2) = advance(&b1, StepRole::ChampionMerge, later, None);
+    let (b2, r2) = advance(&b1, StepRole::ChampionMerge, later, None, None);
     assert_eq!(r2.rung, 1);
     assert_eq!(r2.next, later + chrono::Duration::hours(1));
     assert_eq!(parse(&b2).len(), 1, "one record, replaced in place");
@@ -208,6 +265,7 @@ fn render_and_parse_round_trip_and_garbage_is_ignored() {
         step: StepRole::ChampionPromote,
         rung: 3,
         next: t0(),
+        observation: None,
         head: None,
     };
     let line = render(&r);
@@ -230,7 +288,7 @@ fn strip_removes_only_the_marker() {
     let both = format!(
         "{body}\n<!-- loom:reeval step=champion_promote rung=1 next=2026-10-14T18:00:00Z -->"
     );
-    let (advanced, _) = advance(&both, StepRole::ChampionMerge, t0(), None);
+    let (advanced, _) = advance(&both, StepRole::ChampionMerge, t0(), None, None);
     assert_eq!(
         due(&advanced, StepRole::ChampionPromote, t0()),
         due(&both, StepRole::ChampionPromote, t0())
@@ -268,7 +326,7 @@ fn record_stamps_only_the_reported_pr_decision() {
         (StepRole::ChampionPromote, Some(head), None),
     ] {
         let mut forge = FakeForge::default();
-        let r = record(&mut forge, 7, step, t0(), reported).unwrap();
+        let r = record(&mut forge, 7, step, t0(), reported, None).unwrap();
         assert_eq!(r.head.as_deref(), expected);
         assert_eq!(parse(&forge.body), vec![r]);
     }
@@ -280,7 +338,7 @@ fn record_and_clear_go_through_the_forge() {
         body: "Body.".into(),
         ..FakeForge::default()
     };
-    let r = record(&mut forge, 12, StepRole::ChampionPromote, t0(), None).unwrap();
+    let r = record(&mut forge, 12, StepRole::ChampionPromote, t0(), None, None).unwrap();
     assert_eq!(r.rung, 0);
     assert_eq!(due(&forge.body, StepRole::ChampionPromote, t0()), Some(r.next));
 
@@ -294,5 +352,5 @@ fn record_and_clear_go_through_the_forge() {
     assert_eq!(forge.writes.len(), 2);
 
     forge.fail_read = true;
-    assert!(record(&mut forge, 12, StepRole::ChampionPromote, t0(), None).is_err());
+    assert!(record(&mut forge, 12, StepRole::ChampionPromote, t0(), None, None).is_err());
 }

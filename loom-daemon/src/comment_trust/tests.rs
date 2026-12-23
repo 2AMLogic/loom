@@ -200,6 +200,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
     const REVIEWED: &[(&str, &str)] = &[
         // Reads: `fetch_comment_bodies` returns trusted bodies only.
         ("claim_reconciliation.rs", "reader via forge::fetch_comment_bodies"),
+        // #17709: `latest_approval_at` dates the newest approved marker of a
+        // head from `LifecycleForge::trusted_comments_dated`, which
+        // `forge_merge_queue/gh_lifecycle.rs` filters through
+        // `TrustPolicy::trusted_listing` before any marker is read.
+        ("forge_merge_queue/forge.rs", "parses already-filtered dated comments"),
         (
             "claim_reconciliation/liveness.rs",
             "reader via TrustPolicy::trusted_records (#10235)",
@@ -258,6 +263,14 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // gh_lifecycle.rs`) filters through `TrustPolicy::for_root` before
         // `extract_latest_verdict_sha` sees a body.
         ("forge_merge_queue/lifecycle_tests.rs", "test fixture"),
+        // #16590: fixture only. Builds a canned verdict-marker body per trusted
+        // issuer to prove the grant and verdict readers follow the target
+        // checkout's comment policy; it reads no forge comments itself.
+        ("forge_merge_queue/authz_tests.rs", "test fixture"),
+        // #17666: fixture only. A fake `gh` serves the canned verdict comment to
+        // the group pass, whose reader (`forge_merge_queue/gh_lifecycle.rs`)
+        // filters through `TrustPolicy::for_root`.
+        ("forge_merge_queue/group_schedule_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
@@ -270,11 +283,21 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // review, PullMarkers::from_trusted passes TrustedComments::records().
         ("verdict_gate/independent.rs", "parses already-filtered records"),
         ("verdict_gate/independent/tests.rs", "test fixture"),
+        // #17488: synthetic second-review comment rows served by fake gh;
+        // the production reader (Gh::proof_comments) filters through TrustPolicy.
+        ("cli/pr_lease/second_review_tests.rs", "test fixture"),
         ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
         // It fetches nothing itself.
         ("champion_hold.rs", "parses already-filtered bodies"),
+        // Step discovery, Doctor planning, and held handback all apply
+        // TrustPolicy before passing comment bodies to the thrash detector.
+        ("champion_hold/review_thrash.rs", "parses already-filtered bodies"),
+        ("champion_hold/review_thrash/tests.rs", "test fixture"),
+        ("step_dispatch/review_thrash_tests.rs", "test fixture"),
+        ("champion_hold/doctor_grant/tests.rs", "test fixture"),
+        ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.
@@ -305,6 +328,14 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ),
         // Fixture only: a fake `gh` serving a canned comment listing.
         ("claim_reconciliation/verdict_send_back_tests.rs", "test fixture"),
+        // GhOrphanForge delegates to GhStackForge::trusted_comments, which
+        // calls sequence::fetch_trusted_bodies_as and filters via TrustPolicy.
+        ("claim_reconciliation/orphan_stack.rs", "reads trusted comment bodies"),
+        ("claim_reconciliation/orphan_stack_tests.rs", "test fixture"),
+        ("step_dispatch/gather_tests.rs", "test fixture"),
+        // #17593: bodies a caller is about to post, classified so a marked
+        // one is never routed through the Worker. Reads no forge comment.
+        ("forge_write_worker_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];

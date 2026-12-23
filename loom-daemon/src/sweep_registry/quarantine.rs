@@ -956,33 +956,6 @@ impl SweepRegistry {
         )
     }
 
-    /// Best-effort release of every currently-quarantined issue's
-    /// `loom:blocked` label before this registry is dropped (Issue #4110).
-    /// Workspace eviction ([`crate::workspace_pool::WorkspacePool::evict`])
-    /// discards this registry's in-memory state, including any live
-    /// quarantine and its reaper — so without this, an evicted workspace's
-    /// quarantined issues would sit at `loom:blocked` until the *next* full
-    /// daemon restart triggers the startup reconciliation pass
-    /// ([`crate::quarantine_reconciliation`]). Each release here is a single
-    /// best-effort attempt (no in-registry retry survives past eviction,
-    /// since the reaper that would drive it is gone); a failure is logged at
-    /// `warn` and left for the reconciliation pass to pick up at the next
-    /// restart. Returns the number of quarantines flushed (attempted).
-    pub fn flush_quarantines_for_eviction(&mut self) -> usize {
-        let issues: Vec<u32> = self.quarantined.keys().copied().collect();
-        for issue in &issues {
-            self.quarantined.remove(issue);
-            self.insta_crash_counts.remove(issue);
-            if !self.release_quarantine_label(*issue) {
-                log::warn!(
-                    "sweep_registry: eviction release for #{issue} failed — `loom:blocked` may \
-                     remain stranded until the next daemon-restart reconciliation pass (#4110)"
-                );
-            }
-        }
-        issues.len()
-    }
-
     /// Best-effort forge mutation on quarantine (#3939): add `loom:blocked`,
     /// remove `loom:issue`, and post an explanatory comment so the pause is
     /// visible to a human on the forge — not just in the daemon log. Skipped
@@ -2313,34 +2286,6 @@ exit 0
             3,
             "expected three attempts: two scripted failures then the successful retry; got: \
              {gh_calls:?}"
-        );
-    }
-
-    /// Eviction (Issue #4110): a workspace's live quarantines are released
-    /// before the pool drops the registry, instead of silently vanishing with
-    /// the reaper that would otherwise have retried them.
-    #[test]
-    fn flush_quarantines_for_eviction_releases_and_clears_state() {
-        let dir = tempdir().unwrap();
-        let gh_log = dir.path().join("gh-invocations.log");
-        let fake_gh = install_fake_gh(dir.path(), &gh_log, "", 0);
-
-        let mut config = SweepRegistryConfig::new(dir.path().to_path_buf());
-        config.gh_bin = Some(fake_gh);
-        config.skip_label_flip = false;
-        let mut registry = SweepRegistry::new(config);
-        registry.quarantined.insert(62, Utc::now());
-        registry.insta_crash_counts.insert(62, 3);
-
-        let flushed = registry.flush_quarantines_for_eviction();
-        assert_eq!(flushed, 1);
-        assert!(!registry.is_quarantined(62));
-        assert_eq!(registry.insta_crash_count(62), 0);
-
-        let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
-        assert!(
-            gh_calls.contains("issue edit 62 --remove-label loom:blocked --add-label loom:issue"),
-            "expected eviction to flush the real label-flip argv; got: {gh_calls:?}"
         );
     }
 

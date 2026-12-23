@@ -328,7 +328,8 @@ pub fn registered_repos(daemon_root: &Path) -> Option<Vec<Repo>> {
 /// write (`add_triage`), and the demotion's events read, label removal and
 /// comment.
 pub trait IntakeForge: DemoteForge<Repo> {
-    /// Every open issue (never a pull request) of `repo`.
+    /// Every open issue (never a pull request, never Champion's merge-risk
+    /// hold digest: [`super::rows_from_listing`]) of `repo`.
     ///
     /// # Errors
     /// The listing is incomplete or failed: the repo is skipped this pass.
@@ -580,16 +581,18 @@ impl IntakeForge for GhIntakeForge {
             Some(&repo.root),
             None,
         )?;
+        let policy = crate::comment_trust::TrustPolicy::for_root(&repo.root);
         // #12118: the walk journals `issue.estimate` for freshly curated
         // issues (was the stage-queue walk, removed with the sampler, #12316).
         crate::telemetry::kinds::issue_estimate::observe::observe(
             &repo.root,
             &repo.slug,
             &rows,
-            &crate::comment_trust::TrustPolicy::for_root(&repo.root),
+            &policy,
             Utc::now(),
         );
-        Ok(super::rows_from_listing(rows))
+        // #17660: Champion's hold digest never becomes an intake row.
+        Ok(super::rows_from_listing(rows, &policy))
     }
 
     fn may_write(&mut self, repo: &Repo) -> bool {
@@ -791,7 +794,7 @@ pub fn spawn_task(daemon_root: PathBuf) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             let root = daemon_root.clone();
-            // Re-resolved every tick, like `ci_telemetry`'s gate (#8848).
+            // Re-resolved every tick (#8848).
             let host_id = crate::sweep_registry::host_identity();
             let mut state = last_pass;
             let ticked = tokio::task::spawn_blocking(move || {

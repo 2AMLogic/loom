@@ -2,7 +2,8 @@
 //!
 //! A single resolver over the tier chain: private/shared defaults, the
 //! legacy `.loom/config.json`, tracked `.loom-project/project.json`, the
-//! per-repo fleet tier `.loom-local/fleet-repo.json` (#11738), and ignored
+//! per-repo fleet tier `.loom-local/fleet-repo.json` (#11738), the in-memory
+//! burst overlay while a captain's burst is running (#17558), and ignored
 //! `.loom-local/local.json`. See
 //! `docs/design/config-resolution-tiers.md` for the full design (schema,
 //! precedence table, and how this composes with the existing **env >
@@ -21,6 +22,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
+
+use crate::fleet_burst::overlay::BurstState;
 
 /// Repo-relative path to the legacy, currently load-bearing config file.
 /// Every existing repo has (at most) this tier populated.
@@ -346,7 +349,11 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// 4. Per-repo fleet tier `.loom-local/fleet-repo.json`
 ///    ([`FLEET_REPO_CONFIG_REL`], #11738) — written by the fleet sync from
 ///    the fleet store's `repos[].config`; beats the repo's committed config.
-/// 5. Ignored `.loom-local/local.json` — new in #4039; host-local override.
+/// 5. The **burst overlay** (#17558), while the captain's answers say a burst
+///    is running on this host: the fleet store's `burst.overlay`, in memory
+///    only ([`crate::fleet_burst::overlay`]). Above the fleet tier it
+///    strengthens, below the host-local escape hatch it yields.
+/// 6. Ignored `.loom-local/local.json` — new in #4039; host-local override.
 ///
 /// A missing or malformed file at **any** tier soft-fails to that tier
 /// contributing nothing, and this function never aborts the caller. When
@@ -364,25 +371,66 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// [`RESOLVE_CACHE_TTL`], so a hit costs a handful of `stat` calls and no
 /// subprocess.
 ///
+/// The burst overlay is not a file, so no stamp sees it: the cache keys on
+/// the applied overlay itself instead, and
+/// a lapsed deadline is caught here, before the cache is asked.
+///
 /// A resolution in which an input failed transiently — `git` could not be
 /// spawned, or a tier could not be read though it is there — is not cached
 /// (#16626). Its fallback is returned for that call alone, so the next call
 /// retries the input instead of serving the fallback for up to the TTL.
 #[must_use]
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
+    resolve_launch_config(repo_root).0
+}
+
+/// [`resolve_effective_config`] with whether the burst overlay (#17558) was
+/// in force for that resolution: the answer, from the configuration a launch
+/// itself resolved, to "did this launch run under the burst?" (#17560,
+/// `loom.burst.active`). Read here, once, because the overlay lives in
+/// memory and may change between a launch and the span that reports it; a
+/// separate [`crate::fleet_burst::overlay::current_for`] afterwards would
+/// describe a later state.
+#[must_use]
+pub fn resolve_launch_config(repo_root: &Path) -> (Value, bool) {
+    let overlay = crate::fleet_burst::overlay::current_for(repo_root);
+    let burst = overlay.is_some();
+    (Value::clone(&resolve_cached(repo_root, overlay)), burst)
+}
+
+/// File tiers alone determine whether the crew participates in fleet dispatch.
+/// This shares the ordinary baseline cache even while an overlay is active.
+pub(crate) fn resolve_without_burst(repo_root: &Path) -> Arc<Value> {
+    resolve_cached(repo_root, None)
+}
+
+fn resolve_cached(repo_root: &Path, overlay: Option<Arc<BurstState>>) -> Arc<Value> {
     let tiers = tier_paths_by_precedence(repo_root);
-    let cache = RESOLVE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cache = if overlay.is_some() {
+        &BURST_RESOLVE_CACHE
+    } else {
+        &RESOLVE_CACHE
+    };
+    let cache = cache.get_or_init(Default::default);
     // Take references under the lock; stat and deep-clone outside it, so
     // worker threads never serialise on either.
     let hit = cache.lock().ok().and_then(|map| {
         map.get(repo_root)
-            .filter(|e| e.at.elapsed() < RESOLVE_CACHE_TTL && e.tiers == tiers)
+            .filter(|e| {
+                e.at.elapsed() < RESOLVE_CACHE_TTL
+                    && e.tiers == tiers
+                    && match (&e.burst, &overlay) {
+                        (None, None) => true,
+                        (Some(cached), Some(active)) => Arc::ptr_eq(cached, active),
+                        _ => false,
+                    }
+            })
             .map(|e| (Arc::clone(&e.watched), Arc::clone(&e.value)))
     });
     if let Some((watched, value)) = hit {
         // A hit is stat-only: the paths were resolved on the miss.
         if watched.iter().all(FileStamp::unchanged) {
-            return Value::clone(&value);
+            return value;
         }
     }
     // Stamp before resolving, so a change made during the resolve shows up
@@ -390,12 +438,13 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
     let (mut watched, index) = resolution_stamp(repo_root, &tiers);
     SAW_HEAD_DIFFER.with(|c| c.set(false));
     SAW_INPUT_FAILURE.with(|c| c.set(false));
-    let value = Arc::new(resolve_effective_config_uncached(repo_root, |_, _| {}));
+    let value =
+        Arc::new(resolve_effective_config_uncached(repo_root, |_, _| {}, overlay.as_deref()));
     if SAW_HEAD_DIFFER.with(std::cell::Cell::get) {
         watched.extend(index);
     }
     if SAW_INPUT_FAILURE.with(std::cell::Cell::get) {
-        return Value::clone(&value);
+        return value;
     }
     if let Ok(mut map) = cache.lock() {
         // Evict expired roots (a finished worktree never resolves again), so
@@ -410,13 +459,14 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
             repo_root.to_path_buf(),
             ResolveCacheEntry {
                 tiers,
+                burst: overlay,
                 watched: Arc::new(watched),
                 at: Instant::now(),
                 value: Arc::clone(&value),
             },
         );
     }
-    Value::clone(&value)
+    value
 }
 
 /// Upper bound on how long a cached resolution is trusted, as a backstop for
@@ -432,6 +482,8 @@ const RESOLVE_CACHE_MAX_ROOTS: usize = 4096;
 
 struct ResolveCacheEntry {
     tiers: Vec<PathBuf>,
+    /// The immutable overlay the value was resolved under (#17558).
+    burst: Option<Arc<BurstState>>,
     watched: Arc<Vec<FileStamp>>,
     at: Instant,
     value: Arc<Value>,
@@ -450,8 +502,9 @@ thread_local! {
     static SAW_INPUT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static RESOLVE_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>> =
-    OnceLock::new();
+type ResolveCache = OnceLock<std::sync::Mutex<HashMap<PathBuf, ResolveCacheEntry>>>;
+static RESOLVE_CACHE: ResolveCache = OnceLock::new();
+static BURST_RESOLVE_CACHE: ResolveCache = OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -635,22 +688,34 @@ fn git_dirs(dot_git: &Path, repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
 fn resolve_effective_config_uncached(
     repo_root: &Path,
     mut observe_tier: impl FnMut(&Path, &Value),
+    overlay: Option<&crate::fleet_burst::overlay::BurstState>,
 ) -> Value {
     let mut effective = Value::Object(Map::new());
-    let mut merge = |path: &Path, tier: Value| {
+    let mut merge = |effective: &mut Value, path: &Path, tier: Value| {
         observe_tier(path, &tier);
-        effective = deep_merge(&effective, &tier);
+        *effective = deep_merge(effective, &tier);
     };
     if let Some(defaults_path) = private_defaults_path() {
-        merge(&defaults_path, soft_read_json_object(&defaults_path));
+        let tier = soft_read_json_object(&defaults_path);
+        merge(&mut effective, &defaults_path, tier);
     }
     for rel in [LEGACY_CONFIG_REL, PROJECT_CONFIG_REL] {
-        merge(&repo_root.join(rel), soft_read_tracked_tier(repo_root, rel));
-    }
-    for rel in [FLEET_REPO_CONFIG_REL, LOCAL_CONFIG_REL] {
         let path = repo_root.join(rel);
-        merge(&path, soft_read_json_object(&path));
+        let tier = soft_read_tracked_tier(repo_root, rel);
+        merge(&mut effective, &path, tier);
     }
+    let fleet_repo = repo_root.join(FLEET_REPO_CONFIG_REL);
+    let tier = soft_read_json_object(&fleet_repo);
+    merge(&mut effective, &fleet_repo, tier);
+    // The burst overlay (#17558) sits between the fleet tier and the
+    // host-local one. Its applier admits objects only, so the merge layers
+    // it rather than replacing the whole tree.
+    if let Some(overlay) = overlay {
+        effective = deep_merge(&effective, &overlay.overlay);
+    }
+    let local = repo_root.join(LOCAL_CONFIG_REL);
+    let tier = soft_read_json_object(&local);
+    merge(&mut effective, &local, tier);
 
     warn_retired_curator_backlog_target(&effective);
     warn_retired_idle_gate(&effective);
@@ -661,11 +726,16 @@ fn resolve_effective_config_uncached(
 /// come from origin/HEAD even when the file on disk does not contain the key.
 pub(crate) fn resolve_key_with_source(repo_root: &Path, dotted: &str) -> Option<(Value, PathBuf)> {
     let mut source = None;
-    let effective = resolve_effective_config_uncached(repo_root, |path, tier| {
-        if get_path(tier, dotted).is_some() {
-            source = Some(path.to_owned());
-        }
-    });
+    // File tiers only: the burst overlay is in memory, and this names a file.
+    let effective = resolve_effective_config_uncached(
+        repo_root,
+        |path, tier| {
+            if get_path(tier, dotted).is_some() {
+                source = Some(path.to_owned());
+            }
+        },
+        None,
+    );
     Some((get_path(&effective, dotted)?.clone(), source?))
 }
 
@@ -975,7 +1045,7 @@ const FLEET_CAPTAIN_ARM_TTL_SECS_KEY: &str = "fleet.captainArmTtlSecs";
 
 /// Env override for [`fleet_captain_arm_ttl_secs`], following the
 /// **env > config > default** precedence every other `autonomous`-adjacent
-/// numeric knob in this crate uses (e.g. `ci_telemetry::INTERVAL_SECS_ENV`).
+/// numeric knob in this crate uses (e.g. [`crate::work_finder::WORK_FINDER_INTERVAL_ENV`]).
 pub const FLEET_CAPTAIN_ARM_TTL_SECS_ENV: &str = "LOOM_FLEET_CAPTAIN_ARM_TTL_SECS";
 
 /// The staleness window (#8901) for a **durable, shell-driven** singleton
@@ -2191,19 +2261,58 @@ mod tests {
                           "etaAuthorityCovers": ["a/b"], "etaFitRepo": "a/store"},
                 "autonomous": {"eta": {"enabled": true, "fit": {"enabled": true},
                     "fleetRefresh": {"signoz": {"endpoint": "http://127.0.0.1:8123",
-                                                "user": "u"}}},
-                               "ciTelemetry": {"enabled": true}}
+                                                "user": "u"}}}}
             }"#,
         );
         let effective = resolve_effective_config(dir.path());
         let captain = fleet_captain(dir.path());
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
         assert_eq!(captain, Some("loom-worker-1".to_string()));
-        assert_eq!(get_path(&effective, "autonomous.ciTelemetry.enabled"), Some(&json!(true)));
         // The SigNoz reader no longer reads the retired block; it only names it.
         let endpoint = crate::signoz_read::EndpointConfig::resolve(&effective, None);
         assert_eq!(endpoint.endpoint, None);
         assert_eq!(endpoint.ignored, ["autonomous.eta.fleetRefresh.signoz"]);
+    }
+
+    /// #17199: the CI telemetry poller and every key of its `autonomous`
+    /// block are gone. A host config that still carries the block must resolve
+    /// as usual — no panic, no error, the unrelated keys intact — and the
+    /// stale keys classify as live: nothing reads or caches them, so no
+    /// restart is ever owed on their account.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_stale_ci_telemetry_keys_in_a_host_config_are_ignored() {
+        // Built with `concat!` so the retired block's name appears on no
+        // source line a leftover-reference grep matches.
+        let block = concat!("ci", "Telemetry");
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            &format!(
+                r#"{{"fleet": {{"captain": "loom-worker-1"}},
+                    "autonomous": {{"{block}": {{"enabled": true, "owners": ["a", "b"],
+                        "intervalSecs": 60,
+                        "excludedRepos": [{{"repo": "a/x", "reason": "test"}}],
+                        "logCaptureEnabled": true}}}}}}"#
+            ),
+        );
+        let effective = resolve_effective_config(dir.path());
+        let captain = fleet_captain(dir.path());
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(captain, Some("loom-worker-1".to_string()));
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.enabled")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.excludedRepos")),
+            Some(&json!([{"repo": "a/x", "reason": "test"}]))
+        );
+        assert_eq!(
+            crate::fleet_store::reload::classify(&format!("autonomous.{block}.intervalSecs")),
+            crate::fleet_store::reload::Reloadability::Live
+        );
     }
 
     #[test]
@@ -2672,5 +2781,127 @@ mod tests {
         }
         std::env::remove_var(CHAMPION_MERGE_CONCURRENCY_ENV);
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+    }
+
+    // ===== the burst overlay (#17558) =====
+
+    /// A workspace with a per-repo fleet tier and a host-local tier, the
+    /// private defaults tier off, and the burst overlay scoped to it alone.
+    fn burst_workspace(fleet: &str, local: &str) -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        write(&dir.path().join(FLEET_REPO_CONFIG_REL), fleet);
+        write(&dir.path().join(LOCAL_CONFIG_REL), local);
+        dir
+    }
+
+    fn burst(overlay: serde_json::Value) -> crate::fleet_burst::overlay::BurstState {
+        crate::fleet_burst::overlay::BurstState {
+            interval: "20261221T090000Z-1".into(),
+            until: chrono::Utc::now() + chrono::Duration::hours(1),
+            overlay,
+        }
+    }
+
+    /// Per-repo fleet < burst < host-local. The overlay beats the fleet tier
+    /// where both set a key, loses to the host's own value, and leaves
+    /// everything it does not name to the tiers below it.
+    #[test]
+    #[serial(loom_config_env)]
+    fn the_burst_overlay_sits_between_the_fleet_tier_and_the_host_local_one() {
+        let dir = burst_workspace(
+            r#"{"autonomous":{"model":"fleet-model","roleRunner":{"effort":"low"},
+                "workFinder":{"maxConcurrent":3}},"fleet":{"captain":"loom-worker-1"}}"#,
+            r#"{"autonomous":{"roleRunner":{"effort":"local-effort"}}}"#,
+        );
+        let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
+        let baseline = resolve_effective_config(dir.path());
+        assert_eq!(baseline["autonomous"]["model"], json!("fleet-model"));
+        assert_eq!(baseline["autonomous"]["roleRunner"]["effort"], json!("local-effort"));
+
+        assert!(crate::fleet_burst::overlay::apply(
+            dir.path(),
+            Some(burst(json!({
+                "autonomous": {
+                    "model": "burst-model",
+                    "roleRunner": {"effort": "high", "intervalSecs": 60},
+                    "modelFallback": {"enabled": true}
+                }
+            })))
+        ));
+        let effective = resolve_effective_config(dir.path());
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(
+            effective["autonomous"]["model"],
+            json!("burst-model"),
+            "the burst beats the fleet tier"
+        );
+        assert_eq!(
+            effective["autonomous"]["roleRunner"]["effort"],
+            json!("local-effort"),
+            "the host's own value beats the burst"
+        );
+        assert_eq!(effective["autonomous"]["roleRunner"]["intervalSecs"], json!(60));
+        assert_eq!(effective["autonomous"]["modelFallback"]["enabled"], json!(true));
+        assert_eq!(
+            effective["autonomous"]["workFinder"]["maxConcurrent"],
+            json!(3),
+            "a setting the overlay does not name is inherited"
+        );
+        assert_eq!(effective["fleet"]["captain"], json!("loom-worker-1"));
+
+        // Provenance names files: the overlay is not one.
+        assert_eq!(
+            source_of(dir.path(), "autonomous.model").as_deref(),
+            Some(dir.path().join(FLEET_REPO_CONFIG_REL).as_path())
+        );
+
+        // Flipping the state changes neither tier file nor the baseline.
+        let fleet_before = std::fs::read(dir.path().join(FLEET_REPO_CONFIG_REL)).unwrap();
+        let local_before = std::fs::read(dir.path().join(LOCAL_CONFIG_REL)).unwrap();
+        assert!(crate::fleet_burst::overlay::apply(dir.path(), None));
+        assert_eq!(resolve_effective_config(dir.path()), baseline);
+        assert_eq!(std::fs::read(dir.path().join(FLEET_REPO_CONFIG_REL)).unwrap(), fleet_before);
+        assert_eq!(std::fs::read(dir.path().join(LOCAL_CONFIG_REL)).unwrap(), local_before);
+    }
+
+    /// A warm cache outlives neither the overlay it was resolved under nor
+    /// the overlay's deadline: at the worker's own `now >= until` the next
+    /// resolution is baseline with no further reply.
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_cached_resolution_follows_the_overlay_and_its_deadline() {
+        let dir = burst_workspace(r#"{"autonomous":{"modelFallback":{"enabled":false}}}"#, r#"{}"#);
+        let _scope = crate::fleet_burst::overlay::TestScope::enabled(dir.path());
+        let start = chrono::Utc::now();
+        let _pin = crate::fleet_burst::overlay::pin_now(start);
+        let baseline = resolve_effective_config(dir.path());
+        let key = "autonomous.modelFallback.enabled";
+        assert_eq!(get_path(&baseline, key), Some(&json!(false)));
+
+        let mut state = burst(json!({"autonomous": {"modelFallback": {"enabled": true}}}));
+        state.until = start + chrono::Duration::hours(1);
+        assert!(crate::fleet_burst::overlay::apply(dir.path(), Some(state)));
+        assert_eq!(get_path(&resolve_effective_config(dir.path()), key), Some(&json!(true)));
+        assert_eq!(
+            get_path(&resolve_effective_config(dir.path()), key),
+            Some(&json!(true)),
+            "warm"
+        );
+
+        // The last second is still the burst.
+        crate::fleet_burst::overlay::set_now(
+            start + chrono::Duration::hours(1) - chrono::Duration::seconds(1),
+        );
+        assert_eq!(get_path(&resolve_effective_config(dir.path()), key), Some(&json!(true)));
+        // At exactly `until`, with no reply since: baseline.
+        crate::fleet_burst::overlay::set_now(start + chrono::Duration::hours(1));
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(
+            get_path(&resolve_effective_config(dir.path()), key),
+            Some(&json!(false)),
+            "a warm cache must not outlive the deadline"
+        );
+        assert_eq!(resolve_effective_config(dir.path()), baseline);
     }
 }

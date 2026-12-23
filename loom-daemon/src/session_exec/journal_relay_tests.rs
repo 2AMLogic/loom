@@ -15,6 +15,7 @@ fn launch(env: &[&str]) -> super::super::HostArgs {
         env: env.iter().map(|e| (*e).to_string()).collect(),
         child_env: Vec::new(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec!["true".into()],
     }
 }
@@ -284,7 +285,12 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
     pick_journal::record_review(31, HEAD);
     pick_journal::record_ci_refusal(31, "ci_red", Some(HEAD));
     pick_journal::record_verdict(31, "approved", Some(HEAD));
-    pick_journal::record_handback(7, HEAD);
+    crate::cli::forge_verdict_cmd::journal_handback(
+        7,
+        &crate::doctor_handback::Outcome::HandedBack,
+        Some(HEAD),
+        false,
+    );
     pick_journal::set_test_journal(None);
     assert!(!host.exists(), "nothing of the container's has reached the host yet");
 
@@ -329,7 +335,10 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
         "{entries:?}"
     );
     assert!(wrote(2, 31, "approved", pick_journal::VERDICT_LABELS_BY), "{entries:?}");
-    assert!(wrote(3, 7, "handed_back", pick_journal::DOCTOR_HANDBACK_BY), "{entries:?}");
+    assert!(
+        wrote(3, 7, "handback_succeeded", pick_journal::DOCTOR_HANDBACK_BY),
+        "{entries:?}"
+    );
     assert_eq!(entries.len(), 4);
 
     // The host's step end, on the relayed file alone.
@@ -343,6 +352,7 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
             sweep_id: "step-judge-31-1".into(),
             step: StepRole::Judge,
             item: 31,
+            end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
             log: root.path().join("no-such.log"),
             hold_auth_before: None,
         },

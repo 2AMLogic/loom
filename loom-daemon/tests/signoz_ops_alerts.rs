@@ -19,10 +19,10 @@
 //! at 15:20Z (total 386 GB) and stays 0; a second host drains 20 GB/h from 99 GB, the
 //! rate the operator measured on loom-worker-1 after its 19:00Z recovery.
 //!
-//! The work-finder rule fires when a host still heartbeating has not exported a
-//! `loom.queue.issues` tick for more than 2x its own observed tick interval
-//! (floored at 300 s). Replay: loom-worker-1's finder stops at 14:04Z while
-//! `host.health` continues, as on 2026-10-08.
+//! The work-finder rule fires when a host still heartbeating has not exported
+//! `loom.dispatch.max_concurrent` for more than 2x its own observed completion
+//! interval (floored at 300 s). Replays cover the 2026-10-08 stall and paired
+//! queue batches on healthy and stalled ten-minute finders.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "common/clickhouse_local.rs"]
@@ -34,6 +34,9 @@ use std::collections::BTreeMap;
 
 use clickhouse_local::CLICKHOUSE_IMAGE;
 
+const QUEUE_ISSUES: &str = "loom.queue.issues";
+const FLEET_SEEN: &str = "loom.dispatch.candidates";
+const COMPLETED_TICK: &str = "loom.dispatch.max_concurrent";
 const DISK_LOW: &str =
     include_str!("../../defaults/observability/signoz/alerts/host-disk-low.json");
 const DISK_CRITICAL: &str =
@@ -156,7 +159,7 @@ fn every_metric_the_rules_read_is_emitted_by_the_daemon() {
         "loom.host.worktree_volume.free_bytes",
         "loom.host.worktree_volume.total_bytes",
         "loom.host.uptime_seconds",
-        "loom.queue.issues",
+        COMPLETED_TICK,
     ] {
         assert!(emitted.contains(&format!("\"{metric}\"")), "daemon no longer emits {metric}");
         let quoted = format!("'{metric}'");
@@ -174,12 +177,268 @@ fn work_finder_rule_judges_live_hosts_on_their_own_interval() {
     let rule = parse(WORK_FINDER);
     let q = query(&rule);
     assert_eq!(rule["alertType"], "METRIC_BASED_ALERT");
-    assert!(q.contains("metric = 'loom.queue.issues'"), "ticks come from the per-tick gauge");
+    assert!(q.contains(&format!("metric = '{COMPLETED_TICK}'")));
+    assert!(!q.contains(QUEUE_ISSUES), "two queue batches cannot measure the interval");
+    assert!(!q.contains(FLEET_SEEN), "the Fleet listed count can also arrive twice");
     assert!(q.contains("metric = 'loom.host.uptime_seconds'"), "liveness is host.health");
     assert!(q.contains("greatest(300, 2 * "), "2x the observed interval, floored at 300 s");
     assert!(q.contains("WHERE length(ticks) > 0"), "a disabled finder is not judged");
     assert!(q.contains("last_health_ms >= end_ms - 600000"), "a dead host is not judged");
     assert_eq!(rule["labels"]["severity"], "critical");
+}
+
+/// Run a slow draw across a minute boundary and a fast draw within a single
+/// minute through the queue publisher. Each element is one OTLP envelope.
+fn fleet_queue_batches() -> &'static [loom_daemon::telemetry::MetricPointsRecord] {
+    use chrono::{TimeDelta, Utc};
+    use loom_daemon::observability::{ops, queue::DurableQueue};
+    use loom_daemon::telemetry::{ops::MetricName, MetricPointsRecord, TelemetryRecord};
+    use loom_daemon::types::QueueDisposition;
+    use loom_daemon::work_finder::{
+        self, ready_queue::TickQueueRow, PendingListedQueue, TickReport,
+    };
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static BATCHES: OnceLock<Vec<MetricPointsRecord>> = OnceLock::new();
+    BATCHES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(DurableQueue::open(dir.path().join("ops.jsonl"), 128));
+        ops::register_global_ops_sink(ops::OpsSink::new(queue.clone(), "fixture"));
+        let report = TickReport {
+            queue: (1..=2)
+                .map(|number| TickQueueRow {
+                    key: work_finder::PriorityCandidate {
+                        number,
+                        ..Default::default()
+                    },
+                    disposition: None,
+                    detail: None,
+                    updated_at: None,
+                    held_until: None,
+                    story_points: None,
+                    step: None,
+                })
+                .collect(),
+            seen: 2,
+            ..Default::default()
+        };
+
+        // Start with a closed source minute so the timer can fire while the
+        // draw is still in flight, without sleeping for a minute in the test.
+        let slow_listed = Utc::now() - TimeDelta::seconds(65);
+        let previous_complete = slow_listed - TimeDelta::minutes(2);
+        let empty = TickReport::default();
+        ops::queue::record_queue(&work_finder::tick_summary(
+            &empty,
+            2,
+            previous_complete,
+            &[],
+            None,
+        ));
+        ops::dispatch::record_tick(&empty, 2, previous_complete, previous_complete, &[]);
+        work_finder::publish_tick_summary_at(&empty, 2, previous_complete);
+        let pending = PendingListedQueue::start(&report, slow_listed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !queue.peek_batch(128).iter().any(|e| {
+            matches!(&e.record, TelemetryRecord::MetricPoints(r) if r.captured_at == slow_listed)
+        }) {
+            assert!(Instant::now() < deadline, "slow listing must arrive before completion");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pending.finish(), Some(slow_listed));
+        let mut drawn = report.clone();
+        drawn.dispatched = 1;
+        drawn.deferred_capacity = 1;
+        drawn.queue[0].disposition = Some(QueueDisposition::Dispatched);
+        drawn.queue[1].disposition = Some(QueueDisposition::DeferredCapacity);
+        let (slow_complete, _) =
+            work_finder::publish_tick(&drawn, 2, slow_listed, &[], None, Default::default());
+        assert!(
+            PendingListedQueue::start(&report, slow_complete).is_none(),
+            "the following tick must leave the preceding completion's minute alone"
+        );
+
+        // Exercise cancellation with a still-open deadline independent of
+        // how close the test runner is to a real UTC minute boundary.
+        let next_minute = slow_complete.timestamp().div_euclid(60) + 1;
+        let fast_listed = chrono::DateTime::from_timestamp(next_minute * 60 + 10, 0).unwrap();
+        let fast_complete = fast_listed + TimeDelta::seconds(5);
+        let pending = PendingListedQueue::start(&report, fast_listed).unwrap();
+        assert_eq!(pending.finish(), None, "the fast completion supersedes its listing");
+        drawn.dispatched = 2;
+        drawn.deferred_capacity = 0;
+        drawn.queue[1].disposition = Some(QueueDisposition::Dispatched);
+        ops::queue::record_queue(&work_finder::tick_summary(&drawn, 2, fast_complete, &[], None));
+        ops::dispatch::record_tick(&drawn, 2, fast_listed, fast_complete, &[]);
+
+        let records: Vec<_> = queue
+            .peek_batch(128)
+            .into_iter()
+            .filter_map(|e| match e.record {
+                TelemetryRecord::MetricPoints(record) => Some(record),
+                _ => None,
+            })
+            .collect();
+        let cadence: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r.points
+                    .iter()
+                    .any(|p| p.name == MetricName::DispatchMaxConcurrent)
+            })
+            .map(|r| r.captured_at)
+            .collect();
+        assert_eq!(
+            cadence,
+            [previous_complete, slow_complete, fast_complete],
+            "only completed ticks emit cadence, with the completion clock"
+        );
+        let fleet_seen: Vec<_> = records
+            .iter()
+            .flat_map(|r| {
+                r.points
+                    .iter()
+                    .filter(|p| p.name == MetricName::DispatchCandidates)
+                    .map(move |_| r.captured_at)
+            })
+            .collect();
+        assert_eq!(
+            fleet_seen,
+            [previous_complete, slow_listed, slow_complete, fast_complete],
+            "Fleet's seen gauge must be emitted once per queue batch"
+        );
+        let batches: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.points.iter().any(|p| p.name == MetricName::QueueIssues))
+            .collect();
+        assert_eq!(
+            batches.iter().map(|r| r.captured_at).collect::<Vec<_>>(),
+            [previous_complete, slow_listed, slow_complete, fast_complete]
+        );
+        batches
+    })
+}
+
+#[test]
+fn fleet_queue_publishes_the_listed_snapshot_only_in_its_own_minute() {
+    use loom_daemon::telemetry::ops::{MetricName, MetricValue};
+    for (batch, expected) in
+        fleet_queue_batches()
+            .iter()
+            .zip([(0, 0, 0), (2, 0, 0), (0, 1, 1), (0, 0, 2)])
+    {
+        let count = |reason| {
+            batch
+                .points
+                .iter()
+                .find(|p| p.name == MetricName::QueueIssues && p.labels["reason"] == reason)
+                .unwrap()
+                .value
+        };
+        for (reason, value) in [
+            ("undrawn", expected.0),
+            ("deferred_capacity", expected.1),
+            ("dispatched", expected.2),
+        ] {
+            assert_eq!(count(reason), MetricValue::Int(value), "{reason}");
+        }
+        let seen = expected.0 + expected.1 + expected.2;
+        for name in [MetricName::DispatchCandidates, MetricName::QueueSeen] {
+            let point = batch.points.iter().find(|p| p.name == name).unwrap();
+            assert!(point.labels.is_empty(), "Fleet groups seen by host and instance only");
+            assert_eq!(point.value, MetricValue::Int(seen), "{name:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn replayed_fleet_queue_uses_completion_after_fast_and_slow_draws() {
+    use loom_daemon::telemetry::ops::{MetricName, MetricValue};
+    use std::fmt::Write;
+
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let mut sql = String::from(
+        "CREATE TABLE samples (metric String, state String, reason String, ms Int64, value Int64)
+         ENGINE = MergeTree ORDER BY (metric, state, reason, ms);
+         SYSTEM STOP MERGES samples;
+         SET max_threads = 4, merge_tree_min_rows_for_concurrent_read = 1,
+             merge_tree_min_bytes_for_concurrent_read = 1;\n",
+    );
+    let batches = fleet_queue_batches();
+    let fast_completion = batches[3].captured_at;
+    // Replay the reviewed behavior as a control in another minute: the same
+    // listed values arrive in their own INSERT five seconds before completion.
+    let control_completion = fast_completion + chrono::TimeDelta::minutes(1);
+    let control = [
+        (&batches[1], control_completion - chrono::TimeDelta::seconds(5)),
+        (&batches[3], control_completion),
+    ];
+    for (batch, at) in batches.iter().map(|b| (b, b.captured_at)).chain(control) {
+        // Separate INSERTs reproduce independent parts, as at the gateway.
+        let rows: Vec<_> = batch
+            .points
+            .iter()
+            .filter(|p| matches!(p.name, MetricName::QueueIssues | MetricName::DispatchCandidates))
+            .map(|p| {
+                let (state, reason) = if p.name == MetricName::QueueIssues {
+                    assert_eq!(p.labels.len(), 2, "Fleet groups queue series by state and reason");
+                    (p.labels["state"].as_str(), p.labels["reason"].as_str())
+                } else {
+                    assert!(p.labels.is_empty(), "Fleet reads seen without attribute groups");
+                    ("", "")
+                };
+                let MetricValue::Int(v) = p.value else {
+                    panic!("integer gauge")
+                };
+                format!(
+                    "('{}','{state}','{reason}',{},{v})",
+                    p.name.as_str(),
+                    at.timestamp_millis()
+                )
+            })
+            .collect();
+        writeln!(sql, "INSERT INTO samples VALUES {};", rows.join(",")).unwrap();
+        // Fleet's query A sums each reason's newest 60-second bucket and
+        // dates the total to the oldest contributor. Query B reads its listed
+        // count from DispatchCandidates with the same latest aggregation.
+        // A missing completion zero or a stale seen point would leave the
+        // displayed fields on different source minutes.
+        let expected_minute = at.timestamp().div_euclid(60) * 60;
+        writeln!(
+            sql,
+            "SELECT maxIf(v, metric='{FLEET_SEEN}'),
+                    sumIf(v, metric='{QUEUE_ISSUES}' AND state='ready'),
+                    sumIf(v, metric='{QUEUE_ISSUES}' AND state='running'),
+                    min(toUnixTimestamp(newest)) = {expected_minute}, max(n)
+            FROM (SELECT metric, state, reason, argMax(sample, minute) AS v,
+                         max(minute) AS newest, max(points) AS n
+                  FROM (SELECT metric, state, reason, anyLast(value) AS sample, count() AS points,
+                               toStartOfMinute(toDateTime(intDiv(ms, 1000))) AS minute
+                        FROM samples GROUP BY metric, state, reason, minute)
+                  GROUP BY metric, state, reason);"
+        )
+        .unwrap();
+    }
+    let out = clickhouse_local::clickhouse(&sql, "TSV");
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(
+        &lines[..5],
+        [
+            "0\t0\t0\t1\t1",
+            "2\t2\t0\t1\t1",
+            "2\t1\t1\t1\t1",
+            "2\t0\t2\t1\t1",
+            "2\t2\t0\t1\t1"
+        ]
+    );
+    // Either value can win the control. Its two observations for each series
+    // in the same bucket are the deterministic witness of that ambiguity.
+    assert_eq!(lines[5].split('\t').next_back(), Some("2"));
 }
 
 // ---------------------------------------------------------------- replay ----
@@ -412,12 +671,16 @@ fn replayed_mixed_readings_within_a_minute_do_not_page() {
     }
 }
 
-/// One work-finder tick: the `loom.queue.issues` gauges a tick exports, all
-/// stamped with the same instant (two dispositions here).
-fn tick(m: &mut Metrics, name: &str, id: &str, ts: i64) {
+fn queue_batch(m: &mut Metrics, name: &str, id: &str, ts: i64) {
     for state in ["ready", "running"] {
-        m.point_with("loom.queue.issues", name, id, state, ts, 1.0);
+        m.point_with(QUEUE_ISSUES, name, id, state, ts, 1.0);
     }
+    m.point_with(FLEET_SEEN, name, id, "", ts, 2.0);
+}
+
+fn tick(m: &mut Metrics, name: &str, id: &str, ts: i64) {
+    queue_batch(m, name, id, ts);
+    m.point_with(COMPLETED_TICK, name, id, "", ts, 0.0);
 }
 
 fn heartbeat(m: &mut Metrics, name: &str, id: &str, ts: i64) {
@@ -477,6 +740,32 @@ fn replayed_work_finder_stall_on_a_live_host_pages_within_one_interval() {
         firing(WORK_FINDER, &f, at(15, 11)),
         ["host-e1d4c843", "loom-worker-1", "loom-worker-4"]
     );
+}
+
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn replayed_paired_queue_batches_keep_the_ten_minute_stall_deadline() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let mut m = Metrics::default();
+    let end = T0 + 144 * 600;
+    for (host, completed) in [("healthy", 144), ("stalled", 142)] {
+        for i in 0..completed {
+            let start = T0 + i * 600;
+            queue_batch(&mut m, host, host, start + 60);
+            tick(&mut m, host, host, start + 65);
+        }
+        heartbeat(&mut m, host, host, end - 60);
+    }
+    // An in-progress listing can keep the visible count fresh without
+    // proving that the work finder has completed another tick.
+    queue_batch(&mut m, "stalled", "stalled", end - 120);
+    let fixture = m.script();
+    // Healthy last completed 535 s ago, within the 1200 s deadline. A
+    // stale-rule regression that learns from all queue samples sees a 5 s
+    // median gap and applies the 300 s floor, paging the healthy host too.
+    assert_eq!(firing(WORK_FINDER, &fixture, end), ["stalled"]);
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

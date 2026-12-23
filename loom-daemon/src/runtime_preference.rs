@@ -121,6 +121,7 @@ pub use resolve::{
 };
 
 use crate::runtime_admission::{canonical_role, ResolvedRuntime, RuntimeRejection, RuntimeSource};
+use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
 use serde_json::Value;
 use std::path::Path;
 
@@ -136,6 +137,9 @@ pub enum PreferenceSource {
     /// A Builder draw pinned to Codex after two failed GLM attempts on its
     /// issue (#16802): the walk ran over that one tap.
     Escalation,
+    /// A rate-limited step's relaunch on the runtime it ran on (#16601): the
+    /// walk ran over that one tap.
+    Relaunch,
 }
 
 impl PreferenceSource {
@@ -146,6 +150,7 @@ impl PreferenceSource {
             Self::FleetPreference => "preference",
             Self::RoleDraw => "role-draw",
             Self::Escalation => "escalation",
+            Self::Relaunch => "relaunch",
         }
     }
 }
@@ -471,7 +476,7 @@ pub fn resolve_for_dispatch_with(
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: false,
-        escalation: None,
+        ..Default::default()
     };
     let mut decision = resolve_runtime_contained(root, role, explicit, now, context, preparer)?;
     if let Some(marker) = decision.marker_line() {
@@ -676,6 +681,13 @@ pub struct DispatchContext<'a> {
     /// lands on Claude; with no Codex headroom it fails closed. An operator
     /// pin still wins, as it does over every preference.
     pub escalation: Option<&'a crate::step_dispatch::glm_escalation::Escalation>,
+    /// Runtimes that have already approved this head, excluded from independent review.
+    pub exclude_runtimes: &'a [String],
+    /// #16601: a rate-limited step's relaunch. Pinned, the walk runs over
+    /// that one runtime alone — the one whose worktree holds the refused
+    /// session's edits — like an escalation; a fallback leaves its given-up
+    /// runtimes out of the walk. An escalation in force wins over a pin.
+    pub relaunch: Option<&'a crate::step_dispatch::rate_limit_retry::RelaunchPlan>,
 }
 
 /// The operator pin in force for `role`, if any — the three tiers that
@@ -798,13 +810,14 @@ impl ContainmentPreparer for NoContainment {
 /// satisfy the rejection. The binding is unchanged, so an explicit operator
 /// pin stays a pin: a contained retry is always for the SAME runtime the
 /// binding chose, never a fall-through to a different one.
-fn admit_static(
+pub(crate) fn admit_static(
     root: &Path,
     role: &str,
     explicit: Option<&str>,
     model_profile: Option<&str>,
     drawn_model: Option<&str>,
     preparer: &mut dyn ContainmentPreparer,
+    exclude_runtimes: &[String],
 ) -> Result<ResolvedRuntime, RuntimeRejection> {
     // `model_profile` is a preference tap's own profile (#11400), so the
     // profile's `excludedRoles` is judged against the profile the launch will
@@ -816,7 +829,18 @@ fn admit_static(
         model_profile,
         crate::runtime_admission::AdmissionContext::Host,
     ) {
-        Err(rejection) if rejection.containment_eligible() => {
+        Ok(admitted) if exclude_runtimes.contains(&admitted.runtime) => Err(RuntimeRejection {
+            role: admitted.role,
+            runtime: admitted.runtime,
+            source: admitted.source,
+            unmet_capabilities: vec![],
+            reason: "runtime already reviewed this head".into(),
+            exhausted_summary_line: None,
+        }),
+        Err(rejection)
+            if rejection.containment_eligible()
+                && !exclude_runtimes.contains(&rejection.runtime) =>
+        {
             preparer.contain(role, explicit, drawn_model, rejection)
         }
         other => other,
@@ -989,6 +1013,7 @@ pub(crate) fn probe_candidate(
         tap.model_profile.as_deref(),
         tap.model.as_deref(),
         preparer,
+        context.exclude_runtimes,
     )
     .map_err(|rejection| SkipReason::NotAdmitted {
         unmet: rejection.unmet_capabilities.clone(),
@@ -1069,13 +1094,32 @@ fn resolve_runtime_in(
             result: crate::runtime_admission::resolve_and_admit(root, role, explicit),
         });
     };
+    // #16601: a relaunch pinned to the runtime it ran on replaces the walk
+    // with that one tap (an escalation in force still wins); a fallback
+    // leaves its given-up runtimes out of whatever walk runs.
+    let relaunch = context.relaunch.filter(|_| context.escalation.is_none());
+    let relaunch_pin = relaunch.and_then(|plan| plan.pinned());
+    let relaunch_excluded = (relaunch.is_some() && relaunch_pin.is_none())
+        .then(|| {
+            let mut excluded = context.exclude_runtimes.to_vec();
+            for runtime in relaunch.map(RelaunchPlan::excluded).unwrap_or_default() {
+                if !excluded.contains(runtime) {
+                    excluded.push(runtime.clone());
+                }
+            }
+            excluded
+        })
+        .filter(|excluded: &Vec<String>| !excluded.is_empty());
+    let exclusions: &[String] = relaunch_excluded
+        .as_deref()
+        .unwrap_or(context.exclude_runtimes);
     if let Some(pin) = operator_pin(canonical, explicit) {
         // A pin disables fall-through. Containment may satisfy the PINNED
         // runtime's own repository-isolation requirement, but a refusal here
         // never moves the launch to a different runtime (#8787).
         return Ok(Decision::Static {
             reason: StaticReason::OperatorPin(pin),
-            result: admit_static(root, role, explicit, None, None, preparer),
+            result: admit_static(root, role, explicit, None, None, preparer, exclusions),
         });
     }
     let config = crate::config_resolver::resolve_effective_config(root);
@@ -1083,11 +1127,10 @@ fn resolve_runtime_in(
     // the ordered list — the walk below runs over the seeded, weighted order
     // instead. With no table, `rolePreference` decides exactly as before.
     // #16802: an escalated Builder draw replaces both with its one pinned
-    // tap, so neither table nor list can offer it Claude.
-    let draw_plan = context
-        .escalation
-        .is_none()
-        .then(|| role_draw::prepare(root, canonical, now, context.role_tick))
+    // tap, so neither table nor list can offer it Claude. So does a pinned
+    // relaunch (#16601).
+    let draw_plan = (context.escalation.is_none() && relaunch_pin.is_none())
+        .then(|| role_draw::prepare(root, canonical, now, context.role_tick, exclusions))
         .flatten();
     let (source, taps) = if context.escalation.is_some() {
         (
@@ -1096,6 +1139,8 @@ fn resolve_runtime_in(
                 crate::step_dispatch::glm_escalation::ESCALATION_ROUTE,
             )],
         )
+    } else if let Some(runtime) = relaunch_pin {
+        (PreferenceSource::Relaunch, vec![Tap::runtime(runtime)])
     } else if let Some(plan) = &draw_plan {
         (PreferenceSource::RoleDraw, plan.taps())
     } else {
@@ -1110,7 +1155,7 @@ fn resolve_runtime_in(
         let Some(listed) = listed else {
             return Ok(Decision::Static {
                 reason: StaticReason::NoPreferenceConfigured,
-                result: admit_static(root, role, None, None, None, preparer),
+                result: admit_static(root, role, None, None, None, preparer, exclusions),
             });
         };
         listed
@@ -1142,6 +1187,7 @@ fn resolve_runtime_in(
                 tap.model_profile.as_deref(),
                 tap.model.as_deref(),
                 *preparer.borrow_mut(),
+                exclusions,
             )
             .map(|mut admitted| {
                 // The walk chose among candidates; it is not the operator
@@ -1214,6 +1260,9 @@ mod launch_failure_hold_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pooled_tier3_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod relaunch_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod role_draw_resolve_tests;

@@ -993,6 +993,13 @@ impl RoleDispatcher {
         self.in_flight.len()
     }
 
+    /// Re-arm the cadence the collision probe (#4623) measures a tick
+    /// against: the loop calls it when the interval it resolved changed
+    /// (#17558). A run already in flight keeps the one it started with.
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
+        self.interval = interval;
+    }
+
     /// Whether `root` is currently marked failing by the #4349 dedup.
     #[must_use]
     pub fn is_failing(&self, root: &Path) -> bool {

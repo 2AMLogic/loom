@@ -21,7 +21,7 @@
 //! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
-//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit |
+//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit; the pair then cools down until the refused key is selectable again, for its relaunch ([`super::rate_limit_retry`], #16601) |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
 //! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
 //! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
@@ -60,7 +60,8 @@
 //! on the pair arms the same doubling refusal cooldown; it still redraws.
 //!
 //! So does a spawn-time admission refusal (#14032): `runtime_rejected`,
-//! `model_runtime_mismatch` and `admission_refused` map to the ledger's
+//! `model_runtime_mismatch`, `admission_refused` and (#17336)
+//! `runtime_excluded` map to the ledger's
 //! `admission` reason (`step_end::ledger_reason`) and fall through to this
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.
@@ -145,6 +146,7 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -152,6 +154,7 @@ use chrono::{DateTime, Utc};
 
 use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs, Streak};
 use crate::step_role::StepRole;
+use crate::work_finder::step_item::Step;
 
 /// Ceiling on any window the ledger arms locally or broadcasts: the landed
 /// cooldown's 24 h (`sweep_registry::dispatch::landed_cooldown`), so a short
@@ -337,9 +340,8 @@ pub fn champion_outcome(on_pr: bool, outcome: &str) -> Option<StepOutcome> {
 
 /// `key=value` fields of one outcome line. The value is
 /// [`token_value`]`(`v`)`: framing characters a runtime wraps the line in end
-/// the value instead of riding in it. Shared with the semantic projector's
-/// own line scan (#14874), so a wrapped line reads the same there as it does
-/// here.
+/// the value instead of riding in it. Used for `LOOM_STEP_OUTCOME` lines
+/// that can still carry raw runtime framing.
 pub(crate) fn fields(rest: &str) -> BTreeMap<&str, &str> {
     rest.split_whitespace()
         .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k, token_value(v))))
@@ -449,10 +451,9 @@ pub fn token_value(token: &str) -> &str {
 /// `output` that names this role and target. A line for another role, mode or
 /// target, an unknown class or Champion word, is not this step's. A
 /// `LOOM_STEP_OUTCOME` line without `reason=` reads as [`UNCLASSIFIED`].
-/// The prefix may sit anywhere in the line — a runtime that wraps the
-/// session's output in a JSON text event glues it there (#14168) — and the
-/// role / mode / target / class checks still decide whether a match is this
-/// step's.
+/// For `LOOM_STEP_OUTCOME`, the prefix may sit anywhere in the line to
+/// support JSON text events (#14168). Champion instead reads the terminal
+/// line of the assistant's reply and checks its mode and target.
 ///
 /// Advisory only: [`classify`] decides with the forge post-state.
 #[must_use]
@@ -480,7 +481,470 @@ pub fn parse_outcome_line(output: &str, step: StepRole, target: u32) -> Option<S
     })
 }
 
-/// A Champion step's last `CHAMPION-STEP` line for `(target, step)`, as
+enum ReplyEvent<'a> {
+    Text(&'a str),
+    Boundary,
+    Metadata,
+}
+
+impl<'a> From<Option<&'a str>> for ReplyEvent<'a> {
+    fn from(text: Option<&'a str>) -> Self {
+        text.map_or(Self::Boundary, Self::Text)
+    }
+}
+
+/// Read the text of a Claude or Pi assistant message that ended its turn.
+fn completed_message_text(message: &serde_json::Value) -> Option<&str> {
+    use serde_json::Value;
+
+    let stop = message["stop_reason"]
+        .as_str()
+        .or_else(|| message["stopReason"].as_str());
+    let blocks = message["content"].as_array()?;
+    if !matches!(stop, None | Some("end_turn" | "stop_sequence" | "stop"))
+        || blocks
+            .iter()
+            .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "toolCall")))
+    {
+        return None;
+    }
+    blocks
+        .iter()
+        .rev()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .find(|text| !text.trim().is_empty())
+}
+
+/// Select a decoder for logs written before the launcher recorded its mode.
+fn legacy_event_runtime(event: &serde_json::Value) -> Option<&'static str> {
+    if event["event"].is_string() {
+        return Some("agy");
+    }
+    if event["role"].is_string() {
+        return Some("kimi");
+    }
+    match event["type"].as_str()? {
+        "thread.started" | "turn.started" | "turn.failed" | "item.started" | "item.updated"
+        | "item.completed" => Some("codex"),
+        "assistant" | "result" | "system" | "user" => Some("claude"),
+        "message_start"
+        | "message_end"
+        | "tool_execution_start"
+        | "tool_execution_end"
+        | "agent_start"
+        | "turn_start" => Some("pi"),
+        "text" | "step_start" | "step-start" | "step_finish" | "step-finish" | "tool_use"
+        | "tool-use" | "session" => Some("opencode"),
+        _ => None,
+    }
+}
+
+/// Terminal assistant output and events that rule out using an earlier reply.
+fn reply_event<'a>(event: &'a serde_json::Value, runtime: Option<&str>) -> ReplyEvent<'a> {
+    use crate::opencode_finish::event_string;
+    use ReplyEvent::{Boundary, Metadata};
+
+    let kind = event["type"].as_str();
+    if kind == Some("error") {
+        return Boundary;
+    }
+    match runtime.or_else(|| legacy_event_runtime(event)) {
+        Some("agy") => match event["event"].as_str() {
+            Some("result") if event["result"]["status"] == "SUCCESS" => {
+                event["result"]["response"].as_str().into()
+            }
+            Some("result" | "init") => Boundary,
+            _ => Metadata,
+        },
+        Some("kimi") => match event["role"].as_str() {
+            Some("assistant")
+                if event["tool_calls"]
+                    .as_array()
+                    .is_none_or(|calls| calls.is_empty()) =>
+            {
+                event["content"].as_str().into()
+            }
+            Some("assistant" | "tool" | "user") => Boundary,
+            _ => Metadata,
+        },
+        Some("codex") => match kind {
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                let item = &event["item"];
+                // Older Codex events have no phase. A phased message that
+                // precedes a final answer cannot settle an interrupted turn.
+                if item["phase"].is_null() || item["phase"] == "final_answer" {
+                    item["text"].as_str().into()
+                } else {
+                    Boundary
+                }
+            }
+            Some(
+                "thread.started" | "turn.started" | "turn.failed" | "item.started" | "item.updated"
+                | "item.completed",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        Some("claude") => match kind {
+            // Claude emits an assistant event when a text block closes,
+            // while the turn can still be interrupted before its result.
+            Some("assistant") if !event["message"]["stop_reason"].is_string() => Boundary,
+            Some("assistant") => completed_message_text(&event["message"]).into(),
+            Some("result")
+                if event["is_error"] != true
+                    && matches!(event["subtype"].as_str(), None | Some("success")) =>
+            {
+                // Single-result mode carries the only copy of the reply.
+                match event["result"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    Some(text) => ReplyEvent::Text(text),
+                    None => Metadata,
+                }
+            }
+            Some("result" | "user") => Boundary,
+            Some("system") if event["subtype"] == "init" => Boundary,
+            _ => Metadata,
+        },
+        Some("pi") => match kind {
+            Some("message_end") if event["message"]["role"] == "assistant" => {
+                completed_message_text(&event["message"]).into()
+            }
+            Some(
+                "message_start"
+                | "message_end"
+                | "tool_execution_start"
+                | "tool_execution_end"
+                | "agent_start"
+                | "turn_start",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        Some("opencode") => match kind {
+            Some("text") => event_string(event, &["text"]).into(),
+            Some("step_finish" | "step-finish")
+                if matches!(event_string(event, &["reason"]), None | Some("stop")) =>
+            {
+                Metadata
+            }
+            Some(
+                "step_start" | "step-start" | "step_finish" | "step-finish" | "tool_use"
+                | "tool-use" | "session",
+            ) => Boundary,
+            _ => Metadata,
+        },
+        None if kind.is_none() => event["text"].as_str().into(),
+        _ => Metadata,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReplyFormat<'a> {
+    /// Historical mixed logs and already extracted status markers.
+    Legacy,
+    Text,
+    CodexText,
+    Json {
+        runtime: &'a str,
+    },
+}
+
+fn last_reply_line(text: &str) -> Option<&str> {
+    text.trim_end().lines().next_back().map(str::trim)
+}
+
+/// Claude's JSON mode emits one result object, or (with --verbose) one
+/// array of events ending in that result. Decode the whole document so
+/// whitespace inside it and supervisor diagnostics after it are harmless.
+fn claude_json_reply(mut output: &str) -> Option<Cow<'_, str>> {
+    // A retry starts a new invocation even when it produces no document.
+    if let Some((_, retry)) = output.rsplit_once("\n# LOOM_CLI_START runtime=") {
+        output = retry.split_once('\n')?.1;
+    }
+    loop {
+        output = output.trim_start();
+        if output.starts_with('{')
+            || output
+                .strip_prefix('[')
+                .is_some_and(|rest| rest.trim_start().starts_with(['{', ']']))
+        {
+            break;
+        }
+        output = output.split_once('\n')?.1;
+    }
+    let document = serde_json::Deserializer::from_str(output)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    let result = match document.as_array() {
+        Some(events) => events.last()?,
+        None => &document,
+    };
+    if result["type"] != "result" {
+        return None;
+    }
+    match reply_event(result, Some("claude")) {
+        ReplyEvent::Text(text) => Some(Cow::Owned(last_reply_line(text)?.to_owned())),
+        _ => None,
+    }
+}
+
+fn captured_stdout_reply<'a>(
+    runtime: &str,
+    id: &str,
+    single_line: bool,
+    section: &'a str,
+    suffix: &'a str,
+) -> Option<&'a str> {
+    // The adapter names this capture before any command can print another
+    // dispatch's header. Look for the matching pair after that announcement,
+    // even across apparent headers. A copied opening fence cannot close it.
+    let prefix = match runtime {
+        "codex" => "# LOOM_CODEX_STDOUT",
+        "claude" => "# LOOM_CLAUDE_STDOUT",
+        _ => return None,
+    };
+    let begin = format!("\n{prefix}_BEGIN {id}\n");
+    let end = format!("\n{prefix}_END {id}\n");
+    if let Some((_, after_begin)) = suffix.split_once(&begin) {
+        let (reply, _) = after_begin.split_once(&end)?;
+        // A streaming tap publishes one line. A failed or interrupted launch
+        // cannot borrow its closing fence from a quotation in a later dispatch.
+        if single_line && reply.contains('\n') {
+            return None;
+        }
+        return last_reply_line(reply);
+    }
+
+    // The old pair used identical fences. Keep that read within the section
+    // so a later dispatch cannot repeat an old, incomplete opening fence.
+    if runtime != "codex" || single_line {
+        return None;
+    }
+    let legacy = format!("\n{prefix} {id}\n");
+    let (_, after_begin) = section.split_once(&legacy)?;
+    last_reply_line(after_begin.split_once(&legacy)?.0)
+}
+
+/// Compatibility launches mix Codex stdout with stderr commentary. Read the
+/// transcript only up to this dispatch's successful completion.
+fn completed_codex_text<'a>(output: &'a str, id: Option<&str>) -> Option<&'a str> {
+    if let Some(id) = id {
+        return output
+            .split_once(&format!("\n# LOOM_CODEX_TEXT_END {id}\n"))
+            .map(|(reply, _)| reply);
+    }
+
+    // Historical explicit text launches had no ID. Require the adapter's
+    // successful terminal record at the end, after the candidate reply.
+    use crate::role_runner::ratification_lane::is_wrapper_line;
+    use crate::sweep_registry::crash_signals::TERMINAL_RESULT_MARKER;
+    let (reply, trailer) = output.split_at(output.rfind(TERMINAL_RESULT_MARKER)?);
+    let mut lines = trailer.lines();
+    let record = lines.next()?;
+    (reply.ends_with('\n')
+        && is_wrapper_line(record)
+        && ["provider=codex", "category=SUCCESS", "exit_code=0"]
+            .iter()
+            .all(|field| record.split_ascii_whitespace().any(|f| f == *field))
+        && lines.all(|line| line.trim().is_empty() || is_launcher_trailer(line)))
+    .then_some(reply)
+}
+
+/// Select the reply using the launch's runtime and declared framing. Only
+/// the dispatch-local capture announcement may authorize reading its fences
+/// past a line that resembles a dispatch header.
+fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>> {
+    let mut remaining = section;
+    while let Some((line, rest)) = remaining.split_once('\n') {
+        remaining = rest;
+        let Some(launch) = line.strip_prefix("# LOOM_CLI_START runtime=") else {
+            continue;
+        };
+        let mut fields = launch.split_whitespace();
+        let runtime = fields.next()?;
+        let framing = fields.find(|field| {
+            field.starts_with("stdout_capture=") || field.starts_with("output_format=")
+        });
+        let format = match (runtime, framing) {
+            ("claude", Some("output_format=json")) => return claude_json_reply(rest),
+            ("codex" | "claude", Some(field)) if field.starts_with("stdout_capture=") => {
+                let id = field.strip_prefix("stdout_capture=")?;
+                if id.is_empty() {
+                    return None;
+                }
+                return captured_stdout_reply(
+                    runtime,
+                    id,
+                    launch
+                        .split_whitespace()
+                        .any(|field| field == "capture_lines=1"),
+                    rest,
+                    &suffix[section.len() - rest.len()..],
+                )
+                .map(Cow::Borrowed);
+            }
+            ("codex", Some("output_format=text")) => {
+                let id = fields.find_map(|f| f.strip_prefix("completion_id="));
+                return terminal_reply_line(
+                    completed_codex_text(rest, id)?,
+                    ReplyFormat::CodexText,
+                );
+            }
+            // Older Freehand launches also printed the already-decoded summary.
+            (_, Some("output_format=text")) | ("freehand", None) => ReplyFormat::Text,
+            (_, Some("output_format=json" | "output_format=stream-json"))
+            | ("agy" | "opencode" | "pi" | "kimi", None) => ReplyFormat::Json { runtime },
+            (_, Some("output_format=unknown")) => return None,
+            _ => ReplyFormat::Legacy,
+        };
+        return terminal_reply_line(rest, format);
+    }
+    terminal_reply_line(section, ReplyFormat::Legacy)
+}
+
+/// The last nonblank line of the reply. A later reply, failed turn or
+/// unfinished tool call ends the search even if an earlier message had a
+/// valid marker. JSON lines are decoded only in a structured or legacy log.
+fn terminal_reply_line<'a>(output: &'a str, format: ReplyFormat<'_>) -> Option<Cow<'a, str>> {
+    use crate::role_runner::ratification_lane::is_wrapper_line;
+
+    let codex_transcript = matches!(format, ReplyFormat::Legacy | ReplyFormat::CodexText);
+    let all: Vec<&str> = output.lines().map(str::trim).collect();
+    // Older plain Codex adapters combined streams as they arrived. Stdout
+    // could land between the stderr token header and its count.
+    let token_count = codex_transcript
+        .then(|| all.iter().rposition(|line| *line == "tokens used"))
+        .flatten()
+        .and_then(|header| {
+            (header + 1..all.len()).find(|&i| {
+                all[i].starts_with(|c: char| c.is_ascii_digit())
+                    && all[i].bytes().all(|b| b.is_ascii_digit() || b == b',')
+            })
+        });
+    for (idx, &line) in all.iter().enumerate().rev() {
+        if line.is_empty() || Some(idx) == token_count {
+            continue;
+        }
+        // A wrapper may have retried the CLI. A retry without a reply
+        // must not inherit an outcome from its predecessor.
+        if line.starts_with("# LOOM_CLI_START runtime=") {
+            return None;
+        }
+        let candidate = match format {
+            ReplyFormat::Json { .. } | ReplyFormat::Legacy if line.starts_with('{') => {
+                let runtime = match format {
+                    ReplyFormat::Json { runtime } => Some(runtime),
+                    _ => None,
+                };
+                let event: serde_json::Value = serde_json::from_str(line).ok()?;
+                match reply_event(&event, runtime) {
+                    ReplyEvent::Metadata => continue,
+                    ReplyEvent::Boundary => return None,
+                    ReplyEvent::Text(text) => Cow::Owned(last_reply_line(text)?.to_owned()),
+                }
+            }
+            // Transport diagnostics share the log with the CLI's JSON
+            // stream, but only the events can supply a reply in this mode.
+            ReplyFormat::Json { .. } => continue,
+            _ if is_wrapper_line(line) || is_launcher_trailer(line) => continue,
+            _ => Cow::Borrowed(line),
+        };
+        return (!codex_transcript || !plain_line_is_tool_output(&all[..idx])).then_some(candidate);
+    }
+    None
+}
+
+/// Launcher and transport diagnostics written after the runtime exits.
+fn is_launcher_trailer(line: &str) -> bool {
+    line.starts_with(crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX.trim_end())
+        || line.starts_with(crate::session_exec::journal_relay::DRAIN_FAILURE_PREFIX)
+        || (line.starts_with("model alias \"") && line.contains("\" resolved to \""))
+}
+
+/// Whether the nearest preceding marker of a legacy plain Codex transcript
+/// marks this line as a shell command result.
+fn plain_line_is_tool_output(before: &[&str]) -> bool {
+    for line in before.iter().rev() {
+        if matches!(*line, "codex" | "tokens used" | "user" | "thinking") {
+            return false;
+        }
+        if *line == "exec" || is_exec_result_header(line) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A Codex exec result header such as "succeeded in 12ms:" or "exited 1 in 0ms:".
+fn is_exec_result_header(line: &str) -> bool {
+    line.ends_with(':')
+        && (line.starts_with("succeeded in ")
+            || line
+                .strip_prefix("exited ")
+                .is_some_and(|rest| rest.contains(" in ")))
+}
+
+pub(crate) fn champion_dispatch_line<'a>(text: &'a str, sweep_id: &str) -> Option<Cow<'a, str>> {
+    let bounds = dispatch_bounds(text.as_bytes(), sweep_id).ok()?;
+    champion_reply(&text[bounds.clone()], &text[bounds.start..])
+}
+
+/// Keep the terminal status before staging so the log-tail limit cannot
+/// discard it. The selection also retains a marker with malformed fields.
+pub(crate) fn champion_dispatch_marker<'a>(text: &'a str, sweep_id: &str) -> Option<Cow<'a, str>> {
+    let line = champion_dispatch_line(text, sweep_id)?;
+    champion_marker_fields(&line)?;
+    Some(line)
+}
+
+fn champion_marker_fields(line: &str) -> Option<&str> {
+    let marker = match line.strip_prefix('`') {
+        Some(inner) => inner.strip_suffix('`')?,
+        None => line,
+    };
+    let rest = marker.strip_prefix(CHAMPION_LINE_PREFIX)?;
+    rest.starts_with(char::is_whitespace).then_some(rest)
+}
+
+pub(crate) struct ChampionStatus {
+    /// Empty when the terminal line identifies the step but omits its outcome.
+    pub(crate) outcome: String,
+    pub(crate) reason: Option<String>,
+    head: Option<String>,
+}
+
+/// Select the terminal status before interpreting its outcome. The semantic
+/// projector needs to distinguish an absent line from a missing outcome.
+pub(crate) fn champion_status(output: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
+    let line = champion_reply(output, output)?;
+    champion_status_line(&line, on_pr, target)
+}
+
+fn champion_status_line(line: &str, on_pr: bool, target: u32) -> Option<ChampionStatus> {
+    // The reply has already been decoded and unwrapped. Match entire fields
+    // so an invalid word such as `held/requeued` stays unknown.
+    let f: BTreeMap<_, _> = champion_marker_fields(line)?
+        .split_whitespace()
+        .filter_map(|token| token.split_once('='))
+        .collect();
+    let want_mode = if on_pr { "pr" } else { "issue" };
+    if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
+        return None;
+    }
+    Some(ChampionStatus {
+        outcome: f.get("outcome").copied().unwrap_or_default().to_owned(),
+        reason: f.get("reason").map(|value| (*value).to_owned()),
+        head: f
+            .get("head")
+            .copied()
+            .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
+            .map(str::to_owned),
+    })
+}
+
+/// A Champion step's terminal `CHAMPION-STEP` line for `(target, step)`, as
 /// [`parse_outcome_line`] reads it, beside the raw `reason=` token the line
 /// named, if any (#16720). The token is unvalidated free text: a reader that
 /// records it bounds it first (`step_verdict::champion::stop_reason`).
@@ -489,36 +953,28 @@ pub fn parse_champion_line(
     output: &str,
     step: StepRole,
     target: u32,
-) -> Option<(StepOutcome, Option<&str>)> {
-    output.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let at = line.find(CHAMPION_LINE_PREFIX)?;
-        let f = fields(&line[at + CHAMPION_LINE_PREFIX.len()..]);
-        let want_mode = if step.acts_on_pr() { "pr" } else { "issue" };
-        if f.get("mode") != Some(&want_mode) || f.get("item")?.parse::<u32>().ok()? != target {
-            return None;
-        }
-        let reason = f.get("reason").copied();
-        champion_outcome(step.acts_on_pr(), f.get("outcome")?).map(|mut outcome| {
-            if step.acts_on_pr() && outcome.reason == "held" {
-                outcome.evaluated_head = f
-                    .get("head")
-                    .copied()
-                    .filter(|sha| sha.len() == 40 && super::reeval_ladder::valid_sha(sha))
-                    .map(str::to_owned);
-            }
-            // #16588: a stop that names the placement miss carries that
-            // typed token as its reason, so the ledger and the captain
-            // release read `broker_unavailable`, never a bare `skipped`
-            // that climbs the no-progress ladder.
-            let outcome = if is_no_write_stop(&outcome) && reason == Some(BROKER_UNAVAILABLE) {
-                StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE)
-            } else {
-                outcome
-            };
-            (outcome, reason)
-        })
-    })
+) -> Option<(StepOutcome, Option<String>)> {
+    let reply = champion_reply(output, output)?;
+    parse_champion_reply(&reply, step, target)
+}
+
+/// Interpret one already decoded reply line. Its contents may themselves be
+/// JSON quoted by the assistant, so this does not decode a second time.
+pub(crate) fn parse_champion_reply(
+    line: &str,
+    step: StepRole,
+    target: u32,
+) -> Option<(StepOutcome, Option<String>)> {
+    let status = champion_status_line(line, step.acts_on_pr(), target)?;
+    let mut outcome = champion_outcome(step.acts_on_pr(), &status.outcome)?;
+    if step.acts_on_pr() && outcome.reason == "held" {
+        outcome.evaluated_head = status.head;
+    }
+    // #16588: preserve the typed placement miss for the ledger and captain.
+    if is_no_write_stop(&outcome) && status.reason.as_deref() == Some(BROKER_UNAVAILABLE) {
+        outcome = StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    }
+    Some((outcome, status.reason))
 }
 
 /// The post-state a classifier reads after the session exits
@@ -558,6 +1014,11 @@ pub struct PostState {
 ///   the forge does not show is `failed`; no line at all is the Builder's
 ///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
+/// - Outside this table: the PR a Builder step's claim release opened from
+///   its pushed branch replaces the classification altogether
+///   (`step_end::run_of`, #17036): [`PR_RECOVERED`] is a `verdict` the forge
+///   need not be asked to confirm, and a recovery the adopt path refused
+///   names the branch, [`PUSHED_NO_PR`], where the line said nothing.
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
     let failed_unclassified = StepOutcome::new(OutcomeClass::Failed, UNCLASSIFIED);
@@ -609,6 +1070,19 @@ pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
 pub const NO_WRITE_REFUSAL: &str = "not_eligible";
+
+/// The verdict reason of a Builder step whose pushed branch the daemon put
+/// in a PR at the step's end (#17036): the session left its work on
+/// `feature/issue-N` and exited without opening the PR. Daemon-synthesized
+/// from the claim release's recovery, not an outcome-line token.
+pub const PR_RECOVERED: &str = "pr_recovered";
+
+/// The failure reason of a Builder step that pushed its branch, opened no
+/// PR, and got none from the daemon's recovery (#17036): the adopt path
+/// refused, so the work stays on `feature/issue-N`. It replaces
+/// [`UNCLASSIFIED`], which says nothing: the step's end looked at the branch
+/// and knows what it holds. Daemon-synthesized, not an outcome-line token.
+pub const PUSHED_NO_PR: &str = "pushed_no_pr";
 
 /// Whether `line` is a refusal that wrote nothing ([`NO_WRITE_REFUSAL`]).
 fn is_no_write_refusal(line: &StepOutcome) -> bool {
@@ -749,7 +1223,9 @@ pub enum CooldownCause {
     FastFail,
     Landed,
     RepeatCap,
-    /// The local mirror of a forge ladder marker that was written.
+    /// The Champion re-evaluation ladder: a rung read from the item's body,
+    /// or this host's mirror of the marker it wrote there. One gate, so one
+    /// name for both (#17408).
     ForgeLadder,
     /// A forge ladder marker that could not be written (#12516): the rung's
     /// window, held here instead. Unlike [`Self::ForgeLadder`] it is restored
@@ -758,11 +1234,22 @@ pub enum CooldownCause {
     /// A captain's `cooldown` refusal (#12704): its hold, so the next tick
     /// does not ask again before it ends.
     CaptainHold,
+    /// The wait a rate-limited step's relaunch is held for (#16601): until
+    /// the refused key's own deadline, so the pair is not relaunched on
+    /// another key or runtime, and the relaunch that follows runs in the
+    /// worktree the refused launch left.
+    RateLimitRetry,
+    /// Nothing recorded why the window was armed (#17408): a persisted
+    /// window with no cause. Never written to the ledger file, where an
+    /// absent cause already says it.
+    #[serde(skip)]
+    Unknown,
 }
 
 impl CooldownCause {
     /// The snake_case wire name (identical to the serde form), for the log
-    /// line that names why a step was not drawn (#16798).
+    /// line that names why a step was not drawn (#16798) and the
+    /// `gate_source` of its `eta.dispatch_state` row (#17408).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -774,6 +1261,32 @@ impl CooldownCause {
             Self::ForgeLadder => "forge_ladder",
             Self::ForgeLadderFallback => "forge_ladder_fallback",
             Self::CaptainHold => "captain_hold",
+            Self::RateLimitRetry => "rate_limit_retry",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The window in force on an `(item, step)`: when it ends, and what armed it
+/// (#17408). The three travel together, so the source named is always the
+/// source of the end shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    pub until: DateTime<Utc>,
+    pub source: CooldownCause,
+    /// The step whose run armed a [`CooldownCause::CaptainHold`], when the
+    /// captain said: Champion's merge and hold re-evaluation share one
+    /// [`StepRole`], so the pair's key cannot tell them apart. `None` for
+    /// every other source.
+    pub arming_step: Option<Step>,
+}
+
+impl Gate {
+    pub(super) fn new(until: DateTime<Utc>, source: CooldownCause) -> Self {
+        Self {
+            until,
+            source,
+            arming_step: None,
         }
     }
 }
@@ -789,12 +1302,36 @@ pub struct LedgerCounters {
     pub repeat_capped: u64,
 }
 
+/// A copy of a captain refusal, bound to the claim this worker made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CaptainHold {
+    until: DateTime<Utc>,
+    revision: Option<u64>,
+    /// The step whose release armed the hold, when the captain named one
+    /// (#17408).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_step"
+    )]
+    arming_step: Option<Step>,
+}
+
+/// A step this build does not know reads as none, so a file written by a
+/// newer daemon keeps its hold.
+fn known_step<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Step>, D::Error> {
+    use serde::Deserialize;
+    let step = Option::<serde_json::Value>::deserialize(de)?;
+    Ok(step.and_then(|step| serde_json::from_value(step).ok()))
+}
+
 #[derive(Debug, Clone, Default)]
 struct Entry {
     /// Non-verdict runs inside the repeat window, oldest first.
     runs: Vec<DateTime<Utc>>,
     /// The last successfully written ladder marker, capped locally at 24 hours.
-    mirror: Option<(DateTime<Utc>, Option<String>)>,
+    mirror: Option<super::reeval_ladder::Reeval>,
+    captain: Option<CaptainHold>,
     /// Independent cooldowns remain in force when the PR leaves the mirrored head.
     until: Option<(DateTime<Utc>, CooldownCause)>,
     /// Consecutive fast failures of a non-Builder step ([`Effect::FastFailWindow`]):
@@ -805,19 +1342,40 @@ struct Entry {
     /// doc, "Repeated state refusals"). Any other outcome on the pair resets
     /// it.
     refusals: Option<(String, u32, DateTime<Utc>)>,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for
+    /// (`super::rate_limit_retry`), while one is pending.
+    relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 impl Entry {
-    fn window(&self, head: Option<&str>) -> Option<(DateTime<Utc>, CooldownCause)> {
+    fn window(&self, head: Option<&str>) -> Option<Gate> {
+        self.window_for_draw(head, None, None)
+    }
+
+    fn window_for_draw(
+        &self,
+        head: Option<&str>,
+        observation: Option<super::reeval_ladder::HoldObservation>,
+        revision: Option<u64>,
+    ) -> Option<Gate> {
         let mirror = self
             .mirror
             .as_ref()
-            .filter(|(_, written)| super::reeval_ladder::head_matches(written.as_deref(), head))
-            .map(|(until, _)| (*until, CooldownCause::ForgeLadder));
+            .filter(|r| r.binds_for_draw(head, observation))
+            .map(|r| Gate::new(r.next, CooldownCause::ForgeLadder));
+        let captain = self
+            .captain
+            .filter(|c| revision.is_none() || revision == c.revision)
+            .map(|c| Gate {
+                arming_step: c.arming_step,
+                ..Gate::new(c.until, CooldownCause::CaptainHold)
+            });
         self.until
+            .map(|(until, cause)| Gate::new(until, cause))
             .into_iter()
             .chain(mirror)
-            .max_by_key(|(until, _)| *until)
+            .chain(captain)
+            .max_by_key(|gate| gate.until)
     }
 }
 
@@ -853,11 +1411,23 @@ pub struct PersistedPair {
     /// still accepts the `forge_ladder_fallback` cause that #12519 wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// Independent of local failures and the forge ladder mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<CaptainHold>,
     /// #16802: the issue's streak of failed GLM-route Builder attempts, kept
     /// on its `(item, builder)` pair. A daemon older than #16802 ignores the
     /// field and restores an empty pair. Absent once the streak is reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glm_streak: Option<Streak>,
+    /// A normal spawn refusal can set the window while a retry is pending.
+    /// Older snapshots only stored a pending retry alongside its own window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spawn_refusal_window: bool,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for,
+    /// with the window it waits in. A daemon older than #16601 ignores the
+    /// field and restores the window as a plain refusal's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 /// What [`OutcomeLedger::record`] did.
@@ -995,7 +1565,7 @@ impl OutcomeLedger {
                     .collect();
                 for key in keys {
                     if let Some(e) = self.entries.remove(&key) {
-                        if e.window(None).is_some_and(|(u, _)| u > now) {
+                        if e.window(None).is_some_and(|g| g.until > now) {
                             lifted.push(key.1);
                         }
                     }
@@ -1135,8 +1705,44 @@ impl OutcomeLedger {
         rung: &super::reeval_ladder::Reeval,
         now: DateTime<Utc>,
     ) {
-        self.entries.entry((item, rung.step)).or_default().mirror =
-            Some((rung.next.min(add(now, MAX_SHORT_COOLDOWN)), rung.head.clone()));
+        let mut mirror = rung.clone();
+        mirror.next = mirror.next.min(add(now, MAX_SHORT_COOLDOWN));
+        self.entries.entry((item, rung.step)).or_default().mirror = Some(mirror);
+    }
+
+    /// A grant supersedes the worker's cached refusal, even if the inputs
+    /// later return to the revision that received that refusal.
+    pub(crate) fn clear_captain(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.captain.take())
+            .is_some()
+    }
+
+    /// Replace a refusal for a different observation, and only extend one
+    /// for the same observation. Other local cooldowns keep their deadlines.
+    /// `arming_step` is the step the captain says armed its hold, if it did.
+    pub fn arm_captain(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        revision: Option<u64>,
+        arming_step: Option<Step>,
+        now: DateTime<Utc>,
+    ) {
+        let until = until.min(add(now, MAX_SHORT_COOLDOWN));
+        let entry = self.entries.entry((item, step)).or_default();
+        if entry
+            .captain
+            .is_none_or(|c| c.revision != revision || c.until < until)
+        {
+            entry.captain = Some(CaptainHold {
+                until,
+                revision,
+                arming_step,
+            });
+        }
     }
 
     /// Arm `(item, step)` until `until`, capped at `now + MAX_SHORT_COOLDOWN`.
@@ -1151,15 +1757,77 @@ impl OutcomeLedger {
         now: DateTime<Utc>,
     ) -> DateTime<Utc> {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
+        if cause == CooldownCause::CaptainHold {
+            self.arm_captain(item, step, until, None, None, now);
+            return self.cooling_until(item, step, now).unwrap_or(until);
+        }
         let entry = self.entries.entry((item, step)).or_default();
         if cause == CooldownCause::ForgeLadder {
-            if entry.mirror.as_ref().is_none_or(|(prev, _)| until > *prev) {
-                entry.mirror = Some((until, None));
+            if entry.mirror.as_ref().is_none_or(|r| until > r.next) {
+                entry.mirror = Some(super::reeval_ladder::Reeval {
+                    step,
+                    next: until,
+                    rung: 0,
+                    head: None,
+                    observation: None,
+                });
             }
         } else if entry.until.is_none_or(|(prev, _)| until > prev) {
             entry.until = Some((until, cause));
         }
-        entry.window(None).map_or(until, |(end, _)| end)
+        entry.window(None).map_or(until, |gate| gate.until)
+    }
+
+    /// #16601: arm the relaunch a rate-limited end leaves on `(item, step)`.
+    /// The runtime the refused launch ran on is pinned for
+    /// [`rate_limit_retry::SAME_RUNTIME_RELAUNCHES`] relaunches, a further
+    /// rate limit on the pair moves the relaunch on (`Relaunch::refused_again`),
+    /// and the pair cools down until the refused key is selectable again
+    /// ([`CooldownCause::RateLimitRetry`]), so no draw relaunches it before.
+    /// Returns the window in force.
+    pub fn arm_rate_limit_retry(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        runtime: Option<&str>,
+        cooldown: &crate::sweep_registry::step_spawn::ended::RateLimitCooldown,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        use super::rate_limit_retry::Relaunch;
+        let entry = self.entries.entry((item, step)).or_default();
+        let relaunch = match &entry.relaunch {
+            Some(prior) if !prior.expired(now) => prior.refused_again(runtime, cooldown),
+            _ => Relaunch::first(runtime, cooldown, now),
+        };
+        let until = relaunch.until(now);
+        entry.relaunch = Some(relaunch);
+        self.arm(item, step, until, CooldownCause::RateLimitRetry, now)
+    }
+
+    /// #16601: the relaunch `(item, step)` waits for at `now`, when a
+    /// rate-limited end left one that is still pending.
+    #[must_use]
+    pub fn relaunch(
+        &self,
+        item: u32,
+        step: StepRole,
+        now: DateTime<Utc>,
+    ) -> Option<super::rate_limit_retry::Relaunch> {
+        self.entries
+            .get(&(item, step))?
+            .relaunch
+            .clone()
+            .filter(|relaunch| !relaunch.expired(now))
+    }
+
+    /// #16601: end `(item, step)`'s pending relaunch without running it: the
+    /// retry was abandoned, or another outcome ended the pair's wait. Whether
+    /// one was pending. The window already in force stands.
+    pub fn clear_relaunch(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.relaunch.take())
+            .is_some()
     }
 
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
@@ -1173,7 +1841,7 @@ impl OutcomeLedger {
         self.entries
             .get(&(item, step))
             .and_then(|e| e.window(None))
-            .map(|(u, _)| u)
+            .map(|gate| gate.until)
             .filter(|u| *u > at)
     }
 
@@ -1188,8 +1856,8 @@ impl OutcomeLedger {
         self.entries
             .get(&(item, step))
             .and_then(|e| e.window(None))
-            .filter(|(u, _)| *u > at)
-            .map(|(_, c)| c)
+            .filter(|gate| gate.until > at)
+            .map(|gate| gate.source)
     }
 
     /// Drop entries with no live cooldown and no run inside the window.
@@ -1202,12 +1870,15 @@ impl OutcomeLedger {
             // window, so dropping it at `at + window` would restart the
             // doubling at 10 min just before the next draw.
             let streak_until = e.refusals.as_ref().map(|(_, _, at)| {
-                let after = e.window(None).map_or(*at, |(u, _)| u.max(*at));
+                let after = e.window(None).map_or(*at, |g| g.until.max(*at));
                 add(after, window)
             });
+            // #16601: a retry outlived by its lifetime ends here.
+            e.relaunch = e.relaunch.take().filter(|r| !r.expired(now));
             !e.runs.is_empty()
-                || e.window(None).is_some_and(|(u, _)| u > now)
+                || e.window(None).is_some_and(|g| g.until > now)
                 || streak_until.is_some_and(|keep| keep > now)
+                || e.relaunch.is_some()
         });
     }
 
@@ -1232,18 +1903,37 @@ impl OutcomeLedger {
                 let live = e
                     .until
                     .filter(|(u, _)| *u > now)
-                    .or_else(|| e.window(None).filter(|(u, _)| *u > now));
-                (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
+                    .or_else(|| {
+                        e.captain
+                            .filter(|c| c.until > now)
+                            .map(|c| (c.until, CooldownCause::CaptainHold))
+                    })
+                    .or_else(|| {
+                        e.window(None)
+                            .filter(|g| g.until > now)
+                            .map(|g| (g.until, g.source))
+                    });
+                // #16601: a pending relaunch is durable with its window, and
+                // the window is written as a plain refusal's so a daemon
+                // older than #16601 keeps the pair's other entries readable.
+                let relaunch = e.relaunch.clone().filter(|r| !r.expired(now));
+                (!runs.is_empty() || live.is_some() || relaunch.is_some()).then(|| PersistedPair {
                     item,
                     step,
                     runs,
                     until: live.map(|(u, _)| u),
-                    cause: live.map(|(_, c)| match c {
-                        CooldownCause::ForgeLadderFallback => CooldownCause::ForgeLadder,
-                        c => c,
+                    cause: live.and_then(|(_, c)| match c {
+                        CooldownCause::ForgeLadderFallback => Some(CooldownCause::ForgeLadder),
+                        CooldownCause::RateLimitRetry => Some(CooldownCause::Refused),
+                        CooldownCause::Unknown => None,
+                        c => Some(c),
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
+                    captain: e.captain.filter(|c| c.until > now),
                     glm_streak: None,
+                    spawn_refusal_window: relaunch.is_some()
+                        && live.is_some_and(|(_, cause)| cause == CooldownCause::Refused),
+                    relaunch,
                 })
             })
             .collect();
@@ -1260,7 +1950,10 @@ impl OutcomeLedger {
                     until: None,
                     cause: None,
                     fallback: false,
+                    captain: None,
                     glm_streak: Some(streak.clone()),
+                    spawn_refusal_window: false,
+                    relaunch: None,
                 }),
             }
         }
@@ -1271,7 +1964,9 @@ impl OutcomeLedger {
     /// Load `pairs` from [`Self::persisted`] after a restart (#12251): their
     /// runs inside the window join the pair's history, and their window in
     /// force is armed (extend-only, capped at [`MAX_SHORT_COOLDOWN`] from
-    /// `now` like every window). Lapsed runs and windows are dropped.
+    /// `now` like every window). Lapsed runs and windows are dropped. A
+    /// window with no recorded cause holds like any other, and is reported as
+    /// [`CooldownCause::Unknown`] (#17408).
     ///
     /// A [`CooldownCause::ForgeLadder`] window is not re-armed: it only
     /// mirrors the forge marker until the listing shows the new body, and
@@ -1298,17 +1993,48 @@ impl OutcomeLedger {
                 entry.runs.sort_unstable();
                 entry.runs.dedup();
             }
+            if let Some(c) = p.captain.filter(|c| c.until > now) {
+                self.arm_captain(p.item, p.step, c.until, c.revision, c.arming_step, now);
+            }
+            // #16601: a relaunch still pending is restored with its window,
+            // whose written cause was the plain refusal's (the note on
+            // `PersistedPair::relaunch`).
+            let relaunch = p.relaunch.filter(|r| !r.expired(now));
+            let relaunch_pending = relaunch.is_some();
+            if let Some(relaunch) = relaunch {
+                self.entries.entry((p.item, p.step)).or_default().relaunch = Some(relaunch);
+            }
             if let Some(until) = p.until.filter(|u| *u > now) {
-                let cause = match p.cause.unwrap_or(CooldownCause::RepeatCap) {
+                let cause = match p.cause.unwrap_or(CooldownCause::Unknown) {
                     CooldownCause::ForgeLadder if p.fallback => CooldownCause::ForgeLadderFallback,
+                    CooldownCause::Refused if relaunch_pending && !p.spawn_refusal_window => {
+                        CooldownCause::RateLimitRetry
+                    }
                     c => c,
                 };
-                if cause == CooldownCause::ForgeLadder {
+                if cause == CooldownCause::ForgeLadder
+                    || (cause == CooldownCause::CaptainHold && p.captain.is_some())
+                {
                     continue;
                 }
                 self.arm(p.item, p.step, until, cause, now);
             }
         }
+    }
+
+    /// Local windows that still apply to this draw. Compare before taking
+    /// the longest window so a lifted mirror never hides an independent gate.
+    pub(crate) fn draw_window(
+        &self,
+        item: u32,
+        step: StepRole,
+        head: Option<&str>,
+        observation: Option<super::reeval_ladder::HoldObservation>,
+        revision: Option<u64>,
+    ) -> Option<Gate> {
+        self.entries
+            .get(&(item, step))?
+            .window_for_draw(head, observation, revision)
     }
 
     /// Every local cooldown in force at `at`, as the draw's query.
@@ -1327,11 +2053,11 @@ impl OutcomeLedger {
     ) -> StepCooldowns {
         let mut out = StepCooldowns::default();
         for (&(item, step), e) in &self.entries {
-            if let Some((until, cause)) = e
+            if let Some(gate) = e
                 .window(heads.get(&item).map(String::as_str))
-                .filter(|(u, _)| *u > at)
+                .filter(|gate| gate.until > at)
             {
-                out.insert_caused(item, step, until, Some(cause));
+                out.insert_gate(item, step, gate);
             }
         }
         out
@@ -1343,40 +2069,24 @@ impl OutcomeLedger {
 /// forge ladder; merged extend-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepCooldowns {
-    until: BTreeMap<(u32, StepRole), DateTime<Utc>>,
-    /// Why the window in force was armed, when this host's ledger armed it
-    /// (#16798). The forge ladder's entries carry none: a later window of
-    /// unknown cause replaces the cause of the one it extends.
-    cause: BTreeMap<(u32, StepRole), CooldownCause>,
+    /// Each pair's longest window, with what armed it (#16798, #17408).
+    gates: BTreeMap<(u32, StepRole), Gate>,
 }
 
 impl StepCooldowns {
-    /// Add a window; a longer one already present is kept.
+    /// Add a window of unknown cause; a longer one already present is kept.
     pub fn insert(&mut self, item: u32, step: StepRole, until: DateTime<Utc>) {
-        self.insert_caused(item, step, until, None);
+        self.insert_gate(item, step, Gate::new(until, CooldownCause::Unknown));
     }
 
-    /// [`Self::insert`] with the cause the ledger recorded for the window,
-    /// `None` for a window it did not arm.
-    fn insert_caused(
-        &mut self,
-        item: u32,
-        step: StepRole,
-        until: DateTime<Utc>,
-        cause: Option<CooldownCause>,
-    ) {
-        let e = self.until.entry((item, step)).or_insert(until);
-        if until >= *e {
-            match cause {
-                Some(c) => {
-                    self.cause.insert((item, step), c);
-                }
-                None => {
-                    self.cause.remove(&(item, step));
-                }
-            }
+    /// [`Self::insert`] with what armed the window. Of two with the same end
+    /// the later one added stands, whole: the source and arming step reported
+    /// are never those of a gate other than the one whose end is.
+    pub(super) fn insert_gate(&mut self, item: u32, step: StepRole, gate: Gate) {
+        let e = self.gates.entry((item, step)).or_insert(gate);
+        if gate.until >= e.until {
+            *e = gate;
         }
-        *e = (*e).max(until);
     }
 
     /// Whether `(item, step)` is cooling down at `at`.
@@ -1385,28 +2095,35 @@ impl StepCooldowns {
         self.until(item, step).is_some_and(|u| u > at)
     }
 
+    /// The window in force on `(item, step)`, with its source (#17408).
+    #[must_use]
+    pub fn gate(&self, item: u32, step: StepRole) -> Option<Gate> {
+        self.gates.get(&(item, step)).copied()
+    }
+
     /// The window's end for `(item, step)`, if one is recorded.
     #[must_use]
     pub fn until(&self, item: u32, step: StepRole) -> Option<DateTime<Utc>> {
-        self.until.get(&(item, step)).copied()
+        self.gate(item, step).map(|gate| gate.until)
     }
 
-    /// Why `(item, step)` is cooling down, when this host's ledger armed the
-    /// window in force (#16798); `None` for a window with no recorded cause
-    /// (the forge ladder's) or none in force.
+    /// Why `(item, step)` is cooling down (#16798); `None` for a window of
+    /// unknown cause or none in force.
     #[must_use]
     pub fn cause(&self, item: u32, step: StepRole) -> Option<CooldownCause> {
-        self.cause.get(&(item, step)).copied()
+        self.gate(item, step)
+            .map(|gate| gate.source)
+            .filter(|cause| *cause != CooldownCause::Unknown)
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.until.len()
+        self.gates.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.until.is_empty()
+        self.gates.is_empty()
     }
 }
 

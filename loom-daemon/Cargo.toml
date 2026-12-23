@@ -18,19 +18,26 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 # arbitrary workflow text (cli/forge_workflow_permissions.rs), and workflow-lint
 # parses each file through a duplicate-key-rejecting visitor
 # (workflow_lint.rs, #13896) — one maintained parser for both (#14946).
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize"] }
 anyhow = { workspace = true }
 log = "0.4"
 env_logger = "0.11"
-uuid = { version = "1.23", features = ["v4"] }
+uuid = { version = "1.23", features = ["serde", "v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 base64 = "0.23"
 rusqlite = { version = "0.43", features = ["bundled"] }
 regex = "1.12"
+# Source ranges distinguish issue declarations from inline and fenced examples.
+pulldown-cmark = { version = "0.13", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
+# The Rust destructive-command guard (epic #17177, ADR 0028), linked for
+# `loom-daemon guard bash`. Return to a release tag once it includes the
+# arithmetic scanner fixes in loom-guard#12 and #119 (Loom #17541).
+# The crate returns a verdict for `guard_shadow` to record.
+loom-guard = { version = "0.1", git = "https://github.com/2AMLogic/loom-guard", rev = "87759e285a2d50f19d685cfe696d7c40868624e7" }
 toml = "1.1"
 # Minimal async HTTP client for the observability exporter (#4705): JSON-over-
 # HTTPS push only, no TLS-backend duplication with other tooling in this repo.
@@ -102,6 +109,12 @@ tokio = { workspace = true, features = ["taskdump"] }
 # allocator.
 tikv-jemallocator = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }
+# Landlock LSM rulesets behind `sandbox exec` (cli/sandbox_exec.rs, #17185):
+# kernel-enforced write confinement for a harness process tree, replacing the
+# guard's command-text guess with the kernel's own answer. Linux only — the
+# LSM does not exist elsewhere, and the launcher execs unsandboxed there.
+# Pure Rust; no native build requirement and no licence new to `deny.toml`.
+landlock = "0.4.8"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

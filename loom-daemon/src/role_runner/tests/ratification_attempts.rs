@@ -5,7 +5,7 @@
 use crate::role_runner::ratification_attempts::{
     backoff_for, counts_toward_cap, is_host_failure_class, key_attempts, ledger_path, load, save,
     AttemptRecord, Backoff, CachedInstructions, KeySlot, LaneMemory, Ledger, ATTEMPT_WINDOW_HOURS,
-    LEDGER_RULES, MAX_COUNTED_ATTEMPTS_PER_WINDOW,
+    LEDGER_RULES, MAX_COUNTED_ATTEMPTS_PER_WINDOW, MAX_NO_VERDICT_PER_WINDOW,
 };
 use crate::role_runner::ratification_dispatch::{AttemptFailure, InstructionSource};
 use crate::role_runner::ratification_lane::{Key, Pin, WithheldClass};
@@ -122,6 +122,49 @@ fn a_cap_is_released_when_enough_attempts_age_out() {
     assert_eq!(k.capped_until, l.capped_until("o/r", 7, HEAD, Key::Ee, later));
 }
 
+/// #17687: one `no_verdict` review holds its key for the whole window on its
+/// own; the cap of three of any class is unchanged; and neither releases the
+/// other early.
+#[test]
+fn one_no_verdict_record_holds_the_key_for_its_whole_window() {
+    assert_eq!(MAX_NO_VERDICT_PER_WINDOW, 1);
+    let at = |minutes: i64| t0() + TimeDelta::minutes(minutes);
+    let (h, key, head) = (60 * ATTEMPT_WINDOW_HOURS, Key::Ee, HEAD);
+    let no_verdict = |minutes: i64| AttemptRecord {
+        class: "no_verdict".into(),
+        ..rec(7, HEAD, Key::Ee, minutes)
+    };
+    let other = |minutes: i64| rec(7, HEAD, Key::Ee, minutes);
+    let held = |l: &Ledger, now: i64| l.capped_until("o/r", 7, head, key, at(now));
+
+    // One record holds, though three are not on record, until it is a
+    // window old; the sibling key and another head are not held by it.
+    let l = ledger(vec![no_verdict(10)]);
+    assert_eq!(held(&l, 11), Some(at(10 + h)));
+    assert_eq!(held(&l, 10 + h), None);
+    assert_eq!(l.capped_until("o/r", 7, HEAD, Key::Market, at(11)), None);
+    assert_eq!(l.capped_until("o/r", 7, &"f".repeat(40), key, at(11)), None);
+
+    // Other attempts beside it neither add up to an early release nor
+    // shorten the hold.
+    let l = ledger(vec![no_verdict(2), other(1), other(0)]);
+    assert_eq!(held(&l, 3), Some(at(2 + h)));
+    assert_eq!(held(&l, h + 1), Some(at(2 + h)), "two left is not a release");
+    assert_eq!(held(&l, 2 + h), None);
+
+    // Three of any class still cap as before, and the later hold wins.
+    let l = ledger(vec![other(0), other(1), other(2)]);
+    assert_eq!(held(&l, 4), Some(at(h)));
+    let l = ledger(vec![other(0), other(1), other(2), no_verdict(3)]);
+    assert_eq!(held(&l, 4), Some(at(3 + h)));
+    assert_eq!(held(&l, h), Some(at(3 + h)), "the cap of three aged out first");
+
+    // A second no-verdict review — under an operator's request — holds from
+    // its own time.
+    let l = ledger(vec![no_verdict(0), no_verdict(30)]);
+    assert_eq!(held(&l, 31), Some(at(30 + h)));
+}
+
 #[test]
 fn prune_drops_aged_records_and_records_for_closed_prs_or_moved_heads() {
     let other_head = "f".repeat(40);
@@ -153,6 +196,9 @@ fn counts_toward_cap_table() {
         // A review too long to post whole will likely come back the same way
         // at the same head (#16143): counted, so the re-review loop is bounded.
         (VerdictTooLong, None, true, Backoff::None),
+        // A review written without a verdict (#17687): counted, and held on
+        // its own by `MAX_NO_VERDICT_PER_WINDOW`.
+        (NoVerdict, None, true, Backoff::None),
         (PreLaunchFailed, Some(AttemptFailure::Pin), false, Backoff::Pin),
         (PreLaunchFailed, Some(AttemptFailure::PreLaunch), false, Backoff::Key),
         (InvocationFailed, Some(AttemptFailure::Rolled), false, Backoff::None),
@@ -183,7 +229,10 @@ fn counts_toward_cap_table() {
         (InvocationFailed, Some(AttemptFailure::Launched(None)), true, Backoff::None),
         // No evidence of how it failed: not counted (fail open).
         (InvocationFailed, None, false, Backoff::Pr),
-        (PostFailed, None, false, Backoff::Pr),
+        // A session ran and parsed a review the forge would not take: each
+        // retry spends that session again, so it is bounded like the others
+        // (#15329, the operator's `count` ruling).
+        (PostFailed, None, true, Backoff::None),
     ];
     for (class, failure, counted, backoff) in cases {
         assert_eq!(counts_toward_cap(class, failure.as_ref()), counted, "{class:?} {failure:?}");

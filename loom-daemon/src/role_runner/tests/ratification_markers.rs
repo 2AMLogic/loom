@@ -6,6 +6,7 @@ use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
     keys_marked, run_lane, CommentSink, Config, Key, OpenPr, PrSource,
 };
+use crate::role_runner::ratification_settled::PrAt;
 use serde_json::json;
 use std::cell::RefCell;
 
@@ -32,14 +33,15 @@ impl PrSource for Prs {
         *self.listed.borrow_mut() += 1;
         vec![OpenPr {
             number: 7,
-            author: self.author.into(),
+            author: Some(self.author.into()),
             head_sha: HEAD.into(),
             base_ref: Some("main".into()),
+            updated_at: None,
         }]
     }
     fn files(
         &self,
-        _pr: u64,
+        _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
         Ok(vec![ChangedFile {
@@ -955,10 +957,12 @@ fn parse_review_rejects_missing_heading_or_verdict_line() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("## EE-key review:"), "{e}");
-    let e = parse_review(Key::Market, "## Market-key review: b\nno verdict line\n")
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("**Overall verdict:**"), "{e}");
+    // A real heading with no verdict line is its own outcome (#17687).
+    let got = parse_review(Key::Market, "## Market-key review: b\nno verdict line\n").unwrap_err();
+    assert!(
+        matches!(got, ReviewError::NoVerdict(ref r) if r.contains("**Overall verdict:**")),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -1109,15 +1113,30 @@ fn parse_review_accepts_harmless_verdict_label_variants() {
         let out = format!("## EE-key review: b\n{label} approve, why\n");
         assert_eq!(parse_review(Key::Ee, &out).unwrap().token, "approve", "{label}");
     }
-    for not_a_label in [
-        "*Overall verdict:*",
-        "Overall verdict",
-        "**Overall verdict**",
-        "- **Overall verdict:**",
+    // A label in a shape the parser does not read is no verdict line. With
+    // no colon the review carries no verdict label at all: a review written
+    // without a verdict (#17687). With one — off the start of its line, or
+    // in emphasis the parser does not accept — a verdict was written in a
+    // shape the lane cannot read: malformed.
+    for (not_a_label, no_verdict) in [
+        ("*Overall verdict:*", false),
+        ("Overall verdict", true),
+        ("**Overall verdict**", true),
+        ("- **Overall verdict:**", false),
     ] {
         let out = format!("## EE-key review: b\n{not_a_label} approve, why\n");
-        let e = parse_review(Key::Ee, &out).unwrap_err().to_string();
-        assert!(e.contains("no **Overall verdict:** line"), "{not_a_label}: {e}");
+        let e = parse_review(Key::Ee, &out).unwrap_err();
+        if no_verdict {
+            assert!(
+                matches!(e, ReviewError::NoVerdict(ref r) if r.contains("no **Overall verdict:** line")),
+                "{not_a_label}: {e}"
+            );
+        } else {
+            assert!(
+                matches!(e, ReviewError::Invalid(ref r) if r.contains("cannot read")),
+                "{not_a_label}: {e}"
+            );
+        }
     }
 }
 
@@ -1321,6 +1340,155 @@ fn placeholder_withheld_counts_in_its_own_bucket() {
     assert_buckets(&o, &[("ee", "verdict_placeholder"), ("market", "posted")]);
     assert_eq!((o.posted, o.withheld), (1, 1));
     assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Market]);
+}
+
+// ---- #17687: a review written without a verdict is its own outcome ----
+
+use crate::role_runner::ratification_lane::{
+    marker_for, no_verdict_notice, no_verdict_notice_body, NO_VERDICT_NOTICE_PREFIX,
+};
+
+/// A disclosure stop, as the pinned EE instructions require one (#17687): the
+/// review is written under the heading and the verdict line is left out.
+const DISCLOSURE_STOP: &str = "## EE-key review: rng-256 (analog / block)\n\n\
+     I am not giving an EE verdict on this change. Part of what it depends on is outside what \
+     I can assess on my own, so it needs a non-automated review before it is ratified.\n";
+
+/// A market review of a PR with no row of the sheet in scope: no verdict
+/// word applies, so none is written.
+const NO_ROW_IN_SCOPE: &str = "## Market-key review: comparator-x1\n\n\
+     No row of the pricing sheet covers this block, so none of the market verdicts applies. \
+     There is nothing to rate here.\n";
+
+/// An OpenCode `--format json` log line (#17687, out of scope to decode):
+/// the review in one JSON line, its line breaks escaped.
+fn opencode_json_line(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\
+         \"text\":\"{escaped}\"}}}}\n"
+    )
+}
+
+#[test]
+fn parse_review_calls_a_review_written_without_a_verdict_no_verdict() {
+    for (key, out) in [
+        (Key::Ee, DISCLOSURE_STOP),
+        (Key::Market, NO_ROW_IN_SCOPE),
+        // A heading and nothing else.
+        (Key::Ee, "## EE-key review: rng-256\n"),
+        // Prose that only says the words is no verdict label.
+        (Key::Ee, "## EE-key review: rng-256\nI cannot reach an overall verdict here.\n"),
+    ] {
+        assert!(
+            matches!(parse_review(key, out), Err(ReviewError::NoVerdict(ref r)) if r.contains("**Overall verdict:**")),
+            "{key:?}: {:?}",
+            parse_review(key, out)
+        );
+    }
+    // The wrapper tail still ends the review; what precedes it is the review.
+    let out = format!("{DISCLOSURE_STOP}{WRAPPER_TAIL}");
+    assert!(matches!(parse_review(Key::Ee, &out), Err(ReviewError::NoVerdict(_))));
+}
+
+#[test]
+fn parse_review_keeps_malformed_output_verdict_invalid() {
+    let invalid = |key: Key, out: &str| {
+        assert!(
+            matches!(parse_review(key, out), Err(ReviewError::Invalid(_))),
+            "{key:?} {out:?}: {:?}",
+            parse_review(key, out)
+        );
+    };
+    // No heading: a stop written without one, or the other key's heading.
+    for out in [
+        "stopped without a verdict",
+        "I authored this PR, so I stopped.\n",
+        NO_ROW_IN_SCOPE,
+    ] {
+        invalid(Key::Ee, out);
+    }
+    invalid(Key::Market, DISCLOSURE_STOP);
+    // An empty, unknown, ambiguous or conflicting verdict word.
+    invalid(Key::Ee, "## EE-key review: b\n**Overall verdict:**\n");
+    invalid(Key::Ee, "## EE-key review: b\n**Overall verdict:** thumbs-up, why\n");
+    invalid(
+        Key::Ee,
+        "## EE-key review: b\n**Overall verdict:** approve or request-changes\n",
+    );
+    invalid(
+        Key::Ee,
+        "## EE-key review: b\n**Overall verdict:** approve, a\n**Overall verdict:** request-changes, b\n",
+    );
+    // A verdict label in a shape the lane cannot read is malformed, not
+    // withheld: off the start of its line, behind a bullet, in single stars.
+    invalid(Key::Ee, "## EE-key review: b **Overall verdict:** approve\n");
+    invalid(Key::Ee, "## EE-key review: b\n- **Overall verdict:** approve, why\n");
+    invalid(Key::Ee, "## EE-key review: b\n*Overall verdict:* approve, why\n");
+    // An OpenCode JSON line holds the heading and the verdict label with
+    // escaped newlines: never `no_verdict`, with a verdict or without one.
+    invalid(Key::Ee, &opencode_json_line(&valid_review(Key::Ee)));
+    invalid(Key::Ee, &opencode_json_line(DISCLOSURE_STOP));
+}
+
+#[test]
+fn a_review_without_a_verdict_is_no_verdict_and_posts_the_fixed_notice() {
+    let (prs, sink) = (
+        Prs {
+            author: "alice",
+            listed: 0.into(),
+        },
+        Sink::default(),
+    );
+    let mut r = KeyedRunner {
+        ee: DISCLOSURE_STOP.into(),
+        market: valid_review(Key::Market),
+        calls: Vec::new(),
+    };
+    let results = run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: false }, &sink, &mut r);
+    assert_eq!(
+        results[0].1[0].1,
+        KeyPost::Withheld(
+            WithheldClass::NoVerdict,
+            "no **Overall verdict:** line after ## EE-key review:; notice posted".into()
+        )
+    );
+    assert_eq!(results[0].1[1].1, KeyPost::Posted);
+    assert_buckets(
+        &TickOutcome::from_run(&results, 0),
+        &[("ee", "no_verdict"), ("market", "posted")],
+    );
+
+    // One marker, then one notice whose first line names the key and head.
+    let posted = sink.posted.borrow();
+    assert_eq!(posted.len(), 2);
+    assert!(posted[1].1.contains("RATIFY-KEY: market"), "{}", posted[1].1);
+    let notice = &posted[0].1;
+    assert_eq!(no_verdict_notice(notice), Some((Key::Ee, HEAD.into())), "{notice}");
+    // The same fixed words for every cause — the body is a function of the
+    // key, head and PR alone — and none of the review, which may be about
+    // the thing the reviewer stopped for.
+    assert_eq!(*notice, no_verdict_notice_body(Key::Ee, HEAD, 7));
+    assert!(!notice.contains("non-automated"), "{notice}");
+    assert!(!notice.contains("disclos"), "{notice}");
+    assert!(notice.starts_with(&format!("{NO_VERDICT_NOTICE_PREFIX}key=ee head={HEAD} -->\n")));
+    // The notice is never a key marker, in either grammar.
+    assert!(scan_markers(notice).is_empty(), "{notice}");
+    for key in [Key::Ee, Key::Market] {
+        assert!(
+            marker_for(notice, key, HEAD, "o/r#7").is_none(),
+            "{key:?}: the notice completes no key"
+        );
+    }
+    assert!(keys_marked(&[Comment::new("bot[bot]", notice)], HEAD, "o/r#7").is_empty());
+    assert_eq!(
+        keys_marked(&comments(&sink), HEAD, "o/r#7"),
+        vec![Key::Market],
+        "the notice completes no key on the thread either"
+    );
 }
 
 #[test]
@@ -1690,10 +1858,10 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.prs.files(pr, hold)
+            self.prs.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             self.forge.trusted_comments(pr)
@@ -1949,7 +2117,7 @@ fn partial_key_retry_works_in_both_directions() {
 /// seeded with raw records filtered through the real trust policy.
 struct Feed {
     author: &'static str,
-    head: std::cell::Cell<String>,
+    head: String,
     /// Raw REST comment records, filtered through `TrustPolicy` on read.
     records: RefCell<Vec<serde_json::Value>>,
     fail_comments: Option<String>,
@@ -1959,9 +2127,10 @@ impl PrSource for Feed {
     fn open_prs(&self) -> Vec<OpenPr> {
         vec![OpenPr {
             number: 7,
-            author: self.author.into(),
-            head_sha: self.head.replace(String::new()),
+            author: Some(self.author.into()),
+            head_sha: self.head.clone(),
             base_ref: Some("main".into()),
+            updated_at: Some("2026-12-18T10:00:00Z".into()),
         }]
     }
     fn nwo(&self) -> Option<&str> {
@@ -1969,7 +2138,7 @@ impl PrSource for Feed {
     }
     fn files(
         &self,
-        _pr: u64,
+        _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
         Ok(vec![ChangedFile {
@@ -2002,7 +2171,7 @@ impl Feed {
     fn new() -> Self {
         Feed {
             author: "alice",
-            head: std::cell::Cell::new(HEAD.into()),
+            head: HEAD.into(),
             records: RefCell::new(Vec::new()),
             fail_comments: None,
         }
@@ -2195,7 +2364,9 @@ fn a_legacy_marker_completes_its_key_but_reads_as_no_verdict() {
                 .unwrap()
                 .with_timezone(&chrono::Utc),
             url: String::new(),
+            author: c.author,
             body: c.body,
+            operator: c.operator,
         })
         .collect::<Vec<_>>();
     let s = resolve_status(HEAD, "o/r", 7, &comments);
@@ -2246,11 +2417,11 @@ fn a_verified_empty_comment_list_still_selects_both_keys() {
 
 #[test]
 fn a_moved_head_loses_both_keys_even_with_old_markers() {
-    let feed = Feed::new();
+    let mut feed = Feed::new();
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let new_head = "f".repeat(40);
-    feed.head.set(new_head.clone());
+    feed.head = new_head.clone();
 
     let sink = Sink::default();
     let instr = CountingInstr::default();
@@ -2324,6 +2495,7 @@ fn assert_buckets(o: &TickOutcome, expected: &[(&str, &str)]) {
             "verdict_placeholder",
             "post_failed",
             "verdict_too_long",
+            "no_verdict",
             "superseded",
         ] {
             let name = format!("loom.ratification.{key}.{class}");
@@ -2357,10 +2529,10 @@ impl PrSource for Live<'_> {
     }
     fn files(
         &self,
-        pr: u64,
+        at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
-        self.inner.files(pr, hold)
+        self.inner.files(at, hold)
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         Ok(comments(self.sink))
@@ -2548,9 +2720,9 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         (sql_at(&format!("{ee}posted")), sql_at(&format!("{market}posted")));
     let (ee_superseded, market_superseded) =
         (sql_at(&format!("{ee}superseded")), sql_at(&format!("{market}superseded")));
-    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 12, 13, 21));
+    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 13, 14, 23));
     let block = market_posted - ee_posted;
-    assert_eq!(block, 9, "posted, seven withheld classes, superseded");
+    assert_eq!(block, 10, "posted, eight withheld classes, superseded");
     let mut needles = vec![format!(
         "['{KEY_POSTED}', '{KEY_WITHHELD}', '{KEY_SUPERSEDED}'],"
     )];
@@ -2561,7 +2733,7 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         format!(
             "- n[{ee_posted}] - n[{market_posted}] - n[{ee_superseded}] - n[{market_superseded}]"
         ),
-        "'verdict_too_long', 'superseded'] AS outcomes".to_string(),
+        "'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes".to_string(),
     ] {
         needles.push(needle);
     }
@@ -2583,7 +2755,7 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
     let head = upper.to_ascii_lowercase();
     let at = chrono::Utc::now();
-    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", at);
+    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
     assert_eq!(span.name, SpanName::RatificationLaneKey);
     assert_eq!(span.name.as_str(), "ratification_lane.key");
     assert!((span.parent_span_id.is_none() && span.started_at == at && span.ended_at == at));
@@ -2608,10 +2780,54 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     assert_eq!(own.len(), 5, "{:?}", span.attributes);
     // Derived ids (`trace-identity.md`): the same facts give the same span,
     // and the other key at the same instant is another one.
-    let again = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", at);
+    let again = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
     assert_eq!(again.context, span.context);
-    let market = key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", at);
+    let market = key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", None, at);
     assert_ne!(market.context, span.context);
+}
+
+#[test]
+fn post_failed_span_is_its_own_queryable_root_naming_the_failed_key() {
+    use crate::role_runner::ratification_lane::post_failed_span;
+    use crate::telemetry::trace::SpanName;
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+    let head = upper.to_ascii_lowercase();
+    let at = chrono::Utc::now();
+    let span = post_failed_span("example-org/part-repo", 485, upper, Key::Market, at);
+    assert_eq!(span.name, SpanName::RatificationLanePostFailed);
+    assert_eq!(span.name.as_str(), "ratification_lane.post_failed");
+    assert!(span.parent_span_id.is_none() && span.started_at == at && span.ended_at == at);
+    assert!(span.context.sampled());
+    // Assert through `.bounded()`: the export allowlist drops unregistered keys.
+    let span = span.bounded();
+    for (k, v) in [
+        ("loom.repo", "example-org/part-repo"),
+        ("loom.pr_number", "485"),
+        ("loom.head_sha", head.as_str()),
+        (KEY_REVIEW_KEY, "market"),
+        (KEY_OUTCOME, "post_failed"),
+    ] {
+        assert_eq!(span.attributes.get(k).map(String::as_str), Some(v), "{k}");
+    }
+    // Identifiers and the failure class only: the five attributes, and
+    // nothing beside the provenance every span carries.
+    let own: Vec<&String> = span
+        .attributes
+        .keys()
+        .filter(|k| !crate::telemetry::trace::provenance::KEYS.contains(&k.as_str()))
+        .collect();
+    assert_eq!(own.len(), 5, "{:?}", span.attributes);
+    // Derived ids (`trace-identity.md`): the same facts give the same span,
+    // and the other key at the same instant is another one.
+    let again = post_failed_span("example-org/part-repo", 485, upper, Key::Market, at);
+    assert_eq!(again.context, span.context);
+    let ee = post_failed_span("example-org/part-repo", 485, upper, Key::Ee, at);
+    assert_ne!(ee.context, span.context);
+    // Its name is part of its identity: the failed post is not the trace of
+    // the key decision that reported it.
+    let decision =
+        key_span("example-org/part-repo", 485, upper, Key::Market, "post_failed", None, at);
+    assert_ne!(decision.context, span.context);
 }
 
 /// A runner whose sessions write valid reviews, and that puts `seed`'s
@@ -2697,7 +2913,6 @@ fn a_marker_that_lands_during_the_session_suppresses_the_post() {
     // The key is complete: the next tick dispatches nothing for ee. (The
     // recording sink is not this forge, so only market — posted above, but
     // not yet visible here — runs again.)
-    feed.head.set(HEAD.into());
     run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), &sink, &mut r);
     assert_eq!(
         r.calls,
@@ -2845,10 +3060,10 @@ impl PrSource for GoesUnreadable {
     }
     fn files(
         &self,
-        pr: u64,
+        at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
-        self.inner.files(pr, hold)
+        self.inner.files(at, hold)
     }
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
         let read = self.reads.get() + 1;
@@ -3004,7 +3219,9 @@ fn mc(id: u64, at: &str, body: &str) -> MarkerComment {
             .unwrap()
             .with_timezone(&chrono::Utc),
         url: format!("https://example/pull/98#issuecomment-{id}"),
+        author: "loom[bot]".into(),
         body: body.into(),
+        operator: false,
     }
 }
 
@@ -3334,7 +3551,8 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
     let calls = dir.path().join("calls");
     // The comment history is the conditional reader's (#15877): one
     // `--include` request per page, the page named in the URL, each answered
-    // with a `200` and an ETag.
+    // with a `200` and an ETag. The PR record is an `--include` request too
+    // (#17244), answered with a `200` and the record as the body.
     let program = test_support::stub(
         dir.path(),
         "gh-status",
@@ -3342,9 +3560,9 @@ fn status_reads_head_and_history_through_the_forge_and_performs_only_reads() {
             r#"printf '%s\n' "$*" >> '{calls}'
 test "$1" = api || exit 64
 case "$2" in
-  repos/o/r/pulls/98) test ! -f "${{0%/*}}/prfail" || exit 1; cat "${{0%/*}}/pr" ;;
   --include)
     case "$3" in
+      repos/o/r/pulls/98) test ! -f "${{0%/*}}/prfail" || exit 1; printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "${{0%/*}}/pr"; exit 0 ;;
       'repos/o/r/issues/98/comments?per_page=100&page=1') p=reply1 ;;
       'repos/o/r/issues/98/comments?per_page=100&page=2') p=reply2 ;;
       *) exit 64 ;;
@@ -3531,7 +3749,11 @@ esac"#,
             .lines()
             .filter(|line| line.contains("/98"))
             .collect();
-        assert_eq!(delta, ["api repos/o/r/pulls/98"], "the head read, then nothing of PR 98");
+        assert_eq!(
+            delta,
+            ["api --include repos/o/r/pulls/98"],
+            "the head read, then nothing of PR 98"
+        );
     }
 
     // Every forge call was a read: `gh api <endpoint>` with no method verb
@@ -3921,6 +4143,19 @@ mod bound {
             }
         }
 
+        /// The same workspace after a daemon restart on this host: the
+        /// ledger file on disk, and a process memory with none of the
+        /// backoffs the daemon held before it exited.
+        pub(super) fn restart(&self) -> Self {
+            Self {
+                ledger: self.ledger.clone(),
+                _dir: tempfile::tempdir().unwrap(),
+                memory: std::sync::Mutex::default(),
+                sink: Sink::default(),
+                instr: CountingInstr::default(),
+            }
+        }
+
         pub(super) fn pass(
             &self,
             prs: &dyn PrSource,
@@ -3983,6 +4218,14 @@ mod bound {
         }
     }
 
+    /// [`rec`], withheld under `class` instead.
+    fn rec_as(class: &str, pr: u64, head: &str, key: Key, at: DateTime<Utc>) -> AttemptRecord {
+        AttemptRecord {
+            class: class.into(),
+            ..rec(pr, head, key, at)
+        }
+    }
+
     /// Open PRs whose heads a test can move; no marker is ever read back, so
     /// every key stays missing.
     pub(super) struct Heads(pub(super) RefCell<Vec<(u64, String)>>);
@@ -4000,22 +4243,23 @@ mod bound {
                 .iter()
                 .map(|(number, head)| OpenPr {
                     number: *number,
-                    author: "alice".into(),
+                    author: Some("alice".into()),
                     head_sha: head.clone(),
                     base_ref: Some("main".into()),
+                    updated_at: None,
                 })
                 .collect()
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
             Prs {
                 author: "alice",
                 listed: 0.into(),
             }
-            .files(pr, hold)
+            .files(at, hold)
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
             Ok(Vec::new())
@@ -4027,8 +4271,11 @@ mod bound {
     enum Ends {
         /// A valid review: the marker is posted.
         Review,
-        /// The session ran and wrote no verdict: a counted attempt.
+        /// The session ran and wrote no review at all: a counted attempt.
         NoVerdict,
+        /// The session ran and wrote a review with no verdict line (#17687):
+        /// a counted attempt that holds the key for the whole window.
+        WrittenNoVerdict,
         /// Refused before launch (no token pool).
         PreLaunch,
         /// Stopped by a version roll.
@@ -4069,11 +4316,26 @@ mod bound {
         }
     }
 
+    /// A review written under `key`'s heading with its verdict line left
+    /// out: what the contract gets from a reviewer who cannot reach a
+    /// verdict (#17687).
+    fn written_without_verdict(key: Key) -> String {
+        let block = if key == Key::Ee {
+            "rng-256"
+        } else {
+            "comparator-x1"
+        };
+        format!(
+            "{} {block}\n\nNo verdict applies to this change, so none is given.\n",
+            key.review_heading()
+        )
+    }
+
     impl RoleInvocationRunner for Scripted {
         fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
             self.calls.push(role.to_string());
             match self.last().1 {
-                Ends::Review | Ends::NoVerdict => RoleTickOutcome::Success,
+                Ends::Review | Ends::NoVerdict | Ends::WrittenNoVerdict => RoleTickOutcome::Success,
                 Ends::PreLaunch => RoleTickOutcome::NoTokenPool,
                 Ends::Rolled => RoleTickOutcome::Failure("stopped for the version roll".into()),
                 Ends::LoadSkipped => RoleTickOutcome::LoadSkipped {
@@ -4085,6 +4347,7 @@ mod bound {
         fn last_output(&self) -> Option<String> {
             match self.last() {
                 (key, Ends::Review) => Some(valid_review(key)),
+                (key, Ends::WrittenNoVerdict) => Some(written_without_verdict(key)),
                 (_, Ends::NoVerdict) => Some("I stopped without writing a verdict.".into()),
                 _ => None,
             }
@@ -4177,6 +4440,232 @@ mod bound {
             Some(hours(25)),
             "capped again until the next oldest ages out"
         );
+    }
+
+    /// A forge whose trusted thread is whatever the test holds in it, joined
+    /// by what its sink posts, as on the forge.
+    struct Threaded {
+        comments: RefCell<Vec<Comment>>,
+        fail_read: std::cell::Cell<bool>,
+    }
+
+    impl Threaded {
+        fn new() -> Self {
+            Self {
+                comments: RefCell::new(Vec::new()),
+                fail_read: std::cell::Cell::new(false),
+            }
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.comments
+                .borrow()
+                .iter()
+                .map(|c| c.body.clone())
+                .collect()
+        }
+
+        fn notices(&self) -> usize {
+            self.bodies()
+                .iter()
+                .filter(|b| b.starts_with(NO_VERDICT_NOTICE_PREFIX))
+                .count()
+        }
+    }
+
+    impl PrSource for Threaded {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            Heads::one().open_prs()
+        }
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Heads::one().files(at, hold)
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            if self.fail_read.get() {
+                Err("thread unavailable".into())
+            } else {
+                Ok(self.comments.borrow().clone())
+            }
+        }
+        fn nwo(&self) -> Option<&str> {
+            Some("o/r")
+        }
+    }
+
+    impl CommentSink for Threaded {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            self.comments
+                .borrow_mut()
+                .push(Comment::new("loom[bot]", body));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_no_verdict_session_holds_the_key_for_the_whole_window() {
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let mut r = Scripted::new(Ends::WrittenNoVerdict, Ends::WrittenNoVerdict);
+        let pass = bench.pass(&prs, &mut r, mins(0));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(pass.capped, 0, "nothing is on record yet");
+        let records = bench.records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.class == "no_verdict"), "{records:?}");
+        assert_buckets(
+            &TickOutcome::from_pass(&pass),
+            &[("ee", "no_verdict"), ("market", "no_verdict")],
+        );
+
+        // One record each: held, though three are not on record.
+        for minutes in [5, 60, 23 * 60] {
+            let pass = bench.pass(&prs, &mut r, mins(minutes));
+            assert!(r.take().is_empty(), "held at +{minutes} min");
+            assert_eq!((pass.capped, pass.held), (2, 1));
+            assert_eq!(bench.records().len(), 2, "a held pass records nothing");
+        }
+
+        // The window over, the head is reviewed again.
+        let pass = bench.pass(&prs, &mut r, mins(24 * 60));
+        assert_eq!(r.take(), [EE, MARKET], "released with the window");
+        assert_eq!(pass.capped, 0);
+
+        // A new head is reviewed at once, whatever is on record.
+        let moved = "c".repeat(40);
+        let prs = Heads(RefCell::new(vec![(7, moved)]));
+        let pass = bench.pass(&prs, &mut r, mins(24 * 60 + 1));
+        assert_eq!(r.take(), [EE, MARKET], "a new head is dispatched at once");
+        assert_eq!(pass.capped, 0);
+    }
+
+    #[test]
+    fn a_pr_gets_one_no_verdict_notice_per_head_and_key() {
+        let bench = Bench::new();
+        let thread = Threaded::new();
+        let mut r = Scripted::new(Ends::WrittenNoVerdict, Ends::WrittenNoVerdict);
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+        assert_eq!(r.take(), [EE, MARKET]);
+        let bodies = thread.bodies();
+        assert_eq!(bodies.len(), 2, "one notice per key, and no marker: {bodies:?}");
+        assert_eq!(no_verdict_notice(&bodies[0]), Some((Key::Ee, HEAD.into())), "{}", bodies[0]);
+        assert_eq!(
+            no_verdict_notice(&bodies[1]),
+            Some((Key::Market, HEAD.into())),
+            "{}",
+            bodies[1]
+        );
+        assert!(keys_marked(&thread.comments.borrow(), HEAD, "o/r#7").is_empty());
+
+        // Held for the window: nothing runs, so nothing is posted.
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(30));
+        assert!(r.take().is_empty());
+        assert_eq!(thread.notices(), 2);
+
+        // The window over, both keys run again and end the same way. The
+        // notices already on the PR stay the only ones.
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(24 * 60));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(thread.notices(), 2, "no second notice per head and key");
+
+        // So too when an operator's request lifts the hold before the window
+        // ends: the key runs again, and the notice is not repeated.
+        thread.comments.borrow_mut().push(Comment::by_operator(
+            1,
+            "alice",
+            &format!("<!-- loom:ratification-key-request head={HEAD} -->"),
+        ));
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(24 * 60 + 5));
+        assert_eq!(r.take(), [EE, MARKET], "the request lifts the hold");
+        assert_eq!(thread.notices(), 2, "no second notice per head and key: {:?}", thread.bodies());
+    }
+
+    #[test]
+    fn no_notice_once_the_key_is_marked_or_when_the_thread_cannot_be_read() {
+        /// A scripted runner whose ee session changes the thread while it
+        /// runs: another host mints ee's marker, or the thread becomes
+        /// unreadable.
+        struct During<'a> {
+            script: Scripted,
+            thread: &'a Threaded,
+            mint: bool,
+        }
+        impl RoleInvocationRunner for During<'_> {
+            fn invoke(&mut self, role: &str, prompt: &str) -> RoleTickOutcome {
+                if role == EE {
+                    if self.mint {
+                        self.thread.comments.borrow_mut().push(Comment::new(
+                            "loom[bot]",
+                            &format!(
+                                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#7 sha={HEAD} \
+                                 reviewer=ratification-ee date=2026-12-23T10:00:00Z -->"
+                            ),
+                        ));
+                    } else {
+                        self.thread.fail_read.set(true);
+                    }
+                }
+                self.script.invoke(role, prompt)
+            }
+            fn last_output(&self) -> Option<String> {
+                self.script.last_output()
+            }
+            fn unlaunched_failure(&self) -> Option<RoleFailure> {
+                self.script.unlaunched_failure()
+            }
+        }
+        for (mint, fate, market) in [
+            (
+                true,
+                "no notice: the key was marked at this head while the session ran",
+                "posted",
+            ),
+            (false, "no notice posted, the re-read failed: thread unavailable", "post_failed"),
+        ] {
+            let bench = Bench::new();
+            let thread = Threaded::new();
+            let mut r = During {
+                script: Scripted::new(Ends::WrittenNoVerdict, Ends::Review),
+                thread: &thread,
+                mint,
+            };
+            let pass = bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+            assert_eq!(r.script.take(), [EE, MARKET]);
+            assert_buckets(
+                &TickOutcome::from_pass(&pass),
+                &[("ee", "no_verdict"), ("market", market)],
+            );
+            let ee = pass.results[0]
+                .1
+                .iter()
+                .find(|(key, _)| *key == Key::Ee)
+                .map(|(_, post)| post.clone())
+                .expect("ee was attempted");
+            assert!(
+                matches!(&ee, KeyPost::Withheld(WithheldClass::NoVerdict, reason) if reason.ends_with(fate)),
+                "{ee:?}"
+            );
+            assert_eq!(thread.notices(), 0, "no notice: {:?}", thread.bodies());
+            let marked = keys_marked(&thread.comments.borrow(), HEAD, "o/r#7");
+            if mint {
+                // The key is complete: the minted marker and the sibling's.
+                assert_eq!(marked, [Key::Ee, Key::Market]);
+                assert_eq!(thread.bodies().len(), 2, "{:?}", thread.bodies());
+            } else {
+                // Nothing is posted on an unread history, and the key is held
+                // all the same.
+                assert!(marked.is_empty());
+                assert_eq!(thread.bodies().len(), 0);
+            }
+            // The no-verdict session is a counted attempt; the sibling's is
+            // one too when its post failed, and none when it posted.
+            let records = bench.records();
+            assert_eq!(records.len(), if mint { 1 } else { 2 }, "{records:?}");
+            assert!(records.iter().any(|r| r.class == "no_verdict"), "{records:?}");
+        }
     }
 
     #[test]
@@ -4329,24 +4818,27 @@ mod bound {
         let bench = Bench::new();
         let clock = std::cell::Cell::new(t0());
         let prs = Heads::one();
-        // EE writes a review whose post fails (a PR backoff); market writes
-        // no verdict (a counted attempt). Each session takes 30 minutes.
+        // EE's session is stopped by the role timeout on a saturated host
+        // (a backoff for the key that is never counted); market writes no
+        // verdict (a counted attempt). Each session takes 30 minutes.
         let mut r = Slow {
-            inner: Scripted::new(Ends::Review, Ends::NoVerdict),
+            inner: Scripted::new(Ends::LoadSkipped, Ends::NoVerdict),
             clock: &clock,
             minutes: 30,
         };
-        bench.run(&prs, &bench.instr, &FailingSink, &mut r, &|| clock.get());
+        bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| clock.get());
         assert_eq!(r.inner.take(), [EE, MARKET]);
         let records = bench.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].at, mins(60), "stamped when its session ended");
         // One minute after the pass ended, the EE backoff (15 minutes from
-        // the failed post) still holds; market is below the cap and runs.
+        // when the sessions ended) still holds; market is below the cap and
+        // runs.
         clock.set(mins(61));
-        let pass = bench.run(&prs, &bench.instr, &FailingSink, &mut r, &|| clock.get());
+        let pass = bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| clock.get());
         assert_eq!(r.inner.take(), [MARKET], "EE is still backed off");
         assert_eq!(pass.deferred, 1);
+        assert_eq!(bench.records().len(), 2, "only market's attempts are counted");
     }
 
     #[test]
@@ -4378,24 +4870,157 @@ mod bound {
         }
     }
 
+    /// A forge that refuses every comment whose body opens with `refuse`
+    /// and accepts the rest.
+    struct Refusing<'a>(&'a str);
+
+    impl CommentSink for Refusing<'_> {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            if body.starts_with(self.0) {
+                Err("HTTP 502".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     #[test]
-    fn post_failed_backs_off_without_counting() {
+    fn post_failed_is_counted_toward_the_cap() {
         let bench = Bench::new();
         let prs = Heads(RefCell::new(vec![(7, HEAD.into()), (8, "d".repeat(40))]));
         let mut r = Scripted::new(Ends::Review, Ends::Review);
         let pass = |r: &mut Scripted, now: DateTime<Utc>| {
             bench.run(&prs, &bench.instr, &FailingSink, r, &move || now)
         };
-        let first = pass(&mut r, mins(0));
-        assert_eq!(r.take().len(), 4, "a post failure backs off only its own PR");
-        assert_eq!(first.deferred, 0);
-        let second = pass(&mut r, mins(1));
-        assert!(r.take().is_empty());
-        assert_eq!((second.deferred, second.held), (4, 2));
-        assert_eq!(TickOutcome::from_pass(&second).reason, "held");
-        pass(&mut r, mins(16));
-        assert_eq!(r.take().len(), 4);
-        assert!(bench.records().is_empty(), "a post failure is never counted");
+        // Each refused post is one counted attempt and starts no backoff,
+        // so the next pass dispatches again at once.
+        for i in 0..MAX_COUNTED_ATTEMPTS_PER_WINDOW {
+            let pass = pass(&mut r, mins(i as i64 * 5));
+            assert_eq!(r.take().len(), 4, "pass {i}: a post failure starts no backoff");
+            assert_eq!((pass.deferred, pass.capped), (0, 0), "pass {i}");
+            assert!(
+                pass.results
+                    .iter()
+                    .flat_map(|(_, keys)| keys)
+                    .all(|(_, post)| matches!(
+                        post,
+                        KeyPost::Withheld(WithheldClass::PostFailed, _)
+                    )),
+                "pass {i}: every refused post is one withheld key"
+            );
+        }
+        let records = bench.records();
+        assert_eq!(records.len(), 4 * MAX_COUNTED_ATTEMPTS_PER_WINDOW);
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
+
+        let fourth = pass(&mut r, mins(20));
+        assert!(r.take().is_empty(), "a capped key launches no session");
+        assert!(bench.sink.posted.borrow().is_empty());
+        assert_eq!((fourth.capped, fourth.deferred, fourth.held), (4, 0, 2));
+        assert_eq!(TickOutcome::from_pass(&fourth).reason, "held");
+        assert_eq!(
+            bench.records().len(),
+            4 * MAX_COUNTED_ATTEMPTS_PER_WINDOW,
+            "a capped pass records nothing"
+        );
+
+        // A daemon restart on this host keeps the cap: it is in the ledger,
+        // not in the memory the restart cleared.
+        let after = bench.restart();
+        let restarted = after.run(&prs, &after.instr, &after.sink, &mut r, &|| mins(25));
+        assert!(r.take().is_empty(), "still capped after the restart");
+        assert_eq!((restarted.capped, restarted.held), (4, 2));
+
+        // Once the oldest of the three ages out of the window, one more
+        // attempt per key is dispatched, and this forge accepts it.
+        let released = after.run(&prs, &after.instr, &after.sink, &mut r, &|| mins(24 * 60));
+        assert_eq!(r.take().len(), 4, "the oldest attempt aged out");
+        assert_eq!((released.capped, released.deferred), (0, 0));
+        assert_eq!(TickOutcome::from_pass(&released).posted, 4);
+        assert_eq!(
+            after.records().len(),
+            4 * (MAX_COUNTED_ATTEMPTS_PER_WINDOW - 1),
+            "a posted key adds no record; the aged one is pruned"
+        );
+    }
+
+    #[test]
+    fn a_post_failure_cap_leaves_a_sibling_key_running_and_releases_on_a_new_head() {
+        let bench = Bench::new();
+        bench.seed(
+            (0..2)
+                .map(|i| rec_as("post_failed", 7, HEAD, Key::Ee, mins(i * 5)))
+                .collect(),
+        );
+        let prs = Heads::one();
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        // The forge keeps refusing the ee marker and takes the market one.
+        let third =
+            bench.run(&prs, &bench.instr, &Refusing("<!-- RATIFY-KEY: ee "), &mut r, &|| mins(10));
+        assert_eq!(r.take(), [EE, MARKET]);
+        match third.results.as_slice() {
+            [(7, outcomes)] => assert!(
+                matches!(
+                    outcomes.as_slice(),
+                    [
+                        (Key::Ee, KeyPost::Withheld(WithheldClass::PostFailed, _)),
+                        (Key::Market, KeyPost::Posted)
+                    ]
+                ),
+                "{outcomes:?}"
+            ),
+            other => panic!("one dispatched candidate, got {other:?}"),
+        }
+        assert_eq!(bench.records().len(), 3, "the posted key adds no record");
+
+        // ee is at the cap; its sibling, below its own, still runs.
+        let fourth = bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(11));
+        assert_eq!(r.take(), [MARKET], "ee is capped before any session");
+        assert_eq!((fourth.capped, fourth.deferred), (1, 0));
+        assert_eq!(bench.records().len(), 3, "a capped pass records nothing");
+
+        // A new head is dispatched at once, and the old head's records go.
+        let moved = "c".repeat(40);
+        let prs = Heads(RefCell::new(vec![(7, moved)]));
+        let pushed = bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(12));
+        assert_eq!(r.take(), [EE, MARKET], "a new head is dispatched at once");
+        assert_eq!(pushed.capped, 0);
+        assert!(bench.records().is_empty(), "{:?}", bench.records());
+    }
+
+    #[test]
+    fn each_refused_post_of_a_multipart_review_costs_one_attempt() {
+        // A long review goes out as its continuations first, then the marker
+        // comment (#16143). Whichever of the two the forge refuses, the
+        // session that parsed it was spent, so the key is counted once.
+        let body = format!("{}\n{}", valid_review(Key::Ee), "x".repeat(MAX_VERDICT_CHARS));
+        for (refused, expected) in [(1, "continuation post failed"), (2, "marker post failed")] {
+            let bench = Bench::new();
+            let feed = super::Feed::new();
+            feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
+            let mut r = KeyedRunner {
+                ee: body.clone(),
+                market: String::new(),
+                calls: Vec::new(),
+            };
+            let sink = FailAt(refused, RefCell::new(0), RefCell::new(Vec::new()));
+            let pass = bench.run(&feed, &bench.instr, &sink, &mut r, &|| mins(0));
+            assert_eq!(r.calls, [EE], "only the missing key ran");
+            let [(pr, outcomes)] = pass.results.as_slice() else {
+                panic!("expected one dispatched candidate, got {:?}", pass.results);
+            };
+            assert_eq!(*pr, 7);
+            match outcomes.as_slice() {
+                [(Key::Ee, KeyPost::Withheld(WithheldClass::PostFailed, reason))] => {
+                    assert!(reason.contains(expected), "{reason}")
+                }
+                other => panic!("expected the withheld ee post, got {other:?}"),
+            }
+            assert_eq!(pass.capped, 0, "one failure is below the cap");
+            let records = bench.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!((records[0].key.as_str(), records[0].class.as_str()), ("ee", "post_failed"));
+        }
     }
 
     /// A forge whose comment history is unreadable while `blind` is set:
@@ -4411,10 +5036,10 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.heads.files(pr, hold)
+            self.heads.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             if self.blind.get() {
@@ -4446,7 +5071,7 @@ mod bound {
     }
 
     #[test]
-    fn a_post_time_reread_failure_backs_off_the_pr_without_counting() {
+    fn a_post_time_reread_failure_is_counted_like_a_refused_post() {
         let bench = Bench::new();
         let prs = Blinded {
             heads: Heads::one(),
@@ -4466,45 +5091,57 @@ mod bound {
             &TickOutcome::from_pass(&first),
             &[("ee", "post_failed"), ("market", "post_failed")],
         );
-        // Like a refused post: a backoff for that PR, never a counted attempt.
-        assert!(bench.records().is_empty());
-        prs.blind.set(false);
-        let second = bench.pass(&prs, &mut r, mins(1));
-        assert!(r.inner.take().is_empty(), "backed off: no second session");
-        assert_eq!((second.deferred, second.held), (2, 1));
-        assert_eq!(TickOutcome::from_pass(&second).reason, "held");
-        assert!(bench.records().is_empty());
+        // The sessions were spent and nothing was posted: like a refused
+        // post, each key is one counted attempt and no backoff starts.
+        let records = bench.records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // After the backoff the history reads again, and both keys post.
+        // The history reads again on the next pass, so both keys post.
         prs.blind.set(false);
         let mut r = Scripted::new(Ends::Review, Ends::Review);
-        let third = bench.pass(&prs, &mut r, mins(16));
-        assert_eq!(r.take(), [EE, MARKET]);
-        assert_eq!(TickOutcome::from_pass(&third).posted, 2);
+        let second = bench.pass(&prs, &mut r, mins(1));
+        assert_eq!(r.take(), [EE, MARKET], "no backoff holds the keys back");
+        assert_eq!(TickOutcome::from_pass(&second).posted, 2);
         assert_eq!(bench.sink.posted.borrow().len(), 2);
-        assert!(bench.records().is_empty());
+        assert_eq!(bench.records().len(), 2, "a posted key adds no record");
     }
 
     // ---- #16859: one span per key outcome ----------------------------------
 
-    /// The `(repo, pr, head, key, outcome)` of every span `f` emitted,
-    /// sorted; each must be a sampled `ratification_lane.key` root.
-    fn key_spans_of<T>(f: impl FnOnce() -> T) -> Vec<[String; 5]> {
-        use crate::telemetry::trace::SpanName;
+    /// The lane's own span names: one `ratification_lane.key` per key
+    /// decision, one `ratification_lane.post_failed` per counted post
+    /// failure (#15329) and one `ratification_lane.select` per PR selection
+    /// decided (#17492). The last is read through [`rows_of`] by name, so
+    /// the per-key assertions below are untouched by it.
+    const LANE_SPANS: [&str; 3] = [
+        "ratification_lane.key",
+        "ratification_lane.post_failed",
+        "ratification_lane.select",
+    ];
+
+    /// Every span `f` emitted, each of the lane's own and a sampled root.
+    fn lane_spans_of<T>(f: impl FnOnce() -> T) -> Vec<crate::telemetry::trace::SpanRecord> {
         let (_, captured) = crate::observability::ops::capture::capture(f);
         assert!(
             captured
                 .spans
                 .iter()
-                .all(|s| s.name == SpanName::RatificationLaneKey
+                .all(|s| LANE_SPANS.contains(&s.name.as_str())
                     && s.parent_span_id.is_none()
                     && s.context.sampled()),
             "{:?}",
             captured.spans
         );
-        let mut rows: Vec<[String; 5]> = captured
-            .spans
+        captured.spans
+    }
+
+    /// The `(repo, pr, head, key, outcome)` of the spans named `name`,
+    /// sorted.
+    fn rows_of(spans: &[crate::telemetry::trace::SpanRecord], name: &str) -> Vec<[String; 5]> {
+        let mut rows: Vec<[String; 5]> = spans
             .iter()
+            .filter(|s| s.name.as_str() == name)
             .map(|s| {
                 [
                     s.attributes["loom.repo"].clone(),
@@ -4516,6 +5153,24 @@ mod bound {
             })
             .collect();
         rows.sort();
+        rows
+    }
+
+    /// The `(repo, pr, head, key, outcome)` of every `ratification_lane.key`
+    /// span `f` emitted.
+    fn key_spans_of<T>(f: impl FnOnce() -> T) -> Vec<[String; 5]> {
+        rows_of(&lane_spans_of(f), "ratification_lane.key")
+    }
+
+    /// The same rows for every `ratification_lane.post_failed` span `f`
+    /// emitted: one per failed post the pass counted (#15329).
+    fn post_failed_spans_of<T>(f: impl FnOnce() -> T) -> Vec<[String; 5]> {
+        let spans = lane_spans_of(f);
+        let rows = rows_of(&spans, "ratification_lane.post_failed");
+        assert!(
+            rows.iter().all(|row| row[4] == "post_failed"),
+            "a post failure is named by its class: {rows:?}"
+        );
         rows
     }
 
@@ -4544,6 +5199,159 @@ mod bound {
         .collect();
         expected.sort();
         assert_eq!(rows, expected);
+    }
+
+    /// #17499: a dispatched key's `ratification_lane.key` span carries what
+    /// its rubric check found before the session — the class for each key,
+    /// the two blob SHAs on a `mismatch` alone, never a failed read's
+    /// reason — and a key the pass did not dispatch carries none: capped,
+    /// or its pinned instructions failed closed before the check ran.
+    #[test]
+    fn a_dispatched_key_span_carries_its_rubric_class_and_an_undispatched_one_none() {
+        use crate::role_runner::ratification_lane::{
+            KEY_OUTCOME, KEY_RUBRIC, KEY_RUBRIC_CENTRAL_BLOB, KEY_RUBRIC_TARGET_BLOB,
+        };
+        use std::collections::HashMap;
+
+        const STALE: &str = "3333333333333333333333333333333333333333";
+        const CENTRAL_EE: &str = "1111111111111111111111111111111111111111";
+        const CENTRAL_MK: &str = "2222222222222222222222222222222222222222";
+        const OTHER: &str = "dddddddddddddddddddddddddddddddddddddddd";
+        const THIRD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        const SHED: &str = "fixture: read shed at the headroom reserve";
+
+        /// A source that answers each rubric lookup from what the test filed
+        /// for that `(commit, path)`: a blob SHA, absence, or a failed read.
+        /// A lookup it did not file is a path the tree does not carry.
+        #[derive(Default)]
+        struct Blobs(
+            HashMap<(&'static str, &'static str), Result<Option<&'static str>, &'static str>>,
+        );
+
+        impl InstructionSource for Blobs {
+            fn fetch(
+                &self,
+                _: &crate::role_runner::ratification_lane::Pin,
+            ) -> Result<String, String> {
+                Ok("INSTR".into())
+            }
+            fn repo_is_private(&self, _: &str) -> Option<bool> {
+                Some(true)
+            }
+            fn blob_sha(
+                &self,
+                _repo: &str,
+                commit: &str,
+                path: &str,
+            ) -> Result<Option<String>, String> {
+                match self.0.get(&(commit, path)) {
+                    Some(Ok(Some(sha))) => Ok(Some((*sha).to_string())),
+                    Some(Ok(None)) => Ok(None),
+                    Some(Err(reason)) => Err((*reason).to_string()),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        /// Every `ratification_lane.key` span `f` emitted, after the export
+        /// bound, as `pr → (key, outcome, rubric, target blob, central blob)`.
+        fn rubric_rows<T>(f: impl FnOnce() -> T) -> Vec<[String; 6]> {
+            let mut rows: Vec<[String; 6]> = lane_spans_of(f)
+                .into_iter()
+                .filter(|s| s.name.as_str() == "ratification_lane.key")
+                .map(|s| {
+                    let s = s.bounded();
+                    let blank = |k: &str| s.attributes.get(k).cloned().unwrap_or_default();
+                    [
+                        blank("loom.pr_number"),
+                        blank(KEY_REVIEW_KEY),
+                        blank(KEY_OUTCOME),
+                        blank(KEY_RUBRIC),
+                        blank(KEY_RUBRIC_TARGET_BLOB),
+                        blank(KEY_RUBRIC_CENTRAL_BLOB),
+                    ]
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        /// One span's row: `(pr, key) → outcome, rubric, target blob,
+        /// central blob`, the three rubric cells empty when not carried.
+        fn assert_row(
+            rows: &[[String; 6]],
+            pr: &str,
+            key: &str,
+            outcome: &str,
+            rubric: &str,
+            target: &str,
+            central: &str,
+        ) {
+            let row = rows
+                .iter()
+                .find(|row| row[0] == pr && row[1] == key)
+                .unwrap_or_else(|| panic!("no span for PR {pr} key {key}: {rows:?}"));
+            assert_eq!(
+                row.as_slice(),
+                [pr, key, outcome, rubric, target, central],
+                "PR {pr} key {key}"
+            );
+        }
+
+        // The central rubric beside each pin, at each pin's commit.
+        let mut blobs = Blobs::default();
+        blobs.0.extend([
+            ((EE_SHA, "rubric.md"), Ok(Some(CENTRAL_EE))),
+            ((MKT_SHA, "rubric.md"), Ok(Some(CENTRAL_MK))),
+        ]);
+        // PR 7: a stale market rubric. PR 8: the central EE rubric in the
+        // tree, no market one. PR 9: both target reads fail.
+        blobs.0.extend([
+            ((HEAD, "ratification/market-key/rubric.md"), Ok(Some(STALE))),
+            ((OTHER, "ratification/ee-key/rubric.md"), Ok(Some(CENTRAL_EE))),
+            ((THIRD, "ratification/ee-key/rubric.md"), Err(SHED)),
+            ((THIRD, "ratification/market-key/rubric.md"), Err(SHED)),
+        ]);
+
+        let bench = Bench::new();
+        // PR 7's ee key is at the cap: not dispatched.
+        bench.seed(
+            (0..MAX_COUNTED_ATTEMPTS_PER_WINDOW)
+                .map(|i| rec(7, HEAD, Key::Ee, mins(i as i64)))
+                .collect(),
+        );
+        let prs = Heads(RefCell::new(vec![(7, HEAD.into()), (8, OTHER.into()), (9, THIRD.into())]));
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let rows = rubric_rows(|| {
+            bench.run(&prs, &blobs, &bench.sink, &mut r, &|| mins(0));
+        });
+        assert_eq!(r.take().len(), 5, "every key but the capped one ran once");
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        // Not dispatched: no class is invented for a capped key.
+        assert_row(&rows, "7", "ee", "capped", "", "", "");
+        assert_row(&rows, "7", "market", "posted", "mismatch", STALE, CENTRAL_MK);
+        assert_row(&rows, "8", "ee", "posted", "match", "", "");
+        assert_row(&rows, "8", "market", "posted", "absent", "", "");
+        assert_row(&rows, "9", "ee", "posted", "failed", "", "");
+        assert_row(&rows, "9", "market", "posted", "failed", "", "");
+        assert!(
+            !rows.iter().flatten().any(|cell| cell.contains(SHED)),
+            "a failed read's reason reached a span: {rows:?}"
+        );
+
+        // A key whose pinned instructions fail closed never reaches the
+        // check, so its span carries no class; its sibling's still does.
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let instr = Instr { fail_market: true };
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let rows = rubric_rows(|| {
+            bench.run(&prs, &instr, &bench.sink, &mut r, &|| mins(0));
+        });
+        assert_eq!(r.take(), [EE], "the market session never launched");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_row(&rows, "7", "ee", "posted", "failed", "", "");
+        assert_row(&rows, "7", "market", "pre_launch_failed", "", "", "");
     }
 
     /// `key_spans_of`'s rows, spelled as literals.
@@ -4584,7 +5392,7 @@ mod bound {
             ])
         );
 
-        // A refused post, then the backoff it starts.
+        // A refused post, counted like any other attempt (#15329).
         let bench = Bench::new();
         let prs = Heads::one();
         let mut r = Scripted::new(Ends::Review, Ends::Review);
@@ -4597,8 +5405,18 @@ mod bound {
                 ["o/r", "7", HEAD, "market", "post_failed"],
             ])
         );
-        let rows =
-            key_spans_of(|| bench.run(&prs, &bench.instr, &FailingSink, &mut r, &|| mins(1)));
+
+        // A session the host's load stopped, then the backoff it starts.
+        let mut r = Scripted::new(Ends::LoadSkipped, Ends::LoadSkipped);
+        let rows = key_spans_of(|| bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(1)));
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "invocation_failed"],
+                ["o/r", "7", HEAD, "market", "invocation_failed"],
+            ])
+        );
+        let rows = key_spans_of(|| bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(2)));
         assert_eq!(
             rows,
             spelled([
@@ -4606,6 +5424,95 @@ mod bound {
                 ["o/r", "7", HEAD, "market", "deferred"],
             ])
         );
+    }
+
+    // ---- #15329: one span per counted post failure ---------------------------
+
+    #[test]
+    fn one_post_failed_span_per_counted_post_failure_and_none_otherwise() {
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        // Two keys failing in one tick yield two events, while the tick's
+        // own post_failed totals stay as they were.
+        let mut first = None;
+        let rows = post_failed_spans_of(|| {
+            first = Some(bench.run(&prs, &bench.instr, &FailingSink, &mut r, &|| mins(0)))
+        });
+        assert_eq!(
+            rows,
+            spelled([
+                ["o/r", "7", HEAD, "ee", "post_failed"],
+                ["o/r", "7", HEAD, "market", "post_failed"],
+            ])
+        );
+        let first = first.unwrap();
+        assert_eq!(first.results.len(), 1);
+        assert_buckets(
+            &TickOutcome::from_pass(&first),
+            &[("ee", "post_failed"), ("market", "post_failed")],
+        );
+        let rows = post_failed_spans_of(|| {
+            bench.run(&prs, &bench.instr, &FailingSink, &mut r, &|| mins(1))
+        });
+        assert_eq!(rows.len(), 2, "one per failure, on every tick that fails");
+
+        // A successful post after two failures per key adds no counted
+        // entry and no event.
+        let rows = post_failed_spans_of(|| {
+            bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(2))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(bench.sink.posted.borrow().len(), 2);
+        assert_eq!(bench.records().len(), 4, "a posted key adds no record");
+
+        // Another failure class is counted with no post-failure event.
+        let mut r = Scripted::new(Ends::NoVerdict, Ends::NoVerdict);
+        let rows = post_failed_spans_of(|| {
+            bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(3))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(bench.records().len(), 6, "counted, but not as a post failure");
+        assert!(bench.records()[4..]
+            .iter()
+            .all(|a| a.class == "verdict_invalid"));
+        // Two post failures and one other counted failure exhaust the same
+        // allowance: the next pass launches no session and emits no event.
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut capped = None;
+        let rows = post_failed_spans_of(|| {
+            capped = Some(bench.run(&prs, &bench.instr, &bench.sink, &mut r, &|| mins(4)))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
+        let capped = capped.unwrap();
+        assert_eq!((capped.capped, capped.held, capped.results.len()), (2, 1, 0));
+        assert!(r.take().is_empty(), "no session for a key at the cap");
+
+        // A capped skip emits none, and neither does reloading the entries.
+        let capped = Bench::new();
+        capped.seed(
+            (0..3)
+                .flat_map(|i| {
+                    [Key::Ee, Key::Market].map(|key| rec_as("post_failed", 7, HEAD, key, mins(i)))
+                })
+                .collect(),
+        );
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let mut pass = None;
+        let rows = post_failed_spans_of(|| {
+            pass = Some(capped.run(&prs, &capped.instr, &FailingSink, &mut r, &|| mins(10)))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
+        let held = pass.unwrap();
+        assert_eq!((held.capped, held.held, held.results.len()), (2, 1, 0));
+        assert!(r.take().is_empty(), "no session for a capped key");
+        let after = capped.restart();
+        let mut pass = None;
+        let rows = post_failed_spans_of(|| {
+            pass = Some(after.run(&prs, &after.instr, &FailingSink, &mut r, &|| mins(11)))
+        });
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(pass.unwrap().capped, 2);
     }
 
     // ---- #16859: a key already marked before the dispatch runs no session ---------
@@ -4636,10 +5543,10 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.inner.files(pr, hold)
+            self.inner.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             let read = self.reads.get() + 1;
@@ -4701,7 +5608,6 @@ mod bound {
 
         // Both keys now read back marked, so the PR is complete: the next
         // pass neither reads it nor dispatches for it.
-        prs.inner.head.set(HEAD.into());
         let second = bench.pass(&prs, &mut r, mins(5));
         assert!(r.take().is_empty());
         assert_eq!(prs.reads.get(), 2, "no further comment read");
@@ -4853,7 +5759,7 @@ mod bound {
     }
 
     #[test]
-    fn a_pre_dispatch_reread_that_cannot_be_read_withholds_the_dispatch_without_counting() {
+    fn a_pre_dispatch_reread_that_cannot_be_read_withholds_the_dispatch() {
         let bench = Bench::new();
         let prs = super::GoesUnreadable {
             inner: super::Feed::new(),
@@ -4883,23 +5789,20 @@ mod bound {
             ("held", 1, 0, 0, 2, 0)
         );
         assert_buckets(&o, &[("ee", "post_failed"), ("market", "post_failed")]);
-        // Like a refused post: the PR backs off, and nothing is counted.
-        assert!(bench.records().is_empty());
-        prs.readable.set(u32::MAX);
-        prs.inner.head.set(HEAD.into());
-        let second = bench.pass(&prs, &mut r, mins(1));
-        assert!(r.take().is_empty(), "backed off: no re-read, no session");
-        assert_eq!(prs.reads.get(), 3, "only selection's read");
-        assert_eq!((second.deferred, second.held), (2, 1));
-        assert_eq!(TickOutcome::from_pass(&second).reason, "held");
+        // `post_failed` is one class with the refused post (#15329): each key
+        // is one counted attempt, and no backoff starts.
+        let records = bench.records();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // After the backoff the history reads again, and both keys post.
-        prs.inner.head.set(HEAD.into());
-        let third = bench.pass(&prs, &mut r, mins(16));
-        assert_eq!(r.take(), [EE, MARKET]);
-        assert_eq!(TickOutcome::from_pass(&third).posted, 2);
+        // The history reads again on the next pass: nothing holds the keys
+        // back, and both post.
+        prs.readable.set(u32::MAX);
+        let second = bench.pass(&prs, &mut r, mins(1));
+        assert_eq!(r.take(), [EE, MARKET], "no backoff: a session per key");
+        assert_eq!(TickOutcome::from_pass(&second).posted, 2);
         assert_eq!(bench.sink.posted.borrow().len(), 2);
-        assert!(bench.records().is_empty(), "a failed re-read is never counted");
+        assert_eq!(bench.records().len(), 2, "a posted key adds no record");
     }
 
     #[test]
@@ -4984,13 +5887,13 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            if self.files == Some(pr) {
+            if self.files == Some(at.pr) {
                 Err("HTTP 502".into())
             } else {
-                self.heads.files(pr, hold)
+                self.heads.files(at, hold)
             }
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -5075,5 +5978,817 @@ mod bound {
             ..pass
         });
         assert_eq!(o.reason, "degraded");
+    }
+}
+
+// ---- the operator's key request (#17493) ----
+
+mod request {
+    use super::*;
+    use crate::role_runner::ratification_attempts::{
+        ledger_path, load, save, AttemptRecord, LaneMemory, Ledger, LEDGER_RULES,
+    };
+    use crate::role_runner::ratification_lane::{
+        run_lane_stats_with, LanePass, LaneState, Selection, WithheldClass,
+    };
+    use crate::role_runner::ratification_request::on_thread;
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    const REPO: &str = "o/r";
+    const RESERVATION: &str = "<!-- loom:ratification-key-request reserved ";
+    const RECORD: &str = "<!-- loom:ratification-key-request consumed ";
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-18T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn mins(n: i64) -> DateTime<Utc> {
+        t0() + TimeDelta::minutes(n)
+    }
+
+    fn operator_request(head: &str, key: Option<&str>) -> Comment {
+        let key = key.map(|k| format!(" key={k}")).unwrap_or_default();
+        Comment::by_operator(
+            1,
+            "alice",
+            &format!("<!-- loom:ratification-key-request head={head}{key} -->"),
+        )
+    }
+
+    fn lease(sweep: &str) -> Comment {
+        Comment::new(
+            "loom[bot]",
+            &format!("<!-- loom:pr-lease-released role=builder host=h sweep={sweep} -->"),
+        )
+    }
+
+    fn file(name: &str, content: &str) -> ChangedFile {
+        ChangedFile {
+            filename: name.into(),
+            previous_filename: None,
+            status: "added".into(),
+            head_content: Some(content.into()),
+        }
+    }
+
+    /// The PR's thread: what the lane reads, and what it posts joins it,
+    /// as on the forge.
+    struct Thread {
+        /// How many times the thread was read; `swap_at` replaces it first.
+        files: Vec<ChangedFile>,
+        comments: RefCell<Vec<Comment>>,
+        swap_at: RefCell<Option<(usize, Vec<Comment>)>>,
+        reads: std::cell::Cell<usize>,
+        fail_read: std::cell::Cell<Option<usize>>,
+        heads: RefCell<std::collections::VecDeque<Result<String, String>>>,
+    }
+
+    impl Thread {
+        /// A PR no file of which declares ratification-by-merge.
+        fn passed_over(comments: Vec<Comment>) -> Self {
+            Self {
+                files: vec![file("src/lib.rs", "fn main() {}")],
+                comments: RefCell::new(comments),
+                swap_at: RefCell::new(None),
+                reads: std::cell::Cell::new(0),
+                fail_read: Default::default(),
+                heads: Default::default(),
+            }
+        }
+        /// A PR the hold would hold.
+        fn held(comments: Vec<Comment>) -> Self {
+            Self {
+                files: vec![file(
+                    "ratification/requests/a.md",
+                    "Ratified only on operator merge.",
+                )],
+                ..Self::passed_over(comments)
+            }
+        }
+        fn bodies(&self) -> Vec<String> {
+            self.comments
+                .borrow()
+                .iter()
+                .map(|c| c.body.clone())
+                .collect()
+        }
+        fn first_lines(&self) -> Vec<String> {
+            self.bodies()
+                .iter()
+                .map(|b| b.lines().next().unwrap_or_default().to_string())
+                .collect()
+        }
+    }
+
+    impl PrSource for Thread {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            vec![OpenPr {
+                number: 7,
+                author: Some("alice".into()),
+                head_sha: HEAD.into(),
+                base_ref: Some("main".into()),
+                updated_at: Some("2026-12-18T10:00:00Z".into()),
+            }]
+        }
+        fn live_head(&self, _pr: u64) -> Result<String, String> {
+            self.heads
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(HEAD.into()))
+        }
+        fn files(
+            &self,
+            _at: PrAt<'_>,
+            _hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.clone())
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            let read = self.reads.get() + 1;
+            self.reads.set(read);
+            if self.fail_read.get() == Some(read) {
+                return Err("thread unavailable".into());
+            }
+            if let Some((_, swap)) = self
+                .swap_at
+                .borrow_mut()
+                .as_ref()
+                .filter(|(at, _)| *at == read)
+                .cloned()
+            {
+                *self.comments.borrow_mut() = swap;
+            }
+            Ok(self.comments.borrow().clone())
+        }
+        fn nwo(&self) -> Option<&str> {
+            Some(REPO)
+        }
+    }
+
+    impl CommentSink for Thread {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            self.comments
+                .borrow_mut()
+                .push(Comment::new("loom[bot]", body));
+            Ok(())
+        }
+    }
+
+    /// A sink unavailable for reservation and release writes.
+    struct Refuses<'a>(&'a Thread);
+
+    impl CommentSink for Refuses<'_> {
+        fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+            if body.starts_with("<!-- loom:ratification-key-request ") {
+                Err("HTTP 502".into())
+            } else {
+                self.0.post(pr, body)
+            }
+        }
+    }
+
+    /// Sessions that write a valid review each, or stop without a verdict.
+    struct Sessions {
+        reviews: bool,
+        calls: Vec<String>,
+        /// Refuse the launch of this role, as a host with no token pool does.
+        refuse: Option<&'static str>,
+    }
+
+    impl Sessions {
+        fn reviewing() -> Self {
+            Self {
+                reviews: true,
+                calls: Vec::new(),
+                refuse: None,
+            }
+        }
+        fn silent() -> Self {
+            Self {
+                reviews: false,
+                ..Self::reviewing()
+            }
+        }
+    }
+
+    impl RoleInvocationRunner for Sessions {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.calls.push(role.to_string());
+            if self.refuse == Some(role) {
+                return RoleTickOutcome::NoTokenPool;
+            }
+            RoleTickOutcome::Success
+        }
+        fn last_output(&self) -> Option<String> {
+            if !self.reviews {
+                return Some("I stopped without writing a verdict.".into());
+            }
+            Some(valid_review(match self.calls.last().map(String::as_str) {
+                Some("ratification-market") => Key::Market,
+                _ => Key::Ee,
+            }))
+        }
+    }
+
+    struct Instr;
+
+    impl InstructionSource for Instr {
+        fn fetch(
+            &self,
+            _pin: &crate::role_runner::ratification_lane::Pin,
+        ) -> Result<String, String> {
+            Ok("INSTR".into())
+        }
+        fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    /// One workspace's bound, as `tick_inner` wires it.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        ledger: std::path::PathBuf,
+        memory: std::sync::Mutex<LaneMemory>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                ledger: ledger_path(dir.path()),
+                _dir: dir,
+                memory: std::sync::Mutex::default(),
+            }
+        }
+        fn pass(
+            &self,
+            prs: &dyn PrSource,
+            sink: &dyn CommentSink,
+            runner: &mut dyn RoleInvocationRunner,
+            at: i64,
+        ) -> LanePass {
+            self.pass_as(None, prs, sink, runner, mins(at))
+        }
+        fn pass_as(
+            &self,
+            lane_session: Option<&str>,
+            prs: &dyn PrSource,
+            sink: &dyn CommentSink,
+            runner: &mut dyn RoleInvocationRunner,
+            now: DateTime<Utc>,
+        ) -> LanePass {
+            run_lane_stats_with(
+                &cfg(),
+                lane_session,
+                REPO,
+                prs,
+                &Instr,
+                sink,
+                runner,
+                &LaneState {
+                    memory: &self.memory,
+                    ledger: Some(&self.ledger),
+                    clock: &move || now,
+                },
+            )
+        }
+        fn seed(&self, attempts: Vec<AttemptRecord>) {
+            save(
+                &self.ledger,
+                &Ledger {
+                    rules: LEDGER_RULES,
+                    attempts,
+                },
+            )
+            .unwrap();
+        }
+        fn records(&self) -> Vec<AttemptRecord> {
+            load(&self.ledger).unwrap().attempts
+        }
+    }
+
+    /// How many keys the pass posted a marker for.
+    fn posted(pass: &LanePass) -> usize {
+        pass.results
+            .iter()
+            .flat_map(|(_, posts)| posts)
+            .filter(|(_, post)| {
+                matches!(post, crate::role_runner::ratification_lane::KeyPost::Posted)
+            })
+            .count()
+    }
+
+    /// How many keys the pass left to another writer: superseded.
+    fn superseded(pass: &LanePass) -> usize {
+        pass.results
+            .iter()
+            .flat_map(|(_, posts)| posts)
+            .chain(pass.held_keys.iter())
+            .filter(|(_, post)| {
+                matches!(post, crate::role_runner::ratification_lane::KeyPost::Superseded(_))
+            })
+            .count()
+    }
+
+    /// The thread as another host leaves it: the request, then its record.
+    fn spent(standing: Comment) -> Vec<Comment> {
+        vec![
+            standing,
+            Comment::new(
+                "loom[bot]",
+                &crate::role_runner::ratification_request::consumed_body(
+                    HEAD,
+                    &[Key::Ee, Key::Market],
+                    "alice",
+                ),
+            ),
+        ]
+    }
+
+    fn capped(key: Key, at: i64) -> AttemptRecord {
+        AttemptRecord {
+            repo: REPO.into(),
+            pr: 7,
+            head_sha: HEAD.into(),
+            key: key.wire().into(),
+            class: "verdict_invalid".into(),
+            at: mins(at),
+        }
+    }
+
+    #[test]
+    fn an_unmarked_requested_dispatch_consumes_each_key_once() {
+        let bench = Bench::new();
+        let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
+        let mut r = Sessions::silent();
+
+        let pass = bench.pass(&thread, &thread, &mut r, 0);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!((pass.results.len(), pass.capped), (1, 0));
+        let records = on_thread(&thread.comments.borrow(), HEAD);
+        assert!(records.standing.is_empty() && records.reserved.is_empty());
+        assert_eq!(records.consumed.len(), 2);
+        assert!(records
+            .consumed
+            .iter()
+            .all(|record| record.request_id == Some(1)));
+        assert_eq!(
+            thread.bodies().len(),
+            5,
+            "both reservations and completions, no review markers"
+        );
+
+        // Honoured once: the next tick dispatches nothing from that request.
+        r.calls.clear();
+        let pass = bench.pass(&thread, &thread, &mut r, 5);
+        assert!(r.calls.is_empty(), "the request is spent");
+        assert_eq!(pass.results.len() + pass.held, 0);
+        assert_eq!(thread.bodies().len(), 5, "and nothing more is posted");
+        let (_, skipped) =
+            crate::role_runner::ratification_lane::find_candidates_counted(&cfg(), None, &thread);
+        assert_eq!(skipped, 0, "the PR is passed over again, not refused");
+    }
+
+    #[test]
+    fn a_request_at_the_current_head_dispatches_the_named_keys() {
+        let bench = Bench::new();
+        let thread = Thread::passed_over(vec![operator_request(HEAD, Some("market"))]);
+        let mut r = Sessions::reviewing();
+        let pass = bench.pass(&thread, &thread, &mut r, 0);
+        assert_eq!(r.calls, ["ratification-market"], "only the requested key");
+        assert_eq!(posted(&pass), 1);
+        assert_eq!(thread.bodies().len(), 4, "request, reservation, receipt, review");
+        assert!(thread.first_lines()[1].starts_with(RESERVATION));
+        assert!(thread.first_lines()[2].starts_with(RECORD));
+        assert!(thread.first_lines()[3].starts_with("<!-- RATIFY-KEY: market"));
+    }
+
+    #[test]
+    fn a_stale_or_untrusted_request_dispatches_nothing() {
+        for comments in [
+            vec![operator_request(&"f".repeat(40), None)],
+            vec![Comment::new(
+                "loom-fleet-dispatch[bot]",
+                &format!("<!-- loom:ratification-key-request head={HEAD} -->"),
+            )],
+        ] {
+            let bench = Bench::new();
+            let thread = Thread::passed_over(comments);
+            let mut r = Sessions::reviewing();
+            let pass = bench.pass(&thread, &thread, &mut r, 0);
+            assert!(r.calls.is_empty(), "no session");
+            assert_eq!(thread.bodies().len(), 1, "the request alone: no record");
+            assert_eq!((pass.results.len(), pass.held), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_request_lifts_the_cap_for_one_dispatch_per_key() {
+        let bench = Bench::new();
+        let mut seeded: Vec<_> = (0..3).map(|i| capped(Key::Ee, i)).collect();
+        seeded.extend((0..3).map(|i| capped(Key::Market, i)));
+        bench.seed(seeded);
+        let thread = Thread::held(vec![operator_request(HEAD, None)]);
+        let mut r = Sessions::silent();
+
+        // Capped on both keys, and both run anyway: once, under the request.
+        let pass = bench.pass(&thread, &thread, &mut r, 10);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!((pass.capped, pass.results.len()), (0, 1));
+        let records = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(records.consumed.len(), 2);
+        assert!(records.standing.is_empty());
+        // The sessions were counted attempts like any other.
+        assert_eq!(bench.records().len(), 8);
+
+        // Spent: the cap holds both keys again on the next tick.
+        r.calls.clear();
+        let pass = bench.pass(&thread, &thread, &mut r, 15);
+        assert!(r.calls.is_empty(), "one dispatch per key, not one per tick");
+        assert_eq!((pass.capped, pass.held), (2, 1));
+        assert_eq!(thread.bodies().len(), 5, "one reservation and receipt per key");
+    }
+
+    /// #17687: one review that ended without a verdict holds its key for the
+    /// whole window, and an operator's request still runs it.
+    #[test]
+    fn a_request_lifts_a_no_verdict_hold_too() {
+        let bench = Bench::new();
+        bench.seed(vec![AttemptRecord {
+            class: "no_verdict".into(),
+            ..capped(Key::Ee, 0)
+        }]);
+        let thread = Thread::held(vec![]);
+        let mut r = Sessions::silent();
+
+        // One record, not three, and ee is held.
+        let pass = bench.pass(&thread, &thread, &mut r, 10);
+        assert_eq!(r.calls, ["ratification-market"], "ee is held by its no-verdict review");
+        assert_eq!(pass.capped, 1);
+
+        // The request runs it anyway, once.
+        thread
+            .comments
+            .borrow_mut()
+            .push(operator_request(HEAD, None));
+        r.calls.clear();
+        let pass = bench.pass(&thread, &thread, &mut r, 15);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!((pass.capped, pass.results.len()), (0, 1));
+        assert_eq!(
+            bench.records().iter().filter(|r| r.key == "ee").count(),
+            2,
+            "the requested session is a counted attempt like any other"
+        );
+    }
+
+    #[test]
+    fn a_request_lifts_the_cap_only_for_the_keys_it_names() {
+        let bench = Bench::new();
+        let mut seeded: Vec<_> = (0..3).map(|i| capped(Key::Ee, i)).collect();
+        seeded.extend((0..3).map(|i| capped(Key::Market, i)));
+        bench.seed(seeded);
+        let thread = Thread::held(vec![operator_request(HEAD, Some("ee"))]);
+        let mut r = Sessions::reviewing();
+
+        let pass = bench.pass(&thread, &thread, &mut r, 10);
+        assert_eq!(r.calls, ["ratification-ee"], "the market key stays capped");
+        assert_eq!((pass.capped, pass.results.len()), (1, 1));
+        assert!(
+            thread.first_lines()[2].starts_with(&format!("{RECORD}head={HEAD} request=1 key=ee "))
+        );
+    }
+
+    #[test]
+    fn a_record_the_forge_refuses_withholds_the_dispatch_and_is_counted() {
+        let bench = Bench::new();
+        let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
+        let refusing = Refuses(&thread);
+        let mut r = Sessions::reviewing();
+
+        // No session without the record: a second host could not see the
+        // request spent.
+        let pass = bench.pass(&thread, &refusing, &mut r, 0);
+        assert!(r.calls.is_empty(), "no session");
+        assert_eq!(thread.bodies().len(), 1, "no record, no marker");
+        let withheld = pass
+            .held_keys
+            .iter()
+            .filter(|(_, post)| {
+                matches!(
+                    post,
+                    crate::role_runner::ratification_lane::KeyPost::Withheld(
+                        WithheldClass::PostFailed,
+                        _
+                    )
+                )
+            })
+            .count();
+        assert_eq!(withheld, 2, "one counted post_failed per requested key: {:?}", pass.held_keys);
+        assert_eq!(bench.records().len(), 2);
+
+        // The request still stands: a forge that takes the record next tick
+        // gets the dispatch.
+        r.calls.clear();
+        bench.pass(&thread, &thread, &mut r, 5);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+    }
+
+    #[test]
+    fn a_request_consumed_by_another_host_since_selection_is_not_honoured_twice() {
+        let bench = Bench::new();
+        let mut seeded: Vec<_> = (0..3).map(|i| capped(Key::Ee, i)).collect();
+        seeded.extend((0..3).map(|i| capped(Key::Market, i)));
+        bench.seed(seeded);
+        let standing = operator_request(HEAD, None);
+        let spent = vec![
+            standing.clone(),
+            Comment::new(
+                "loom[bot]",
+                &crate::role_runner::ratification_request::consumed_body(
+                    HEAD,
+                    &[Key::Ee, Key::Market],
+                    "alice",
+                ),
+            ),
+        ];
+        let thread = Thread::held(vec![standing]);
+        // The re-check right before the dispatch reads the other host's record.
+        *thread.swap_at.borrow_mut() = Some((2, spent));
+        let mut r = Sessions::reviewing();
+
+        let pass = bench.pass(&thread, &thread, &mut r, 10);
+        assert!(r.calls.is_empty(), "both keys are capped again by the re-check");
+        assert_eq!((pass.capped, pass.held), (2, 1));
+        assert_eq!(
+            thread.bodies().len(),
+            2,
+            "the request and the other host's record: no second one"
+        );
+    }
+
+    #[test]
+    fn a_request_spent_since_selection_no_longer_selects_a_passed_over_pr() {
+        let bench = Bench::new();
+        let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
+        // Selection reads the request standing; the re-check, another host's record.
+        *thread.swap_at.borrow_mut() = Some((2, spent(operator_request(HEAD, None))));
+        let mut r = Sessions::reviewing();
+
+        let pass = bench.pass(&thread, &thread, &mut r, 0);
+        assert!(r.calls.is_empty(), "the request was the PR's only claim to a session");
+        assert_eq!((pass.held, pass.capped), (1, 0));
+        assert_eq!(superseded(&pass), 2, "left to the host that spent it");
+        assert_eq!(thread.bodies().len(), 2, "no second record");
+    }
+
+    #[test]
+    fn a_spent_request_stops_no_ordinary_dispatch_of_a_held_pr() {
+        let bench = Bench::new();
+        let thread = Thread::held(vec![operator_request(HEAD, None)]);
+        *thread.swap_at.borrow_mut() = Some((2, spent(operator_request(HEAD, None))));
+        let mut r = Sessions::reviewing();
+
+        // Both keys are missing on a PR the predicate holds: they run on the
+        // lane's own selection, under no request, so no record speaks for them.
+        let pass = bench.pass(&thread, &thread, &mut r, 0);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!(posted(&pass), 2);
+        let records = thread
+            .bodies()
+            .iter()
+            .filter(|b| b.starts_with(RECORD))
+            .count();
+        assert_eq!(records, 1, "the other host's record alone: {:?}", thread.first_lines());
+    }
+
+    #[test]
+    fn a_backoff_still_holds_a_requested_key() {
+        let bench = Bench::new();
+        let thread = Thread::held(vec![]);
+        // Market's launch is refused: the key backs off for the repo.
+        let mut r = Sessions {
+            reviews: true,
+            calls: Vec::new(),
+            refuse: Some("ratification-market"),
+        };
+        bench.pass(&thread, &thread, &mut r, 0);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!(thread.bodies().len(), 1, "the ee marker alone");
+
+        // A request inside the backoff waits for it: a host fault is not
+        // the operator's to override, and no record is posted meanwhile.
+        thread
+            .comments
+            .borrow_mut()
+            .push(operator_request(HEAD, None));
+        r.calls.clear();
+        let pass = bench.pass(&thread, &thread, &mut r, 5);
+        assert!(r.calls.is_empty());
+        assert_eq!((pass.deferred, pass.held), (1, 1));
+        assert_eq!(thread.bodies().len(), 2, "the request is not spent by a backoff");
+
+        // After the backoff it is honoured.
+        r.refuse = None;
+        let pass = bench.pass(&thread, &thread, &mut r, 16);
+        assert_eq!(r.calls, ["ratification-market"]);
+        assert_eq!((pass.deferred, pass.results.len()), (0, 1));
+        assert!(thread.first_lines()[3]
+            .starts_with(&format!("{RECORD}head={HEAD} request=1 key=market ")));
+    }
+
+    #[test]
+    fn a_head_move_or_failed_head_read_before_claim_or_before_invoke_stops_the_key() {
+        for head in [Ok("f".repeat(40)), Err("PR unavailable".to_owned())] {
+            for after_reservation in [false, true] {
+                let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+                if after_reservation {
+                    thread.heads.borrow_mut().push_back(Ok(HEAD.into()));
+                }
+                thread.heads.borrow_mut().push_back(head.clone());
+                let mut runner = Sessions::silent();
+                let bench = Bench::new();
+                bench.pass(&thread, &thread, &mut runner, 0);
+                assert!(runner.calls.is_empty());
+                let reading = on_thread(&thread.comments.borrow(), HEAD);
+                assert!(reading.consumed.is_empty() && reading.reserved.is_empty());
+                assert_eq!(reading.available(Key::Ee), Some(1));
+                if !after_reservation {
+                    assert_eq!(thread.bodies().len(), 1, "no claim on a stale or unreadable head");
+                }
+                bench.pass(&thread, &thread, &mut runner, 5);
+                assert_eq!(runner.calls, ["ratification-ee"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_thread_read_before_or_after_reserving_retries_without_a_new_timestamp() {
+        for failed in [2, 3] {
+            let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+            thread.fail_read.set(Some(failed));
+            let mut runner = Sessions::silent();
+            let bench = Bench::new();
+            bench.pass(&thread, &thread, &mut runner, 0);
+            assert!(runner.calls.is_empty());
+            bench.pass(&thread, &thread, &mut runner, 5);
+            assert_eq!(runner.calls, ["ratification-ee"]);
+        }
+    }
+
+    #[test]
+    fn confirmed_prelaunch_refusal_releases_only_its_key_and_retries_after_backoff() {
+        let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
+        let mut runner = Sessions::silent();
+        runner.refuse = Some("ratification-market");
+        let bench = Bench::new();
+        bench.pass(&thread, &thread, &mut runner, 0);
+        let reading = on_thread(&thread.comments.borrow(), HEAD);
+        assert!(reading.reserved.is_empty());
+        assert_eq!(reading.lifted, [Key::Market]);
+        assert_eq!(reading.consumed[0].keys, [Key::Ee]);
+        runner.calls.clear();
+        runner.refuse = None;
+        assert_eq!(bench.pass(&thread, &thread, &mut runner, 5).deferred, 1);
+        assert!(runner.calls.is_empty());
+        bench.pass(&thread, &thread, &mut runner, 16);
+        assert_eq!(runner.calls, ["ratification-market"]);
+        assert!(on_thread(&thread.comments.borrow(), HEAD)
+            .standing
+            .is_empty());
+    }
+
+    #[test]
+    fn a_failed_completion_write_retries_the_receipt_without_relaunching() {
+        struct LosesCompletion<'a>(&'a Thread, bool);
+        impl CommentSink for LosesCompletion<'_> {
+            fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+                if body.starts_with(RECORD) {
+                    if self.1 {
+                        self.0.post(pr, body)?;
+                    }
+                    return Err("receipt acknowledgement unavailable".into());
+                }
+                self.0.post(pr, body)
+            }
+        }
+        for landed in [false, true] {
+            let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+            let bench = Bench::new();
+            let mut runner = Sessions::silent();
+            bench.pass(&thread, &LosesCompletion(&thread, landed), &mut runner, 0);
+            bench.pass(&thread, &thread, &mut runner, 5);
+            assert_eq!(runner.calls, ["ratification-ee"]);
+            let reading = on_thread(&thread.comments.borrow(), HEAD);
+            assert_eq!(reading.consumed.len(), 1);
+            assert!(reading.reserved.is_empty() && reading.standing.is_empty());
+        }
+    }
+
+    #[test]
+    fn receipts_bind_to_the_original_request_even_with_another_operator_waiting() {
+        let alice = operator_request(HEAD, Some("ee"));
+        let bob = Comment::by_operator(40, "bob", &alice.body);
+        let thread = Thread::passed_over(vec![alice, bob]);
+        let mut runner = Sessions::silent();
+        let bench = Bench::new();
+        bench.pass(&thread, &thread, &mut runner, 0);
+        let first = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(first.consumed[0].request_id, Some(1));
+        assert_eq!(first.available(Key::Ee), Some(40));
+        bench.pass(&thread, &thread, &mut runner, 1);
+        let second = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(second.consumed[1].request_id, Some(40));
+        assert!(second.standing.is_empty());
+    }
+
+    #[test]
+    fn two_hosts_that_both_selected_the_pending_request_launch_it_once() {
+        use std::sync::{Barrier, Mutex};
+        // Both hosts capture the same pre-dispatch history before either
+        // can publish its claim. Each runs a completely independent lane.
+        struct Host<'a> {
+            local: Thread,
+            rows: &'a Mutex<Vec<Comment>>,
+            read_count: std::cell::Cell<usize>,
+            ready: &'a Barrier,
+        }
+        impl PrSource for Host<'_> {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.local.open_prs()
+            }
+            fn files(
+                &self,
+                at: PrAt<'_>,
+                cfg: &crate::champion_hold::ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                self.local.files(at, cfg)
+            }
+            fn trusted_comments(&self, _: u64) -> Result<Vec<Comment>, String> {
+                let rows = self.rows.lock().unwrap().clone();
+                self.read_count.set(self.read_count.get() + 1);
+                if self.read_count.get() == 2 {
+                    self.ready.wait();
+                }
+                Ok(rows)
+            }
+        }
+        impl CommentSink for Host<'_> {
+            fn post(&self, _: u64, body: &str) -> Result<(), String> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .push(Comment::new("loom[bot]", body));
+                Ok(())
+            }
+        }
+        let rows = Mutex::new(vec![operator_request(HEAD, Some("ee"))]);
+        let ready = Barrier::new(2);
+        let host_pass = || {
+            let host = Host {
+                local: Thread::passed_over(vec![]),
+                rows: &rows,
+                read_count: Default::default(),
+                ready: &ready,
+            };
+            let mut runner = Sessions::silent();
+            Bench::new().pass(&host, &host, &mut runner, 0);
+            runner.calls.len()
+        };
+        let launches = std::thread::scope(|scope| {
+            let peer = scope.spawn(host_pass);
+            host_pass() + peer.join().unwrap()
+        });
+        assert_eq!(launches, 1);
+        let rows = rows.into_inner().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.body.starts_with(RESERVATION))
+                .count(),
+            2
+        );
+        let reading = on_thread(&rows, HEAD);
+        assert_eq!(reading.consumed.len(), 1);
+        assert!(reading.reserved.is_empty() && reading.standing.is_empty());
+    }
+
+    #[test]
+    fn a_request_never_lifts_the_independence_rule() {
+        let bench = Bench::new();
+        let thread =
+            Thread::passed_over(vec![lease("step-builder-9-1"), operator_request(HEAD, None)]);
+        let mut r = Sessions::reviewing();
+        let pass = bench.pass_as(Some("step-builder-9-1"), &thread, &thread, &mut r, mins(0));
+        assert!(r.calls.is_empty(), "the session that built the PR reviews nothing");
+        assert_eq!(thread.bodies().len(), 2, "the lease and the request: nothing posted");
+        assert_eq!((pass.refused, pass.results.len(), pass.held), (1, 0, 0));
+        let (selected, _) = crate::role_runner::ratification_lane::find_candidates_counted(
+            &cfg(),
+            Some("step-builder-9-1"),
+            &thread,
+        );
+        assert!(matches!(selected.as_slice(), [Selection::Refused { pr: 7, .. }]));
     }
 }

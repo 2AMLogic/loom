@@ -54,8 +54,9 @@ use super::{SweepRegistry, LANDED_COOLDOWN};
 pub const STEP_LEDGER_FILE: &str = "step-ledger.json";
 use crate::step_dispatch::outcome_ledger::{
     CooldownCause, Effect, LedgerCounters, OutcomeClass, PersistedPair, Recorded, StepCooldowns,
-    StepOutcome,
+    StepOutcome, RATE_LIMITED,
 };
+use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
 use crate::step_dispatch::reeval_ladder::{self, BodyForge};
 use crate::step_role::StepRole;
 
@@ -132,6 +133,7 @@ impl SweepRegistry {
                 self.note_builder_cap(item, until, now);
             }
         }
+        self.record_relaunch_outcome(run, now);
         let champion = step.role_name() == "champion";
         if matches!(rec.effect, Effect::Advance | Effect::Landed) && champion {
             if let Err(e) = reeval_ladder::clear(forge, item, step) {
@@ -160,6 +162,7 @@ impl SweepRegistry {
                 step,
                 now,
                 run.outcome.evaluated_head.as_deref(),
+                run.attempt.as_ref().and_then(|a| a.hold_observation),
             ) {
                 Ok(r) => {
                     // #16798: a PR's rung names the head it was written at.
@@ -224,6 +227,7 @@ impl SweepRegistry {
     pub fn hold_landed_builder(&mut self, item: u32) {
         let now = Utc::now();
         self.arm_landed_cooldown(item, LANDED_COOLDOWN);
+        self.step_ledger.clear_relaunch(item, StepRole::Builder);
         let until = now
             + chrono::Duration::from_std(LANDED_COOLDOWN)
                 .unwrap_or_else(|_| chrono::Duration::hours(6));
@@ -236,17 +240,26 @@ impl SweepRegistry {
     /// (#12704): arm the same window here, so the next ticks' draw drops the
     /// pair (`Exclusion::CoolingDown`) instead of asking the captain again.
     /// Host-local, not broadcast: the captain already answers every host.
-    pub fn arm_captain_hold(&mut self, item: u32, step: StepRole, hold_secs: u32) {
+    /// `arming_step` is the step the captain says armed the hold (#17408).
+    pub fn arm_captain_hold(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        hold_secs: u32,
+        inputs: Option<&crate::fleet_dispatch::table::Inputs>,
+        arming_step: Option<crate::work_finder::step_item::Step>,
+    ) {
         let now = Utc::now();
         let secs = i64::from(hold_secs);
         if secs == 0 {
             return;
         }
-        self.step_ledger.arm(
+        self.step_ledger.arm_captain(
             item,
             step,
             now + chrono::Duration::seconds(secs),
-            CooldownCause::CaptainHold,
+            inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
+            arming_step,
             now,
         );
         self.persist_step_ledger();
@@ -299,7 +312,7 @@ impl SweepRegistry {
 
     /// Mirror the ledger's durable part to disk (#12251), skipped when it is
     /// unchanged. Best-effort: a failed write leaves the last good file.
-    fn persist_step_ledger(&mut self) {
+    pub(super) fn persist_step_ledger(&mut self) {
         let Ok(json) = serde_json::to_string(&self.step_ledger.persisted(Utc::now())) else {
             return;
         };
@@ -368,6 +381,14 @@ impl SweepRegistry {
         self.step_ledger.snapshot_at_heads(now, heads)
     }
 
+    pub(crate) fn draw_cooldowns(
+        &self,
+        now: DateTime<Utc>,
+        gathered: &crate::step_dispatch::gather::Gathered,
+    ) -> StepCooldowns {
+        gathered.cooldowns(&self.step_ledger, now)
+    }
+
     /// The ledger's counters.
     #[must_use]
     pub fn step_ledger_counters(&self) -> &LedgerCounters {
@@ -395,21 +416,74 @@ impl SweepRegistry {
         escalation
     }
 
-    /// #16802: the inputs of issue `item`, for the Builder escalation
-    /// decision. A forge read: the callers that can run it with the registry
-    /// lock released.
-    pub(crate) fn step_inputs(
-        &self,
-        item: u32,
-    ) -> Option<crate::step_dispatch::glm_escalation::Inputs> {
-        let (gh_bin, root, slug) = self.open_pr_listing_target()?;
-        Some(crate::step_dispatch::glm_escalation::inputs_at(&gh_bin, &root, &slug, item))
-    }
-
     /// Drop the ledger's lapsed entries (each reaper tick).
     pub fn prune_step_ledger(&mut self) {
         self.step_ledger.prune(Utc::now());
         self.persist_step_ledger();
+    }
+
+    /// A pre-spawn refusal still takes its ordinary ledger cooldown, but no
+    /// session consumed the pending relaunch or its runtime budget.
+    fn record_relaunch_outcome(&mut self, run: &StepRun, now: DateTime<Utc>) {
+        let Some(attempt) = &run.attempt else { return };
+        let (item, step) = (run.item, run.step);
+        let rate_limited =
+            run.outcome.class == OutcomeClass::Refused && run.outcome.reason == RATE_LIMITED;
+        if let Some(cooldown) = attempt.rate_limit.as_ref().filter(|_| rate_limited) {
+            let until = self.step_ledger.arm_rate_limit_retry(
+                item,
+                step,
+                attempt.runtime.as_deref(),
+                cooldown,
+                now,
+            );
+            log::info!(
+                "step_ledger: #{item} {step} rate-limited on {}; its relaunch waits until \
+                 {until} for key {} (#16601)",
+                attempt
+                    .runtime
+                    .as_deref()
+                    .unwrap_or("an unreported runtime"),
+                cooldown.key
+            );
+        } else {
+            self.step_ledger.clear_relaunch(item, step);
+        }
+    }
+
+    /// #16601: how `(item, step)`'s next launch is placed, when a
+    /// rate-limited end left a relaunch the pair is still waiting for;
+    /// `None` for an ordinary draw. Read by the spawn, under the lock.
+    #[must_use]
+    pub(crate) fn step_relaunch(&self, item: u32, step: StepRole) -> Option<RelaunchPlan> {
+        self.step_ledger
+            .relaunch(item, step, Utc::now())
+            .map(|relaunch| relaunch.plan())
+    }
+
+    /// Seconds until the host may attempt its pending relaunch again.
+    pub(crate) fn relaunch_wait_secs(&self, item: u32, step: StepRole) -> Option<u64> {
+        let now = Utc::now();
+        self.step_ledger.relaunch(item, step, now)?;
+        let until = self
+            .step_ledger
+            .cooling_until(item, step, now)
+            .unwrap_or(now);
+        Some(u64::try_from(until.timestamp() - now.timestamp()).unwrap_or(0))
+    }
+
+    /// #16601: end `(item, step)`'s pending relaunch without running it —
+    /// no runtime that can see the refused launch's worktree could take the
+    /// step, so the refusal takes the ordinary unavailable-runtime handling
+    /// and the worktree is left as it is. The window in force stands.
+    pub(crate) fn abandon_rate_limit_retry(&mut self, item: u32, step: StepRole) {
+        if self.step_ledger.clear_relaunch(item, step) {
+            log::info!(
+                "step_ledger: #{item} {step} rate-limit retry abandoned: no runtime that can see \
+                 its worktree could take the relaunch (#16601)"
+            );
+            self.persist_step_ledger();
+        }
     }
 }
 

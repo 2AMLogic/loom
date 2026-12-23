@@ -458,28 +458,39 @@ fn local_override_conflicting_with_fleet_config_refuses_workflow_writes() {
     fs::create_dir(f.root().join(".loom-local")).unwrap();
     f.set(".loom-local/fleet-repo.json", r#"{"mode":"fleet"}"#);
     f.set(".loom-local/local.json", r#"{"mode":"session"}"#);
-    for argv in [CURATE, NOTIFY] {
-        let out = f.call(TOOLS, argv, &[]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"), "{out:?}");
-        assert!(!f.root().join("calls").exists());
+    // #15254: the `loom-daemon` entry refuses the conflict exactly as the
+    // tools entry does; only an unset mode differs between them.
+    for bin in [TOOLS, DAEMON] {
+        for argv in [CURATE, NOTIFY] {
+            let out = f.call(bin, argv, &[]);
+            assert!(!out.status.success(), "{bin}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting"), "{out:?}");
+            assert!(!f.root().join("calls").exists());
+        }
     }
 }
 
 /// #15260: the workflow gate resolves the route once per invocation, so the
-/// `LOOM_MODE`-vs-config disagreement note is printed once, not once per call.
+/// `LOOM_MODE`-vs-config disagreement note is printed once, not once per call
+/// — from either binary (#15254).
 #[test]
 fn notify_cleared_blockers_reports_mode_disagreement_once() {
-    for dry_run in [false, true] {
-        let f = Forge::new();
-        fs::create_dir(f.root().join(".loom-local")).unwrap();
-        f.set(".loom-local/local.json", r#"{"mode":"local-daemon"}"#);
-        let mut argv = NOTIFY.to_vec();
-        if dry_run {
-            argv.push("--dry-run");
+    for bin in [TOOLS, DAEMON] {
+        for dry_run in [false, true] {
+            let f = Forge::new();
+            fs::create_dir(f.root().join(".loom-local")).unwrap();
+            f.set(".loom-local/local.json", r#"{"mode":"local-daemon"}"#);
+            let mut argv = NOTIFY.to_vec();
+            if dry_run {
+                argv.push("--dry-run");
+            }
+            let out = f.call(bin, &argv, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.matches("LOOM_MODE wins").count(),
+                1,
+                "{bin} dry_run={dry_run}: {out:?}"
+            );
         }
-        let out = f.call(TOOLS, &argv, &[]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(stderr.matches("LOOM_MODE wins").count(), 1, "dry_run={dry_run}: {out:?}");
     }
 }
