@@ -75,6 +75,7 @@ make_stub() {
         case "$1" in
             ok)        echo "printf 'LOOM-KEPT-SET-OK settles=false\n<!-- loom:merge-decision head=deadbeef kept-set=none -->\nMerged.\n'" ;;
             settles)   echo "printf 'LOOM-KEPT-SET-OK settles=true\n<!-- loom:merge-decision head=deadbeef kept-set=two-runtimes -->\n'" ;;
+            bare)      echo "echo 'LOOM-KEPT-SET-OK settles=false'" ;;
             held)      echo "printf 'LOOM-KEPT-SET-HELD\nMerge held: PR #7 changes protected files.\n'; exit 10" ;;
             unreadable) echo "printf 'LOOM-KEPT-SET-UNREADABLE\nHTTP 502\n'; exit 5" ;;
             moved)     echo "printf 'LOOM-KEPT-SET-HEAD-MOVED cafef00d\nhead moved\n'; exit 3" ;;
@@ -120,6 +121,11 @@ LOOM_DAEMON_BIN="$(make_stub settles)" run_gate
 assert_merged "the gate's own hold, now satisfied"
 assert_eq "loom:blocked" "$(written unlabeled)" "the gate's hold label is removed after the merge"
 
+LOOM_DAEMON_BIN="$(make_stub bare)" run_gate
+assert_merged "admitted with no decision text"
+assert_eq "" "$(written comments)" "the sentinel is never posted as the decision"
+assert_contains "$LAST_OUT" "merge decision was NOT recorded" "a missing decision text is reported"
+
 for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1; do
     mode="${case%:*}"
     LOOM_DAEMON_BIN="$(make_stub "$mode")" run_gate
@@ -131,7 +137,7 @@ for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1; do
                     assert_contains "$LAST_OUT" "changes protected files" "the refusal says why" ;;
         unreadable) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNREADABLE pr=7" "the unreadable sentinel names the PR" ;;
         moved)      assert_contains "$LAST_OUT" "stale=deadbeef now=cafef00d" "both heads are named" ;;
-        *)          assert_contains "$LAST_OUT" "first ships in 0.20.171. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
+        *)          assert_contains "$LAST_OUT" "first ships in 0.20.172. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
     esac
 done
 LOOM_DAEMON_BIN="$WORK/no-such-daemon" run_gate

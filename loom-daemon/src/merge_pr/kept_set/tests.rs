@@ -422,7 +422,12 @@ fn a_permission_increase_waits_for_the_operator_whatever_is_approved() {
     let mut f = Fake::guard();
     f.approve(HEAD, "codex");
     f.grants = Grants::Unreadable("no diff".into());
-    assert_eq!(f.held().wait, Wait::Review);
+    assert_eq!(f.held().wait, Wait::Retry);
+    let notice = f.bodies().pop().unwrap();
+    assert!(notice.contains("No further approval is needed"), "{notice}");
+    assert!(!notice.contains("asked to review"), "{notice}");
+    f.grants = Grants::NoWidening;
+    assert!(f.basis().is_some(), "a readable check lifts it");
 }
 
 #[test]

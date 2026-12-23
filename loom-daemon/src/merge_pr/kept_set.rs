@@ -177,6 +177,9 @@ impl Basis {
 pub(crate) enum Wait {
     /// A second approval can lift it.
     Review,
+    /// The approvals are there; the permission check could not be read. The
+    /// next attempt reads it again.
+    Retry,
     /// Only an operator release can.
     Operator,
 }
@@ -184,7 +187,7 @@ pub(crate) enum Wait {
 impl Wait {
     fn state(self) -> &'static str {
         match self {
-            Wait::Review => "waiting",
+            Wait::Review | Wait::Retry => "waiting",
             Wait::Operator => "operator",
         }
     }
@@ -330,7 +333,7 @@ fn decide_protected(
             Decision::Admit(Basis::TwoRuntimes(reviews.into_iter().map(|r| r.runtime).collect()))
         }
         (independent::Proof::Complete { .. }, Some(why)) => hold(
-            Wait::Review,
+            Wait::Retry,
             format!(
                 "two runtimes approved it, but whether it widens a permission could not be \
                  established: {}",
@@ -505,6 +508,10 @@ fn notice(pull: &Pull, held: &Held, onto: Option<HoldKind>, auth: &str) -> Strin
             "A Judge on another runtime is asked to review this head. Once two runtimes have \
              approved it, the next merge attempt goes through. Where no second runtime reviews \
              (one installed runtime, or Gitea), an operator release is the only way."
+        }
+        Wait::Retry => {
+            "No further approval is needed. The next merge attempt checks the permissions again, \
+             and goes through if none is widened."
         }
         Wait::Operator => "Only an operator can approve a permission increase.",
     };
