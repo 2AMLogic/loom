@@ -78,24 +78,29 @@ VENDORED_GUARD="$SCRIPT_DIR/guard-destructive-generic.sh"
 # and guard.shadow spans the Rust-guard soak reads (#17242), so installing Repo
 # Skills there (a copy, or the committed linked-mode symlink) must not change
 # which Bash guard runs. Read from the guard root's .loom-project/project.json,
-# else .loom/config.json; the first file that names the key decides. Any other
-# value, or no key, leaves the selection below as it was. Builtins only, and
-# only when both engines are readable: a repo without Repo Skills reads
-# nothing, and a pinned repo that lost its vendored engine still gets the
-# canonical one.
+# else .loom/config.json; the first file that has the key decides. Any other
+# value, no key, or a file that is not valid JSON leaves the selection below as
+# it was. Consulted only when there is a choice: a repo without Repo Skills
+# reads nothing, and a pinned repo whose vendored engine is missing or empty
+# (an empty script exits 0, allowing everything) still gets the canonical one.
+# The text match only saves the jq fork in repos that never name the key.
 _generic_guard_pinned_vendored() {
-    local cfg text re='"genericGuard"[[:space:]]*:[[:space:]]*"vendored"'
+    local cfg text value
     for cfg in "$CANONICAL_ROOT/.loom-project/project.json" "$CANONICAL_ROOT/.loom/config.json"; do
         [[ -f "$cfg" && -r "$cfg" ]] || continue
         text=""
         { IFS= read -r -d '' text < "$cfg"; } 2>/dev/null || true
         [[ "$text" == *'"genericGuard"'* ]] || continue
-        [[ "$text" =~ $re ]]
+        value="$(jq -r '.guards | objects | select(has("genericGuard")) | .genericGuard | tojson' \
+            "$cfg" 2>/dev/null)" || continue
+        [[ -n "$value" ]] || continue
+        [[ "$value" == '"vendored"' ]]
         return
     done
     return 1
 }
-if [[ -r "$CANONICAL_GUARD" && -r "$VENDORED_GUARD" ]] && _generic_guard_pinned_vendored; then
+if [[ -r "$CANONICAL_GUARD" && -f "$VENDORED_GUARD" && -r "$VENDORED_GUARD" && -s "$VENDORED_GUARD" ]] \
+    && _generic_guard_pinned_vendored; then
     exec bash "$VENDORED_GUARD"
 fi
 
