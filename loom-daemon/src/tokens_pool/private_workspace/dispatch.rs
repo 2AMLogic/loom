@@ -20,6 +20,15 @@ pub(super) const NO_SEAT_SERVES_REPOSITORY: &str = "no seat serves this reposito
 pub(super) const WRONG_ACCOUNT: &str =
     "private dispatch account or profile does not match the named account";
 
+/// Champion is not started on a seat whose image answers
+/// `champion.standingAuthorizations` from the clone's committed config (#17695):
+/// a prompt older than that image's fix would merge under it. A stock seat is
+/// rolled to this daemon's release once idle (#14112); a configured override
+/// image has to be rebuilt.
+pub(super) const STALE_STANDING_AUTH_IMAGE: &str =
+    "seat image too old for Champion: it cannot read the dispatched \
+     champion.standingAuthorizations; roll or rebuild the session image";
+
 /// How many seats may fail to read the repository before one walk stops
 /// offering it more (#17684). Every seat reads the same repository, so the
 /// rest would very likely fail too, at 20-odd seconds each. One failure proves
@@ -545,6 +554,12 @@ impl Selection {
             super::seat_reclaim::Maintenance::resolve(root)
         };
         let turn_deadline = Cell::new(None);
+        let champion = match policy {
+            SeatPolicy::Existing { role } => role.map(str::to_owned),
+            SeatPolicy::Idle { role, .. } | SeatPolicy::Contained { role } => Some(role.to_owned()),
+            SeatPolicy::Named(_) => std::env::var("LOOM_ROLE").ok(),
+        }
+        .is_some_and(|role| crate::runtime_admission::canonical_role(&role) == Some("champion"));
         let prepare = |name, profile: PathBuf| -> Result<Self> {
             // Explicit pins may confirm a named launch. A conflicting pin
             // cannot substitute a different account before we take a lease.
@@ -561,6 +576,7 @@ impl Selection {
                 issue,
                 owner,
                 need,
+                champion,
                 host_only,
                 &maintenance,
                 &turn_deadline,
@@ -755,6 +771,7 @@ impl Selection {
         issue: Option<u64>,
         owner: &str,
         need: ForgeNeed,
+        champion: bool,
         host_only: Option<&str>,
         maintenance: &super::seat_reclaim::Maintenance,
         turn_deadline: &Cell<Option<std::time::Instant>>,
@@ -807,6 +824,14 @@ impl Selection {
             return Err(
                 AccountBusy("private account session is busy; workspace was not claimed").into()
             );
+        }
+        // Before any work in the seat, so a walk passes over it cheaply.
+        if champion
+            && !docker::supports_dispatched_standing_auth(
+                state["Id"].as_str().context("container ID missing")?,
+            )
+        {
+            bail!("{STALE_STANDING_AUTH_IMAGE}");
         }
         // One bounded maintenance turn before the job begins (#17486): the
         // seat is leased and idle, so nothing in flight is preempted. It
