@@ -771,6 +771,23 @@ You can also add project-specific guards to protect read-only directories from a
 
 **At runtime the canonical Repo Skills guard wins** when it is present **and passes all four dispatcher probes** (version + write-confinement capability + search/jq-mask capability + `--body @path` literal-string capability, #4894 / #5916 / #5974 — the shared list in `defaults/hooks/guard-destructive.sh`, #17473; see the bullet above): `guard-destructive.sh` is a dispatcher, so the vendored `guard-destructive-generic.sh` is a *fallback*, never a second guard running alongside it. A canonical guard that has the `repo#29` fix but not (yet) the write-confinement, search/jq-mask, and/or `--body @path` categories still routes to the vendored fallback.
 
+**A repository can keep the vendored guard anyway: `guards.genericGuard: "vendored"` (#17633).** The dispatcher then runs `guard-destructive-generic.sh` even when a compatible Repo Skills guard is present:
+
+```json
+{
+  "guards": {
+    "genericGuard": "vendored"
+  }
+}
+```
+
+- **Default:** unset. Any other value also leaves the probe-based choice above unchanged, so a repository that never sets the key is unaffected.
+- **Where it is read:** the main checkout's `.loom-project/project.json`, else its `.loom/config.json`. The first file that names the key decides. There is no environment override, and a worktree's own copy is not read.
+- **Fail-safe:** with no readable vendored guard, the key does nothing and the compatible Repo Skills guard still runs. In a repository that does not track the vendored copy, resync removes it once a compatible guard is detected (table below), so the key has no effect there unless the copy is committed.
+- **Not a toggle:** it selects between two complete guards and turns no rule off. The two have diverged, so expect some commands to be judged differently after changing it.
+
+Loom's own checkout sets it. The vendored guard is the one its hook suites test and the only one that records the `guard.verdict` and `guard.shadow` spans, so linking Repo Skills there must not change which guard runs. `loom-daemon/tests/guard_dispatcher_telemetry.rs` runs the project's real hook with the link resolved and checks this.
+
 Whether the vendored copy is **installed** is a separate, per-repo choice, and both answers are supported:
 
 | Repo layout | Vendored `.loom/hooks/guard-destructive-generic.sh` | What `resync-installed.sh` does |
