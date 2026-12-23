@@ -902,13 +902,16 @@ fn writer_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from)
 }
 
-/// Why a lease comment POST failed, with the two causes `claim` tells apart
-/// (#13746): a confirmed rate limit of the writer the POST ran on, and
-/// everything else (a bounded diagnostic).
+/// Why a lease comment POST failed, with the causes `claim` tells apart
+/// (#13746, #17575): a confirmed primary rate limit of the writer the POST
+/// ran on, GitHub's content-creation block (its own typed handoff, so the
+/// captain learns of it), and everything else (a bounded diagnostic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PostFailure {
     /// A confirmed primary rate limit of the effective writer.
     WriterLimited(crate::writer_limit::WriterLimited),
+    /// A secondary limit that blocked content creation (#17575).
+    ContentBlocked(crate::writer_limit::ContentBlock),
     /// Anything else: the bounded failure reason.
     Other(String),
 }
@@ -1042,12 +1045,28 @@ impl Gh {
     /// writer rate limit (#13746) instead of dropping it through
     /// `ok_output()`.
     pub(crate) fn post_detail(&self, pr: u64, body: &str) -> Result<u64, PostFailure> {
+        self.post_with(pr, body, false)
+    }
+
+    /// [`post_detail`](Self::post_detail) for the claim's own lease comment
+    /// (#17578): its permit was spent on `/v1/claim`, where the gate takes
+    /// one before the table grants, so the facade must not ask for it again
+    /// — one write, one permit. Every other comment a live lease posts (a
+    /// yield, a hold, a Doctor's grant) asks for its own.
+    pub(crate) fn post_claim_detail(&self, pr: u64, body: &str) -> Result<u64, PostFailure> {
+        self.post_with(pr, body, true)
+    }
+
+    fn post_with(&self, pr: u64, body: &str, already_permitted: bool) -> Result<u64, PostFailure> {
         let nwo = self
             .write_repo
             .as_ref()
             .map_err(|_| PostFailure::Other("no vetted write target".to_string()))?;
-        let out = self
-            .inv("pr_lease.comment", AccessIntent::Write, ops::COMMENT_CREATE)
+        let mut inv = self.inv("pr_lease.comment", AccessIntent::Write, ops::COMMENT_CREATE);
+        if already_permitted {
+            inv = inv.write_already_permitted();
+        }
+        let out = inv
             .args([
                 "api",
                 "-X",
@@ -1076,6 +1095,14 @@ impl Gh {
                     .rev()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("");
+                // #17575: the content-creation block is named as itself, so
+                // the daemon tells the captain; it is not a primary limit.
+                if let Some(block) = crate::writer_limit::ContentBlock::classify(
+                    crate::writer_limit::WriterStage::LeasePost,
+                    line,
+                ) {
+                    return Err(PostFailure::ContentBlocked(block));
+                }
                 match crate::writer_limit::WriterLimited::classify(
                     crate::writer_limit::WriterStage::LeasePost,
                     None,
@@ -1697,7 +1724,7 @@ impl Ctx {
         // Before the post, so the renewer's guard never overestimates the
         // lease's remaining life.
         let leased_at = (self.now)();
-        let own_id = match self.gh.post_detail(self.pr(), &body) {
+        let own_id = match self.gh.post_claim_detail(self.pr(), &body) {
             Ok(id) => id,
             Err(PostFailure::WriterLimited(mut limited)) => {
                 // The POST named the writer rate-limited: say so, hand the
@@ -1705,6 +1732,13 @@ impl Ctx {
                 let nwo = self.gh.write_repo.clone().unwrap_or_default();
                 limited = limited.with_identity(writer_dir_from_env().as_deref(), &nwo);
                 return self.writer_limited_exit(&mut limited);
+            }
+            Err(PostFailure::ContentBlocked(block)) => {
+                // #17575: GitHub blocked content creation: say so, hand the
+                // fact to the preclaim (which tells the captain), stand down.
+                self.say(&block.stderr_line());
+                println!("{}", block.handoff_line());
+                return EXIT_UNVERIFIED;
             }
             Err(PostFailure::Other(why)) => {
                 self.say(&format!(

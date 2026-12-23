@@ -6,7 +6,7 @@
 //!
 //! # Rows
 //!
-//! One row per `(repo, item)`, in one of three states:
+//! One row per `(repo, item)`, in one of four states:
 //!
 //! - [`RowState::Granted`]: the captain granted it; the worker has not yet
 //!   listed it in a heartbeat.
@@ -23,6 +23,11 @@
 //! listing without a `release` or `refuse` is **not** dropped early: it ends
 //! with its TTL, so the captain never re-assigns an item before a forge lease
 //! posted for it could have lapsed.
+//!
+//! A [`RATE_LIMITED_OUTCOME`] release that carries a `relaunch_in_s` (#16601)
+//! reserves the row for its host ([`RowState::Relaunch`]). After the key
+//! cooldown the host has a bounded window to reclaim the same assignment in
+//! the worktree it edited. Other hosts wait until the reservation ends.
 //!
 //! # Policy
 //!
@@ -104,6 +109,11 @@
 //!   Champion can also report which hold release it evaluated, independently
 //!   of CI. New release evidence lifts that hold. Repeating the evidence
 //!   with an incomplete fingerprint leaves the retry on its timer.
+//!   The evidence is the release's head-bound value, and for an ordinary
+//!   merge the trusted thread around the release (#17697): a second release
+//!   at the same head differs from the first by a new hold notice or a new
+//!   trusted comment, never by Champion's own acknowledgement of the
+//!   release, and a thread one side did not read differs in nothing.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
@@ -185,6 +195,23 @@ const ENDED_ID_MAX_AGE: Duration = Duration::from_secs(3600);
 /// The most expired assignments buffered for the server to report between
 /// two drains (#12875).
 const EXPIRED_BUFFER_MAX: usize = 1024;
+/// The longest a `rate_limited` release may keep an item for its host's
+/// relaunch (#16601): the step ledger's own ceiling on a window, so the
+/// worker's figure cannot hold the item for longer than the host's ledger
+/// would wait.
+pub const RELAUNCH_HOLD_MAX_SECS: u64 = 24 * 3600;
+
+/// Time for the owning worker to draw again after the key becomes available.
+const RELAUNCH_PICKUP_SECS: u64 = 5 * 60;
+
+/// Total reservation lifetime on the captain and on the releasing worker.
+pub(super) fn relaunch_hold_duration(wait_secs: u64) -> Duration {
+    Duration::from_secs(
+        wait_secs
+            .saturating_add(RELAUNCH_PICKUP_SECS)
+            .min(RELAUNCH_HOLD_MAX_SECS),
+    )
+}
 
 /// `retry_after_s` of a `held` refusal, at most.
 const HELD_RETRY_MAX_SECS: u64 = 60;
@@ -259,6 +286,9 @@ pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 /// [`PROVIDER_EXHAUSTED_OUTCOME`], not the item's fault — the seat is marked
 /// for the limit's short cooldown and the draw falls through — so the row
 /// ends, nothing is held, and the item's failure history is left as it was.
+/// A release that also carries `relaunch_in_s` (#16601) keeps the row for
+/// the host instead, until the refused key is selectable again, so the
+/// relaunch runs there ([`Table::release_for_relaunch`]).
 pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
 
 /// The `release` outcome of a step whose runtime sandbox refused every tool
@@ -383,6 +413,10 @@ pub enum RowState {
     Granted,
     Live,
     Held,
+    /// Released by its host for a retry once the refused key is available.
+    Relaunch {
+        ready_at: Mono,
+    },
 }
 
 /// One `(repo, item)` row.
@@ -398,6 +432,15 @@ pub struct Row {
     /// set). A `claim_lost` on a granted row is the split-brain measure.
     pub granted: bool,
     pub deadline: Mono,
+}
+
+impl Row {
+    fn reserve_relaunch(&mut self, now: Mono, wait: u64) {
+        self.state = RowState::Relaunch {
+            ready_at: now.plus(Duration::from_secs(wait.min(RELAUNCH_HOLD_MAX_SECS))),
+        };
+        self.deadline = now.plus(relaunch_hold_duration(wait));
+    }
 }
 
 /// What the table last heard from a host.
@@ -478,6 +521,8 @@ pub enum RefuseOutcome {
     /// A stale reason, or `ci_pending` (which also arms the `ci_wait`
     /// hold): the row is gone.
     Dropped,
+    /// The host will retry this step in its own worktree.
+    Reserved,
     /// No such assignment for this host.
     Unknown,
 }
@@ -487,7 +532,7 @@ pub enum RefuseOutcome {
 pub struct Expired {
     /// Granted or live rows that hit their TTL.
     pub assignments: u32,
-    /// Held rows whose forge-TTL hold ended.
+    /// Holds that ended, including unclaimed relaunch reservations.
     pub holds: u32,
 }
 
@@ -807,18 +852,14 @@ impl Table {
             }
         }
         for row in self.rows.values() {
-            let host = match (&row.host, row.state) {
-                (_, RowState::Held) | (None, _) => {
-                    gauges.held += 1;
-                    continue;
+            match (&row.host, row.state) {
+                (Some(host), RowState::Granted) => {
+                    gauges.hosts.entry(host.clone()).or_default().granted += 1;
                 }
-                (Some(host), _) => host,
-            };
-            let entry = gauges.hosts.entry(host.clone()).or_default();
-            match row.state {
-                RowState::Granted => entry.granted += 1,
-                RowState::Live => entry.live += 1,
-                RowState::Held => {}
+                (Some(host), RowState::Live) => {
+                    gauges.hosts.entry(host.clone()).or_default().live += 1;
+                }
+                _ => gauges.held += 1,
             }
         }
         gauges
@@ -853,6 +894,10 @@ impl Table {
             if let Some(row) = self.remove(&key) {
                 match row.state {
                     RowState::Held => expired.holds += 1,
+                    RowState::Relaunch { .. } => {
+                        expired.holds += 1;
+                        self.note_ended(&key, &row, PrevEnd::Released, now);
+                    }
                     RowState::Granted | RowState::Live => {
                         expired.assignments += 1;
                         self.note_ended(&key, &row, PrevEnd::Expired, now);
@@ -958,6 +1003,11 @@ impl Table {
     fn apply_live(&mut self, host: &str, live: &LiveStep, deadline: Mono) {
         let key = (live.repo.clone(), live.item);
         if let Some(row) = self.rows.get_mut(&key) {
+            // A delayed heartbeat from the released session must not turn
+            // its reservation back into a live assignment or shorten it.
+            if matches!(row.state, RowState::Relaunch { .. }) {
+                return;
+            }
             match row.host.as_deref() {
                 // A heartbeat naming another assignment, or an id-less step
                 // that differs from a fresh grant's, was read before this
@@ -1151,16 +1201,20 @@ impl Table {
         // Whether this claim replaces the host's own row on the item with a
         // different step (see the module docs).
         let mut replaces_own = false;
-        let own_same_step = self.rows.get(&key).map(|row| {
-            (
-                row.host.as_deref() == Some(host) && row.state != RowState::Held,
-                row.step == step,
-            )
-        });
         // A grant offered through `next` (no inputs) is still refused when
         // the worker's own claim of it shows nothing changed since the last
         // no-progress run (#16722).
-        if own_same_step == Some((true, true)) {
+        if let Some(row) = self
+            .rows
+            .get(&key)
+            .filter(|row| row.host.as_deref() == Some(host) && row.step == step)
+        {
+            match row.state {
+                RowState::Relaunch { ready_at } if now < ready_at => {
+                    return held_by_row(row, now.secs_until(ready_at, 1));
+                }
+                _ => {}
+            }
             if let InputCheck::Unchanged(c) = self.check_inputs(now, repo, item, step, inputs) {
                 if let Some(old) = self.remove(&key) {
                     self.note_ended(&key, &old, PrevEnd::Released, now);
@@ -1175,7 +1229,12 @@ impl Table {
             if own && row.step == step {
                 // Idempotent: the same host asking again for the same
                 // (item, step) gets the same assignment id back, renewed.
-                row.deadline = row.deadline.max(now.plus(self.policy.assignment_ttl));
+                if matches!(row.state, RowState::Relaunch { .. }) {
+                    row.state = RowState::Granted;
+                    row.deadline = now.plus(self.policy.assignment_ttl);
+                } else {
+                    row.deadline = row.deadline.max(now.plus(self.policy.assignment_ttl));
+                }
                 return ClaimDecision::Granted {
                     assignment_id: row.assignment_id.clone(),
                     ttl_s: self.policy.assignment_ttl.as_secs(),
@@ -1296,6 +1355,19 @@ impl Table {
         assignment_id: &str,
         reason: &str,
     ) -> RefuseOutcome {
+        self.refuse_for_relaunch(now, host, assignment_id, reason, None)
+    }
+
+    /// An interrupted relaunch keeps its host reservation through the next
+    /// local cooldown. A lost forge claim still takes the external lease hold.
+    pub fn refuse_for_relaunch(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        reason: &str,
+        relaunch_in_s: Option<u64>,
+    ) -> RefuseOutcome {
         let Some(key) = self.own_key(host, assignment_id) else {
             return RefuseOutcome::Unknown;
         };
@@ -1309,6 +1381,12 @@ impl Table {
                 return RefuseOutcome::Held { granted };
             }
             return RefuseOutcome::Unknown;
+        }
+        if let Some(wait) = relaunch_in_s {
+            if let Some(row) = self.rows.get_mut(&key) {
+                row.reserve_relaunch(now, wait);
+                return RefuseOutcome::Reserved;
+            }
         }
         if let Some(row) = self.remove(&key) {
             self.note_ended(&key, &row, PrevEnd::Released, now);
@@ -1373,6 +1451,24 @@ impl Table {
         outcome: &str,
         inputs: Option<Inputs>,
     ) -> Released {
+        self.release_for_relaunch(now, host, assignment_id, outcome, inputs, None)
+    }
+
+    /// [`Self::release_with_inputs`] for a release that may also ask the
+    /// captain to keep the item for `host` for `relaunch_in_s` (#16601): a
+    /// [`RATE_LIMITED_OUTCOME`] release whose step the host will relaunch
+    /// in the worktree the refused launch left. The row stays the host's,
+    /// reserved through the cooldown and a bounded pickup window. The host
+    /// may reclaim it after the cooldown. `host_lost` ends it immediately.
+    pub fn release_for_relaunch(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+        inputs: Option<Inputs>,
+        relaunch_in_s: Option<u64>,
+    ) -> Released {
         let none = Released {
             known: false,
             park: false,
@@ -1380,6 +1476,15 @@ impl Table {
         let Some(key) = self.own_key(host, assignment_id) else {
             return none;
         };
+        if let Some(wait) = relaunch_in_s.filter(|_| outcome.trim() == RATE_LIMITED_OUTCOME) {
+            if let Some(row) = self.rows.get_mut(&key) {
+                row.reserve_relaunch(now, wait);
+                return Released {
+                    known: true,
+                    park: false,
+                };
+            }
+        }
         let Some(row) = self.remove(&key) else {
             return none;
         };

@@ -31,7 +31,9 @@
 
 set -e
 
-# The --sparse always-included safety set (.claude .loom .githooks scripts, plus
+# The --sparse always-included safety set (.claude .loom .githooks scripts, then
+# .repo when the worktree's commit tracks it - the Repo Skills
+# install-metadata.json its SessionStart hooks read, #17675 - then
 # $LOOM_WORKTREE_ALWAYS_INCLUDE) lives with the rest of sparse mode in
 # `loom-daemon worktree-sparse` since #8195 slice 10 - see _worktree_sparse.
 
@@ -199,7 +201,7 @@ EOF
 # `git worktree add` is not safe to run concurrently against the same repo —
 # parallel invocations contend on the per-worktree administrative dir
 # (`.git/worktrees/issue-N/`) and on git's repo-global locks. The observed
-# failure mode in busy shepherd sessions is multi-minute hangs (10-20 min)
+# failure mode when invocations overlap is multi-minute hangs (10-20 min)
 # while a peer process holds an `index.lock` it will never release.
 #
 # We use a POSIX-atomic `mkdir`-based lock primitive — `flock` is not
@@ -1149,8 +1151,8 @@ Examples:
 
   pnpm worktree 42 --sparse src/lib defaults/scripts
     Creates a sparse worktree containing only the listed paths plus the
-    always-included safety set (.claude/, .loom/, .githooks/, scripts/, and
-    all tracked top-level files).
+    always-included safety set (.claude/, .loom/, .githooks/, scripts/, .repo/
+    when the commit tracks it, and all tracked top-level files).
 
   pnpm worktree 42 --full
     Converts an existing sparse worktree back to a full checkout

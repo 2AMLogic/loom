@@ -761,6 +761,30 @@ async fn handle_client(
             continue;
         }
 
+        // `burst` (#17560) needs `fallback_root` for the same reason: the
+        // daemon's own workspace is the one a shell's `loom-daemon burst`
+        // would resolve the captain gate, the store location and the ledger
+        // from, so an attended session and the shell share one ledger. The
+        // verb reads the store and writes the ledger, so it runs on the
+        // blocking pool; a panic in it still answers, as an error frame.
+        if let Request::Burst(verb) = request {
+            let workspace = fallback_root.clone();
+            let served = tokio::task::spawn_blocking(move || {
+                crate::cli::burst_cmd::serve(&workspace, verb, chrono::Utc::now())
+            })
+            .await;
+            let response = match served {
+                Ok(reply) => Response::Burst(reply),
+                Err(e) => Response::Error {
+                    message: format!("burst: the daemon could not run the verb: {e}"),
+                },
+            };
+            let response_json = serde_json::to_string(&response)?;
+            writer.write_all(response_json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
         // DaemonStatus (Issue #3891) is handled here rather than in the
         // synchronous `handle_request` dispatcher because it reads the per-repo
         // `health_states` halt flags, which the dispatcher does not receive.
@@ -1916,6 +1940,11 @@ pub fn build_daemon_status_for(
         // updated by the merged-PR reporter `start_merge_reporter` spawns, and
         // read back here on every status call (no second connection).
         safehouse: Some(workspace_pool.safehouse_status()),
+        // The fleet burst as this daemon applies it (#17560) — read live
+        // against the daemon's own workspace, the root every other host-level
+        // field here is resolved against, so a deadline this host's clock has
+        // passed reads as baseline whether or not the captain answers again.
+        burst: Some(crate::fleet_burst::overlay::view_for(workspace_root)),
         // Whether the work-finder loop is enabled for THIS running daemon
         // process (#4693) — read from this process's own env/config, the same
         // `wf_config` already resolved above for the dynamic-cap fields, so it
@@ -2456,6 +2485,13 @@ fn handle_request(
         // `fallback_root` before dispatching here (#14534).
         Request::GetPrimaryWorkspaceRoot => Response::Error {
             message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
+        },
+
+        // Structurally unreachable: `handle_client` answers it from
+        // `fallback_root` on the blocking pool before dispatching here
+        // (#17560).
+        Request::Burst(_) => Response::Error {
+            message: "Burst is answered by handle_client".into(),
         },
 
         Request::CreateTerminal {

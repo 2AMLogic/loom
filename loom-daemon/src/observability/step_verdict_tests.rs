@@ -81,6 +81,7 @@ fn step(role: StepRole, item: u32, outcome: Option<&str>) -> Source {
         sweep_id: id,
         step: role,
         item,
+        end: StepEnd::Exited(Some(0)),
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -631,6 +632,7 @@ fn the_staged_step_reads_only_its_own_log_section() {
         sweep_id: "step-champion_merge-9-2".into(),
         step: StepRole::ChampionMerge,
         item: 9,
+        end: StepEnd::Exited(Some(0)),
         log,
         hold_auth_before: None,
     };
@@ -667,6 +669,7 @@ fn the_detached_tail_bound_applies_to_the_requested_section() {
         sweep_id: "j-4-1".into(),
         step: StepRole::Judge,
         item: 4,
+        end: StepEnd::Exited(Some(0)),
         log,
         hold_auth_before: None,
     }
@@ -694,6 +697,7 @@ fn wrapped_judge_lines_project_like_a_bare_one() {
             sweep_id: "j-4-1".into(),
             step: StepRole::Judge,
             item: 4,
+            end: StepEnd::Exited(Some(0)),
             log_text: Some(format!(
                 "==== loom-daemon dispatch: t sweep_id=j-4-1 item=4 step=judge ====\n{line}\n"
             )),
@@ -741,6 +745,7 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
             sweep_id: id.into(),
             step: StepRole::Judge,
             item: 4,
+            end: StepEnd::Exited(Some(0)),
             log: log.clone(),
             hold_auth_before: None,
         }
@@ -758,12 +763,13 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
         assert_eq!(class_reason(&r), (class, reason), "{id}");
         assert_eq!(r.detail.as_deref(), detail, "{id}");
     }
-    // A sweep the log's headers do not name: no text, the no-evidence
-    // projection (the failed row, no detail).
+    // A sweep the log's headers do not name: no text, so nothing says whether
+    // the session wrote a line (#17686).
     let source = StagedStep {
         sweep_id: "j-4-3".into(),
         step: StepRole::Judge,
         item: 4,
+        end: StepEnd::Exited(Some(0)),
         log: log.clone(),
         hold_auth_before: None,
     }
@@ -778,7 +784,7 @@ fn the_projection_reads_only_its_own_dispatchs_section() {
     let mut records = records_for(&ctx, &Source::Step(source), None, &mut RefusalStore::default());
     assert_eq!(records.len(), 1);
     let r = records.remove(0);
-    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert_eq!(class_reason(&r), ("failed", "log_unreadable"));
     assert_eq!(r.detail.as_deref(), None);
 }
 
@@ -825,6 +831,7 @@ fn the_exporter_leaves_the_registrys_step_cooldowns_unchanged() {
                 sweep_id: "step-champion_merge-11277-1".into(),
                 step: StepRole::ChampionMerge,
                 item: 11277,
+                end: StepEnd::Exited(Some(0)),
                 log: dir.path().join("missing.log"),
                 hold_auth_before: None,
             }),
@@ -928,6 +935,10 @@ fn one_judge(
 }
 
 fn judge_step(item: u32, outcome_line: Option<&str>) -> Source {
+    judge_step_ending(item, outcome_line, StepEnd::Exited(Some(0)))
+}
+
+fn judge_step_ending(item: u32, outcome_line: Option<&str>, end: StepEnd) -> Source {
     let id = format!("step-judge-{item}-1");
     let mut text = format!("==== loom-daemon dispatch: t sweep_id={id} item={item} ====\n");
     if let Some(line) = outcome_line {
@@ -938,6 +949,7 @@ fn judge_step(item: u32, outcome_line: Option<&str>) -> Source {
         sweep_id: id,
         step: StepRole::Judge,
         item,
+        end,
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -1009,7 +1021,147 @@ fn a_judge_step_with_a_noop_line_and_no_write_is_that_noop() {
         Some(&journal(vec![])),
         &mut store,
     );
-    assert_eq!(class_reason(&records.remove(0)), ("failed", "failed"));
+    assert_eq!(class_reason(&records.remove(0)), ("failed", "no_outcome_line"));
+}
+
+/// #17686: a step with no line is named from how it ended, and none of those
+/// reasons is the one an explicit `class=failed` line gets.
+#[test]
+fn a_judge_step_with_no_line_is_named_from_its_end() {
+    let empty = journal(vec![]);
+    for (end, want) in [
+        (StepEnd::Exited(Some(0)), "no_outcome_line"),
+        (StepEnd::TimedOut, "timeout"),
+        (StepEnd::Exited(Some(1)), "exit_nonzero"),
+        (StepEnd::Exited(Some(137)), "exit_nonzero"),
+        (StepEnd::Cancelled, "cancelled"),
+        (StepEnd::Exited(None), "exit_unobserved"),
+    ] {
+        let r = one_judge(
+            &judge_step_ending(31, None, end),
+            Some(&empty),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(class_reason(&r), ("failed", want), "{end:?}");
+        assert_eq!(r.step.reason_set.as_deref(), Some("judge_step_v2"), "{end:?}");
+        assert_eq!(r.detail, None, "{end:?}");
+        assert!(judge::REASONS.contains(&want), "{want} is in the closed set");
+        // The session's own word is `failed` whatever the end was.
+        let line = "LOOM_STEP_OUTCOME role=judge target=31 class=failed reason=crash";
+        let r = one_judge(
+            &judge_step_ending(31, Some(line), end),
+            Some(&empty),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(class_reason(&r), ("failed", "failed"), "{end:?}");
+        assert_eq!(r.detail.as_deref(), Some("crash"), "{end:?}");
+    }
+}
+
+/// #17686: a journaled verdict write or CI refusal still outranks the end,
+/// line or no line.
+#[test]
+fn journaled_judge_evidence_outranks_a_missing_line_at_every_end() {
+    for end in [
+        StepEnd::Exited(Some(0)),
+        StepEnd::TimedOut,
+        StepEnd::Exited(Some(1)),
+        StepEnd::Exited(None),
+    ] {
+        for action in judge::VERDICT_REASONS {
+            let j = journal(vec![verdict_write(1, 31, action, "aaa111")]);
+            let r = one_judge(
+                &judge_step_ending(31, None, end),
+                Some(&j),
+                &mut RefusalStore::default(),
+            );
+            assert_eq!(class_reason(&r), ("verdict", action), "{end:?}");
+            assert_eq!(r.step.reason_set.as_deref(), Some("judge_v1"), "{end:?}");
+        }
+        for reason in ["ci_red", "ci_incomplete"] {
+            let text = format!("<!-- judge:ci-refused:{reason} -->");
+            let j = journal(vec![marker(1, 31, true, &text, Some("bbb222"))]);
+            let r = one_judge(
+                &judge_step_ending(31, None, end),
+                Some(&j),
+                &mut RefusalStore::default(),
+            );
+            assert_eq!(class_reason(&r), ("refused", reason), "{end:?}");
+        }
+    }
+}
+
+/// #17686: a real Claude Judge log with no line, read through the staged
+/// step. The same clean exit whose log, or whose section of it, is not there
+/// to read makes no claim about a line.
+#[test]
+fn only_a_section_that_was_read_reports_no_outcome_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("judge.log");
+    std::fs::write(
+        &log,
+        include_str!(
+            "../sweep_registry/step_spawn/fixtures/claude_judge_final_message_no_line.txt"
+        ),
+    )
+    .unwrap();
+    let project = |sweep_id: &str, log: &Path, end: StepEnd| {
+        let staged = StagedStep {
+            sweep_id: sweep_id.into(),
+            step: StepRole::Judge,
+            item: 4242,
+            end,
+            log: log.to_path_buf(),
+            hold_auth_before: None,
+        };
+        let r = one_judge(
+            &Source::Step(staged.read()),
+            Some(&journal(vec![])),
+            &mut RefusalStore::default(),
+        );
+        assert_eq!(r.step.class.as_deref(), Some("failed"));
+        r.reason.unwrap()
+    };
+    let own = "step-judge-4242-1795634287";
+    let clean = StepEnd::Exited(Some(0));
+    assert_eq!(project(own, &log, clean), "no_outcome_line");
+    assert_eq!(project("step-judge-4242-9", &log, clean), "log_unreadable");
+    let gone = dir.path().join("gone.log");
+    assert_eq!(project(own, &gone, clean), "log_unreadable");
+    // These ends explain themselves with no log at all.
+    assert_eq!(project(own, &gone, StepEnd::TimedOut), "timeout");
+    assert_eq!(project(own, &gone, StepEnd::Exited(Some(1))), "exit_nonzero");
+}
+
+/// #17686: a line above the tail bound is still the step's line; cutting it
+/// off would report a line the session did write as missing.
+#[test]
+fn an_outcome_line_above_the_tail_bound_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("judge.log");
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id=step-judge-31-1 item=31 ====\n\
+             EARLIER OUTPUT\n\
+             LOOM_STEP_OUTCOME role=judge target=31 class=noop reason=already_judged\n{}\n",
+            "x".repeat(MAX_LOG_TAIL + 10)
+        ),
+    )
+    .unwrap();
+    let source = StagedStep {
+        sweep_id: "step-judge-31-1".into(),
+        step: StepRole::Judge,
+        item: 31,
+        end: StepEnd::Exited(Some(0)),
+        log,
+        hold_auth_before: None,
+    }
+    .read();
+    let text = source.log_text.as_deref().unwrap();
+    assert!(text.starts_with("LOOM_STEP_OUTCOME"), "read from the line, not before it");
+    let r = one_judge(&Source::Step(source), Some(&journal(vec![])), &mut RefusalStore::default());
+    assert_eq!(class_reason(&r), ("noop", "no_change"));
 }
 
 /// #14898: the line-only `reviewed` fallback carries the head the evaluation
@@ -1161,6 +1313,7 @@ fn a_verdict_journaled_inside_a_session_container_projects_judge_v1_on_the_host(
             sweep_id: "step-judge-31-1".into(),
             step: StepRole::Judge,
             item: 31,
+            end: StepEnd::Exited(Some(0)),
             log: dir.path().join("missing.log"),
             hold_auth_before: None,
         },
@@ -1249,6 +1402,7 @@ fn the_root_close_and_the_record_carry_the_same_verdict() {
             sweep_id: id.to_string(),
             step: StepRole::Judge,
             item,
+            end: StepEnd::Exited(Some(0)),
             log,
             hold_auth_before: None,
         };
@@ -1256,6 +1410,7 @@ fn the_root_close_and_the_record_carry_the_same_verdict() {
             sweep_id: id.to_string(),
             step: StepRole::Judge,
             item,
+            end: StepEnd::Exited(Some(0)),
             log_text: Some(own_section),
             hold_auth_before: None,
         });
@@ -1300,6 +1455,7 @@ fn the_drain_still_emits_the_judge_record_the_close_projected_from() {
                 sweep_id: id.into(),
                 step: StepRole::Judge,
                 item: 41,
+                end: StepEnd::Exited(Some(0)),
                 log,
                 hold_auth_before: None,
             }),
@@ -1460,6 +1616,7 @@ fn role_step(role: StepRole, item: u32, line: Option<(&str, &str)>) -> Source {
         sweep_id: id,
         step: role,
         item,
+        end: StepEnd::Exited(Some(0)),
         log_text: Some(text),
         hold_auth_before: None,
     })
@@ -1526,6 +1683,7 @@ fn a_doctor_record_prefers_the_head_its_hand_back_confirmed() {
         let r = one_for("doctor", &source, Some(&journal(entries)));
         assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
         assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+        assert!(!r.applied, "a legacy entry may describe a race");
     }
 }
 
@@ -1579,6 +1737,121 @@ fn a_journaled_hand_back_reads_as_a_moved_item_to_the_ledger() {
     assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"));
     let r = one_for("doctor", &source, Some(&journal(vec![])));
     assert_eq!(r.step.ledger_class.as_deref(), Some("failed"));
+}
+
+/// A hand-back outcome `forge doctor-handback` journaled on PR `number`.
+fn hand_back(minute: u32, number: u32, action: &str, head: Option<&str>) -> JournalEntry {
+    JournalEntry::Applied {
+        at: t(minute),
+        number,
+        is_pr: true,
+        action: action.to_string(),
+        by: "doctor-handback".to_string(),
+        head_sha: head.map(str::to_string),
+    }
+}
+
+/// #17555, the 2AMLogic/2am#9241 row: the hand-back confirmed the pushed
+/// head, answered `FAILED`, and the retry answered `CLAIM-LOST`, so the only
+/// hand-back line in the journal is `handback_failed`. The step ended
+/// `fixed`; its record names the 40-character head and does not say a
+/// hand-back held.
+#[test]
+fn a_doctor_record_names_the_head_a_failed_hand_back_confirmed() {
+    const HEAD: &str = "a74443b8d48295b67c4880a07cb4fabdaac2d8a6";
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![
+        act(1, 77, "claimed"),
+        hand_back(2, 77, "handback_failed", Some(HEAD)),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert_eq!(HEAD.len(), 40);
+    assert_eq!(r.step.ledger_class.as_deref(), Some("verdict"));
+    assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"));
+    assert!(!r.applied, "the hand-back did not hold by its own account");
+    // The retry that did hold makes it both: either line names the head.
+    let j = journal(vec![
+        act(1, 77, "claimed"),
+        hand_back(2, 77, "handback_failed", Some(HEAD)),
+        hand_back(3, 77, "handback_succeeded", Some(HEAD)),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert!(r.applied);
+    // A step that ended `failed` on that hand-back keeps the head too.
+    let failed = role_step(StepRole::Doctor, 77, Some(("failed", "handback_failed")));
+    let j = journal(vec![hand_back(2, 77, "handback_failed", Some(HEAD))]);
+    let r = one_for("doctor", &failed, Some(&j));
+    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert!(!r.applied);
+}
+
+#[test]
+fn a_newer_race_controls_applied_without_erasing_an_earlier_confirmed_head() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![
+        hand_back(1, 77, "handback_succeeded", Some("abc1234")),
+        hand_back(2, 77, "handback_raced", None),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
+    assert!(!r.applied);
+}
+
+/// #17555: the `fixed_pushed`, `verdict` / `fixed` rows with no head, and
+/// what tells them apart. The ledger reads `verdict` on the claim write
+/// alone, so it says nothing about a push; `applied` says whether a
+/// hand-back that held is behind the `fixed`.
+#[test]
+fn applied_separates_a_same_sha_hand_back_from_a_fixed_with_no_hand_back_behind_it() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    for (entries, applied, why) in [
+        // The claim alone: no hand-back was journaled by this step.
+        (vec![act(1, 77, "claimed")], false, "claim only"),
+        // A same-SHA hand-back that held: nothing was pushed.
+        (
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 77, "handback_succeeded", None),
+            ],
+            true,
+            "same-SHA hand-back",
+        ),
+        // Another PR's hand-back, or another command's line, is not this one's.
+        (
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 78, "handback_succeeded", None),
+            ],
+            false,
+            "another PR",
+        ),
+        (
+            vec![
+                act(1, 77, "claimed"),
+                applied_at_head(2, 77, "approved", "verdict-labels", "abc"),
+            ],
+            false,
+            "another command",
+        ),
+    ] {
+        let r = one_for("doctor", &source, Some(&journal(entries)));
+        assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"), "{why}");
+        assert_eq!(r.step.ledger_class.as_deref(), Some("verdict"), "{why}");
+        assert_eq!(r.step.ledger_reason.as_deref(), Some("fixed"), "{why}");
+        assert_eq!(r.step.head_sha, None, "{why}");
+        assert_eq!(r.applied, applied, "{why}");
+    }
+    // A held hand-back is behind a `verdict` only: a step with no outcome
+    // line projects `failed`, and that verdict rests on no write.
+    let no_line = role_step(StepRole::Doctor, 77, None);
+    let j = journal(vec![hand_back(2, 77, "handback_succeeded", Some("abc1234"))]);
+    let r = one_for("doctor", &no_line, Some(&j));
+    assert_eq!(class_reason(&r), ("failed", "failed"));
+    assert!(!r.applied);
 }
 
 #[test]
@@ -1690,7 +1963,8 @@ fn a_judge_step_without_a_refusal_passes_its_outcome_through() {
         (Some(("noop", "x")), "noop", "no_change"),
         (Some(("refused", "x")), "refused", "declined"),
         (Some(("failed", "x")), "failed", "failed"),
-        (None, "failed", "failed"),
+        // #17686: no line at all is not the session saying `failed`.
+        (None, "failed", "no_outcome_line"),
     ] {
         let r = one_for("judge", &role_step(StepRole::Judge, 88, line), Some(&journal(vec![])));
         assert_eq!(class_reason(&r), (class, reason), "{line:?}");
@@ -1758,7 +2032,7 @@ fn champion_span_and_verdict_at_exit(
     let role = StepRole::ChampionMerge;
     let line = capture::read_outcome_line(log, sweep_id, role, item);
     let section = capture::section_outcome(log, sweep_id, role, item);
-    let end = capture::StepEnd::Exited(Some(exit_code));
+    let end = StepEnd::Exited(Some(exit_code));
     let tick = capture::tick_outcome(role, end, line.as_ref());
     let (_, span_attrs) = span::sweep_close(
         end,
@@ -1770,6 +2044,7 @@ fn champion_span_and_verdict_at_exit(
         None,
         None,
         None,
+        false,
         None,
         None,
         None,
@@ -1780,6 +2055,7 @@ fn champion_span_and_verdict_at_exit(
         sweep_id: sweep_id.to_string(),
         step: role,
         item,
+        end,
         log: log.to_path_buf(),
         hold_auth_before: None,
     };
@@ -2507,6 +2783,7 @@ fn wrapped_champion_promotion_lines_project_like_bare_ones() {
             sweep_id: "step-champion_promote-42-1".into(),
             step: StepRole::ChampionPromote,
             item: 42,
+            end: StepEnd::Exited(Some(0)),
             log_text: Some(format!("{line}\n")),
             hold_auth_before: None,
         });

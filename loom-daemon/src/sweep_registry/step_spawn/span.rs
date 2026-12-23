@@ -37,6 +37,7 @@
 //! | `no-pr` | a Builder step exited 0 with `class=noop`: no PR (#12500) |
 //! | `no-outcome-line` | a Builder step exited 0, opened no PR (or none was readable) and wrote no outcome line (#12500) |
 //! | `no-outcome-line-pr-opened` | as `no-outcome-line`, but the step opened a PR (#13521) |
+//! | `no-outcome-line-length-capped` | as `no-outcome-line`, but the harness ended the run on the model's output-length cap (`step_finish reason=length`), so the turn never ended (#13521) |
 //! | `exit-unobserved` | the step exited, its status is unknown, and it wrote no outcome line |
 //! | `provider-exhausted` | the step's api-key seat was exhausted; the launch died on the provider's refusal (#13966) |
 //! | `rate-limited` | the step's launch ended on a provider rate limit the harness never recovered from (#16599) |
@@ -124,12 +125,16 @@ pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bo
 /// feedback said its api-key seat refused the launch (`provider_refusal`;
 /// #13966, #16599) carries that refusal's class instead of its exit shape —
 /// the provider ended the run, not the session — unless it was cancelled,
-/// where the operator's own act stays the story.
+/// where the operator's own act stays the story. `pr_number` is the PR a
+/// Builder step opened, and `length_capped` whether the harness ended its
+/// run on the model's output-length cap (#13521): both refine a clean exit
+/// with no outcome line, the PR first.
 #[must_use]
 pub(crate) fn step_failure(
     end: StepEnd,
     line: Option<&StepOutcomeLine>,
     pr_number: Option<u32>,
+    length_capped: bool,
     provider_refusal: Option<ProviderRefusal>,
 ) -> RoleFailure {
     let failed_line = line.filter(|l| l.class == StepOutcomeClass::Failed);
@@ -184,6 +189,13 @@ pub(crate) fn step_failure(
             code,
             "step opened a PR but exited without writing a LOOM_STEP_OUTCOME line",
         ),
+        // #13521: no PR, and the harness ended the run on the model's
+        // output-length cap, so the session never reached its turn's end.
+        StepEnd::Exited(code) if line.is_none() && length_capped => RoleFailure::new(
+            "no-outcome-line-length-capped",
+            code,
+            "step's run ended on the model's output-length cap before it wrote a LOOM_STEP_OUTCOME line",
+        ),
         StepEnd::Exited(code) if line.is_none() => RoleFailure::new(
             "no-outcome-line",
             code,
@@ -204,6 +216,9 @@ pub(crate) fn step_failure(
 /// `SweepInfo.runtime` records), absent for a legacy entry. `story_points`
 /// are the step's spawn-time points (#12957), absent when unsized.
 /// `pr_number` is the PR a Builder step opened, absent when it opened none.
+/// `length_capped` says the harness ended the run on the model's
+/// output-length cap (#13521); with no line and no PR the close is
+/// `no-outcome-line-length-capped`.
 /// `provider_refusal` reclasses the close (#13966, #16599). The step's own
 /// word on
 /// its work rides `loom.step.outcome.class` / `.reason` (#14168): `none`
@@ -236,6 +251,7 @@ pub(crate) fn sweep_close(
     effort: Option<&str>,
     story_points: Option<u32>,
     pr_number: Option<u32>,
+    length_capped: bool,
     provider_refusal: Option<ProviderRefusal>,
     post: Option<PostState>,
     verdict: Option<&Projection>,
@@ -305,7 +321,9 @@ pub(crate) fn sweep_close(
         );
     }
     if matches!(outcome, RoleTickOutcome::Failure(_)) {
-        close.extend(step_failure(end, line, pr_number, provider_refusal).attributes());
+        close.extend(
+            step_failure(end, line, pr_number, length_capped, provider_refusal).attributes(),
+        );
     } else if let StepEnd::Exited(Some(code)) = end {
         close.insert(lifecycle::EXIT_CODE.into(), code.to_string());
     }
@@ -405,6 +423,8 @@ impl SweepRegistry {
             codex_account,
             codex_home,
             codex_handle_file,
+            // The reaper adds it: only it holds the child's exit status.
+            exit_code: None,
         }
     }
 
@@ -412,15 +432,32 @@ impl SweepRegistry {
     /// the moment its end is seen. A step a roll stopped (`pid`, the leader
     /// H4 noted) closes as `interrupted_by_roll` instead. A no-op when
     /// tracing is off. Return the root context for the asynchronous usage capture.
+    #[cfg(test)]
     pub(crate) fn close_step_span(
         &self,
         sweep_id: &str,
         pid: Option<u32>,
         result: String,
+        close: TraceAttributes,
+        evidence: &lifecycle::role_session::LaunchSessionEvidence<'_>,
+    ) -> Option<TraceContext> {
+        self.close_step_span_with_roll(sweep_id, pid, None, result, close, evidence)
+    }
+
+    /// The step close with the roll interruption already taken (#16734):
+    /// `end_step` takes it first, because a planned roll stop carries no
+    /// failure facts, then passes it here so the close does not look for it
+    /// a second time. `None` falls back to the `pid` lookup.
+    pub(crate) fn close_step_span_with_roll(
+        &self,
+        sweep_id: &str,
+        pid: Option<u32>,
+        roll: Option<roll_interruption::Interruption>,
+        result: String,
         mut close: TraceAttributes,
         evidence: &lifecycle::role_session::LaunchSessionEvidence<'_>,
     ) -> Option<TraceContext> {
-        let result = match pid.and_then(roll_interruption::take_stopped) {
+        let result = match roll.or_else(|| pid.and_then(roll_interruption::take_stopped)) {
             Some(roll) => {
                 roll.apply(&mut close);
                 roll_interruption::RESULT.to_owned()

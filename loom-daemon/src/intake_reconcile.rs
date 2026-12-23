@@ -5,7 +5,9 @@
 //! pass makes `loom:triage` the single intake state: on a cadence it lists a
 //! workspace's open issues and adds `loom:triage` to every issue carrying no
 //! `loom:*` label at all (non-`loom:` labels such as `bug` do not count).
-//! Pull requests are never touched.
+//! Pull requests are never touched, and neither is Champion's merge-risk hold
+//! digest ([`crate::stale_blocked::digest`], #17660): an informational issue
+//! that stays out of the queue with or without a label.
 //!
 //! Called from the work finder's per-root listing, i.e. only after the
 //! rate-limit breaker has passed. Idempotent: a labeled issue drops out of the
@@ -90,10 +92,20 @@ pub fn select_unlabeled(rows: &[IntakeRow], now: DateTime<Utc>, cap: usize) -> V
 
 /// The intake rows of an open-items listing: issues only (pull requests are
 /// never touched), with their creation time, labels and author.
+///
+/// Champion's merge-risk hold digest is not among them (#17660): it is not
+/// work, so neither step of the pass (the `loom:triage` label, the
+/// past-intake demotion) ever sees it. `policy` says whose digest counts
+/// ([`crate::stale_blocked::digest::is_trusted_digest`]): the title or the
+/// marker on an untrusted author's issue leaves it an ordinary row.
 #[must_use]
-pub fn rows_from_listing(rows: Vec<crate::forge_listing::RestIssue>) -> Vec<IntakeRow> {
+pub fn rows_from_listing(
+    rows: Vec<crate::forge_listing::RestIssue>,
+    policy: &crate::comment_trust::TrustPolicy,
+) -> Vec<IntakeRow> {
     crate::forge_listing::issues_only(rows)
         .into_iter()
+        .filter(|row| !crate::stale_blocked::digest::is_trusted_digest(row, policy))
         .map(|row| IntakeRow {
             number: row.number,
             created_at: row
@@ -210,7 +222,7 @@ pub fn run_once(gh_bin: &Path, root: &Path, now: DateTime<Utc>, cap: usize) -> u
             return 0;
         }
     };
-    let rows = rows_from_listing(listed);
+    let rows = rows_from_listing(listed, &crate::comment_trust::TrustPolicy::for_root(root));
     // #11820: issues opened as `loom:issue`/`loom:curated` go back to intake.
     // Its events reads count against the same cap; triage gets the rest.
     let key = root.display().to_string();

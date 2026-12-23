@@ -6,14 +6,18 @@
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
-> **Part 2 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
+> **Part 2 of 13** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
 **Config** (optional; absent entirely by default). `champion.standingAuthorizations`,
 an array of classes, read from the **resolved effective config**
 (`loom-daemon config get champion.standingAuthorizations --json`, #12591), so a
 class declared only in the fleet / repo-class tier is honoured and a class in the
 committed `.loom/config.json` still works; if the verb is missing or fails the
-committed file is read directly:
+committed file is read directly. In a private-clone seat (`LOOM_PRIVATE_WORKSPACE=1`,
+#17695) the clone lacks the fleet tiers, so only the set the dispatching host passed
+counts (`"tier": "dispatcher"`). Without it the set is **unresolved**: no class
+waives a criterion in this run, the committed file is not read, the loader prints
+why, and a hold records no `auth=` digest:
 
 ```json
 {

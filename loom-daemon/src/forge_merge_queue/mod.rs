@@ -18,6 +18,8 @@
 //!   deduplicated telemetry (#10256, Phase B2). Called by `merge-pr.sh`, the
 //!   daemon's claim-reconciliation pass and the verdict-invalidation paths,
 //!   all of which return before any forge call in `direct` mode.
+//! - [`group_schedule`] — the daemon's own interval for authorizing live merge
+//!   groups, independent of claim reconciliation (#17666).
 //! - [`handle`] — `loom-daemon forge merge-queue …`, for operators and tests.
 //!
 //! # Opt-in by `champion.mergeMode`
@@ -56,6 +58,7 @@ pub mod grants;
 pub mod group_authz;
 pub mod group_github;
 pub mod group_run;
+pub mod group_schedule;
 pub mod lifecycle;
 pub mod lifecycle_cli;
 pub mod mode;

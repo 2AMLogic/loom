@@ -5,7 +5,7 @@ use chrono::Utc;
 use super::*;
 use crate::telemetry::trace::TraceContext;
 
-const ALL: [UsageMissing; 8] = [
+const ALL: [UsageMissing; 9] = [
     UsageMissing::NoStepLog,
     UsageMissing::NoSessionId,
     UsageMissing::NoModelSession,
@@ -14,6 +14,7 @@ const ALL: [UsageMissing; 8] = [
     UsageMissing::NoUsageTokens,
     UsageMissing::NoAttributableUsage,
     UsageMissing::NoWindow,
+    UsageMissing::RunInterrupted,
 ];
 
 #[test]
@@ -39,6 +40,7 @@ fn no_model_session_is_its_own_token_and_the_earlier_ones_are_unchanged() {
         (UsageMissing::NoUsageTokens, "no_usage_tokens"),
         (UsageMissing::NoAttributableUsage, "no_attributable_usage"),
         (UsageMissing::NoWindow, "no_sweep_window"),
+        (UsageMissing::RunInterrupted, "run_interrupted"),
     ] {
         assert_eq!(reason.as_str(), token);
     }

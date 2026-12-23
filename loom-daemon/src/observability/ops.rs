@@ -241,6 +241,19 @@ pub fn emit_metrics(points: Vec<MetricPoint>) {
     }
 }
 
+/// Build and export a gauge batch with its observation time. With telemetry
+/// disabled the caller need not allocate the points and labels.
+fn emit_metrics_at(points: impl FnOnce() -> Vec<MetricPoint>, end: chrono::DateTime<Utc>) {
+    #[cfg(test)]
+    if capture::active() {
+        capture::metrics(points());
+        return;
+    }
+    if let Some(sink) = global_ops_sink() {
+        sink.emit_metrics_over(points(), None, end);
+    }
+}
+
 /// Emit one OTLP-only log record through the global sink; a no-op when none
 /// is registered (Issue #10414).
 pub fn emit_record(record: TelemetryRecord) {
@@ -253,14 +266,13 @@ pub fn emit_record(record: TelemetryRecord) {
     }
 }
 
-/// [`emit_record`] joined to the trace `context` (#11858); a test capture
-/// records the record alone.
+/// [`emit_record`] joined to the trace `context` (#11858).
 pub fn emit_record_in(
     record: TelemetryRecord,
     context: Option<crate::telemetry::trace::TraceContext>,
 ) {
     #[cfg(test)]
-    let Some(record) = capture::record(record) else {
+    let Some(record) = capture::record_in(record, context.clone()) else {
         return;
     };
     if let Some(sink) = global_ops_sink() {

@@ -15,12 +15,27 @@
 //! the block names is the reset. And it prints the operator's key requests
 //! on the thread (#17493): pending, consumed, or ignored and why.
 //!
+//! A key whose review at the head ended without a verdict (#17687) is said
+//! so in its row — the lane's notice on the thread, linked, whichever host
+//! posted it — and in the attempt block when this host's ledger is what
+//! holds the key: `NO VERDICT — held until <time>`.
+//!
 //! `loom-daemon ratification-lane request <PR> [--key ee|market]` (#17493)
 //! posts an operator's request for the lane to run the keys at the PR's
 //! current head, from the account this process's `gh` is authenticated as.
 //! The lane honours a request only from an operator — a human account, never
 //! an App — so the verb reads that account first and refuses to post as a
 //! bot, rather than leave a comment the lane ignores.
+//!
+//! When a key is missing it also prints what the **lane's selection** would
+//! do with the head (#17492), by the rule a tick applies: `LANE: ELIGIBLE`
+//! with the keys it would dispatch, or the one reason it passes the head
+//! over — the ratification hold's detector is Clear, both keys are marked, a
+//! read failed, the lane is off in this workspace. A `GATE: HOLD` is the two
+//! keys' markers alone and is not a review obligation. The row states the
+//! head's eligibility and never promises a launch: the attempt cap is this
+//! host's, and a backoff and the settled verdicts are the lane daemon's own
+//! memory.
 //!
 //! The sub-action enum lives here, not in `root.rs`, because that file is
 //! frozen by the file-size ratchet — the same reason `cli::inflight` is
@@ -36,8 +51,10 @@ use crate::role_runner::ratification_attempts::{
 };
 use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
-    resolve_status, GhPrSource, Key, KeyStatus, LaneStatus, MarkerLink,
+    decide_with_thread, resolve_status, Config, Decision, GhPrSource, HeadThread, Key, KeyStatus,
+    LaneStatus, MarkerComment, MarkerLink, Outcome, PrRecord, PrSource, WithheldClass,
 };
+use crate::role_runner::ratification_settled::PrAt;
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
@@ -47,15 +64,19 @@ pub(crate) enum Action {
     ///
     /// Prints the reviewed head SHA and the PR's author, then one row per key
     /// linking the effective review (with its verdict and reviewer) and its
-    /// superseded duplicates; a key a complete read finds no marker for is
-    /// printed as MISSING. Then the gate's answer — PASS when both keys
+    /// superseded duplicates, with an indented `no verdict` line under a key
+    /// whose review at this head ended without a verdict (#17687); a key a
+    /// complete read finds no marker for is printed as MISSING. Then the
+    /// gate's answer — PASS when both keys
     /// approve this head (no operator sign-off is needed; the operator may
-    /// veto after the merge), else HOLD with what it waits on. Then this
-    /// host's attempt bound for that head (#15315): each key's counted
-    /// attempts in the window, and CAPPED until the time the lane may
-    /// dispatch it again. Exits non-zero when the PR head or the comment
-    /// history cannot be read; an unreadable attempt ledger is reported, not
-    /// an error.
+    /// veto after the merge), else HOLD with what it waits on. While a key
+    /// is missing, what the lane's own selection would do with this head
+    /// (#17492): dispatch the missing keys, or the reason it passes the
+    /// head over. Then this host's attempt bound for that head (#15315):
+    /// each key's counted attempts in the window, and CAPPED until the time
+    /// the lane may dispatch it again. Exits non-zero when the PR head or
+    /// the comment history cannot be read; an unreadable attempt ledger is
+    /// reported, not an error.
     Status {
         /// The PR number.
         #[arg(value_name = "PR")]
@@ -66,8 +87,8 @@ pub(crate) enum Action {
         #[arg(long, value_name = "NWO")]
         repo: Option<String>,
 
-        /// Workspace root for config and trust resolution. Defaults to the
-        /// current directory.
+        /// Workspace for the repository's config, trust and attempts.
+        /// Defaults to its primary checkout or a matching registered workspace.
         #[arg(long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
@@ -113,9 +134,9 @@ pub(crate) enum Action {
 pub(crate) fn handle(action: Action) -> Result<()> {
     match action {
         Action::Status { pr, repo, root } => {
-            let root = workspace_root(root)?;
-            let nwo = resolve_repo(repo.as_deref(), &root)?;
-            print!("{}", status_report(&root, &nwo, pr)?);
+            let cwd = root.map_or_else(std::env::current_dir, Ok)?;
+            let report = status_from_cwd(&cwd, repo.as_deref(), pr)?;
+            print!("{report}");
             Ok(())
         }
         Action::Request {
@@ -129,7 +150,23 @@ pub(crate) fn handle(action: Action) -> Result<()> {
 }
 
 fn workspace_root(root: Option<PathBuf>) -> Result<PathBuf> {
-    root.map_or_else(|| Ok(std::env::current_dir()?), Ok)
+    // Without --root: the enclosing Git workspace, so a subdirectory reads the
+    // same configuration the daemon does (#17500).
+    root.map_or_else(
+        || {
+            let cwd = std::env::current_dir()?;
+            Ok(crate::session_scratch::repo_root_for(&cwd).unwrap_or(cwd))
+        },
+        Ok,
+    )
+}
+
+/// Resolve the target from the invoking checkout and read the daemon's
+/// shared workspace state from the primary checkout.
+pub(crate) fn status_from_cwd(cwd: &Path, repo: Option<&str>, pr: u64) -> Result<String> {
+    let nwo = resolve_repo(repo, cwd)?;
+    let root = crate::forge_cmd::canonical_repo_root(Some(cwd));
+    status_report(&root, &nwo, pr)
 }
 
 fn resolve_repo(repo: Option<&str>, root: &Path) -> Result<String> {
@@ -287,7 +324,33 @@ fn checked_context(response: &serde_json::Value) -> Result<(String, String)> {
 /// The whole report for `nwo#pr`: every forge read it needs, then the text.
 /// Each line ends with a newline.
 pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
-    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    use crate::comment_trust::TrustPolicy;
+    use crate::forge_identity::{FleetLogins, Roster};
+
+    let matching_origin = |path: &Path| {
+        crate::credential_preflight::nwo_from_git_remote(path)
+            .filter(|origin| origin.eq_ignore_ascii_case(nwo))
+            .map(|origin| (path.to_path_buf(), origin))
+    };
+    let workspace = matching_origin(root).or_else(|| {
+        crate::workspace_registry::WorkspaceRegistry::load_default_or_warn(
+            "ratification-lane status",
+            module_path!(),
+        )
+        .roots()
+        .iter()
+        .find_map(|path| matching_origin(path))
+    });
+    // Use the same origin spelling as the tick. The invoking directory can
+    // still route reads for an unregistered repo, using the default trust rules.
+    let (root, nwo) = workspace
+        .as_ref()
+        .map_or((root, nwo), |(root, origin)| (root.as_path(), origin.as_str()));
+    let policy = if workspace.is_some() {
+        TrustPolicy::for_root(root)
+    } else {
+        TrustPolicy::new(FleetLogins::of(&Roster::default()), None, Vec::new())
+    };
     let source = GhPrSource::new(root, nwo, &policy);
     let record = source
         .pr_record(pr)
@@ -295,7 +358,35 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
     let comments = source
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
-    let status = resolve_status(&record.head_sha, nwo, pr, &comments);
+    let path = ledger_path(root);
+    let local = workspace.is_some().then(|| LocalLane {
+        config: Config::from_effective(&crate::config_resolver::resolve_effective_config(root)),
+        ledger: crate::role_runner::ratification_attempts::load(&path),
+    });
+    let view = AttemptsView {
+        path: &path,
+        nwo,
+        pr,
+        head: &record.head_sha,
+        now: chrono::Utc::now(),
+    };
+    Ok(report_text(&record, &comments, local.as_ref(), &source, &view))
+}
+
+struct LocalLane {
+    config: Config,
+    ledger: Result<Ledger, String>,
+}
+
+/// The report's text from what its reads found; `view` names the PR.
+fn report_text(
+    record: &PrRecord,
+    comments: &[MarkerComment],
+    local: Option<&LocalLane>,
+    source: &dyn PrSource,
+    view: &AttemptsView<'_>,
+) -> String {
+    let status = resolve_status(&record.head_sha, view.nwo, view.pr, comments);
     let gate = evaluate_gate(&status);
     let requests = crate::role_runner::ratification_request::read(
         comments
@@ -303,29 +394,195 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
             .map(|c| (Some(c.id), c.operator, c.body.as_str())),
         &record.head_sha,
     );
-    let path = ledger_path(root);
-    let ledger = crate::role_runner::ratification_attempts::load(&path);
-    let view = AttemptsView {
-        path: &path,
-        nwo,
-        pr,
-        head: &status.head_sha,
-        now: chrono::Utc::now(),
-    };
-    let mut out = format!("{nwo}#{pr}\n");
+    let request_rows = request_block(&requests, comments, &status);
+    let mut out = format!("{}#{}\n", view.nwo, view.pr);
     out.push_str(&format!("Reviewed head: {}\n", status.head_sha));
     out.push_str(&format!("PR author: {}\n", author_label(&record.author)));
+    if local.is_none() {
+        out.push_str("Target workspace unavailable. Marker and gate rows use repository author associations and the default fleet Apps.\n");
+    }
     out.push_str(&key_row(&status.ee));
+    if let Some(line) = no_verdict_line(comments, &status, Key::Ee) {
+        out.push_str(&line);
+    }
     out.push('\n');
     out.push_str(&key_row(&status.market));
+    if let Some(line) = no_verdict_line(comments, &status, Key::Market) {
+        out.push_str(&line);
+    }
     out.push('\n');
     out.push_str(&verdict_row(&gate, &status));
     out.push('\n');
-    out.push_str(&request_block(&requests, &comments, &status));
+    if !gate.passes() {
+        if record.state.as_deref() != Some("open") {
+            out.push_str("LANE: not eligible — the lane selects only open PRs. The forge did not report this PR as open.");
+        } else if let Some(local) = local {
+            let lane = &local.config;
+            let decision = lane.enabled.then(|| {
+                let at = PrAt {
+                    repo: view.nwo,
+                    pr: view.pr,
+                    head_sha: &record.head_sha,
+                    base_ref: record.base_ref.as_deref(),
+                };
+                decide_with_thread(lane, source, at, || {
+                    let missing = [Key::Ee, Key::Market]
+                        .into_iter()
+                        .filter(|key| status.key(*key).effective.is_none())
+                        .collect();
+                    Ok(HeadThread {
+                        missing,
+                        requests,
+                        builder_session: None,
+                    })
+                })
+            });
+            out.push_str(&lane_row(
+                decision.as_ref(),
+                &held_keys(local.ledger.as_ref().map_err(String::as_str), view),
+            ));
+        } else {
+            out.push_str(&format!("LANE: unknown — workspace configuration for {} is unavailable. Use --root with its checkout.", view.nwo));
+        }
+        out.push('\n');
+    }
+    out.push_str(&request_rows);
     out.push('\n');
-    out.push_str(&attempts_block(ledger.as_ref().map_err(String::as_str), &view));
+    if let Some(local) = local {
+        out.push_str(&attempts_block(local.ledger.as_ref().map_err(String::as_str), view));
+    } else {
+        out.push_str("Attempts on this host: target workspace ledger unavailable.");
+    }
     out.push('\n');
-    Ok(out)
+    out
+}
+
+/// The indented line under `key`'s row when a review of that key at the
+/// reviewed head ended without a verdict (#17687): the lane's notice on the
+/// thread, linked — whichever host posted it, since the ledger that holds
+/// the key is one host's. Fixed text: the notice carries no review prose,
+/// and neither does this line. `None` when the thread has no such notice.
+fn no_verdict_line(comments: &[MarkerComment], status: &LaneStatus, key: Key) -> Option<String> {
+    let reviewed = status.head_sha.to_ascii_lowercase();
+    let notice = comments.iter().find(|c| {
+        crate::role_runner::ratification_lane::no_verdict_notice(&c.body)
+            .is_some_and(|(at_key, at_head)| at_key == key && at_head == reviewed)
+    })?;
+    Some(format!(
+        "\n  no verdict at this head — the {} review ended without a verdict, so no marker \
+         was posted and the lane holds the key for 24 hours ({})",
+        key.wire(),
+        notice.url
+    ))
+}
+
+/// A key this host's ledger holds at the head, and whether a review that
+/// ended without a verdict is what holds it (#17687) rather than the cap of
+/// three counted attempts.
+struct Held {
+    key: Key,
+    no_verdict: bool,
+}
+
+/// The keys this host's ledger holds at the attempt bound for the head, with
+/// what holds each.
+fn held_keys(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> Vec<Held> {
+    let Ok(ledger) = ledger else {
+        return Vec::new();
+    };
+    [Key::Ee, Key::Market]
+        .into_iter()
+        .filter_map(|key| {
+            let k = key_attempts(ledger, v.nwo, v.pr, v.head, key, v.now);
+            k.capped_until.is_some().then(|| Held {
+                key,
+                no_verdict: k
+                    .counted
+                    .iter()
+                    .any(|a| a.class == WithheldClass::NoVerdict.wire()),
+            })
+        })
+        .collect()
+}
+
+fn key_list(keys: &[Key]) -> String {
+    keys.iter().map(|k| k.wire()).collect::<Vec<_>>().join(", ")
+}
+
+/// The lane's selection decision for the head (#17492): whether the lane's
+/// own policy — the ratification hold's detector on the change list, then
+/// the trusted markers — would dispatch the missing keys here and, when it
+/// would not, the one reason. It states the head's eligibility and nothing
+/// more: the attempt cap on the next block is this host's, and a backoff
+/// and the settled verdicts are the lane daemon's own memory, which no
+/// other process reads. It never promises a launch.
+fn lane_row(decision: Option<&Decision>, held: &[Held]) -> String {
+    let Some(d) = decision else {
+        return "LANE: off — the ratification lane is not enabled for this workspace \
+                (ratificationLane.enabled, with both instruction pins), so no lane dispatches \
+                a key for this PR from here."
+            .to_string();
+    };
+    match &d.outcome {
+        Outcome::Eligible { missing, lifted } => {
+            let reason = if d.files.is_empty() {
+                "an operator requested a review at this head".to_string()
+            } else {
+                format!("{}: ratification-by-merge is declared at this head", d.files.join(", "))
+            };
+            let mut row = format!(
+                "LANE: ELIGIBLE — {reason}; the lane's selection would dispatch: {}.",
+                key_list(missing)
+            );
+            if !lifted.is_empty() {
+                row.push_str(&format!(" The operator request lifts the attempt cap for {}.", key_list(lifted)));
+            }
+            let free = |h: &&Held| missing.contains(&h.key) && !lifted.contains(&h.key);
+            let capped: Vec<_> = held.iter().filter(|h| free(h) && !h.no_verdict).map(|h| h.key).collect();
+            if !capped.is_empty() {
+                row.push_str(&format!(
+                    " On this host {} at the attempt cap (below).",
+                    key_list(&capped)
+                ));
+            }
+            let no_verdict: Vec<_> = held.iter().filter(|h| free(h) && h.no_verdict).map(|h| h.key).collect();
+            if !no_verdict.is_empty() {
+                row.push_str(&format!(
+                    " On this host {} held: its review at this head ended without a verdict (below).",
+                    key_list(&no_verdict)
+                ));
+            }
+            row.push_str(
+                " That is the head's eligibility: a backoff, the settled verdicts and the \
+                 builder-session independence check are the lane daemon's own memory \
+                 and cannot be read from here.",
+            );
+            row
+        }
+        Outcome::Clear => {
+            "LANE: not eligible — the ratification hold's detector is Clear: no changed \
+             candidate file declares ratification-by-merge, so the lane passes this head \
+             over. GATE: HOLD above is the two keys' markers alone; it is not a review \
+             obligation."
+                .to_string()
+        }
+        Outcome::Reserved => "LANE: reserved — outstanding operator request reservations cover the remaining eligible keys.".to_owned(),
+        Outcome::Complete => {
+            "LANE: settled — both keys are marked at this head; the lane dispatches nothing."
+                .to_string()
+        }
+        Outcome::Unreadable(read) => format!(
+            "LANE: unknown — the {} could not be read ({}); the lane selects nothing it could \
+             not read and reads again on its next tick.",
+            read.label(),
+            d.why
+        ),
+        Outcome::Refused { .. } => {
+            "LANE: refused — the lane session that built this PR is the one asking; another \
+             session's lane dispatches the keys."
+                .to_string()
+        }
+    }
 }
 
 /// The operator's key requests on the thread (#17493): each one with the
@@ -375,8 +632,8 @@ fn request_block(
         }
         if !pending.is_empty() {
             out.push_str(&format!(
-                "  pending{} {} — {}: the lane dispatches {} at this head and lifts the attempt cap for one dispatch per key\n",
-                login(s.at), link(s.at), keys_wire(&pending), if pending.len() == 1 { "it" } else { "them" }
+                "  pending{} {} — {}: the request lifts the attempt cap for one eligible dispatch per key\n",
+                login(s.at), link(s.at), keys_wire(&pending)
             ));
         }
     }
@@ -461,8 +718,9 @@ struct AttemptsView<'a> {
 
 /// This host's attempt bound for the head (#15315), from the same
 /// [`key_attempts`] the lane gates on: per key, its counted attempts in the
-/// window (one line each) and, when capped, the release time. An unreadable
-/// ledger is named, with what the lane does about it.
+/// window (one line each) and, when capped, the release time. A key a
+/// `no_verdict` review holds (#17687) says so, with what releases it. An
+/// unreadable ledger is named, with what the lane does about it.
 fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String {
     let mut out = format!("Attempts on this host ({}):", v.path.display());
     let ledger = match ledger {
@@ -474,13 +732,23 @@ fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String
             return out;
         }
     };
+    let no_verdict = WithheldClass::NoVerdict.wire();
     for key in [Key::Ee, Key::Market] {
         let k = key_attempts(ledger, v.nwo, v.pr, v.head, key, v.now);
         let n = k.counted.len();
         let counted = format!(
             "{n}/{MAX_COUNTED_ATTEMPTS_PER_WINDOW} counted withheld at this head in the last {ATTEMPT_WINDOW_HOURS}h"
         );
+        let held_by_no_verdict = k.counted.iter().any(|a| a.class == no_verdict);
         out.push_str(&match k.capped_until {
+            Some(until) if held_by_no_verdict => format!(
+                "\n  {}: NO VERDICT — held until {} (a new head or `ratification-lane request {} \
+                 --key {}` runs the key again) — {counted}",
+                key.wire(),
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                v.pr,
+                key.wire()
+            ),
             Some(until) => format!(
                 "\n  {}: CAPPED until {} — {counted}",
                 key.wire(),
@@ -553,7 +821,8 @@ fn stamp(m: &crate::role_runner::ratification_lane::MarkerLink) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::role_runner::ratification_lane::{Key, MarkerComment, MarkerFormat, MarkerLink};
+    use crate::champion_hold::ratification::{ChangedFile, Comment};
+    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink, OpenPr};
 
     fn link(id: u64, at: &str) -> MarkerLink {
         MarkerLink {
@@ -780,8 +1049,8 @@ mod tests {
         assert_eq!(
             request_block(&requests(&pending), &pending, &status(None, None)),
             "Operator key requests (#17493):\n  \
-             pending @alice https://example/pull/7#issuecomment-1 — ee,market: the lane \
-             dispatches them at this head and lifts the attempt cap for one dispatch per key\n"
+             pending @alice https://example/pull/7#issuecomment-1 — ee,market: the request \
+             lifts the attempt cap for one eligible dispatch per key\n"
         );
 
         // Consumed: the lane's record follows it, and the request is spent.
@@ -973,5 +1242,382 @@ mod tests {
                 }
             })
         ));
+    }
+
+    /// A forge with one open PR, PR 7 at [`HEAD`], whose reads the test sets.
+    struct Forge {
+        files: Result<Vec<ChangedFile>, String>,
+        comments: Vec<MarkerComment>,
+        /// Why a candidate file's head content could not be read.
+        failure: Option<String>,
+    }
+
+    impl Default for Forge {
+        fn default() -> Self {
+            Self {
+                files: Ok(Vec::new()),
+                comments: vec![],
+                failure: None,
+            }
+        }
+    }
+
+    impl PrSource for Forge {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            panic!("status reads the named PR")
+        }
+        fn files(
+            &self,
+            _at: PrAt<'_>,
+            _hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.files.clone()
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            panic!("status must reuse its marker history")
+        }
+        fn read_failure(&self, _pr: u64, _path: &str) -> Option<String> {
+            self.failure.clone()
+        }
+    }
+
+    fn lane() -> Config {
+        Config::from_effective(&serde_json::json!({"ratificationLane": {
+            "enabled": true,
+            "ee": {"repo": "o/ee", "path": "i.md", "commit": "abc"},
+            "market": {"repo": "o/mk", "path": "i.md", "commit": "def"}
+        }}))
+    }
+
+    fn changed(name: &str, content: Option<&str>) -> ChangedFile {
+        ChangedFile {
+            filename: name.into(),
+            previous_filename: None,
+            status: "modified".into(),
+            head_content: content.map(str::to_string),
+        }
+    }
+
+    fn legacy(id: u64, key: &str) -> MarkerComment {
+        note(id, "loom[bot]", false, &format!("<!-- ratify:key={key} sha={HEAD} -->"))
+    }
+
+    /// The report for PR 7 with both keys missing, assembled as
+    /// [`status_report`] assembles it: the lane's own decision by the rule a
+    /// tick applies, with this host's ledger capped for EE or not.
+    fn report_with(cfg: &Config, forge: &Forge, capped: bool) -> String {
+        let mut ledger = Ledger::default();
+        if capped {
+            ledger.attempts = ["10:00:00", "11:00:00", "12:00:00"]
+                .map(|clock| attempt(Key::Ee, &format!("2026-11-22T{clock}Z")))
+                .to_vec();
+        }
+        report_text(
+            &PrRecord {
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
+                head_sha: HEAD.to_owned(),
+                author: Default::default(),
+            },
+            &forge.comments,
+            Some(&LocalLane {
+                config: cfg.clone(),
+                ledger: Ok(ledger),
+            }),
+            forge,
+            &view("2026-11-22T13:00:00Z"),
+        )
+    }
+
+    /// #17492: a head the gate holds for both keys is one the lane's own
+    /// selection — read by the rule a tick applies, under the workspace's
+    /// lane configuration — says it would dispatch. The row is the head's
+    /// eligibility: what this host adds is named beside it, never promised.
+    #[test]
+    fn the_report_says_the_lane_would_dispatch_for_an_eligible_partial_record() {
+        let record = "- **Status**: PARTIALLY RATIFIED — row 1 is ratified; rows 2–8 stay **proposed**.\nThe ratification act is the EE and market review recorded on that head, the operator's ratification, and the merge commit.";
+        let forge = Forge {
+            files: Ok(vec![
+                changed("spec/README.md", Some("Status: row 1 ratified; rows 2–8 proposed.")),
+                changed("spec/decision-records/DR-0001-target-spec.md", Some(record)),
+            ]),
+            ..Forge::default()
+        };
+        let text = report_with(&lane(), &forge, false);
+        assert!(text.contains("GATE: HOLD — waiting on: ee key, market key.\n"), "{text}");
+        assert!(
+            text.contains(
+                "LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: \
+                 ratification-by-merge is declared at this head; the lane's selection would \
+                 dispatch: ee, market."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("cannot be read from here"), "{text}");
+        assert!(!text.contains("attempt cap"), "{text}");
+        let (gate_at, lane_at, attempts_at) = (
+            text.find("GATE:").unwrap(),
+            text.find("LANE:").unwrap(),
+            text.find("Attempts on this host").unwrap(),
+        );
+        assert!(gate_at < lane_at && lane_at < attempts_at, "{text}");
+        // The marker, gate and attempt blocks read as they did.
+        assert!(text.contains("ee: MISSING — no trusted ee marker names this head"), "{text}");
+        assert!(
+            text.contains("\n  ee: 0/3 counted withheld at this head in the last 24h"),
+            "{text}"
+        );
+
+        // A key this host holds at its attempt cap is named, not promised.
+        let text = report_with(&lane(), &forge, true);
+        assert!(text.contains(" On this host ee at the attempt cap (below)."), "{text}");
+        assert!(text.contains("ee: CAPPED until"), "{text}");
+    }
+
+    /// #17492: an ordinary PR shows the same `GATE: HOLD` as a ratification
+    /// PR — the gate is the markers alone — and the row says why no lane
+    /// will work on it; an input the lane could not read says so too.
+    #[test]
+    fn the_report_names_a_clear_detector_for_an_ordinary_pr_and_an_unreadable_input() {
+        let code = Forge {
+            files: Ok(vec![changed("src/lib.rs", Some("fn main(){}"))]),
+            ..Forge::default()
+        };
+        let text = report_with(&lane(), &code, false);
+        assert!(text.contains("GATE: HOLD — waiting on: ee key, market key."), "{text}");
+        assert!(
+            text.contains(
+                "LANE: not eligible — the ratification hold's detector is Clear: no changed \
+                 candidate file declares ratification-by-merge, so the lane passes this head \
+                 over. GATE: HOLD above is the two keys' markers alone; it is not a review \
+                 obligation."
+            ),
+            "{text}"
+        );
+
+        // Each read that can fail names itself and why.
+        let blind = Forge {
+            files: Err("exit 1: HTTP 502".into()),
+            ..Forge::default()
+        };
+        let text = report_with(&lane(), &blind, false);
+        assert!(
+            text.contains(
+                "LANE: unknown — the change list could not be read (exit 1: HTTP 502); the lane \
+                 selects nothing it could not read and reads again on its next tick."
+            ),
+            "{text}"
+        );
+        let torn = Forge {
+            files: Ok(vec![changed("spec/target-spec.md", None)]),
+            failure: Some("exit 1: HTTP 404".into()),
+            ..Forge::default()
+        };
+        let text = report_with(&lane(), &torn, false);
+        assert!(
+            text.contains(
+                "LANE: unknown — the head content could not be read (spec/target-spec.md \
+                 (exit 1: HTTP 404)); the lane selects nothing it could not read and reads \
+                 again on its next tick."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_excludes_reserved_keys_and_reports_the_requested_cap_lift() {
+        let request = note(
+            12,
+            "alice",
+            true,
+            &format!("<!-- loom:ratification-key-request head={HEAD} key=ee -->"),
+        );
+        let mut forge = Forge {
+            comments: vec![request],
+            ..Forge::default()
+        };
+        let text = report_with(&lane(), &forge, true);
+        assert!(text.contains("selection would dispatch: ee."), "{text}");
+        assert!(text.contains("operator request lifts the attempt cap for ee."), "{text}");
+        assert!(!text.contains("On this host ee at the attempt cap"), "{text}");
+
+        forge.comments.push(note(13, "loom[bot]", false, &format!(
+            "<!-- loom:ratification-key-request reserved head={HEAD} request=12 key=ee claim=00000000-0000-4000-8000-000000000001 -->"
+        )));
+        let text = report_with(&lane(), &forge, false);
+        assert!(
+            text.contains("LANE: reserved") && text.contains("reserved (dispatch unconfirmed)"),
+            "{text}"
+        );
+        forge.files = Ok(vec![changed("spec/review.md", Some("Ratified on merge."))]);
+        let text = report_with(&lane(), &forge, false);
+        assert!(text.contains("selection would dispatch: market."), "{text}");
+    }
+
+    /// #17492: a lane that is off in this workspace says so; a PR with both
+    /// keys marked is settled for the lane even while the gate holds on a
+    /// verdict; a passing gate prints no lane row at all.
+    #[test]
+    fn the_report_says_off_and_settled_and_prints_no_lane_row_on_a_pass() {
+        let forge = Forge {
+            files: Ok(vec![changed(
+                "ratification/requests/x.md",
+                Some("Ratified on merge."),
+            )]),
+            ..Forge::default()
+        };
+        let text = report_with(&Config::disabled(), &forge, false);
+        assert!(
+            text.contains(
+                "LANE: off — the ratification lane is not enabled for this workspace \
+                 (ratificationLane.enabled, with both instruction pins), so no lane dispatches \
+                 a key for this PR from here."
+            ),
+            "{text}"
+        );
+
+        // Legacy markers carry no verdict, so the gate holds — and both keys
+        // are marked, so the lane has nothing to dispatch.
+        let marked = Forge {
+            comments: vec![legacy(1, "ee"), legacy(2, "market")],
+            ..forge
+        };
+        let text = report_with(&lane(), &marked, false);
+        assert!(text.contains("GATE: HOLD"), "{text}");
+        assert!(
+            text.contains(
+                "LANE: settled — both keys are marked at this head; the lane dispatches nothing."
+            ),
+            "{text}"
+        );
+
+        let passing = Forge {
+            comments: [("ee", "approve"), ("market", "competitive")].into_iter().enumerate().map(|(i, (key, verdict))| {
+                note(i as u64 + 1, "loom[bot]", false, &format!(
+                    "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#7 sha={HEAD} reviewer=ratification-{key} date=2026-11-28 -->"
+                ))
+            }).collect(),
+            ..marked
+        };
+        let text = report_with(&lane(), &passing, false);
+        assert!(text.contains("GATE: PASS"), "{text}");
+        assert!(!text.contains("LANE:"), "{text}");
+        assert!(text.contains("Attempts on this host"), "{text}");
+    }
+
+    fn no_verdict_attempt(
+        key: Key,
+        stamp: &str,
+    ) -> crate::role_runner::ratification_attempts::AttemptRecord {
+        crate::role_runner::ratification_attempts::AttemptRecord {
+            class: "no_verdict".into(),
+            ..attempt(key, stamp)
+        }
+    }
+
+    /// #17687: one review that ended without a verdict holds its key, and
+    /// the attempt block says so — not `CAPPED`, which is the cap of three.
+    #[test]
+    fn status_shows_a_no_verdict_hold() {
+        let ledger = Ledger {
+            attempts: vec![no_verdict_attempt(Key::Ee, "2026-11-22T10:00:00Z")],
+            ..Ledger::default()
+        };
+        let block = attempts_block(Ok(&ledger), &view("2026-11-22T13:00:00Z"));
+        assert!(
+            block.contains(
+                "\n  ee: NO VERDICT — held until 2026-11-23T10:00:00Z (a new head or \
+                 `ratification-lane request 7 --key ee` runs the key again) — 1/3 counted \
+                 withheld at this head in the last 24h"
+            ),
+            "{block}"
+        );
+        assert!(block.contains("\n    2026-11-22T10:00:00Z no_verdict"), "{block}");
+        assert!(block.contains("\n  market: 0/3 counted"), "{block}");
+        assert!(!block.contains("CAPPED"), "{block}");
+
+        // Aged out: nothing is held and nothing is shown.
+        let block = attempts_block(Ok(&ledger), &view("2026-11-23T10:00:00Z"));
+        assert!(block.contains("\n  ee: 0/3 counted"), "{block}");
+        assert!(!block.contains("NO VERDICT"), "{block}");
+    }
+
+    /// #17687: a key whose review at the head ended without a verdict is
+    /// named in its row — from the lane's notice on the thread, whichever host
+    /// posted it — and, when this host's ledger holds the key, on the lane
+    /// row and in the attempt block.
+    #[test]
+    fn the_report_names_a_no_verdict_key_from_the_thread_and_the_ledger() {
+        use crate::role_runner::ratification_lane::no_verdict_notice_body;
+        let record = PrRecord {
+            state: Some("open".into()),
+            base_ref: Some("main".into()),
+            head_sha: HEAD.to_owned(),
+            author: Default::default(),
+        };
+        let line = |key: &str, id: u64| {
+            format!(
+                "{key}: MISSING — no trusted {key} marker names this head\n  \
+                 no verdict at this head — the {key} review ended without a verdict, so no \
+                 marker was posted and the lane holds the key for 24 hours \
+                 (https://example/pull/7#issuecomment-{id})\n"
+            )
+        };
+        let report = |comments: Vec<MarkerComment>, ledger: Ledger| {
+            let forge = Forge {
+                files: Ok(vec![changed(
+                    "ratification/requests/x.md",
+                    Some("Ratified on merge."),
+                )]),
+                comments,
+                ..Forge::default()
+            };
+            report_text(
+                &record,
+                &forge.comments,
+                Some(&LocalLane {
+                    config: lane(),
+                    ledger: Ok(ledger),
+                }),
+                &forge,
+                &view("2026-11-22T13:00:00Z"),
+            )
+        };
+
+        // Another host's notice for ee, and nothing on this host's ledger.
+        let notice = note(5, "loom[bot]", false, &no_verdict_notice_body(Key::Ee, HEAD, 7));
+        let text = report(vec![notice.clone()], Ledger::default());
+        assert!(text.contains(&line("ee", 5)), "{text}");
+        assert!(
+            text.contains("market: MISSING — no trusted market marker names this head\nGATE: HOLD"),
+            "{text}"
+        );
+        assert!(!text.contains("On this host"), "{text}");
+        assert!(!text.contains("NO VERDICT"), "{text}");
+
+        // This host's ledger holds ee too: the lane row and the block say so.
+        let ledger = Ledger {
+            attempts: vec![no_verdict_attempt(Key::Ee, "2026-11-22T12:00:00Z")],
+            ..Ledger::default()
+        };
+        let text = report(vec![notice], ledger);
+        assert!(text.contains(&line("ee", 5)), "{text}");
+        assert!(
+            text.contains(
+                " On this host ee held: its review at this head ended without a verdict (below)."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("at the attempt cap"), "{text}");
+        assert!(text.contains("ee: NO VERDICT — held until 2026-11-23T12:00:00Z"), "{text}");
+
+        // A notice naming another head, or the other key, is not this row's.
+        let stale =
+            note(6, "loom[bot]", false, &no_verdict_notice_body(Key::Ee, &"f".repeat(40), 7));
+        let other = note(7, "loom[bot]", false, &no_verdict_notice_body(Key::Market, HEAD, 7));
+        let text = report(vec![stale, other], Ledger::default());
+        assert!(!text.contains(&line("ee", 6)), "{text}");
+        assert!(text.contains(&line("market", 7)), "{text}");
+        assert_eq!(text.matches("no verdict at this head").count(), 1, "{text}");
     }
 }

@@ -12,7 +12,8 @@
 //!
 //! plus the helpers only they used: `apply_sparse_cone`,
 //! `materialize_sparse_cone`, `disable_sparse_checkout`, `log_worktree_size`,
-//! the always-included safety set (`.claude .loom .githooks scripts` +
+//! the always-included safety set (`.claude .loom .githooks scripts`, then
+//! `.repo` when the worktree's commit tracks it, then
 //! `$LOOM_WORKTREE_ALWAYS_INCLUDE`), and the `printf | awk` cone-to-JSON
 //! builder that was written out twice.
 //!
@@ -70,13 +71,14 @@
 //! - `$LOOM_WORKTREE_ALWAYS_INCLUDE` is split on the characters bash's default
 //!   `IFS` splits on — space, tab, newline — and appended after the defaults.
 //! - The JSON documents' field order and spacing, byte for byte, for every
-//!   input the retired builder produced valid JSON for.
+//!   input the retired builder produced valid JSON for, other than the one
+//!   cone entry the last bullet under "Deliberate differences" adds.
 //! - The size line is `du -sh`'s first field and is omitted when `du` prints
 //!   nothing, as `awk '{print $1}'` on empty input did.
 //!
 //! # Deliberate differences
 //!
-//! The three defects above, plus two narrower ones in the same direction:
+//! The three defects above, plus three narrower ones:
 //!
 //! - `$LOOM_WORKTREE_ALWAYS_INCLUDE` is no longer glob-expanded. The retired
 //!   `EXTRA_INCLUDE=(${LOOM_WORKTREE_ALWAYS_INCLUDE})` was unquoted, so a
@@ -85,6 +87,14 @@
 //! - Messages are not passed through `echo -e`, so a backslash in a path is
 //!   printed as a backslash. Same divergence, same side, as slice 9's
 //!   `worktree_cli::upstream`.
+//! - A commit that tracks `.repo/` gets it in the cone ([`INCLUDE_IF_TRACKED`],
+//!   #17675). The retired set knew four paths, so a sparse worktree had the
+//!   `SessionStart` hooks — `.claude/` is included — without the
+//!   `.repo/install-metadata.json` they read the Repo Skills `min_version`
+//!   from, and ran the handoff with no version check. The question is asked
+//!   of the worktree's own `HEAD`, so a repository that does not track the
+//!   directory, the differential fixtures among them, gets the cone it always
+//!   got.
 //!
 //! # Exit codes
 //!
@@ -123,6 +133,15 @@ use super::wip::Out;
 /// pointed at it after creation) and `scripts/`. Top-level tracked files are
 /// always included implicitly by cone mode.
 pub const ALWAYS_INCLUDE: [&str; 4] = [".claude", ".loom", ".githooks", "scripts"];
+
+/// Included right after [`ALWAYS_INCLUDE`], but only when the worktree's
+/// commit tracks the directory (#17675, see [`tracked_at_head`]).
+/// `.repo/install-metadata.json` is where the Repo Skills `SessionStart`
+/// hooks — present in every sparse worktree, since `.claude/` is always
+/// included — read `min_version`; without the file they run the handoff with
+/// no version check. A repository that does not track the directory sees no
+/// change.
+pub const INCLUDE_IF_TRACKED: [&str; 1] = [".repo"];
 
 /// Which retired block this invocation is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +226,10 @@ pub fn run(opts: &Options) -> i32 {
 
     let cone = match &opts.mode {
         Mode::Sparse(paths) => {
-            let cone = cone_paths(paths, opts.extra_include.as_deref());
+            // Past the registration check: an unregistered directory must
+            // never have git run against it.
+            let tracked = tracked_at_head(&opts.worktree);
+            let cone = cone_paths(paths, &tracked, opts.extra_include.as_deref());
             say(&|o| o.info("Configuring sparse-checkout cone..."));
             if let Err(failure) = apply_cone(&opts.worktree, &cone) {
                 report_git_failure(opts, &failure);
@@ -274,17 +296,19 @@ pub fn run(opts: &Options) -> i32 {
 // The cone
 // ---------------------------------------------------------------------------
 
-/// The caller's paths, then [`ALWAYS_INCLUDE`], then
-/// `$LOOM_WORKTREE_ALWAYS_INCLUDE` split the way bash's default `IFS` splits
-/// an unquoted expansion (space, tab, newline; empty fields dropped).
+/// The caller's paths, then [`ALWAYS_INCLUDE`], then `tracked` — the members
+/// of [`INCLUDE_IF_TRACKED`] the worktree's commit holds, see
+/// [`tracked_at_head`] — then `$LOOM_WORKTREE_ALWAYS_INCLUDE` split the way
+/// bash's default `IFS` splits an unquoted expansion (space, tab, newline;
+/// empty fields dropped).
 ///
 /// Duplicates are kept: the retired array concatenation kept them, git's
 /// `sparse-checkout set` tolerates them, and they are visible in the JSON
 /// `cone` field, so removing them would be an observable change for no fix.
 #[must_use]
-pub fn cone_paths(user: &[OsString], extra: Option<&OsStr>) -> Vec<OsString> {
+pub fn cone_paths(user: &[OsString], tracked: &[&str], extra: Option<&OsStr>) -> Vec<OsString> {
     let mut cone: Vec<OsString> = user.to_vec();
-    cone.extend(ALWAYS_INCLUDE.iter().map(OsString::from));
+    cone.extend(ALWAYS_INCLUDE.iter().chain(tracked).map(OsString::from));
     if let Some(extra) = extra {
         let extra = extra.to_string_lossy();
         cone.extend(
@@ -401,6 +425,41 @@ fn quiet_git(wt: &Path, args: &[&str]) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// The members of [`INCLUDE_IF_TRACKED`] that the worktree's commit tracks
+/// as a directory: `git -C <wt> ls-tree -d --name-only HEAD -- <path>` names
+/// `path` when `HEAD` holds a tree there and nothing when it holds a file or
+/// nothing at all. Read from `HEAD`, never the index: on the create arm the
+/// index is still empty (`git worktree add --no-checkout`). A git that cannot
+/// answer — an unborn `HEAD`, most plausibly — leaves the list empty, which
+/// is the cone the worktree always got.
+fn tracked_at_head(wt: &Path) -> Vec<&'static str> {
+    INCLUDE_IF_TRACKED
+        .iter()
+        .copied()
+        .filter(|path| {
+            git_stdout(wt, &["ls-tree", "-d", "--name-only", "HEAD", "--", path])
+                .is_some_and(|names| !names.is_empty())
+        })
+        .collect()
+}
+
+/// Trimmed stdout of a successful `git -C <wt> <args>`, or `None` when git
+/// could not run or exited non-zero.
+fn git_stdout(wt: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Report a rejected cone — the case the retired script exited 128 on in

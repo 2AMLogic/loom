@@ -43,7 +43,8 @@ impl SweepRegistry {
                     let info = self.entries.get(sweep_id);
                     let log_path = info.map(|i| i.log_path.as_path());
                     let handle = info.and_then(|i| self.session_handle(sweep_id, &i.kind));
-                    let evidence = self.session_evidence(sweep_id, log_path, handle.as_ref());
+                    let mut evidence = self.session_evidence(sweep_id, log_path, handle.as_ref());
+                    evidence.exit_code = status.code();
                     let evidence_ref = evidence.as_ref();
                     crate::observability::lifecycle::child_exited_with_evidence(
                         &self.config.workspace_root,

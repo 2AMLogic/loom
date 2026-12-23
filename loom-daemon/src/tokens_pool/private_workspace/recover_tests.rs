@@ -84,6 +84,13 @@ struct Engine {
     /// answer (`sealed_trust` true); `false` simulates a session image that
     /// predates sealed support.
     sealed_trust: BTreeMap<String, bool>,
+    /// Containers whose image answers standing authorizations from the clone
+    /// (#17695).
+    stale_standing_auth: std::collections::BTreeSet<String>,
+    /// Per-container `private-workspace prepare` refusals (#17684), by name:
+    /// the `error` text the in-container worker answers with. A container
+    /// absent here prepares.
+    prepare_refusals: BTreeMap<String, String>,
     calls: Vec<Vec<String>>,
     created: u32,
 }
@@ -305,13 +312,18 @@ impl Engine {
                 // #15397: addressed by immutable id like the control probe,
                 // and the default answer is a current image.
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
-                let supported = self
-                    .find_name(target)
-                    .map(|name| self.sealed_trust.get(&name).copied().unwrap_or(true))
-                    .unwrap_or(true);
-                Ok(json!({"sealed_trust": supported}).to_string())
+                let name = self.find_name(target).unwrap_or_default();
+                let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
+                let mut report = json!({"sealed_trust": supported});
+                if !self.stale_standing_auth.contains(&name) {
+                    report["dispatched_standing_auth"] = json!(true);
+                }
+                Ok(report.to_string())
             }
             ["exec", rest @ ..] if rest.contains(&"prepare") => {
+                if let Some(error) = rest.iter().find_map(|arg| self.prepare_refusals.get(*arg)) {
+                    return Ok(json!({"protocol": PROTOCOL, "error": error}).to_string());
+                }
                 Ok(json!({"protocol": PROTOCOL, "revision": "a".repeat(40)}).to_string())
             }
             ["exec", rest @ ..] if rest.contains(&"rebind") => self
@@ -355,6 +367,19 @@ impl Engine {
             }
             other => bail!("fake Docker: unexpected call {other:?}"),
         }
+    }
+
+    /// A live worker in `container`'s process list: the seat is busy.
+    fn busy(&mut self, container: &str) {
+        if let Some(processes) = self.processes.get_mut(container) {
+            processes.push("codex exec".into());
+        }
+    }
+
+    /// `container`'s process list back to the idle baseline.
+    fn idle(&mut self, container: &str) {
+        self.processes
+            .insert(container.to_owned(), idle_processes());
     }
 
     /// Calls that change engine state, rendered as `<verb> <object>`.
@@ -3226,6 +3251,7 @@ fn idle_refusal_uses_the_draw_snapshot_when_inventory_changes() {
             "curator",
             dispatch::ForgeNeed::Writer,
             None,
+            false,
         );
         assert_eq!(std::fs::read(file).unwrap(), changed, "snapshot must have run");
         let error = result.err().expect("the matching account is not healthy");
@@ -3451,6 +3477,7 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
             "curator",
             dispatch::ForgeNeed::Writer,
             None,
+            false,
         )
         .unwrap()
         .unwrap()
@@ -4419,6 +4446,338 @@ fn an_idle_seat_that_cannot_prove_containment_is_never_counted_as_busy() {
 }
 
 // ---------------------------------------------------------------------------
+// #17684: a repository no seat can read ends the walk after a few seats, and
+// every other refusal still lets it reach the last eligible one.
+// ---------------------------------------------------------------------------
+
+/// The text session images already in service answer a failed fetch with.
+const FETCH_FAILED: &str =
+    "workspace Git fetch failed (exit status: 128); work is retained for recovery";
+
+const WALK_SEATS: [&str; 5] = ["alice", "bob", "carol", "dave", "erin"];
+
+/// [`builder_draw_env`] widened to the first `count` of [`WALK_SEATS`], all
+/// idle, running and hook-trusted. Returns each seat's state directory.
+fn walk_env(env: &Env, count: usize) -> BTreeMap<&'static str, PathBuf> {
+    let bob = builder_draw_env(env, true);
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut dirs = BTreeMap::from([("alice", env.dir.clone()), ("bob", bob.dir)]);
+    for (name, digit) in WALK_SEATS.iter().zip(["a", "b", "c", "d", "e"]).skip(2) {
+        if dirs.len() < count {
+            dirs.insert(name, seed_seat(env, name, &digit.repeat(64), true).dir);
+        }
+    }
+    dirs
+}
+
+/// The seats whose clone the engine was asked to prepare, in call order.
+fn prepared_seats(env: &Env) -> Vec<&'static str> {
+    env.engine()
+        .calls
+        .iter()
+        .filter(|call| call[0] == "exec" && call.iter().any(|arg| arg == "prepare"))
+        .map(|call| {
+            WALK_SEATS
+                .into_iter()
+                .find(|name| call.contains(&container_name(name)))
+                .expect("a prepare exec names its container")
+        })
+        .collect()
+}
+
+/// One contained walk in which each seat of `refusals` refuses preparation
+/// with its text. Returns the walk's result and the seats it prepared. The
+/// selector's rotation is reset first, so every walk offers one same order.
+fn contained_walk(
+    env: &Env,
+    refusals: &[(&str, &str)],
+) -> (Result<Option<dispatch::Selection>>, Vec<&'static str>) {
+    let rotation = env.workspace.path().join(".loom/account-health.json");
+    if rotation.exists() {
+        std::fs::remove_file(rotation).unwrap();
+    }
+    env.with(|e| {
+        e.calls.clear();
+        e.prepare_refusals = refusals
+            .iter()
+            .map(|(name, text)| (container_name(name), (*text).to_owned()))
+            .collect();
+    });
+    let result = dispatch::Selection::prepare_contained(
+        env.workspace.path(),
+        None,
+        JobKind::Role,
+        None,
+        "walk",
+        "builder",
+        dispatch::ForgeNeed::of_role("builder"),
+        false,
+    );
+    (result, prepared_seats(env))
+}
+
+fn walk_runtime_env() -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "LOOM_SPAWN_NO_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+    ])
+}
+
+#[test]
+#[serial]
+fn a_draw_stops_after_three_seats_when_none_can_read_the_repository() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    walk_env(&env, 5);
+    let (_tokens_dir, _tokens) = token_pool();
+    env.with(|e| {
+        e.prepare_refusals = WALK_SEATS
+            .iter()
+            .map(|name| (container_name(name), FETCH_FAILED.to_owned()))
+            .collect();
+    });
+
+    let mut draw = builder_draw(env.workspace.path());
+    let mut drawn = None;
+    let logs = crate::test_log_capture::capture_logs(|| drawn = Some(draw("walk".into())));
+    let (runtime, record, selection, seat_unavailable) = drawn.unwrap();
+    let tried = prepared_seats(&env);
+    assert_eq!(tried.len(), 3, "the walk asked {tried:?}");
+    assert_eq!(runtime, "claude", "the draw falls through to the next runtime");
+    assert!(selection.is_none());
+    assert!(!seat_unavailable, "an unreadable repository is not a busy pool");
+    let passed = record
+        .passed_over
+        .iter()
+        .find(|reason| reason.contains("no eligible seat could be prepared"))
+        .expect("the codex refusal names the walk");
+    assert!(
+        passed.contains(
+            "no eligible seat could be prepared (stopped: 3 seats could not read the \
+             repository, others untried): "
+        ),
+        "{passed}"
+    );
+
+    // One INFO line per failed preparation, with the reason in full.
+    for name in WALK_SEATS {
+        let lines: Vec<_> = logs
+            .iter()
+            .filter(|(_, line)| line.starts_with(&format!("Codex seat {name}: ")))
+            .collect();
+        if !tried.contains(&name) {
+            assert!(lines.is_empty(), "{name} was never tried: {lines:?}");
+            continue;
+        }
+        let [(level, line)] = lines.as_slice() else {
+            panic!("expected one line for {name}: {lines:?}");
+        };
+        assert_eq!(*level, log::Level::Info);
+        let detail = line
+            .strip_prefix(&format!(
+                "Codex seat {name}: preparing https://forge.example/a/b failed after "
+            ))
+            .unwrap_or_else(|| panic!("{line}"));
+        let (seconds, reason) = detail.split_once("s: ").unwrap();
+        assert!(seconds.parse::<f64>().is_ok(), "{line}");
+        assert_eq!(reason, format!("private workspace preparation refused: {FETCH_FAILED}"));
+    }
+}
+
+/// Clone failures and relay refusals are the same repository read as a fetch,
+/// and seats of one pool can fail it in different ways.
+#[test]
+#[serial]
+fn every_failed_repository_read_bounds_the_walk_and_names_only_tried_seats() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    walk_env(&env, 5);
+    let (_tokens_dir, _tokens) = token_pool();
+    let clone = "workspace Git clone failed (exit status: 128); work is retained for recovery";
+    let relay = "relay relay.example refused the Git read (HTTP 403 Forbidden): not listed";
+    for texts in [
+        [clone; 5],
+        [relay; 5],
+        [FETCH_FAILED, clone, relay, clone, FETCH_FAILED],
+    ] {
+        let refusals: Vec<_> = WALK_SEATS.into_iter().zip(texts).collect();
+        let (result, tried) = contained_walk(&env, &refusals);
+        let error = result.err().expect("no seat can read the repository");
+        assert_eq!(tried.len(), 3, "{texts:?}: the walk asked {tried:?}");
+        let walk = error.downcast_ref::<dispatch::NoEligibleSeat>().unwrap();
+        assert!(!walk.all_busy);
+        let text = error.to_string();
+        assert!(text.starts_with("no eligible seat could be prepared (stopped: "), "{text}");
+        assert!(!text.contains("eligible seats idle"), "no pool size is claimed: {text}");
+        for name in WALK_SEATS {
+            assert_eq!(text.contains(&format!("{name} failed: ")), tried.contains(&name), "{text}");
+        }
+    }
+}
+
+/// The order [`contained_walk`] offers `seats` in, learnt from a walk they all
+/// refuse for a reason of their own.
+fn walk_order(env: &Env, seats: &[&'static str]) -> Vec<&'static str> {
+    let refusals: Vec<_> = seats.iter().map(|name| (*name, "seat_dirty")).collect();
+    let (result, order) = contained_walk(env, &refusals);
+    assert!(result.is_err());
+    assert_eq!(order.len(), seats.len(), "a local failure never ends the walk: {order:?}");
+    order
+}
+
+/// Two seats that cannot read the repository prove nothing about the third,
+/// and a pool the walk did exhaust is still reported as exhausted.
+#[test]
+#[serial]
+fn one_or_two_failed_repository_reads_do_not_end_the_walk() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 3);
+    let (_tokens_dir, _tokens) = token_pool();
+    let order = walk_order(&env, &WALK_SEATS[..3]);
+
+    for failing in [1, 2] {
+        let refusals: Vec<_> = order[..failing]
+            .iter()
+            .map(|name| (*name, FETCH_FAILED))
+            .collect();
+        let (result, tried) = contained_walk(&env, &refusals);
+        let selection = result.unwrap().expect("the next seat is selected");
+        assert_eq!(selection.name, order[failing]);
+        assert_eq!(tried, order[..=failing]);
+        drop(selection);
+        drop(super::tests::reacquire(&dirs[order[failing]]));
+    }
+
+    let refusals: Vec<_> = order.iter().map(|name| (*name, FETCH_FAILED)).collect();
+    let (result, tried) = contained_walk(&env, &refusals);
+    assert_eq!(tried, order);
+    let text = result.err().unwrap().to_string();
+    assert!(
+        text.starts_with("no eligible seat could be prepared (3 of 3 eligible seats idle): "),
+        "{text}"
+    );
+}
+
+#[test]
+#[serial]
+fn seat_local_failures_and_busy_seats_never_end_the_walk_early() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = walk_runtime_env();
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let dirs = walk_env(&env, 5);
+    let (_tokens_dir, _tokens) = token_pool();
+    let order = walk_order(&env, &WALK_SEATS);
+    let (last, others) = order.split_last().unwrap();
+    // The healthy seat is the last one offered, behind four that are not.
+    let reaches_last = |refusals: &[(&str, &str)], prepared: &[&str], case: &str| {
+        let (result, tried) = contained_walk(&env, refusals);
+        let selection = result.unwrap().expect("the healthy seat is selected");
+        assert_eq!(selection.name, *last, "{case}");
+        assert_eq!(tried, prepared, "{case}");
+        drop(selection);
+        drop(super::tests::reacquire(&dirs[last]));
+    };
+
+    for text in [
+        "seat_dirty: the private clone has uncommitted work",
+        "No space left on device (os error 28)",
+    ] {
+        let refusals: Vec<_> = others.iter().map(|name| (*name, text)).collect();
+        reaches_last(&refusals, &order, text);
+    }
+
+    // Two seats that cannot read the repository, among two dirty ones.
+    let mixed: Vec<_> = others
+        .iter()
+        .copied()
+        .zip([FETCH_FAILED, "seat_dirty", FETCH_FAILED, "seat_dirty"])
+        .collect();
+    reaches_last(&mixed, &order, "mixed");
+
+    // A busy seat is passed over before its clone is prepared.
+    let held: Vec<_> = others
+        .iter()
+        .map(|name| lease::Lease::acquire(&dirs[name]).unwrap())
+        .collect();
+    reaches_last(&[], &[*last], "busy");
+    drop(held);
+
+    // A job a dead launch left behind, with its worker still in the container.
+    for name in others {
+        let id = env.engine().containers[&container_name(name)]["Id"].clone();
+        let lease = super::tests::reacquire(&dirs[name]);
+        lease.begin(&stale_job(id.as_str().unwrap())).unwrap();
+        env.with(|e| e.busy(&container_name(name)));
+    }
+    reaches_last(&[], &[*last], "stale lease");
+    for name in others {
+        env.with(|e| e.idle(&container_name(name)));
+    }
+
+    // Containment that cannot be proven fails after the clone was prepared.
+    let controls = tempfile::tempdir().unwrap();
+    let sealed = super::containment_tests::profile(controls.path(), Some(&[]), &[]);
+    for name in others {
+        let profile = env.engine().profiles.get(&container_name(name)).cloned();
+        let profile = profile.unwrap_or_else(|| env.config.profile.clone());
+        for file in bundle::PROFILE_CONTROLS {
+            std::fs::copy(sealed.join(file), profile.join(file)).unwrap();
+        }
+        env.with(|e| {
+            e.sealed_trust.insert(container_name(name), false);
+        });
+    }
+    reaches_last(&[], &order, "unprovable containment");
+}
+
+/// The walk reads the failure from text, because the worker that wrote it can
+/// be an older image. This ties the current worker's wording to that reading.
+#[test]
+fn the_workers_own_repository_read_failures_are_recognised() {
+    let refused = |error: &str| {
+        dispatch::repository_read_failed(&format!("private workspace preparation refused: {error}"))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing").display().to_string();
+    crate::test_git_helpers::run(dir.path(), &["init", "-q"]);
+    crate::test_git_helpers::run(dir.path(), &["remote", "add", "origin", &missing]);
+    let fetch = repository::git(dir.path(), &["fetch", "--prune", "origin"]).unwrap_err();
+    assert!(refused(&fetch.to_string()), "{fetch}");
+    let clone = repository::git(dir.path(), &["clone", "--", &missing, "copy"]).unwrap_err();
+    assert!(refused(&clone.to_string()), "{clone}");
+    assert!(refused(&format!(
+        "borrower: its objects could not be staged from origin ({clone}); recreate the seat"
+    )));
+    assert!(refused("relay relay.example is unreachable: error sending request"));
+    assert!(refused(
+        "relay relay.example answered HTTP 502 where the Git read endpoint was expected"
+    ));
+
+    let status = repository::git(dir.path(), &["rev-parse", "nothing"]).unwrap_err();
+    assert!(!refused(&status.to_string()), "{status}");
+    assert!(!refused("seat_dirty"));
+    assert!(!refused("relay Git reads need both variables; update the session image"));
+    // Only a preparation the worker refused counts, whatever else it quotes.
+    assert!(!dispatch::repository_read_failed(FETCH_FAILED));
+}
+
+// ---------------------------------------------------------------------------
 // #15397: a sealed seat on a session image that predates sealed support is
 // skipped in the bounded walk — the host refuses it before launching, and a
 // recorded seat is selected instead.
@@ -4597,6 +4956,80 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
     drop(super::tests::reacquire(&env.dir));
 }
 
+/// #17695: a seat whose image answers `champion.standingAuthorizations` from
+/// the clone's committed config takes no Champion job, before any work in it,
+/// while every other role still runs there.
+#[test]
+#[serial]
+fn champion_passes_over_a_seat_that_cannot_read_the_dispatched_authorizations() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    judge_draw_env(&env);
+    // Both guarded roles need recorded hook trust to be offered the seat.
+    let controls = tempfile::tempdir().unwrap();
+    let trusted = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(trusted.join(file), env.config.profile.join(file)).unwrap();
+    }
+    env.with(|e| {
+        e.stale_standing_auth.insert(env.config.container.clone());
+    });
+    let (_tokens_dir, _tokens) = token_pool();
+    let root = env.workspace.path();
+    let reserve = |role: &str| {
+        dispatch::Selection::prepare_idle(
+            root,
+            None,
+            JobKind::Role,
+            None,
+            "champion-17695",
+            role,
+            dispatch::ForgeNeed::of_role(role),
+            None,
+            false,
+        )
+    };
+    let prepared = |env: &Env| {
+        env.engine()
+            .calls
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "prepare"))
+    };
+
+    let Err(error) = reserve("champion") else {
+        panic!("Champion must not start on an image that reads the committed set");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("alice failed: seat image too old for Champion"),
+        "{error}"
+    );
+    assert!(!prepared(&env), "refused before the clone was touched");
+
+    let judge = reserve("judge").unwrap().unwrap();
+    assert_eq!(judge.name, "alice", "the image still serves other roles");
+    drop(judge);
+    drop(super::tests::reacquire(&env.dir));
+
+    let bob = seed_seat(&env, "bob", OTHER_ID, true);
+    let champion = reserve("champion").unwrap().unwrap();
+    assert_eq!(champion.name, "bob");
+    drop(champion);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(super::tests::reacquire(&env.dir));
+}
+
 /// When every seat a guarded Idle role could use fails its own preparation —
 /// the incident's all-`sealed`-on-stale-images fleet — the walk reports each
 /// refusal by name instead of masking them as "no idle seat", the draw falls
@@ -4633,6 +5066,7 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
         "judge",
         dispatch::ForgeNeed::of_role("judge"),
         None,
+        false,
     ) {
         Ok(_) => panic!("a walk with only stale-image seats must refuse"),
         Err(error) => error,
@@ -5571,6 +6005,89 @@ fn a_recreated_session_needs_its_bound_mirrors_back() {
     assert!(created_runs(&env).is_empty());
 }
 
+/// #17459: a seat whose container carries no mirror bind prepares a clone
+/// that already borrows through the normal leased path. The `prepare` exec
+/// hands no `--mirror-objects` down, the worker's own `prepare` entry makes
+/// the clone self-owned while the account lease is held, and the host gets
+/// origin's base back.
+#[test]
+#[serial]
+fn a_seat_without_a_bind_prepares_its_borrowing_clone_self_owned_under_the_lease() {
+    use super::unbound_mirror_tests::Layout;
+    let env = setup();
+    env.seed_container(CONTAINER_ID, true);
+    let (seat, work) = super::unbound_mirror_tests::BorrowingSeat::new_for(
+        &env.config.repository,
+        &env.config.account,
+        Layout::Primary,
+        false,
+    );
+    let base = seat.advance_origin("second");
+    let engine = env.engine.clone();
+    let volume = seat.volume.clone();
+    let relay = seat.relay();
+    let temp = seat.temp().to_path_buf();
+    let lease_dir = env.dir.clone();
+    let lease_held = Rc::new(std::cell::Cell::new(true));
+    let preparations = Rc::new(std::cell::Cell::new(0));
+    let held = lease_held.clone();
+    let count = preparations.clone();
+    let repository = env.config.repository.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if !args.contains(&"prepare") {
+            return engine.borrow_mut().handle(args);
+        }
+        // What a seat created without the bind is asked, nothing more.
+        assert!(!args.contains(&"--mirror-objects"), "{args:?}");
+        let value = |flag: &str| {
+            args.iter()
+                .position(|arg| *arg == flag)
+                .and_then(|at| args.get(at + 1))
+                .expect("the worker's flag")
+                .to_string()
+        };
+        let worker_args = repository::PrepareArgs {
+            account: value("--account"),
+            repository: value("--repository"),
+            base: value("--base"),
+            container_id: value("--container-id"),
+            branch: None,
+            slug: None,
+            mirror_objects: None,
+        };
+        assert_eq!(worker_args.repository, repository);
+        assert_eq!(worker_args.account, "alice");
+        // The worker runs inside the leased section `run_job` holds.
+        held.set(lease::Lease::acquire(&lease_dir).is_err());
+        let outcome = repository::prepare_with_relay(
+            &volume,
+            &worker_args,
+            &|_, _, _, _| false,
+            &temp,
+            Some(&relay),
+        );
+        count.set(count.get() + 1);
+        Ok(repository::prepare_response(outcome).to_string())
+    }));
+
+    // `run_job`'s own order: the exclusive account lease, then the prepare
+    // exec of a seat with no recorded bind.
+    let lease = lease::Lease::acquire(&env.dir).unwrap();
+    let auth = forge_auth::ExecAuth::resolve(env.workspace.path(), &env.config.repository);
+    let revision =
+        docker::prepare_with(&env.config, &env.config.primary(), CONTAINER_ID, None, &auth, None)
+            .unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    drop(super::tests::reacquire(&env.dir));
+    assert_eq!(revision, base, "origin's current base came back");
+    assert_eq!(preparations.get(), 1);
+    assert!(lease_held.get(), "the recovery ran while the account lease was held");
+    seat.drop_host_mirror();
+    seat.assert_on_base(&base);
+    seat.assert_self_owned(&work);
+}
+
 // ---------------------------------------------------------------------------
 // #16550: converging several bindings of one account in a single leased batch.
 // ---------------------------------------------------------------------------
@@ -6029,4 +6546,796 @@ fn a_replaced_workspace_is_reclassified_under_the_lease_before_registering() {
     assert!(matches!(results[2], Some(Ok(Converged::Registered))));
     assert_eq!(registered(&env), BATCH_REPOS);
     assert_eq!(recorded(&env).repositories[0].base, "develop");
+}
+
+/// #17485: a seat the walk could not reach names the step that failed it.
+/// Two causes that both read `error` on the completion line — a container
+/// that fails containment validation, and one whose inspect state carries no
+/// id though everything else about it is sound — reach the host as two
+/// classes, and only the class reaches the seat's span: the reason beside it
+/// is the container's own settings and stays in the host log.
+#[test]
+#[serial]
+fn a_seat_the_walk_could_not_reach_names_the_step_that_failed_it() {
+    use super::seat_reclaim::{SeatFailure, SeatReclaimReport, SeatSkip};
+    use crate::observability::ops::reaper;
+    use crate::telemetry::trace::{SpanStatus, STATUS_MESSAGE};
+
+    // Invalid containment: the running seat's labels name another account.
+    let containment = {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container(CONTAINER_ID, true);
+        env.with(|engine| {
+            engine.containers.get_mut(&env.config.container).unwrap()["Config"]["Labels"]
+                ["loom.account"] = json!("mallory");
+        });
+        let mut seats = lifecycle::seat_reclaim_walk(
+            env.workspace.path(),
+            &super::seat_reclaim::VerbWindows {
+                max_age_secs: 3600,
+                clone_max_age_secs: 604_800,
+                clone_remove_after_secs: 2_592_000,
+                grace_secs: 60,
+            },
+            None,
+        );
+        assert_eq!(seats.len(), 1, "alice's seat alone");
+        assert_eq!(seats[0].account, "alice");
+        assert_eq!(seats[0].image.as_deref(), Some(IMAGE), "the image was read before the failure");
+        assert!(matches!(
+            seats[0].result,
+            Err(SeatSkip::Other {
+                class: SeatFailure::Containment,
+                ..
+            })
+        ));
+        assert!(
+            seats[0]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("identity differs"),
+            "{:?}",
+            seats[0].result
+        );
+        seats.remove(0)
+    };
+
+    // Missing container identity: running, idle, valid in every other
+    // respect — and its inspect state carries no `Id`.
+    let identity = {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container(CONTAINER_ID, true);
+        env.with(|engine| {
+            engine
+                .containers
+                .get_mut(&env.config.container)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("Id");
+        });
+        let mut seats = lifecycle::seat_reclaim_walk(
+            env.workspace.path(),
+            &super::seat_reclaim::VerbWindows {
+                max_age_secs: 3600,
+                clone_max_age_secs: 604_800,
+                clone_remove_after_secs: 2_592_000,
+                grace_secs: 60,
+            },
+            None,
+        );
+        assert_eq!(seats.len(), 1);
+        assert!(matches!(
+            seats[0].result,
+            Err(SeatSkip::Other {
+                class: SeatFailure::ContainerIdentity,
+                ..
+            })
+        ));
+        seats.remove(0)
+    };
+
+    // Both in one walk that reached no seat: every span keeps the alert
+    // shape, and each says which step failed — and nothing more.
+    let report = SeatReclaimReport {
+        skipped: None,
+        seats: vec![containment.clone(), identity.clone()],
+    };
+    let ((), captured) = crate::observability::ops::capture::capture(|| {
+        reaper::publish_seat_reclaim(
+            report
+                .seats
+                .iter()
+                .map(|seat| seat.span_attempt(report.walk_unreachable())),
+        );
+    });
+    assert_eq!(captured.spans.len(), 2);
+    let message = "seat reclaim reached no seat: 2 of 2 seat(s) skipped, at least one for a \
+                   reason an operator must act on";
+    for (span, error) in [
+        (&captured.spans[0], "containment"),
+        (&captured.spans[1], "container-identity"),
+    ] {
+        assert_eq!(span.name.as_str(), "loom.seat_reclaim");
+        assert_eq!(span.status, SpanStatus::Error, "the walk-level alert stands");
+        assert_eq!(span.attributes[STATUS_MESSAGE], message);
+        assert_eq!(span.attributes["loom.seat_reclaim.outcome"], "error");
+        assert_eq!(span.attributes["loom.seat_reclaim.error"], error);
+        assert_eq!(span.clone().bounded().attributes["loom.seat_reclaim.error"], error);
+        for private in ["identity differs", "container id unavailable"] {
+            assert!(
+                span.attributes
+                    .values()
+                    .all(|value| !value.contains(private)),
+                "{private} must stay in the host log: {span:?}"
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------------
+// The admission maintenance turn (#17486)
+// ------------------------------------------------------------------------
+
+/// Every `seat-reclaim` exec the fake engine took: its argv and its timeout.
+type ReclaimCalls = Rc<RefCell<Vec<(Vec<String>, std::time::Duration)>>>;
+
+/// How a `private-workspace seat-reclaim` exec answers the fake engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reclaim {
+    /// The verb ran and freed nothing.
+    Answer,
+    /// The verb stopped at the budget it was given, and says so.
+    Spent,
+    /// The session image refuses the invocation.
+    Reject,
+    /// The exec reaches its deadline before the verb answers.
+    Timeout,
+}
+
+/// The verb's protocol envelope, `budget_exhausted` as the verb reports it.
+fn reclaim_report(spent: bool) -> String {
+    json!({
+        "protocol": PROTOCOL,
+        "outcome": {
+            "worktrees_scanned": 0,
+            "worktrees_removed": 0,
+            "worktrees_failed": 0,
+            "preserved": [],
+            "bytes": 0,
+            "scratch_removed": 0,
+            "scratch_scanned": 0,
+            "scratch_bytes": 0,
+            "budget_exhausted": spent,
+        },
+    })
+    .to_string()
+}
+
+/// The engine with every `seat-reclaim` exec answered per `behavior`,
+/// recording each such exec's argv and timeout beside the engine's own calls.
+fn reclaim_engine(env: &Env, behavior: Reclaim) -> (docker::fake::Guard, ReclaimCalls) {
+    let engine = env.engine.clone();
+    let seen: ReclaimCalls = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    let guard = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.first() == Some(&"exec") && args.contains(&"seat-reclaim") {
+            engine
+                .borrow_mut()
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            record
+                .borrow_mut()
+                .push((args.iter().map(ToString::to_string).collect(), timeout));
+            return match behavior {
+                Reclaim::Answer => Ok((true, reclaim_report(false))),
+                Reclaim::Spent => Ok((true, reclaim_report(true))),
+                Reclaim::Reject => Ok((false, String::new())),
+                Reclaim::Timeout => Err(docker_cli::DockerTimedOut {
+                    subcommand: "exec".into(),
+                    secs: timeout.as_secs(),
+                }
+                .into()),
+            };
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    (guard, seen)
+}
+
+/// Every exec the engine took, in order, as one line of argv each.
+fn exec_calls(env: &Env) -> Vec<String> {
+    env.engine()
+        .calls
+        .iter()
+        .filter(|call| call.first().is_some_and(|first| first == "exec"))
+        .map(|call| call.join(" "))
+        .collect()
+}
+
+/// The `loom.seat_reclaim` spans a capture recorded, and nothing else.
+fn seat_spans(spans: &[crate::telemetry::trace::SpanRecord]) -> Vec<String> {
+    spans
+        .iter()
+        .filter(|span| span.name.as_str() == "loom.seat_reclaim")
+        .map(|span| {
+            format!(
+                "{} {}",
+                span.attributes["loom.seat_reclaim.trigger"],
+                span.attributes["loom.seat_reclaim.outcome"]
+            )
+        })
+        .collect()
+}
+
+/// One job admission as the daemon takes it, against `env`'s seat.
+fn prepare(root: &Path, config: &Config) -> Result<Option<dispatch::Selection>> {
+    dispatch::Selection::prepare_named(
+        root,
+        config,
+        JobKind::Role,
+        None,
+        "test-maintenance",
+        dispatch::ForgeNeed::Any,
+    )
+}
+
+/// Alice's seat as a job admission finds it, in a workspace that dispatches
+/// to it, with the maintenance window (`Some` seconds) configured in the
+/// workspace's own config — never in the process environment, which other
+/// tests share. `seed` may change the seat before `body` admits a job.
+fn admission(window: Option<u64>, seed: impl FnOnce(&Env), body: impl FnOnce(&Env)) {
+    use crate::env_test_support::EnvGuard;
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _environment = EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+        "LOOM_SCRATCH_RECLAIM",
+        "LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS",
+        "LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS",
+    ]);
+    let _probe = EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let root = env.workspace.path().to_path_buf();
+    let git = crate::test_git_helpers::run;
+    git(&root, &["init", "-q"]);
+    git(&root, &["remote", "add", "origin", &env.config.repository]);
+    install_codex_dispatch_manifest(&root);
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    if let Some(secs) = window {
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        std::fs::write(
+            root.join(".loom/config.json"),
+            json!({"autonomous": {"worktreeReaper": {"scratchReclaim": {
+                "maintenanceWindowSecs": secs,
+                "maintenanceMinIntervalSecs": 3600,
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    seed(&env);
+    body(&env);
+}
+
+/// AC (#17486): with the setting absent a job admission takes no turn — no
+/// exec, no record — and is admitted exactly as before.
+#[test]
+#[serial]
+fn without_the_window_an_admission_takes_no_turn() {
+    use super::seat_reclaim::MAINTENANCE_RECORD;
+
+    admission(
+        None,
+        |_| {},
+        |env| {
+            let (prepared, captured) = crate::observability::ops::capture::capture(|| {
+                prepare(env.workspace.path(), &env.config)
+            });
+            let selection = prepared.unwrap().expect("the seat is prepared");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            assert!(
+                !exec_calls(env)
+                    .iter()
+                    .any(|call| call.contains("seat-reclaim")),
+                "{:?}",
+                exec_calls(env)
+            );
+            assert!(!env.dir.join(MAINTENANCE_RECORD).exists(), "no record");
+            assert!(seat_spans(&captured.spans).is_empty(), "no span: the feature is off");
+        },
+    );
+}
+
+/// AC (#17486): a due idle seat gets one bounded turn before the job — the
+/// turn's exec precedes the job's preparation, is bounded by the window, and
+/// tells the verb its share of it — exports an admission's span, and paces
+/// the seat, so the next job inside the interval is admitted without a turn.
+#[test]
+#[serial]
+fn a_due_seat_gets_one_turn_before_the_job_and_none_until_its_interval_passes() {
+    use super::seat_reclaim::{BUDGET_ENV, MAINTENANCE_RECORD};
+    use crate::observability::ops::capture;
+
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let window = std::time::Duration::from_secs(30);
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+
+            let admitting = std::time::Instant::now();
+            let (prepared, captured) = capture::capture(|| prepare(root, &env.config));
+            let admitted_in = admitting.elapsed();
+            let selection = prepared.unwrap().expect("admitted after its turn");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            {
+                let seen = seen.borrow();
+                assert_eq!(seen.len(), 1, "exactly one turn");
+                let (argv, timeout) = &seen[0];
+                // The lookup before the exec is charged to the window, so
+                // the exec gets what remains of it — never more, and never
+                // less than the window less all this admission took. That
+                // is measured rather than assumed: how long the lookup takes
+                // is the runner's business, not this test's (#17640).
+                assert!(
+                    *timeout <= window && *timeout + admitted_in >= window,
+                    "the exec is bounded by the window: {timeout:?}, admitted in {admitted_in:?}"
+                );
+                let budget = argv
+                    .windows(2)
+                    .find(|pair| pair[0] == "--env" && pair[1].starts_with(BUDGET_ENV))
+                    .map(|pair| pair[1].split('=').nth(1).unwrap().parse::<u128>().unwrap())
+                    .expect("the verb is told the share of the window it may work for");
+                // The verb reserves two seconds but keeps at least half of
+                // the time actually left when the exec starts.
+                let remaining_ms = timeout.as_millis();
+                assert_eq!(
+                    budget,
+                    remaining_ms.saturating_sub(2_000).max(remaining_ms / 2),
+                    "verb budget for an exec with {timeout:?} remaining"
+                );
+                assert!(
+                    budget <= 28_000,
+                    "never more than the window less the 2 s reserve: {budget}"
+                );
+                assert!(
+                    !argv.iter().any(|arg| arg == "--version"),
+                    "no compatibility probe: {argv:?}"
+                );
+            }
+            let calls = exec_calls(env);
+            let turn = calls
+                .iter()
+                .position(|call| call.contains("seat-reclaim"))
+                .expect("a turn ran");
+            let job = calls
+                .iter()
+                .position(|call| call.contains("prepare"))
+                .expect("the job prepared");
+            assert!(turn < job, "the turn precedes the job's preparation: {calls:?}");
+            assert!(env.dir.join(MAINTENANCE_RECORD).is_file(), "the turn is recorded");
+            assert_eq!(seat_spans(&captured.spans), ["admission reclaimed".to_owned()]);
+
+            // Back-to-back: the seat is on its interval, so the next job is not
+            // delayed a second time, and the skipped turn is on the record.
+            let (prepared, captured) = capture::capture(|| prepare(root, &env.config));
+            let selection = prepared.unwrap().expect("admitted without a turn");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            assert_eq!(seen.borrow().len(), 1, "no second turn inside the interval");
+            assert_eq!(seat_spans(&captured.spans), ["admission skip(recent)".to_owned()]);
+        },
+    );
+}
+
+/// AC (#17486): a job in flight is never preempted. A seat with a live
+/// worker is refused as busy before any turn — the periodic pass's
+/// `skip(busy)`, unchanged — and takes its turn only once it is idle and the
+/// queued job can follow it.
+#[test]
+#[serial]
+fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_the_turn() {
+    let name = container_name("alice");
+    let busy = name.clone();
+    admission(
+        Some(30),
+        move |env| env.with(|engine| engine.busy(&busy)),
+        |env| {
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let error = prepare(env.workspace.path(), &env.config)
+                .err()
+                .expect("a seat with a job in flight refuses the admission");
+            assert!(error.is::<AccountBusy>(), "{error:#}");
+            assert!(seen.borrow().is_empty(), "no turn was attempted against a busy seat");
+            assert!(
+                exec_calls(env).iter().all(|call| !call.contains("prepare")),
+                "the live job's seat is not prepared under it"
+            );
+
+            // The job finishes; the queued admission takes the turn, then the job.
+            env.with(|engine| engine.idle(&name));
+            let selection = prepare(env.workspace.path(), &env.config)
+                .unwrap()
+                .expect("admitted after the turn");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            assert_eq!(seen.borrow().len(), 1);
+            let calls = exec_calls(env);
+            let turn = calls
+                .iter()
+                .position(|call| call.contains("seat-reclaim"))
+                .unwrap();
+            let job = calls
+                .iter()
+                .position(|call| call.contains("prepare"))
+                .unwrap();
+            assert!(turn < job, "{calls:?}");
+        },
+    );
+}
+
+/// AC (#17486): a turn that outlasts its window is abandoned and the job is
+/// admitted — one exec, bounded by the window, no probe, no retry — with
+/// `abandoned` on its span. The verb reports the same token when it stops at
+/// the share of the window it was given.
+#[test]
+#[serial]
+fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
+    use crate::observability::ops::capture;
+
+    for (behavior, token) in [
+        (Reclaim::Timeout, "abandoned"),
+        (Reclaim::Spent, "abandoned"),
+    ] {
+        admission(
+            Some(30),
+            |_| {},
+            |env| {
+                let (guard, seen) = reclaim_engine(env, behavior);
+                let (prepared, captured) =
+                    capture::capture(|| prepare(env.workspace.path(), &env.config));
+                let selection = prepared
+                    .unwrap()
+                    .expect("the job is admitted after an abandoned turn");
+                assert!(selection.lease().is_some());
+                drop(selection);
+                drop(guard);
+                assert_eq!(seen.borrow().len(), 1, "one exec, never a retry");
+                assert!(
+                    seen.borrow()[0].1 <= std::time::Duration::from_secs(30),
+                    "bounded by the window"
+                );
+                assert!(
+                    !exec_calls(env)
+                        .iter()
+                        .any(|call| call.contains("--version")),
+                    "no compatibility probe"
+                );
+                assert_eq!(
+                    seat_spans(&captured.spans),
+                    [format!("admission {token}")],
+                    "{behavior:?}"
+                );
+            },
+        );
+    }
+}
+
+/// AC (#17486): the window never admits a job beside a reclaim still at
+/// work. A verb that outlasted the killed exec client keeps the seat busy,
+/// and the admission is refused exactly like any seat with a live worker.
+#[test]
+#[serial]
+fn a_verb_that_outlived_its_window_keeps_the_seat_busy_until_it_exits() {
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            let engine = env.engine.clone();
+            let container = env.config.container.clone();
+            let _guard = docker::fake::install_timed(Box::new(move |args, timeout| {
+                if args.first() == Some(&"exec") && args.contains(&"seat-reclaim") {
+                    // The client is killed at the window; the verb is not.
+                    engine
+                        .borrow_mut()
+                        .processes
+                        .get_mut(&container)
+                        .unwrap()
+                        .push("loom-daemon private-workspace seat-reclaim".into());
+                    return Err(docker_cli::DockerTimedOut {
+                        subcommand: "exec".into(),
+                        secs: timeout.as_secs(),
+                    }
+                    .into());
+                }
+                engine
+                    .borrow_mut()
+                    .handle(args)
+                    .map(|stdout| (true, stdout))
+            }));
+            let error = prepare(env.workspace.path(), &env.config)
+                .err()
+                .expect("a seat whose reclaim is still running refuses the job");
+            assert!(error.is::<AccountBusy>(), "{error:#}");
+            assert!(
+                exec_calls(env).iter().all(|call| !call.contains("prepare")),
+                "no job begins beside the reclaim: {:?}",
+                exec_calls(env)
+            );
+            drop(_guard);
+            // A git fork elsewhere can hold the flock microseconds past its
+            // release (the #9409 transient `Env::recover` retries), so a bounded
+            // retry is what tells a released lease from a leaked one.
+            let mut released = false;
+            for _ in 0..40 {
+                if lease::Lease::acquire(&env.dir).is_ok() {
+                    released = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(released, "the refused admission released the seat's lease");
+        },
+    );
+}
+
+/// AC (#17486): a stopped seat is never started, exec'd into or removed —
+/// not by the periodic pass, whose `skip(stopped)` is unchanged, and not by
+/// an admission — with the window on. The volume and the operator's stop
+/// stand, and `accounts session recover` stays the only way to act on them.
+#[test]
+#[serial]
+fn a_stopped_seat_is_never_started_executed_into_or_removed_with_the_window_on() {
+    use super::seat_reclaim::{Maintenance, SeatSkip};
+
+    let name = container_name("alice");
+    let stopped = name.clone();
+    admission(
+        Some(30),
+        move |env| {
+            env.with(|engine| {
+                engine.processes.remove(&stopped);
+            });
+            env.seed_container(CONTAINER_ID, false);
+        },
+        |env| {
+            let root = env.workspace.path();
+            let maintenance = Maintenance::resolve(root);
+            assert!(maintenance.window.is_some(), "the window is on");
+            let untouched = |env: &Env| {
+                assert!(
+                    env.mutations().iter().all(|call| {
+                        !(call.starts_with("start")
+                            || call.starts_with("rm")
+                            || call.starts_with("run")
+                            || call.starts_with("volume rm")
+                            || call.contains("seat-reclaim"))
+                    }),
+                    "nothing is started, created, removed or exec'd into: {:?}",
+                    env.mutations()
+                );
+                assert!(
+                    env.engine().volumes.contains_key(&env.config.volume),
+                    "the volume is retained"
+                );
+            };
+
+            // Stopped but still listed: no admission, and the pass's own
+            // running-and-idle proof turns it away before any exec.
+            let (guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let error = prepare(root, &env.config)
+                .err()
+                .expect("a stopped seat is not admitted");
+            assert!(message(&error).contains("not running"), "{error:#}");
+            let seats = lifecycle::seat_reclaim_paced(root, &maintenance);
+            assert_eq!(seats.len(), 1);
+            assert_eq!(seats[0].result.as_ref().unwrap_err(), &SeatSkip::NotIdle);
+            drop(guard);
+            assert!(seen.borrow().is_empty(), "the verb never entered the stopped seat");
+            untouched(env);
+            assert_eq!(
+                env.engine().containers[&env.config.container]["State"]["Running"],
+                false,
+                "still stopped"
+            );
+
+            // Gone from the engine altogether: `skip(stopped)`, unchanged.
+            env.with(|engine| {
+                engine.containers.remove(&name);
+            });
+            let (guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let seats = lifecycle::seat_reclaim_paced(root, &maintenance);
+            drop(guard);
+            assert_eq!(seats.len(), 1);
+            assert_eq!(seats[0].result.as_ref().unwrap_err(), &SeatSkip::Stopped);
+            assert!(seen.borrow().is_empty());
+            untouched(env);
+            assert!(!env.held(), "an unattended pass lifts no hold and sets none");
+        },
+    );
+}
+
+/// #17486: an image that refuses the turn is one `skip(image)` — a single
+/// exec, no version probe, no compatibility retry, all of which would outlast
+/// the window — and the job is admitted all the same.
+#[test]
+#[serial]
+fn an_image_that_refuses_the_turn_is_one_image_skip_and_the_job_is_admitted() {
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Reject);
+            let (prepared, captured) = crate::observability::ops::capture::capture(|| {
+                prepare(env.workspace.path(), &env.config)
+            });
+            let selection = prepared
+                .unwrap()
+                .expect("the job is admitted without a turn");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            assert_eq!(seen.borrow().len(), 1, "never probed, never retried");
+            assert!(!exec_calls(env)
+                .iter()
+                .any(|call| call.contains("--version")));
+            assert_eq!(seat_spans(&captured.spans), ["admission skip(image)".to_owned()]);
+        },
+    );
+}
+
+/// #17486: the pass's own enable switch gates the admission turn too — a
+/// configured window with reclaim disabled takes none.
+#[test]
+#[serial]
+fn a_configured_window_with_reclaim_disabled_takes_no_turn() {
+    use super::seat_reclaim::Maintenance;
+
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            // `enabled: false` in the same block as the window.
+            let path = env.workspace.path().join(".loom/config.json");
+            let mut config: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            config["autonomous"]["worktreeReaper"]["scratchReclaim"]["enabled"] = json!(false);
+            std::fs::write(&path, config.to_string()).unwrap();
+            assert!(
+                Maintenance::resolve(env.workspace.path()).window.is_none(),
+                "reclaim disabled: no window"
+            );
+
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let selection = prepare(env.workspace.path(), &env.config)
+                .unwrap()
+                .expect("admitted");
+            assert!(selection.lease().is_some());
+            drop(selection);
+            assert!(seen.borrow().is_empty(), "no turn while reclaim is disabled");
+            assert!(
+                !env.dir
+                    .join(super::seat_reclaim::MAINTENANCE_RECORD)
+                    .exists(),
+                "and no record"
+            );
+        },
+    );
+}
+
+/// #17486: the seat's record paces both callers. A walk sweeps a due seat
+/// once and records it, so the next walk finds `skip(recent)`; an admission's
+/// turn paces the walk alike; and with no record and the window off, the walk
+/// neither reads nor writes one.
+#[test]
+#[serial]
+fn a_seats_record_paces_the_walk_and_the_admission_alike() {
+    use super::seat_reclaim::{Maintenance, SeatSkip, MAINTENANCE_RECORD};
+
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let maintenance = Maintenance::resolve(root);
+            let (guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let walk = || lifecycle::seat_reclaim_paced(root, &maintenance);
+
+            assert_eq!(walk()[0].result, Ok(seat_reclaim::SeatReclaimOutcome::default()));
+            assert!(env.dir.join(MAINTENANCE_RECORD).is_file(), "the walk records its sweep");
+            assert_eq!(walk()[0].result.as_ref().unwrap_err(), &SeatSkip::Recent);
+            assert_eq!(seen.borrow().len(), 1, "the second walk does not exec the verb");
+            drop(guard);
+
+            // An admission's turn paces the next walk the same way.
+            std::fs::remove_file(env.dir.join(MAINTENANCE_RECORD)).unwrap();
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let selection = prepare(root, &env.config)
+                .unwrap()
+                .expect("admitted after a turn");
+            drop(selection);
+            assert_eq!(walk()[0].result.as_ref().unwrap_err(), &SeatSkip::Recent);
+            assert_eq!(seen.borrow().len(), 1, "the admission's turn alone");
+
+            // Unpaced — no record and the window off — the walk is what it was.
+            std::fs::remove_file(env.dir.join(MAINTENANCE_RECORD)).unwrap();
+            let maintenance = Maintenance {
+                window: None,
+                ..maintenance
+            };
+            assert!(lifecycle::seat_reclaim_paced(root, &maintenance)[0]
+                .result
+                .is_ok());
+            assert!(
+                !env.dir.join(MAINTENANCE_RECORD).exists(),
+                "nothing is recorded for a feature nobody turned on"
+            );
+        },
+    );
+}
+
+/// #17486: a read-only probe reserves a seat to answer a question, never to
+/// begin a job. It takes no maintenance turn — `roles draw --explain` must
+/// not reclaim, nor spend the turn the next job is owed — where the same
+/// reservation made for a launch does.
+#[test]
+#[serial]
+fn a_probe_reserves_a_seat_without_taking_a_turn() {
+    use super::seat_reclaim::MAINTENANCE_RECORD;
+    use crate::observability::ops::capture;
+
+    admission(
+        Some(30),
+        |_| {},
+        |env| {
+            let root = env.workspace.path();
+            let reserve = |probe: bool| {
+                capture::capture(|| {
+                    dispatch::Selection::prepare_contained(
+                        root,
+                        None,
+                        JobKind::Role,
+                        None,
+                        "test-maintenance",
+                        "curator",
+                        dispatch::ForgeNeed::of_role("curator"),
+                        probe,
+                    )
+                })
+            };
+
+            let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
+            let (probed, captured) = reserve(true);
+            drop(probed);
+            assert!(seen.borrow().is_empty(), "a probe never reclaims");
+            assert!(!env.dir.join(MAINTENANCE_RECORD).exists(), "and spends no turn");
+            assert!(seat_spans(&captured.spans).is_empty(), "no span: nothing happened");
+
+            let (launched, captured) = reserve(false);
+            drop(launched);
+            assert_eq!(seen.borrow().len(), 1, "the same reservation for a launch takes its turn");
+            assert_eq!(seat_spans(&captured.spans), ["admission reclaimed".to_owned()]);
+        },
+    );
 }

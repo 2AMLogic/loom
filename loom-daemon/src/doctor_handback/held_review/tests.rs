@@ -16,6 +16,7 @@ struct Fixture {
     fail_remove: bool,
     race: Option<Value>,
     writes: Vec<String>,
+    final_snapshot: Option<Snapshot>,
     /// The heads [`Forge::pushed_head`] reported, in order.
     confirmed: Vec<String>,
 }
@@ -44,6 +45,7 @@ impl Fixture {
             fail_remove: false,
             race: None,
             writes: Vec::new(),
+            final_snapshot: None,
             confirmed: Vec::new(),
         }
     }
@@ -52,7 +54,10 @@ impl Fixture {
 impl Forge for Fixture {
     fn observe(&mut self, mode: Mode) -> Option<Observation> {
         Some(Observation {
-            snapshot: self.snapshot()?,
+            snapshot: Snapshot {
+                labels: self.labels.clone(),
+                head_sha: self.head.clone(),
+            },
             park_body: self.park.clone(),
             trusted: self.trusted.clone(),
             can_act: self.owner == (mode == Mode::Doctor),
@@ -93,10 +98,10 @@ impl Forge for Fixture {
     }
 
     fn snapshot(&mut self) -> Option<Snapshot> {
-        Some(Snapshot {
+        Some(self.final_snapshot.take().unwrap_or_else(|| Snapshot {
             labels: self.labels.clone(),
             head_sha: self.head.clone(),
-        })
+        }))
     }
 
     fn pushed_head(&mut self, head: &str) {
@@ -313,10 +318,9 @@ fn a_new_verdict_during_the_write_prevents_removing_approval() {
 }
 
 /// #16102: a requeued held repair reports the head its final read confirmed,
-/// from a Doctor pass and from the recovery that finishes an interrupted one;
-/// an interrupted pass reports none, however far it got.
+/// from a Doctor pass and from the recovery that finishes an interrupted one.
 #[test]
-fn a_requeued_held_repair_reports_the_confirmed_head_and_an_interrupted_one_none() {
+fn a_requeued_held_repair_reports_the_confirmed_head() {
     for kind in [
         HoldKind::Ratification,
         HoldKind::MergeRisk,
@@ -339,4 +343,24 @@ fn a_requeued_held_repair_reports_the_confirmed_head_and_an_interrupted_one_none
     idle.idle = false;
     assert_eq!(route(&mut idle, Mode::Doctor, B), Outcome::Interrupted);
     assert!(idle.confirmed.is_empty());
+}
+
+#[test]
+fn a_held_repair_with_a_lagging_claim_read_keeps_the_confirmed_head() {
+    for (head, confirmed) in [(B, &[B][..]), (C, &[][..])] {
+        let mut forge = Fixture::new(HoldKind::CriticalFile);
+        // The label removals landed, but the verification read still sees the claim.
+        forge.final_snapshot = Some(Snapshot {
+            labels: [BLOCKED, QUEUE, CLAIM].map(String::from).to_vec(),
+            head_sha: head.into(),
+        });
+
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+        assert_eq!(forge.confirmed, confirmed);
+        assert_eq!(
+            super::super::decide(forge.snapshot().as_ref(), B),
+            super::super::Plan::ClaimLost
+        );
+    }
 }

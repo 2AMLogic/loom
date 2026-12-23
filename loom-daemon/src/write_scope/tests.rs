@@ -1106,6 +1106,11 @@ fn daemon_write_paths_are_scoped() {
             "forge_cmd.rs",
             Via("cli/forge_action.rs", "every writing forge verb is vetted first"),
         ),
+        // #17593: an ordinary comment or filing sent through the github-write
+        // Worker. The Worker's key reaches every repository its policy admits,
+        // so `try_comment` / `try_create_issue` ask `may_write_from_at` before
+        // any request, for the agent `gh` front as for the `forge` verbs.
+        ("forge_write_worker.rs", Gated),
         (
             "forge_comment.rs",
             Via("cli/forge_action.rs", "the `forge comment` verb is vetted via write_target; the internal `post_comment` sites are pre-vetted by their own callers"),
@@ -1128,8 +1133,9 @@ fn daemon_write_paths_are_scoped() {
                  may_write_from in lifecycle_cli.rs inside its queue-mode branch. The \
                  automated callers are behind other gates: `daemon_tick` and the disarm \
                  path's `revoke_for_root` run only from claim_reconciliation/pass_loop.rs \
-                 after gate_root_with, and forge_disable_auto_merge.rs's call follows its \
-                 shell-vetted guard. Both are no-ops (no forge call) in direct mode; an \
+                 after gate_root_with, `group_tick` only from group_schedule.rs after the \
+                 same gate, and forge_disable_auto_merge.rs's call follows its \
+                 shell-vetted guard. All are no-ops (no forge call) in direct mode; an \
                  unresolved mode/repo reports `NOT confirmed` rather than writing; opt-in via \
                  champion.mergeMode=queue",
             ),

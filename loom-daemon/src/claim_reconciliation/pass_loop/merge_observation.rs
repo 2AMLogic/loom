@@ -560,8 +560,8 @@ pub trait Forge {
     fn classify_ac(&self, body: &str, evidence: &str, head: &str) -> Option<(i32, String)>;
     /// One `lib/forge-helpers.sh` writer; true on exit 0.
     fn helper(&self, func: &str, args: &[&str]) -> bool;
-    /// `gh issue close <n> --reason completed --comment <body>`; true on ok.
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool;
+    /// `gh issue close <n> --reason completed --comment <body>`.
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close;
     /// `gh issue edit <n> --add-label <label>`; true on ok.
     fn add_label(&self, repo: &str, issue: &str, label: &str) -> bool;
 }
@@ -588,7 +588,7 @@ impl<F: Forge> Host for AsHost<'_, F> {
             self.0.helper(func, args)
         }
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         self.0.close_issue(repo, issue, comment)
     }
     fn label_events(&self, repo: &str, issue: &str) -> Option<String> {
@@ -1368,19 +1368,31 @@ fn close_check(
                             "Closed by PR #{pr_s} (merge observed by Loom post-merge bookkeeping, \
                              #14902)."
                         );
-                        if f.close_issue(&rec.repo, &n_s, &comment) {
-                            out.push(mk_rec(
+                        match f.close_issue(&rec.repo, &n_s, &comment) {
+                            bookkeeping::Close::Closed => out.push(mk_rec(
                                 "SUCCESS",
                                 format!("Issue #{n_s}: closed (linked to merged PR #{pr_s})"),
-                            ));
-                        } else {
-                            out.push(mk_rec(
+                            )),
+                            bookkeeping::Close::Failed => out.push(mk_rec(
                                 "WARNING",
                                 format!(
                                     "Could not close issue #{n_s} after observing PR #{pr_s}'s \
                                      merge"
                                 ),
-                            ));
+                            )),
+                            // #17578: nothing was sent; the next tick re-reads
+                            // the state (closed by then: INFO) and closes once.
+                            bookkeeping::Close::Deferred => {
+                                complete = false;
+                                out.push(mk_rec(
+                                    "WARNING",
+                                    format!(
+                                        "Issue #{n_s}: close after PR #{pr_s}'s merge deferred \
+                                         by the fleet write budget -- nothing was sent; a later \
+                                         tick retries it (#17578)"
+                                    ),
+                                ));
+                            }
                         }
                     }
                     Some(true) => out.push(mk_rec(
@@ -1848,7 +1860,7 @@ impl Forge for GhForge<'_> {
         self.bookkeeping.helper(func, args)
     }
 
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         self.bookkeeping.close_issue(repo, issue, comment)
     }
 

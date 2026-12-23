@@ -200,6 +200,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
     const REVIEWED: &[(&str, &str)] = &[
         // Reads: `fetch_comment_bodies` returns trusted bodies only.
         ("claim_reconciliation.rs", "reader via forge::fetch_comment_bodies"),
+        // #17709: `latest_approval_at` dates the newest approved marker of a
+        // head from `LifecycleForge::trusted_comments_dated`, which
+        // `forge_merge_queue/gh_lifecycle.rs` filters through
+        // `TrustPolicy::trusted_listing` before any marker is read.
+        ("forge_merge_queue/forge.rs", "parses already-filtered dated comments"),
         (
             "claim_reconciliation/liveness.rs",
             "reader via TrustPolicy::trusted_records (#10235)",
@@ -262,6 +267,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // issuer to prove the grant and verdict readers follow the target
         // checkout's comment policy; it reads no forge comments itself.
         ("forge_merge_queue/authz_tests.rs", "test fixture"),
+        // #17666: fixture only. A fake `gh` serves the canned verdict comment to
+        // the group pass, whose reader (`forge_merge_queue/gh_lifecycle.rs`)
+        // filters through `TrustPolicy::for_root`.
+        ("forge_merge_queue/group_schedule_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
@@ -324,6 +333,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/orphan_stack.rs", "reads trusted comment bodies"),
         ("claim_reconciliation/orphan_stack_tests.rs", "test fixture"),
         ("step_dispatch/gather_tests.rs", "test fixture"),
+        // #17593: bodies a caller is about to post, classified so a marked
+        // one is never routed through the Worker. Reads no forge comment.
+        ("forge_write_worker_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];

@@ -408,8 +408,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // the workspace pool, so the hold travels in `Started::hold_note` and is
     // applied there by `fleet_state::wire`. `running`, an unreadable state and
     // an unset `fleet.repo` all carry on untouched.
+    let gateway = loom_daemon::forge_gateway::DaemonPublisher::new(&sweep_workspace);
     let fleet_started =
-        loom_daemon::fleet_sync::start(&sweep_workspace, Some(event_bus.clone())).await;
+        loom_daemon::fleet_sync::start(&sweep_workspace, Some(event_bus.clone()), gateway.clone())
+            .await;
+    gateway.spawn_refresh();
 
     if let (Some(script_path), Some(owner_repo)) = (&github_app_script, &github_app_owner_repo) {
         github_app_refresh::spawn_primary_refresh(
@@ -565,6 +568,10 @@ pub(crate) async fn run_daemon() -> Result<()> {
         daemon_startup_reconciliation::spawn_startup_passes(sweep_workspace.clone());
     let _claim_reconciliation_handle =
         claim_reconciliation::spawn_periodic_reconciliation_task(sweep_workspace.clone());
+    // #17666: live merge groups are authorized on their own interval, so a long
+    // claim-reconciliation interval does not hold a green group in the queue.
+    let _group_authorization_handle =
+        loom_daemon::forge_merge_queue::group_schedule::spawn(sweep_workspace.clone());
 
     let sweep_registry_startup::SweepRegistryStartup {
         sweep_registry,

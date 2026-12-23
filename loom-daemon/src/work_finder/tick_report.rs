@@ -106,7 +106,8 @@ pub struct TickReport {
     /// when no step tick ran.
     pub discovery: Option<crate::discovery::SnapshotStats>,
     /// Why the step tick stopped spawning before its slots were filled
-    /// (#12298): `rate_limit_breaker` when the breaker tripped mid-tick.
+    /// (#12298): `rate_limit_breaker` when the breaker tripped mid-tick,
+    /// `spawn_wait` when its wait on its spawns ended (#14560).
     /// `None` when it never stopped.
     pub spawn_hold: Option<String>,
     /// Issues skipped because they are inside a per-issue dispatch-backoff

@@ -10,8 +10,10 @@
 //!    claim when fleet dispatch is on
 //!    ([`captain_claim`], #12450: a refusal ends here, with no forge call),
 //!    a Builder step's landed check ([`landed_at_spawn`],
-//!    #12251), then the role's resolvers, containment included, then a
-//!    Judge step's CI-pending check ([`ci_pending_at_spawn`], #15972);
+//!    #12251), then the role's resolvers, containment included — pinned to the
+//!    runtime it ran on, and never contained, when this launch is a
+//!    rate-limited step's relaunch (#16601, [`SweepRegistry::step_relaunch`]) —
+//!    then a Judge step's CI-pending check ([`ci_pending_at_spawn`], #15972);
 //! 3. **locked**: the sweep id, the item's lock, and the pre-claim
 //!    command;
 //! 4. **unlocked**: the pre-claim (non-Builder roles), then a granted Doctor
@@ -99,12 +101,45 @@ impl SweepRegistry {
     ///
     /// # Errors
     /// As [`Self::spawn_step_unlocked`].
-    #[allow(clippy::too_many_lines)] // the seven phases, kept in order.
     pub fn spawn_step_unlocked_timed(
         registry: &Arc<Mutex<Self>>,
         request: &StepSpawnRequest,
         timings: &mut StepSpawnTimings,
         host_gate: bool,
+    ) -> Result<DispatchOutcome> {
+        Self::spawn_step_with_refusal(registry, request, timings, host_gate, |_| {
+            locked(registry).relaunch_wait_secs(request.item, request.role)
+        })
+    }
+
+    /// Account for a refusal before giving its grant back so the reservation
+    /// can cover the cooldown the ledger actually armed.
+    pub(crate) fn spawn_step_with_refusal(
+        registry: &Arc<Mutex<Self>>,
+        request: &StepSpawnRequest,
+        timings: &mut StepSpawnTimings,
+        host_gate: bool,
+        on_refusal: impl FnOnce(Option<&StepRefusal>) -> Option<u64>,
+    ) -> Result<DispatchOutcome> {
+        let grant = std::cell::OnceCell::new();
+        let result = Self::try_spawn_step(registry, request, timings, host_gate, &grant);
+        if let Err(error) = &result {
+            let refusal = error.downcast_ref::<StepRefusal>();
+            let relaunch_in_s = on_refusal(refusal);
+            if let (Some(grant), Some(refusal)) = (grant.get(), refusal) {
+                give_back(grant, refusal, relaunch_in_s);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)] // the seven phases, kept in order.
+    fn try_spawn_step(
+        registry: &Arc<Mutex<Self>>,
+        request: &StepSpawnRequest,
+        timings: &mut StepSpawnTimings,
+        host_gate: bool,
+        grant: &std::cell::OnceCell<crate::fleet_dispatch::worker::Grant>,
     ) -> Result<DispatchOutcome> {
         let mut mark = Instant::now();
         let mut lap = |slot: &mut Duration| {
@@ -112,13 +147,29 @@ impl SweepRegistry {
             *slot += now.saturating_duration_since(mark);
             mark = now;
         };
-        // The captain's grant (#12450), set once phase 2 asks; every refusal
-        // after it gives it back.
-        let grant: std::cell::OnceCell<crate::fleet_dispatch::worker::Grant> =
-            std::cell::OnceCell::new();
-        let refuse = |refusal: StepRefusal| -> anyhow::Error {
-            let refusal = give_back(grant.get(), refusal);
+        let (item, role, kind) = (request.item, request.role, request.kind());
+        let (config, relaunch, roll) = {
             let reg = locked(registry);
+            let roll = reg
+                .roll_gate
+                .admit(&kind)
+                .map_err(|e| StepRefusal::new("roll_paused", e));
+            // #16601: a rate-limited end may have left this pair a relaunch,
+            // which this launch then is: on the runtime it ran on, in the
+            // worktree it left. Read under the lock, before any phase can
+            // refuse.
+            (reg.config.clone(), reg.step_relaunch(item, role), roll)
+        };
+        let refuse = |mut refusal: StepRefusal| -> anyhow::Error {
+            refusal.assignment_id = grant.get().map(|g| g.assignment_id.as_str().into());
+            let mut reg = locked(registry);
+            // #16601: the relaunch's own refusal says no runtime that can see
+            // the refused launch's worktree could take it (the walk barred
+            // containment and nothing else served): the retry is abandoned,
+            // and the refusal takes the ordinary unavailable-runtime handling.
+            if relaunch.is_some() && refusal.detail.contains(rate_limit_retry::CONTAINMENT_NOTE) {
+                reg.abandon_rate_limit_retry(item, role);
+            }
             reg.record_step_dispatch(
                 request,
                 dispatch_step::RESULT_REFUSED,
@@ -137,15 +188,9 @@ impl SweepRegistry {
             );
             anyhow::Error::new(refusal)
         };
-        let (item, role, kind) = (request.item, request.role, request.kind());
-        let config = {
-            let reg = locked(registry);
-            if let Err(e) = reg.roll_gate.admit(&kind) {
-                drop(reg);
-                return Err(refuse(StepRefusal::new("roll_paused", e)));
-            }
-            reg.config.clone()
-        };
+        if let Err(refusal) = roll {
+            return Err(refuse(refusal));
+        }
         if role == StepRole::Builder {
             if let Err(e) = blocking(|| config.check_builder_worktree()) {
                 return Err(refuse(StepRefusal::new(
@@ -194,8 +239,9 @@ impl SweepRegistry {
             } else {
                 None
             };
-        let resolved =
-            blocking(|| Self::resolve_step_launch(&config, request, escalation.as_ref()));
+        let resolved = blocking(|| {
+            Self::resolve_step_relaunch(&config, request, escalation.as_ref(), relaunch.as_ref())
+        });
         lap(&mut timings.resolve);
         locked(registry).note_command_resolution(role, &resolved);
         let launch = match resolved {

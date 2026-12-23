@@ -27,6 +27,18 @@ export type ObservabilityExportState =
   | "host_id_mismatch"
   | "unrecognized";
 
+/**
+ * The fleet burst as this daemon applies it (#17560, `BurstView` in
+ * types.rs): what the captain's last answer put in force on this host, and
+ * the absolute deadline this host keeps, or the baseline. The captain's own
+ * view of the interval is the `burst_status` tool, on the captain.
+ */
+export interface BurstView {
+  active: boolean;
+  interval?: string | null;
+  until?: string | null;
+}
+
 /** The subset of `DaemonStatusReport` this tool renders. */
 export interface DaemonStatusReport {
   daemon_build_commit?: string | null;
@@ -37,6 +49,8 @@ export interface DaemonStatusReport {
     ingest_host_id: string;
     first_seen_at: string;
   } | null;
+  /** Absent only from a pre-#17560 daemon binary — never read as "no burst". */
+  burst?: BurstView | null;
   [key: string]: unknown;
 }
 
@@ -97,6 +111,22 @@ export function describeObservability(
 
 // The Rust `ObservabilityExportStatus.ingest_host_id` rides the wire as
 // `ingest_host_id` and is read directly in `describeObservability`.
+
+/**
+ * The `Burst:` line, mirroring `loom-daemon status`'s own (`burst_line.rs`)
+ * so an agent's relay matches what the operator would see on the CLI. A
+ * missing view is an older daemon — `unknown`, never `baseline`.
+ */
+export function describeBurst(burst: BurstView | null | undefined): string {
+  if (!burst) {
+    return "Burst: unknown (older daemon binary — restart to pick up #17560)";
+  }
+  if (!burst.active || !burst.until) {
+    return "Burst: baseline (no fleet burst in force on this host)";
+  }
+  const interval = burst.interval ? ` (interval ${burst.interval})` : "";
+  return `Burst: active until ${burst.until}${interval}`;
+}
 
 function formatAge(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "?";
@@ -176,6 +206,7 @@ export function renderDaemonStatus(
   } else {
     lines.push("Observability: unknown (older daemon binary — restart to pick up the export status surface)");
   }
+  lines.push(describeBurst(report.burst));
   const directive = relayDirective(s ?? { state: "healthy" }, mismatch);
   if (directive) {
     lines.push("", directive);
@@ -187,7 +218,8 @@ export const statusTools: Tool[] = [
   {
     name: "daemon_status",
     description:
-      "Get the Loom daemon's live status: build, in-flight sweeps, and — most importantly — the telemetry-export state. " +
+      "Get the Loom daemon's live status: build, in-flight sweeps, the fleet burst this host applies " +
+      "(active until its absolute deadline, or baseline; #17560), and — most importantly — the telemetry-export state. " +
       "When the output carries a TELEMETRY WARNING, you are expected to relay it to the user immediately with the fix hint " +
       "(issue #9950: tools must say telemetry is broken and tell the user how to fix it, never stay silent while holding the evidence).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },

@@ -134,6 +134,11 @@ const CODEX_CLEAR_ESTIMATE_CAP_SECS: i64 = 900;
 /// nor the preference list is consulted, and the statically admitted runtime's
 /// own gate does not stand in for the refusal — the launch would never run on
 /// it. An operator pin still wins, as it does over every preference.
+///
+/// `relaunch` (#16601) is a rate-limited step's relaunch: pinned, it stands
+/// like the escalation's one tap; a fallback leaves its given-up runtimes out
+/// of the walk. The caller bars containment for it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
     root: &Path,
     logs: &Path,
@@ -141,6 +146,7 @@ pub(crate) fn check(
     admission: Option<&Result<ResolvedRuntime, RuntimeRejection>>,
     containment: &mut dyn crate::runtime_preference::ContainmentPreparer,
     escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
+    relaunch: Option<&crate::step_dispatch::rate_limit_retry::RelaunchPlan>,
     exclude_runtimes: &[String],
 ) -> Result<crate::runtime_preference::DispatchAdmission, RoleTickOutcome> {
     // `None` ⇒ the caller opted out of admission (a test `spawn_bin`), and
@@ -169,6 +175,7 @@ pub(crate) fn check(
         role_tick: true,
         escalation,
         exclude_runtimes,
+        relaunch,
     };
     let Ok(crate::runtime_preference::Decision::Preference {
         source,
@@ -252,7 +259,17 @@ pub(crate) fn check(
             matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
                 if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
         });
-        if !broker_refused && escalation.is_none() && exclude_runtimes.is_empty() {
+        // #16601: a pinned relaunch, like a pinned escalation, never launches
+        // on the static runtime.
+        let relaunch_pinned = matches!(
+            relaunch,
+            Some(crate::step_dispatch::rate_limit_retry::RelaunchPlan::Pinned { .. })
+        );
+        if !broker_refused
+            && escalation.is_none()
+            && !relaunch_pinned
+            && exclude_runtimes.is_empty()
+        {
             gate(admission)?;
         }
         note_pre_spawn_skip(logs, role, &exhausted);
@@ -265,6 +282,13 @@ pub(crate) fn check(
             exhausted_summary_line: Some(exhausted_summary_line.into_boxed_str()),
         }));
     };
+    // #16601: why this launch runs on one pinned tap.
+    if let Some(runtime) = relaunch.and_then(|plan| plan.pinned()) {
+        log::info!(
+            "role_runner: {role} relaunch pinned to {runtime}, the runtime its rate-limited \
+             launch ran on (#16601)"
+        );
+    }
     log::info!(
         "role_runner: {role} runtime chosen by the ordered preference list — {marker} source={} \
          (#8554)",

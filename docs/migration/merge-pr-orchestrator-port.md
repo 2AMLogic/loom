@@ -113,8 +113,13 @@ is `Part of #8191`; only the last closes it.
    loop, in-process response classification/routing, head-moved (exit 3) and
    required-status-check (exit 5) handling, and two-attempt post-merge
    verification landed as `merge-pr merge-exec`.
-4. **Pre-merge guard sequence** (the ordered gates, `--dry-run` rendering,
-   exit 1/5/7/8 mapping).
+4. **Pre-merge guard sequence** — **PARTLY DONE** (see "Slice 6 status"
+   below): the merge-ordering pin, version-policy and workflow-scope guards
+   landed as `merge-pr pre-merge-guards`. Still shell: the `loom:pr`
+   review-signal guard, `--release-hold` (which rewrites the label set the
+   contradiction guard reads, so the two move together), the verdict-label
+   contradiction, `merge.treeChecks`, the merge-time head pin (exit 8), the
+   required-context gate (exit 5) and the `--dry-run` exit.
 5. **Front end** (arg parsing, forge/`gh` resolution, PR fetch,
    `--expected-head`) and the stub, with `LOOM_SCRIPT_HELPER_MISSING_RC`.
    This slice removes the last source-text dependency and closes #8191.
@@ -310,3 +315,52 @@ under C and UTF-8 locales, including exit codes, diagnostic bytes and forge
 calls. Its wrapper tests drive the compiled binary and count merge requests
 when the verb is unavailable or its result is lost or inconsistent. See
 `loom-daemon/tests/merge_pr_merge_exec_differential.rs`.
+
+## Slice 6 status: pre-merge policy guards (`merge-pr pre-merge-guards`)
+
+What moved: the dispatch of the three guards between the `--expected-head` pin
+and the `loom:pr` review-signal guard — `_check_no_open_stacked_children`,
+`_check_defaults_version_bump_collision` and `_check_workflow_scope`, in that
+order — into `loom-daemon/src/merge_pr/pre_merge_guards.rs`, calling
+`stacked_children::decide`, `version_policy::evaluate` and the workflow-scope
+reads behind `merge-pr workflow-scope` in-process over a pluggable `Host`
+trait. The shell keeps the three functions, unchanged, as the fallback, and
+`_run_pre_merge_guards`, the wrapper that dispatches.
+
+Design decisions a later slice should know about:
+
+- **Two warning shapes, because the shell had two.** The merge-ordering guard
+  printed each of its messages from ONE `warning "$msg"` call (the command
+  block sits inside a single color frame); the version policy guard printed
+  one `warning` per line. The wire protocol keeps both: `WARNING\t<line>` is
+  one call, `WARNING-LINES\t<n>` announces `n` verbatim lines that are one
+  call. A count, not a delimiter: forge- and checker-controlled text can then
+  spell a terminator inside an announced warning without being read as one.
+- **A refusal's payload is verbatim.** The retired per-line `BLOCK\t` records
+  went through `IFS=$'\t' read`, which strips a leading tab from a message
+  line; the wrapper now reads the payload after `LOOM-PRE-MERGE-GUARDS BLOCK`
+  as-is. No current message has a leading tab, so no output changes; a later
+  one that does is now printed as written.
+- **Fallback on anything unresolved, silently for an old daemon.** A binary
+  whose `merge-pr --help` lacks the verb takes the shell guards with no
+  message — that host behaves exactly as before the slice. A dispatched run
+  that ends without a terminator (a crash, a muted exit 0, an unmet line
+  count) is said out loud and then takes the same shell guards: all three are
+  read-only or idempotent (the pin names the same SHA), so, unlike a merge
+  request, re-running them is safe.
+- **No version floor.** Every gate already failed open on a fault of its own;
+  `test-merge-pr-daemon-version-floor.sh` classifies the verb `open`.
+
+Suites: `test-merge-pr-merge-ordering-guard.sh` and
+`test-merge-pr-defaults-version-bump-collision.sh` keep driving the retained
+functions, and each retires its one line-number ordering assertion under the
+three-part test with named successors (the recorded host-call order in
+`pre_merge_guards::tests`, the live wrapper's exit 1 at the dispatch under
+`set -euo pipefail`, and the differential). `test-merge-pr-workflow-scope-preflight.sh`
+is untouched: its `awk` anchor is the function's own line, which did not move.
+The differential (`loom-daemon/tests/merge_pr_pre_merge_guards_differential.rs`)
+runs the frozen shell and the live wrapper against the same compiled binary,
+stub `gh` and byte-identical repositories, and compares every `warning` and
+`error` call, every forge call, the parent pin ref and the exit code; the
+skew matrix drives the real wrapper with a missing, lacking, muted, crashed
+and truncated binary.
