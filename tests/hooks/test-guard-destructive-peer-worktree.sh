@@ -99,6 +99,14 @@ echo -e "${YELLOW}--- repo#694: write shapes into the peer all deny ---${NC}"
 # =========================================================================
 assert_deny_env "#694: cp destination in the peer worktree denies" \
     "$PEER_PIN" "cp /tmp/a.sh $PEER_WT2/src/peer.txt" "$PEER_WT1"
+# #17058: `mv` removes its source, so a PEER source is judged like a peer
+# destination -- carrying a sibling file OUT of its worktree is interference
+# too. Allowed before #17058, when only the destination was judged. Reading
+# the peer (`cp` from it) stays allowed: that source is not written.
+assert_deny_reason_matches_env "#694/#17058: mv SOURCE in the peer worktree denies as a peer write (a move removes it)" \
+    "$PEER_PIN" "mv $PEER_WT2/src/peer.txt /tmp/loom-test-$$-peer-mv-out" '#694' "$PEER_WT1"
+assert_allow_env "#694/#17058 control: cp SOURCE in the peer worktree allows (only read)" \
+    "$PEER_PIN" "cp $PEER_WT2/src/peer.txt /tmp/loom-test-$$-peer-cp-out" "$PEER_WT1"
 assert_deny_env "#694: tee into the peer worktree denies" \
     "$PEER_PIN" "echo x | tee $PEER_WT2/src/peer.txt" "$PEER_WT1"
 assert_deny_env "#694: sed -i on a peer-worktree file denies" \

@@ -3911,14 +3911,14 @@ deny	primary-checkout	cd -P {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_
 deny	primary-checkout	cd -- {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	cd -- before primary checkout dir	
 deny	primary-checkout	cd -L -P -- {{REPO}} && git checkout -b x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	several cd options then checkout -b	
 deny	primary-checkout	cd -P {{REPO}} && gh pr checkout 7		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	cd -P then gh pr checkout in primary	
-deny	write-confinement	mv {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv removes a main-checkout source	
-deny	write-confinement	mv {{REPO}}/f {{OUT}}/		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv main-checkout source into dir	
+deny	write-confinement	mv {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv removes a main-checkout source	
+deny	write-confinement	mv {{REPO}}/f {{OUT}}/		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv main-checkout source into dir	
 allow	write-confinement	cp {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	cp only reads its main-checkout source	
 deny	write-confinement	mv -t {{OUT}} {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv -t with main-checkout source	
 allow	write-confinement	cp -t {{OUT}} {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	cp -t only reads main-checkout source	
 deny	write-confinement	mv a b {{REPO}}/dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	destination in main checkout	
 allow	write-confinement	mv a b {{OUT}}/dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	worktree sources moved outside repo	
-deny	write-confinement	mv {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv main-checkout source into worktree	
+deny	write-confinement	mv {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv main-checkout source into worktree	
 allow	write-confinement	cp {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	cp main-checkout file into worktree	
 allow	write-confinement	mv a b dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	all-relative mv inside worktree	
 deny	masking	echo hi ;# don't{{NL}}cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17060	;# starts a comment; its apostrophe must not hide next line	
