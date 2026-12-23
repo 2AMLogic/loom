@@ -99,6 +99,20 @@ containment could satisfy is admitted in two steps, inside one decision:
    walk continues, and a contained admission that reaches the launch site
    **without** its selection is refused rather than re-prepared.
 
+A draw tries each eligible seat at most once and takes the first that prepares.
+It stops early only when **three** seats have failed to read the repository (a
+failed clone or fetch, or a relay refusal of either), since the rest read the
+same repository; the refusal then says `stopped: 3 seats could not read the
+repository, others untried` instead of a pool size. Busy seats and failures of a
+seat's own (dirty clone, no space, stale lease, unproven containment) never stop
+it (#17684). Each failed preparation is one INFO line in the daemon log, with
+the whole reason, and so is a successful one that took 10 s or longer:
+
+```
+Codex seat agent-4: preparing https://github.com/owner/repo failed after 22.6s: private workspace preparation refused: workspace Git fetch failed (exit status: 128); work is retained for recovery
+Codex seat agent-7: preparing https://github.com/owner/repo took 14.2s
+```
+
 An explicit operator pin still disables fall-through: containment may satisfy
 the pinned runtime's own requirement, but a refusal never reroutes the launch to
 a different runtime. The same two-step shape is applied by

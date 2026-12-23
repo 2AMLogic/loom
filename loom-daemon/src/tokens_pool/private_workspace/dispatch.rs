@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The seat writer state `roles draw --explain` reports (#14936).
 pub(crate) use super::forge_auth::WriterView;
@@ -18,6 +19,17 @@ pub(super) const NO_IDLE_SEAT: &str = "no idle seat";
 pub(super) const NO_SEAT_SERVES_REPOSITORY: &str = "no seat serves this repository";
 pub(super) const WRONG_ACCOUNT: &str =
     "private dispatch account or profile does not match the named account";
+
+/// How many seats may fail to read the repository before one walk stops
+/// offering it more (#17684). Every seat reads the same repository, so the
+/// rest would very likely fail too, at 20-odd seconds each. One failure proves
+/// nothing (a damaged clone or a full disk also fails a fetch), and with a
+/// limit of two a single broken seat would let one transient error end the walk.
+const REPOSITORY_READ_FAILURES_MAX: usize = 3;
+
+/// A preparation that succeeded but took at least this long is logged
+/// (#17684): the failed ones took 22 to 23 s each.
+const SLOW_PREPARATION: Duration = Duration::from_secs(10);
 
 /// The one descriptor a private dispatch hands its account lease down on.
 /// Also the only value `roll_pause::resume::release_inherited_lease` accepts.
@@ -196,29 +208,74 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The error for a walk that exhausted every eligible seat.
-fn exhausted_error(passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
-    let busy = passed_over
-        .iter()
-        .filter(|(_, outcome)| matches!(outcome, SeatOutcome::Busy))
-        .count();
-    let detail = passed_over
+/// Whether a seat's preparation failed on reading the repository itself: the
+/// clone, the fetch, or the relay's refusal of either (#17684).
+///
+/// Read from the refusal's text, because the worker that wrote it is the
+/// session image's and can be older than this daemon.
+pub(super) fn repository_read_failed(reason: &str) -> bool {
+    let Some(refusal) = reason.strip_prefix(docker::PREPARE_REFUSED) else {
+        return false;
+    };
+    // The recovery of a clone whose mirror is gone wraps its own clone's error.
+    let read = refusal
+        .split_once("could not be staged from origin (")
+        .map_or(refusal, |(_, inner)| inner);
+    read.starts_with("workspace Git fetch failed (")
+        || read.starts_with("workspace Git clone failed (")
+        // `relay <host> …` is the relay's answer. `relay Git …` is a refusal
+        // of the route's configuration, made before anything is read.
+        || (read.starts_with("relay ") && !read.starts_with("relay Git "))
+}
+
+/// Each tried seat and why it was passed over.
+fn passed_over_detail(passed_over: &[(String, SeatOutcome)]) -> String {
+    passed_over
         .iter()
         .map(|(name, outcome)| match outcome {
             SeatOutcome::Busy => format!("{name} busy"),
             SeatOutcome::Failed(error) => format!("{name} failed: {error}"),
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+/// The error for a walk that exhausted every eligible seat.
+fn exhausted_error(passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
+    let busy = passed_over
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, SeatOutcome::Busy))
+        .count();
     NoEligibleSeat {
         summary: format!(
             "no eligible seat could be prepared ({} of {} eligible seats idle): {}",
             passed_over.len() - busy,
             passed_over.len(),
-            detail
+            passed_over_detail(passed_over)
         ),
         all_busy: busy == passed_over.len(),
     }
+}
+
+/// The error for a walk stopped with eligible seats left, because
+/// `unreadable` seats could not read the repository (#17684). It gives no pool
+/// size: the walk never learned how many of the others were idle.
+fn unreadable_error(unreadable: usize, passed_over: &[(String, SeatOutcome)]) -> NoEligibleSeat {
+    NoEligibleSeat {
+        summary: format!(
+            "no eligible seat could be prepared (stopped: {unreadable} seats could not read the \
+             repository, others untried): {}",
+            passed_over_detail(passed_over)
+        ),
+        all_busy: false,
+    }
+}
+
+/// The log line for a seat that prepared, when it was slow to (#17684).
+fn slow_preparation(seat: &str, repository: &str, took: Duration) -> Option<String> {
+    (took >= SLOW_PREPARATION).then(|| {
+        format!("Codex seat {seat}: preparing {repository} took {:.1}s", took.as_secs_f64())
+    })
 }
 
 #[cfg(test)]
@@ -575,6 +632,12 @@ impl Selection {
         let logical = logical_repository(root);
         let mut tried = std::collections::BTreeSet::new();
         let mut passed_over: Vec<(String, SeatOutcome)> = Vec::new();
+        let mut unreadable = 0;
+        // For the log only: the identity's URL never carries a credential.
+        let repository = logical
+            .as_deref()
+            .and_then(|url| identify(url).ok())
+            .map_or_else(|| "an unidentified repository".to_owned(), |id| id.url);
         loop {
             // A previous preparation establishes a match even if that
             // account disappears from a later selection snapshot. Unknown
@@ -646,20 +709,40 @@ impl Selection {
                 }
                 other => other?,
             };
-            let AccountBinding::CodexHome { directory } = account.binding;
-            match prepare(account.id.name.clone(), directory) {
-                Ok(selection) => return Ok(Some(selection)),
-                Err(error) => {
-                    log::debug!("Codex seat {} could not be prepared: {error}", account.id.name);
-                    let outcome = if error.is::<super::AccountBusy>() {
-                        SeatOutcome::Busy
-                    } else {
-                        SeatOutcome::Failed(one_line(&error.to_string()))
-                    };
-                    passed_over.push((account.id.name.clone(), outcome));
-                    tried.insert(account.id.name);
-                }
+            // Checked only once another eligible seat is in hand, so a walk that
+            // ran out of seats still reports an exhausted pool.
+            if unreadable >= REPOSITORY_READ_FAILURES_MAX {
+                return Err(unreadable_error(unreadable, &passed_over).into());
             }
+            let AccountBinding::CodexHome { directory } = account.binding;
+            let name = account.id.name;
+            let started = Instant::now();
+            let prepared = prepare(name.clone(), directory);
+            let took = started.elapsed();
+            let outcome = match prepared {
+                Ok(selection) => {
+                    if let Some(line) = slow_preparation(&name, &repository, took) {
+                        log::info!("{line}");
+                    }
+                    return Ok(Some(selection));
+                }
+                Err(error) if error.is::<super::AccountBusy>() => {
+                    log::debug!("Codex seat {name} could not be prepared: {error}");
+                    SeatOutcome::Busy
+                }
+                Err(error) => {
+                    log::info!(
+                        "Codex seat {name}: preparing {repository} failed after {:.1}s: {}",
+                        took.as_secs_f64(),
+                        one_line(&format!("{error:#}"))
+                    );
+                    let reason = one_line(&error.to_string());
+                    unreadable += usize::from(repository_read_failed(&reason));
+                    SeatOutcome::Failed(reason)
+                }
+            };
+            passed_over.push((name.clone(), outcome));
+            tried.insert(name);
         }
     }
 
@@ -1079,6 +1162,16 @@ mod tests {
         };
         save(&dir.join("workspace.json"), &config).unwrap();
         profile
+    }
+
+    #[test]
+    fn only_a_slow_successful_preparation_is_logged() {
+        let line = |took| slow_preparation("agent-4", "https://forge.example/a/b", took);
+        assert_eq!(line(Duration::from_millis(9_900)), None);
+        assert_eq!(
+            line(Duration::from_millis(12_340)).as_deref(),
+            Some("Codex seat agent-4: preparing https://forge.example/a/b took 12.3s")
+        );
     }
 
     #[test]
