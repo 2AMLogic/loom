@@ -123,6 +123,49 @@ fn both_kept_classes_reclaim_proven_build_roots_regardless_of_name() {
     }
 }
 
+/// Roots the seat pass frees folder by folder are not whole-root candidates:
+/// the notes and the archive below sit where Cargo writes its own output.
+#[test]
+#[serial]
+fn roots_holding_unpublished_files_beside_cargo_output_are_never_selected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = managed_worktree(tmp.path(), "pr-10");
+    let sig = crate::generated_artifact::build_tree::tests::SIG.as_bytes();
+    let triple = "x86_64-unknown-linux-gnu";
+    for name in ["doc-native", "doc-target", "archive"] {
+        cargo_tree(&wt.join(name));
+    }
+    write(&wt.join("doc-native/.rustdoc_fingerprint.json"), b"{}");
+    write(&wt.join("doc-native/doc/field-notes.md"), b"notes");
+    write(&wt.join("doc-target").join(triple).join("CACHEDIR.TAG"), sig);
+    write(
+        &wt.join("doc-target")
+            .join(triple)
+            .join(".rustdoc_fingerprint.json"),
+        b"{}",
+    );
+    write(
+        &wt.join("doc-target")
+            .join(triple)
+            .join("doc/field-notes.md"),
+        b"notes",
+    );
+    write(&wt.join("archive/debug/.cargo-build-lock"), b"");
+    write(&wt.join("archive/debug/libcalibration_notes.a"), b"measurements");
+
+    let report = reclaim_kept(
+        tmp.path(),
+        &class("pr", &open_pr),
+        true,
+        Duration::ZERO,
+        &probes(&no_handles, &no_executables),
+        &never_stop,
+    );
+    let removed: Vec<&str> = report.removed.iter().map(|a| a.name.as_str()).collect();
+    assert!(removed.is_empty(), "{removed:?}");
+    assert_eq!(reasons(&report).len(), 3, "{:?}", report.kept);
+}
+
 #[test]
 #[serial]
 fn unsafe_roots_are_kept_with_an_explicit_reason() {
@@ -321,6 +364,16 @@ fn the_pr_classifier_removes_a_merged_worktree_holding_only_proven_build_output(
         (
             "ordinary untracked .rs",
             |wt| write(&wt.join("scratch.rs"), b"fn f() {}"),
+            Gates::default(),
+            WorktreeDecision::SkipUncommitted,
+        ),
+        (
+            "handwritten notes in a rustdoc tree",
+            |wt| {
+                cargo_tree(&wt.join(".loom-target"));
+                write(&wt.join(".loom-target/.rustdoc_fingerprint.json"), b"{}");
+                write(&wt.join(".loom-target/doc/field-notes.md"), b"notes");
+            },
             Gates::default(),
             WorktreeDecision::SkipUncommitted,
         ),

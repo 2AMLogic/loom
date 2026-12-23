@@ -446,7 +446,7 @@ fn collect_with_discovery(
                 ));
                 continue;
             }
-            let keep_reason = match build_tree::tracks_files_under(&worktree, &name) {
+            let keep_reason = match build_tree::index_tracks_files_under(&worktree, &name) {
                 Some(false) => nested_repository_keep_reason(&worktree, &name),
                 Some(true) => Some("git tracks files under it: not build output".to_string()),
                 None => Some(

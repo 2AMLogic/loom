@@ -5,7 +5,9 @@ use super::*;
 use crate::test_git_helpers::run as git;
 use std::os::unix::fs::symlink;
 
-pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
 pub(crate) const RUSTC_INFO: &str = r#"{"rustc_fingerprint":123,"outputs":{}}"#;
 
 pub(crate) fn write(path: &Path, body: &[u8]) {
@@ -52,10 +54,11 @@ fn rels(roots: &[BuildRoot]) -> Vec<(&str, bool)> {
 }
 
 #[test]
-fn markers_require_the_full_signature() {
+fn cache_tags_require_the_signature_and_cargo_creator() {
     let tmp = tempfile::tempdir().unwrap();
     for (name, body, want) in [
         ("valid", SIG, true),
+        ("signature-only", "Signature: 8a477f597d28d172789f06886806bc55\n", false),
         ("invalid", "Signature: not-cargo\n", false),
         ("truncated", "Signature: 8a477f597d28", false),
         ("empty", "", false),
@@ -154,6 +157,48 @@ fn proof_accepts_only_cargo_layout() {
     assert_eq!(prove_build_tree(&info_only), Ok(()));
 }
 
+/// Whole-root deletion rests on the proof, and it cannot tell a note from
+/// Cargo's output below `doc/` or an archive in a profile directory. The
+/// layouts that [`generated_dirs`] serves are therefore not proven here.
+#[test]
+fn proof_refuses_documentation_explicit_target_and_locked_layouts() {
+    type Setup = fn(&Path);
+    let cases: [(&str, Setup); 4] = [
+        ("native doc", |root| {
+            write(&root.join(".rustdoc_fingerprint.json"), br#"{"rustc_vv":"rustc 1.99.0"}"#);
+            write(&root.join("doc/field-notes.md"), b"unpublished");
+        }),
+        ("explicit-target doc", |root| {
+            let triple = root.join("x86_64-unknown-linux-gnu");
+            write(&triple.join("CACHEDIR.TAG"), SIG.as_bytes());
+            write(&triple.join(".rustdoc_fingerprint.json"), b"{}");
+            write(&triple.join("doc/field-notes.md"), b"unpublished");
+        }),
+        ("explicit-target build", |root| {
+            write(&root.join("x86_64-unknown-linux-gnu/CACHEDIR.TAG"), SIG.as_bytes());
+        }),
+        ("archive in a current build", |root| {
+            write(&root.join("debug/.cargo-build-lock"), b"");
+            write(&root.join("debug/libcalibration_notes.a"), b"!<arch>\nmeasurements");
+        }),
+    ];
+    for (name, setup) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        seeded_repo(wt);
+        let root = wt.join(".loom-target");
+        cargo_tree(&root);
+        assert_eq!(prove_build_tree(&root), Ok(()), "{name}: before");
+        setup(&root);
+        assert!(prove_build_tree(&root).is_err(), "{name}");
+        assert!(has_untracked_user_work(wt), "{name}");
+        assert!(
+            !generated_dirs(&root, &|| false).is_empty(),
+            "{name}: the seat pass still frees it"
+        );
+    }
+}
+
 #[test]
 fn proven_untracked_build_output_is_not_user_work() {
     let tmp = tempfile::tempdir().unwrap();
@@ -207,12 +252,75 @@ fn a_root_git_tracks_is_not_build_output() {
     assert!(has_untracked_user_work(wt));
 }
 
+/// The outer index and HEAD list nothing below a submodule. Its record in
+/// either one, at any depth above the path, means tracking is unknown.
+#[test]
+fn a_path_below_a_recorded_submodule_is_not_known_to_be_untracked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    seeded_repo(wt);
+    let entry = format!("160000,{},a/vendor", git(wt, &["rev-parse", "HEAD"]));
+    git(wt, &["update-index", "--add", "--cacheinfo", &entry]);
+    let answers = || {
+        [
+            "a/vendor/target",
+            "a/vendor/x/target",
+            "a/vendored/target",
+            "a/target",
+            "target",
+        ]
+        .map(|rel| tracks_files_under(wt, rel))
+    };
+    let below = [None, None, Some(false), Some(false), Some(false)];
+    assert_eq!(answers(), below, "in the index only");
+    git(wt, &["commit", "-q", "-m", "add a submodule"]);
+    git(wt, &["rm", "-q", "--cached", "a/vendor"]);
+    assert_eq!(answers(), below, "in HEAD only");
+    git(wt, &["commit", "-q", "-m", "drop it"]);
+    assert_eq!(answers(), [Some(false); 5], "in neither");
+}
+
 #[test]
 fn a_non_git_directory_reports_no_user_work() {
     let tmp = tempfile::tempdir().unwrap();
     write(&tmp.path().join("loose.rs"), b"x");
     assert!(!has_untracked_user_work(tmp.path()));
     assert_eq!(tracks_files_under(tmp.path(), "x"), None);
+}
+
+/// Only cargo's own folders are named: at the root, in a child carrying its
+/// own cargo marker, and never through a symlink.
+#[test]
+fn generated_dirs_name_only_cargos_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("target");
+    cargo_tree(&root);
+    write(&root.join("doctor-handback.md"), b"notes");
+    write(&root.join("debug/examples/demo"), b"x");
+    // An unmarked child is not cargo's, whatever its folders are called.
+    write(&root.join("review-31/debug/deps/notes.md"), b"notes");
+    let elsewhere = tmp.path().join("elsewhere");
+    write(&elsewhere.join("deps/x"), b"x");
+    symlink(&elsewhere, root.join("release")).unwrap();
+
+    let rel = |dirs: Vec<PathBuf>| -> Vec<String> {
+        dirs.iter()
+            .map(|dir| dir.strip_prefix(&root).unwrap().display().to_string())
+            .collect()
+    };
+    let own = [
+        "debug/.fingerprint",
+        "debug/build",
+        "debug/deps",
+        "debug/incremental",
+    ];
+    assert_eq!(rel(generated_dirs(&root, &|| false)), own);
+
+    write(&root.join("x86_64-unknown-linux-gnu/CACHEDIR.TAG"), SIG.as_bytes());
+    let mut with_triple = own.map(String::from).to_vec();
+    with_triple.push("x86_64-unknown-linux-gnu/release/.fingerprint".into());
+    with_triple.push("x86_64-unknown-linux-gnu/release/deps".into());
+    assert_eq!(rel(generated_dirs(&root, &|| false)), with_triple);
 }
 
 /// #17654: the edges of the nested-repository walk the reaper's end-to-end

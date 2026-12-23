@@ -21,8 +21,13 @@
 //!    directory holding only profile directories. Anything else — a `.rs`
 //!    file, a `src/`, a symlink, a stray note — fails the proof and the
 //!    directory is kept as user work. The proof stops at cargo-owned
-//!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...):
-//!    nothing a person writes lives there.
+//!    namespaces such as `deps/`, `build/`, `.fingerprint/` and
+//!    `incremental/`. Its callers delete the whole root, so a layout it does
+//!    not list is kept: widen it only with a check of the files it admits.
+//!
+//! [`generated_dirs`] is separate from both. It names the few folders a
+//! caller may remove while everything else in the root stays, so it accepts
+//! roots the proof refuses.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -31,12 +36,14 @@
 //!
 //! Beside them sit the two questions the reaper asks of any directory it is
 //! about to remove by name, cargo's or not: does the worktree's index track a
-//! file under it ([`tracks_files_under`]), and does it hold a Git repository
+//! file under it (`index_tracks_files_under`), and does it hold a Git repository
 //! of its own, which the index cannot see ([`nested_repository`], #17654).
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, DirEntry};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +56,9 @@ const DISCOVERY_MAX_DEPTH: usize = 3;
 /// Directory entries discovery visits before giving up (an unfound root is
 /// simply kept, the safe direction).
 const DISCOVERY_MAX_ENTRIES: usize = 50_000;
+
+/// Largest marker that is read. Cargo's own are a few KiB at most.
+const MARKER_READ_LIMIT: u64 = 1024 * 1024;
 
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
@@ -94,12 +104,12 @@ pub struct BuildRoot {
 }
 
 /// Whether `dir` holds a cargo marker that is a regular file (not a symlink
-/// that could point outside the worktree) with genuine cargo content.
+/// that could point outside the worktree) of a sane size with genuine cargo
+/// content.
 fn has_regular_marker(dir: &Path) -> bool {
     BUILD_TREE_MARKERS.iter().any(|name| {
-        let path = dir.join(name);
-        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-            && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
+        crate::fs_util::read_regular_bounded(&dir.join(name), MARKER_READ_LIMIT)
+            .is_some_and(|bytes| is_build_tree_marker(name, &bytes))
     })
 }
 
@@ -118,6 +128,25 @@ fn symlink_targets_build_tree(path: &Path) -> bool {
 /// descended into, so nested markers under it are not reported separately.
 #[must_use]
 pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
+    walk_build_roots(worktree, &|| false, &symlink_targets_build_tree)
+}
+
+/// [`discover_build_roots`] for a caller confined to `worktree`: a symlink is
+/// passed over without opening anything behind it, and the walk ends as soon
+/// as `stop` says so. Worktree-relative paths of the real roots found.
+#[must_use]
+pub fn discover_own_build_roots(worktree: &Path, stop: &dyn Fn() -> bool) -> Vec<String> {
+    walk_build_roots(worktree, stop, &|_| false)
+        .into_iter()
+        .map(|root| root.rel)
+        .collect()
+}
+
+fn walk_build_roots(
+    worktree: &Path,
+    stop: &dyn Fn() -> bool,
+    report_symlink: &dyn Fn(&Path) -> bool,
+) -> Vec<BuildRoot> {
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(worktree.to_path_buf(), String::new(), 0)];
     let mut visited = 0usize;
@@ -127,10 +156,14 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > DISCOVERY_MAX_ENTRIES {
+            if visited > DISCOVERY_MAX_ENTRIES || stop() {
                 break 'walk;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            // BuildRoot carries a UTF-8 path. A lossy spelling could identify
+            // a different directory when the caller joins it to the worktree.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if DISCOVERY_SKIP.contains(&name.as_str()) {
                 continue;
             }
@@ -144,7 +177,7 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
             };
             let path = entry.path();
             if file_type.is_symlink() {
-                if symlink_targets_build_tree(&path) {
+                if report_symlink(&path) {
                     found.push(BuildRoot {
                         rel: child_rel,
                         symlink: true,
@@ -152,7 +185,9 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
                 }
                 continue;
             }
-            if !file_type.is_dir() {
+            // The caller checks tracking against the outer worktree's index.
+            // A submodule, linked checkout or embedded repository has its own.
+            if !file_type.is_dir() || !crate::fs_util::git_metadata_absent(&path) {
                 continue;
             }
             if has_regular_marker(&path) {
@@ -231,6 +266,62 @@ fn is_triple_dir(dir: &Path) -> bool {
     any
 }
 
+/// The profile directories whose generated folders [`generated_dirs`] names.
+const GENERATED_PROFILES: [&str; 2] = ["debug", "release"];
+
+/// The folders of a profile directory that hold only what cargo and its
+/// build scripts generate. `.fingerprint` comes first: without it cargo
+/// rebuilds, whatever else an interrupted removal left behind.
+const GENERATED_SUBDIRS: [&str; 4] = [".fingerprint", "build", "deps", "incremental"];
+
+/// The generated folders of the cargo build root `root`: `.fingerprint`,
+/// `build`, `deps` and `incremental` under `debug` and `release`, at the root
+/// and in each child cargo marked as a target directory of its own (a
+/// target-triple directory). The caller has verified the root's own marker.
+///
+/// Every component, the root and the folder itself included, is a real
+/// directory without Git metadata. A repository anywhere on that path has an
+/// index of its own, so the caller's check of the outer index says nothing
+/// about the files below it. A component that cannot be inspected counts as
+/// one that holds a repository.
+///
+/// Unlike [`prove_build_tree`] this says nothing about the rest of the root:
+/// agents keep notes, logs and whole checkouts beside these folders, and a
+/// caller that removes only what is named here leaves all of that in place.
+///
+/// Names nothing once `stop` says so: a root can have any number of children.
+#[must_use]
+pub fn generated_dirs(root: &Path, stop: &dyn Fn() -> bool) -> Vec<PathBuf> {
+    let own_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            && crate::fs_util::git_metadata_absent(path)
+    };
+    if !own_dir(root) {
+        return Vec::new();
+    }
+    let mut targets = vec![root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(root) {
+        let mut marked: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .take_while(|_| !stop())
+            .filter(|path| own_dir(path) && has_regular_marker(path))
+            .collect();
+        marked.sort();
+        targets.extend(marked);
+    }
+    if stop() {
+        return Vec::new();
+    }
+    targets
+        .iter()
+        .flat_map(|target| GENERATED_PROFILES.map(|name| target.join(name)))
+        .filter(|profile| own_dir(profile))
+        .flat_map(|profile| GENERATED_SUBDIRS.map(|name| profile.join(name)))
+        .filter(|dir| own_dir(dir))
+        .collect()
+}
+
 /// Prove that `dir` is nothing but a cargo build tree, or say why not.
 ///
 /// # Errors
@@ -279,18 +370,183 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `Some(true)` when git tracks any file under `rel`, `Some(false)` when it
-/// tracks none, `None` when git cannot answer (callers keep the directory).
-#[must_use]
-pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
+/// Git's output with every pathspec read as the plain path it is, whatever
+/// pathspec settings the environment holds. Git refuses to combine the others
+/// with `--literal-pathspecs`, so they are dropped.
+fn git(worktree: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["ls-files", "-z", "--"])
-        .arg(format!(":(literal,top){rel}"))
+        .arg("--literal-pathspecs")
+        .args(args)
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .output()
         .ok()?;
-    out.status.success().then_some(!out.stdout.is_empty())
+    out.status.success().then_some(out.stdout)
+}
+
+/// Resolve the checkout itself, including the reciprocal registration of a
+/// linked worktree. Git's normal upward search can otherwise select a parent
+/// clone when a nested worktree loses its .git file.
+pub(crate) fn checkout_git_dir(worktree: &Path) -> Option<PathBuf> {
+    let worktree = worktree.canonicalize().ok()?;
+    let dot_git = worktree.join(".git");
+    let marker = dot_git.symlink_metadata().ok()?;
+    let roots = git(
+        &worktree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let mut paths = roots.strip_suffix(b"\n")?.split(|&byte| byte == b'\n');
+    let top = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    let admin = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    let common = Path::new(OsStr::from_bytes(paths.next()?))
+        .canonicalize()
+        .ok()?;
+    if paths.next().is_some() || top != worktree {
+        return None;
+    }
+    if marker.is_file() {
+        // Git can store this backlink relative to the administration directory.
+        let backlink = crate::fs_util::read_regular_bounded(&admin.join("gitdir"), 65536)?;
+        let path = Path::new(OsStr::from_bytes(backlink.strip_suffix(b"\n")?));
+        (admin.parent()? == common.join("worktrees")
+            && admin.join(path).canonicalize().ok()? == dot_git)
+            .then_some(admin)
+    } else {
+        (marker.is_dir() && admin == dot_git && common == admin).then_some(admin)
+    }
+}
+
+/// Entries of a `.git` directory that hold no commit and no name for one.
+const GIT_STAND_IN: &[&str] = &["HEAD", "config", "description", "hooks", "info"];
+
+/// Whether the `.git` directory in `dir` serves no checkout but `dir`, so its
+/// history can go when `dir` does. `false` when Git cannot say.
+///
+/// `core.worktree` can name a checkout elsewhere, which Git resolves. After
+/// `git init --separate-git-dir` only that checkout's own gitfile records the
+/// link, and Git takes `dir` for the working tree. What gives it away is an
+/// index that lists files of which none is here.
+///
+/// Tests also fake a repository with a bare `.git` directory. One holding
+/// nothing but [`GIT_STAND_IN`] entries has no history to lose.
+pub(crate) fn owns_its_git_dir(dir: &Path) -> bool {
+    let stand_in = fs::read_dir(dir.join(".git")).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                GIT_STAND_IN
+                    .iter()
+                    .any(|name| entry.file_name() == OsStr::new(name))
+            })
+        })
+    });
+    if stand_in {
+        return true;
+    }
+    if checkout_git_dir(dir).is_none() {
+        return false;
+    }
+    git(dir, &["ls-files", "-z"]).is_some_and(|files| {
+        files.is_empty() || paths(&files).any(|file| fs::symlink_metadata(dir.join(file)).is_ok())
+    })
+}
+
+/// The paths of a NUL-terminated Git listing.
+fn paths(listing: &[u8]) -> impl Iterator<Item = &Path> {
+    listing
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| Path::new(OsStr::from_bytes(path)))
+}
+
+/// The worktree-relative files at `rel` that make the checkout dirty as
+/// untracked, or `None` when Git cannot list them.
+pub(crate) fn untracked_files_under(worktree: &Path, rel: &str) -> Option<Vec<PathBuf>> {
+    git(
+        worktree,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            rel,
+        ],
+    )
+    .map(|listing| paths(&listing).map(Path::to_path_buf).collect())
+}
+
+/// Whether the index or HEAD records a submodule at a directory above `rel`.
+/// Its files are tracked in its own index, so the outer one lists nothing
+/// below it. With its `.git` missing, that record is the only sign of it.
+fn below_a_submodule(worktree: &Path, rel: &str) -> Option<bool> {
+    let above: Vec<&str> = rel.match_indices('/').map(|(i, _)| &rel[..i]).collect();
+    // Git would list everything without a pathspec.
+    if above.is_empty() {
+        return Some(false);
+    }
+    for query in [
+        &["ls-files", "--stage", "-z", "--"][..],
+        &["ls-tree", "-z", "--full-tree", "HEAD", "--"][..],
+    ] {
+        // Both print `<mode> <object...>\t<path>`.
+        let records = git(worktree, &[query, &above[..]].concat())?;
+        let submodule = records.split(|&byte| byte == 0).any(|record| {
+            record.starts_with(b"160000 ")
+                && above.iter().any(|dir| {
+                    record
+                        .strip_suffix(dir.as_bytes())
+                        .is_some_and(|rest| rest.ends_with(b"\t"))
+                })
+        });
+        if submodule {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Git's cached-path listing for the fixed-name artifact sweep.
+pub(crate) fn index_tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
+    git(worktree, &["ls-files", "-z", "--", rel]).map(|paths| !paths.is_empty())
+}
+
+/// Whether the worktree's index or HEAD tracks anything at `rel`.
+/// An unavailable index or an inconclusive Git query returns `None`, and so
+/// does a path below a recorded submodule, which has an index of its own.
+#[must_use]
+pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
+    // ls-files can succeed with an empty listing when the index is missing.
+    // Linked worktrees have their own index, so resolve its path through Git.
+    let index = git(worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = Path::new(OsStr::from_bytes(index.strip_suffix(b"\n")?));
+    if index != checkout_git_dir(worktree)?.join("index")
+        || !fs::symlink_metadata(index).ok()?.is_file()
+    {
+        return None;
+    }
+    if index_tracks_files_under(worktree, rel)? {
+        return Some(true);
+    }
+    if below_a_submodule(worktree, rel)? {
+        return None;
+    }
+    // A staged removal leaves paths tracked in HEAD even when the index
+    // no longer lists them. A tree entry suffices without listing its files.
+    let head_entries = git(worktree, &["ls-tree", "-z", "--full-tree", "HEAD", "--", rel])?;
+    Some(!head_entries.is_empty())
 }
 
 /// What `name` resolves to inside `dir`, without following it when it is a

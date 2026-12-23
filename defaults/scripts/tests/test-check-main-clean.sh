@@ -1486,6 +1486,9 @@ else
 fi
 rm -rf "${REPO:?}"
 
+# Header written by Cargo in a target directory's cache tag.
+cargo_cache_tag=$'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.'
+
 # -------- Test: --quarantine never stashes a cargo target tree (#11075) --------
 echo "Test 11075: --quarantine excludes CACHEDIR.TAG trees from refs/stash"
 REPO=$(make_repo_with_source)
@@ -1493,11 +1496,11 @@ SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11075.txt"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
 for d in target-x .cargo-target; do
     mkdir -p "$REPO/$d/debug"
-    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n' > "$REPO/$d/CACHEDIR.TAG"
+    printf '%s\n' "$cargo_cache_tag" > "$REPO/$d/CACHEDIR.TAG"
     printf 'bin\n' > "$REPO/$d/debug/artifact.o"
 done
 mkdir -p "$REPO/target-staged"
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/target-staged/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-staged/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-staged/a.o"
 git -C "$REPO" add target-staged
 # An untagged target/ is hand-authored content and MUST still be rescued.
@@ -1533,19 +1536,18 @@ printf 'CACHEDIR.TAG\n.rustc_info.json\n' >> "$REPO/.gitignore"
 git -C "$REPO" commit -q -am "ignore cargo markers"
 SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11075b.txt"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
-SIG='Signature: 8a477f597d28d172789f06886806bc55'
 mkdir -p "$REPO/target-x/debug" "$REPO/cargo-out/debug" "$REPO/target-staged" "$REPO/nested/target-y/debug"
-printf '%s\n' "$SIG" > "$REPO/target-x/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-x/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-x/debug/artifact.o"
 # No CACHEDIR.TAG at all: only cargo's .rustc_info.json (the #9748 / #9989 shape).
 printf '{"rustc_fingerprint":1234,"outputs":{}}\n' > "$REPO/cargo-out/.rustc_info.json"
 printf 'bin\n' > "$REPO/cargo-out/debug/b.o"
 # Staged artifacts beside an ignored marker (`git add` skips the marker itself).
-printf '%s\n' "$SIG" > "$REPO/target-staged/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-staged/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-staged/a.o"
 git -C "$REPO" add target-staged
 # A tree nested in a collapsed untracked parent next to real work.
-printf '%s\n' "$SIG" > "$REPO/nested/target-y/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/nested/target-y/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/nested/target-y/debug/c.o"
 printf 'notes\n' > "$REPO/nested/notes.txt"
 printf 'def leaked(): pass\n' > "$REPO/leaked_module.py"
@@ -1574,7 +1576,7 @@ echo "Test 11075c: a root-level CACHEDIR.TAG never suppresses the rescue"
 REPO=$(make_repo_with_source)
 SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11075c.txt"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/CACHEDIR.TAG"
 printf '{"rustc_fingerprint":1}\n' > "$REPO/.rustc_info.json"
 mkdir -p "$REPO/src"; printf 'work\n' > "$REPO/src/real.rs"
 printf 'modified tracked content\n' > "$REPO/tracked_source.py"
@@ -1597,7 +1599,7 @@ git -C "$REPO" add .gitignore && git -C "$REPO" commit -qm "ignore tags"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
 # (a) valid tag that is gitignored, plus a staged copy of its artifact
 mkdir -p "$REPO/target-ign/debug"
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/target-ign/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-ign/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-ign/debug/artifact.o"
 printf 'bin\n' > "$REPO/target-ign/debug/staged.o"
 git -C "$REPO" add target-ign/debug/staged.o
@@ -1610,7 +1612,7 @@ mkdir -p "$REPO/notcargo"
 printf '{"other":1}\n' > "$REPO/notcargo/.rustc_info.json"
 printf 'keep\n' > "$REPO/notcargo/keep.txt"
 # (d) root-level tag must not turn every path into "build output"
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/CACHEDIR.TAG"
 printf 'def real(): pass\n' > "$REPO/real_work.py"
 out=$( cd "$REPO" && "$SCRIPT" --baseline "$SNAP" --quarantine --label "run=R issue=11075" 2>&1 ); RC=$?
 STASH_FILES=$( { git -C "$REPO" ls-tree -r --name-only 'stash@{0}^3' 2>/dev/null; git -C "$REPO" ls-tree -r --name-only 'stash@{0}' 2>/dev/null; git -C "$REPO" ls-tree -r --name-only 'stash@{0}^2' 2>/dev/null; } )
@@ -1641,7 +1643,7 @@ for mode in old missing; do
     SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11075e.txt"
     ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
     mkdir -p "$REPO/target-x/debug"
-    printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/target-x/CACHEDIR.TAG"
+    printf '%s\n' "$cargo_cache_tag" > "$REPO/target-x/CACHEDIR.TAG"
     printf 'bin\n' > "$REPO/target-x/debug/artifact.o"
     printf 'def leaked(): pass\n' > "$REPO/leaked_module.py"
     if [[ "$mode" == old ]]; then

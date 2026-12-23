@@ -243,8 +243,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
 - **The periodic seat pass** (idle, every seat and every registered clone):
   a leased maintenance verb — the account's exclusive lease, the container
   proven running and idle, and **no `prepare` step**, so a dirty seat still
-  gets its pass — removes step scratch (`cache/<role>-<n>.*`, top-level
-  `*-tmp` and `<role>-<n>.*` dirs) older than
+  gets its pass — removes step scratch (`cache/<role>-<n>.*`,
+  `work/<role>-<n>.<rand>` directories, and top-level `*-tmp` and
+  `<role>-<n>.*` directories) older than
   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, reaps a linked
   worktree only when it is clean, fully published, unlocked, in-volume, and
   its branch has a confirmed **merged** PR at that exact tip past
@@ -413,6 +414,80 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   that reached no seat at all turns the next eager-reclaim `ALERT` from
   "ran out of candidates" into "the seat pass could not run" with that
   cause; a walk whose seats ran and found nothing keeps the old wording.
+- **Reproducible build and test caches** (#17445). One fleet seat's volume
+  reached 311.5 GB — 77.81 GiB of it in 23 idle `target/` directories inside
+  worktrees the pass preserves by design (detached, open PR, unmerged,
+  dirty), ~19 GiB in `pytest-of-loom` trees and ~15 GiB in non-git scratch
+  no shape above matched. The same pass now takes them, each past the same
+  `maxAgeHours` floor and under the same idle-seat precondition:
+  - **Cargo build trees inside worktrees.** In every in-volume, unlocked
+    worktree it enumerates — kept or about to be reaped — a directory cargo
+    marked loses the folders cargo generates: `.fingerprint`, `build`, `deps`
+    and `incremental` under `debug` and `release`, at its root and in a
+    target-triple directory carrying its own Cargo cache tag. Everything else
+    in the tree stays, along with the worktree: agents keep handbacks, reviews
+    and probes in `target/`. A file someone put **inside** one of those four
+    folders goes with it (operator, 2026-12-22): every real build has archives
+    and build-script output there that cannot be told from user work.
+    The marker (`CACHEDIR.TAG` or `.rustc_info.json`) must be a regular file
+    of at most 1 MiB with Cargo-specific content; a cache tag needs both the shared signature
+    and Cargo's creator line. Git must resolve the listed checkout, its
+    administration directory and its backlink to the same registration. Its
+    index must be readable, and both that index and `HEAD` must show no
+    tracked paths under the directory and no submodule above it, so a
+    submodule that lost its `.git` file keeps its trees. Discovery opens nothing through a
+    symlink, stops when a maintenance turn's budget does, and stops at nested
+    Git repositories, including submodules. A generated folder stays when it holds
+    Git metadata (`.git`, or `HEAD` with `objects` or `commondir`), or when any directory on the way to it does: the marked
+    child, the profile directory or the root itself. The newest mtime anywhere beneath the tree must be past
+    the age floor, so one recent note keeps all of it.
+    A tree also stays when its generated folders hold the only files Git
+    reports in it: without them the checkout could look clean, on this pass or
+    a later one, and go whole with the ignored files in it. It is freed when
+    Git ignores those folders, or also reports a file elsewhere in the tree,
+    which the pass leaves in place. Whether a checkout is clean is read before
+    its trees are freed.
+    One `reaper.removal` span per tree,
+    `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
+    untracked `target/` still pins an otherwise clean, merged checkout; an
+    ignored one goes with it, as before.
+  - **`pytest-of-<user>` trees** under `cache/`, `work/` and the container's
+    `/tmp` (up to three levels down, so a step's `mktemp` scratch is
+    covered); `kind = "pytest"`. The root needs numbered `pytest-<n>` runs
+    and may contain pytest's current-run link and cleanup directories. Git
+    repositories at the root are kept. Self-contained fixture repositories
+    inside runs are reclaimed with the runs. Gitfiles, repositories with
+    linked worktrees, and a `.git` directory that serves a checkout elsewhere
+    (`core.worktree`, `git init --separate-git-dir`) or that Git cannot read
+    keep their enclosing pytest tree. Discovery uses real scan roots and skips
+    Git repositories, `.loom`, `.identity`, `.claude`, `.git`, `node_modules`
+    and `.venv`.
+  - **Step scratch under `work/`.** Real `<role>-<n>.<rand>` directories
+    qualify when the role is known and the suffix is six or eight alphanumeric
+    characters, including a letter. New activity anywhere below a step keeps
+    it.
+    Before either scratch sweep, the pass lists each recorded clone's Git
+    worktrees. It preserves scratch candidates inside, containing, or equal
+    to a registered checkout, including locked and detached checkouts. An
+    incomplete inventory, including a missing clone identity or an
+    unresolved locked registration, stops cleanup and is reported as an
+    inspection error. Step scratch containing nested Git metadata is kept,
+    and so is all scratch below a scan root that is itself a checkout.
+
+  A maintenance turn whose budget runs out starts no further removal, also
+  when it runs out while a tree or a checkout is still being inspected.
+
+  Each class has its own counters on the verb's outcome (`build_trees_*`,
+  `pytest_*`, `tmp_pytest_bytes`). Missing counters default
+  to zero for older session images. Build-tree, pytest, scratch and
+  worktree measurements count a file's length once when the removal unlinks
+  its last hard link. An inode still linked outside the removal contributes
+  zero bytes.
+  Pytest removals on the container's separate `/tmp` tmpfs contribute only
+  to `tmp_pytest_bytes` and the removal records and counts. A tmpfs-only
+  cleanup counts as an empty disk pass. The walk's completion line and the
+  per-seat line report removal counts (`… {} clone(s), {} build
+  tree(s), {} pytest tree(s)`), and the `reclaim` `reaper.pass` span carries their counts and bytes.
 
 The walk exports the same facts to the store (#17217): one `loom.seat_reclaim`
 span per seat, ran or skipped — the seat's account name, the host, the

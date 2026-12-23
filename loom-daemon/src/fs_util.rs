@@ -253,6 +253,37 @@ pub fn dir_size_bytes(path: &Path) -> Option<u64> {
     fs::read_dir(path).ok().map(sum_entries)
 }
 
+/// The bytes of the regular file at `path`, or `None` when it is anything
+/// else or holds more than `limit` bytes. The type is read from the opened
+/// file: a symlink is not followed, and a FIFO put there after an earlier
+/// check cannot block the open.
+pub(crate) fn read_regular_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// True when the directory has neither a `.git` entry nor a Git directory's
+/// `HEAD` with `objects` or `commondir`: one can keep its objects elsewhere
+/// and still hold private refs. Symlinks and inspection errors are treated
+/// as possible Git metadata.
+#[must_use]
+pub(crate) fn git_metadata_absent(dir: &Path) -> bool {
+    let absent = |name| matches!(fs::symlink_metadata(dir.join(name)), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    absent(".git") && (absent("HEAD") || (absent("objects") && absent("commondir")))
+}
+
 /// Best-effort byte size of `path`, which may be a file or a directory tree:
 /// a non-directory (including a symlink, never followed) is its own length, a
 /// directory is [`dir_size_bytes`], and anything unreadable is `0`. The

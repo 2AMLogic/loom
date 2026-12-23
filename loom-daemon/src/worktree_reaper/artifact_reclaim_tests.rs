@@ -69,6 +69,14 @@ fn worktree(root: &Path, name: &str) -> PathBuf {
     wt.canonicalize().unwrap()
 }
 
+/// [`worktree`] with a commit. Without an index and a `HEAD`, git cannot say
+/// that a discovered cargo root is untracked, and it is kept for that alone.
+fn committed_worktree(root: &Path, name: &str) -> PathBuf {
+    let wt = worktree(root, name);
+    commit_file(&wt, "Cargo.lock", "lock\n", "seed");
+    wt
+}
+
 /// Put `bytes` of build output under `dir`.
 fn fill(dir: &Path, bytes: usize) {
     fs::create_dir_all(dir.join("debug/deps")).unwrap();
@@ -781,7 +789,7 @@ fn a_cargo_root_inside_a_kept_directory_shares_its_keep_decision() {
     use crate::generated_artifact::build_tree::tests::cargo_tree;
 
     let tmp = tempfile::tempdir().unwrap();
-    let wt = worktree(tmp.path(), "issue-44");
+    let wt = committed_worktree(tmp.path(), "issue-44");
     cargo_tree(&wt.join("target/cargo"));
     let checkout = wt.join("target/cargo/tmp/source");
     let rev = plant(Nested::Checkout, &checkout, tmp.path());
@@ -810,7 +818,7 @@ fn replacing_a_fixed_directory_during_discovery_keeps_its_new_cargo_child() {
     use crate::generated_artifact::build_tree::tests::cargo_tree;
 
     let tmp = tempfile::tempdir().unwrap();
-    let wt = worktree(tmp.path(), "issue-48");
+    let wt = committed_worktree(tmp.path(), "issue-48");
     let target = wt.join("target");
     let replacement = tmp.path().join("replacement");
     let previous = tmp.path().join("previous");
@@ -1053,7 +1061,7 @@ fn names_the_volume_resolves_in_another_case_keep_their_directories() {
     use crate::generated_artifact::build_tree::tests::{cargo_tree, volume_folds_case};
 
     let tmp = tempfile::tempdir().unwrap();
-    let wt = worktree(tmp.path(), "issue-47");
+    let wt = committed_worktree(tmp.path(), "issue-47");
     cargo_tree(&wt.join("Target/cargo"));
     let checkout = wt.join("Target/cargo/tmp/source");
     plant(Nested::Checkout, &checkout, tmp.path());
@@ -1197,7 +1205,7 @@ fn a_directory_the_nested_repository_walk_cannot_finish_is_kept() {
     use crate::generated_artifact::build_tree::tests::cargo_tree;
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
-    let wt = worktree(tmp.path(), "issue-42");
+    let wt = committed_worktree(tmp.path(), "issue-42");
     fill(&wt.join("target"), 1024);
     fill(&wt.join("node_modules"), 1024);
     cargo_tree(&wt.join("target/cargo"));
