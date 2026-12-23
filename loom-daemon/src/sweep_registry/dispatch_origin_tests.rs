@@ -2,9 +2,10 @@
 //! (`dispatch_origin`), and only an operator re-dispatch reports
 //! `trigger=operator_redispatch`.
 //!
-//! One test per in-process dispatch path (work finder, epic supervisor,
-//! watchdog, reaper) drives that path's real caller and reads the origin off
-//! the sweep's start facts. The IPC paths (operator CLI, MCP, ChatOps, legacy
+//! One test per in-process dispatch path (work finder, watchdog, reaper)
+//! drives that path's real caller and reads the origin off the sweep's start
+//! facts. The epic supervisor was a fourth until it stopped dispatching
+//! sweeps (#11911). The IPC paths (operator CLI, MCP, ChatOps, legacy
 //! clients) are covered in `ipc/tests/dispatch_origin.rs`,
 //! `cli/dispatch.rs` and `safehouse_chatops/tests.rs`.
 
@@ -62,7 +63,6 @@ fn every_origin_is_recorded_and_only_an_operator_redispatch_says_so() {
     let origins = [
         DispatchOrigin::Operator,
         DispatchOrigin::WorkFinder,
-        DispatchOrigin::EpicSupervisor,
         DispatchOrigin::Watchdog,
         DispatchOrigin::ReaperRetry,
         DispatchOrigin::Unknown,
@@ -168,23 +168,6 @@ fn the_work_finder_records_its_origin() {
 
     let registry = registry.lock().unwrap();
     assert_eq!(recorded_for_issue(&registry, 1_144_430).0.as_deref(), Some("work_finder"));
-}
-
-/// The epic supervisor's production dispatcher records `epic_supervisor`.
-#[test]
-#[serial]
-fn the_epic_supervisor_records_its_origin() {
-    use crate::epic_supervisor::EpicDispatcher;
-    let dir = tempdir().unwrap();
-    let (registry, _rec) = fixture_registry(dir.path());
-    let spawn_bin = registry.config().spawn_bin.clone().unwrap();
-    let registry = Arc::new(Mutex::new(registry));
-    let mut dispatcher =
-        crate::epic_supervisor::forge::SpawnDispatcher::new(spawn_bin, registry.clone());
-    dispatcher.dispatch_sweep(1_144_400, 1_144_440).unwrap();
-
-    let registry = registry.lock().unwrap();
-    assert_eq!(recorded_for_issue(&registry, 1_144_440).0.as_deref(), Some("epic_supervisor"));
 }
 
 /// A watchdog recovery (here the mid-build-death watchdog) records

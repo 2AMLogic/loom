@@ -78,12 +78,19 @@ struct Capabilities {
     /// in-container and passes Codex the trust waiver, so a host may admit
     /// `Trust::Sealed` for a guarded role on this image.
     sealed_trust: bool,
+    /// `config get champion.standingAuthorizations` answers with the set the
+    /// dispatching host passed, never the clone's own tiers (#17695), so a
+    /// host may run Champion on this image.
+    dispatched_standing_auth: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
 /// the answer is a property of the code the container is already running.
 fn capabilities() -> Capabilities {
-    Capabilities { sealed_trust: true }
+    Capabilities {
+        sealed_trust: true,
+        dispatched_standing_auth: true,
+    }
 }
 
 #[derive(clap::Args)]
@@ -3671,7 +3678,10 @@ mod capabilities_tests {
     #[test]
     fn the_report_names_sealed_trust_and_the_control_version_is_unchanged() {
         let report = serde_json::to_value(capabilities()).unwrap();
-        assert_eq!(report, serde_json::json!({"sealed_trust": true}));
+        assert_eq!(
+            report,
+            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+        );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.
         let control: serde_json::Value = serde_json::to_value(bundle::Report {

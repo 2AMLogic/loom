@@ -97,6 +97,16 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
     // (`1|5|20|60|+inf`, a closed set of five).
     "le",
+    // #17720: `loom.codex_session.image` / `image_rolls` — the session
+    // image version a seat runs (`version`) and the one expected of it
+    // (`expected`): a release tag or a digest, never a repository path; and
+    // the closed `present|absent|unknown` result of what a seat kept through
+    // a roll (its volume, its profile, its credential).
+    "version",
+    "expected",
+    "volume",
+    "profile",
+    "credential",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -634,6 +644,15 @@ macro_rules! metric_name_table {
             /// Ready candidates the work finder saw in one tick.
             DispatchCandidates = "loom.dispatch.candidates",
 
+            /// Candidates that passed every per-item skip reason in one tick
+            /// (#17721): runnable work, whether or not a slot, pool or rate
+            /// limit then stopped it. Emitted beside `loom.dispatch.candidates`.
+            DispatchEligible = "loom.dispatch.eligible",
+
+            /// `1` while a rate limit or a workspace hold keeps work out of
+            /// the tick, labelled `reason` (#17721); `0` included every tick.
+            DispatchHeld = "loom.dispatch.held",
+
             /// Items the work finder can draw right now, labelled `repo` and `step`
             /// (#12734): the canonical "dispatchable depth".
             DispatchPoolItems = "loom.dispatch.pool_items",
@@ -998,6 +1017,22 @@ macro_rules! metric_name_table {
             /// that sent nothing): one point per invocation (#16348).
             CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
 
+            /// Per session-managed Codex seat with a container, one point: the
+            /// session image it runs. Labelled `account`, `container`,
+            /// `state` ∈ `current`, `mismatch`, `unknown` (whether the running
+            /// image is the expected one), `kind` ∈ `release`, `latest`,
+            /// `digest`, `override`, `explicit`, `version` (the running
+            /// image's tag or digest) and `expected` (the expected image's,
+            /// or `unknown`) (#17720).
+            CodexSessionImage = "loom.codex_session.image",
+
+            /// Session image roll outcomes per seat: one point per recorded
+            /// roll attempt, by `outcome` (`rolled`, `deferred`, `failed`,
+            /// `kept`), a closed `reason`, the image versions `version` (what
+            /// the seat ran) and `expected` (the roll's target), and what the
+            /// seat kept (`volume`, `profile`, `credential`) (#17720).
+            CodexSessionImageRolls = "loom.codex_session.image_rolls",
+
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
             AgentScopePeakMemoryBytes = "loom.agent_scope.peak_memory_bytes",
@@ -1160,7 +1195,8 @@ impl MetricName {
             | Self::FleetDispatchRefusals
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
-            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
+            | Self::CodexSessionResetCreditConsumes
+            | Self::CodexSessionImageRolls => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1171,12 +1207,14 @@ impl MetricName {
         match self {
             Self::DispatchDecisions
             | Self::DispatchCandidates
+            | Self::DispatchEligible
             | Self::DispatchPoolItems
             | Self::DispatchExcludedItems
             | Self::QueueStarved
             | Self::QueueStarvedByReason
             | Self::QueueDispatchWaitSamples => "{issue}",
             Self::DispatchMaxConcurrent | Self::DispatchCapTerm => "{sweep}",
+            Self::DispatchHeld => "1",
             Self::QueueIssues
             | Self::QueueSeen
             | Self::QueueAlreadyLanded
@@ -1238,6 +1276,8 @@ impl MetricName {
             | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
             Self::CodexSessionResetCreditConsumes => "{attempt}",
+            Self::CodexSessionImage => "1",
+            Self::CodexSessionImageRolls => "{roll}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1262,6 +1302,12 @@ impl MetricName {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
             Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
+            Self::DispatchEligible => {
+                "Candidates that passed every per-item skip reason this tick: runnable work."
+            }
+            Self::DispatchHeld => {
+                "1 while a rate limit or a workspace hold keeps work out of the tick, by reason."
+            }
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."
@@ -1429,6 +1475,14 @@ impl MetricName {
             Self::CodexSessionResetCreditConsumes => {
                 "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
                  one per invocation, by account and outcome."
+            }
+            Self::CodexSessionImage => {
+                "Codex session seat image: 1 per seat with a container, by running image version, \
+                 expected version, kind and whether they match."
+            }
+            Self::CodexSessionImageRolls => {
+                "Session image roll outcomes per Codex seat, by outcome and reason, with the image \
+                 versions and what the seat kept."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."

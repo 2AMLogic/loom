@@ -38,7 +38,9 @@ pub(crate) fn mixed_tree(dir: &Path) {
     write(&dir.join("notes.rs"), b"fn hand_written() {}\n");
 }
 
+/// A repository with one commit at `dir`, created if absent.
 pub(crate) fn seeded_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["config", "user.email", "t@example.com"]);
     git(dir, &["config", "user.name", "t"]);
@@ -213,6 +215,156 @@ fn a_non_git_directory_reports_no_user_work() {
     write(&tmp.path().join("loose.rs"), b"x");
     assert!(!has_untracked_user_work(tmp.path()));
     assert_eq!(tracks_files_under(tmp.path(), "x"), None);
+}
+
+/// The child half of [`tracks_files_under_ignores_the_git_environment`]:
+/// this test binary run again with `GIT_*` in the environment, printing the
+/// public function's answer. Inert when it is run on its own.
+#[test]
+fn child_tracks_files_under_under_an_inherited_git_environment() {
+    let Some(worktree) = std::env::var_os("LOOM_TEST_TRACKS_FILES_UNDER") else {
+        return;
+    };
+    let worktree = PathBuf::from(worktree);
+    let tracked = tracks_files_under(&worktree, "vendored-target");
+    let untracked = tracks_files_under(&worktree, "loose-target");
+    println!("answers: {tracked:?} {untracked:?}");
+}
+
+/// #17688: `GIT_LITERAL_PATHSPECS=1`, `GIT_DIR` and `GIT_INDEX_FILE` each
+/// make a directory the worktree tracks list as empty when they are
+/// inherited, from a hook or a wrapper the daemon was started in. Setting
+/// them here would reach every other test that runs Git at the same time,
+/// so the question is put to a child process: this test binary, run with
+/// the variable set, asking [`tracks_files_under`] itself.
+#[test]
+fn tracks_files_under_ignores_the_git_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    seeded_repo(wt);
+    write(&wt.join("vendored-target/CACHEDIR.TAG"), SIG.as_bytes());
+    git(wt, &["add", "vendored-target"]);
+    cargo_tree(&wt.join("loose-target"));
+    let other = tmp.path().join("other");
+    seeded_repo(&other);
+
+    let test =
+        concat!(module_path!(), "::child_tracks_files_under_under_an_inherited_git_environment");
+    let test = test.split_once("::").map_or(test, |(_, path)| path);
+    for (name, value) in [
+        ("GIT_LITERAL_PATHSPECS", "1".to_string()),
+        ("GIT_DIR", other.join(".git").display().to_string()),
+        ("GIT_INDEX_FILE", other.join(".git/index").display().to_string()),
+        ("GIT_WORK_TREE", other.display().to_string()),
+    ] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("LOOM_TEST_TRACKS_FILES_UNDER", wt)
+            .env(name, &value)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name}={value}: {stdout}");
+        assert!(stdout.contains("answers: Some(true) Some(false)"), "{name}={value}: {stdout}");
+    }
+}
+
+#[test]
+fn git_drops_every_git_variable_and_nothing_else() {
+    // Only the two variables are echoed: the environment is never printed.
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "echo \"git=${GIT_DIR-unset} kept=${LOOM_TEST_KEPT-unset}\"",
+        ])
+        .env("GIT_DIR", "/elsewhere/.git")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("LOOM_TEST_KEPT", "yes");
+    let out = git_output(&mut command).unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "git=unset kept=yes");
+}
+
+/// #17688: the worktree's index speaks for a directory only when the
+/// worktree's own repository owns it. Another repository is named; no
+/// answer is an error, never "the worktree's".
+#[test]
+fn the_repository_owning_a_directory_is_named_or_admitted_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Canonical, as the reaper names it: Git's top level is a real path.
+    let wt = tmp.path().canonicalize().unwrap();
+    seeded_repo(&wt);
+
+    // The worktree's own: at the top and below plain directories.
+    assert_eq!(repository_owning(&wt, ".loom-target"), Ok(None));
+    fs::create_dir_all(wt.join("src/x")).unwrap();
+    assert_eq!(repository_owning(&wt, "src/x/target"), Ok(None));
+
+    // An ordinary clone the worktree's index never lists, at the top and below it.
+    seeded_repo(&wt.join("other"));
+    assert_eq!(repository_owning(&wt, "other/target"), Ok(Some("other".into())));
+    fs::create_dir_all(wt.join("other/deep")).unwrap();
+    assert_eq!(repository_owning(&wt, "other/deep/target"), Ok(Some("other".into())));
+
+    // A submodule checkout: `.git` is a file pointing into the worktree's
+    // repository, and the worktree's index lists the checkout as a gitlink.
+    let vendor = wt.join("vendor");
+    seeded_repo(&vendor);
+    let rev = git(&vendor, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(wt.join(".git/modules")).unwrap();
+    fs::rename(vendor.join(".git"), wt.join(".git/modules/vendor")).unwrap();
+    write(&vendor.join(".git"), b"gitdir: ../.git/modules/vendor\n");
+    git(
+        &wt,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{rev},vendor"),
+        ],
+    );
+    assert_eq!(repository_owning(&wt, "vendor/target"), Ok(Some("vendor".into())));
+
+    // The checkout gone: Git resolves to the worktree again, and the index
+    // entry is what is left of the submodule.
+    fs::remove_file(vendor.join(".git")).unwrap();
+    let why = repository_owning(&wt, "vendor/target").unwrap_err();
+    assert!(
+        why.contains(
+            "vendor is a submodule in the worktree's index (mode 160000) but has no checkout"
+        ),
+        "{why}"
+    );
+
+    // A gitfile that points nowhere: Git cannot say, and neither can the reaper.
+    // Its sentence after `fatal:` differs between Git versions, so the
+    // assertions here stop before it.
+    write(&vendor.join(".git"), b"gitdir: /nonexistent/gitdir\n");
+    let why = repository_owning(&wt, "vendor/target").unwrap_err();
+    assert!(why.starts_with("git cannot say which repository owns vendor: fatal:"), "{why}");
+    fs::remove_file(vendor.join(".git")).unwrap();
+
+    // Git failing on the worktree's index is not an answer either.
+    fs::create_dir_all(wt.join("src")).unwrap();
+    let index = fs::read(wt.join(".git/index")).unwrap();
+    fs::write(wt.join(".git/index"), b"invalid index").unwrap();
+    let why = repository_owning(&wt, "src/target").unwrap_err();
+    fs::write(wt.join(".git/index"), &index).unwrap();
+    assert!(
+        why.starts_with("git cannot say whether a submodule lies on the way to src/target: fatal:"),
+        "{why}"
+    );
+
+    // No repository at all.
+    let loose = tempfile::tempdir().unwrap();
+    let plain = loose.path().join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    let why = repository_owning(&plain, "target").unwrap_err();
+    assert!(
+        why.starts_with("git cannot say which repository owns the worktree: fatal:"),
+        "{why}"
+    );
 }
 
 /// #17654: the edges of the nested-repository walk the reaper's end-to-end

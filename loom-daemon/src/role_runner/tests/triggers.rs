@@ -1,4 +1,5 @@
-//! Tests for the curator/auditor/guide event triggers (#10816).
+//! Tests for the auditor/guide event triggers (#10816), and for Curator no
+//! longer having one (#11911).
 //!
 //! The decision ([`should_launch`]) is pure, so most cases drive it directly.
 //! The gate ([`run_with_trigger_gate`]) and the dispatcher wiring are driven
@@ -133,57 +134,33 @@ fn auditor_failed_run_does_not_advance_the_last_audited_sha() {
 
 // -- curator ----------------------------------------------------------------
 
+/// #11911: Curator runs only as a work-finder step, so the role runner has no
+/// Curator trigger: it is not a triggered role, and the production probe has
+/// nothing to observe for it.
 #[test]
-fn curator_skips_with_zero_untriaged_issues() {
-    let d = should_launch("curator", &inputs(Observation::Count(0), None));
-    assert!(!d.launches(), "{d:?}");
-    assert_eq!(trigger_of(&d), Trigger::Debt(UNTRIAGED_AXIS));
-}
-
-#[test]
-fn curator_work_observation_counts_triage_including_revise_send_backs() {
-    // Champion's revise verdict sets `loom:triage` (#11860), so the triage
-    // listing is what observes a pending revision. Every label here must be a
-    // declared registry label: a retired one would count nothing once
-    // `labels migrate` has run.
-    assert!(CURATOR_WORK_LABELS.contains(&"loom:triage"));
-    let reg = crate::label_registry::Registry::embedded();
-    for l in CURATOR_WORK_LABELS {
-        assert!(reg.get(l).is_some(), "{l} is not a declared label");
+fn curator_has_no_event_trigger() {
+    assert!(!is_triggered_role("curator"));
+    for role in ["auditor", "guide"] {
+        assert!(is_triggered_role(role), "{role} keeps its trigger");
+    }
+    match forge_trigger_probe()(Path::new("/nonexistent/repo"), "curator") {
+        Observation::Unobserved(why) => assert!(why.contains("no trigger probe"), "{why}"),
+        other @ Observation::Fingerprint(_) => panic!("curator observed {other:?}"),
     }
 }
 
+/// With event triggers on, a Curator run is never held back and never costs
+/// a probe read: the gate treats it like every other untriggered role.
 #[test]
-fn curator_work_observation_counts_the_blocked_unnamed_queue() {
-    // A repository whose only pending Curator work is `loom:blocked-unnamed`
-    // (#10558) must be observed, or event triggers wait out the quiet ceiling.
-    assert!(CURATOR_WORK_LABELS.contains(&"loom:blocked-unnamed"));
-    let d = should_launch("curator", &inputs(Observation::Count(1), None));
-    assert!(d.launches(), "{d:?}");
-}
-
-#[test]
-fn curator_launches_with_untriaged_issues() {
-    let d = should_launch("curator", &inputs(Observation::Count(3), None));
-    assert!(d.launches(), "{d:?}");
-    assert_eq!(trigger_of(&d), Trigger::Debt(UNTRIAGED_AXIS));
-}
-
-#[test]
-fn curator_unobserved_listing_fails_open_with_floor() {
-    let d = should_launch("curator", &inputs(unobserved(), None));
-    assert!(d.launches(), "{d:?}");
-    assert_eq!(trigger_of(&d), Trigger::Floor);
-}
-
-#[test]
-fn curator_gate_skip_spawns_nothing_and_is_not_a_failure() {
-    let (p, calls) = probe(Observation::Count(0));
-    let (out, ran) = gate(enabled(), &p, ledger(), "curator", RoleTickOutcome::Success);
-    assert!(!ran);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(out, RoleTickOutcome::QueueEmpty);
-    assert!(!crate::role_tick_telemetry::classify(&out).0.spawned());
+fn curator_is_never_gated_even_with_event_triggers_on() {
+    let (p, calls) = probe(fingerprint(SHA_A));
+    let l = ledger();
+    for _ in 0..2 {
+        let (out, ran) = gate(enabled(), &p, l, "curator", RoleTickOutcome::Success);
+        assert!(ran, "curator runs on every call");
+        assert_eq!(out, RoleTickOutcome::Success);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no probe read for curator");
 }
 
 // -- guide ------------------------------------------------------------------
@@ -236,7 +213,6 @@ fn set_fingerprint_ignores_order_and_duplicates() {
 fn quiet_ceiling_launches_with_floor_whatever_the_input() {
     for (role, obs, last) in [
         ("auditor", fingerprint(SHA_A), Some(SHA_A)),
-        ("curator", Observation::Count(0), None),
         ("guide", fingerprint("s"), Some("s")),
     ] {
         let mut i = inputs(obs, last);
@@ -252,11 +228,11 @@ fn ledger_quiet_clock_starts_at_first_sighting_and_resets_on_success() {
     let l = TriggerLedger::default();
     let root = Path::new("/r/repo");
     let t0 = Instant::now();
-    assert_eq!(l.read(root, "curator", t0), (None, Duration::ZERO));
+    assert_eq!(l.read(root, "guide", t0), (None, Duration::ZERO));
     let t1 = t0 + Duration::from_secs(90);
-    assert_eq!(l.read(root, "curator", t1).1, Duration::from_secs(90));
-    l.record_success(root, "curator", None, t1);
-    assert_eq!(l.read(root, "curator", t1 + Duration::from_secs(5)).1, Duration::from_secs(5));
+    assert_eq!(l.read(root, "guide", t1).1, Duration::from_secs(90));
+    l.record_success(root, "guide", None, t1);
+    assert_eq!(l.read(root, "guide", t1 + Duration::from_secs(5)).1, Duration::from_secs(5));
     // A success without a fingerprint keeps the previous one.
     l.record_success(root, "auditor", Some(SHA_A.to_string()), t1);
     l.record_success(root, "auditor", None, t1);
@@ -265,7 +241,7 @@ fn ledger_quiet_clock_starts_at_first_sighting_and_resets_on_success() {
 
 #[test]
 fn flag_off_runs_every_role_with_no_probe_read() {
-    let (p, calls) = probe(Observation::Count(0));
+    let (p, calls) = probe(fingerprint(SHA_A));
     let off = EventTriggerConfig::default();
     assert!(!off.enabled, "default is off");
     for role in ["curator", "auditor", "guide", "judge"] {
@@ -278,8 +254,8 @@ fn flag_off_runs_every_role_with_no_probe_read() {
 
 #[test]
 fn untriggered_roles_are_never_gated() {
-    let (p, calls) = probe(Observation::Count(0));
-    for role in ["judge", "doctor", "champion", "hermit"] {
+    let (p, calls) = probe(fingerprint(SHA_A));
+    for role in ["curator", "judge", "doctor", "champion", "hermit"] {
         assert!(!is_triggered_role(role));
         let (_, ran) = gate(enabled(), &p, ledger(), role, RoleTickOutcome::Success);
         assert!(ran, "{role}");
@@ -289,13 +265,13 @@ fn untriggered_roles_are_never_gated() {
 
 #[test]
 fn decision_log_line_names_role_root_trigger_and_reason() {
-    let d = should_launch("curator", &inputs(Observation::Count(0), None));
-    let line = decision_log_line("curator", Path::new("/r/repo"), &d);
+    let d = should_launch("auditor", &inputs(fingerprint(SHA_A), Some(SHA_A)));
+    let line = decision_log_line("auditor", Path::new("/r/repo"), &d);
     for part in [
         "skip",
-        "role=curator",
+        "role=auditor",
         "root=/r/repo",
-        "trigger=debt:untriaged",
+        "trigger=event",
         "reason=",
     ] {
         assert!(line.contains(part), "{part} missing from {line}");
@@ -357,7 +333,16 @@ impl RoleInvocationRunner for CountingRunner {
     }
 }
 
-fn dispatch_curator_once(config: &str, obs: Observation) -> (RoleTickOutcome, usize) {
+/// One dispatcher tick of `role` for a fresh root configured with `config`,
+/// with a probe that observes `obs`. `audited` pre-records a successful run on
+/// that fingerprint. Returns the run's outcome, how often the agent was
+/// invoked and how often the probe was read.
+fn dispatch_once(
+    role: &'static str,
+    config: &str,
+    obs: Observation,
+    audited: Option<&str>,
+) -> (RoleTickOutcome, usize, usize) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -373,20 +358,24 @@ fn dispatch_curator_once(config: &str, obs: Observation) -> (RoleTickOutcome, us
         Arc::new(move |_| Box::new(CountingRunner(Arc::clone(&invoked))))
     };
     let queue: QueueProbe = Arc::new(|_, _| Ok(true));
-    let decide: DecideFn = Box::new(|root, in_progress, _| {
+    let decide: DecideFn = Box::new(move |root, in_progress, _| {
         admit_root_tick(
             root,
-            "curator",
-            "/loom:curator".to_string(),
+            role,
+            format!("/loom:{role}"),
             in_progress,
             &read_role_runner_config(root),
         )
     });
-    let spec = *DEFAULT_ROLES.iter().find(|s| s.name == "curator").unwrap();
-    let (p, _) = probe(obs);
+    let spec = *DEFAULT_ROLES.iter().find(|s| s.name == role).unwrap();
+    let (p, probe_calls) = probe(obs);
+    let l = ledger();
+    if let Some(sha) = audited {
+        l.record_success(tmp.path(), role, Some(sha.to_string()), Instant::now());
+    }
     let mut d =
         RoleDispatcher::with_decide(spec, Duration::from_secs(300), factory, queue, None, decide)
-            .with_triggers(p, ledger());
+            .with_triggers(p, l);
     let in_progress = new_in_progress_guard();
     let tick = d.dispatch_tick(vec![tmp.path().to_path_buf()], &in_progress);
     assert_eq!(tick.spawned.len(), 1, "the root is admitted; the gate runs inside the run");
@@ -395,22 +384,38 @@ fn dispatch_curator_once(config: &str, obs: Observation) -> (RoleTickOutcome, us
         .unwrap()
         .unwrap()
         .unwrap();
-    (run.outcome, invoked.load(Ordering::SeqCst))
+    (run.outcome, invoked.load(Ordering::SeqCst), probe_calls.load(Ordering::SeqCst))
 }
 
+const TRIGGERS_ON: &str =
+    r#"{"autonomous":{"roleRunner":{"enabled":true,"eventTriggers":{"enabled":true}}}}"#;
+const TRIGGERS_OFF: &str = r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#;
+
 #[test]
-fn dispatcher_skips_an_enabled_curator_with_no_untriaged_issues() {
-    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true,"eventTriggers":{"enabled":true}}}}"#;
-    let (outcome, invoked) = dispatch_curator_once(cfg, Observation::Count(0));
+fn dispatcher_skips_an_enabled_auditor_on_an_already_audited_main() {
+    let (outcome, invoked, _) =
+        dispatch_once("auditor", TRIGGERS_ON, fingerprint(SHA_A), Some(SHA_A));
     assert_eq!(outcome, RoleTickOutcome::QueueEmpty);
     assert_eq!(invoked, 0);
-    let (outcome, invoked) = dispatch_curator_once(cfg, Observation::Count(2));
+    let (outcome, invoked, _) =
+        dispatch_once("auditor", TRIGGERS_ON, fingerprint(SHA_B), Some(SHA_A));
     assert_eq!((outcome, invoked), (RoleTickOutcome::Success, 1));
 }
 
 #[test]
-fn dispatcher_with_the_flag_off_launches_curator_as_before() {
-    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#;
-    let (outcome, invoked) = dispatch_curator_once(cfg, Observation::Count(0));
+fn dispatcher_with_the_flag_off_launches_auditor_as_before() {
+    let (outcome, invoked, probed) =
+        dispatch_once("auditor", TRIGGERS_OFF, fingerprint(SHA_A), Some(SHA_A));
     assert_eq!((outcome, invoked), (RoleTickOutcome::Success, 1));
+    assert_eq!(probed, 0, "flag off reads nothing");
+}
+
+/// #11911: the dispatcher has no Curator trigger to consult. A Curator
+/// dispatcher (tests still build one; the daemon spawns no Curator loop,
+/// #11909) launches with event triggers on, and the trigger probe is not read.
+#[test]
+fn dispatcher_never_consults_a_trigger_for_curator() {
+    let (outcome, invoked, probed) = dispatch_once("curator", TRIGGERS_ON, unobserved(), None);
+    assert_eq!((outcome, invoked), (RoleTickOutcome::Success, 1));
+    assert_eq!(probed, 0, "curator has no trigger probe to read");
 }

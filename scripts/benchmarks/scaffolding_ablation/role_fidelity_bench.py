@@ -29,6 +29,7 @@ from typing import Any
 
 from run_ablation import (
     LOOM_WT,
+    prompt_digest,
     run_claude_trial,
     run_codex_trial,
 )
@@ -1188,6 +1189,7 @@ def run_one(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "tier": tier,
         "arm": arm,
         "prompt_bytes": len(prompt.encode("utf-8")),
+        "prompt_digest": prompt_digest(prompt),
         "telemetry": telemetry,
         "grade": grade,
     }
@@ -1259,6 +1261,7 @@ def _run_with_mock_path(
         in_cr = int(u.get("cache_read_input_tokens") or 0)
         return {
             "status": "error" if result_obj.get("is_error") else "ok",
+            "model_usage": sorted((result_obj.get("modelUsage") or {}).keys()),
             "num_turns": int(result_obj.get("num_turns") or 0),
             "wall_s": round(wall_s, 2),
             "total_context_input_tokens": in_u + in_cw + in_cr,

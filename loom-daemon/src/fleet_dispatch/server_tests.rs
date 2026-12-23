@@ -436,13 +436,17 @@ async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
     let hold = call.hold.expect("an unchanged refusal names its hold");
     assert_eq!(hold.rung, 2);
     assert_eq!(hold.kind.as_deref(), Some("champion_hold_reevaluate"));
+    // #17408: the refused worker is told the same kind.
+    assert_eq!(refusal["hold_kind"], json!("champion_hold_reevaluate"));
     let c = s.counters.lock().unwrap().clone();
     assert_eq!(c.refusals.get(&("claim", UNCHANGED_REASON.to_string())), Some(&1));
 
     // An older worker's claim (no inputs) gets today's time-only refusal.
     let (reply, _) =
         s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
-    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["reason"], json!("cooldown"));
+    assert_eq!(refusal["hold_kind"], json!("champion_hold_reevaluate"));
 
     // A legacy worker observed only comments. Its fingerprint cannot
     // establish equality, so the time-only refusal stands.
@@ -506,7 +510,9 @@ async fn an_unscoped_kind_is_never_stored_or_emitted_as_hold_kind() {
     // Inside the hold: the time-only refusal, naming no kind.
     clock.set(200);
     let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
-    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["reason"], json!("cooldown"));
+    assert!(refusal.get("hold_kind").is_none(), "{refusal}");
     let hold = call.hold.expect("a cooldown refusal names its hold");
     assert_eq!(hold.kind, None);
     // After it: granted, not re-armed as unchanged.

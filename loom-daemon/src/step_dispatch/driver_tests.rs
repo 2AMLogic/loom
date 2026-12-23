@@ -186,7 +186,7 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
     let mut tick = |w: &super::super::item_draw::Weighing,
                     draw: Option<(QueueDisposition, Option<&str>)>| {
         let mut messages = Vec::new();
-        let mut gates = ChampionGates::from_weighing(now, &gathered, &windows, w);
+        let mut gates = ChampionGates::from_weighing(now, &gathered, w);
         if let Some((disposition, detail)) = draw {
             gates.finish_draw(60, disposition, detail);
         }
@@ -208,7 +208,9 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
         excluded.excluded_items.push(ExcludedItem {
             item,
             exclusion: reason,
-            gate_until: (reason == Exclusion::CoolingDown).then_some(until),
+            gate: windows
+                .gate(60, step)
+                .filter(|_| reason == Exclusion::CoolingDown),
         });
         let lines = tick(&excluded, None);
         assert_eq!(lines.len(), 1);
@@ -238,6 +240,181 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
     );
     assert!(tick(&red, None)[0].contains("red_main_only"));
     assert!(tick(&red, None).is_empty());
+}
+
+/// #17408: the `(#16798)` line and the item's `eta.dispatch_state` row of one
+/// tick name the same gate and the same end, whichever gate it is.
+#[test]
+fn the_gate_line_and_the_row_name_the_same_gate() {
+    use super::super::gather::Gathered;
+    use super::super::item_draw::DrawInput;
+    use super::super::outcome_ledger::{CooldownCause, OutcomeLedger};
+    use super::super::reeval_ladder::Reeval;
+    use crate::step_role::StepRole;
+
+    let now: chrono::DateTime<Utc> = "2026-12-23T07:00:00Z".parse().unwrap();
+    let step = StepRole::ChampionMerge;
+    let at = |mins: i64| now + chrono::Duration::minutes(mins);
+    let rung = Reeval {
+        step,
+        rung: 2,
+        next: at(50),
+        observation: None,
+        head: Some("aaaaaaa".into()),
+    };
+    let mut item = workspace(0, "acme/one", &forge())
+        .weighing
+        .pool
+        .into_iter()
+        .find(|c| c.item.pr == Some(60))
+        .unwrap()
+        .item;
+    item.inputs = None;
+    let captain = |l: &mut OutcomeLedger| {
+        l.arm_captain(60, step, at(90), None, Some(Step::ChampionHoldReevaluate), now);
+    };
+    let fast_fail = |l: &mut OutcomeLedger| {
+        l.arm(60, step, at(120), CooldownCause::FastFail, now);
+    };
+    let uncaused = |l: &mut OutcomeLedger| {
+        let file = serde_json::json!([{"item": 60, "step": step, "until": at(70)}]);
+        l.restore(serde_json::from_value(file).unwrap(), now);
+    };
+    let mirror = |l: &mut OutcomeLedger| l.mirror_ladder(60, &rung, now);
+    let shorter = |l: &mut OutcomeLedger| {
+        l.arm_captain(60, step, at(40), None, Some(Step::ChampionMerge), now);
+        l.arm(60, step, at(30), CooldownCause::FastFail, now);
+    };
+    type Arm<'a> = &'a dyn Fn(&mut OutcomeLedger);
+    /// What is armed, then the gate's source, arming step, end and log name.
+    type Case<'a> = (&'a [Arm<'a>], &'a str, Option<&'a str>, i64, &'a str);
+    // The rung is in the body every time; the last window to end wins.
+    let cases: [Case; 6] = [
+        (&[], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        // The rung ties with this host's mirror of it: still the ladder.
+        (&[&mirror], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        // It outlasts a captain hold and a fast-fail window on this host.
+        (&[&shorter], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        (&[&mirror, &uncaused], "unknown", None, 70, "unknown cooldown"),
+        (
+            &[&mirror, &uncaused, &captain],
+            "captain_hold",
+            Some("champion_hold_reevaluate"),
+            90,
+            "captain_hold cooldown",
+        ),
+        (&[&mirror, &captain, &fast_fail], "fast_fail", None, 120, "fast_fail cooldown"),
+    ];
+    for (arms, source, arming_step, until, named) in cases {
+        let mut ledger = OutcomeLedger::default();
+        for arm in arms {
+            arm(&mut ledger);
+        }
+        let gathered = Gathered {
+            heads: HashMap::from([(60, "aaaaaaa".into())]),
+            reevals: HashMap::from([(60, rung.clone())]),
+            inputs: vec![DrawInput {
+                item: item.clone(),
+                labels: Vec::new(),
+                host_constraint: Default::default(),
+                created_at: None,
+                stage_entry: None,
+            }],
+            ..Gathered::default()
+        };
+        let mut ws = workspace(0, "acme/one", &[]);
+        ws.weighing = weigh(
+            &gathered.inputs,
+            &WeighContext {
+                now,
+                build_backoff_engaged: false,
+                pool_exhausted_roles: BTreeSet::new(),
+                parked_roles: BTreeSet::new(),
+                host_id: "host-a".into(),
+                workspace_idx: 0,
+                cooldowns: gathered.cooldowns(&ledger, now),
+            },
+            &ItemWeights::default(),
+        );
+        let gates = ChampionGates::from_weighing(now, &gathered, &ws.weighing);
+        let reevals = HashMap::from([(0, gathered.reevals.clone())]);
+        let rows = super::super::state_rows::state_rows(&[ws], &reevals, &PoolKnobs::default());
+        let row = &rows[0];
+        assert_eq!(row.exclusion.as_deref(), Some("cooling_down"));
+        assert_eq!(
+            (row.gate_source.as_deref(), row.gate_arming_step.as_deref(), row.gate_until),
+            (Some(source), arming_step, Some(at(until)))
+        );
+        let end = at(until).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(
+            gates.messages[&60],
+            format!("champion_merge not drawn at head aaaaaaa: {named} holds until {end} (#16798)")
+        );
+    }
+}
+
+/// #17408: the captain's answer reaches the ledger through the tick's own
+/// spawn, and the hold and the step that armed it are still there after the
+/// daemon restarts.
+#[test]
+#[serial_test::serial]
+fn a_captains_refusal_leaves_its_hold_and_arming_step_for_the_next_draw() {
+    use super::super::outcome_ledger::CooldownCause;
+    use crate::fleet_dispatch::{test_server::TestServer, worker};
+    use crate::step_role::StepRole;
+
+    struct ResetWorker;
+    impl Drop for ResetWorker {
+        fn drop(&mut self) {
+            worker::reset_for_test();
+        }
+    }
+    worker::reset_for_test();
+    let _reset = ResetWorker;
+    let _overrides = crate::env_test_support::EnvGuard::clear(&["LOOM_REPO", "LOOM_GH_BIN"]);
+    for (kind, arming_step) in [
+        (Some("champion_hold_reevaluate"), Some(Step::ChampionHoldReevaluate)),
+        // An older captain, or a hold that recorded none.
+        (None, None),
+    ] {
+        let captain = TestServer::start(move |_, _| {
+            let mut answer = serde_json::json!({
+                "server_epoch": "fixture", "granted": false,
+                "reason": "cooldown", "retry_after_s": 3600,
+            });
+            if let Some(kind) = kind {
+                answer["hold_kind"] = kind.into();
+            }
+            (200, answer)
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        crate::sweep_registry::test_support::write_config(
+            &root,
+            &serde_json::json!({"fleetDispatch": {"enabled": true, "url": captain.url()}})
+                .to_string(),
+        );
+        let registry = Arc::new(Mutex::new(fixture_capacity_registry(&root, "acme/one")));
+        let spawns = SpawnContext {
+            registries: vec![Arc::clone(&registry)],
+            roots: vec![root.clone()],
+            recheck: None,
+            writer_holds_before_draw: HashMap::new(),
+            retried_roles: HashMap::new(),
+        };
+        let request = StepSpawnRequest::new(60, StepRole::ChampionMerge);
+        let (SpawnResult::Refused(reason), _) = spawns.spawn_one(0, &request, false) else {
+            panic!("the captain refused the claim");
+        };
+        assert_eq!(reason, tick::REFUSAL_CAPTAIN_COOLDOWN);
+        let restarted = fixture_capacity_registry(&root, "acme/one");
+        let now = Utc::now();
+        let live = lock(&registry).step_cooldowns(now);
+        for windows in [live, restarted.step_cooldowns(now)] {
+            let gate = windows.gate(60, StepRole::ChampionMerge).unwrap();
+            assert_eq!((gate.source, gate.arming_step), (CooldownCause::CaptainHold, arming_step));
+        }
+    }
 }
 
 /// #13367: a direct-mode repo keeps its configured merge limit, whatever its
@@ -270,6 +447,8 @@ fn the_queue_merge_limit_follows_the_eligible_debt() {
 struct FleetCapacityCase {
     exhausted: [bool; 2],
     halted: [bool; 2],
+    /// Each held workspace's cause, parallel to `halted` (#17721).
+    causes: [Option<HaltCause>; 2],
     lanes: [RedMainLane; 2],
     truncate: bool,
     offer_exhausted: bool,
@@ -459,7 +638,7 @@ impl CapacityFixture {
             roots: &self.roots,
             weights: &[1, 1],
             halted: &case.halted,
-            halt_causes: &[None, None],
+            halt_causes: &case.causes,
             lanes: &case.lanes,
             build_backoff: &[false, false],
             max_concurrent: 2,
@@ -611,6 +790,56 @@ fn an_attempt_in_flight_holds_its_slot_and_its_workspace_until_it_settles() {
     let report = fixture.tick(&case, 2, None);
     assert_eq!(claimed(&fixture, 0), 1, "the workspace draws again");
     assert_eq!(report.passes.as_ref().unwrap().budget, 2);
+}
+
+/// #17721: a workspace an exhausted account pool holds is never listed, so
+/// its candidates reach no `loom.dispatch.decisions` reason at all. The hold
+/// is the signal: `loom.dispatch.held{reason="token_pool"}` on every tick it
+/// stands, whether the other workspace dispatches beside it or is held too.
+#[test]
+#[serial_test::serial]
+fn a_pool_held_workspace_is_exported_as_a_hold_not_a_decision() {
+    use crate::observability::ops::dispatch::{held_points, tick_points, tick_result};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+
+    let held = |report: &TickReport, reason: &str| {
+        tick_points(report, 2)
+            .into_iter()
+            .find(|p| p.name == MetricName::DispatchHeld && p.labels["reason"] == reason)
+            .map(|p| p.value)
+    };
+    let mut case = FleetCapacityCase {
+        halted: [true, false],
+        causes: [Some(HaltCause::TokenPool), None],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let report = fixture.tick(&case, 1, None);
+
+    // Not listed: no row of its own reaches the tick, beside a listed sibling.
+    assert!(CapacityFixture::rows(&report, 0).is_empty());
+    assert!(report.queue.iter().all(|row| row.key.workspace_idx == 1));
+    assert!(report.depth[0].pool.is_empty(), "a held workspace has no pool");
+    assert!(CapacityFixture::rows(&report, 1)
+        .iter()
+        .any(|(d, _)| d.is_some()));
+    assert!((report.halted, report.halt_partial, report.held_roots) == (true, true, 1));
+    assert_eq!(report.halt_causes, [HaltCause::TokenPool]);
+    // A partial hold falls through to the sibling's per-candidate result.
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(held(&report, "main_red"), Some(MetricValue::Int(0)));
+    assert_eq!(held(&report, "rate_limited"), Some(MetricValue::Int(0)));
+    assert_ne!(tick_result(&report), "halted_token_pool");
+
+    // Every workspace held: the tick reads the pool's hold.
+    case.halted = [true, true];
+    case.causes = [Some(HaltCause::TokenPool), Some(HaltCause::TokenPool)];
+    let report = fixture.tick(&case, 1, None);
+    assert!(report.queue.is_empty());
+    assert_eq!((report.halt_partial, report.held_roots), (false, 2));
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(tick_result(&report), "halted_token_pool");
+    assert_eq!(held_points(false, &[]).len(), 1 + HaltCause::ALL.len());
 }
 
 fn capacity_claim(

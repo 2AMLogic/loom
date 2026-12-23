@@ -19,6 +19,76 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17741**: fix(notify): verify a split tracker's children before calling it finished
+- **Issue #17729** (closed): notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
+- **PR #17738**: fix: retire a pending unpark notice once the issue moves past its stage (#17728)
+- **PR #17734**: feat(telemetry): split the capacity dispatch reason into its waits and export eligible and held gauges
+- **Issue #17728** (closed): notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on
+- **Issue #17721** (closed): Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
+- **PR #17736**: feat(observability): record each seat's session image and every image-roll outcome
+- **PR #17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
+- **Issue #17720** (closed): Telemetry gap: a seat's session image version and image-roll outcome are not recorded
+- **Issue #17732** (closed): Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
+- **PR #17731**: fix(replay): read namespace ids from the procfs link text
+- **PR #17726**: perf(seat-reclaim): give the routine seat walk a 6 h cadence
+- **Issue #17724** (closed): Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
+- **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
+- **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
+- **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
+- **Issue #17441** (closed): notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
+- **Issue #11911** (closed): Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
+- **Issue #16989** (closed): guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
+- **PR #17722**: test(guard): pin a tracked pushd/popd behind a prefix word
+- **Issue #17058** (closed): guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement)
+- **PR #17075**: fix(guard): judge each mv source as a write target in confinement
+- **PR #17723**: feat(benchmarks): make the role-prompt ablation repeatable
+- **PR #17676**: fix(guard): never leave a repository silently without a generic guard
+- **PR #17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
+- **Issue #17668** (closed): guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
+- **Issue #15486** (closed): Live-verify the private seat image roll on a fleet host (#14112)
+- **PR #17712**: fix(merge-queue): do not route a stale removal over a newer approval
+- **PR #17711**: fix(step-dispatch): tell two hold releases at the same head apart
+- **PR #17710**: fix(champion): use the dispatching host's standing authorizations in Codex seats
+- **PR #17703**: fix(reaper): keep a build folder that another repository owns
+- **Issue #17303** (closed): guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
+- **Issue #17038** (closed): guard-destructive-generic.sh: a pushd inside a subshell group stays on the tracked directory stack past its `)`, so a later popd restores the wrong directory (pushd /tmp/x; ( cd /tmp/x; pushd /tmp/x ); popd; echo hi > f allows from the main checkout) (worktree confinement)
+- **Issue #17709** (closed): A late merge-queue removal revokes a newer approval of the fixed head
+- **Issue #17697** (closed): A second operator release at the same head is refused until the captain's hold timer ends
+- **Issue #17695** (closed): Champion on a Codex seat ignores fleet standing authorizations: PRs merge under replaced classes and held PRs are re-run
+- **Issue #17688** (closed): Worktree reaper can delete tracked files in a submodule's build folder: it asks the outer repository
+- **Issue #16339** (closed): ci: verify the rust/backend path-group split live (defaults-only PR skips lint, macOS and OTLP)
+- **PR #17704**: feat(step-dispatch): name the gate behind every cooling_down row
+- **PR #17702**: fix(ratification): give a review with no verdict its own outcome
+- **PR #17698**: fix(telemetry): name why a Judge step or runtime run failed
+- **PR #17699**: fix(harness): retry a refused daemon socket connect in every test path (#17690)
+- **PR #17696**: fix(private-workspace): stop a seat walk when no seat can read the repository
+- **PR #17681**: fix(merge-queue): authorize live merge groups on their own interval
+- **PR #17689**: fix(forge): route repo-scoped searches and host-qualified reads off the writer
+- **PR #17677**: fix(reaper): preserve untracked files in artifact directories
+- **PR #17685**: fix(work-finder): stop a slow step spawn from holding the tick
+- **PR #17661**: fix(seat-reclaim): recheck the budget before a clone removal starts
+- **PR #17679**: fix(worktree): include a tracked .repo/ in the sparse cone
+- **PR #17674**: fix(guard): read guards.genericGuard as JSON and never run an empty guard
+- **PR #17669**: chore(harness): track latest CLIs — codex 0.179.0→0.180.0
+- **PR #17633**: chore: switch Repo Skills to linked mode (committed symlinks)
+- **Issue #17408** (closed): Trace Champion cooldown provenance when an explicit same-head release changes the step
+- **Issue #17686** (closed): Judge steps that exit 0 without an outcome line (and runtime exit-1s) leave no verdict or error in telemetry
+- **Issue #17690** (closed): test flake: test_reject_malicious_json fails on Rust Integration Tests (3/3)
+- **Issue #17684** (closed): Codex seat walk repeats a repository-level Git fetch failure on every eligible seat (~5 min per draw)
+- **Issue #17666** (closed): Merge queue: green groups wait up to an hour-long reconcile interval for loom/merge-authorization
+- **Issue #17671** (closed): Worktree reaper can delete untracked files under coverage/ or target/ in a worktree it keeps as dirty
+- **Issue #16719** (closed): Captain: skip PR steps whose inputs have not changed (back off instead of spawning); ~19% of est. spend is same-head repeats
+- **Issue #17653** (closed): seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone
+- **Issue #17675** (closed): Sparse worktrees omit .repo/, so the Repo Skills minimum-version check is skipped
+- **Issue #13538** (closed): observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans
+- **Issue #17083** (closed): Telemetry: Codex session containers drop 100% of judge_v1 pass.verdict records (LOOM_PICK_JOURNAL unreachable inside container)
+- **Issue #15893** (closed): Live check: ratification.* per-PR reads show as charged/304/failed in telemetry-query github-spend (deferred from #15877)
+- **Issue #16410** (closed): Confirm #16307's fix on the fleet: Champion loom.runtime.usage rows with runtime=opencode + glm-* should be 0 over 7 days
+- **Issue #8525** (closed): tracing: instrument sweep phases and role attempts, including Pi/OpenCode and repair cycles
+- **Issue #16722** (closed): Back off fleet PR steps when the last no-progress run saw the same inputs
+- **Issue #17488** (closed): Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463)
+- **Issue #17492** (closed): Ratification lane dispatches no key for a head the gate reports as waiting on both keys
+- **Issue #17555** (closed): Doctor step: some fixed rows move the head without recording head_sha
 - **PR #17659**: worktree-reaper: keep a fixed-name build folder that holds a Git repository
 - **PR #17665**: fix: protect local blockers and Champion's digest from Hermit pruning
 - **PR #17663**: fix(dispatch): leave Champion's hold digest out of Curator dispatch and intake

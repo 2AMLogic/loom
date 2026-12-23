@@ -9,6 +9,16 @@
 //! `fleet-repo`, `project`, `committed`, `defaults`), `source` is that tier's
 //! file. Exit codes: `0` key found, `1` key unset in every tier (the object is
 //! still printed, `found: false`), `2` error (bad arguments).
+//!
+//! # In a private-clone seat
+//!
+//! `champion.standingAuthorizations` is the dispatching host's value there, not
+//! the clone's tiers (#17695, [`crate::champion_hold::standing_auth`]): `tier`
+//! is `dispatcher`. When the host did not pass it, `tier` is `unresolved`,
+//! `value` is null, `reason` says why, and `--digest` prints nothing and fails.
+//! That answer still says `found: true` and exits `0`, because prompts older
+//! than #17695 read anything else as "use the committed file"; a null value they
+//! treat as no classes.
 
 use std::path::Path;
 
@@ -16,6 +26,7 @@ use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
+use crate::champion_hold::standing_auth::{self, Seat};
 use crate::config_resolver::{get_path, resolve_effective_config, source_of};
 
 /// `loom-daemon config` arguments.
@@ -54,14 +65,20 @@ pub fn dispatch(args: ConfigArgs) -> Result<()> {
             digest: true,
             ..
         } => {
-            if key != "champion.standingAuthorizations" {
-                bail!("--digest is only defined for champion.standingAuthorizations");
+            if key != standing_auth::KEY {
+                bail!("--digest is only defined for {}", standing_auth::KEY);
             }
-            println!("{}", crate::champion_hold::standing_auth_digest(Path::new(&workspace)));
+            let workspace = Path::new(&workspace);
+            println!("{}", digest(workspace, standing_auth::in_seat(workspace))?);
             Ok(())
         }
         ConfigCommand::Get { key, workspace, .. } => {
-            let report = lookup(Path::new(&workspace), &key)?;
+            let workspace = Path::new(&workspace);
+            let report = if key == standing_auth::KEY {
+                standing_auth_report(workspace, standing_auth::in_seat(workspace))?
+            } else {
+                lookup(workspace, &key)?
+            };
             println!("{report}");
             if report["found"] == Value::Bool(true) {
                 Ok(())
@@ -70,6 +87,35 @@ pub fn dispatch(args: ConfigArgs) -> Result<()> {
             }
         }
     }
+}
+
+fn digest(repo_root: &Path, seat: Seat) -> Result<String> {
+    match seat {
+        Seat::NotASeat => Ok(crate::champion_hold::standing_auth_digest(repo_root)),
+        Seat::Set(set) => Ok(crate::champion_hold::digest_of(Some(&set))),
+        Seat::Unresolved(reason) => bail!("{} is unresolved: {reason}", standing_auth::KEY),
+    }
+}
+
+fn standing_auth_report(repo_root: &Path, seat: Seat) -> Result<Value> {
+    Ok(match seat {
+        Seat::NotASeat => lookup(repo_root, standing_auth::KEY)?,
+        Seat::Set(set) => json!({
+            "key": standing_auth::KEY,
+            "found": true,
+            "value": set,
+            "tier": standing_auth::DISPATCHER_TIER,
+            "source": format!("env:{}", standing_auth::SEAT_ENV),
+        }),
+        Seat::Unresolved(reason) => json!({
+            "key": standing_auth::KEY,
+            "found": true,
+            "value": null,
+            "tier": standing_auth::UNRESOLVED_TIER,
+            "source": null,
+            "reason": reason,
+        }),
+    })
 }
 
 fn lookup(repo_root: &Path, key: &str) -> Result<Value> {
@@ -165,5 +211,53 @@ mod tests {
         );
         let v = lookup_isolated(tmp.path(), "champion.standingAuthorizations");
         assert_eq!(v["value"], "oops");
+    }
+
+    /// In a seat the clone's committed set is never the answer: the host's is,
+    /// or none is (#17695).
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_seat_reports_the_dispatchers_set_or_that_it_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            LEGACY_CONFIG_REL,
+            r#"{"champion":{"standingAuthorizations":[{"id":"committed"}]}}"#,
+        );
+        let set = json!([{"id": "fleet"}]);
+        let v = standing_auth_report(tmp.path(), Seat::Set(set.clone())).unwrap();
+        assert_eq!((&v["found"], &v["tier"]), (&json!(true), &json!("dispatcher")));
+        assert_eq!(v["value"], set);
+        assert_eq!(
+            digest(tmp.path(), Seat::Set(set.clone())).unwrap(),
+            crate::champion_hold::digest_of(Some(&set))
+        );
+
+        let none = || Seat::Unresolved("not passed".into());
+        let v = standing_auth_report(tmp.path(), none()).unwrap();
+        assert_eq!((&v["tier"], &v["reason"]), (&json!("unresolved"), &json!("not passed")));
+        // What keeps an older prompt off the committed file.
+        assert_eq!((&v["found"], &v["value"]), (&json!(true), &Value::Null));
+        assert!(digest(tmp.path(), none()).is_err());
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn outside_a_seat_the_tiers_answer() {
+        std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            LEGACY_CONFIG_REL,
+            r#"{"champion":{"standingAuthorizations":[{"id":"committed"}]}}"#,
+        );
+        let v = standing_auth_report(tmp.path(), Seat::NotASeat).unwrap();
+        assert_eq!(v, lookup(tmp.path(), standing_auth::KEY).unwrap());
+        assert_eq!(v["tier"], "committed");
+        assert_eq!(
+            digest(tmp.path(), Seat::NotASeat).unwrap(),
+            crate::champion_hold::standing_auth_digest(tmp.path())
+        );
+        std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
     }
 }

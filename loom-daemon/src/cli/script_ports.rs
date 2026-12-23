@@ -521,10 +521,11 @@ pub(crate) enum ScriptPortCommand {
     /// `check-stale-blocked`'s enumeration and the `dep_recheck` parsers.
     /// Called from `merge-pr.sh`'s post-merge path. Unlike
     /// `CheckStaleBlocked` it WRITES: a comment, plus the #13331 carve-out
-    /// that swaps `loom:blocked` for `loom:curated` on a fully-resolved
-    /// Curator park. `--resweep` applies that carve-out to every open
-    /// `loom:blocked` issue regardless of prior markers; `--dry-run`
-    /// previews. Always exits 0.
+    /// that unparks a fully-resolved Curator park onto one stage label —
+    /// `loom:triage` stays where the issue still carries it (#17441), else
+    /// `loom:blocked` is swapped for `loom:curated`. `--resweep` applies that
+    /// carve-out to every open `loom:blocked` issue regardless of prior
+    /// markers; `--dry-run` previews. Always exits 0.
     NotifyClearedBlockers(super::notify_cleared_blockers::NotifyClearedBlockersArgs),
     /// `sync-labels.sh`'s duplicate-declared-name scan (#8875): a
     /// `labels.yml` that carries two `- name:` entries for the same label

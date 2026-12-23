@@ -50,6 +50,7 @@ from run_ablation import (  # noqa: E402
     SPAWN_CLAUDE,
     _next_claude_seat,
     _next_codex_home,
+    prompt_digest,
 )
 from tasks import _git, _populate_heavy_loom_scaffolding  # noqa: E402
 
@@ -1379,6 +1380,7 @@ def _run_stage(
         in_cr = int(u.get("cache_read_input_tokens") or 0)
         return {
             "status": "error" if result_obj.get("is_error") else "ok",
+            "model_usage": sorted((result_obj.get("modelUsage") or {}).keys()),
             "num_turns": int(result_obj.get("num_turns") or 0),
             "wall_s": round(wall_s, 2),
             "total_context_input_tokens": in_u + in_cw + in_cr,
@@ -1552,6 +1554,7 @@ def run_pipeline_trial(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
                 if tel.get("status") != "runner_error":
                     break
             tel["role"] = role
+            tel["prompt_digest"] = prompt_digest(prompt)
             stage_records.append(tel)
 
         grade = grade_workspace(ws, st_dir)
@@ -1576,6 +1579,7 @@ def run_pipeline_trial(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "tier": tier,
         "arm": arm,
         "effective_profile": profile,
+        "prompt_digests": [{"role": s.get("role"), **s["prompt_digest"]} for s in stage_records],
         "telemetry": agg,
         "grade": grade,
     }

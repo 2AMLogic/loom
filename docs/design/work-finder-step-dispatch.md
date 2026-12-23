@@ -183,7 +183,7 @@ The stage-entry provider is a three-source adapter, tried in order:
 
 ### 4.4 Slots and spawn
 
-- **Slots.** Steps draw from `workFinder.maxConcurrent` on every root: the tick fills every one of its `maxConcurrent - occupancy` free slots (#12406). The role runner keeps its own ceiling for the non-item roles until the two budgets merge (#11911).
+- **Slots.** Steps draw from `workFinder.maxConcurrent` on every root: the tick fills every one of its `maxConcurrent - occupancy` free slots (#12406). The role runner keeps its own ceiling for the non-item roles until the two budgets merge (#17548, split out of #11911).
 - **The tick** is `step_dispatch::driver::StepDriver::tick`, called from the work-finder loop in place of the `loom:issue` finder. Per root it lists and classifies (`step_dispatch::gather`), weighs with the registry's live state (`step_cooldowns`, the Champion ladder's due times, `pool_exhausted_roles`), and runs `step_dispatch::tick::run`. The seed's `workspace` input is the forge slug `pick.decision` names as `repo`.
 - **Resolvers.** A step uses the role runner's resolvers for its role (`role_runner/model_resolution.rs`, `resolve_role_runner_model` and `resolve_role_runner_effort`) and admits against the pool of the resolved runtime. Only Builder steps keep the per-issue experiment arm (`sweep_registry/model_dispatch.rs`).
 - **The lock.** The spawn (`SweepRegistry::spawn_step_unlocked`) releases the registry lock around the runtime admission's private-clone containment (#8787), a non-Builder step's pre-claim and the account-selection poll, as `private_dispatch::prepare` does for sweeps.
@@ -191,7 +191,7 @@ The stage-entry provider is a three-source adapter, tried in order:
 - **Registry.** Steps run in the sweep registry as `SweepKind::Step { item, role }` (`types.rs`). Every consumer that matches on `SweepKind` is exhaustive (#11898).
 - **The end.** A step's end is queued (`sweep_registry/step_spawn/ended.rs`); the next tick takes the post-state its claim release read before writing (or reads the item once when nothing was released), classifies it with the session's outcome line and records it in the ledger (`step_dispatch::step_end`). A failed read is `failed` / `probe_failed`, never a default. A refusal's cooldown (the pool gate, a claim race, a failed launch) stays local to the host; every other window is broadcast.
 - **Listing failures.** A failed item listing falls back to the repo's last good one for up to 10 minutes; a failed open-PR listing draws no Builder step in the repo that tick, since a PR linked only by its branch would be invisible.
-- **The role runner** runs Guide, Auditor, Hermit, Architect and Champion `--non-item`. Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning; `championMode` is retired (`role_runner/champion_mode.rs`). Epic `BuildChildren` dispatches nothing: the children are Builder steps.
+- **The role runner** runs Guide, Auditor, Hermit, Architect and Champion `--non-item`. Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning; `championMode` is retired and has no modes left (`role_runner/champion_mode.rs`, #11911). An active epic plans nothing: the children are Builder steps, and the `BuildChildren` transition is removed (#11911).
 
 ## 5. Claims, restore and the outcome ledger
 
@@ -295,7 +295,9 @@ The stalled and idle rules key on `loom.step.actionable{repo}`, which every disp
 | #11908 | Shadow mode and comparison: closed, superseded by #11909, which carries its telemetry |
 | #11909 | The cutover: the step tick as the only item dispatch path, the alerts (§4.4, §7, §8) |
 | #11910 | Dispatch-plan `step` field |
-| #11911 | Finish Sweep retirement and merge the budgets |
+| #11911 | Finish Sweep retirement: no daemon path spawns `/loom:sweep` on its own (epic `BuildChildren`, the review-stall `PrSet` conversion, Curator's event trigger and `ChampionMode` removed) |
+| #17548 | One shared host budget for step dispatch and the role runner (split out of #11911) |
+| #17549 | Remove the dead `loom:issue` finder tick, `demandWidth` and the per-repo lanes (split out of #11911) |
 | #11913 | Session ledger and soft host affinity |
 
 The fleet rollout, the dashboard consumers and the resume experiment are tracked outside this repo.
@@ -320,7 +322,7 @@ Each owner doc carries a short pointer to this section. Since #11909 every depar
 | `defaults/docs/promotion-throughput.md` | Promotion is a per-item, terminal Champion step. `prSlice`, `promotionSlice` and `tier2Cap` don't drive it. |
 | `defaults/docs/dispatch-plan.md` | Every plan row carries its `step`; the fleet merge rule folds by `repo#issue` + `step` |
 | `defaults/docs/telemetry-kind-pick-decision.md` | Work-finder records carry `item_draw` (step, weight terms, `age_source`). The per-role cadence volume table does not hold for item roles. |
-| `defaults/docs/daemon-reference.md` (role runner) | The item roles do not run on intervals and `demandWidth` doesn't apply to them; Champion runs `--non-item`. The two concurrency budgets merge in #11911. |
+| `defaults/docs/daemon-reference.md` (role runner) | The item roles do not run on intervals and `demandWidth` doesn't apply to them; Champion runs `--non-item`. No daemon path spawns `/loom:sweep` on its own (#11911). The two concurrency budgets merge in #17548. |
 | `defaults/docs/label-state-machine.md` | The `queued` item state. `stale_after_minutes` is live (curating, evaluating and reviewing 45 min). Per-role restore. |
 | `defaults/labels.json` (header) | `stale_after_minutes` is live for the five claim labels (#11898). |
 | `mcp-loom/src/tools/sweeps.ts` and `mcp-loom/README.md` | The sweep tools know `SweepKind::Step` (its role and item), since #11898. |

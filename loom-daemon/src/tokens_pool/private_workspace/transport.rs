@@ -118,6 +118,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     let auth = forge_auth::ExecAuth::resolve(&root, &target.repository);
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
     args.child_env = auth.child_env();
+    carry_standing_authorizations(&mut args, &root);
     // Resolve hooks on the worker, using its private installed bridge. Never
     // bless hook trust or enable a capability that the manifest rejects.
     args.command.splice(
@@ -242,6 +243,25 @@ fn authorize_unleased(
         }
     }
     args.child_env = child_env;
+}
+
+/// Tell the job the one host setting a seat cannot resolve for itself: the
+/// effective `champion.standingAuthorizations` of the repository at `root`, the
+/// root the dispatching daemon resolves it for (#17695). The value goes on the
+/// `docker` child's environment, named bare in argv. The seat reads its absence
+/// as "unknown", so a set this host cannot read is reported here and not sent.
+fn carry_standing_authorizations(args: &mut crate::session_exec::HostArgs, root: &Path) {
+    use crate::champion_hold::standing_auth::{for_seat, KEY, SEAT_ENV};
+    match for_seat(root) {
+        Ok(set) => {
+            args.env.push(SEAT_ENV.to_owned());
+            args.child_env.push((SEAT_ENV.to_owned(), set));
+        }
+        Err(error) => eprintln!(
+            "private session: {KEY} was not passed to the seat, so no class applies in this \
+             session: {error:#}"
+        ),
+    }
 }
 
 /// The caller context a private-clone exec carries into the container. Data
@@ -518,6 +538,84 @@ mod tests {
         // The value rule covers the new names too.
         let bad = ["GIT_AUTHOR_NAME=a\nb".to_string()];
         assert!(child_env(&bad, &config, &job, &config.primary(), &no_auth()).is_err());
+    }
+
+    /// #17695: the job is told the effective standing authorizations of the
+    /// repository it was dispatched for, by a bare name in argv with the value
+    /// on the `docker` child, and nothing else of the host's config. A value a
+    /// caller supplies does not cross, and a set the host cannot read is not
+    /// sent at all.
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn a_job_carries_the_hosts_standing_authorizations_and_no_other_config() {
+        use crate::champion_hold::standing_auth::SEAT_ENV;
+        use crate::config_resolver::{
+            FLEET_REPO_CONFIG_REL, LEGACY_CONFIG_REL, PRIVATE_DEFAULTS_ENV,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let write = |rel: &str, body: &str| {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let defaults = root.path().join("defaults.json");
+        std::fs::write(
+            &defaults,
+            r#"{"champion":{"standingAuthorizations":[{"id":"machine"}]},"accounts":{"x":"private-account"},"tokens":{"pool":"private-pool"}}"#,
+        )
+        .unwrap();
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, &defaults);
+        write(
+            LEGACY_CONFIG_REL,
+            r#"{"champion":{"standingAuthorizations":[{"id":"committed"}]}}"#,
+        );
+        write(
+            FLEET_REPO_CONFIG_REL,
+            r#"{"champion":{"standingAuthorizations":[{"id":"fleet"}]}}"#,
+        );
+        let launched = || {
+            let mut args = host_args(REPO);
+            args.container = "c".into();
+            carry_standing_authorizations(&mut args, root.path());
+            let command = crate::session_exec::exec_command(&args, "id-1");
+            let argv: Vec<String> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let value = command
+                .get_envs()
+                .find(|(name, _)| *name == SEAT_ENV)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned());
+            (argv, value, args.child_env)
+        };
+        let (argv, value, on_child) = launched();
+        assert_eq!(value.as_deref(), Some(r#"[{"id":"fleet"}]"#));
+        assert!(argv.windows(2).any(|p| p[0] == "--env" && p[1] == SEAT_ENV), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains("fleet")), "{argv:?}");
+        assert!(!format!("{argv:?}{on_child:?}").contains("private-"), "{on_child:?}");
+
+        write(FLEET_REPO_CONFIG_REL, "{not json");
+        let (argv, value, _) = launched();
+        assert_eq!(value, None);
+        assert!(!argv.iter().any(|a| a.contains(SEAT_ENV)), "{argv:?}");
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+
+        let config = github_config("https://github.com/acme/widget");
+        let job = lease::Job {
+            owner: "step-champion-1".into(),
+            kind: JobKind::Role,
+            issue: None,
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: String::new(),
+            host_pid: 1,
+            control: "b".repeat(64),
+            repository: String::new(),
+        };
+        let input = [format!("{SEAT_ENV}=[]")];
+        let env = child_env(&input, &config, &job, &config.primary(), &no_auth()).unwrap();
+        assert!(!env.iter().any(|item| item.starts_with(SEAT_ENV)), "{env:?}");
     }
 
     /// #17174: a private-clone exec names the step a scratch directory on the

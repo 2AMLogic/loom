@@ -109,6 +109,11 @@
 //!   Champion can also report which hold release it evaluated, independently
 //!   of CI. New release evidence lifts that hold. Repeating the evidence
 //!   with an incomplete fingerprint leaves the retry on its timer.
+//!   The evidence is the release's head-bound value, and for an ordinary
+//!   merge the trusted thread around the release (#17697): a second release
+//!   at the same head differs from the first by a new hold notice or a new
+//!   trusted comment, never by Champion's own acknowledgement of the
+//!   release, and a thread one side did not read differs in nothing.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when

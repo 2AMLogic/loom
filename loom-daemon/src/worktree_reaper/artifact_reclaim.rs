@@ -21,8 +21,10 @@
 //! directories at any name (`.loom-target/`, `.loom/target-doctor-<N>/`,
 //! #11193): discovered by content ([`build_tree::discover_build_roots`]) and
 //! removed only once [`build_tree::prove_build_tree`] shows they hold nothing
-//! but cargo output and git tracks nothing under them. A symlinked, foreign,
-//! escaping, mixed-content or tracked root is kept with its reason.
+//! but cargo output, they hold no repository of their own, the worktree's own
+//! repository owns them (#17688) and git tracks nothing under them. A
+//! symlinked, foreign, escaping, mixed-content or tracked root is kept with
+//! its reason.
 //!
 //! [`remove`] takes the candidates from any number of [`collect`] calls,
 //! largest first, and asks a stop condition before each one. The stop is
@@ -73,7 +75,22 @@
 //! operator finds one worth deleting by hand.
 //!
 //! Cargo targets outside fixed-name directories use [`build_tree::prove_build_tree`]
-//! to decide what may sit inside them (#17652).
+//! to decide what may sit inside them (#17652). A discovered root gets the same
+//! walk as a fixed-name directory, in [`collect`] and again in [`remove`].
+//!
+//! # Another repository's directory (#17688)
+//!
+//! Discovery walks into every directory of the worktree but asks only the
+//! worktree about what it finds. A Cargo tree inside a submodule's checkout,
+//! or inside an ordinary clone the worktree's index never lists, is tracked
+//! by that other repository, and the worktree's index answers "nothing" for
+//! it. So a discovered root is removed only when the worktree's own
+//! repository owns it ([`build_tree::repository_owning`]). Git names the
+//! repository that owns the root's parent directory; another repository, a
+//! submodule whose checkout is gone (its entry in the worktree's index has
+//! mode `160000`), or a `.git` that points nowhere each keep the root with a
+//! reason. A submodule's build tree is not freed even when the submodule
+//! itself would confirm it is disposable: that is not asked.
 //!
 //! # Logging (#11071)
 //!
@@ -315,14 +332,21 @@ fn fixed_ancestor(worktree: &Path, rel: &str) -> io::Result<Option<&'static str>
     Ok(None)
 }
 
-/// Why a discovered build root must stay, or `None` when it may go: it must
-/// be a real directory (no symlink at any level) inside the worktree, owned
-/// by this user, proven to hold nothing but cargo output, and untracked.
+/// Why a discovered build root must stay, or `None` when it may go.
 fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Option<String> {
     if root.symlink {
         return Some("symlinked cargo build root: never followed".to_string());
     }
-    let path = worktree.join(&root.rel);
+    build_root_directory_keep_reason(worktree, &root.rel, euid)
+}
+
+/// Why the discovered build root `worktree/rel` must stay, or `None` when it
+/// may go: it must be a real directory (no symlink at any level) inside the
+/// worktree, owned by this user, proven to hold nothing but cargo output,
+/// free of a repository of its own, owned by the worktree's own repository,
+/// and untracked. [`remove`] asks again before it takes the directory.
+fn build_root_directory_keep_reason(worktree: &Path, rel: &str, euid: u32) -> Option<String> {
+    let path = worktree.join(rel);
     if let Err(why) = vet_path_inside(worktree, &path) {
         return Some(format!("not reclaimed: {why}"));
     }
@@ -336,7 +360,23 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     if let Err(why) = build_tree::prove_build_tree(&path) {
         return Some(format!("not a proven cargo build tree: {why}"));
     }
-    match build_tree::tracks_files_under(worktree, &root.rel) {
+    if let Some(why) = nested_repository_keep_reason(worktree, rel) {
+        return Some(why);
+    }
+    match build_tree::repository_owning(worktree, rel) {
+        Ok(None) => {}
+        Ok(Some(top)) => {
+            return Some(format!(
+                "belongs to the repository at {top}, not the worktree: the worktree's index says nothing about its files"
+            ));
+        }
+        Err(why) => {
+            return Some(format!(
+                "cannot determine which repository owns it ({why}): not proven build output"
+            ));
+        }
+    }
+    match build_tree::tracks_files_under(worktree, rel) {
         Some(false) => None,
         Some(true) => Some("git tracks files under it: not build output".to_string()),
         None => Some("git cannot list tracked files under it: not proven build output".to_string()),
@@ -382,10 +422,10 @@ fn git_files_keep_reason(worktree: &Path, name: &str) -> Option<String> {
 }
 
 /// Preserve nested repositories (including ignored ones) and explain which
-/// repository was found before asking the enclosing worktree about its files.
-fn fixed_directory_keep_reason(worktree: &Path, name: &str) -> Option<String> {
-    match build_tree::nested_repository(worktree, name) {
-        Ok(None) => git_files_keep_reason(worktree, name),
+/// repository was found.
+fn nested_repository_keep_reason(worktree: &Path, rel: &str) -> Option<String> {
+    match build_tree::nested_repository(worktree, rel) {
+        Ok(None) => None,
         Ok(Some(found)) => Some(format!(
             "holds a nested Git repository at {found}: its work may exist nowhere else"
         )),
@@ -393,6 +433,12 @@ fn fixed_directory_keep_reason(worktree: &Path, name: &str) -> Option<String> {
             "nested Git repository check incomplete ({why}): not proven free of one"
         )),
     }
+}
+
+/// Preserve nested repositories, then ask the enclosing worktree about the
+/// fixed-name directory's files.
+fn fixed_directory_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    nested_repository_keep_reason(worktree, name).or_else(|| git_files_keep_reason(worktree, name))
 }
 
 fn root_bytes(worktree: &Path, root: &BuildRoot) -> u64 {
@@ -552,43 +598,52 @@ fn check_processes(
 }
 
 /// Revalidate the candidate immediately before a real or reported removal.
+/// A fixed-name directory and a discovered root are both asked the same
+/// questions here as in [`collect`], since either may have changed since:
+/// a repository may have appeared in either, and a discovered root may have
+/// become tracked, mixed or another repository's.
 fn check_removal(
     artifact: &ArtifactDir,
     path: &Path,
     probes: &ArtifactProbes<'_>,
 ) -> Result<(), String> {
-    if fixed_artifact_names().any(|name| name == artifact.name) {
-        // Pin the inode across the scan and probes so even an unlinked inode
-        // cannot be recycled before we compare it with the pathname.
-        let directory = fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| format!(
-                "nested Git repository check incomplete (cannot open {} as a non-symlink directory: {e})",
-                artifact.name
-            ))?;
-        let identity_error = |e: io::Error| format!("cannot verify directory identity: {e}");
-        let before = identity_and_ctime(directory.metadata().map_err(identity_error)?);
-        if let Some(why) = fixed_directory_keep_reason(&artifact.worktree, &artifact.name) {
-            return Err(why);
+    let fixed = fixed_artifact_names().any(|name| name == artifact.name);
+    if !fixed {
+        // A previously independent path may now pass through a link or
+        // name part of a fixed directory. Only the parent may reclaim it.
+        match fixed_ancestor(&artifact.worktree, &artifact.name) {
+            Ok(Some(name)) => return Err(format!("covered by fixed directory {name}")),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot verify fixed directory membership: {e}")),
         }
-        check_processes(artifact, path, probes)?;
-        let after = identity_and_ctime(fs::symlink_metadata(path).map_err(identity_error)?);
-        if after != before {
-            return Err("directory changed during the repository scan or process probes".into());
-        }
-        return Ok(());
+        vet_path_inside(&artifact.worktree, path)?;
     }
-
+    // Pin the inode across the scan and probes so even an unlinked inode
+    // cannot be recycled before we compare it with the pathname.
+    let directory = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!(
+            "nested Git repository check incomplete (cannot open {} as a non-symlink directory: {e})",
+            artifact.name
+        ))?;
+    let identity_error = |e: io::Error| format!("cannot verify directory identity: {e}");
+    let before = identity_and_ctime(directory.metadata().map_err(identity_error)?);
+    let keep_reason = if fixed {
+        fixed_directory_keep_reason(&artifact.worktree, &artifact.name)
+    } else {
+        build_root_directory_keep_reason(&artifact.worktree, &artifact.name, probes.euid)
+    };
+    if let Some(why) = keep_reason {
+        return Err(why);
+    }
     check_processes(artifact, path, probes)?;
-    // A previously independent path may now pass through a link or
-    // name part of a fixed directory. Only the parent may reclaim it.
-    match fixed_ancestor(&artifact.worktree, &artifact.name) {
-        Ok(Some(name)) => Err(format!("covered by fixed directory {name}")),
-        Ok(None) => vet_path_inside(&artifact.worktree, path),
-        Err(e) => Err(format!("cannot verify fixed directory membership: {e}")),
+    let after = identity_and_ctime(fs::symlink_metadata(path).map_err(identity_error)?);
+    if after != before {
+        return Err("directory changed during the repository scan or process probes".into());
     }
+    Ok(())
 }
 
 /// Phase two: remove `candidates` largest first, asking `stop` before each.

@@ -349,6 +349,15 @@ fn fleet_queue_publishes_the_listed_snapshot_only_in_its_own_minute() {
             assert!(point.labels.is_empty(), "Fleet groups seen by host and instance only");
             assert_eq!(point.value, MetricValue::Int(seen), "{name:?}");
         }
+        // #17721: the eligible gauge rides the same batches, unlabelled, and
+        // counts the runnable rows — undrawn, waiting on a slot, dispatched.
+        let eligible = batch
+            .points
+            .iter()
+            .find(|p| p.name == MetricName::DispatchEligible)
+            .unwrap();
+        assert!(eligible.labels.is_empty());
+        assert_eq!(eligible.value, MetricValue::Int(seen), "eligible");
     }
 }
 

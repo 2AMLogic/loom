@@ -121,6 +121,7 @@ use super::proto::{
 use super::table::Inputs;
 use crate::fleet_burst::overlay;
 use crate::step_role::StepRole;
+use crate::work_finder::step_item::Step;
 
 /// The flag.
 pub const ENABLED_KEY: &str = "fleetDispatch.enabled";
@@ -268,6 +269,9 @@ pub struct Refusal {
     pub held_by: Option<String>,
     /// Seconds before asking again is worthwhile.
     pub retry_after_s: Option<u64>,
+    /// The step whose run armed the hold behind the refusal, when the captain
+    /// named one this build knows (#17408).
+    pub hold_kind: Option<Step>,
 }
 
 /// The `loom.dispatch.step` reason of a captain refusal: a closed token.
@@ -442,6 +446,10 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
             Refusal {
                 held_by: r.held_by.clone().filter(|h| !h.is_empty()),
                 retry_after_s: r.retry_after_s,
+                hold_kind: r
+                    .hold_kind
+                    .as_deref()
+                    .and_then(|kind| serde_json::from_value(kind.into()).ok()),
             },
         ))
     }

@@ -236,7 +236,7 @@ fn excluded_items_keep_identity_and_exclusion_per_variant() {
     let got: Vec<_> = w
         .excluded_items
         .iter()
-        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate_until))
+        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(
         got,
@@ -279,7 +279,7 @@ fn a_parked_review_lane_excludes_judge_and_doctor_but_not_a_red_main_fix() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::ReviewLaneParked)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(parked, vec![(Some(1), None), (Some(2), None)]);
     // A host-wide exhausted judge pool reports first — for the fix's own review too.
@@ -311,7 +311,7 @@ fn a_host_pinned_item_is_excluded_off_its_host_and_drawn_on_it() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::HostConstraint)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(skipped, vec![(Some(2), None)], "no per-item gate: nothing lifts it here");
 

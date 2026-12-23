@@ -118,7 +118,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
-use super::outcome_ledger::StepCooldowns;
+use super::outcome_ledger::{Gate, StepCooldowns};
 use super::stage_entry::{Source, StageEntry};
 use crate::host_affinity::HostConstraint;
 use crate::priority_pick::{Level, PickRng};
@@ -497,9 +497,10 @@ impl Candidate {
 pub struct ExcludedItem {
     pub item: Item,
     pub exclusion: Exclusion,
-    /// When the gate lifts, for a [`Exclusion::CoolingDown`] item: the end of
-    /// its `(item, step)` window. `None` for a gate with no per-item end.
-    pub gate_until: Option<DateTime<Utc>>,
+    /// The `(item, step)` window that keeps an [`Exclusion::CoolingDown`]
+    /// item out, with what armed it (#17408). `None` for every other
+    /// exclusion: none of them has a per-item end.
+    pub gate: Option<Gate>,
 }
 
 /// One workspace's items, weighed.
@@ -531,7 +532,7 @@ impl Weighing {
             self.excluded_items.push(ExcludedItem {
                 item: candidate.item.clone(),
                 exclusion,
-                gate_until: None,
+                gate: None,
             });
             false
         });
@@ -600,12 +601,12 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
     let mut pool = Vec::new();
     let mut excluded: BTreeMap<Exclusion, usize> = BTreeMap::new();
     let mut excluded_items: Vec<ExcludedItem> = Vec::new();
-    let mut exclude = |input: &DrawInput, exclusion: Exclusion, gate_until| {
+    let mut exclude = |input: &DrawInput, exclusion: Exclusion, gate| {
         *excluded.entry(exclusion).or_default() += 1;
         excluded_items.push(ExcludedItem {
             item: input.item.clone(),
             exclusion,
-            gate_until,
+            gate,
         });
     };
     for (input, work) in inputs.iter().zip(&capped) {
@@ -633,12 +634,12 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
             continue;
         }
         let target = input.item.target().unwrap_or_default();
-        if ctx
+        let gate = ctx
             .cooldowns
-            .is_cooling(target, StepRole::from(step), ctx.now)
-        {
-            let until = ctx.cooldowns.until(target, StepRole::from(step));
-            exclude(input, Exclusion::CoolingDown, until);
+            .gate(target, StepRole::from(step))
+            .filter(|gate| gate.until > ctx.now);
+        if gate.is_some() {
+            exclude(input, Exclusion::CoolingDown, gate);
             continue;
         }
         let (age_minutes, age_source) = stage_age(input, ctx.now);

@@ -339,6 +339,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "recheck.issue_body"
         | "recheck.body_comments"
         | "premise.issue_view"
+        | "notify.issue"
         | "champion_hold.labels"
         | "verdict.labels"
         | "recheck.state_bound" => inv::ISSUE_VIEW_STATE,
