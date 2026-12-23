@@ -155,6 +155,19 @@ fn login_failure(output: RunnerOutput) -> anyhow::Error {
     .into()
 }
 
+/// Whether `profile` still holds its credential: `auth.json` is a regular
+/// file (#17720). Its existence only — Loom never reads the file. `None` when
+/// that could not be determined (the profile cannot be stat'ed for a reason
+/// other than absence), which must never read as either answer.
+#[must_use]
+pub fn auth_file_present(profile: &Path) -> Option<bool> {
+    match std::fs::metadata(profile.join(AUTH_FILE)) {
+        Ok(meta) => Some(meta.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Classify `codex login status` output into the three stable summaries the
 /// rest of this module keys on. Shared by the host-direct probe and the
 /// in-container probe (issue #6927) so a session-managed account's auth state

@@ -1,7 +1,16 @@
 //! Replace an idle seat under its account lease. The stopped original keeps
 //! its filesystem and immutable ID until the new seat passes every check.
+//!
+//! Every outcome here is one `loom.codex_session.image_rolls` record
+//! (#17720, [`crate::observability::ops::session_image_roll`]): what the
+//! seat kept is read off the container it ends on — the verified replacement,
+//! or its restored original — so a record never says `present` for something
+//! that was not looked at.
 use super::super::session_lifecycle::{image_reference, mark_session_managed};
 use super::{docker, lifecycle::reports_running, Config};
+use crate::observability::ops::session_image_roll::{
+    record, RollChecks, RollOutcome, RollReason, RollRecord,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
@@ -15,12 +24,69 @@ impl std::fmt::Display for RollAttempted {
     }
 }
 
+/// The error's roll outcome was already recorded (#17720): a caller folding
+/// the error into its own telemetry records nothing further for it.
+#[derive(Debug)]
+pub(crate) struct Recorded;
+
+impl std::fmt::Display for Recorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("image roll outcome recorded")
+    }
+}
+
+/// What `state` keeps, with the credential check of `config`'s profile.
+fn kept(config: &Config, state: &Value) -> RollChecks {
+    docker::kept_checks(Some(config), Some(state)).with_credential(&config.profile)
+}
+
+/// The image version a container was created from, `unknown` when its
+/// inspect does not say.
+fn version(state: &Value) -> String {
+    state["Config"]["Image"]
+        .as_str()
+        .map(crate::tokens_pool::session_image::image_version)
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+/// One record of a roll outcome on `config`'s seat. Image versions only:
+/// never a repository, a path or a credential. `expected` is the image the
+/// roll targeted, `None` when it is not known.
+fn note(
+    config: &Config,
+    outcome: RollOutcome,
+    reason: RollReason,
+    version: String,
+    expected: Option<&str>,
+    checks: RollChecks,
+) {
+    record(RollRecord {
+        account: config.account.clone(),
+        container: config.container.clone(),
+        outcome,
+        reason,
+        version,
+        expected: expected
+            .map(crate::tokens_pool::session_image::image_version)
+            .unwrap_or("unknown")
+            .to_owned(),
+        checks,
+    });
+}
+
+/// `target` when the caller knows it, else the image of the replacement left
+/// under the session name, else `None`.
+fn target_or_named<'a>(target: Option<&'a str>, named: Option<&'a Value>) -> Option<&'a str> {
+    target.or_else(|| named.and_then(|named| named["Config"]["Image"].as_str()))
+}
+
 pub(super) fn replace(
     original_config: &Config,
     target_config: &Config,
     original: &Value,
     image: &str,
-) -> Result<()> {
+) -> Result<RollChecks> {
     let id = original["Id"]
         .as_str()
         .context("original container ID unavailable")?;
@@ -51,17 +117,43 @@ pub(super) fn replace(
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(candidate)
     })();
-    if let Err(error) = result {
-        if let Err(rollback) = restore(original_config, id, image_id) {
-            return Err(error
-                .context(format!("rollback failed for original container {id}: {rollback:#}"))
-                .context(RollAttempted));
+    match result {
+        Ok(candidate) => Ok(kept(target_config, &candidate)),
+        Err(error) => {
+            // The record of a failed replacement is written where its two
+            // endings are told apart: the original restored and verified, or
+            // the rollback itself failed (which verifies nothing).
+            let checks = match restore(original_config, id, image_id) {
+                Ok(checks) => checks,
+                Err(rollback) => {
+                    note(
+                        original_config,
+                        RollOutcome::Failed,
+                        RollReason::RollbackFailed,
+                        version(original),
+                        Some(image),
+                        RollChecks::UNKNOWN,
+                    );
+                    return Err(error
+                        .context(format!(
+                            "rollback failed for original container {id}: {rollback:#}"
+                        ))
+                        .context(RollAttempted));
+                }
+            };
+            note(
+                original_config,
+                RollOutcome::Failed,
+                RollReason::ReplacementRestored,
+                version(original),
+                Some(image),
+                checks,
+            );
+            Err(error.context(RollAttempted))
         }
-        return Err(error.context(RollAttempted));
     }
-    Ok(())
 }
 
 /// The immutable 64-hex container ID `name` carries when it is the stopped
@@ -83,7 +175,15 @@ pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
 /// - the name holds a running replacement labelled as replacing exactly this
 ///   original and it verifies: commit it by removing the original;
 /// - the name belongs to anything else: change nothing and refuse.
-pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>) -> Result<()> {
+///
+/// Each ending is one roll record (#17720); `target` is the image the
+/// interrupted roll was moving to when the caller knows it, else the
+/// replacement's own image, else unknown.
+pub(super) fn recover_interrupted(
+    config: &Config,
+    held: &dyn Fn() -> Result<()>,
+    target: Option<&str>,
+) -> Result<()> {
     let prefix = format!("{}-previous-", config.container);
     let names = docker::command(&["container", "ls", "-a", "--format", "{{.Names}}"])?;
     let mut backups = names
@@ -109,41 +209,74 @@ pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>
     let image_id = original["Image"]
         .as_str()
         .context("original image ID unavailable")?;
+    let from = version(&original);
     held()?;
-    match docker::inspect(&config.container)? {
-        Some(named) if named["Config"]["Labels"][docker::REPLACES_LABEL] == id => {
-            let verified = reports_running(Some(&named))
-                && verify_running(config, &named, Some(id)).is_ok()
-                && mark_session_managed(&config.profile, &config.container).is_ok();
-            if verified {
-                // Commit point, as in `replace`: an ambiguous rm can still commit.
-                if let Err(error) = docker::command(&["rm", id]) {
-                    if docker::inspect_id(id)?.is_some() {
-                        return Err(error);
-                    }
+    let named = docker::inspect(&config.container)?;
+    let expected = target_or_named(target, named.as_ref());
+    if let Some(named) = named
+        .as_ref()
+        .filter(|named| named["Config"]["Labels"][docker::REPLACES_LABEL] == id)
+    {
+        let verified = reports_running(Some(named))
+            && verify_running(config, named, Some(id)).is_ok()
+            && mark_session_managed(&config.profile, &config.container).is_ok();
+        if verified {
+            // Commit point, as in `replace`: an ambiguous rm can still commit.
+            if let Err(error) = docker::command(&["rm", id]) {
+                if docker::inspect_id(id)?.is_some() {
+                    return Err(error);
                 }
-                log::warn!(
-                    "private session {}: finished an interrupted image roll; removed original {id}",
-                    config.account
-                );
-                return Ok(());
             }
+            log::warn!(
+                "private session {}: finished an interrupted image roll; removed original {id}",
+                config.account
+            );
+            note(
+                config,
+                RollOutcome::Rolled,
+                RollReason::InterruptedFinished,
+                from,
+                expected,
+                kept(config, named),
+            );
+            return Ok(());
         }
-        Some(_) => anyhow::bail!(
+    } else if named.is_some() {
+        anyhow::bail!(
             "session name belongs to a container that is not this roll's replacement; \
              leaving the interrupted roll's original {id} untouched"
-        ),
-        None => {}
+        );
     }
-    restore(config, id, image_id)?;
+    let restored = match restore(config, id, image_id) {
+        Ok(checks) => checks,
+        Err(error) => {
+            note(
+                config,
+                RollOutcome::Failed,
+                RollReason::InterruptedRestoreFailed,
+                from,
+                expected,
+                RollChecks::UNKNOWN,
+            );
+            return Err(error.context(Recorded));
+        }
+    };
     log::warn!(
         "private session {}: restored original {id} after an interrupted image roll",
         config.account
     );
+    note(
+        config,
+        RollOutcome::Failed,
+        RollReason::InterruptedRestored,
+        from,
+        expected,
+        restored,
+    );
     Ok(())
 }
 
-fn restore(config: &Config, id: &str, image_id: &str) -> Result<()> {
+fn restore(config: &Config, id: &str, image_id: &str) -> Result<RollChecks> {
     // Never touch a name's new occupant unless it was created to replace this
     // exact original. A failed docker run can leave a named, stopped container.
     let original = docker::inspect_id(id)?.context("original container unavailable")?;
@@ -169,7 +302,8 @@ fn restore(config: &Config, id: &str, image_id: &str) -> Result<()> {
     }
     let restored = docker::inspect(&config.container)?.context("restored container disappeared")?;
     ensure!(restored["Id"] == id, "restored container identity changed");
-    verify_running(config, &restored, None)
+    verify_running(config, &restored, None)?;
+    Ok(kept(config, &restored))
 }
 
 fn verify_running(config: &Config, state: &Value, retained: Option<&str>) -> Result<()> {

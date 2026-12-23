@@ -38,6 +38,7 @@ mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 
+pub(crate) use docker::kept_checks;
 pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
 pub use lifecycle::{

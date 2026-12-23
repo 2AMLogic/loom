@@ -97,6 +97,16 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
     // (`1|5|20|60|+inf`, a closed set of five).
     "le",
+    // #17720: `loom.codex_session.image` / `image_rolls` — the session
+    // image version a seat runs (`version`) and the one expected of it
+    // (`expected`): a release tag or a digest, never a repository path; and
+    // the closed `present|absent|unknown` result of what a seat kept through
+    // a roll (its volume, its profile, its credential).
+    "version",
+    "expected",
+    "volume",
+    "profile",
+    "credential",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -998,6 +1008,22 @@ macro_rules! metric_name_table {
             /// that sent nothing): one point per invocation (#16348).
             CodexSessionResetCreditConsumes = "loom.codex_session.reset_credit_consumes",
 
+            /// Per session-managed Codex seat with a container, one point: the
+            /// session image it runs. Labelled `account`, `container`,
+            /// `state` ∈ `current`, `mismatch`, `unknown` (whether the running
+            /// image is the expected one), `kind` ∈ `release`, `latest`,
+            /// `digest`, `override`, `explicit`, `version` (the running
+            /// image's tag or digest) and `expected` (the expected image's,
+            /// or `unknown`) (#17720).
+            CodexSessionImage = "loom.codex_session.image",
+
+            /// Session image roll outcomes per seat: one point per recorded
+            /// roll attempt, by `outcome` (`rolled`, `deferred`, `failed`,
+            /// `kept`), a closed `reason`, the image versions `version` (what
+            /// the seat ran) and `expected` (the roll's target), and what the
+            /// seat kept (`volume`, `profile`, `credential`) (#17720).
+            CodexSessionImageRolls = "loom.codex_session.image_rolls",
+
             /// Peak memory (`memory.peak`) of one finished agent scope, by `repo`
             /// (#11094).
             AgentScopePeakMemoryBytes = "loom.agent_scope.peak_memory_bytes",
@@ -1160,7 +1186,8 @@ impl MetricName {
             | Self::FleetDispatchRefusals
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
-            | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
+            | Self::CodexSessionResetCreditConsumes
+            | Self::CodexSessionImageRolls => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
     }
@@ -1238,6 +1265,8 @@ impl MetricName {
             | Self::CodexSessionResetCreditExpiresAt => "s",
             Self::CodexSessionResetCredits => "{reset}",
             Self::CodexSessionResetCreditConsumes => "{attempt}",
+            Self::CodexSessionImage => "1",
+            Self::CodexSessionImageRolls => "{roll}",
             Self::ForgeMirrorReads => "{request}",
             Self::ForgeMirrorChanges => "{change}",
             Self::DiscoveryRecheck => "{request}",
@@ -1429,6 +1458,14 @@ impl MetricName {
             Self::CodexSessionResetCreditConsumes => {
                 "Attempts to spend a Codex reset credit through `accounts reset-credit consume`, \
                  one per invocation, by account and outcome."
+            }
+            Self::CodexSessionImage => {
+                "Codex session seat image: 1 per seat with a container, by running image version, \
+                 expected version, kind and whether they match."
+            }
+            Self::CodexSessionImageRolls => {
+                "Session image roll outcomes per Codex seat, by outcome and reason, with the image \
+                 versions and what the seat kept."
             }
             Self::AgentScopePeakMemoryBytes => {
                 "Peak memory (cgroup memory.peak) of one finished agent scope, by repo."

@@ -80,6 +80,18 @@
 //! and work while docker is down. **An unreadable source emits nothing** for
 //! its field, never a false value, and every value is a number or a member of
 //! a closed set: no token, path, account payload or free-form text is kept.
+//!
+//! **The image (#17720).** Each pass also exports, per seat with a container,
+//! `loom.codex_session.image{account,container,state,kind,version,expected}`:
+//! the session image the seat runs (`version`: its tag or digest, never its
+//! repository), the image expected of it (`expected`) and whether they match
+//! (`state`: `current`, `mismatch`, `unknown`). Expected follows the
+//! reconciler's own rule (`session_image::expected_image`): the override
+//! recorded for the seat, else the daemon's release image for a stock image,
+//! else the image it runs. A seat whose expected image cannot be determined
+//! (a private seat whose registration cannot be read, so an override cannot
+//! be ruled out) reads `unknown`, never `current`. Like the state gauge, an
+//! unqueryable docker emits nothing.
 
 use crate::script_helpers::now_epoch_secs;
 use chrono::{DateTime, Utc};
@@ -93,10 +105,12 @@ use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::codex_check::{self, RateLimitWindow, UsageSnapshot};
 use crate::tokens_pool::codex_probe::{self, ProbeOutcome, ProcessProbeTransport, SeatReading};
 use crate::tokens_pool::health::{self, CodexQuotaRelease};
-use crate::tokens_pool::private_workspace::containment;
+use crate::tokens_pool::private_workspace::{self, containment};
+use crate::tokens_pool::session_image::{self, ImageKind, SessionImageConfig};
+use crate::tokens_pool::session_lifecycle::{release_session_image, DAEMON_RELEASE_TAG};
 use crate::tokens_pool::session_seats::{self, Seat};
 use crate::tokens_pool::session_state::{
-    self, DriftInputs, EffectiveDrift, SessionState, Snapshot,
+    self, is_private_clone, DriftInputs, EffectiveDrift, SessionState, Snapshot,
 };
 use crate::tokens_pool::{session_drift_removal, session_hold};
 
@@ -290,6 +304,144 @@ pub fn seat_facts(
             held: held(&seat.profiles),
             drift_removal: removal(&seat.profiles),
             drift: map.get(&seat.container).and_then(|o| o.drift.clone()),
+        })
+        .collect()
+}
+
+/// The override image recorded for a seat, when its records can say (#17720).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// No override is recorded.
+    None,
+    /// The image recorded for the seat (`accounts.session.image`, or a
+    /// private seat's recorded override).
+    Image(String),
+    /// The seat's registration cannot be read: an override cannot be ruled
+    /// out, so nothing is expected of it.
+    Unknown,
+}
+
+/// The image one seat runs, against the one expected of it (#17720).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeatImage {
+    pub account: String,
+    pub container: String,
+    /// How the running image relates to the stock image.
+    pub kind: ImageKind,
+    /// The running image's version (its tag or digest).
+    pub version: String,
+    /// The expected image's version; `None` when it cannot be determined.
+    pub expected: Option<String>,
+    /// Whether the running image is the expected one; `None` with `expected`.
+    pub matches: Option<bool>,
+}
+
+impl SeatImage {
+    /// The closed `state` label: `current`, `mismatch` or `unknown`.
+    #[must_use]
+    pub fn state(&self) -> &'static str {
+        match self.matches {
+            Some(true) => "current",
+            Some(false) => "mismatch",
+            None => "unknown",
+        }
+    }
+}
+
+/// The private seat's recorded override: the first readable registration
+/// across its profiles ([`private_workspace::registrations`], a tolerant
+/// read), `Unknown` when none can be read. A host-mounted seat's is the
+/// configured `accounts.session.image`.
+fn recorded(
+    seat: &Seat,
+    inspect: &serde_json::Value,
+    config: Option<&SessionImageConfig>,
+) -> Recorded {
+    if !is_private_clone(inspect) {
+        return config
+            .and_then(|config| config.image.clone())
+            .map_or(Recorded::None, Recorded::Image);
+    }
+    seat.profiles
+        .iter()
+        .filter_map(|profile| private_workspace::registrations(profile))
+        .next()
+        .map_or(Recorded::Unknown, |registration| {
+            registration
+                .session_image
+                .clone()
+                .map_or(Recorded::None, Recorded::Image)
+        })
+}
+
+/// Each seat's image from one available snapshot. A seat without a container
+/// in it, or whose inspect does not say which image it was created from, is
+/// absent. Pure.
+#[must_use]
+pub fn seat_images(
+    seats: &[Seat],
+    snapshot: &Snapshot,
+    config: Option<&SessionImageConfig>,
+) -> Vec<SeatImage> {
+    let Snapshot::Available(map) = snapshot else {
+        return Vec::new();
+    };
+    let release = release_session_image(DAEMON_RELEASE_TAG);
+    seats
+        .iter()
+        .filter_map(|seat| {
+            let inspect = &map.get(&seat.container)?.inspect;
+            let running = inspect["Config"]["Image"].as_str()?;
+            let recorded = recorded(seat, inspect, config);
+            let expected = match &recorded {
+                Recorded::Unknown => None,
+                Recorded::None => session_image::expected_image(None, Some(running), &release),
+                Recorded::Image(image) => {
+                    session_image::expected_image(Some(image), Some(running), &release)
+                }
+            };
+            Some(SeatImage {
+                account: seat.account.clone(),
+                container: seat.container.clone(),
+                kind: session_image::image_kind(
+                    running,
+                    match &recorded {
+                        Recorded::Image(image) => Some(image.as_str()),
+                        Recorded::None | Recorded::Unknown => None,
+                    },
+                ),
+                version: session_image::image_version(running).to_owned(),
+                matches: expected
+                    .as_deref()
+                    .map(|expected| session_image::on_expected_image(running, expected)),
+                expected: expected
+                    .as_deref()
+                    .map(session_image::image_version)
+                    .map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// The `loom.codex_session.image` points for `images`: one per seat. Pure.
+#[must_use]
+pub fn image_points(images: &[SeatImage]) -> Vec<MetricPoint> {
+    images
+        .iter()
+        .map(|image| {
+            MetricPoint::int(MetricName::CodexSessionImage, 1)
+                .label("account", image.account.clone())
+                .label("container", image.container.clone())
+                .label("state", image.state())
+                .label("kind", image.kind.as_str())
+                .label("version", image.version.clone())
+                .label(
+                    "expected",
+                    image
+                        .expected
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_owned()),
+                )
         })
         .collect()
 }
@@ -695,6 +847,7 @@ struct Exported {
     observed: Observations,
     facts: Vec<SeatFacts>,
     signals: Vec<SeatSignals>,
+    images: Vec<SeatImage>,
 }
 
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
@@ -853,6 +1006,10 @@ fn watch_pass(root: &Path) {
     let facts = seat_facts(&seats, &snapshot, &session_hold::held_across, &|profiles| {
         session_drift_removal::read(profiles).is_some()
     });
+    // The configured override (#14019), read once per pass; an unreadable
+    // block reads as none, as the reconciler's pass does.
+    let session_config = session_image::read_session_image_config(root).ok();
+    let images = seat_images(&seats, &snapshot, session_config.as_ref());
     let pass = {
         let mut guard = TRACKER
             .lock()
@@ -890,6 +1047,7 @@ fn watch_pass(root: &Path) {
             observed: pass.observed.unwrap_or_default(),
             facts,
             signals,
+            images,
         }),
     ));
 }
@@ -960,6 +1118,7 @@ fn fresh_points(last: &Mutex<Option<(Instant, Arc<Exported>)>>) -> Vec<MetricPoi
     let mut all = points(&exported.observed);
     all.extend(fact_points(&exported.facts));
     all.extend(signal_points(&exported.signals));
+    all.extend(image_points(&exported.images));
     all
 }
 
@@ -1926,5 +2085,251 @@ mod tests {
         // A pass that reaches every seat starts where it began.
         let all = probe_readings(&seats, &snap, &|_: &str| None, Duration::from_secs(60), 1);
         assert_eq!(all.next_start, 1);
+    }
+
+    // ---- The image (#17720) ---------------------------------------------
+
+    const STOCK: &str = "ghcr.io/2amlogic/loom-worker-session";
+    const DIGEST: &str = "sha256:abababababababababababababababababababababababababababababababab";
+
+    fn seat(name: &str) -> Seat {
+        Seat {
+            account: name.into(),
+            container: format!("loom-codex-session-{name}"),
+            profiles: vec![PathBuf::from(format!("/profiles/{name}"))],
+        }
+    }
+
+    fn on_image(seat: &Seat, image: &str, private: bool) -> (String, session_state::Observed) {
+        let mut labels = serde_json::Map::new();
+        labels.insert(
+            crate::tokens_pool::session_lifecycle::WORKSPACE_LABEL.into(),
+            serde_json::json!("/srv/checkouts"),
+        );
+        if private {
+            labels.insert("loom.workspace-mode".into(), serde_json::json!("private-clone"));
+        }
+        (
+            seat.container.clone(),
+            session_state::Observed {
+                state: SessionState::Running,
+                inspect: serde_json::json!({
+                    "Id": format!("id-{}", seat.account),
+                    "State": {"Running": true},
+                    "Config": {"Image": image, "Labels": labels},
+                }),
+                drift: None,
+            },
+        )
+    }
+
+    fn snapshot_of(rows: &[(&Seat, &str, bool)]) -> Snapshot {
+        Snapshot::Available(
+            rows.iter()
+                .map(|(seat, image, private)| on_image(seat, image, *private))
+                .collect(),
+        )
+    }
+
+    fn image_point(images: &[SeatImage], name: &str) -> MetricPoint {
+        image_points(images)
+            .into_iter()
+            .find(|point| point.labels["account"] == name)
+            .unwrap_or_else(|| panic!("no image point for {name}"))
+    }
+
+    #[test]
+    fn image_gives_the_running_version_and_whether_it_is_the_expected_one() {
+        let release = release_session_image(DAEMON_RELEASE_TAG);
+        let seats: Vec<Seat> = ["alice", "bob", "carol", "dave", "erin", "frank", "grace"]
+            .iter()
+            .map(|name| seat(name))
+            .collect();
+        let with = |name: &str| seats.iter().find(|seat| seat.account == name);
+        let snapshot = snapshot_of(&[
+            (with("alice").unwrap(), format!("{STOCK}:latest").leak(), false),
+            (with("bob").unwrap(), release.leak(), false),
+            (with("carol").unwrap(), format!("{STOCK}@{DIGEST}").leak(), false),
+            (with("dave").unwrap(), "example/private-session:pinned", false),
+            (with("erin").unwrap(), format!("{STOCK}:0.20.1@{DIGEST}").leak(), false),
+            (with("grace").unwrap(), format!("{STOCK}:canary").leak(), false),
+            // `frank` has no container in the snapshot.
+        ]);
+        let images = seat_images(&seats, &snapshot, None);
+        assert_eq!(images.len(), 6, "frank's missing container has no image");
+
+        let latest = image_point(&images, "alice");
+        assert_eq!(latest.name, MetricName::CodexSessionImage);
+        assert_eq!(latest.name.as_str(), "loom.codex_session.image");
+        assert_eq!(latest.value, crate::telemetry::ops::MetricValue::Int(1));
+        assert_eq!(latest.labels["container"], "loom-codex-session-alice");
+        assert_eq!(latest.labels["version"], "latest");
+        assert_eq!(latest.labels["kind"], "latest");
+        assert_eq!(latest.labels["expected"], DAEMON_RELEASE_TAG);
+        assert_eq!(latest.labels["state"], "mismatch");
+        assert_eq!(latest.labels.len(), 6);
+        assert!(latest
+            .labels
+            .keys()
+            .all(|key| crate::telemetry::ops::OPS_METRIC_LABEL_KEYS.contains(&key.as_str())));
+
+        let current = image_point(&images, "bob");
+        assert_eq!(current.labels["version"], DAEMON_RELEASE_TAG);
+        assert_eq!(current.labels["kind"], "release");
+        assert_eq!(current.labels["state"], "current");
+        // A digest pin in the stock repository is identifiable, and is not
+        // reported as the release.
+        let pinned = image_point(&images, "carol");
+        assert_eq!(pinned.labels["version"], DIGEST);
+        assert_eq!(pinned.labels["kind"], "digest");
+        assert_eq!(pinned.labels["state"], "mismatch");
+        // A derived or explicitly named image expects itself: never the
+        // daemon's release.
+        let explicit = image_point(&images, "dave");
+        assert_eq!(explicit.labels["version"], "pinned");
+        assert_eq!(explicit.labels["expected"], "pinned");
+        assert_eq!(explicit.labels["kind"], "explicit");
+        assert_eq!(explicit.labels["state"], "current");
+        // What `docker inspect` records for an image pulled by tag.
+        let tagged = image_point(&images, "erin");
+        assert_eq!(tagged.labels["version"], "0.20.1");
+        assert_eq!(tagged.labels["kind"], "release");
+        assert_eq!(tagged.labels["state"], "mismatch");
+        // A stock-repository tag that names no version is not a release.
+        let canary = image_point(&images, "grace");
+        assert_eq!(canary.labels["version"], "canary");
+        assert_eq!(canary.labels["kind"], "explicit");
+        assert_eq!(canary.labels["expected"], DAEMON_RELEASE_TAG);
+        assert_eq!(canary.labels["state"], "mismatch");
+        // One point per seat, and no repository in any value.
+        assert_eq!(image_points(&images).len(), 6);
+        for point in image_points(&images) {
+            for value in point.labels.values() {
+                assert!(!value.contains("ghcr.io"), "{value}");
+            }
+        }
+    }
+
+    /// A private seat whose registration cannot be read: an override cannot
+    /// be ruled out, so nothing is expected of it — never `current`.
+    #[test]
+    fn an_unreadable_private_registration_leaves_the_expected_image_unknown() {
+        let seat = seat("alice");
+        let snapshot = snapshot_of(&[(&seat, "ghcr.io/2amlogic/loom-worker-session:latest", true)]);
+        let images = seat_images(std::slice::from_ref(&seat), &snapshot, None);
+        let point = image_point(&images, "alice");
+        assert_eq!(point.labels["state"], "unknown");
+        assert_eq!(point.labels["expected"], "unknown");
+        assert_eq!(point.labels["version"], "latest");
+        assert_eq!(point.labels["kind"], "latest");
+    }
+
+    #[test]
+    fn a_recorded_override_is_what_a_seat_is_expected_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let derived = format!("ghcr.io/example/derived@{DIGEST}");
+        // A private seat's recorded override (its `workspace.json`).
+        let profile = dir.path().join("alice");
+        std::fs::create_dir_all(&profile).unwrap();
+        let registration = profile.parent().unwrap().join(".private-sessions/alice");
+        std::fs::create_dir_all(&registration).unwrap();
+        std::fs::write(
+            registration.join("workspace.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "account": "alice",
+                "container": "loom-codex-session-alice",
+                "engine": "engine-a",
+                "repository": "https://forge.example/a/b",
+                "base": "main",
+                "volume": "loom-codex-workspace-alice",
+                "profile": profile,
+                "session_image": derived,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut private = seat("alice");
+        private.profiles = vec![profile.clone()];
+        // On its override: current, and named an override.
+        let snapshot = snapshot_of(&[(&private, &derived, true)]);
+        let images = seat_images(std::slice::from_ref(&private), &snapshot, None);
+        let point = image_point(&images, "alice");
+        assert_eq!(point.labels["kind"], "override");
+        assert_eq!(point.labels["version"], DIGEST);
+        assert_eq!(point.labels["expected"], DIGEST);
+        assert_eq!(point.labels["state"], "current");
+        // Not on it (a stock image although an override is recorded): a
+        // mismatch against the override, never against the release.
+        let snapshot =
+            snapshot_of(&[(&private, "ghcr.io/2amlogic/loom-worker-session:latest", true)]);
+        let images = seat_images(std::slice::from_ref(&private), &snapshot, None);
+        let point = image_point(&images, "alice");
+        assert_eq!(point.labels["kind"], "latest");
+        assert_eq!(point.labels["expected"], DIGEST);
+        assert_eq!(point.labels["state"], "mismatch");
+        // A registration without an override expects the release.
+        std::fs::write(
+            registration.join("workspace.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "account": "alice",
+                "container": "loom-codex-session-alice",
+                "engine": "engine-a",
+                "repository": "https://forge.example/a/b",
+                "base": "main",
+                "volume": "loom-codex-workspace-alice",
+                "profile": profile,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let images = seat_images(std::slice::from_ref(&private), &snapshot, None);
+        let point = image_point(&images, "alice");
+        assert_eq!(point.labels["expected"], DAEMON_RELEASE_TAG);
+        assert_eq!(point.labels["state"], "mismatch");
+
+        // A host-mounted seat's override is the configured `accounts.session.image`.
+        let host = seat("bob");
+        let snapshot = snapshot_of(&[(&host, &derived, false)]);
+        let config = SessionImageConfig {
+            image: Some(derived.clone()),
+            ..SessionImageConfig::default()
+        };
+        let images = seat_images(std::slice::from_ref(&host), &snapshot, Some(&config));
+        let point = image_point(&images, "bob");
+        assert_eq!(point.labels["kind"], "override");
+        assert_eq!(point.labels["state"], "current");
+    }
+
+    #[test]
+    fn an_unqueryable_docker_or_a_container_without_an_image_emits_nothing() {
+        let seat = seat("alice");
+        let seats = std::slice::from_ref(&seat);
+        assert!(seat_images(seats, &Snapshot::Unavailable("docker down".into()), None).is_empty());
+        let snapshot = Snapshot::Available(
+            [on_image(
+                &seat,
+                "ghcr.io/2amlogic/loom-worker-session:latest",
+                false,
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(seat_images(seats, &snapshot, None).len(), 1);
+        // A container whose inspect does not say its image: absent, not `unknown`.
+        let blind = Snapshot::Available(
+            [(
+                seat.container.clone(),
+                session_state::Observed {
+                    state: SessionState::Stopped,
+                    inspect: serde_json::json!({"State": {"Running": false}}),
+                    drift: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(seat_images(seats, &blind, None).is_empty());
     }
 }

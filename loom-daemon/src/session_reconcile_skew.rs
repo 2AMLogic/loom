@@ -43,18 +43,29 @@
 //!
 //! Versions are compared numerically per component (`0.19.624 < 0.19.1151`),
 //! never as strings.
+//!
+//! **Records (#17720).** Every decision here that is not a repeat is one
+//! `loom.codex_session.image_rolls` record (observability::ops::
+//! session_image_roll): a host-mounted seat's recreate, its deferrals, a pull
+//! that is backing off and the seats kept on an override; and, for a private
+//! seat, the one decision made before its own roll (a newer release is never
+//! downgraded) — the roll itself records the rest. An outcome already
+//! attempted for a pair records nothing again.
 
 use std::cmp::Ordering;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::drift::DeferReason;
 use super::{recreate_container, AccountMemory, Outcome, PassInputs};
+use crate::observability::ops::session_image_roll::{host_mounted_checks, RollNotes, RollReason};
 use crate::tokens_pool::account_registry::AccountDescriptor;
 use crate::tokens_pool::private_workspace::{
     backup_id, AccountBusy, ImageUnavailable, RollAttempted, Rolled,
 };
+use crate::tokens_pool::private_workspace::{kept_checks, registrations};
 use crate::tokens_pool::session_dispatch_lock::{self, Exclusive};
 use crate::tokens_pool::session_hold::OperatorHeld;
 use crate::tokens_pool::session_lifecycle::{
@@ -197,6 +208,19 @@ pub fn guard_image(inputs: &PassInputs<'_>, image: Option<&str>) -> anyhow::Resu
         (Some(host), Some(image)) => refuse_downgrade(image, &[host]),
         _ => Ok(()),
     }
+}
+
+/// `result` with an error recorded as the roll's `reason` (the seat was left
+/// as that error left it), so a failed read or teardown is one record.
+fn or_failed<T>(
+    result: anyhow::Result<T>,
+    notes: &mut RollNotes,
+    reason: RollReason,
+) -> anyhow::Result<T> {
+    if result.is_err() {
+        notes.failed(reason);
+    }
+    result
 }
 
 /// Longest run of passes skipped between two pulls of a pinned image that is
@@ -342,6 +366,15 @@ fn image_deferred(reason: DeferReason) -> Outcome {
     Outcome::PrivateImageDeferred { reason }
 }
 
+/// What a private seat keeps, read from its inspect and its recorded
+/// registration (its volume and profile), with the credential check.
+fn seat_keeps(
+    profile: &Path,
+    inspect: Option<&Value>,
+) -> crate::observability::ops::session_image_roll::RollChecks {
+    kept_checks(registrations(profile).as_ref(), inspect).with_credential(profile)
+}
+
 /// Whether an interrupted image roll left its original behind `container`:
 /// the pass's snapshot lists a `<container>-previous-<64hex>` backup, the one
 /// thing such a roll leaves behind. The snapshot's name filter is the session
@@ -448,6 +481,18 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
              not recreating it. Rebuild the derived image FROM the base session image for \
              {host}, update the digest pin, then stop and start the seat."
         );
+        let mut notes = RollNotes::new(
+            name,
+            &container,
+            inputs
+                .session_config
+                .and_then(|config| config.image.as_deref())
+                .unwrap_or_default(),
+        );
+        if let Some(image) = &image {
+            notes.on(image, host_mounted_checks(&account.credential_reference));
+        }
+        notes.kept(RollReason::OverrideImage);
         mem.attempted = Some((have, host.clone()));
         return Ok(None);
     }
@@ -464,12 +509,17 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         Some(start) => (start.workspace, Some(start.image)),
         None => (label.to_path_buf(), image.clone()),
     };
-    let Some(base) = recorded_image.or(image) else {
+    let Some(base) = recorded_image.or_else(|| image.clone()) else {
         return Ok(None);
     };
     let pinned = pinned_image(&base, host);
+    let mut notes = RollNotes::new(name, &container, &pinned);
+    if let Some(image) = &image {
+        notes.on(image, host_mounted_checks(&account.credential_reference));
+    }
     if let Err(error) = refuse_downgrade(&pinned, &[&have, host]) {
         log::warn!("session_reconcile: {container}: not recreating for skew: {error:#}");
+        notes.kept(RollReason::DowngradeRefused);
         return Ok(None);
     }
     if workspace.parent().is_none() || (inputs.would_create_accept)(&workspace).is_err() {
@@ -478,12 +528,15 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
              a recreate against {} would be refused; left running",
             workspace.display()
         );
+        notes.kept(RollReason::RecreateRefused);
         mem.attempted = Some((have, host.clone()));
         return Ok(None);
     }
-    match lifecycle.runner().inspect(&container)? {
+    let fresh = lifecycle.runner().inspect(&container);
+    match or_failed(fresh, &mut notes, RollReason::PreflightFailed)? {
         Some(now) if now.running && now.id == id => {}
         _ => {
+            notes.deferred(RollReason::Changed);
             return Ok(Some(defer(
                 &container,
                 DeferReason::Changed,
@@ -491,11 +544,16 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
                 "it changed since the read",
                 mem,
                 skew_deferred,
-            )))
+            )));
         }
     }
-    if lifecycle.runner().has_active_exec(&container)? {
+    if or_failed(
+        lifecycle.runner().has_active_exec(&container),
+        &mut notes,
+        RollReason::PreflightFailed,
+    )? {
         let detail = "an in-flight `docker exec`; deferring and re-checking next pass";
+        notes.deferred(RollReason::Busy);
         return Ok(Some(defer(
             &container,
             DeferReason::Busy,
@@ -513,6 +571,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         Exclusive::Acquired(lock) => lock,
         Exclusive::Busy => {
             let detail = "a dispatch is starting or running; deferring and re-checking next pass";
+            notes.deferred(RollReason::Busy);
             return Ok(Some(defer(
                 &container,
                 DeferReason::Busy,
@@ -524,6 +583,7 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
         }
         Exclusive::Unknown(why) => {
             let detail = format!("the dispatch lock is unusable ({why}); not stopping it");
+            notes.deferred(RollReason::LockUnknown);
             return Ok(Some(defer(
                 &container,
                 DeferReason::LockUnknown,
@@ -555,15 +615,27 @@ pub(super) fn reconcile_skew<R: ContainerRunner>(
                  failed: {error:#}); next pull after {skip} pass(es)"
             );
         }
+        notes.deferred(RollReason::ImageUnavailable);
         return Ok(None);
     }
     // Recorded before the teardown: a failure past this point is not retried
     // until a version changes (rule 3).
     mem.attempted = Some((have.clone(), host.clone()));
     mem.pull = None;
-    lifecycle.runner().stop_and_remove(&container, STOP_GRACE)?;
+    // Past this point the seat is torn down and nothing restores it: a
+    // failure is the roll's, recorded as such, not a pre-touch error.
+    or_failed(
+        lifecycle.runner().stop_and_remove(&container, STOP_GRACE),
+        &mut notes,
+        RollReason::RecreateFailed,
+    )?;
     let undo = UndoLock::HeldByCaller;
-    recreate_container(lifecycle, name, &workspace, Some(pinned.clone()), &is_held, undo)?;
+    or_failed(
+        recreate_container(lifecycle, name, &workspace, Some(pinned.clone()), &is_held, undo),
+        &mut notes,
+        RollReason::RecreateFailed,
+    )?;
+    notes.rolled(RollReason::DaemonSkew, host_mounted_checks(&account.credential_reference));
     account_mem.awaiting_confirm = true;
     account_mem.skew.probed = None;
     log::warn!(
@@ -682,6 +754,9 @@ fn reconcile_private_image(
             "session_reconcile: {container}: runs {running}, newer than this daemon's release \
              {host}; not downgrading it"
         );
+        let mut notes = RollNotes::new(name, &container, &release);
+        notes.on(running, seat_keeps(&account.credential_reference, Some(inspect)));
+        notes.kept(RollReason::NewerRelease);
         mem.private.attempted = Some(pair);
         return Ok(None);
     }

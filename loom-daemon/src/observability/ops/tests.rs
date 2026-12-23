@@ -930,6 +930,32 @@ fn gateway_collector_keeps_every_ops_label_and_span_attribute() {
     }
 }
 
+/// #17720: the session image signals' label keys — the two image versions
+/// and the three closed results of what a seat kept — are allowlisted at the
+/// source and forwarded by the gateway's datapoint `keep_keys`.
+#[test]
+fn gateway_collector_keeps_the_session_image_label_keys() {
+    let datapoint = keep_keys("datapoint");
+    for key in ["version", "expected", "volume", "profile", "credential"] {
+        assert!(OPS_METRIC_LABEL_KEYS.contains(&key), "OPS_METRIC_LABEL_KEYS lacks {key}");
+        assert!(datapoint.contains(key), "collector datapoint keep_keys lacks {key}");
+    }
+    // Every point the two signals build stays inside the per-point budget.
+    let roll = crate::observability::ops::session_image_roll::RollRecord {
+        account: "a".into(),
+        container: "loom-codex-session-a".into(),
+        outcome: crate::observability::ops::session_image_roll::RollOutcome::Deferred,
+        reason: crate::observability::ops::session_image_roll::RollReason::Busy,
+        version: "latest".into(),
+        expected: "0.20.160".into(),
+        checks: crate::observability::ops::session_image_roll::RollChecks::UNKNOWN,
+    }
+    .point();
+    assert!(roll.labels.len() <= crate::telemetry::ops::MAX_LABELS_PER_POINT);
+    let bounded = crate::telemetry::ops::bounded_labels(&roll.labels);
+    assert_eq!(bounded.len(), roll.labels.len(), "no label of a roll record is dropped");
+}
+
 #[test]
 fn gateway_collector_keeps_every_provenance_attribute() {
     let span = keep_keys("span");

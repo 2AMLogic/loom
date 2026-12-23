@@ -7339,3 +7339,315 @@ fn a_probe_reserves_a_seat_without_taking_a_turn() {
         },
     );
 }
+
+/// #17720: every outcome of a private seat's image roll is exactly one
+/// `loom.codex_session.image_rolls` record, carrying both image versions and
+/// what the seat kept — and a deferral that stands is one event, not one per
+/// pass.
+mod image_roll_records {
+    use super::*;
+    use crate::observability::ops::capture::{capture, Captured};
+    use crate::telemetry::ops::MetricName;
+    use std::collections::BTreeMap;
+
+    fn release_version() -> &'static str {
+        crate::tokens_pool::session_lifecycle::DAEMON_RELEASE_TAG
+    }
+
+    /// The one roll record `captured` holds, as its labels.
+    fn record_of(captured: &Captured) -> BTreeMap<String, String> {
+        let points: Vec<_> = captured
+            .metrics
+            .iter()
+            .filter(|point| point.name == MetricName::CodexSessionImageRolls)
+            .collect();
+        assert_eq!(points.len(), 1, "exactly one roll record: {:?}", captured.metrics);
+        assert_eq!(
+            points[0].value,
+            crate::telemetry::ops::MetricValue::Int(1),
+            "one point per roll attempt"
+        );
+        points[0].labels.clone()
+    }
+
+    fn assert_seat_and_paths(record: &BTreeMap<String, String>) {
+        assert_eq!(record["account"], "alice");
+        assert_eq!(record["container"], container_name("alice"));
+        // Image values are versions: no repository, no path, no credential.
+        for value in record.values() {
+            assert!(!value.contains('/'), "no path or repository: {value}");
+            assert!(!value.contains("auth.json") && !value.contains("fake-secret"));
+        }
+    }
+
+    fn stale() -> Env {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, LEGACY_LATEST);
+        env
+    }
+
+    #[test]
+    #[serial]
+    fn a_rolled_seat_records_both_versions_and_what_it_kept() {
+        let env = stale();
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Recreated);
+        let record = record_of(&captured);
+        assert_seat_and_paths(&record);
+        assert_eq!(record["outcome"], "rolled");
+        assert_eq!(record["reason"], "image_roll");
+        assert_eq!(record["version"], "latest");
+        assert_eq!(record["expected"], release_version());
+        assert_eq!(record["volume"], "present");
+        assert_eq!(record["profile"], "present");
+        assert_eq!(record["credential"], "present");
+
+        // The credential check is real: without `auth.json` it reads absent,
+        // although the roll itself succeeded.
+        let env = stale();
+        std::fs::remove_file(env.config.profile.join("auth.json")).unwrap();
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Recreated);
+        let record = record_of(&captured);
+        assert_eq!(record["outcome"], "rolled");
+        assert_eq!(record["credential"], "absent");
+        assert_eq!(record["volume"], "present");
+    }
+
+    #[test]
+    #[serial]
+    fn a_busy_seat_defers_its_roll_and_the_standing_deferral_is_one_event() {
+        let env = stale();
+        env.with(|e| {
+            e.processes
+                .get_mut(&env.config.container)
+                .unwrap()
+                .push("codex exec".into());
+        });
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert!(result.unwrap_err().downcast_ref::<AccountBusy>().is_some());
+        let record = record_of(&captured);
+        assert_seat_and_paths(&record);
+        assert_eq!(record["outcome"], "deferred");
+        assert_eq!(record["reason"], "busy");
+        assert_eq!(record["version"], "latest");
+        assert_eq!(record["expected"], release_version());
+        // Read off the untouched, running seat.
+        assert_eq!(record["volume"], "present");
+        assert_eq!(record["profile"], "present");
+        assert_eq!(record["credential"], "present");
+
+        // The next pass finds the same deferral: no new record.
+        let (_, again) = capture(|| env.roll_to(&release()).unwrap_err());
+        assert!(
+            again.metrics.is_empty(),
+            "a standing deferral is not a new event: {:?}",
+            again.metrics
+        );
+        // A lease held by a lifecycle command defers before the seat is read:
+        // what it keeps is unknown, never present.
+        let env = stale();
+        let _holder = lease::Lease::acquire(&env.dir).unwrap();
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert!(result.unwrap_err().downcast_ref::<AccountBusy>().is_some());
+        let record = record_of(&captured);
+        assert_eq!(record["reason"], "busy");
+        assert_eq!(record["version"], "unknown");
+        assert_eq!(record["volume"], "unknown");
+        assert_eq!(record["profile"], "unknown");
+        assert_eq!(record["credential"], "unknown");
+    }
+
+    #[test]
+    #[serial]
+    fn an_unobtainable_image_defers_the_roll_once_per_backoff() {
+        let env = stale();
+        env.with(|e| e.pull_fails = true);
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert!(result
+            .unwrap_err()
+            .downcast_ref::<ImageUnavailable>()
+            .is_some());
+        let record = record_of(&captured);
+        assert_seat_and_paths(&record);
+        assert_eq!(record["outcome"], "deferred");
+        assert_eq!(record["reason"], "image_unavailable");
+        assert_eq!(record["version"], "latest");
+        assert_eq!(record["expected"], release_version());
+        assert_eq!(record["volume"], "present");
+        // Every later pull attempt of the same pair repeats nothing.
+        let (_, again) = capture(|| env.roll_to(&release()).unwrap_err());
+        assert!(again.metrics.is_empty(), "{:?}", again.metrics);
+    }
+
+    #[test]
+    #[serial]
+    fn a_failed_replacement_records_whether_the_original_came_back() {
+        use ReplacementFailure::{Control, Create, RemoveOriginal, Start};
+        for failure in [Create, Start, Control, RemoveOriginal] {
+            let env = stale();
+            env.with(|e| e.replacement_failure = Some(failure));
+            let (result, captured) = capture(|| env.roll_to(&release()));
+            assert!(result
+                .unwrap_err()
+                .is::<super::super::image_roll::RollAttempted>());
+            let record = record_of(&captured);
+            assert_seat_and_paths(&record);
+            assert_eq!(record["outcome"], "failed", "{failure:?}");
+            assert_eq!(record["reason"], "replacement_restored", "{failure:?}");
+            assert_eq!(record["version"], "latest");
+            assert_eq!(record["expected"], release_version());
+            // Read off the restored original, not the failed replacement.
+            assert_eq!(record["volume"], "present", "{failure:?}");
+            assert_eq!(record["profile"], "present", "{failure:?}");
+            assert_eq!(record["credential"], "present", "{failure:?}");
+        }
+
+        // The rollback fails too: nothing is verified, so nothing reads present.
+        let env = stale();
+        env.with(|e| {
+            e.replacement_failure = Some(Create);
+            e.start_dies = true;
+        });
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("rollback failed"), "{error:#}");
+        let record = record_of(&captured);
+        assert_eq!(record["outcome"], "failed");
+        assert_eq!(record["reason"], "rollback_failed");
+        assert_eq!(record["volume"], "unknown");
+        assert_eq!(record["profile"], "unknown");
+        assert_eq!(record["credential"], "unknown");
+    }
+
+    #[test]
+    #[serial]
+    fn a_kept_seat_is_recorded_with_why_it_was_kept() {
+        // A recorded override (#14451).
+        let env = setup();
+        env.seed_volume();
+        env.with(|e| e.images.push(DERIVED.into()));
+        let mut config = env.config.clone();
+        config.session_image = Some(DERIVED.into());
+        save(&env.dir.join("workspace.json"), &config).unwrap();
+        env.seed_container_on(CONTAINER_ID, true, DERIVED);
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Kept);
+        let record = record_of(&captured);
+        assert_seat_and_paths(&record);
+        assert_eq!(record["outcome"], "kept");
+        assert_eq!(record["reason"], "override_image");
+        assert_eq!(
+            record["version"],
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(record["expected"], release_version());
+        assert_eq!(record["volume"], "present");
+        assert_eq!(record["profile"], "present");
+        assert_eq!(record["credential"], "present");
+
+        // An image outside the stock repositories.
+        let env = setup();
+        env.seed_volume();
+        env.seed_container(CONTAINER_ID, true);
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Kept);
+        let record = record_of(&captured);
+        assert_eq!(record["reason"], "explicit_image");
+        assert_eq!(record["version"], "pinned");
+        assert_eq!(record["expected"], release_version());
+
+        // A newer release than the target is never downgraded.
+        let env = setup();
+        env.seed_volume();
+        let newer =
+            format!("ghcr.io/2amlogic/loom-worker-session:0.20.43@sha256:{}", "a".repeat(64));
+        env.seed_container_on(OTHER_ID, true, &newer);
+        let (result, captured) =
+            capture(|| env.roll_to("ghcr.io/2amlogic/loom-worker-session:0.20.42"));
+        assert_eq!(result.unwrap(), Rolled::Kept);
+        let record = record_of(&captured);
+        assert_eq!(record["reason"], "newer_release");
+        assert_eq!(record["version"], "0.20.43");
+        assert_eq!(record["expected"], "0.20.42");
+
+        // Nothing to do: no record at all.
+        let env = setup();
+        env.seed_volume();
+        env.seed_container_on(CONTAINER_ID, true, &release());
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Unchanged);
+        assert!(captured.metrics.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn an_error_before_the_seat_is_touched_is_a_failed_preflight_record() {
+        // A seat that fails validation: recorded once, with the seat intact.
+        let env = stale();
+        env.with(|e| {
+            e.containers.get_mut(&env.config.container).unwrap()["Config"]["Labels"]
+                ["loom.account"] = json!("bob");
+        });
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert!(result.is_err());
+        let record = record_of(&captured);
+        assert_eq!(record["outcome"], "failed");
+        assert_eq!(record["reason"], "preflight_failed");
+        assert_eq!(record["version"], "latest");
+        assert_eq!(record["expected"], release_version());
+    }
+
+    #[test]
+    #[serial]
+    fn settling_an_interrupted_roll_is_recorded_both_ways() {
+        // The roll died before its replacement: the original is restored.
+        let env = stale();
+        interrupt_roll(&env, false);
+        let (result, captured) = capture(|| env.recover(None));
+        assert!(result.unwrap().running);
+        let record = record_of(&captured);
+        assert_seat_and_paths(&record);
+        assert_eq!(record["outcome"], "failed");
+        assert_eq!(record["reason"], "interrupted_restored");
+        assert_eq!(record["version"], "latest");
+        // `recover` does not know what the dead roll was moving to.
+        assert_eq!(record["expected"], "unknown");
+        assert_eq!(record["volume"], "present");
+        assert_eq!(record["profile"], "present");
+        assert_eq!(record["credential"], "present");
+
+        // Its verified replacement is committed.
+        let env = stale();
+        interrupt_roll(&env, true);
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Unchanged);
+        let record = record_of(&captured);
+        assert_eq!(record["outcome"], "rolled");
+        assert_eq!(record["reason"], "interrupted_finished");
+        assert_eq!(record["version"], "latest");
+        assert_eq!(record["expected"], release_version());
+        assert_eq!(record["volume"], "present");
+        assert_eq!(record["profile"], "present");
+        assert_eq!(record["credential"], "present");
+
+        // An unverified replacement is discarded and the original restored,
+        // then the roll is made afresh: two records, in that order.
+        let env = stale();
+        interrupt_roll(&env, true);
+        env.with(|e| {
+            let key = env.config.container.clone();
+            e.containers.get_mut(&key).unwrap()["State"]["Running"] = json!(false);
+        });
+        let (result, captured) = capture(|| env.roll_to(&release()));
+        assert_eq!(result.unwrap(), Rolled::Recreated);
+        let reasons: Vec<&str> = captured
+            .metrics
+            .iter()
+            .filter(|point| point.name == MetricName::CodexSessionImageRolls)
+            .map(|point| point.labels["reason"].as_str())
+            .collect();
+        assert_eq!(reasons, ["interrupted_restored", "image_roll"]);
+    }
+}

@@ -6,6 +6,7 @@ use super::super::session_lifecycle::{
 };
 use super::*;
 use crate::git_utils::checkout_facts::{stamp, FileStamp};
+use crate::observability::ops::session_image_roll::{RollNotes, RollReason};
 use crate::session_reconcile::skew::{refuse_downgrade, DaemonVersion};
 use anyhow::anyhow;
 
@@ -1041,7 +1042,7 @@ pub fn recover(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(&config, &held, None)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1154,21 +1155,18 @@ pub enum Rolled {
 /// A recorded override takes precedence (#14451). Otherwise a seat in either
 /// stock repository expects `release`, even if started with an explicit tag
 /// or digest. A seat in another repository expects its running image. With
-/// neither a recorded override nor a container the expected image is unknown.
+/// neither a recorded override nor a container the expected image is unknown
+/// (`tokens_pool::session_image::expected_image`).
 pub(super) fn expected_image(
     config: &Config,
     running: Option<&str>,
     release: &str,
 ) -> Option<String> {
-    if let Some(recorded) = config.session_image.as_deref() {
-        return Some(recorded.to_owned());
-    }
-    let running = running?;
-    Some(if is_release_image(running) {
-        release.to_owned()
-    } else {
-        running.to_owned()
-    })
+    crate::tokens_pool::session_image::expected_image(
+        config.session_image.as_deref(),
+        running,
+        release,
+    )
 }
 
 /// [`AccountBusy`] for a seat a job or an unleased worker is using: its image
@@ -1200,6 +1198,15 @@ const ROLL_CHANGED: &str =
 /// changing the seat. Keep the original container stopped until its replacement
 /// passes verification. A failed replacement restores the original under the lease.
 ///
+/// # Records
+///
+/// Every outcome is one `loom.codex_session.image_rolls` record (#17720):
+/// `rolled`, `deferred` (busy, changed, or the image is not obtainable),
+/// `failed` (the replacement, its rollback, or an error before the seat was
+/// touched) or `kept` (an override or an explicit image, a newer release),
+/// with the image versions and what the seat kept. An operator hold records
+/// nothing: it is not a roll outcome.
+///
 /// # Errors
 /// The seat is busy ([`AccountBusy`]) or held ([`OperatorHeld`]), `image`
 /// could not be obtained ([`ImageUnavailable`]), the seat fails validation, or
@@ -1211,6 +1218,7 @@ pub fn roll(
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Rolled> {
     let (config, dir) = resolve(workspace, name)?;
+    let mut notes = RollNotes::new(&config.account, &config.container, image);
     // An override seat is never rolled (issue #14019): its derived image
     // carries the daemon it was built on, so recreating from it reproduces
     // the same skew, and the stock image is not a replacement for it. The fix
@@ -1218,15 +1226,59 @@ pub fn roll(
     if config.session_image.is_some() {
         log::warn!(
             "private session {}: runs the configured override image {}; a daemon roll does not \
-                         move an override seat (rebuild it FROM the base session image of this \
-                         release, update the digest pin, then stop and start the seat)",
+             move an override seat (rebuild it FROM the base session image of this \
+             release, update the digest pin, then stop and start the seat)",
             config.account,
             config.session_image.as_deref().unwrap_or_default()
         );
+        // Read-only, for the record alone: what the seat runs and keeps.
+        if let Some(state) = docker::inspect(&config.container).ok().flatten() {
+            notes.on(
+                state["Config"]["Image"].as_str().unwrap_or_default(),
+                docker::kept_checks(Some(&config), Some(&state)).with_credential(&config.profile),
+            );
+        }
+        notes.kept(RollReason::OverrideImage);
         return Ok(Rolled::Kept);
     }
-    let lease = lease::Lease::acquire(&dir)?;
-    if load(&dir)? != config {
+    let lease = match lease::Lease::acquire(&dir) {
+        Ok(lease) => lease,
+        Err(error) => {
+            if error.downcast_ref::<AccountBusy>().is_some() {
+                notes.deferred(RollReason::Busy);
+            }
+            return Err(error);
+        }
+    };
+    let result = roll_under_lease(&config, &dir, workspace, image, &lease, check_hold, &mut notes);
+    let held = result
+        .as_ref()
+        .is_err_and(|error| error.is::<OperatorHeld>());
+    let recorded = notes.recorded()
+        || result.as_ref().is_err_and(|error| {
+            error.is::<image_roll::RollAttempted>() || error.is::<image_roll::Recorded>()
+        });
+    if result.is_err() && !recorded && !held {
+        notes.failed(RollReason::PreflightFailed);
+    }
+    result
+}
+
+/// [`roll`] from the lease on: the seat is looked at, and changed only once
+/// every check has passed. Each decision records its own outcome through
+/// `notes`; an error that recorded nothing is [`roll`]'s to record.
+#[allow(clippy::too_many_lines)]
+fn roll_under_lease(
+    config: &Config,
+    dir: &Path,
+    workspace: &Path,
+    image: &str,
+    lease: &lease::Lease,
+    check_hold: &dyn Fn() -> Result<()>,
+    notes: &mut RollNotes,
+) -> Result<Rolled> {
+    if load(dir)? != *config {
+        notes.deferred(RollReason::Changed);
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     let held = || -> Result<()> {
@@ -1235,7 +1287,7 @@ pub fn roll(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(config, &held, Some(image))?;
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1243,14 +1295,19 @@ pub fn roll(
         return Ok(Rolled::Unchanged);
     };
     let running = state["Config"]["Image"].as_str().unwrap_or_default();
+    notes.on(
+        running,
+        docker::kept_checks(Some(config), Some(&state)).with_credential(&config.profile),
+    );
     if !is_release_image(running) {
         log::warn!(
             "private session {}: runs {}, an image named explicitly rather than the stock \
-                         session image; the daemon never substitutes one for it (stop and start \
-                         the seat with the image you want)",
+             session image; the daemon never substitutes one for it (stop and start \
+             the seat with the image you want)",
             config.account,
             running
         );
+        notes.kept(RollReason::ExplicitImage);
         return Ok(Rolled::Kept);
     }
     let running_ref = image_reference(running);
@@ -1261,15 +1318,17 @@ pub fn roll(
     if DaemonVersion::from_image(running_ref)
         .is_some_and(|version| refuse_downgrade(image, &[&version]).is_err())
     {
+        notes.kept(RollReason::NewerRelease);
         return Ok(Rolled::Kept);
     }
-    docker::validate(&config, &state)?;
+    docker::validate(config, &state)?;
     // A released flock can leave a live worker named in job.json. Defer before
     // stale-lease recovery so its record survives and the next pass retries.
     if !docker::idle(Some(&state), &config.container)? {
+        notes.deferred(RollReason::Busy);
         return Err(lease::AccountBusy(ROLL_BUSY).into());
     }
-    lease.recover(&config, Some(&state))?;
+    lease.recover(config, Some(&state))?;
     held()?;
     match docker::ensure_image(image) {
         Ok(()) => {}
@@ -1280,12 +1339,15 @@ pub fn roll(
         {
             return Err(error);
         }
-        Err(error) => return Err(error.context(ImageUnavailable(image.to_owned()))),
+        Err(error) => {
+            notes.deferred(RollReason::ImageUnavailable);
+            return Err(error.context(ImageUnavailable(image.to_owned())));
+        }
     }
-    check_extra_mounts(workspace, &config)?;
+    check_extra_mounts(workspace, config)?;
     // The recreation must carry exactly the mirror binds the seat has
     // (#14680): a clone that borrows through one dangles without it.
-    mirror::ensure_bound(workspace, &config)?;
+    mirror::ensure_bound(workspace, config)?;
     // Looked at once more under the lease, right before stopping the container:
     // the same container, still running, still provably idle.
     let now = docker::inspect(&config.container)?
@@ -1294,22 +1356,24 @@ pub fn roll(
         || now["Id"] != state["Id"]
         || !docker::idle(Some(&now), &config.container)?
     {
+        notes.deferred(RollReason::Changed);
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
     let mut target_config = config.clone();
     target_config.gh_gateway = resolve_gh_gateway(workspace);
-    image_roll::replace(&config, &target_config, &now, image)?;
-    if target_config != config {
+    let checks = image_roll::replace(config, &target_config, &now, image)?;
+    if target_config != *config {
         save(&dir.join("workspace.json"), &target_config)?;
     }
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
-                 and profile",
+         and profile",
         config.account,
         running,
         image
     );
+    notes.rolled(RollReason::ImageRoll, checks);
     Ok(Rolled::Recreated)
 }
 
