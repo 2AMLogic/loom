@@ -1795,6 +1795,55 @@ fn session_recover_surfaces_worker_refusals_and_scoped_noops() {
     assert!(report.clones[0].published.is_empty());
 }
 
+/// #17224: a checkout the worker could not read reaches the operator through
+/// the listing with its path, cause and registered branch, and an image that
+/// predates the field still decodes as reporting none.
+#[test]
+#[serial]
+fn session_recover_carries_broken_worktrees_from_the_worker_listing() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let respond = |broken: Option<Value>| {
+        env.with(|e| {
+            let mut outcome = json!({
+                "repository": "https://forge.example/a/b",
+                "cloned": true,
+                "branches": [],
+                "published": [],
+                "discarded": [],
+                "ignored": [],
+                "detached": [],
+                "dirty_worktrees": []
+            });
+            if let Some(broken) = broken {
+                outcome["broken_worktrees"] = broken;
+            }
+            e.recover_response =
+                Some(json!({"protocol": PROTOCOL, "outcome": outcome}).to_string());
+        });
+    };
+    respond(Some(json!([{
+        "path": "/workspace/repo/.loom/worktrees/issue-9",
+        "reason": "its directory is missing",
+        "branch": "feature/issue-9"
+    }])));
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(
+        report.clones[0].broken_worktrees,
+        vec![BrokenWorktree {
+            path: "/workspace/repo/.loom/worktrees/issue-9".to_owned(),
+            reason: "its directory is missing".to_owned(),
+            branch: Some("feature/issue-9".to_owned()),
+        }]
+    );
+    respond(None);
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert!(report.clones[0].broken_worktrees.is_empty());
+}
+
 #[test]
 #[serial]
 fn a_worktree_refusal_in_a_second_clone_prevents_any_discard_exec() {

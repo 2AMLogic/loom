@@ -2242,18 +2242,27 @@ fn copy_origin_objects(from: &Path, to: &Path) -> Result<()> {
 
 /// Worktree HEADs (the main checkout included) whose detached HEAD carries
 /// commits no ref of `origin` reaches: preparation could leave them unnamed.
+/// Read from the registrations, never inside the checkouts (#17224): one that
+/// can no longer be entered still reports the HEAD it records.
 pub(super) fn stranded_heads(repo: &Path) -> Result<Vec<DetachedWork>> {
     let mut stranded = Vec::new();
-    for worktree in worktrees(repo)? {
-        // `current_branch` answers `None` only when detached.
-        if current_branch(&worktree)?.is_some() {
+    for WorktreeEntry {
+        path, branch, head, ..
+    } in worktree_entries(repo)?
+    {
+        // A branch names the commits; only a detached HEAD strands them, and
+        // an unborn one has none to strand.
+        if branch.is_some() {
             continue;
         }
-        let ahead = ahead_of_origin(&worktree, "HEAD")?;
+        let Some(revision) = head.as_deref() else {
+            continue;
+        };
+        let ahead = in_checkout(&path, || ahead_of_origin(repo, revision))?;
         if ahead > 0 {
             stranded.push(DetachedWork {
-                path: worktree.display().to_string(),
-                revision: git(&worktree, &["rev-parse", "HEAD"])?.trim().to_owned(),
+                path: path.display().to_string(),
+                revision: revision.to_owned(),
                 ahead,
             });
         }
@@ -2261,18 +2270,75 @@ pub(super) fn stranded_heads(repo: &Path) -> Result<Vec<DetachedWork>> {
     Ok(stranded)
 }
 
+/// The registered checkouts of `repo` that can no longer be read (#17224),
+/// in Git's listing order. Nothing is read inside them: each is reported with
+/// the branch its registration records.
+pub(super) fn broken_worktrees(repo: &Path) -> Result<Vec<BrokenWorktree>> {
+    let main = repo.canonicalize()?;
+    Ok(worktree_entries(repo)?
+        .into_iter()
+        .filter_map(|entry| {
+            let reason = entry.breakage(&main)?;
+            Some(BrokenWorktree {
+                path: entry.path.display().to_string(),
+                reason: reason.to_owned(),
+                branch: entry.branch,
+            })
+        })
+        .collect())
+}
+
+/// A Git read that failed inside one registered checkout (#17224): the bare
+/// failure, beside the checkout it stopped. A report that already names the
+/// checkout reads `source`; one that does not displays the whole, path first.
+#[derive(Debug)]
+pub(super) struct CheckoutFailure {
+    pub(super) path: PathBuf,
+    pub(super) source: anyhow::Error,
+}
+
+impl std::fmt::Display for CheckoutFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display().to_string().escape_debug(), self.source)
+    }
+}
+
+impl std::error::Error for CheckoutFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// A read scoped to one registered checkout: a Git failure it raises names
+/// that checkout, so a refusal says which entry stopped it (#17224, as
+/// `seat-reclaim` does since #17485).
+fn in_checkout<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    read().map_err(|source| {
+        anyhow::Error::new(CheckoutFailure {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
 /// The first linked worktree whose checkout holds `branch`, if any. At most
 /// one exists: Git never checks a branch out in two worktrees. The main
 /// checkout is skipped — holding the branch there is what preparation itself
-/// establishes, and switching to it is a no-op, not a refusal.
+/// establishes, and switching to it is a no-op, not a refusal. A checkout that
+/// can no longer be read is skipped too (#17224): the cures this names remove
+/// a worktree, which recover refuses for a broken one.
 pub(super) fn holding_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let main = repo.canonicalize()?;
-    for worktree in worktrees(repo)? {
+    for entry in worktree_entries(repo)? {
+        if entry.breakage(&main).is_some() {
+            continue;
+        }
+        let worktree = &entry.path;
         if worktree.canonicalize()? == main {
             continue;
         }
-        if current_branch(&worktree)?.as_deref() == Some(branch) {
-            return Ok(Some(worktree));
+        if current_branch(worktree)?.as_deref() == Some(branch) {
+            return Ok(Some(worktree.clone()));
         }
     }
     Ok(None)
@@ -2405,6 +2471,7 @@ fn empty_outcome(repository: &str) -> RecoverOutcome {
         ignored: Vec::new(),
         detached: Vec::new(),
         dirty_worktrees: Vec::new(),
+        broken_worktrees: Vec::new(),
         removed_worktrees: Vec::new(),
     }
 }
@@ -2447,10 +2514,12 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         ignored: Vec::new(),
         detached: stranded_heads(&repo)?,
         dirty_worktrees: Vec::new(),
+        broken_worktrees: broken_worktrees(&repo)?,
         removed_worktrees: Vec::new(),
     };
     if !args.worktree.is_empty() {
-        let targets = named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored)?;
+        let targets =
+            named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored, &args.account)?;
         if args.validate_worktrees {
             return Ok(outcome);
         }
@@ -2518,7 +2587,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         // Validate every holding checkout and resolve the discard base
         // before mutating any of them, so a dirty worktree or an
         // unresolvable base cannot leave a half-done discard behind.
-        let holds = holds_of(&repo, &targets)?;
+        let holds = holds_of(&repo, &targets, &args.account)?;
         let main_target = if holds.main.is_empty() {
             None
         } else {
@@ -2533,6 +2602,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     outcome.branches = remaining.branches;
     outcome.detached = remaining.detached;
     outcome.dirty_worktrees = remaining.dirty_worktrees;
+    outcome.broken_worktrees = remaining.broken_worktrees;
     Ok(outcome)
 }
 
@@ -2543,6 +2613,7 @@ pub(super) struct CloneRecoverableWork {
     pub(super) branches: Vec<UnpublishedBranch>,
     pub(super) detached: Vec<DetachedWork>,
     pub(super) dirty_worktrees: Vec<DirtyWorktree>,
+    pub(super) broken_worktrees: Vec<BrokenWorktree>,
 }
 
 pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<CloneRecoverableWork> {
@@ -2550,6 +2621,7 @@ pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<Clone
         branches: unpublished_branches(repo)?,
         detached: stranded_heads(repo)?,
         dirty_worktrees: dirty_worktrees(root, repo)?,
+        broken_worktrees: broken_worktrees(repo)?,
     })
 }
 
@@ -3069,22 +3141,42 @@ struct Holds {
     main: Vec<String>,
 }
 
-fn holds_of(repo: &Path, branches: &[String]) -> Result<Holds> {
+/// Every holder of `branches`, resolved from the registrations before any
+/// discard mutates one of them.
+fn holds_of(repo: &Path, branches: &[String], account: &str) -> Result<Holds> {
     let main = repo.canonicalize()?;
+    let entries = worktree_entries(repo)?;
     let mut holds = Holds {
         worktrees: Vec::new(),
         main: Vec::new(),
     };
     for name in branches {
-        for worktree in worktrees(repo)? {
-            if current_branch(&worktree)?.as_deref() != Some(name.as_str()) {
+        for entry in &entries {
+            let worktree = &entry.path;
+            if entry.branch.as_deref() != Some(name.as_str()) {
                 continue;
+            }
+            // The registration holds its branch while nothing can be read
+            // inside it: Git refuses to delete a branch a registered checkout
+            // is on, and a broken checkout can be neither dirty-checked nor
+            // removed (#17224).
+            if let Some(why) = entry.breakage(&main) {
+                bail!(
+                    "worktree {} on discarded branch {name} can no longer be read ({why}); Git \
+                     refuses to delete a branch a registered worktree is on, and recover neither \
+                     repairs nor removes a broken checkout: {} before retrying",
+                    worktree.display(),
+                    repair_hint(why, worktree, account)
+                );
             }
             let is_main = worktree.canonicalize()? == main;
             // Every holding checkout is dirty-checked — the main checkout
             // included, since `prepare` leaves it on the requested branch:
             // a dirty holder of any kind refuses the whole discard.
-            if !git(&worktree, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty() {
+            let status = in_checkout(worktree, || {
+                git(worktree, &["status", "--porcelain=v1", "--untracked-files=all"])
+            })?;
+            if !status.is_empty() {
                 bail!(
                     "{} {} on discarded branch {} has uncommitted changes; resolve them by hand first",
                     if is_main { "main checkout" } else { "worktree" },
@@ -3095,7 +3187,7 @@ fn holds_of(repo: &Path, branches: &[String]) -> Result<Holds> {
             if is_main {
                 holds.main.push(name.clone());
             } else {
-                holds.worktrees.push((name.clone(), worktree));
+                holds.worktrees.push((name.clone(), worktree.clone()));
             }
         }
     }
@@ -3231,6 +3323,54 @@ pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
     head: Option<String>,
+    /// The branch the registration records; `None` on a detached HEAD.
+    branch: Option<String>,
+}
+
+/// Why a registered checkout cannot be read (#17224): its directory is gone.
+pub(super) const CHECKOUT_MISSING: &str = "its directory is missing";
+/// Why a registered checkout cannot be read (#17224): Git will not resolve
+/// it to this clone's registration of it, whether the `.git` link is lost or
+/// invalid, another repository answers in its place, or the registration
+/// itself is damaged.
+pub(super) const CHECKOUT_UNREADABLE: &str = "it can no longer be entered as this clone's checkout";
+
+/// The by-hand cure for a checkout recover refuses to touch (#17224): Git
+/// repairs a checkout that is still there, and only unregisters one that is
+/// not.
+fn repair_hint(why: &'static str, path: &Path, account: &str) -> String {
+    let path = crate::shell_quote::shell_quote(&path.display().to_string());
+    let account = crate::shell_quote::shell_quote(account);
+    if why == CHECKOUT_MISSING {
+        format!(
+            "remove its registration by hand (`accounts session attach {account}`, then \
+             `git worktree remove --force {path}`)"
+        )
+    } else {
+        format!(
+            "repair it by hand (`accounts session attach {account}`, then `git worktree repair \
+             {path}`)"
+        )
+    }
+}
+
+impl WorktreeEntry {
+    /// `Some(why)` when nothing can be read inside this checkout (#17224);
+    /// `repo` is the clone as Git names it. The main checkout answered the
+    /// listing itself. A linked one is readable only while Git still resolves
+    /// it to this clone's own registration of it; past that, Git fails
+    /// outright inside it — or, for a directory within the clone, walks up
+    /// and silently answers for the enclosing checkout.
+    pub(super) fn breakage(&self, repo: &Path) -> Option<&'static str> {
+        if self.path.canonicalize().is_ok_and(|path| path == repo) {
+            return None;
+        }
+        match linked_admin_dir(repo, &self.path) {
+            Ok(Some(_)) => None,
+            Err(_) if !self.path.is_dir() => Some(CHECKOUT_MISSING),
+            _ => Some(CHECKOUT_UNREADABLE),
+        }
+    }
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
@@ -3249,14 +3389,23 @@ fn parse_worktree_entries(listing: &str) -> Vec<WorktreeEntry> {
             let mut fields = record.split('\0');
             let path = PathBuf::from(fields.next()?.strip_prefix("worktree ")?);
             let mut head = None;
+            let mut branch = None;
             let mut locked = false;
             for field in fields {
                 if let Some(oid) = field.strip_prefix("HEAD ") {
                     head = oid.bytes().any(|byte| byte != b'0').then(|| oid.to_owned());
                 }
+                if let Some(r#ref) = field.strip_prefix("branch ") {
+                    branch = r#ref.strip_prefix("refs/heads/").map(str::to_owned);
+                }
                 locked |= field == "locked" || field.starts_with("locked ");
             }
-            Some(WorktreeEntry { path, locked, head })
+            Some(WorktreeEntry {
+                path,
+                locked,
+                head,
+                branch,
+            })
         })
         .collect()
 }
@@ -3331,29 +3480,34 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
 }
 
 /// Every worktree of the clone (the main checkout included) that
-/// [`worktree_status`] calls dirty, with its counts (#14458).
+/// [`worktree_status`] calls dirty, with its counts (#14458). A checkout that
+/// can no longer be read is neither: nothing is run inside it, and the
+/// listing reports it apart (#17224).
 fn dirty_worktrees(root: &Path, repo: &Path) -> Result<Vec<DirtyWorktree>> {
     let root = root.canonicalize()?;
     let main = repo.canonicalize()?;
     let mut dirty = Vec::new();
-    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
-        let status = worktree_status(&path)?;
+    for entry in worktree_entries(repo)? {
+        if entry.breakage(&main).is_some() {
+            continue;
+        }
+        let path = &entry.path;
+        let status = in_checkout(path, || worktree_status(path))?;
         if status.is_empty() {
             continue;
         }
         let untracked = status.iter().filter(|line| line.starts_with("?? ")).count();
-        let branch = current_branch(&path)?;
         let canonical = path.canonicalize()?;
-        let unpublished = ahead_of_origin(&path, "HEAD")?;
+        let unpublished = in_checkout(path, || ahead_of_origin(path, "HEAD"))?;
         dirty.push(DirtyWorktree {
             path: path.display().to_string(),
-            branch,
+            branch: entry.branch.clone(),
             tracked: status.len() - untracked,
             untracked,
             unpublished,
             discardable: canonical != main
                 && canonical.starts_with(&root)
-                && !locked
+                && !entry.locked
                 && unpublished == 0,
         });
     }
@@ -3368,6 +3522,7 @@ fn named_worktrees(
     repo: &Path,
     named: &[PathBuf],
     ignored: &mut Vec<String>,
+    account: &str,
 ) -> Result<Vec<PathBuf>> {
     let root = root.canonicalize()?;
     let main = repo.canonicalize()?;
@@ -3402,7 +3557,17 @@ fn named_worktrees(
         if !canonical.starts_with(&root) {
             bail!("worktree points outside the private volume; refuse removal");
         }
-        let unpublished = ahead_of_origin(path, "HEAD")?;
+        // Git cannot remove a checkout it can no longer enter, and nothing
+        // read inside this one would be its own state (#17224).
+        if let Some(why) = entry.breakage(&main) {
+            bail!(
+                "worktree {} can no longer be read ({why}); recover cannot tell what it holds, so \
+                 it removes neither it nor its registration: {} before retrying",
+                path.display(),
+                repair_hint(why, path, account)
+            );
+        }
+        let unpublished = in_checkout(path, || ahead_of_origin(path, "HEAD"))?;
         if unpublished > 0 {
             bail!(
                 "worktree {} carries {unpublished} unpublished commit(s); save or publish them before removing the worktree",

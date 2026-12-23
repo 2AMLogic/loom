@@ -218,6 +218,31 @@ refusal above still applies. Every path the reap removes is reported to the
 host on both success and refusal. The host logs each removed path with its
 account and repository before returning the preparation result.
 
+### A worktree that can no longer be read (#17224)
+
+A linked worktree Git still registers can stop being readable: its directory
+is deleted, or it loses the `.git` link that makes it this clone's worktree.
+Git keeps the registration, and with it the branch the checkout was on, so
+that branch cannot be checked out or deleted elsewhere until the registration
+is gone. Every Git read inside such a checkout fails with exit 128 — or, for
+a directory inside the clone, quietly answers for the enclosing checkout.
+
+`accounts session recover <account>` neither aborts on such a checkout nor
+takes the enclosing checkout's state for its own. The listing names it as a
+broken worktree with its path, the cause and the branch it is registered on;
+nothing is read inside it, so it is neither dirty nor clean. The commits its
+registration records are still reported like any other, on their branch or as
+stranded detached work, and recover never prunes the registration or removes
+the directory. `--publish`, and a `--discard` of branches the broken checkout
+is not on, are unaffected. A discard of the branch it is on refuses and names
+the checkout, because Git refuses to delete a branch a registered worktree is
+on; so does `--discard --worktree` on its path. Repair it by hand
+(`accounts session attach <account>`, then `git worktree repair <path>`), or
+remove the registration of one whose directory is gone (`git worktree remove
+--force <path>`). Any other Git failure that stops the listing names the
+checkout it stopped at. Directories under `work/` that are not Git
+repositories — role scratch — are not worktrees and never affect the listing.
+
 ### An unwritable seat temp directory (`seat_temp_unwritable`)
 
 Preparation refuses with a message starting `seat_temp_unwritable:` when the

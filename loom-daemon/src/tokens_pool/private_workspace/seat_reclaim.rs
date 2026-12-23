@@ -1441,8 +1441,13 @@ fn evict_idle_trees(
                 continue;
             }
             Err(error) => {
+                // A read that failed inside the checkout names it beside the
+                // bare Git failure; this record already names the clone.
+                let reason = error
+                    .downcast_ref::<repository::CheckoutFailure>()
+                    .map_or(&error, |failure| &failure.source);
                 outcome.clone_inspection_error =
-                    Some(CloneInspectionError::new(phase, &rel, error));
+                    Some(CloneInspectionError::new(phase, &rel, reason));
                 break;
             }
             Ok(None) => {}

@@ -441,6 +441,22 @@ fn recovery_guidance(account: &str, path: &str, discardable: bool) -> String {
     }
 }
 
+/// A linked worktree this clone still registers, whose checkout can no longer
+/// be read (#17224): its directory is gone, or Git no longer resolves it to
+/// the clone's registration of it. Nothing was inspected inside it, so it is
+/// neither dirty nor clean; the commits its registration records are reported
+/// like any other, on their branch or as detached work.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BrokenWorktree {
+    pub path: String,
+    /// A fixed cause, never Git's own wording.
+    pub reason: String,
+    /// The branch the registration puts the checkout on. Git still refuses
+    /// that branch elsewhere until the registration is gone; `None` when the
+    /// registered HEAD is detached.
+    pub branch: Option<String>,
+}
+
 /// One clone's recover outcome, as the in-container
 /// `private-workspace recover` verb reports it (#14030).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -463,6 +479,10 @@ pub struct RecoverOutcome {
     /// unpublished (#14458).
     #[serde(default)]
     pub dirty_worktrees: Vec<DirtyWorktree>,
+    /// Registered worktrees whose checkout can no longer be read (#17224).
+    /// Report-only: recover neither repairs nor prunes them.
+    #[serde(default)]
+    pub broken_worktrees: Vec<BrokenWorktree>,
     /// Worktrees this call removed (`--discard --worktree`, #14458).
     #[serde(default)]
     pub removed_worktrees: Vec<String>,
