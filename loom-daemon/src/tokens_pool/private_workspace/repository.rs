@@ -1596,8 +1596,8 @@ fn is_null_object_id(token: &[u8]) -> bool {
     token.iter().all(|&byte| byte == b'0')
 }
 
-/// A bounded read of one regular file, through no symlink and no FIFO.
-fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+/// Read at most `limit` bytes of a regular file, through no symlink or FIFO.
+fn read_admin_prefix(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let kind = std::fs::symlink_metadata(path)
         .map_err(|_| "unreadable")?
         .file_type();
@@ -1613,9 +1613,14 @@ fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
         return Err("not a regular file");
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| "unreadable")?;
+    Ok(bytes)
+}
+
+fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let bytes = read_admin_prefix(path, limit + 1)?;
     if bytes.len() as u64 > limit {
         return Err("too large");
     }
@@ -3301,15 +3306,13 @@ pub(super) enum NestedRepository {
 /// - an entry named `.git`, whatever its type: a repository's directory, the
 ///   gitfile of a checkout whose Git directory is elsewhere, or a link to
 ///   one. Git tracks no path of that name, so nothing vouches for it;
-/// - a directory laid out as a Git directory: at least two of a `HEAD` file,
-///   a `refs` directory and an `objects` directory. Any two, because a
-///   repository may keep its objects elsewhere (`GIT_OBJECT_DIRECTORY`) and
-///   then has only `HEAD` and `refs`; by type, because build output holding
-///   plain files called `objects` and `refs` is not a repository. The
-///   exception is a directory the checkout tracks everything in — a
-///   committed fixture, which the checkout's own history restores.
+/// - a bare repository, including one with linked or separate storage. Both
+///   storage directories (`objects` and `refs`) also protect a repository
+///   with a damaged `HEAD`. With only one directory or with storage links,
+///   look for a Git `HEAD` to distinguish the layout from build output.
 ///
-/// A symlink is never followed: removal deletes the link, not its target.
+/// A fully committed bare fixture can be restored from the parent. This
+/// proof cannot cover storage behind a link. The walk never follows links.
 /// `Err` is a failed Git query.
 pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedRepository>> {
     use std::rc::Rc;
@@ -3329,10 +3332,13 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
             Path::new(".")
         };
         let shown = || bounded_entry_name(relative.as_os_str());
-        let (mut git_entry, mut head, mut objects, mut refs) = (false, false, false, false);
+        let mut git_entry = false;
+        let mut linked_storage = false;
         let mut children = Vec::new();
         let mut untracked_file = false;
-        let listed = std::fs::read_dir(&dir).and_then(|entries| {
+        let bare = std::fs::read_dir(&dir).and_then(|entries| {
+            let mut head = None;
+            let mut storage_dirs = 0;
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -3340,13 +3346,11 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
                     git_entry = true;
                     continue;
                 }
-                // Git's own entries, by name and by type: `HEAD` is never a
-                // directory, and the other two are nothing else.
                 let kind = entry.file_type()?;
                 match name.to_str() {
-                    Some("HEAD") => head = !kind.is_dir(),
-                    Some("objects") => objects = kind.is_dir(),
-                    Some("refs") => refs = kind.is_dir(),
+                    Some("HEAD") => head = Some(kind),
+                    Some("objects" | "refs") if kind.is_symlink() => linked_storage = true,
+                    Some("objects" | "refs") if kind.is_dir() => storage_dirs += 1,
                     _ => {}
                 }
                 if kind.is_dir() {
@@ -3355,24 +3359,30 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
                     untracked_file |= !fixture.blobs.contains(&entry.path());
                 }
             }
-            Ok(())
+            Ok(nested
+                && !git_entry
+                && (storage_dirs == 2
+                    || (storage_dirs > 0 || linked_storage) && has_git_head(&dir, head)?))
         });
-        if let Err(error) = listed {
-            return Ok(Some(NestedRepository::Unreadable {
-                path: shown(),
-                error: error.to_string(),
-            }));
-        }
-        if nested && git_entry {
+        let bare = match bare {
+            Ok(bare) => bare,
+            Err(error) => {
+                return Ok(Some(NestedRepository::Unreadable {
+                    path: shown(),
+                    error: error.to_string(),
+                }))
+            }
+        };
+        // A committed symlink restores its spelling. Its target may hold
+        // unpublished objects or refs elsewhere in the checkout.
+        if (nested && git_entry) || (bare && linked_storage) {
             return Ok(Some(NestedRepository::Found(shown())));
         }
-        // Any two of Git's three entries; one alone is ordinary build output.
-        let git_directory = u8::from(head) + u8::from(objects) + u8::from(refs) >= 2;
         if let Some(fixture) = &fixture {
             if untracked_file {
                 return Ok(Some(NestedRepository::Found(fixture.path.clone())));
             }
-        } else if nested && git_directory {
+        } else if bare {
             let blobs = committed_blob_paths(checkout, relative)?;
             if blobs.is_empty() {
                 return Ok(Some(NestedRepository::Found(shown())));
@@ -3389,6 +3399,23 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
         pending.extend(children.into_iter().map(|child| (child, fixture.clone())));
     }
     Ok(None)
+}
+
+/// Git writes HEAD as a symbolic ref or a detached object ID. Older Git
+/// layouts can use a symlink. Recognize the link without opening its target.
+fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<bool> {
+    let Some(kind) = kind else { return Ok(false) };
+    if !kind.is_file() {
+        return Ok(kind.is_symlink());
+    }
+    // A symbolic HEAD starts with its ref prefix. Bound the read because a
+    // candidate named HEAD may instead be a large build artifact.
+    let bytes = read_admin_prefix(&dir.join("HEAD"), 256).map_err(std::io::Error::other)?;
+    let head = bytes.trim_ascii_end();
+    Ok(is_object_id(head)
+        || head
+            .strip_prefix(b"ref:")
+            .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
 }
 
 /// Only blobs in the parent's commit can restore individual files. A gitlink

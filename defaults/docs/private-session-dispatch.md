@@ -307,17 +307,19 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   therefore searches the checkout itself. An entry named `.git` anywhere
   below the checkout's own — a repository's directory, the gitfile of a
   checkout whose Git directory is elsewhere, or a link — keeps the checkout
-  as `contains a nested Git repository (<path>)`. So does a directory laid
-  out as a bare repository: at least two of a `HEAD` file, a `refs`
-  directory and an `objects` directory, so one whose objects live elsewhere
-  still counts and plain files with those names do not. The pass exempts a
-  committed fixture only when
-  it finds blobs in the parent commit for every file in the directory tree.
-  A submodule entry records only a commit ID. A directory the search
-  cannot list keeps the checkout as `nested Git
-  repository check incomplete (<path>: <error>)`. The path is relative to
-  the checkout, at most 64 characters of it. Ordinary ignored build output
-  keeps nothing.
+  as `contains a nested Git repository (<path>)`. For a bare repository,
+  the search recognizes a symbolic or detached `HEAD` beside an `objects`
+  or `refs` directory. These entries may be symlinks. The search never
+  traverses their targets. A repository with both storage directories also
+  counts if its `HEAD` is damaged or missing. A build manifest named
+  `HEAD` beside a directory of object files can still be reclaimed.
+  The pass exempts a committed fixture when it finds blobs in the parent
+  commit for every file in the directory tree. A gitlink records only a
+  commit ID, and a committed storage link cannot establish that the parent
+  tracks its target. If the search cannot read a directory or inspect a
+  candidate's `HEAD`, it keeps the checkout as `nested Git repository check
+  incomplete (<path>: <error>)`. The report shows up to 64 characters of
+  the path relative to the checkout.
   Before removing worktrees, the pass inventories their registrations across
   the seat. A missing, unreadable, or foreign-account identity for an existing
   clone stops that inspection, including Git metadata in directories with

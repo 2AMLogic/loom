@@ -3749,7 +3749,13 @@ mod tests {
         };
         let remote = volume.remote.to_str().unwrap();
         inner(&["init", "--bare", "-b", "main", "probe"]);
-        inner(&["--git-dir=probe", "fetch", remote, "main:refs/heads/main"]);
+        inner(&[
+            "--git-dir=probe",
+            "fetch",
+            "--",
+            remote,
+            "main:refs/heads/main",
+        ]);
         let draft = inner(&[
             "--git-dir=probe",
             "commit-tree",
@@ -3795,6 +3801,61 @@ mod tests {
         assert_eq!(
             inner(&["--git-dir=probe", "log", "-1", "--format=%H %s", "private"]),
             format!("{draft} nested private draft")
+        );
+    }
+
+    #[test]
+    fn reclaim_preserves_symlinked_bare_storage_and_removes_a_build_manifest() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("linked-storage", false);
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let probe = target.join("probe");
+        raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+        for (name, sibling) in [("objects", "pool"), ("refs", "references")] {
+            std::fs::rename(probe.join(name), target.join(sibling)).unwrap();
+            symlink(Path::new("..").join(sibling), probe.join(name)).unwrap();
+        }
+        // The parent can restore every file and link in probe itself. The
+        // sibling directories behind the links still hold the only draft.
+        raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+        raw_git(&parent, &["commit", "-m", "Record bare fixture with storage links"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+        assert_eq!(raw_git(&probe, &["rev-parse", "--is-bare-repository"]), "true");
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let control = volume.worktree("build-output", true);
+        let debug = control.join("target/debug");
+        std::fs::create_dir_all(debug.join("objects")).unwrap();
+        std::fs::write(debug.join("HEAD"), "build manifest version 1\n").unwrap();
+        std::fs::write(debug.join("objects/main.o"), "object code").unwrap();
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+        assert!(!control.exists());
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/linked-storage"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
         );
     }
 
@@ -3904,6 +3965,9 @@ mod tests {
         let split = checkout.join("target/split");
         std::fs::create_dir_all(split.join("refs")).unwrap();
         std::fs::write(split.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(nested_repository(&checkout).unwrap(), found("target/split"));
+        let detached = raw_git(&checkout, &["rev-parse", "HEAD"]);
+        std::fs::write(split.join("HEAD"), detached).unwrap();
         assert_eq!(nested_repository(&checkout).unwrap(), found("target/split"));
         std::fs::remove_dir_all(&split).unwrap();
 
