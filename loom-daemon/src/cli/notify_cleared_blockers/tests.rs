@@ -395,6 +395,49 @@ fn a_reopened_split_child_is_announced_without_the_all_closed_claim() {
     assert!(reopened.contains(&marker_for(7)) && reopened.contains(&marker_for(200)));
 }
 
+/// #17728: only a later stage label retires a pending notice. A mismatch
+/// that shows no forward progress keeps it: no stage label, an unfinished
+/// curation pass, or a hold on the expected stage. On the curated
+/// destination a promotion is the confirmed stage, delivered as usual.
+#[test]
+fn a_pending_notice_is_superseded_only_by_a_later_stage() {
+    let triage = edit(&["loom:blocked", "loom:triage"]);
+    for (ls, later) in [
+        (vec!["loom:curated"], Some("loom:curated")),
+        (vec!["loom:curated", "loom:issue"], Some("loom:curated")),
+        (vec!["points:2", "loom:issue"], Some("loom:issue")),
+        (vec!["loom:curated", "loom:operator"], Some("loom:curated")),
+        (vec![], None),
+        (vec!["loom:triage"], None),
+        (vec!["loom:curated", "loom:triage"], None),
+        (vec!["loom:triage", "loom:operator"], None),
+    ] {
+        assert_eq!(triage.superseded_by(&labels(&ls)), later, "{ls:?}");
+    }
+    let curated = edit(&["loom:blocked", "loom:curated"]);
+    for ls in [
+        vec!["loom:issue"],
+        vec!["loom:triage"],
+        vec![],
+        vec!["loom:frozen"],
+    ] {
+        assert_eq!(curated.superseded_by(&labels(&ls)), None, "{ls:?}");
+    }
+    // A finished split tracker's release took its queue label off, so the
+    // label coming back is a later stage; on the triage destination the
+    // issue is still waiting for Curator.
+    let split = UnparkEdit::new(&labels(&["loom:blocked", "loom:issue"]), true);
+    assert_eq!(
+        split.superseded_by(&labels(&["loom:curated", "loom:issue"])),
+        Some("loom:issue")
+    );
+    assert_eq!(split.superseded_by(&labels(&["loom:curated"])), None);
+    let split_in_triage =
+        UnparkEdit::new(&labels(&["loom:blocked", "loom:triage", "loom:issue"]), true);
+    assert_eq!(split_in_triage.superseded_by(&labels(&["loom:triage", "loom:issue"])), None);
+    assert_eq!(split_in_triage.superseded_by(&labels(&["loom:issue"])), Some("loom:issue"));
+}
+
 /// #17222: the split state is read only where there is a queue label to drop,
 /// and only for an issue whose repository resolved. The unreadable case, an
 /// error here since #17729, runs through the stubbed-`gh` suite.

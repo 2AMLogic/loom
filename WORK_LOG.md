@@ -19,6 +19,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17736**: feat(observability): record each seat's session image and every image-roll outcome
+- **PR #17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
+- **Issue #17720** (closed): Telemetry gap: a seat's session image version and image-roll outcome are not recorded
+- **Issue #17732** (closed): Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
+- **PR #17731**: fix(replay): read namespace ids from the procfs link text
+- **PR #17726**: perf(seat-reclaim): give the routine seat walk a 6 h cadence
+- **Issue #17724** (closed): Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
 - **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
 - **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
 - **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated

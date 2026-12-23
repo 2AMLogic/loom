@@ -61,7 +61,9 @@
 //! every closed number it cites is skipped, so a re-run (or a retried merge)
 //! never double-posts. Before the local writer releases a hold it saves the
 //! notice in user state. A matching close event or a resweep on that host
-//! can finish an interrupted delivery after the issue leaves the listing.
+//! can finish an interrupted delivery after the issue leaves the listing. A
+//! pending notice whose issue has since moved past the stage it was to
+//! announce is retired with the reason reported (#17728).
 //!
 //! # Best-effort, always exit 0
 //!
@@ -957,6 +959,23 @@ impl UnparkEdit {
 
     fn confirmed(&self, labels: &[String]) -> bool {
         self.confirms_stage(labels) && self.removed().iter().all(|label| !has_label(labels, label))
+    }
+
+    /// The stage label showing the issue has moved past the one this edit
+    /// settled it on (#17728): after a return to Curator, a finished curation
+    /// or a promotion; after a finished split tracker's release, the queue
+    /// label coming back. A mismatch alone is not progress. A release whose
+    /// result is unknown leaves no stage label, an unfinished curation pass
+    /// leaves both, and a send-back or a hold moves the issue sideways.
+    fn superseded_by(&self, labels: &[String]) -> Option<&'static str> {
+        let later: &[&'static str] = match self.destination {
+            Destination::Triage if !has_label(labels, "loom:triage") => {
+                &["loom:curated", "loom:issue"]
+            }
+            Destination::Curated if self.drop_issue => &["loom:issue"],
+            _ => &[],
+        };
+        later.iter().copied().find(|label| has_label(labels, label))
     }
 }
 

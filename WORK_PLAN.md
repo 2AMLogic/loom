@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T17:21:07Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T18:52:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,10 +15,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16776**: feat(daemon): watch required main CI for protected merges and revert on red *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
-- **#17491**: fix: return a pre-curation Curator park to triage on unpark (#17441) *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
-- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
+- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant *(held: champion merge-risk hold)*
 - **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held: champion merge-risk hold)*
 - **#17658**: fix: keep merged seat worktrees that hold a nested Git repository *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts *(held: champion merge-risk hold)*
@@ -28,6 +27,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17705**: fix(guard): close the guards.genericGuard edge cases from the #17674 review *(held: champion merge-risk hold)*
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory *(held: champion merge-risk hold)*
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once *(held: champion merge-risk hold)*
+- **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -58,12 +58,10 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
 - **#16708**: Champion: stop routing kept-set, ratification and critical-file merges through the operator (operator ruling 2026-12-03) *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
-- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
-- **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
-- **#17548**: One shared host budget for step dispatch and the role runner *(held)*
+- **#17548**: One shared host budget for step dispatch and the role runner
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
@@ -75,7 +73,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it
 
 ## Issues with Open PRs (Not Dispatchable)
@@ -87,21 +84,17 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure — open PR #16776 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
-- **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) — open PR #17075 (in review)
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
-- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
-- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
 - **#17224**: session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry
-- **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
+- **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
@@ -112,18 +105,16 @@ Issues currently being built (`loom:building`).
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
-- **#17719**: Turn the role-prompt ablation into a repeatable benchmark
 - **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded
 - **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
-- **#17724**: Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
+- **#17732**: Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17075**: fix(guard): judge each mv source as a write target in confinement
-- **#17722**: test(guard): pin a tracked pushd/popd behind a prefix word
-- **#17723**: feat(benchmarks): make the role-prompt ablation repeatable
+- **#17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
+- **#17736**: feat(observability): record each seat's session image and every image-roll outcome
 
 ## Approved (Awaiting Merge)
 
@@ -132,10 +123,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#16776**: feat(daemon): watch required main CI for protected merges and revert on red — closes #16710 *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
-- **#17491**: fix: return a pre-curation Curator park to triage on unpark (#17441) — closes #17441 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
-- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
+- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant — closes #17616 *(held: champion merge-risk hold)*
 - **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points — closes #17626 *(held: champion merge-risk hold)*
 - **#17658**: fix: keep merged seat worktrees that hold a nested Git repository — closes #17651 *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts — closes #17667 *(held: champion merge-risk hold)*
@@ -145,6 +135,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17705**: fix(guard): close the guards.genericGuard edge cases from the #17674 review — closes #17680 *(held: champion merge-risk hold)*
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory — closes #17693 *(held: champion merge-risk hold)*
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once — closes #17691 *(held: champion merge-risk hold)*
+- **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 — closes #17224 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -158,7 +149,6 @@ Issues carrying `loom:curated`.
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(curated)* *(held)*
 - **#11595**: Pause-and-roll budget path can still kill an in-flight merge-pr.sh (follow-up to #11263) *(curated)* *(held)*
 - **#11703**: Config precedence: fleet-gitops values must override repo-committed .loom/config.json (general rule + enforcement) *(curated)* *(held)*
-- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)*
 - **#12029**: Telemetry: merge runs record PR number and observed result (merge-pr chokepoint) — Judge parts moved to #12362; held behind #12063 *(curated)* *(held)*
 - **#12063**: Umbrella: refactor merge-pr to a minimal contract (deletion-first slices; merge queue after the 2AMLogic move) *(curated)*
 - **#12094**: Retire the telemetry replay subsystem and the kinds left without a producer by #11301 *(curated)*
@@ -218,12 +208,11 @@ Issues carrying `loom:curated`.
 - **#16952**: guard-destructive-generic.sh: a bare operator glued to an attached redirect token displaces the cp/mv destination (worktree confinement) *(curated)* *(held)*
 - **#16961**: guard-destructive-generic.sh: a write inside a heredoc body captured into a variable and then eval'd (R=$(cat <<'EOF' ... EOF); eval "$R") is masked out of the write-confinement scan *(curated)* *(held)*
 - **#16986**: guard-destructive-generic.sh: an array assignment prefix is cut at its first space, hiding the write idiom and the force op after it (X=(a b) tee MAIN/f allows) (worktree confinement) *(curated)* *(held)*
-- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) *(curated)*
 - **#17011**: guard-destructive-generic.sh: a cd / pushd in a pipeline element or a background job is tracked although it changes no cwd in the parent shell (cd /tmp | cat; echo hi > f allows) (worktree confinement) *(curated)* *(held)*
 - **#17018**: guard-destructive-generic.sh: a redirection glued to the cd argument is threaded into the cwd as part of the path (cd MAIN>/dev/null; echo hi > f allows) (worktree confinement) *(curated)* *(held)*
 - **#17021**: guard-destructive-generic.sh: a scalar append-assignment prefix (X+=a cmd) is not an assignment word to the assignment scans, hiding the write idiom and the force op after it (X+=a tee MAIN/f allows) (worktree confinement) *(curated)* *(held)*
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge *(curated)*
-- **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) *(curated)*
+- **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) *(curated)* *(held)*
 - **#17061**: guard-destructive-generic.sh: a heredoc body is masked as inert when the shell that reads it is a pipeline element written after the delimiter line (cat <<'EOF' | ... EOF, then bash) (worktree confinement) *(curated)* *(held)*
 - **#17064**: guard-destructive-generic.sh: a cd behind an escaped separator (\;, \&, \|) is tracked although no cd runs (worktree confinement) *(curated)* *(held)*
 - **#17068**: guard-destructive-generic.sh: a quoted heredoc body is scanned as live code when its opener line starts with a bare assignment followed by an operator (a trailing-space empty token makes the opener unresolvable) *(curated)* *(held)*
@@ -249,12 +238,12 @@ Issues carrying `loom:curated`.
 - **#17300**: write confinement: a cp/mv inside a `case` pattern body is never judged *(curated)* *(held)*
 - **#17302**: guard-destructive-generic.sh: a cd behind eval is not tracked by the cwd trackers (eval cd && echo hi > f allows, eval cd ~ too) (worktree confinement) *(curated)* *(held)*
 - **#17305**: guard-destructive-generic.sh: a cd inside a sourced file or a same-command function body is not tracked by the cwd trackers (. ./s.sh && echo hi > f allows; f() { cd ~; }; f && echo hi > f too) (worktree confinement) *(curated)* *(held)*
-- **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage *(curated)*
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)* *(held)*
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
-- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)*
-- **#17548**: One shared host budget for step dispatch and the role runner *(curated)* *(held)*
+- **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
+- **#17548**: One shared host budget for step dispatch and the role runner *(curated)*
+- **#17549**: Remove the dead loom:issue finder tick, demandWidth and the per-repo lanes *(curated)* *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(curated)* *(held)*
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(curated)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
@@ -273,10 +262,12 @@ Issues carrying `loom:curated`.
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it *(curated)*
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
-- **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)*
+- **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)* *(held)*
 - **#17720**: Telemetry gap: a seat's session image version and image-roll outcome are not recorded *(curated)*
 - **#17721**: Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported *(curated)*
-- **#17724**: Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path *(curated)*
+- **#17728**: notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on *(curated)*
+- **#17729**: notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue *(curated)*
+- **#17732**: Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -298,11 +289,11 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 16 |
 | Very important | 3 |
-| Important | 29 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 22 |
-| Held, no other bucket | 34 |
-| PRs awaiting review | 3 |
+| Important | 27 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 18 |
+| Held, no other bucket | 33 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 16 |
 | Curated | 127 |
 | Architect / Hermit proposals | 1 |

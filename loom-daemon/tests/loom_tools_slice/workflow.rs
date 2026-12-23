@@ -941,6 +941,78 @@ fn notification_resweep_waits_for_the_expected_stage_after_an_unreadable_release
     });
 }
 
+/// #17728: once the issue has moved past the stage a pending notice was to
+/// announce — here Curator finished the pass — the next matching trigger
+/// retires the receipt and says why instead of replaying the mismatch. A dry
+/// run, an unreadable thread or issue and a mismatch with no forward progress
+/// each keep it, and the retiring run posts nothing and edits no labels.
+#[test]
+fn notification_retires_a_pending_notice_once_the_issue_moves_past_its_stage() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("reject-comment", "");
+        let first = f.call(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&first.stderr).contains("retained for retry"),
+            "{first:?}"
+        );
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#);
+        fs::remove_file(f.root().join("reject-comment")).unwrap();
+
+        // Curation is mid-pass: both stage labels, no finished stage yet.
+        f.set("labels", r#"["loom:curated","loom:triage"]"#);
+        let mid_pass = f.call(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&mid_pass.stderr).contains("labels differ from the edit"),
+            "{mid_pass:?}"
+        );
+
+        // An unreadable comment thread or issue is not evidence either: the
+        // thread says whether the notice landed, and the issue how the stage
+        // stands.
+        f.set("labels", r#"["loom:curated"]"#);
+        f.set("fail-notice-comments", "");
+        let blind = f.call(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&blind.stderr)
+                .contains("could not verify the pending unpark notice"),
+            "{blind:?}"
+        );
+        fs::remove_file(f.root().join("fail-notice-comments")).unwrap();
+        f.set("fail-read-after-release", "");
+        let unreadable = f.call(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&unreadable.stderr).contains("could not be confirmed"),
+            "{unreadable:?}"
+        );
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+
+        let dry = f.call(bin, &["notify-cleared-blockers", "--resweep", "--dry-run"], &[]);
+        let stderr = String::from_utf8_lossy(&dry.stderr);
+        assert!(stderr.contains("superseded") && stderr.contains("loom:curated"), "{dry:?}");
+        assert!(!String::from_utf8_lossy(&dry.stdout).contains("would notify"), "{dry:?}");
+
+        f.set("calls", "");
+        let retired = f.call(bin, NOTIFY, &[]);
+        let stderr = String::from_utf8_lossy(&retired.stderr);
+        assert!(
+            stderr.contains("superseded")
+                && stderr.contains("moved from loom:triage to loom:curated"),
+            "{retired:?}"
+        );
+        let calls = f.get("calls");
+        assert!(!calls.contains("\"edit\"") && !calls.contains("\"comment\""), "{calls}");
+        assert!(f.get("comments").is_empty());
+
+        // The receipt is gone: a further trigger has nothing to replay.
+        let again = f.call(bin, NOTIFY, &[]);
+        assert!(again.stderr.is_empty(), "{again:?}");
+        assert!(!String::from_utf8_lossy(&again.stdout).contains("#12"), "{again:?}");
+        vec![first, mid_pass, blind, unreadable, dry, retired, again]
+    });
+}
+
 #[test]
 fn notification_recovers_from_failed_or_unacknowledged_writes() {
     for failure in ["reject-comment", "lose-comment-reply", "lose-release-reply"] {

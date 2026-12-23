@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use super::private_workspace::bundle::{
     self, Manifest, CONTROL_PROTOCOL, CONTROL_ROOT, CONTROL_VERSION,
 };
+use super::session_lifecycle::{image_reference, is_release_image};
 use crate::config_resolver;
 
 /// One configured extra read-only bind mount (`accounts.session.extraMounts`).
@@ -264,6 +265,130 @@ pub trait BundleProbe {
 /// Marker separating the manifest JSON from the recomputed digest lines in
 /// [`bundle_probe_script`]'s output.
 pub const BUNDLE_PROBE_MARKER: &str = "__LOOM_BUNDLE_PROBE_V1__";
+
+// ---- What a seat runs, as telemetry reports it (#17720) --------------------
+//
+// The image a seat runs is a reference (`repo:tag`, `repo@sha256:…`, or both).
+// Telemetry exports its **version** — the tag, else the digest — never the
+// repository, so no registry path travels as a label, and what a seat is
+// **expected** on follows the reconciler's own rule: a recorded override, else
+// the release image for a stock image, else the image it runs.
+
+/// How the image a seat runs relates to the stock session image: the closed
+/// `kind` set of `loom.codex_session.image`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    /// A stock-repository image (this release's or the legacy one) at a tag
+    /// that names a version.
+    Release,
+    /// The stock repository's mutable `:latest`, or an untagged stock name
+    /// (Docker reads both as `:latest`): a build no release names.
+    Latest,
+    /// A stock-repository image pinned by digest with no tag.
+    Digest,
+    /// The override recorded for the seat (`accounts.session.image`, or a
+    /// private seat's recorded image): the operator's own, not the release.
+    Override,
+    /// Any other image: a tag the operator started the seat with, a derived
+    /// image, or a stock-repository tag that names no version.
+    Explicit,
+}
+
+impl ImageKind {
+    /// The closed `kind` label vocabulary.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Latest => "latest",
+            Self::Digest => "digest",
+            Self::Override => "override",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+/// `(tag, digest)` of an image reference: a registry port (`host:5000/img`)
+/// is not a tag, and a reference may carry both a tag and a digest (which is
+/// what `docker inspect` records for an image pulled by tag, #13479).
+fn tag_and_digest(image: &str) -> (Option<&str>, Option<&str>) {
+    let (name, digest) = image
+        .split_once('@')
+        .map_or((image, None), |(name, digest)| (name, Some(digest)));
+    let tag = name
+        .rsplit_once(':')
+        .filter(|(_, tag)| !tag.is_empty() && !tag.contains('/'))
+        .map(|(_, tag)| tag);
+    (tag, digest)
+}
+
+/// The version an image reference names: its tag, else its digest
+/// (`sha256:…`), else `latest` (Docker's default tag). Never the repository,
+/// so a digest-pinned or derived image stays identifiable without a path.
+#[must_use]
+pub fn image_version(image: &str) -> &str {
+    let (tag, digest) = tag_and_digest(image);
+    tag.or(digest).unwrap_or("latest")
+}
+
+/// [`ImageKind`] of the image a seat runs, given the override recorded for it
+/// (`None`: none). The stock repository at a
+/// non-version tag is `Explicit`: it is never reported as a release.
+#[must_use]
+pub fn image_kind(image: &str, recorded_override: Option<&str>) -> ImageKind {
+    if !is_release_image(image) {
+        return if recorded_override
+            .is_some_and(|recorded| image_reference(recorded) == image_reference(image))
+        {
+            ImageKind::Override
+        } else {
+            ImageKind::Explicit
+        };
+    }
+    let (tag, digest) = tag_and_digest(image);
+    match tag {
+        Some(tag) if crate::session_reconcile::skew::DaemonVersion::parse(tag).is_some() => {
+            ImageKind::Release
+        }
+        Some("latest") => ImageKind::Latest,
+        Some(_) => ImageKind::Explicit,
+        None if digest.is_some() => ImageKind::Digest,
+        None => ImageKind::Latest,
+    }
+}
+
+/// The image a seat is expected to run, as `accounts session status` reports
+/// it (#14112): a recorded override takes precedence (#14451); otherwise a
+/// seat in either stock repository expects `release`, even if started with an
+/// explicit tag or digest; a seat in another repository expects its running
+/// image. `None` with neither a recorded override nor a container.
+#[must_use]
+pub fn expected_image(
+    recorded_override: Option<&str>,
+    running: Option<&str>,
+    release: &str,
+) -> Option<String> {
+    if let Some(recorded) = recorded_override {
+        return Some(recorded.to_owned());
+    }
+    let running = running?;
+    Some(if is_release_image(running) {
+        release.to_owned()
+    } else {
+        running.to_owned()
+    })
+}
+
+/// Whether `running` is the image `expected` names. Two stock images are
+/// compared by version (the legacy repository at the same version counts);
+/// anything else, by reference without the digest.
+#[must_use]
+pub fn on_expected_image(running: &str, expected: &str) -> bool {
+    if is_release_image(running) && is_release_image(expected) {
+        return image_version(running) == image_version(expected);
+    }
+    image_reference(running) == image_reference(expected)
+}
 
 /// The absence marker `cat` leaves when the manifest is missing entirely.
 pub const BUNDLE_PROBE_MISSING: &str = "__LOOM_BUNDLE_NO_MANIFEST__";

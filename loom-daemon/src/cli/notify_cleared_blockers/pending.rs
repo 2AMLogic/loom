@@ -167,8 +167,10 @@ impl Notice {
     }
 
     /// True for a new POST or its dry-run preview. On an unknown outcome keep the
-    /// receipt. Retrying reads live state and comments, and edits labels only to
-    /// put back a `loom:issue` whose child reopened ([`Self::settled_split`]).
+    /// receipt. Retiring it for an issue that moved past the recorded stage is
+    /// reported as an error, like the other retirements, and posts nothing.
+    /// Retrying reads live state and comments, and edits labels only to put
+    /// back a `loom:issue` whose child reopened ([`Self::settled_split`]).
     pub(super) fn deliver(
         &self,
         store: &Store,
@@ -209,6 +211,15 @@ impl Notice {
             }
             anyhow::bail!("unpark deferred: issue closed, re-blocked, or park changed");
         }
+        if let Some(later) = self.edit.superseded_by(&labels) {
+            if mode != Delivery::Preview {
+                store.retire(number)?;
+            }
+            anyhow::bail!(
+                "unpark notice superseded: the issue has moved from {} to {later}",
+                self.edit.destination.label()
+            );
+        }
         ensure!(
             self.edit.confirmed(&labels) && !unpark_protected(&labels),
             "unpark result could not be confirmed: issue labels differ from the edit"
@@ -246,6 +257,11 @@ impl Notice {
     /// children are read again here. All closed: the saved comment stands.
     /// Anything else puts `loom:issue` back and describes that instead. An
     /// unreadable state posts nothing and keeps the receipt.
+    ///
+    /// If the label is put back but the rewritten receipt cannot be saved, the
+    /// old receipt still expects `loom:issue` gone. A later run retires it as
+    /// superseded after a curated release; after a return to Curator it stays,
+    /// unconfirmed, and no notice is posted.
     fn settled_split(&self, store: &Store, repo: &str, number: i64, root: &Path) -> Result<String> {
         let parent = u32::try_from(number).context("unpark result could not be confirmed")?;
         let state = split_state(root, repo, parent).with_context(|| {

@@ -2174,7 +2174,8 @@ Each name fixes its OTLP kind. `loom.dispatch.decisions` is a monotonic
 `pr_open_backoff`, `noop_cooldown`, `declined`, `prless_retry`,
 `already_landed` (#11429: the issue's work already landed),
 `already_closed` (#11429: the issue is closed as not planned),
-`recheck_interval`, `host_constraint`, `capacity`,
+`recheck_interval`, `host_constraint`, the five capacity waits below
+(`capacity`, `rate_limited`, `spawn_wait`, `write_held`, `draw_stopped`),
 `build_backoff` (#9410: the build back-off held an unstarred issue build),
 `out_of_slice` (retired 2026-10-13 with the dispatch slice, #11682; never
 emitted), `error`, plus the typed dispatch refusals (#8907):
@@ -2182,6 +2183,33 @@ emitted), `error`, plus the typed dispatch refusals (#8907):
 (empty or fully bad-marked token pool), `claim_collision` (cross-host collision
 enforcement) and `claim_lock_held` (the local claim lock already existed).
 The `peer_claim` metric reason stopped emitting with #13945.
+
+**Capacity waits (#17721).** A candidate that passed every per-item skip
+reason but was not dispatched waited on one of five things, and since #17721
+each is its own reason:
+
+| `reason` | The candidate waited on |
+|---|---|
+| `capacity` | A full slot: every `maxConcurrent` slot was taken (by a running step, or by a spawn still holding its slot), so the cap held it |
+| `rate_limited` | A GitHub rate limit: the shared rate-limit breaker stopped the tick's spawns, or the workspace's writer route is confirmed exhausted until its reset (#13746) |
+| `spawn_wait` | A running spawn: the candidate's own outlasted the tick's wait (#14560), or its workspace's earlier attempt has not settled |
+| `write_held` | A held content-creating write: GitHub blocked content creation, or the captain holds the fleet's writes for it (#17575, #17578) |
+| `draw_stopped` | The draw stopped short of it while a slot stayed free: the tick's 32 passes or a slot's 8 draws ran out, the draw overflowed, or every repo left the draw (a captain `cap`, an unverified claim). The tick span's `loom.dispatch.stop` and `loom.dispatch.passes` say which |
+
+They sum to the work-finder tick line's and `loom-daemon health`'s
+`deferred-capacity`. **Readers of `capacity`:** before #17721 one `capacity`
+reason was that whole sum, so a host with free slots read as full whenever a
+rate limit, a running spawn, a held write or a stopped draw held the work.
+`capacity` is now full slots alone; a query that meant the old total sums the
+five. The refusal that first raised a writer limit or a write hold is a pass
+(`loom.dispatch.passes`), not a decision, and neither is a spawn-time
+refusal with a waiting disposition (`ci_pending`, `roll_paused`), so the
+reason counters do not add up to every candidate: `loom.dispatch.eligible`
+counts the runnable ones.
+
+A pool-held workspace reaches none of these reasons: it is never listed
+(#7708), so it has no candidates to count. Its hold is
+`loom.dispatch.held{reason="token_pool"}` (below).
 These are the same buckets as the `work_finder: tick` log line
 (`loom-daemon health`'s last-tick summary omits `prless_retry`), except that
 the log line and `health` still fold `lease_order_lost` into `backoff` and the
@@ -2210,6 +2238,8 @@ Every other name is a **`Gauge`**:
 | Metric | Unit | Cadence |
 |---|---|---|
 | `loom.dispatch.candidates` | count | with each queue batch (same value and timestamp as `loom.queue.seen`); Fleet reads this as its listed count |
+| `loom.dispatch.eligible` (#17721) | count | with each queue batch, beside `loom.dispatch.candidates`, `0` included: the listed items that passed every per-item skip reason. Absent on a tick the rate-limit breaker skipped whole |
+| `loom.dispatch.held{reason}` (#17721) | `1` (boolean gauge) | every work-finder tick, completed or breaker-skipped, one point per reason and `0` included: `rate_limited`, then every `HaltCause` token (`token_pool`, `main_red`, …) |
 | `loom.dispatch.max_concurrent` | count | once per completed work-finder tick, including empty ticks |
 | `loom.dispatch.pool_items` (`repo`, `step`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
 | `loom.dispatch.excluded_items` (`repo`, `reason`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
@@ -2367,6 +2397,76 @@ count overstates it. `loom.dispatch.excluded_items` is the complement, per
 only, so an absent series means zero. `repo` is the registered workspace
 slug; `step` and `reason` are closed sets, so cardinality is bounded.
 `loom.dispatch.candidates` counts both together.
+
+**Eligible work and the holds (`loom.dispatch.eligible`, `loom.dispatch.held`,
+#17721).** `loom.dispatch.candidates` is the listed backlog, including the
+items the tick then skipped for a reason of their own. `loom.dispatch.eligible`
+is the runnable part of it: the items that passed every per-item skip reason
+in that tick, whether or not a slot, the pool or a rate limit then stopped
+them. It counts a row whose disposition is `dispatched`, `deferred_capacity`,
+`deferred_build_backoff` or `deferred_file_overlap` (the `running`-dispatched
+and `ready` states of `loom.queue.issues`), and at the listed snapshot an
+undrawn row too, since the weighing has already kept every skipped item out
+of the pool; a refusal the spawn makes later lowers it at completion. It
+never counts `in_flight`, a host constraint, a park or a blocked row. So
+`eligible − dispatched` is the work a limit held back, and
+`eligible = 0` with free slots means the host had nothing runnable.
+One part of that difference is not a capacity limit:
+`deferred_build_backoff` is a repo WIP policy (the build back-off, #9410).
+
+- **A tick the breaker skipped whole** (#12083) lists nothing, so eligibility
+  is not evaluated: that tick exports no `eligible` point. It is not
+  `eligible = 0`, which says a listing was evaluated and nothing in it was
+  runnable. The skipped tick is not silence either: it exports its
+  `loom.dispatch.held` points with `reason="rate_limited"` set to `1`, and
+  nothing else (no decisions and no `loom.dispatch.max_concurrent`, which the
+  stale-finder alert reads once per *completed* tick).
+- **A pool-held workspace counts in neither.** A workspace an exhausted
+  account pool holds (`token_pool`, #7708) is never listed, so its items are
+  in `candidates` no more than in `eligible`, and no decision reason reaches
+  them. The hold is exported instead: `loom.dispatch.held{reason="token_pool"}`
+  is `1` on every tick it stands. `eligible` is therefore a lower bound on the
+  runnable work whenever any `held` reason other than `rate_limited` is `1`.
+
+`loom.dispatch.held{reason}` is `1` while a hold keeps work out of the tick's
+reasons entirely, `0` otherwise, for every reason on every tick (a missing
+series means only that the host stopped exporting):
+
+| `reason` | `1` when |
+|---|---|
+| `rate_limited` | a GitHub rate limit held work out of the tick: the breaker skipped it whole or stopped its spawns, or a candidate waited on an exhausted writer route |
+| a `HaltCause` token | at least one workspace is held by that cause this tick (`token_pool`, `main_red`, `drain`, `maintain_only`, …) |
+
+**Pool-limited share of time.** For one host over a time window:
+
+```
+Σ loom.dispatch.held{reason="token_pool"}
+──────────────────────────────────────────────
+number of the host's ticks in the window
+```
+
+The denominator is the sample count of any one `held` reason (each is
+emitted exactly once per tick), so the share is the time-average of the
+`token_pool` series and needs no pool snapshot. When every workspace shares
+the held pool (the usual host: one resolved pool directory, #7708), nothing
+could dispatch while the share was non-zero, and it is the pool-limited time.
+
+*Partial case* — one workspace pool-held, the others dispatching:
+`held{reason="token_pool"}` is still `1` on every such tick, so the share
+above is the time the hold was *in force*, an upper bound on the dispatch it
+cost; the other workspaces kept dispatching, and the lower bound is `0`. The
+slot-time it actually left idle is read with `loom.dispatch.idle_slots`
+(emitted per completed tick, `0` included):
+
+```
+Σ ticks where held{token_pool} = 1 of  idle_slots × tick interval
+────────────────────────────────────────────────────────────────
+Σ ticks of  max_concurrent × tick interval
+```
+
+which is `0` while the other workspaces fill every slot. A pool hold and a
+rate limit can stand on the same tick: both reasons read `1`, and
+`loom.dispatch.decisions` says which waited candidates.
 
 `loom.dispatch.cap_term` (#11858) carries the cap's terms. Since #12406 the
 only term is `kind="configured"`: the cap is `autonomous.workFinder.maxConcurrent`
@@ -2592,6 +2692,52 @@ of starts that no longer touch the registry.
 | `loom.codex_session.reset_credits` | `{reset}` | `account`, `container` | unused limit resets (`rateLimitResetCredits.availableCount`) from the live reading; absent for an older Codex CLI or when no live reading was possible. Credit details are never read into a label |
 | `loom.codex_session.reset_credit_expires_at` | `s` | `account`, `container` | Unix time at which the seat's earliest `available` limit reset expires, from the same live reading as `reset_credits` (#16308); absent when no credit is `available`, none reports a usable `expiresAt`, or no live reading was possible. Only the `status` and `expiresAt` of a credit are read; `id`, `title` and `description` never leave the reply |
 | `loom.codex_session.reset_credit_consumes` | `{attempt}` | `account`, `outcome` | a delta counter: one point per `loom-daemon accounts reset-credit consume` invocation (#16348), so a spent credit is attributable from telemetry. `outcome` is the backend's answer (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`), `unknown` (the consume went out and no answer established the result), `unsupported` (an older CLI), `refused` (the pre-read showed no credit or a weekly window below its limit), or the probe's own detail for an attempt that sent nothing (`session_unavailable`, `not_logged_in`, ...). No credit id, key, token or email is ever a label |
+| `loom.codex_session.image` | `1` | `account`, `container`, `state` ∈ `current`, `mismatch`, `unknown`, `kind` ∈ `release`, `latest`, `digest`, `override`, `explicit`, `version`, `expected` | per session-managed Codex seat with a container, one point (#17720): the session image it runs. `version` is the running image's version — its tag, else its digest (`sha256:…`), `latest` for an untagged name — never its repository. `kind`: `release` (a stock-repository image at a version tag), `latest` (the stock repository's `:latest`), `digest` (a stock image pinned by digest), `override` (the image recorded for the seat: `accounts.session.image`, or a private seat's recorded override), `explicit` (anything else, including a stock tag that names no version). `expected` is the expected image's version by the reconciler's own rule — the recorded override, else the daemon's release image for a stock image, else the running image — or `unknown`. `state`: `current` when the running image is the expected one (two stock images compare by version, anything else by reference), `mismatch` when the seat is left on `latest`, an older tag or a digest pin, and `unknown` when the expected image cannot be determined (a private seat whose registration cannot be read, so an override cannot be ruled out). A digest-pinned or derived image is never reported as the daemon's release. Omitted for a seat without a container and for a pass where docker could not be queried, exactly like `loom.codex_session.state` |
+| `loom.codex_session.image_rolls` | `{roll}` | `account`, `container`, `outcome` ∈ `rolled`, `deferred`, `failed`, `kept`, `reason`, `version`, `expected`, `volume`, `profile`, `credential` ∈ `present`, `absent`, `unknown` | a delta counter: one point per session image roll attempt (#17720) — a private seat's move onto the release image (#14112), a host-mounted seat's recreate for an older in-container daemon (#11727), the replacement, its rollback and the recovery of an interrupted roll. `version` is the image the seat ran and `expected` the image the roll targeted (`unknown` when not read), as versions like `loom.codex_session.image`. `volume`, `profile` and `credential` say what the seat kept: its private volume and profile as the container it ends on mounts them, and whether its profile still holds `auth.json` (by existence only). A host-mounted seat has no private volume, so `volume` reads `unknown`; a check that could not run reads `unknown`, never `present`. A deferral, backoff or refusal that stands across reconcile passes is one record, not one per pass |
+
+Session image and image rolls (Issue #17720). `loom.codex_session.image` is
+exported with `loom.codex_session.state`, by the same 60 s watch pass, from the
+same `docker inspect` snapshot and two local reads (a private seat's
+registration, and the configured `accounts.session.image`). It is the
+answer to "after a daemon roll, is each seat on the image of the new daemon
+version": select `state = 'mismatch'` for the seats left behind, and read
+`version` against `expected` on each row. A seat on `:latest` reads `mismatch`
+whatever build `:latest` names, because a mutable tag cannot be shown to be
+the release.
+
+`loom.codex_session.image_rolls` is written at each decision point of the
+reconciler, so it is the roll's own account of itself rather than a proxy:
+`reason` is a closed set per `outcome`.
+
+- **rolled**: `image_roll` (a private seat recreated from the release image
+  against its existing volume and profile), `daemon_skew` (a host-mounted seat
+  recreated from the image pinned to the host version),
+  `interrupted_finished` (the verified replacement of an interrupted roll
+  committed).
+- **deferred**: `busy` (a job, a worker or a lifecycle command is using the
+  seat), `changed` (it changed, or stopped being provably idle, between two
+  looks), `lock_unknown` (the dispatch lock is unusable), `image_unavailable`
+  (the expected image is neither local nor pullable; the pull is retried on a
+  doubling backoff).
+- **failed**: `replacement_restored` (the replacement failed and the original
+  was restored and verified running — the two endings of a failed replacement
+  are told apart), `rollback_failed` (the restore failed too: the seat is not
+  verified and every check reads `unknown`), `interrupted_restored` (an
+  interrupted roll was undone), `interrupted_restore_failed`, `recreate_failed`
+  (a host-mounted seat was removed for the roll and its recreate failed; the
+  next pass recreates it), `preflight_failed` (an error before the seat was
+  touched).
+- **kept**: `override_image` and `explicit_image` (an image the roll never
+  replaces), `newer_release` (never downgraded), `recreate_refused` (a
+  recreate against the seat's workspace would be refused),
+  `downgrade_refused`.
+
+An operator hold records nothing: it is not a roll outcome. No credential
+value, filesystem path, registry repository or provider login is ever a label;
+the seat is its pool `account` name and `container`, as every
+`loom.codex_session.*` gauge already names it. Both names add the label keys
+`version`, `expected`, `volume`, `profile` and `credential` to
+`OPS_METRIC_LABEL_KEYS` and the gateway collector's datapoint `keep_keys`.
 
 The dwell names (#8856) are `loom.queue.oldest_wait`, `loom.queue.starved`,
 `loom.queue.starved.by_reason` and `loom.queue.dispatch_wait[.samples]`. They
@@ -2607,9 +2753,17 @@ tick also emits one `loom.dispatch.tick` span. It is a new root trace per tick
 that covers candidate evaluation and dispatch. Its attributes are
 `loom.dispatch.result` (`dispatched`, `halted_<cause>`, `halted`,
 `error`, `build_backoff_held` (#9410; only when the back-off deferred at least one candidate, #10624),
-`no_eligible_work`, `capacity_full`, `all_skipped`, first match wins), `loom.dispatch.seen`, `loom.dispatch.dispatched`,
+`no_eligible_work`, `rate_limit_held`, `write_held`, `capacity_full`, `spawn_wait`, `draw_stopped`,
+`all_skipped`, first match wins), `loom.dispatch.seen`, `loom.dispatch.dispatched`,
 `loom.dispatch.errors`, `loom.dispatch.max_concurrent`, `loom.dispatch.held_roots` (#11857: how many workspaces a hold
 gated this tick, `0` when none) and, on a held tick, `loom.dispatch.halt_causes`.
+Since #17721 an undispatched tick names the capacity wait that held its work (the
+`loom.dispatch.decisions` capacity waits above): `rate_limit_held` when a GitHub rate limit
+waited a candidate — the same token a breaker-skipped tick's `pick.decision` record carries
+(#12083), though a skipped tick emits no tick span — then `write_held`, `capacity_full` (a full
+slot alone; before #17721 every capacity wait read `capacity_full`), `spawn_wait` and
+`draw_stopped`, in that order. A tick the step engine's legacy loops report with the total
+alone still reads `capacity_full`.
 A tick whose `loom.dispatch.errors` is non-zero (every `error` result, and a tick that dispatched or was held despite an
 error) also carries `loom.dispatch.error_kind` (#11973), the reason from a fixed set: `forge_listing` (a ready-issue
 listing failed), `rate_limited` (a listing or dispatch failed on the shared GitHub rate limit), `token_selection`,

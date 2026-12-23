@@ -225,6 +225,8 @@ if path == f"{prefix}/issues/12":
 if path.endswith("/comments") and (root / "calibration-comments").exists():
     reply(json.loads((root / "calibration-comments").read_text())[path.split("/")[-2]])
 if path == f"{prefix}/issues/12/comments":
+    if (root / "fail-notice-comments").exists():
+        sys.exit(1)
     if paginated_ratification:
         ratification_pages([
             {

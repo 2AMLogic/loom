@@ -75,6 +75,7 @@ pub mod reader_withdrawal;
 pub mod reaper;
 pub mod safehouse_forge_lookup;
 pub mod scope_memory;
+pub mod session_image_roll;
 pub mod stage_entry;
 pub mod stage_events;
 pub mod turnaround;

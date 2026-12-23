@@ -250,7 +250,7 @@ impl StepSpawner for RegistrySpawner {
         if crate::rate_limit_breaker::global()
             .is_some_and(|rl| rl.skip_if_suppressed("work_finder", now))
         {
-            return Some("rate_limit_breaker");
+            return Some(tick::HOLD_RATE_LIMIT_BREAKER);
         }
         (self.concurrency > 1 && self.began.elapsed() >= self.wait.phase).then_some(HOLD_SPAWN_WAIT)
     }

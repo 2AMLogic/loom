@@ -1,6 +1,8 @@
 //! Work-finder tick telemetry (Issue #8860): one `loom.dispatch.tick` span per
 //! tick, plus the tick's candidate outcomes as `loom.dispatch.decisions` delta
-//! counters labelled with an explicit `reason`, and (Issue #8907) one
+//! counters labelled with an explicit `reason` (split by capacity wait since
+//! #17721, beside the `loom.dispatch.held{reason}` gauges of the holds that
+//! keep work out of those reasons), and (Issue #8907) one
 //! `loom.dispatch.admission` child span per `dispatch()` attempt.
 //!
 //! Everything here is derived from the [`TickReport`] the tick already
@@ -19,7 +21,7 @@ use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::telemetry::queue_repo::QueueRepoRef;
 use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
 use crate::work_finder::halt_cause::HaltCause;
-use crate::work_finder::{Admission, TickReport};
+use crate::work_finder::{Admission, CapacityWait, TickReport};
 
 /// Every `reason` label value, paired with its [`TickReport`] counter. Zero
 /// counters are not emitted. `error` counts failed dispatches and failed
@@ -29,8 +31,13 @@ use crate::work_finder::{Admission, TickReport};
 /// (`lease_order_lost`) and `errors` (`token_selection_failed`,
 /// `claim_collision`, `claim_lock_held`), so their parents are reported net of
 /// them: every candidate lands in exactly one reason.
+///
+/// The capacity waits (#17721) are [`CapacityWait::ALL`]: `capacity` is a
+/// full slot alone, and each other wait that it used to cover has its own
+/// reason. They sum to `deferred_capacity`, the log line's and `health`'s
+/// `deferred-capacity`.
 #[must_use]
-pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 22] {
+pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 26] {
     let classified_errors =
         report.refused_token_selection + report.refused_claim_collision + report.refused_claim_lock;
     [
@@ -54,7 +61,12 @@ pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 22] {
         ("already_closed", report.skipped_already_closed),
         ("recheck_interval", report.skipped_recheck_interval),
         ("host_constraint", report.skipped_host_constraint),
-        ("capacity", report.deferred_capacity),
+        // Capacity waits (#17721) — one contiguous block, `CapacityWait::ALL`.
+        ("capacity", report.waits(CapacityWait::Slots)),
+        ("rate_limited", report.deferred_rate_limited),
+        ("spawn_wait", report.deferred_spawn_wait),
+        ("write_held", report.deferred_write_held),
+        ("draw_stopped", report.deferred_stopped),
         ("build_backoff", report.deferred_build_backoff),
         ("error", report.errors.saturating_sub(classified_errors)),
         // Typed dispatch refusals (Issue #8907) — one contiguous block.
@@ -75,7 +87,11 @@ pub fn decision_counts(report: &TickReport) -> [(&'static str, usize); 22] {
 /// | `error` | a dispatch or listing failed and nothing started |
 /// | `build_backoff_held` | the build back-off (#9410) deferred at least one candidate |
 /// | `no_eligible_work` | no ready candidates at all |
-/// | `capacity_full` | candidates deferred by the concurrency cap |
+/// | `rate_limit_held` | a GitHub rate limit waited at least one candidate (#17721): the breaker stopped the tick's spawns, or a writer route is exhausted. The same token a tick the breaker skipped whole reads on `pick.decision` (#12083) |
+/// | `write_held` | a held content-creating write waited at least one candidate (#17721) |
+/// | `capacity_full` | candidates waited on a full slot |
+/// | `spawn_wait` | candidates waited on a running spawn (#17721) |
+/// | `draw_stopped` | the draw stopped short of candidates while a slot stayed free (#17721) |
 /// | `all_skipped` | every candidate was skipped for a per-issue reason |
 ///
 /// A partial hold (#11857: [`TickReport::halt_partial`]) falls through to the
@@ -98,8 +114,16 @@ pub fn tick_result(report: &TickReport) -> &'static str {
         "build_backoff_held"
     } else if report.seen == 0 {
         "no_eligible_work"
-    } else if report.deferred_capacity > 0 {
+    } else if report.rate_limited() {
+        crate::observability::pick_decision::RATE_LIMIT_HELD
+    } else if report.deferred_write_held > 0 {
+        "write_held"
+    } else if report.waits(CapacityWait::Slots) > 0 {
         "capacity_full"
+    } else if report.deferred_spawn_wait > 0 {
+        "spawn_wait"
+    } else if report.deferred_stopped > 0 {
+        "draw_stopped"
     } else {
         "all_skipped"
     }
@@ -137,8 +161,9 @@ fn int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The completed tick's metric points: non-zero decision counters and the
-/// cap gauge. The candidate gauge travels with the queue snapshot.
+/// The completed tick's metric points: non-zero decision counters, the cap
+/// gauge and the held gauges. The candidate and eligible gauges travel with
+/// the queue snapshot.
 #[must_use]
 pub fn tick_points(report: &TickReport, max_concurrent: usize) -> Vec<MetricPoint> {
     let mut points: Vec<MetricPoint> = decision_counts(report)
@@ -149,7 +174,42 @@ pub fn tick_points(report: &TickReport, max_concurrent: usize) -> Vec<MetricPoin
         })
         .collect();
     points.push(MetricPoint::int(MetricName::DispatchMaxConcurrent, int(max_concurrent)));
+    points.extend(held_points(report.rate_limited(), &report.halt_causes));
     points
+}
+
+/// The `reason` of `loom.dispatch.held` for a GitHub rate limit (#17721).
+pub const HELD_RATE_LIMITED: &str = "rate_limited";
+
+/// One `loom.dispatch.held{reason}` point per reason, `0` included (#17721):
+/// `rate_limited` (a rate limit held work out of the tick), then every
+/// [`HaltCause`] token (a workspace is held by it). These are the holds that
+/// keep work out of the tick's reasons entirely — the breaker can skip the
+/// tick before it lists, and a held workspace is never listed — so unlike
+/// `loom.dispatch.decisions` they are exported as a gauge of their own, on
+/// every tick, and a missing series means only that the host stopped
+/// exporting.
+#[must_use]
+pub fn held_points(rate_limited: bool, causes: &[HaltCause]) -> Vec<MetricPoint> {
+    let point = |reason: &str, held: bool| {
+        MetricPoint::int(MetricName::DispatchHeld, i64::from(held)).label("reason", reason)
+    };
+    std::iter::once(point(HELD_RATE_LIMITED, rate_limited))
+        .chain(
+            HaltCause::ALL
+                .into_iter()
+                .map(|cause| point(cause.as_str(), causes.contains(&cause))),
+        )
+        .collect()
+}
+
+/// Export a tick the breaker skipped whole (#12083) as its `loom.dispatch.held`
+/// points with `rate_limited` set (#17721), so the skip is told from a tick
+/// that listed nothing. Nothing else is exported for it: no decisions, no
+/// `eligible` (nothing was evaluated) and no `max_concurrent`, which the
+/// stale-finder alert reads once per *completed* tick.
+pub fn record_rate_limit_skip(at: DateTime<Utc>) {
+    super::emit_metrics_at(|| held_points(true, &[]), at);
 }
 
 /// The context of the tick span that starts at `started_at` (#12256): known

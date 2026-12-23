@@ -968,6 +968,11 @@ A repeated close event for a cited blocker, or `--resweep` on the same host
 and user account, can then find the notice after the issue leaves the
 blocked listing. Recovery checks trusted comments for the delivery marker
 and verifies the current park and stage before posting. It never edits labels.
+A notice whose issue has since moved past the stage it was to announce — a
+later stage label and no `loom:triage` after a return to Curator, or the
+queue label back on a finished split tracker — is retired with the reason
+reported instead of posted (#17728). A label mismatch alone keeps it, and a
+dry run retires nothing.
 
 The fleet client uses the writer's optional response field
 `unpark: {destination, added, removed}` for the report and label journal.

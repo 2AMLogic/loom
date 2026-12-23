@@ -33,6 +33,56 @@ pub struct RepoDepth {
     pub excluded: std::collections::BTreeMap<&'static str, usize>,
 }
 
+/// Why a candidate that passed every per-item skip reason waited for a later
+/// tick (#17721): the parts of [`TickReport::deferred_capacity`], each
+/// exported as its own `loom.dispatch.decisions` reason. Until #17721 one
+/// `capacity` reason covered them all, so a host with free slots could not
+/// say whether a full slot, a rate limit or a running spawn held the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapacityWait {
+    /// Every slot was taken: the concurrency cap held the candidate.
+    Slots,
+    /// A GitHub rate limit holds the claim: the shared breaker stopped the
+    /// tick's spawns (#12298), or the candidate's writer route is confirmed
+    /// exhausted until its reset (#13746).
+    RateLimited,
+    /// A spawn is still running: the candidate's own outlasted the tick's
+    /// wait (#14560), or its workspace's earlier attempt has not settled.
+    SpawnWait,
+    /// A content-creating write is held: GitHub blocked content creation, or
+    /// the captain holds the fleet's writes for it (#17575, #17578).
+    WriteHeld,
+    /// The tick's draw stopped before it reached the candidate while a slot
+    /// stayed free: the tick's passes or a slot's draws ran out, the draw
+    /// overflowed, or every repo left the draw (a captain `cap`, an
+    /// unverified claim). The tick span's `loom.dispatch.stop` and
+    /// `loom.dispatch.passes` say which.
+    DrawStopped,
+}
+
+impl CapacityWait {
+    /// Every wait, in the order `loom.dispatch.decisions` lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Slots,
+        Self::RateLimited,
+        Self::SpawnWait,
+        Self::WriteHeld,
+        Self::DrawStopped,
+    ];
+
+    /// The `loom.dispatch.decisions` reason.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slots => "capacity",
+            Self::RateLimited => "rate_limited",
+            Self::SpawnWait => "spawn_wait",
+            Self::WriteHeld => "write_held",
+            Self::DrawStopped => "draw_stopped",
+        }
+    }
+}
+
 /// Per-tick outcome counts, for observability and test assertions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
@@ -50,8 +100,25 @@ pub struct TickReport {
     /// Issues skipped because a live sweep already exists for them (registry
     /// in-flight set, or an idempotency no-op from `dispatch()`).
     pub skipped_in_flight: usize,
-    /// Issues deferred to a future tick because the concurrency cap was reached.
+    /// Issues deferred to a future tick by a capacity-style wait: every
+    /// [`CapacityWait`] summed. The tick line, `loom-daemon health`, the
+    /// capacity advisory and the idle-slot signals read this total;
+    /// `loom.dispatch.decisions` splits it by wait (#17721), so a full slot
+    /// is `capacity` and each other wait has its own reason.
     pub deferred_capacity: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a GitHub rate limit ([`CapacityWait::RateLimited`], #17721).
+    pub deferred_rate_limited: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a running spawn ([`CapacityWait::SpawnWait`], #17721).
+    pub deferred_spawn_wait: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a held content-creating write ([`CapacityWait::WriteHeld`],
+    /// #17721).
+    pub deferred_write_held: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) the tick's
+    /// draw stopped short of ([`CapacityWait::DrawStopped`], #17721).
+    pub deferred_stopped: usize,
     /// Issues deferred to a future tick because the **build back-off**
     /// (#9410, [`build_backoff`](super::build_backoff)) was engaged: review +
     /// merge debt is high, so no new unstarred issue build is admitted. Its
@@ -288,6 +355,54 @@ pub struct TickReport {
 }
 
 impl TickReport {
+    /// Count one candidate deferred by `wait` (#17721): the total and, unless
+    /// a full slot held it, the wait's own part.
+    pub fn defer(&mut self, wait: CapacityWait) {
+        self.defer_by(wait, 1);
+    }
+
+    /// [`Self::defer`] for `n` candidates at once.
+    pub fn defer_by(&mut self, wait: CapacityWait, n: usize) {
+        self.deferred_capacity += n;
+        let slot = match wait {
+            CapacityWait::Slots => return,
+            CapacityWait::RateLimited => &mut self.deferred_rate_limited,
+            CapacityWait::SpawnWait => &mut self.deferred_spawn_wait,
+            CapacityWait::WriteHeld => &mut self.deferred_write_held,
+            CapacityWait::DrawStopped => &mut self.deferred_stopped,
+        };
+        *slot += n;
+    }
+
+    /// How many candidates waited on `wait`. A full slot is the total less
+    /// every other wait, so the legacy loops, which count the total alone,
+    /// still read their whole deferral as `capacity`.
+    #[must_use]
+    pub fn waits(&self, wait: CapacityWait) -> usize {
+        match wait {
+            CapacityWait::Slots => self.deferred_capacity.saturating_sub(
+                self.deferred_rate_limited
+                    + self.deferred_spawn_wait
+                    + self.deferred_write_held
+                    + self.deferred_stopped,
+            ),
+            CapacityWait::RateLimited => self.deferred_rate_limited,
+            CapacityWait::SpawnWait => self.deferred_spawn_wait,
+            CapacityWait::WriteHeld => self.deferred_write_held,
+            CapacityWait::DrawStopped => self.deferred_stopped,
+        }
+    }
+
+    /// A GitHub rate limit held work out of this tick (#17721): the breaker
+    /// stopped its spawns, or a candidate waited on an exhausted writer
+    /// route. `loom.dispatch.held{reason="rate_limited"}`.
+    #[must_use]
+    pub fn rate_limited(&self) -> bool {
+        self.deferred_rate_limited > 0
+            || self.spawn_hold.as_deref()
+                == Some(crate::step_dispatch::tick::HOLD_RATE_LIMIT_BREAKER)
+    }
+
     /// Count one error of `kind` (#11973).
     pub fn note_error(&mut self, kind: DispatchErrorKind) {
         self.errors += 1;
