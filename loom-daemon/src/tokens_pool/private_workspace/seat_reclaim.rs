@@ -34,7 +34,9 @@
 //!   may hold a commit that neither the checkout's own HEAD nor the clone's
 //!   live origin reaches — the operator's ruling keeps an amended or
 //!   reset-away draft while anything still names it — and an entry the pass
-//!   cannot classify or read keeps the checkout too.
+//!   cannot classify or read keeps the checkout too. So does a checkout, or
+//!   a clone below, that Git does not resolve to its own directory (#17693):
+//!   with `core.worktree` set elsewhere, status reports on that directory.
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
 //!   stranded detached commit or stash, and unused past
@@ -1063,6 +1065,19 @@ fn checkout_id(root: &Path, clone: &Path, path: &Path, index: usize) -> String {
 const MANAGED_MARKER: &str = ".loom-managed";
 const MARKER_READ_LIMIT: u64 = 4096;
 const INDEX_FLAGS_REASON: &str = "Git index flags can hide tracked changes";
+const RESOLVES_ELSEWHERE: &str = "Git resolves the checkout to another directory";
+const UNRESOLVED: &str = "Git cannot resolve the checkout's own directory";
+
+/// Why `git status` in the canonical path `checkout` cannot vouch for that
+/// directory, or `None` when it can (#17693). No answer from Git is a reason
+/// too: it keeps this checkout without stopping the pass for the others.
+fn misdirected_reason(checkout: &Path) -> Option<&'static str> {
+    match repository::resolves_to_itself(checkout) {
+        Ok(true) => None,
+        Ok(false) => Some(RESOLVES_ELSEWHERE),
+        Err(_) => Some(UNRESOLVED),
+    }
+}
 
 /// Follow the bounded control-record read in `export`: a symlink or FIFO
 /// must not turn a read into a read of another resource.
@@ -1259,6 +1274,10 @@ fn inspect_entry(
         }
         PrTarget::Number(pr)
     };
+    if let Some(reason) = misdirected_reason(canonical) {
+        preserve(outcome, id, reason);
+        return Ok(false);
+    }
     if !repository::worktree_status(path)?.is_empty() {
         preserve(outcome, id, "uncommitted changes in worktree");
         return Ok(false);
@@ -1480,11 +1499,12 @@ fn evict_idle_trees(
 /// of it, its working tree (#16005) or the whole clone (#16145): no linked
 /// worktree, no dirty files, no unpublished branch, no stranded detached
 /// commit and no stash — a stash lives only in `.git`, so it would be lost
-/// with the clone. A whole removal also reads the root-level refs and
-/// reflogs of the clone's own `.git`, which go with its object store
-/// (#17513); a tree eviction keeps both in place. `Ok(Some(reason))`
-/// preserves the clone with that wording; `Err` is a Git inspection
-/// failure, which stops the whole pass.
+/// with the clone. Git must also resolve the clone to its own directory, or
+/// its status says nothing about the files here (#17693). A whole removal
+/// also reads the root-level refs and reflogs of the clone's own `.git`,
+/// which go with its object store (#17513); a tree eviction keeps both in
+/// place. `Ok(Some(reason))` preserves the clone with that wording; `Err` is
+/// a Git inspection failure, which stops the whole pass.
 fn unclean_reason(
     root: &Path,
     clone: &VolumeClone,
@@ -1508,6 +1528,9 @@ fn unclean_reason(
             return Ok(Some(format!("clone origin differs from its recorded repository ({rel})")));
         }
         Err(_) => return Ok(Some(format!("clone origin unreadable ({rel})"))),
+    }
+    if let Some(reason) = misdirected_reason(canonical) {
+        return Ok(Some(format!("{reason} ({rel})")));
     }
     let work = repository::inspect_recoverable_work(root, canonical)?;
     if !work.dirty_worktrees.is_empty() {
@@ -7894,6 +7917,178 @@ mod tests {
             assert_eq!(std::fs::read_to_string(path.join("fixture")).unwrap(), "local edit");
         }
         assert!(tree_record.is_file() && clone_record.is_file());
+    }
+
+    /// A copy of `checkout`'s tracked files outside the seat volume, for a
+    /// `core.worktree` that makes Git report on it instead (#17693).
+    fn clean_copy(volume: &Volume, checkout: &Path) -> String {
+        let name = format!("copy-{}", checkout.file_name().unwrap().to_string_lossy());
+        let copy = volume._temp.path().join(name);
+        let prefix = format!("--prefix={}/", copy.display());
+        raw_git(checkout, &["checkout-index", "--all", &prefix]);
+        assert!(copy.join("fixture").is_file());
+        copy.to_string_lossy().into_owned()
+    }
+
+    fn evict_by_hand(clone: &Path) {
+        let entries = repository::working_tree_entries(clone).unwrap();
+        repository::evict_working_tree(clone, &entries).unwrap();
+    }
+
+    /// #17693: with `core.worktree` at a clean copy, `git status` in the
+    /// clone answers for the copy, and the pass deleted the clone's edits.
+    #[test]
+    fn idle_clones_git_resolves_elsewhere_keep_their_edits_in_both_windows() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (materialized, tree_record, _) = volume.additional_clone("materialized");
+        let (evicted, clone_record, _) = volume.additional_clone("evicted");
+        evict_by_hand(&evicted);
+        for (clone, record) in [(&materialized, &tree_record), (&evicted, &clone_record)] {
+            let copy = clean_copy(&volume, clone);
+            std::fs::write(clone.join("fixture"), "local edit").unwrap();
+            assert_eq!(repository::worktree_status(clone).unwrap(), [" M fixture"]);
+            raw_git(clone, &["config", "core.worktree", &copy]);
+            assert!(repository::worktree_status(clone).unwrap().is_empty());
+            set_mtime(record, now - Duration::days(60));
+        }
+
+        for pass in 1..=2 {
+            let outcome =
+                seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                    .unwrap();
+
+            assert_eq!((outcome.trees_scanned, outcome.clones_scanned), (1, 1), "pass {pass}");
+            assert_eq!((outcome.trees_removed, outcome.clones_removed), (0, 0), "pass {pass}");
+            assert_eq!(
+                outcome.trees_preserved,
+                [format!("{RESOLVES_ELSEWHERE} (work/materialized)")]
+            );
+            assert_eq!(outcome.clones_preserved, [format!("{RESOLVES_ELSEWHERE} (work/evicted)")]);
+            assert!(outcome.clone_inspection_error.is_none(), "{outcome:?}");
+            for clone in [&materialized, &evicted] {
+                assert_eq!(std::fs::read(clone.join("fixture")).unwrap(), b"local edit");
+                assert!(clone.join(".git").is_dir());
+            }
+            assert!(materialized.join("src/lib.rs").is_file());
+            assert!(tree_record.is_file() && clone_record.is_file());
+        }
+    }
+
+    /// #17693: `git worktree remove` checks the real directory, so these
+    /// edits were never lost, but the pass reported a failed removal.
+    #[test]
+    fn a_merged_worktree_git_resolves_elsewhere_is_preserved_not_a_failed_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let checkout = volume.worktree("redirected", true);
+        let clean = volume.worktree("clean", true);
+        let copy = clean_copy(&volume, &checkout);
+        std::fs::write(checkout.join("fixture"), "local edit").unwrap();
+        raw_git(&checkout, &["config", "extensions.worktreeConfig", "true"]);
+        raw_git(&checkout, &["config", "--worktree", "core.worktree", &copy]);
+        assert!(repository::worktree_status(&checkout).unwrap().is_empty());
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 0),
+            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+            &no_pr,
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert!(!clean.exists());
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.preserved, [RESOLVES_ELSEWHERE]);
+        assert_eq!(outcome.checkouts.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.checkouts[0].path, relative(&volume.root, &checkout));
+        assert_eq!(outcome.checkouts[0].disposition, PRESERVED);
+        assert_eq!(std::fs::read(checkout.join("fixture")).unwrap(), b"local edit");
+    }
+
+    /// A clone whose own directory Git cannot name stays, with a reason, and
+    /// does not keep the pass from the clones after it (#17693).
+    #[test]
+    fn idle_clones_git_cannot_resolve_are_kept_and_later_clones_still_evaluated() {
+        let _fork = super::super::tests::fork_guard();
+        for whole in [false, true] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let bare = volume.additional_clone("a-bare");
+            let missing = volume.additional_clone("b-missing");
+            let plain = volume.additional_clone("c-plain");
+            for (clone, record, _) in [&bare, &missing, &plain] {
+                if whole {
+                    evict_by_hand(clone);
+                }
+                set_mtime(record, now - Duration::days(60));
+            }
+            raw_git(&bare.0, &["config", "core.bare", "true"]);
+            // Git prints this path and exits 0, though nothing is there.
+            let nowhere = volume._temp.path().join("nowhere");
+            raw_git(&missing.0, &["config", "core.worktree", nowhere.to_str().unwrap()]);
+            assert_eq!(
+                raw_git(&missing.0, &["rev-parse", "--show-toplevel"]),
+                nowhere.to_str().unwrap()
+            );
+
+            let outcome =
+                seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                    .unwrap();
+
+            let (removed, preserved) = if whole {
+                (outcome.clones_removed, &outcome.clones_preserved)
+            } else {
+                (outcome.trees_removed, &outcome.trees_preserved)
+            };
+            assert_eq!(removed, 1, "{outcome:?}");
+            assert_eq!(
+                *preserved,
+                [
+                    format!("{UNRESOLVED} (work/a-bare)"),
+                    format!("{RESOLVES_ELSEWHERE} (work/b-missing)"),
+                ]
+            );
+            assert!(outcome.clone_inspection_error.is_none(), "{outcome:?}");
+            for (clone, record, _) in [&bare, &missing] {
+                assert_eq!(clone.join("fixture").is_file(), !whole);
+                assert!(clone.join(".git").is_dir() && record.is_file());
+            }
+            assert!(!plain.0.join("fixture").exists());
+            assert_eq!(plain.0.exists(), !whole);
+        }
+    }
+
+    /// The check asks where Git resolves the clone, not whether
+    /// `core.worktree` is set: `..` is relative to `.git` (#17693).
+    #[test]
+    fn a_clean_idle_clone_whose_core_worktree_is_itself_is_evicted_then_removed() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (own, own_record, _) = volume.additional_clone("own-worktree");
+        let (plain, plain_record, _) = volume.additional_clone("plain");
+        raw_git(&own, &["config", "core.worktree", ".."]);
+        for record in [&own_record, &plain_record] {
+            set_mtime(record, now - Duration::days(60));
+        }
+        let pass = || {
+            seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap()
+        };
+
+        let outcome = pass();
+        assert_eq!((outcome.trees_removed, outcome.clones_removed), (2, 0), "{outcome:?}");
+        for clone in [&own, &plain] {
+            assert!(materialized_entries(clone).is_empty() && clone.join(".git").is_dir());
+        }
+        let outcome = pass();
+        assert_eq!((outcome.trees_removed, outcome.clones_removed), (0, 2), "{outcome:?}");
+        assert!(!own.exists() && !plain.exists());
+        assert!(!own_record.exists() && !plain_record.exists());
     }
 
     /// Reaping the last review checkout must not make the clone's only copy

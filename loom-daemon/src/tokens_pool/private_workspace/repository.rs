@@ -392,6 +392,16 @@ pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
     Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
 }
 
+/// Whether Git, run in the canonical path `checkout`, works on that
+/// directory. `core.worktree` can name another one, and `git status` then
+/// answers for that one (#17693). Git exits 0 even when the last component
+/// of the path it prints does not exist, which is not `checkout` either.
+pub(super) fn resolves_to_itself(checkout: &Path) -> Result<bool> {
+    let top = git(checkout, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(top.strip_suffix('\n').unwrap_or(&top));
+    Ok(top.canonicalize().is_ok_and(|top| top == checkout))
+}
+
 /// The Git child shape a relay-routed preparation read uses (#14935): the
 /// same argv and helper contract as [`git`], over the route's environment
 /// (see `git_relay::git_read`). The canonical-origin check and every other
@@ -642,7 +652,7 @@ fn prepare_revision(
     if !unbound {
         verify_alternates(&repo, borrow.as_deref())?;
     }
-    if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
+    if !resolves_to_itself(&repo)? {
         bail!("workspace clone is not its own independent Git root");
     }
     if !origin_matches(&repo, &args.repository)? {
