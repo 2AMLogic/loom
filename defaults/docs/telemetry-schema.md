@@ -1580,8 +1580,8 @@ the parser accepts all three, one test each). The close carries, beside the
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
 | `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
 | `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no `LOOM_STEP_OUTCOME` line (`class=none`, and every Champion step, whose `CHAMPION-STEP` class above is not compared), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on a provider refusal (`provider-exhausted` #13966 or `rate-limited` #16599: the ledger records the refusal whatever the forge shows). Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
-| `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v1`). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
-| `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v1` (the line-only fallback). |
+| `loom.step.outcome.verdict` | The Judge verdict of record (#14898): `approved` or `changes_requested` (a confirmed verdict-labels write, reason set `judge_v1`) or `reviewed` (the line-only fallback, reason set `judge_step_v2`; `judge_step_v1` before #17686). Judge steps only, and only when the projection is a verdict — the raw `class` above is unchanged, so a posted verdict that survived a missing line reads `class=none` with its verdict beside it. Computed at the close from the same step-scoped evidence the `pass.verdict` record projects (the step's journal, peeked not taken, and its own dispatch's log section); local reads only, no forge request under the registry lock. |
+| `loom.step.outcome.reason_set` | Which of the Judge's two reason sets supplied `verdict`: `judge_v1` (a confirmed write) or `judge_step_v2` (the line-only fallback; `judge_step_v1` before #17686). |
 | `loom.step.outcome.head_sha` | The head the verdict was evaluated against: the write's own `--sha`, else the latest head `forge verdict-gate --sha` journaled before that write. A line-only verdict uses the latest evaluation for that PR in the step. Absent when neither named one — never a fresh read of the PR tip, so a head that moved after the evaluation cannot misattribute the reviewed commit. |
 | `loom.runtime` | The registry's runtime for the step (`claude`, `codex`, …), the same fact `SweepInfo.runtime` records; absent for a legacy entry. |
 
@@ -1604,9 +1604,10 @@ All three keys are on the daemon export allowlist and the collector's span
 stamped at the close so a trace-only reader recovers the verdict and the head
 it was evaluated against without joining the record stream. The two reason
 sets are `judge_v1` — a confirmed verdict write: `approved` /
-`changes_requested` — and `judge_step_v1` — the step's own line: `reviewed`
+`changes_requested` — and `judge_step_v2` — the step's own line: `reviewed`
 (a verdict line with no confirmed write), `no_change`, `ci_red`,
-`ci_incomplete`, `declined`, `failed`. **Join:** a verdict-class Judge step's
+`ci_incomplete`, `declined`, `failed`, or, with no line, how the step ended
+(the [Judge step table](#passverdict) lists those reasons). **Join:** a verdict-class Judge step's
 root joins its record by repository and sweep id — the span's `loom.repo` /
 `loom.sweep_id` equal the record's `loom.repo` / `loom.sweep_id` (`pass`
 `step.sweep_id`, the step's sweep id); the verdict word, reason set and head
@@ -1719,7 +1720,10 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
   export nothing from the unterminated block, but a printed trailer cannot be
   told from a real one. Outside those blocks the producer selects
   `{"type":"error",...}` summaries and diagnostic-shaped lines, including
-  `error:`, `fatal:`, a panic, a traceback or a signal death. The step log
+  `error:`, `fatal:`, a panic, a traceback or a signal death. They also
+  include the Claude wrapper's `[<UTC timestamp>] [ERROR] …` lines (never its
+  `[INFO]` or `[WARN]` ones) and the Claude CLI's `API Error: …` and bare
+  `Execution error` lines (#17686). The step log
   combines stdout and stderr, so an unframed assistant reply in one of
   those shapes can also be selected. The producer keeps complete lines in
   the last 16 KiB of raw diagnostics. If the final line alone exceeds that
@@ -3561,7 +3565,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
+| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v2` (`judge_step_v1` before #17686) or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
@@ -3801,7 +3805,7 @@ Builds before #17555 write `applied=false` on every `fixed_pushed` row, so the
 interpretation of `true` applies from the first `loom.pass.version` that
 carries the change.
 
-**Judge step (`judge_step_v1`, `step=judge`, `artifact=pr`, #13274).**
+**Judge step (`judge_step_v2`, `step=judge`, `artifact=pr`, #13274, #17686).**
 One record per Judge step end that wrote no verdict (a written verdict is the `judge_v1` record above). When `post-verdict.sh` refuses an approval at
 the exact-head CI gate (#10486; it posts nothing), it journals the refusal
 through `loom-daemon forge journal-ci-refusal` (best-effort; an older daemon
@@ -3818,7 +3822,12 @@ carries the copy (`loom.step.outcome.verdict`, #14898).
 | `refused` | `ci_red` (exit 6), `ci_incomplete` (exit 5: pending, timeout, head moved, unread), `declined` (`class=refused` with no CI refusal) |
 | `verdict` | `reviewed` |
 | `noop` | `no_change` |
-| `failed` | `failed` (`class=failed`, or no outcome line) |
+| `failed` | `failed`: the session's own `class=failed` line (or a line whose class is none of the four). With no line for this step, how it ended: `no_outcome_line` (exit 0, and its log section was read), `log_unreadable` (exit 0, but its log or its dispatch section could not be read, so whether it wrote a line is unknown), `timeout` (killed at the role timeout), `exit_nonzero`, `cancelled`, `exit_unobserved` (no exit status, as for a step a restarted daemon adopted) |
+
+`judge_step_v1` recorded every one of those no-line ends as `failed / failed`,
+so a query across the version change must read `reason = 'failed'` under
+`judge_step_v1` as "failed, cause not recorded". A journaled verdict write or
+CI refusal outranks a missing line at every end.
 
 Refusal rate: count `step=judge class=refused reason in (ci_red, ci_incomplete)`
 over all `step=judge` records, by `loom.repo`. Time to next approval: join each

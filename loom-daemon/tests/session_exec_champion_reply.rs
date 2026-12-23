@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use loom_daemon::observability::pick_journal::{Journal, JournalEntry};
 use loom_daemon::observability::step_verdict::{
-    self, refusals::RefusalStore, Context, Source, StagedStep,
+    self, refusals::RefusalStore, Context, Source, StagedStep, StepEnd,
 };
 use loom_daemon::step_dispatch::outcome_ledger::{
     classify, effect_of, parse_champion_line, Effect, PostState, StepOutcome,
@@ -448,6 +448,7 @@ fn project_log(
     let staged = StagedStep {
         step: role,
         item: 7,
+        end: StepEnd::Exited(Some(0)),
         log: log.to_owned(),
         sweep_id: sweep_id.into(),
         hold_auth_before: None,
