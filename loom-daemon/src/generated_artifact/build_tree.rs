@@ -29,10 +29,13 @@
 //! output from *counting as* untracked user work; every other gate (sentinel,
 //! processes, editable installs, PR state, grace, tracked changes) still runs.
 //!
-//! Beside them sit the two questions the reaper asks of any directory it is
-//! about to remove by name, cargo's or not: does the worktree's index track a
-//! file under it ([`tracks_files_under`]), and does it hold a Git repository
-//! of its own, which the index cannot see ([`nested_repository`], #17654).
+//! Beside them sit the questions the reaper asks of any directory it is about
+//! to remove by name, cargo's or not: does the worktree's index track a file
+//! under it ([`tracks_files_under`]), and does it hold a Git repository of
+//! its own, which the index cannot see ([`nested_repository`], #17654). For a
+//! discovered root it also asks which repository owns the directory itself
+//! ([`repository_owning`], #17688): a submodule's `target/` is tracked by the
+//! submodule, and the worktree's index answers "nothing" for it.
 
 use std::collections::HashMap;
 use std::fs::{self, DirEntry};
@@ -279,18 +282,160 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Run `git` so that it answers for the directory it was pointed at, not for
+/// the one a surrounding process named.
+///
+/// Every `GIT_*` variable is dropped rather than passed on, whether the
+/// environment holds it or the command sets it (#17688). A daemon started
+/// from a hook or a wrapper holds that process's repository settings, and
+/// each of these makes a directory the worktree tracks list as empty:
+/// `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` point Git at another
+/// repository or index, and `GIT_LITERAL_PATHSPECS` and its relatives turn
+/// the `:(literal,top)` magic of a pathspec into a literal name.
+fn git_output(command: &mut Command) -> io::Result<std::process::Output> {
+    let is_git = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with("GIT_");
+    let set: Vec<_> = command
+        .get_envs()
+        .filter(|(name, _)| is_git(name))
+        .map(|(name, _)| name.to_os_string())
+        .collect();
+    let inherited: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| is_git(name.as_os_str()))
+        .map(|(name, _)| name)
+        .collect();
+    for name in set.into_iter().chain(inherited) {
+        command.env_remove(name);
+    }
+    command.output()
+}
+
+/// Git's first line of complaint, for a reason an operator can act on.
+fn first_line(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes)
+        .unwrap_or_default()
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map_or("", |line| line.trim())
+}
+
 /// `Some(true)` when git tracks any file under `rel`, `Some(false)` when it
 /// tracks none, `None` when git cannot answer (callers keep the directory).
+///
+/// This is the worktree's index answering. It speaks for `rel` only once
+/// [`repository_owning`] says the worktree's own repository owns it.
 #[must_use]
 pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(worktree)
         .args(["ls-files", "-z", "--"])
-        .arg(format!(":(literal,top){rel}"))
-        .output()
-        .ok()?;
+        .arg(format!(":(literal,top){rel}"));
+    let out = git_output(&mut command).ok()?;
     out.status.success().then_some(!out.stdout.is_empty())
+}
+
+/// Which repository's index speaks for the files under the directory `rel`
+/// of `worktree` (#17688).
+///
+/// The worktree's index says nothing about a directory another repository
+/// owns, a submodule checkout or an ordinary clone alike, so
+/// [`tracks_files_under`] answers "tracks none" for files that repository
+/// tracks and edits. Git is therefore asked first which repository owns
+/// `rel`'s parent directory, and it answers for the worktree alone only
+/// when the directory sits inside the worktree's own checkout:
+///
+/// - `Ok(None)`: the worktree's own repository, and no submodule without a
+///   checkout on the way to `rel`.
+/// - `Ok(Some(top))`: the repository whose top level is `top` owns it, named
+///   relative to the worktree when it lies inside it.
+/// - `Err(why)`: no answer, so no index is known to speak for its files.
+///
+/// A submodule whose checkout is gone (`vendor/.git` deleted) resolves to
+/// the worktree again, exactly as an ordinary directory does. What is left
+/// of it is the worktree's index entry for `vendor`, mode `160000`, so that
+/// is looked for once Git names the worktree itself. Nothing is done with
+/// the submodule's own repository: whether it tracks or reports anything
+/// under the directory is not asked, and the directory is kept.
+///
+/// # Errors
+///
+/// Git cannot run or cannot answer: a `.git` file that points nowhere, a
+/// damaged index, or a submodule on the way to `rel` with no checkout here.
+pub fn repository_owning(worktree: &Path, rel: &str) -> Result<Option<String>, String> {
+    let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let named = if parent.is_empty() {
+        "the worktree"
+    } else {
+        parent
+    };
+    let mut command = Command::new("git");
+    command.arg("-C").arg(worktree.join(parent)).args([
+        "rev-parse",
+        "--show-toplevel",
+        "--show-prefix",
+    ]);
+    let out = git_output(&mut command).map_err(|e| format!("git cannot run in {named}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git cannot say which repository owns {named}: {}",
+            first_line(&out.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let top = lines.next().unwrap_or("");
+    let prefix = lines.next().unwrap_or("");
+    // `--show-prefix` is the parent's own path from the worktree's top level
+    // (`a/b/` for `a/b`, empty at the top) only when the worktree owns it.
+    if prefix.trim_end_matches('/') != parent {
+        let top = Path::new(top)
+            .strip_prefix(worktree)
+            .map_or_else(|_| top.to_string(), |top| top.to_string_lossy().into_owned());
+        return Ok(Some(top));
+    }
+
+    // The directories on the way down to `rel`, nearest first.
+    let mut on_the_way = Vec::new();
+    let mut dir = parent;
+    while !dir.is_empty() {
+        on_the_way.push(dir);
+        dir = dir.rsplit_once('/').map_or("", |(up, _)| up);
+    }
+    if on_the_way.is_empty() {
+        return Ok(None);
+    }
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(worktree)
+        .args(["ls-files", "--stage", "-z", "--"]);
+    for dir in &on_the_way {
+        command.arg(format!(":(literal,top){dir}"));
+    }
+    let out =
+        git_output(&mut command).map_err(|e| format!("git cannot run in the worktree: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git cannot say whether a submodule lies on the way to {rel}: {}",
+            first_line(&out.stderr)
+        ));
+    }
+    // `<mode> <object> <stage>\t<path>`
+    for record in out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let record = String::from_utf8_lossy(record);
+        if record.starts_with("160000 ") {
+            let path = record.split_once('\t').map_or(rel, |(_, path)| path);
+            return Err(format!(
+                "{path} is a submodule in the worktree's index (mode 160000) but has no checkout here"
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// What `name` resolves to inside `dir`, without following it when it is a
