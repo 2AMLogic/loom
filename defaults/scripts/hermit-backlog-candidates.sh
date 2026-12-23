@@ -9,6 +9,7 @@
 # oldest-updated_at first.
 #
 # requires-daemon: config optional   falls back to lib/config-resolver.sh / defaults when loom-daemon is absent or predates `config get`
+# requires-daemon: forge optional   a digest marker is ignored if its author cannot be verified by `forge trusted-comments`
 #
 # Usage:
 #   hermit-backlog-candidates.sh [--issues-file <path>] [--prs-file <path>] [--repo <owner/repo>]
@@ -96,16 +97,11 @@ else
     REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 fi
 
-# Locate loom-daemon only if at least one config value is not overridden by env.
 DAEMON_BIN=""
-if [[ -z "${HERMIT_BACKLOG_PRUNE_THRESHOLD:-}" \
-    || -z "${HERMIT_BACKLOG_PRUNE_MAX_PER_PASS:-}" \
-    || -z "${HERMIT_BACKLOG_PRUNE_MODE:-}" ]]; then
-    if declare -F loom_locate_daemon_bin >/dev/null 2>&1; then
-        DAEMON_BIN="$(LOOM_LOCATE_DAEMON_BIN_QUIET=1 loom_locate_daemon_bin "$REPO_ROOT" 2>/dev/null || true)"
-    elif command -v loom-daemon >/dev/null 2>&1; then
-        DAEMON_BIN="$(command -v loom-daemon)"
-    fi
+if declare -F loom_locate_daemon_bin >/dev/null 2>&1; then
+    DAEMON_BIN="$(LOOM_LOCATE_DAEMON_BIN_QUIET=1 loom_locate_daemon_bin "$REPO_ROOT" 2>/dev/null || true)"
+elif command -v loom-daemon >/dev/null 2>&1; then
+    DAEMON_BIN="$(command -v loom-daemon)"
 fi
 
 # resolve_config_key <dotted.key> <default> <env_override>
@@ -273,11 +269,32 @@ if ! jq -s 'map(if type == "array" then . else [.] end) | add // [] | [.[] | sel
     exit 2
 fi
 
+# File-only callers may have neither --repo nor an origin. Bare references
+# still resolve in that case.
+if [[ -z "$RESOLVED_NWO" ]]; then
+    RESOLVED_NWO="$(get_repo_nwo 2>/dev/null || true)"
+fi
+
+# Authenticate only rows with Champion's leading marker. Keep the REST author
+# metadata intact for the daemon's repository-specific trust policy.
+MARKED_ISSUES="$WORK_DIR/marked-issues.json"
+jq -c 'map(select(.body | strings | startswith("<!-- champion:merge-risk-hold-digest -->"))) | select(length > 0)' \
+    "$FLAT_ISSUES" >"$MARKED_ISSUES"
+TRUSTED_DIGEST_NUMS='[]'
+if [[ -s "$MARKED_ISSUES" ]]; then
+    if [[ -z "$DAEMON_BIN" ]] || ! TRUSTED_DIGEST_NUMS="$("$DAEMON_BIN" forge trusted-comments <"$MARKED_ISSUES" | jq -ce 'map(.number)')"; then
+        echo "hermit-backlog-candidates: could not verify digest authors; ignoring digest markers" >&2
+        TRUSTED_DIGEST_NUMS='[]'
+    fi
+fi
+
 # Filter protected issues, open-PR-linked issues, and dependencies cited by
 # protected open issues; emit sorted candidate list.
 jq -n \
     --slurpfile issues "$FLAT_ISSUES" \
     --slurpfile prs "$FLAT_PRS" \
+    --arg repo "$RESOLVED_NWO" \
+    --argjson trusted_digests "$TRUSTED_DIGEST_NUMS" \
     --argjson threshold "$THRESHOLD" \
     --argjson max_per_pass "$MAX_PER_PASS" \
     --arg mode "$MODE" \
@@ -306,10 +323,17 @@ jq -n \
         ];
 
     def extract_keyword_nums($kw):
-        (tostring)
-        | [ scan("\\b(?:" + $kw + ")[*_`]*[ \\t]*:?[*_`]*[ \\t]*#[0-9]+\\b(?:(?:[ \\t]*,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+)#[0-9]+\\b)*"; "i")
-            | scan("#([0-9]+)\\b")
-            | .[0] | tonumber
+        "(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)?#[0-9]+\\b" as $ref
+        | "(?:[ \\t]*,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+)" as $separator
+        | ("(?:" + $kw + ")[*_`]*[ \\t]*:?[*_`]*[ \\t]*") as $keyword
+        | ($ref + "(?:" + $separator + $ref + ")*") as $list
+        # Consume standalone refs whole (e.g. other/fixes#33). Only a list
+        # introduced by a keyword produces a capture.
+        | [ tostring
+            | scan("\\b(?:" + $ref + "|" + $keyword + "(" + $list + "))"; "i")
+            | .[0] | strings | scan($ref) | split("#")
+            | select(.[0] == "" or (.[0] | ascii_downcase) == ($repo | ascii_downcase))
+            | .[1] | tonumber
           ];
 
     def pr_linked_issue_nums:
@@ -340,7 +364,7 @@ jq -n \
             or (issue_label_names | any($prot_label_set[.] // false))
           )
       ] as $directly_protected
-    | ([ $directly_protected[] | .number ] | num_set) as $direct_set
+    | (([ $directly_protected[] | .number ] + $trusted_digests) | num_set) as $direct_set
     | ([ $directly_protected[] | dep_issue_nums[] ] | num_set) as $dep_set
     | [ $all_issues[]
         | select(

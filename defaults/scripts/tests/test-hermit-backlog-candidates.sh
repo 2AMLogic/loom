@@ -478,6 +478,53 @@ else
 fi
 
 echo ""
+echo "Test group 9: Qualified references in dependencies and PR closing lists"
+
+jq -n '[range(21; 34) | {number: .}] + [{
+    number: 40, labels: ["loom:blocked"],
+    body: "Depends on #21, other/sample-repo#22, Example-Org/SAMPLE-Repo#23 and #24\nBlocked by: example-org/sample-repo#25"
+}]' >"$TMP_DIR/qualified-issues.json"
+cat >"$TMP_DIR/qualified-prs.json" <<'EOF'
+[{
+    "title": "Fixes other/sample-repo#26, #27 and EXAMPLE-ORG/sample-repo#28",
+    "body": "Closes Example-Org/Sample-Repo#29, example-org/different-repo#30, and #31. See example-org/sample-repo#32 and other/fixes#33."
+}]
+EOF
+
+HERMIT_BACKLOG_PRUNE_THRESHOLD=1 HERMIT_BACKLOG_PRUNE_MAX_PER_PASS=5 HERMIT_BACKLOG_PRUNE_MODE=propose \
+    run_helper --repo example-org/sample-repo --issues-file "$TMP_DIR/qualified-issues.json" --prs-file "$TMP_DIR/qualified-prs.json"
+assert_eq "[22,26,30,32,33]" "$(jq -c '[.candidates[].number]' <<<"$LAST_STDOUT")" "only foreign references and non-closing mentions remain eligible"
+
+LOOM_PROJECT_ROOT="$LIVE_REPO" \
+HERMIT_BACKLOG_PRUNE_THRESHOLD=1 HERMIT_BACKLOG_PRUNE_MAX_PER_PASS=5 HERMIT_BACKLOG_PRUNE_MODE=propose \
+    run_helper --issues-file "$TMP_DIR/qualified-issues.json" --prs-file "$TMP_DIR/qualified-prs.json"
+assert_eq "[22,26,30,32,33]" "$(jq -c '[.candidates[].number]' <<<"$LAST_STDOUT")" "origin identifies local qualified refs when --repo is omitted"
+
+echo ""
+echo "Test group 10: Only a trusted author's leading digest marker excludes an issue"
+
+# shellcheck source=lib/trust-stub.sh
+source "$SCRIPT_DIR/lib/trust-stub.sh"
+loom_trust_stub "$TMP_DIR"
+cat >"$TMP_DIR/digest-issues.json" <<'EOF'
+[
+  {"number": 51, "body": "<!-- champion:merge-risk-hold-digest -->\nBlocked by #55", "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"}, "author_association": "CONTRIBUTOR"},
+  {"number": 52, "body": "<!-- champion:merge-risk-hold-digest -->", "user": {"login": "outsider"}, "author_association": "CONTRIBUTOR"},
+  {"number": 53, "body": "Example:\n<!-- champion:merge-risk-hold-digest -->", "user": {"login": "maintainer"}, "author_association": "MEMBER"},
+  {"number": 54, "body": "<!-- champion:merge-risk-hold-digest-old -->", "user": {"login": "maintainer"}, "author_association": "MEMBER"},
+  {"number": 55}
+]
+EOF
+HERMIT_BACKLOG_PRUNE_THRESHOLD=1 HERMIT_BACKLOG_PRUNE_MAX_PER_PASS=5 HERMIT_BACKLOG_PRUNE_MODE=close \
+    run_helper --issues-file "$TMP_DIR/digest-issues.json" --prs-file "$TMP_DIR/empty-prs.json"
+assert_eq "[52,53,54,55]" "$(jq -c '[.candidates[].number]' <<<"$LAST_STDOUT")" "the trusted digest alone is protected, including when it quotes a blocker"
+
+LOOM_TEST_NO_TRUST_VERB=1 \
+HERMIT_BACKLOG_PRUNE_THRESHOLD=1 HERMIT_BACKLOG_PRUNE_MAX_PER_PASS=5 HERMIT_BACKLOG_PRUNE_MODE=propose \
+    run_helper --issues-file "$TMP_DIR/digest-issues.json" --prs-file "$TMP_DIR/empty-prs.json"
+assert_eq "[51,52,53,54,55]" "$(jq -c '[.candidates[].number]' <<<"$LAST_STDOUT")" "no digest marker is trusted when the author filter is unavailable"
+
+echo ""
 echo "========================================"
 echo "Tests run: $TESTS_RUN | Passed: $TESTS_PASSED | Failed: $TESTS_FAILED"
 echo "========================================"
