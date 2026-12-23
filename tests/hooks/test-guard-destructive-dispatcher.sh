@@ -427,6 +427,53 @@ rm -rf "$REPO"
 check "$((1 << N_MARKERS)) subsets: complete set exec'd, every other subset falls back, never none or MULTI" "0" "$matrix_fail"
 [[ -z "$first_failure" ]] || echo "    first failure: $first_failure"
 
+# guards.genericGuard: "vendored" keeps a repository on the engine Loom ships,
+# whatever Repo Skills install it carries (#17633). The canonical guard is
+# reached through a symlink, as a committed linked-mode `.claude/skills/repo` is.
+make_linked_repo() { # -> repo whose .claude/skills/repo is a link to a full-marker stub
+  local repo payload
+  repo="$(make_repo)"
+  payload="$(mktemp -d)"
+  mv "$repo/.claude/skills/repo" "$payload/repo"
+  ln -s "$payload/repo" "$repo/.claude/skills/repo"
+  write_canonical "$repo"
+  printf '%s' "$repo"
+}
+pin() { # <repo> <file> <json>
+  mkdir -p "$(dirname "$1/$2")"
+  printf '%s\n' "$3" > "$1/$2"
+}
+echo "Case 14: guards.genericGuard vendored + compatible linked canonical guard → vendored generic runs (#17633)"
+REPO="$(make_linked_repo)"
+check "no key: the linked canonical guard is the one engine" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+pin "$REPO" .loom/config.json '{"guards":{"forceScope":"protected","genericGuard":"auto"}}'
+check "any other value: still the canonical guard" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+pin "$REPO" .loom/config.json '{"note":"genericGuard vendored","guards":{"forceScope":"protected"}}'
+check "the words outside the key/value pair: still the canonical guard" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+pin "$REPO" .loom/config.json '{
+  "guards": {
+    "forceScope": "protected",
+    "genericGuard" : "vendored"
+  }
+}'
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "pinned in .loom/config.json: exactly one engine, the vendored guard" "vendored" "$(engine_of_out "$OUT")"
+check "pinned: benign command allowed with no canonical output" "" "$(run_dispatcher "$REPO" "ls -la")"
+pin "$REPO" .loom-project/project.json '{"guards":{"genericGuard":"auto"}}'
+check ".loom-project/project.json names the key first and decides" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+pin "$REPO" .loom-project/project.json '{"guards":{"genericGuard":"vendored"}}'
+check "pinned in .loom-project/project.json: the vendored guard" "vendored" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+echo "Case 14b: pinned, but no vendored engine → the compatible canonical guard still decides (#17633)"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check "pinned, no vendored engine: canonical, never none" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+rm -rf "$(dirname "$(readlink "$REPO/.claude/skills/repo")")" "$REPO"
+
 # One definition means no private copy survives. A marker literal may appear in
 # a consumer only in a comment — never in code, where it would be a probe the
 # other sites do not share. (The live sites are proven equal by the matrices

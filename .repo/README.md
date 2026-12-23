@@ -10,8 +10,15 @@ repository rather than to the shared payload.
 |---|---|---|
 | `install-metadata.json` | yes | Linked-mode record: link root, channel, layout version, minimum version |
 | `release-policy.md` | yes | Release policy read by `/repo:release` |
-| `config.json` | no | Per-checkout guard configuration, if any |
+| `config.json` | no | Per-checkout configuration for the Repo Skills guard, if any; not read by the guard this repository runs (below) |
 | `logs/` | no | Per-checkout hook logs |
+
+## Which command guard runs here
+
+Not the one in the linked payload. `.loom/config.json` sets
+`guards.genericGuard: "vendored"`, so Loom's dispatcher keeps running
+`.loom/hooks/guard-destructive-generic.sh`, configured by `.loom/config.json`.
+See "Which generic guard is authoritative" in `defaults/docs/guard-hooks.md`.
 
 ## What a machine needs
 
@@ -75,9 +82,12 @@ symlink is skipped, because that checkout is already linked.
 Then pull, and bring back what you still want from the backup:
 
 - `config.json` -> `.repo/config.json` and `logs/` -> `.repo/logs/`. If either
-  already exists in `.repo/`, merge by hand; do not overwrite.
+  already exists in `.repo/`, merge by hand; do not overwrite. A guard setting
+  you still want in this repository belongs under `guards` in
+  `.loom/config.json` instead.
 - Edited commands or skills, and the pins that protected them, have no place in
-  a linked install: the links point at a shared, read-only payload. Keep the
+  a linked install: the links point at a payload shared by every linked
+  repository on the machine, so do not edit files through them. Keep the
   backup and carry the change upstream to 2AMLogic/repo, or keep your version
   under a different command name.
 

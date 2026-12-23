@@ -71,6 +71,34 @@ CANONICAL_GUARD="$CANONICAL_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
 # Vendored copy of the canonical guard, shipped by Loom for standalone repos.
 VENDORED_GUARD="$SCRIPT_DIR/guard-destructive-generic.sh"
 
+# guards.genericGuard: "vendored" (#17633) keeps a repository on the engine
+# Loom ships even when a compatible Repo Skills guard is installed. Loom's own
+# checkout sets it: that tree develops and dogfoods
+# guard-destructive-generic.sh, the only engine that records the guard.verdict
+# and guard.shadow spans the Rust-guard soak reads (#17242), so installing Repo
+# Skills there (a copy, or the committed linked-mode symlink) must not change
+# which Bash guard runs. Read from the guard root's .loom-project/project.json,
+# else .loom/config.json; the first file that names the key decides. Any other
+# value, or no key, leaves the selection below as it was. Builtins only, and
+# only when both engines are readable: a repo without Repo Skills reads
+# nothing, and a pinned repo that lost its vendored engine still gets the
+# canonical one.
+_generic_guard_pinned_vendored() {
+    local cfg text re='"genericGuard"[[:space:]]*:[[:space:]]*"vendored"'
+    for cfg in "$CANONICAL_ROOT/.loom-project/project.json" "$CANONICAL_ROOT/.loom/config.json"; do
+        [[ -f "$cfg" && -r "$cfg" ]] || continue
+        text=""
+        { IFS= read -r -d '' text < "$cfg"; } 2>/dev/null || true
+        [[ "$text" == *'"genericGuard"'* ]] || continue
+        [[ "$text" =~ $re ]]
+        return
+    done
+    return 1
+}
+if [[ -r "$CANONICAL_GUARD" && -r "$VENDORED_GUARD" ]] && _generic_guard_pinned_vendored; then
+    exec bash "$VENDORED_GUARD"
+fi
+
 # The readability check in the predicate keeps standalone Loom repos on the
 # no-grep path (#3687).
 if _canonical_guard_compatible "$CANONICAL_GUARD"; then
