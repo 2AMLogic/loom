@@ -146,6 +146,10 @@ pub struct IssueFacts {
     /// Issues whose red-main-fix marker counts: promoted, or filed by a
     /// trusted author.
     pub red_fix: HashSet<u32>,
+    /// Champion's merge-risk hold digest, when a trusted author wrote it
+    /// ([`crate::stale_blocked::digest::trusted_digests`], #17660): never
+    /// drawn, whatever its labels.
+    pub digests: HashSet<u32>,
 }
 
 /// One workspace's draw inputs, and what else the tick reads from it.
@@ -415,6 +419,7 @@ pub fn build_inputs(
                 markers: IssueMarkers::default(),
                 red_fix: facts.red_fix.contains(&r.number),
                 tracker: has_tracker_marker(r.body.as_deref()),
+                digest: facts.digests.contains(&r.number),
             }
         })
         .collect();
@@ -1578,6 +1583,7 @@ pub fn list(
             })
             .map(|r| r.number)
             .collect(),
+        digests: crate::stale_blocked::digest::trusted_digests(&rows, &policy),
     };
     let fixes = rows
         .iter()
