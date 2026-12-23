@@ -58,6 +58,10 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "writer; reader via fetch_comment_bodies",
     ),
     (
+        "claim_reconciliation/review_conflict_notice.rs",
+        "reader via landing::fetch_thread_as, which filters with TrustPolicy::trusted_listing (#17667)",
+    ),
+    (
         "claim_reconciliation/orphan_stack.rs",
         "retire_route preserves base conflicts from GhStackForge::trusted_comments, which uses sequence::fetch_trusted_bodies_as",
     ),
@@ -411,4 +415,20 @@ fn the_base_conflict_reader_uses_the_filtered_fetch() {
     let code = production(&text).join("\n");
     assert!(code.contains("forge::fetch_comment_bodies(gh_bin, root, pr.number)"));
     assert!(!code.lines().any(is_fetch), "a second, unfiltered comment fetch appeared");
+
+    // #17667: its "is there a notice already?" read keeps the comment ids, so
+    // it goes through the landing module's fetch, filtered the same way.
+    let read = |file: &str| {
+        let text = std::fs::read_to_string(src().join("claim_reconciliation").join(file)).unwrap();
+        production(&text)
+    };
+    let notice = read("review_conflict_notice.rs").join("\n");
+    assert!(notice.contains("fetch_thread_as(\"review_conflict.notices\""));
+    assert!(!notice.lines().any(is_fetch), "an unfiltered comment fetch appeared");
+    let landing = functions(&read("merge_sequence_landing.rs"));
+    let (_, fetch) = landing
+        .iter()
+        .find(|(n, _)| n == "fetch_thread_as")
+        .unwrap();
+    assert!(fetch.contains(".trusted_listing("), "{fetch}");
 }

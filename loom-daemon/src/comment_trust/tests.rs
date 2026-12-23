@@ -208,6 +208,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
             "claim_reconciliation/review_conflict.rs",
             "reader via forge::fetch_comment_bodies",
         ),
+        (
+            "claim_reconciliation/review_conflict_notice.rs",
+            "reader via landing::fetch_thread_as, trusted comments only (#17667)",
+        ),
         // Writes the marker; scans only already-filtered bodies.
         ("claim_reconciliation/verdict_stale_comment.rs", "writer + filtered bodies"),
         ("claim_reconciliation/verdict_invalidation.rs", "writer"),
@@ -227,6 +231,7 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // Tests and fixtures.
         ("claim_reconciliation/tests.rs", "test"),
         ("claim_reconciliation/review_conflict_tests.rs", "test"),
+        ("claim_reconciliation/review_conflict_notice_tests.rs", "test"),
         ("claim_reconciliation/verdict_dedup_tests.rs", "test"),
         // #10178: fixture only; the pass reads through `forge::fetch_comment_bodies`.
         ("claim_reconciliation/ci_gate_recovery_tests.rs", "test fixture"),

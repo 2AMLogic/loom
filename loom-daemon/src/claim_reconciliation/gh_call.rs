@@ -116,6 +116,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "merged_obs.comments_trusted"
         | "merged_stack.comments"
         | "review_conflict.orphan_signal"
+        | "review_conflict.notices"
         | "aged_hold.trusted_bodies" => ops::COMMENT_LIST,
         "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" | "aged_hold.pull" => {
             ops::PR_VIEW_STATE
@@ -195,9 +196,11 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "orphan_stack.comment"
         | "merged_stack.comment"
         | "claim.curating_recuration_comment" => ops::COMMENT_CREATE,
-        "roster.delete" | "roster.patch" | "sequence.comment_patch" | "sequence.comment_delete" => {
-            ops::COMMENT_EDIT_DELETE
-        }
+        "roster.delete"
+        | "roster.patch"
+        | "sequence.comment_patch"
+        | "sequence.comment_delete"
+        | "review_conflict.notice_delete" => ops::COMMENT_EDIT_DELETE,
         "merged_obs.issue_close" | "post_merge.issue_close" => ops::ISSUE_CLOSE_WITH_REASON,
         _ => return None,
     })

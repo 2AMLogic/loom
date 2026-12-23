@@ -95,7 +95,7 @@ exit 0
 "#,
         log = log.display(),
         pulls = pulls_arm(&rows),
-        merge = mergeable_arm("false"),
+        merge = mergeable_arm("false", &rows),
     );
     let inner = dir.path().join("fake-gh.sh");
     write_executable(&inner, &script);

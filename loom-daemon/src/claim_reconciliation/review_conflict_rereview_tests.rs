@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::claim_reconciliation::open_pr_listing::test_support::{
-    listing, mergeable_arm, pulls_arm_cmd, row,
+    listing, mergeable_arm, pulls_arm, pulls_arm_cmd, row, Row,
 };
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
@@ -125,7 +125,9 @@ fn an_orphan_stack_flag_counts_only_at_the_head_it_names() {
 /// `pr edit`, then with `after` (the relabel took). Every other `api` call is
 /// the comments walk: it prints `comments`, or exits 1 when `comments` is
 /// `None`.
-fn fake_gh(dir: &Path, before: &str, after: &str, comments: Option<&str>) -> (PathBuf, PathBuf) {
+fn fake_gh(dir: &Path, before: &Row, after: &Row, comments: Option<&str>) -> (PathBuf, PathBuf) {
+    let single = mergeable_arm("true", std::slice::from_ref(before));
+    let [before, after] = [before, after].map(|r| listing(std::slice::from_ref(r)));
     let log = dir.join("gh.log");
     let switched = dir.join("relabeled");
     std::fs::write(&log, "").unwrap();
@@ -148,7 +150,7 @@ exit 0
             "if [ -e '{}' ]; then echo '{after}'; else echo '{before}'; fi",
             switched.display()
         )),
-        mergeable_arm("true"),
+        single,
         comments_arm,
     );
     let bin = dir.join("fake-gh-rereview.sh");
@@ -177,12 +179,9 @@ fn scene(comments: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf, PathBu
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
-    let before = listing(&[
-        row(PR, &[REVIEW_REQUESTED, MERGE_CONFLICT, "loom:sequenced"])
-            .updated("2026-12-05T07:01:31Z"),
-    ]);
-    let after =
-        listing(&[row(PR, &[REVIEW_REQUESTED, "loom:sequenced"]).updated("2026-12-05T07:10:00Z")]);
+    let before = row(PR, &[REVIEW_REQUESTED, MERGE_CONFLICT, "loom:sequenced"])
+        .updated("2026-12-05T07:01:31Z");
+    let after = row(PR, &[REVIEW_REQUESTED, "loom:sequenced"]).updated("2026-12-05T07:10:00Z");
     let (gh, log) = fake_gh(dir.path(), &before, &after, comments);
     (dir, root, gh, log)
 }
@@ -253,7 +252,7 @@ fn an_unknown_or_conflicting_head_never_loses_the_label() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
-    let rows = listing(&[row(PR, &[REVIEW_REQUESTED, MERGE_CONFLICT])]);
+    let rows = [row(PR, &[REVIEW_REQUESTED, MERGE_CONFLICT])];
 
     for (state, flagged) in [("null", false), ("false", true)] {
         let log = dir.path().join(format!("gh-{state}.log"));
@@ -263,11 +262,12 @@ fn an_unknown_or_conflicting_head_never_loses_the_label() {
 printf '%s\n' "$*" >> '{}'
 {}
 {}
+if [ "$1" = "api" ]; then echo '[]'; fi
 exit 0
 "#,
             log.display(),
-            pulls_arm_cmd(&format!("echo '{rows}'")),
-            mergeable_arm(state),
+            pulls_arm(&rows),
+            mergeable_arm(state, &rows),
         );
         let gh = dir.path().join(format!("fake-gh-{state}.sh"));
         std::fs::write(&gh, script).unwrap();

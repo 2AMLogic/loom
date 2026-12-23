@@ -131,16 +131,19 @@ pub(crate) fn pulls_arm(rows: &[Row]) -> String {
     pulls_arm_cmd(&format!("echo '{}'", listing(rows)))
 }
 
-/// A POSIX-`sh` arm answering every single-PR `GET pulls/<n>` (not its
-/// `/files`, `/comments`, … sub-resources) with `200` and
-/// `{"mergeable": <mergeable>}` (`true` / `false` / `null`) at the head
-/// [`row`] gives PR `n` (`n` in 40-digit hex).
-pub(crate) fn mergeable_arm(mergeable: &str) -> String {
-    format!(
-        "case \"$*\" in *'/pulls/'*'/'[a-z]*) ;; api*'/pulls/'[0-9]*)\n  \
-         a=\"$*\"; n=\"${{a##*/pulls/}}\"; n=\"${{n%% *}}\"\n  \
-         printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'\n  \
-         printf '{{\"mergeable\":{mergeable},\"head\":{{\"sha\":\"%040x\"}}}}\\n' \"$n\"\n  \
-         exit 0 ;;\nesac\n"
-    )
+/// POSIX-`sh` arms answering each of `rows`' single-PR `GET pulls/<n>` (not
+/// its `/files`, `/comments`, … sub-resources) with `200` and the whole row
+/// plus `mergeable` (`true` / `false` / `null`).
+pub(crate) fn mergeable_arm(mergeable: &str, rows: &[Row]) -> String {
+    rows.iter()
+        .map(|r| {
+            let mut pull = r.json();
+            pull["mergeable"] = serde_json::from_str(mergeable).unwrap();
+            format!(
+                "case \"$*\" in api*'/pulls/{n}'|api*'/pulls/{n} '*)\n  \
+                 printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'\n  echo '{pull}'\n  exit 0 ;;\nesac\n",
+                n = r.number
+            )
+        })
+        .collect()
 }

@@ -26,7 +26,7 @@ use anyhow::Result;
 
 use super::review_conflict::Mergeable;
 use super::MAX_ISSUES_PER_WORKSPACE;
-use crate::forge_pull_listing::{list_open_pulls_cached_as, pull_state_cached_as};
+use crate::forge_pull_listing::{list_open_pulls_cached_as, pull_state_cached_as, PullState};
 use crate::rate_limit_breaker::report::{BreakerHandle, FailureContext};
 
 pub use crate::forge_pull_listing::RestPull;
@@ -81,30 +81,42 @@ pub(super) fn with_label(rows: Vec<RestPull>, label: &str) -> Vec<RestPull> {
         .collect()
 }
 
-/// PR `number`'s mergeability via a conditional `GET pulls/{number}`, paired
-/// with the head sha of the same response (#10382) — the sha GitHub computed
-/// `mergeable` for, which a verdict must name instead of the listing's head.
-/// `breaker` is the rate-limit breaker the read reports to (production:
-/// [`BreakerHandle::global`], fetched once per pass; `None` = unregistered).
-/// Any failure is [`Mergeable::Unknown`] — "no information", the same answer
-/// as GitHub still computing it, so the conflict pass changes nothing and
-/// re-reads next tick. The facade's accounting only records the call in
-/// forge-call stats; it does not feed the breaker, so a rate-limit failure is
-/// reported here (AC5). While the breaker is suppressing, the read is skipped
-/// outright and answers [`Mergeable::Unknown`], so one trip mid-pass stops
-/// the pass's remaining per-PR reads instead of spending N doomed calls.
+/// PR `number`'s mergeability, paired with the head sha of the same response
+/// (#10382) — the sha GitHub computed `mergeable` for, which a verdict must
+/// name instead of the listing's head. A failed [`live_pull`] is
+/// [`Mergeable::Unknown`] — "no information", the same answer as GitHub still
+/// computing it, so the conflict pass changes nothing and re-reads next tick.
 pub(super) fn mergeable_of(
     gh_bin: &Path,
     root: &Path,
     number: u32,
     breaker: Option<&BreakerHandle>,
 ) -> (Mergeable, Option<String>) {
+    live_pull(gh_bin, root, number, breaker)
+        .map_or((Mergeable::Unknown, None), |s| (Mergeable::from_rest(s.mergeable), s.head_sha))
+}
+
+/// PR `number` as the forge has it now, via a conditional
+/// `GET pulls/{number}` (free when nothing changed). `None` on any failure.
+/// `breaker` is the rate-limit breaker the read reports to (production:
+/// [`BreakerHandle::global`], fetched once per pass; `None` = unregistered).
+/// The facade's accounting only records the call in forge-call stats; it does
+/// not feed the breaker, so a rate-limit failure is reported here (AC5). While
+/// the breaker is suppressing, the read is skipped outright and answers
+/// `None`, so one trip mid-pass stops the pass's remaining per-PR reads
+/// instead of spending N doomed calls.
+pub(super) fn live_pull(
+    gh_bin: &Path,
+    root: &Path,
+    number: u32,
+    breaker: Option<&BreakerHandle>,
+) -> Option<PullState> {
     if breaker.is_some_and(BreakerHandle::is_suppressed) {
         log::debug!(
-            "claim_reconciliation: mergeability of PR #{number} in {} skipped: rate-limit breaker suppressing",
+            "claim_reconciliation: live read of PR #{number} in {} skipped: rate-limit breaker suppressing",
             root.display()
         );
-        return (Mergeable::Unknown, None);
+        return None;
     }
     match pull_state_cached_as(
         "claim_reconciliation.pr_mergeable",
@@ -113,10 +125,10 @@ pub(super) fn mergeable_of(
         None,
         number,
     ) {
-        Ok(s) => (Mergeable::from_rest(s.mergeable), s.head_sha),
+        Ok(s) => Some(s),
         Err(e) => {
             log::debug!(
-                "claim_reconciliation: mergeability of PR #{number} in {} unknown: {e}",
+                "claim_reconciliation: live read of PR #{number} in {} failed: {e}",
                 root.display()
             );
             if let Some(handle) = breaker {
@@ -126,7 +138,7 @@ pub(super) fn mergeable_of(
                     FailureContext::for_root(root, gh_bin.to_string_lossy()),
                 );
             }
-            (Mergeable::Unknown, None)
+            None
         }
     }
 }
