@@ -844,6 +844,94 @@ fn removal_rechecks_fixed_directories_for_repositories_after_collection() {
     }
 }
 
+/// #17654 review: a discovered root is tied to a fixed-name directory by
+/// what the volume says it is, so a spelling that no prefix comparison
+/// matches is still inside it, and a different directory with a similar name
+/// is still not.
+#[test]
+fn a_root_is_inside_a_fixed_directory_by_identity_whatever_its_spelling() {
+    use crate::generated_artifact::build_tree::tests::{cargo_tree, volume_folds_case};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-46");
+    cargo_tree(&wt.join("target/cargo"));
+    cargo_tree(&wt.join("target-other"));
+    let fixed = fixed_dir_identities(&wt);
+    assert_eq!(fixed.len(), 1, "only `target` is a fixed-name directory here");
+
+    assert!(inside_fixed_dir(&wt, "target", &fixed));
+    assert!(inside_fixed_dir(&wt, "target/cargo", &fixed));
+    // The same directory under a spelling that does not start with `target`.
+    assert!(inside_fixed_dir(&wt, "src/../target/cargo", &fixed));
+    assert!(!inside_fixed_dir(&wt, "target-other", &fixed));
+    assert!(!inside_fixed_dir(&wt, "src", &fixed));
+    assert!(!inside_fixed_dir(&wt, "absent/cargo", &fixed));
+    // `Target` is `target` exactly where the volume resolves it so.
+    assert_eq!(inside_fixed_dir(&wt, "Target/cargo", &fixed), volume_folds_case(tmp.path()));
+}
+
+/// #17654 review, end to end on the volume the test runs on: a `target`
+/// stored as `Target` with a checkout under its Cargo child, and a linked
+/// worktree whose gitfile is stored as `.GiT`.
+///
+/// Where the volume resolves names whatever their case, `Target` is the
+/// fixed-name directory and `.GiT` is the gitfile Git opens: both are kept
+/// whole, `Target/cargo` is no candidate of its own, and both local edits
+/// survive a dry run and a real pass. Where it does not, neither is what the
+/// reaper looks for: `Target/cargo` is a separate root judged on its own
+/// (#17652) and `.GiT` marks nothing, which the dry run shows.
+#[test]
+#[serial]
+fn names_the_volume_resolves_in_another_case_keep_their_directories() {
+    use crate::generated_artifact::build_tree::tests::{cargo_tree, volume_folds_case};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-47");
+    cargo_tree(&wt.join("Target/cargo"));
+    let checkout = wt.join("Target/cargo/tmp/source");
+    plant(Nested::Checkout, &checkout, tmp.path());
+    let linked = wt.join("coverage/src");
+    plant(Nested::LinkedWorktree, &linked, &tmp.path().join("outside"));
+    fs::rename(linked.join(".git"), linked.join(".GiT")).unwrap();
+    fill(&wt.join("node_modules"), 1024);
+    let folds = volume_folds_case(tmp.path());
+    let pass = |dry_run| {
+        reclaim_kept(
+            tmp.path(),
+            &issue_class(&open_issue),
+            dry_run,
+            Duration::ZERO,
+            &free_probes(),
+            &never_stop,
+        )
+    };
+    let listed = |report: &ReclaimReport, name: &str| {
+        let kept = report.kept.iter().map(|(a, _)| a);
+        kept.chain(&report.removed).any(|a| a.name == name)
+    };
+
+    if !folds {
+        let report = pass(true);
+        assert!(listed(&report, "Target/cargo"), "a root of its own here: {report:?}");
+        assert!(!listed(&report, "target"), "{report:?}");
+        assert!(report.removed.iter().any(|a| a.name == "coverage"), "{report:?}");
+        return;
+    }
+    for dry_run in [true, false] {
+        let report = pass(dry_run);
+        assert_eq!(report.reclaimed, vec![(47, vec!["node_modules".into()])], "{report:?}");
+        assert!(kept_reason(&report, "target").contains("cargo/tmp/source"), "{report:?}");
+        assert!(kept_reason(&report, "coverage").contains("(`.git` file)"), "{report:?}");
+        assert!(!listed(&report, "Target/cargo"), "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        for work in [&checkout, &linked] {
+            let edit = fs::read_to_string(work.join("work.txt")).unwrap();
+            assert_eq!(edit, "uncommitted edit\n", "{}", work.display());
+        }
+        assert_eq!(wt.join("node_modules").exists(), dry_run);
+    }
+}
+
 /// The loss this guards against: the outer index tracks nothing under a
 /// nested repository, so every earlier gate passes it. Each form, at the top
 /// of `target/` and at two depths below it, in a worktree whose plain

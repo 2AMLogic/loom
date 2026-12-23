@@ -44,6 +44,14 @@
 //! decision. [`remove`] repeats the scan for each fixed-name candidate before
 //! its final process and open-handle probes, including on dry runs.
 //!
+//! Both questions are put to the volume, never to the spelling a listing
+//! returned, so they hold on a case-insensitive, case-preserving volume: a
+//! root is inside a fixed-name directory when one of its ancestors is that
+//! directory by device and inode (`Target/cargo` under a `target` stored as
+//! `Target`), and a directory holds Git metadata when `.git`, or `HEAD` and
+//! `objects`, resolve in it the way Git resolves them (a gitfile stored as
+//! `.GiT`).
+//!
 //! Every such directory is kept, including one whose repository is nobody's
 //! work: a dependency's fixture, a tool's cache clone, or a test fixture left
 //! under `target/tmp/` by a killed test process (this repository's
@@ -260,13 +268,48 @@ fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
         .collect()
 }
 
+/// Which directory entry the volume says `path` names, not following a final
+/// symlink: its device and inode. Two spellings name the same directory
+/// exactly when these match.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// The [`identity`] of every fixed-name directory at the top of `worktree`.
+fn fixed_dir_identities(worktree: &Path) -> Vec<(u64, u64)> {
+    artifact_dirs(worktree)
+        .iter()
+        .map(|(_, _, meta)| (meta.dev(), meta.ino()))
+        .collect()
+}
+
+/// True when `rel` (worktree-relative) is one of the fixed-name directories
+/// identified by `fixed`, or lies inside one.
+///
+/// Decided by identity at every level of `rel`, never by spelling. The
+/// fixed-name directories are found by looking their names up, discovered
+/// roots by listing, and the two spell one directory differently wherever the
+/// volume resolves a name that is not stored byte for byte: `target` finds a
+/// directory stored as `Target` on a case-insensitive, case-preserving volume,
+/// while the listing reports `Target/cargo` (#17654 review).
+fn inside_fixed_dir(worktree: &Path, rel: &str, fixed: &[(u64, u64)]) -> bool {
+    Path::new(rel)
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .any(|ancestor| identity(&worktree.join(ancestor)).is_some_and(|id| fixed.contains(&id)))
+}
+
 /// Content-discovered cargo build roots below `worktree` (#11193), minus
-/// the fixed-name directories and their descendants. Only the parent is
-/// evaluated, measured and reported, whether it is kept or reclaimed.
+/// the fixed-name directories and everything inside them
+/// ([`inside_fixed_dir`]). Only the parent is evaluated, measured and
+/// reported, whether it is kept or reclaimed.
 fn discovered_roots(worktree: &Path) -> Vec<BuildRoot> {
+    let fixed = fixed_dir_identities(worktree);
     build_tree::discover_build_roots(worktree)
         .into_iter()
-        .filter(|root| !fixed_artifact_names().any(|name| Path::new(&root.rel).starts_with(name)))
+        .filter(|root| !inside_fixed_dir(worktree, &root.rel, &fixed))
         .collect()
 }
 
