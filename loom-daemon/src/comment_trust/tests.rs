@@ -200,6 +200,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
     const REVIEWED: &[(&str, &str)] = &[
         // Reads: `fetch_comment_bodies` returns trusted bodies only.
         ("claim_reconciliation.rs", "reader via forge::fetch_comment_bodies"),
+        // #17709: `latest_approval_at` dates the newest approved marker of a
+        // head from `LifecycleForge::trusted_comments_dated`, which
+        // `forge_merge_queue/gh_lifecycle.rs` filters through
+        // `TrustPolicy::trusted_listing` before any marker is read.
+        ("forge_merge_queue/forge.rs", "parses already-filtered dated comments"),
         (
             "claim_reconciliation/liveness.rs",
             "reader via TrustPolicy::trusted_records (#10235)",
