@@ -70,6 +70,7 @@ fn workspace(idx: usize, inputs: &[DrawInput], cooldowns: StepCooldowns) -> Step
         merge_eligible: 0,
         merges_in_flight: 0,
         writer_hold: None,
+        spawn_pending: false,
     }
 }
 
@@ -127,6 +128,11 @@ fn pooled_and_weight_zero_items_each_get_a_row_with_their_gate() {
     );
     assert_eq!(cooling.exclusion.as_deref(), Some("cooling_down"));
     assert_eq!(cooling.gate_until, Some(next));
+    // #17408: a window nothing named the cause of still names a source.
+    assert_eq!(cooling.gate_source.as_deref(), Some("unknown"));
+    assert!(rows
+        .iter()
+        .all(|r| (r.exclusion.as_deref() == Some("cooling_down")) == r.gate_source.is_some()));
     assert_eq!((cooling.reeval_rung, cooling.reeval_next), (Some(2), Some(next)));
     assert!(cooling.iw.is_none() && cooling.weight.is_none());
 

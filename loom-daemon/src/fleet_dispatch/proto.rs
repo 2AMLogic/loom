@@ -400,6 +400,12 @@ pub struct ClaimResponse {
     /// Seconds before asking about this item again is worthwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
+    /// The step kind recorded on the no-progress hold behind the refusal
+    /// ([`ReleaseRequest::kind`]), so the worker can say which step armed it
+    /// (#17408). Absent for any other answer, for a hold that recorded none,
+    /// and from an older captain; an older worker ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_kind: Option<String>,
     /// Count of earlier grants of this `(repo, item, step)`, set on a grant
     /// that follows one (#12875). Absent on a first grant and for older
     /// captains; older workers ignore it.
@@ -430,6 +436,7 @@ impl ClaimResponse {
             reason: None,
             held_by: None,
             retry_after_s: None,
+            hold_kind: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
@@ -441,6 +448,13 @@ impl ClaimResponse {
     #[must_use]
     pub fn with_burst(mut self, burst: Option<BurstState>) -> Self {
         self.burst = burst;
+        self
+    }
+
+    /// This refusal, naming the step kind its hold recorded (#17408).
+    #[must_use]
+    pub fn with_hold_kind(mut self, kind: Option<String>) -> Self {
+        self.hold_kind = kind;
         self
     }
 
@@ -472,6 +486,7 @@ impl ClaimResponse {
             reason: Some(reason),
             held_by,
             retry_after_s: Some(retry_after_s),
+            hold_kind: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
@@ -1287,6 +1302,30 @@ mod tests {
         )
         .is_err());
         assert!(PATHS.contains(&WRITE_PERMIT_PATH));
+    }
+
+    /// #17408: the hold's kind is additive both ways. An older captain's
+    /// refusal reads as naming none, and a refusal that names none is byte
+    /// for byte the older one; an older worker skips the field.
+    #[test]
+    fn the_refusals_hold_kind_is_optional_both_ways() {
+        /// The pre-#17408 worker's view of a claim answer.
+        #[derive(serde::Deserialize)]
+        struct OldAnswer {
+            granted: bool,
+            retry_after_s: Option<u64>,
+        }
+        let old = json!({"server_epoch": "e", "granted": false, "reason": "cooldown",
+                         "retry_after_s": 60});
+        let read: ClaimResponse = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read.hold_kind, None);
+        let bare = ClaimResponse::refused("e", RefusalReason::Cooldown, None, 60);
+        assert_eq!(serde_json::to_value(bare.clone().with_hold_kind(None)).unwrap(), old);
+        let named =
+            serde_json::to_value(bare.with_hold_kind(Some("champion_merge".into()))).unwrap();
+        assert_eq!(named["hold_kind"], "champion_merge");
+        let seen: OldAnswer = serde_json::from_value(named).unwrap();
+        assert_eq!((seen.granted, seen.retry_after_s), (false, Some(60)));
     }
 
     /// #16722: the fingerprint and kind are additive both ways. An old

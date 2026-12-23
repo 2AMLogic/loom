@@ -1295,18 +1295,23 @@ fn finish_owned_runtime(
             ]);
             if status == SpanStatus::Error {
                 let class = match result {
-                    "timeout" => "timeout-ceiling",
-                    "signal" => "killed-by-signal",
+                    "timeout" => Some("timeout-ceiling".to_owned()),
+                    "signal" => Some("killed-by-signal".to_owned()),
                     _ if opencode => log
                         .and_then(|path| opencode::terminal_class(&span.record.context, path))
-                        .unwrap_or(UNCLASSIFIED),
-                    _ => UNCLASSIFIED,
-                };
-                finish.insert(FAILURE_CLASS.into(), class.into());
+                        .map(str::to_owned),
+                    // #17686: the launch's own log section and exit code, read
+                    // by the classifier its `loom.role_attempt` reports.
+                    _ => evidence.and_then(|ev| {
+                        crate::role_runner::run_exit_class(ev.log_region, ev.exit_code)
+                    }),
+                }
+                .unwrap_or_else(|| UNCLASSIFIED.to_owned());
                 finish.insert(
                     crate::telemetry::trace::STATUS_MESSAGE.into(),
                     format!("runtime run ended with {result} ({class})"),
                 );
+                finish.insert(FAILURE_CLASS.into(), class);
             }
             finish.extend(host.clone());
             if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {

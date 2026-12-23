@@ -447,6 +447,18 @@ pub(super) fn signal_rules_unreadable(nwo: &str, err: Option<&str>) {
     }
 }
 
+/// Serializes, within this process, one group's evaluate-and-post against a
+/// revocation's revoke-and-re-fail ([`super::gh_lifecycle::revoke_for_root`]).
+/// They run on different schedules (#17666), and GitHub keeps the newest
+/// status, so interleaving them could leave a stale `success` last. Other
+/// processes are not covered; their window is the documented residual one.
+pub(super) fn lock_group_writes() -> std::sync::MutexGuard<'static, ()> {
+    static GROUP_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GROUP_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The queue-mode daemon evaluates every live group and publishes the
 /// authorization status through the trusted writer or broker. The ruleset
 /// requires this App's status on the group SHA alongside the independent CI checks.
@@ -475,6 +487,7 @@ pub fn tick_groups(gh: &str, forge: &GhLifecycleForge) {
     let store = CommentGrantStore::new(forge, "group-check", chrono::Utc::now());
     let states = GhContextStates { forge, required };
     for g in groups {
+        let _writes = lock_group_writes();
         match run_group_check(
             &store,
             forge,

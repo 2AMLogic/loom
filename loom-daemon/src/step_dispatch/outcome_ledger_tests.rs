@@ -1048,12 +1048,13 @@ fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
     }
 }
 
-/// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],
-/// with no cause. One that extends or equals a ledger window replaces its
-/// cause with none, so the line naming the gate reads the rung off the body
-/// instead of a stale reason (#16798); a shorter one changes nothing.
+/// A window added with no cause ([`StepCooldowns::insert`]) that extends or
+/// equals a ledger window replaces its cause with none, so the gate is never
+/// reported under a stale reason (#16798); a shorter one changes nothing. The
+/// forge ladder's own windows do name their cause (#17408,
+/// `gather::Gathered::cooldowns`).
 #[test]
-fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
+fn a_window_of_unknown_cause_replaces_the_cause_it_extends() {
     let now = t0();
     let mut l = OutcomeLedger::default();
     l.arm(7943, StepRole::ChampionMerge, now + mins(60), CooldownCause::ForgeLadder, now);
@@ -1066,6 +1067,78 @@ fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
     r.insert(7943, StepRole::ChampionMerge, now + mins(30));
     assert_eq!(r.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
     assert_eq!(r.until(7943, StepRole::ChampionMerge), Some(now + mins(60)));
+}
+
+/// #17408: the gate reported is the window whose end is reported, whichever
+/// of them that is, and it is the same one after a restart. The arming step
+/// belongs to the captain's hold and never leaks onto another gate.
+#[test]
+fn the_gate_is_the_window_that_ends_last_before_and_after_a_restart() {
+    let now = t0();
+    let at = now + mins(1);
+    let step = StepRole::ChampionMerge;
+    let armed_by = Some(Step::ChampionHoldReevaluate);
+    for (captain, fast_fail, want) in [
+        (180, 10, (180, CooldownCause::CaptainHold, armed_by)),
+        (30, 120, (120, CooldownCause::FastFail, None)),
+    ] {
+        let mut ledger = OutcomeLedger::default();
+        ledger.arm_captain(7, step, now + mins(captain), Some(1), armed_by, now);
+        ledger.arm(7, step, now + mins(fast_fail), CooldownCause::FastFail, now);
+        let file = serde_json::to_string(&ledger.persisted(at)).unwrap();
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(serde_json::from_str(&file).unwrap(), at);
+        for ledger in [&ledger, &restarted] {
+            let gate = ledger.snapshot(at).gate(7, step).unwrap();
+            assert_eq!(
+                (gate.until, gate.source, gate.arming_step),
+                (now + mins(want.0), want.1, want.2)
+            );
+        }
+    }
+}
+
+/// #17408: a persisted window with no cause holds until its end as before,
+/// and says its cause is unknown instead of claiming the repeat cap. It goes
+/// back to disk the way it came, so an older daemon still reads it.
+#[test]
+fn a_persisted_window_without_a_cause_is_reported_as_unknown() {
+    let now = t0();
+    let until = now + mins(60);
+    let file = serde_json::json!([{"item": 9, "step": "judge", "until": until}]);
+    let mut ledger = OutcomeLedger::default();
+    ledger.restore(serde_json::from_value(file).unwrap(), now);
+    let windows = ledger.snapshot(now);
+    let gate = windows.gate(9, StepRole::Judge).unwrap();
+    assert_eq!((gate.until, gate.source), (until, CooldownCause::Unknown));
+    assert_eq!(gate.source.as_str(), "unknown");
+    assert!(windows.is_cooling(9, StepRole::Judge, until - mins(1)));
+    assert!(!windows.is_cooling(9, StepRole::Judge, until));
+
+    let persisted = ledger.persisted(now);
+    assert_eq!((persisted[0].until, persisted[0].cause), (Some(until), None));
+    assert!(serde_json::to_value(&persisted).is_ok());
+}
+
+/// #17408: a hold whose arming step this build cannot read (a newer daemon's
+/// file, rolled back) is still held, and one written before the field was is
+/// too. Neither names a step.
+#[test]
+fn a_captain_hold_with_no_readable_arming_step_still_holds() {
+    let now = t0();
+    let until = now + mins(60);
+    for arming_step in [None, Some("a_step_from_a_newer_daemon")] {
+        let mut captain = serde_json::json!({"until": until, "revision": 5});
+        if let Some(step) = arming_step {
+            captain["arming_step"] = step.into();
+        }
+        let file = serde_json::json!([{"item": 9, "step": "champion_merge", "until": until,
+                                       "cause": "captain_hold", "captain": captain}]);
+        let mut ledger = OutcomeLedger::default();
+        ledger.restore(serde_json::from_value(file).unwrap(), now);
+        let gate = ledger.snapshot(now).gate(9, StepRole::ChampionMerge);
+        assert_eq!(gate, Some(Gate::new(until, CooldownCause::CaptainHold)), "{arming_step:?}");
+    }
 }
 
 #[test]

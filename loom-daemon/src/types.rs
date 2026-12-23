@@ -3508,9 +3508,9 @@ impl Event {
 /// | [`Join`](Self::Join)           | `epic:phase_join`   | Champion advances: materializes phase N+1's children (barrier-gated) |
 /// | [`Close`](Self::Close)         | `epic:done`         | Champion closes the completed epic |
 ///
-/// The `BuildChildren` transition (per-child `/loom:sweep` dispatch) is **not**
-/// an action class here — those dispatches already surface on the frozen
-/// `sweep.global.dispatch` topic.
+/// `epic:active` has no action class: the supervisor dispatches nothing for
+/// it (its children are Builder steps the work finder draws, #11909; the
+/// per-child `/loom:sweep` dispatch, `BuildChildren`, was removed by #11911).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EpicActionClass {

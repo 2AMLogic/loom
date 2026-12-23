@@ -572,7 +572,6 @@ fn test_config_reads_enabled_roles_and_interval() {
             role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
-            champion_mode: None,
             on_idle_max_wait: None,
         }
     );
@@ -626,7 +625,6 @@ fn test_config_project_tier_only_is_honored_like_legacy() {
             role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
-            champion_mode: None,
             on_idle_max_wait: None,
         }
     );
@@ -3078,7 +3076,6 @@ fn test_resolve_max_concurrent_precedence_env_over_config_over_default() {
     let unset = RoleRunnerConfig::default();
     let configured = RoleRunnerConfig {
         max_concurrent: Some(2),
-        champion_mode: None,
         on_idle_max_wait: None,
         ..RoleRunnerConfig::default()
     };

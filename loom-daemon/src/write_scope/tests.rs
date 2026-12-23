@@ -1144,8 +1144,9 @@ fn daemon_write_paths_are_scoped() {
                  may_write_from in lifecycle_cli.rs inside its queue-mode branch. The \
                  automated callers are behind other gates: `daemon_tick` and the disarm \
                  path's `revoke_for_root` run only from claim_reconciliation/pass_loop.rs \
-                 after gate_root_with, and forge_disable_auto_merge.rs's call follows its \
-                 shell-vetted guard. Both are no-ops (no forge call) in direct mode; an \
+                 after gate_root_with, `group_tick` only from group_schedule.rs after the \
+                 same gate, and forge_disable_auto_merge.rs's call follows its \
+                 shell-vetted guard. All are no-ops (no forge call) in direct mode; an \
                  unresolved mode/repo reports `NOT confirmed` rather than writing; opt-in via \
                  champion.mergeMode=queue",
             ),

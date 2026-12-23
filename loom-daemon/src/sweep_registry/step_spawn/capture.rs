@@ -1224,6 +1224,7 @@ impl SweepRegistry {
                         sweep_id: sweep_id.to_string(),
                         step: role,
                         item,
+                        end,
                         log: log_path.clone(),
                         hold_auth_before: None,
                     },
@@ -1376,6 +1377,7 @@ impl SweepRegistry {
                 sweep_id: sweep_id.to_string(),
                 step: role,
                 item,
+                end,
                 log: log_path,
                 hold_auth_before: self.step_hold_auth(sweep_id),
             };

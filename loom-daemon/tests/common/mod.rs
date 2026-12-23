@@ -395,6 +395,67 @@ impl Drop for TestDaemon {
     }
 }
 
+/// Attempts [`connect_stream`] makes on a daemon socket before giving up.
+const CONNECT_ATTEMPTS: usize = 8;
+
+/// Backoff before [`connect_stream`]'s second attempt, doubling each time:
+/// 50, 100, 200 … 3200 ms, 6.35s across the whole schedule.
+const CONNECT_INITIAL_DELAY: Duration = Duration::from_millis(50);
+
+/// Ceiling on any single [`connect_stream`] attempt. An AF_UNIX `connect(2)`
+/// returns at once, so this only bounds a wedged kernel path.
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Connect a raw stream to the daemon at `socket_path`, retrying while the
+/// socket file exists but nothing accepts connections on it yet (#17690).
+///
+/// `TestDaemon::start` returns once the socket *file* exists, and the daemon's
+/// `bind(2)` creates that file before its separate `listen(2)` (mio's
+/// `UnixListener::bind_addr`), so a client that connects right after `start()`
+/// can be refused. Every connect to a freshly started daemon in this suite goes
+/// through here: [`TestClient::connect`] wraps it, and a test that needs a raw
+/// stream (to send bytes `TestClient::send_request` cannot) calls it directly
+/// rather than `UnixStream::connect`.
+///
+/// The retry budget (~6s of backoff) is sized for process-per-test execution
+/// under `cargo nextest` (#4385): the daemon may be descheduled between
+/// creating the socket and calling `listen(2)` while `num-cpus` sibling test
+/// processes run. The previous 5-attempt budget (~0.75s) was calibrated for
+/// `cargo test`'s one-binary-at-a-time model.
+///
+/// Gives up only once every attempt has failed, with an error that names the
+/// socket and carries the last failure.
+#[allow(dead_code)]
+pub async fn connect_stream(socket_path: &Path) -> Result<UnixStream> {
+    let started = tokio::time::Instant::now();
+    let mut retry_delay = CONNECT_INITIAL_DELAY;
+
+    for attempt in 1..=CONNECT_ATTEMPTS {
+        let error = match timeout(CONNECT_ATTEMPT_TIMEOUT, UnixStream::connect(socket_path)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => error,
+            Err(_) => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connect attempt did not return within {CONNECT_ATTEMPT_TIMEOUT:?}"),
+            ),
+        };
+        if attempt == CONNECT_ATTEMPTS {
+            return Err(error).with_context(|| {
+                format!(
+                    "daemon at {} never accepted a connection ({} attempts, gave up after {:?})",
+                    socket_path.display(),
+                    CONNECT_ATTEMPTS,
+                    started.elapsed()
+                )
+            });
+        }
+        tokio::time::sleep(retry_delay).await;
+        retry_delay *= 2; // Exponential backoff
+    }
+
+    unreachable!("the final attempt returns")
+}
+
 /// Test client for communicating with daemon
 pub struct TestClient {
     reader: BufReader<tokio::io::ReadHalf<UnixStream>>,
@@ -402,44 +463,16 @@ pub struct TestClient {
 }
 
 impl TestClient {
-    /// Connect to daemon at given socket path with retry logic
-    ///
-    /// The daemon creates the socket file before it starts listening, creating a race condition.
-    /// This method retries with exponential backoff to handle this race.
-    ///
-    /// The retry budget (~6s of backoff) is sized for process-per-test execution
-    /// under `cargo nextest` (#4385): the daemon may be descheduled between
-    /// creating the socket and calling `listen(2)` while `num-cpus` sibling test
-    /// processes run. The previous 5-attempt budget (~0.75s) was calibrated for
-    /// `cargo test`'s one-binary-at-a-time model.
+    /// Connect to daemon at given socket path, through the shared retry in
+    /// [`connect_stream`].
     #[allow(dead_code)]
     pub async fn connect(socket_path: &Path) -> Result<Self> {
-        let max_retries = 8;
-        let mut retry_delay = Duration::from_millis(50);
-
-        for attempt in 0..max_retries {
-            match timeout(Duration::from_secs(2), UnixStream::connect(socket_path)).await {
-                Ok(Ok(stream)) => {
-                    let (reader, writer) = tokio::io::split(stream);
-                    let reader = BufReader::new(reader);
-                    return Ok(Self { reader, writer });
-                }
-                Ok(Err(_e)) if attempt < max_retries - 1 => {
-                    // Connection failed, retry with backoff
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay *= 2; // Exponential backoff
-                }
-                Ok(Err(e)) => {
-                    // Final attempt failed
-                    return Err(e).context("Failed to connect to daemon");
-                }
-                Err(_) => {
-                    return Err(anyhow::anyhow!("Timeout connecting to daemon"));
-                }
-            }
-        }
-
-        unreachable!("Loop should always return before reaching here")
+        let stream = connect_stream(socket_path).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(Self {
+            reader: BufReader::new(reader),
+            writer,
+        })
     }
 
     /// Send a request and receive a response

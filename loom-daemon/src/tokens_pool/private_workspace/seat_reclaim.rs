@@ -406,7 +406,10 @@ pub struct SeatReclaimOutcome {
     /// it ([`BUDGET_ENV`], #17486) before it had evaluated every candidate.
     /// The counts above are what it freed until then; whatever it had not
     /// reached is untouched and waits for the next turn or the periodic
-    /// pass. Never set by the periodic pass, which has no budget.
+    /// pass. So does a clone the budget ran out on while it was being
+    /// inspected or its bytes measured (#17653): counted as scanned,
+    /// neither removed nor preserved. Never set by the periodic pass, which
+    /// has no budget.
     #[serde(default)]
     pub budget_exhausted: bool,
 }
@@ -556,6 +559,12 @@ impl Budget {
     /// Whether the verb must stop starting removals: no budget was handed
     /// down, or the one that was is spent.
     fn exhausted(&self) -> bool {
+        // Test-only (#17653): a test scripts the step at which one budget
+        // turns to spent, which no sleep can place reliably.
+        #[cfg(test)]
+        if let Some(spent) = tests::scripted_budget_read(self) {
+            return spent;
+        }
         self.0.is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
@@ -1438,10 +1447,31 @@ fn evict_idle_trees(
             }
             Ok(None) => {}
         }
-        if remove_whole {
-            remove_clone(&canonical, &clone.identity_record, &rel, outcome);
+        // What the removal frees is measured here, not inside it: a
+        // recursive walk of the working tree or of the whole clone, the last
+        // read-only step and as slow as the clone is large.
+        let bytes = if remove_whole {
+            crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0)
         } else {
-            evict_tree(&canonical, &entries, &rel, outcome);
+            repository::working_tree_bytes(&entries)
+        };
+        #[cfg(test)]
+        tests::removal_measured(budget);
+        // The budget bounds when a removal may start, and it was last read
+        // before this clone was listed, its Git state inspected and its
+        // bytes measured, any of which can take longer than what was left
+        // (#17653). So it is read again here, with nothing between this read
+        // and the removal's first change — the eviction marker or the
+        // rename. Spent, the clone is eligible and untouched: the next turn
+        // or the periodic pass takes it.
+        if budget.exhausted() {
+            outcome.budget_exhausted = true;
+            return;
+        }
+        if remove_whole {
+            remove_clone(&canonical, &clone.identity_record, &rel, bytes, outcome);
+        } else {
+            evict_tree(&canonical, &entries, &rel, bytes, outcome);
         }
     }
 }
@@ -1557,9 +1587,18 @@ fn recently_used_reason(
     None
 }
 
-fn evict_tree(canonical: &Path, entries: &[PathBuf], rel: &str, outcome: &mut SeatReclaimOutcome) {
+/// Evict an eligible clone's working tree and report it. `bytes` is what
+/// [`evict_idle_trees`] measured before it last read the budget: nothing
+/// here may read the clone before the eviction's first write (#17653).
+fn evict_tree(
+    canonical: &Path,
+    entries: &[PathBuf],
+    rel: &str,
+    bytes: u64,
+    outcome: &mut SeatReclaimOutcome,
+) {
     match repository::evict_working_tree(canonical, entries) {
-        Ok(bytes) => {
+        Ok(()) => {
             outcome.trees_removed += 1;
             outcome.tree_bytes += bytes;
             outcome.bytes += bytes;
@@ -1581,14 +1620,17 @@ fn evict_tree(canonical: &Path, entries: &[PathBuf], rel: &str, outcome: &mut Se
     }
 }
 
+/// Remove an eligible clone whole and report it. `bytes` as for
+/// [`evict_tree`]: measured by the caller, before its last budget read.
 fn remove_clone(
     canonical: &Path,
     identity_record: &Path,
     rel: &str,
+    bytes: u64,
     outcome: &mut SeatReclaimOutcome,
 ) {
     match repository::remove_idle_clone(canonical, identity_record) {
-        Ok(bytes) => {
+        Ok(()) => {
             outcome.clones_removed += 1;
             outcome.clone_bytes += bytes;
             outcome.bytes += bytes;
@@ -8843,6 +8885,209 @@ mod tests {
         assert!(!brief.exhausted());
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(brief.exhausted(), "the budget runs out");
+    }
+
+    thread_local! {
+        /// The one budget this thread scripts, named by its deadline, and
+        /// how many more removals have their bytes measured before it reads
+        /// as spent.
+        static SCRIPTED_BUDGET: std::cell::Cell<Option<(Instant, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// What [`Budget::exhausted`] answers for the budget
+    /// [`spent_while_measuring`] made, whatever the clock says; `None` for
+    /// every other budget, which the clock decides.
+    pub(super) fn scripted_budget_read(budget: &Budget) -> Option<bool> {
+        let (deadline, measurements_left) = SCRIPTED_BUDGET.get()?;
+        (budget.0 == Some(deadline)).then_some(measurements_left == 0)
+    }
+
+    /// [`evict_idle_trees`] has finished measuring one more removal under
+    /// `budget`: one measurement closer to spent, when it is the scripted
+    /// budget.
+    pub(super) fn removal_measured(budget: &Budget) {
+        if let Some((deadline, left)) = SCRIPTED_BUDGET
+            .get()
+            .filter(|(deadline, _)| budget.0 == Some(*deadline))
+        {
+            SCRIPTED_BUDGET.set(Some((deadline, left.saturating_sub(1))));
+        }
+    }
+
+    /// A budget that runs out while the bytes of the `nth` eligible
+    /// additional clone (from 1) are measured: the last thing
+    /// [`evict_idle_trees`] does to a clone before it starts removing it,
+    /// after the listing and the Git inspection. Every read answers "not
+    /// spent" until that measurement has run and "spent" from then on,
+    /// however many reads the pass makes and wherever it makes them — so a
+    /// pass that reads the budget anywhere earlier and not again goes on to
+    /// remove the clone. Its own deadline is an hour away: only the script
+    /// ever spends it.
+    fn spent_while_measuring(nth: usize) -> Budget {
+        let budget = Budget::parse(Some("3600000"));
+        SCRIPTED_BUDGET.set(Some((budget.0.unwrap(), nth)));
+        budget
+    }
+
+    /// One pass at the default windows whose clone eviction alone runs under
+    /// `budget`: the worktree reap before it is unbudgeted, so every read of
+    /// `budget` is [`evict_idle_trees`]'s own.
+    fn evict_clones_under(
+        volume: &Volume,
+        now: DateTime<Utc>,
+        budget: &Budget,
+    ) -> SeatReclaimOutcome {
+        let root = volume.root.canonicalize().unwrap();
+        let args = args(24 * 3600, 3600);
+        let mut outcome = SeatReclaimOutcome::default();
+        let (clones, surviving_paths) = reap_merged_worktrees(
+            &root,
+            &args,
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+            &Budget::parse(None),
+            &mut outcome,
+        )
+        .unwrap();
+        evict_idle_trees(&root, &clones, &surviving_paths, &args, now, budget, &mut outcome);
+        outcome
+    }
+
+    /// The whole verb at the default windows with no budget handed down:
+    /// the periodic pass.
+    fn reclaim_unbudgeted(volume: &Volume, now: DateTime<Utc>) -> SeatReclaimOutcome {
+        seat_reclaim_with(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+            &Budget::parse(None),
+        )
+        .unwrap()
+    }
+
+    /// #17653: the budget bounds when a removal may start, so a clone whose
+    /// budget ran out during its inspection — here at its very end, while
+    /// the bytes the eviction would free are measured — keeps its working
+    /// tree. The pass stops there and says so, and the pass with no budget
+    /// evicts the same clone as it always did.
+    #[test]
+    fn a_budget_spent_while_a_clone_is_inspected_starts_no_tree_eviction() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, _remote) = volume.additional_clone("acme-widget-01234567");
+        let now = Utc::now();
+        // Day 10: past the 7d tree window.
+        set_mtime(&record, now - Duration::days(10));
+
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(1));
+        assert!(stopped.budget_exhausted, "{stopped:?}");
+        assert_eq!(stopped.trees_scanned, 1, "the inspection began inside the budget: {stopped:?}");
+        assert_eq!(stopped.trees_removed, 0, "{stopped:?}");
+        assert_eq!(stopped.trees_failed, 0, "{stopped:?}");
+        assert_eq!((stopped.tree_bytes, stopped.bytes), (0, 0), "{stopped:?}");
+        assert!(stopped.removed.is_empty(), "{stopped:?}");
+        assert!(stopped.trees_preserved.is_empty(), "eligible, not preserved: {stopped:?}");
+        assert!(clone.join("fixture").is_file(), "the tracked files stay");
+        assert!(clone.join("src/lib.rs").is_file(), "the tracked files stay");
+        assert!(!repository::is_tree_evicted(&clone), "no eviction was started");
+
+        let unbudgeted = reclaim_unbudgeted(&volume, now);
+        assert!(!unbudgeted.budget_exhausted, "{unbudgeted:?}");
+        assert_eq!(unbudgeted.trees_removed, 1, "{unbudgeted:?}");
+        assert!(unbudgeted.tree_bytes > 0, "{unbudgeted:?}");
+        assert!(materialized_entries(&clone).is_empty(), "the working tree is gone");
+        assert!(repository::is_tree_evicted(&clone));
+        assert!(clone.join(".git").is_dir());
+    }
+
+    /// #17653: the same for the second window — an already-evicted clone
+    /// whose budget ran out while the bytes its removal would free were
+    /// measured stays whole, `.git` and identity record included, and the
+    /// pass with no budget removes it as it always did.
+    #[test]
+    fn a_budget_spent_while_an_evicted_clone_is_inspected_starts_no_clone_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, _remote) = volume.additional_clone("acme-widget-01234567");
+        let now = Utc::now();
+        // Day 10: the working tree goes, with no budget in the way.
+        set_mtime(&record, now - Duration::days(10));
+        let evicted = reclaim_unbudgeted(&volume, now);
+        assert_eq!(evicted.trees_removed, 1, "{evicted:?}");
+        assert!(!evicted.budget_exhausted, "{evicted:?}");
+        // Day 31: past the 30d clone window.
+        set_mtime(&record, now - Duration::days(31));
+
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(1));
+        assert!(stopped.budget_exhausted, "{stopped:?}");
+        assert_eq!(
+            stopped.clones_scanned, 1,
+            "the inspection began inside the budget: {stopped:?}"
+        );
+        assert_eq!(stopped.trees_scanned, 0, "{stopped:?}");
+        assert_eq!(stopped.clones_removed, 0, "{stopped:?}");
+        assert_eq!(stopped.clones_failed, 0, "{stopped:?}");
+        assert_eq!((stopped.clone_bytes, stopped.bytes), (0, 0), "{stopped:?}");
+        assert!(stopped.removed.is_empty(), "{stopped:?}");
+        assert!(stopped.clones_preserved.is_empty(), "eligible, not preserved: {stopped:?}");
+        assert!(clone.join(".git").is_dir(), "its .git directory stays");
+        assert!(repository::is_tree_evicted(&clone), "still the evicted clone it was");
+        assert!(record.is_file(), "its identity record stays");
+
+        let unbudgeted = reclaim_unbudgeted(&volume, now);
+        assert!(!unbudgeted.budget_exhausted, "{unbudgeted:?}");
+        assert_eq!(unbudgeted.clones_removed, 1, "{unbudgeted:?}");
+        assert!(unbudgeted.clone_bytes > 0, "{unbudgeted:?}");
+        assert!(!clone.exists(), "the whole clone is gone, .git included");
+        assert!(!record.exists(), "the identity record goes with it");
+    }
+
+    /// #17653: a budget that runs out on a later clone takes nothing back —
+    /// the eviction completed before it is reported in full, and the clone
+    /// the pass stopped at adds no removal and no bytes.
+    #[test]
+    fn a_budget_spent_on_a_later_clone_still_reports_the_earlier_eviction() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let clones: Vec<PathBuf> = ["acme-widget-01234567", "acme-gadget-89abcdef"]
+            .into_iter()
+            .map(|slug| {
+                let (clone, record, _remote) = volume.additional_clone(slug);
+                set_mtime(&record, now - Duration::days(10));
+                clone
+            })
+            .collect();
+
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(2));
+        assert!(stopped.budget_exhausted, "{stopped:?}");
+        assert_eq!(stopped.trees_scanned, 2, "both inspections began: {stopped:?}");
+        assert_eq!(stopped.trees_removed, 1, "{stopped:?}");
+        assert_eq!(stopped.trees_failed, 0, "{stopped:?}");
+        assert!(stopped.tree_bytes > 0, "{stopped:?}");
+        assert_eq!(stopped.bytes, stopped.tree_bytes, "{stopped:?}");
+        // Which clone the pass meets first is the directory listing's order.
+        let (evicted, kept): (Vec<&PathBuf>, Vec<&PathBuf>) = clones
+            .iter()
+            .partition(|clone| repository::is_tree_evicted(clone));
+        assert_eq!((evicted.len(), kept.len()), (1, 1), "{stopped:?}");
+        assert!(materialized_entries(evicted[0]).is_empty());
+        assert!(kept[0].join("fixture").is_file(), "the tracked files stay");
+        assert!(kept[0].join("src/lib.rs").is_file(), "the tracked files stay");
+        assert_eq!(
+            stopped.removed,
+            vec![RemovedItem {
+                kind: "tree".into(),
+                path: format!("work/{}", evicted[0].file_name().unwrap().to_string_lossy()),
+                branch: None,
+                tip: None,
+                bytes: Some(stopped.tree_bytes),
+            }]
+        );
     }
 
     /// #17486: a seat is due one turn per interval, a record it cannot make
