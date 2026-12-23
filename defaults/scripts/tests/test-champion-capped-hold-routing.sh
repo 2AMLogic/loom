@@ -59,7 +59,7 @@ assert_contains "$BLOCK" 'loom-daemon champion-hold capped-routing --pr "$PR_NUM
 assert_contains "$BLOCK" '--add-label "loom:operator"' "adds loom:operator"
 assert_contains "$BLOCK" '--remove-label "loom:operator"' "can take its own label back when the comment does not land"
 assert_contains "$BLOCK" 'loom-daemon champion-hold classify --pr "$PR_NUMBER"' "asks the daemon before it takes a label back"
-assert_contains "$BLOCK" 'loom-daemon lease pr claim "$PR_NUMBER" --role champion --watch-pid' "claims the PR's Champion lease before it writes"
+assert_contains "$BLOCK" 'loom-daemon lease pr claim "$PR_NUMBER" --role champion --step champion_merge --watch-pid' "claims the PR's Champion lease before it writes"
 assert_contains "$BLOCK" 'loom-daemon lease pr release "$PR_NUMBER" --role champion --watch-pid' "releases the lease"
 
 trap 'echo "fixture setup failed at line $LINENO ($BASH_COMMAND)" >&2' ERR
@@ -133,8 +133,13 @@ case "$*" in
             [ ! -e "$STATE/label" ] || read -r label <"$STATE/label"
             [ "$label" != on ] || answer=ineligible
         fi ;;
-    "lease pr claim 42 --role champion --watch-pid "[0-9]*)
+    "lease pr claim 42 --role champion "*"--watch-pid "[0-9]*)
         echo claim >>"$LEASES"
+        # The order cannot be read back after the POST: only a `--step`
+        # claim refuses; a role-only claim proceeds (#6287, #12252).
+        if [ "${TEST_LEASE:-}" = unordered ]; then
+            case "$*" in *"--step champion_merge "*) exit 5 ;; esac
+        fi
         [ "${TEST_LEASE:-}" != unreadable ] || exit 5
         case "${TEST_PEER:-}" in
             holds) exit 4 ;;
@@ -405,6 +410,14 @@ if [[ ! -s "$CALLS" && "$(leases)" == "claim " ]]; then
     pass "unreadable leases write nothing"
 else
     fail "a pass that cannot read the leases must not write: $(cat "$CALLS") $(leases)"
+fi
+
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=live TEST_LEASE=unordered
+if [[ ! -s "$CALLS" && "$(leases)" == "claim " && "$(forge_state)" == "label=off rec=absent" ]]; then
+    pass "ownership unverified after the lease POST writes nothing"
+else
+    fail "an unverified claim must not write: $(cat "$CALLS") $(leases)($(forge_state))"
 fi
 
 echo "Test 4: the forward-progress exception respects the operator cycle"

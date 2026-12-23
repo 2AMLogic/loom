@@ -306,10 +306,11 @@ REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:op
 # `route` before either writes. The PR's Champion lease covers the decision,
 # both writes and the recovery: the answer is read again under it, a refused
 # claim (a peer holds it, or the leases were unreadable) writes nothing, and
-# the lease is released on every path.
+# the lease is released on every path. `--step` makes the claim verified: one
+# whose order cannot be read back after its POST is withdrawn and refused.
 WATCH="${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
 if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ] &&
-  loom-daemon lease pr claim "$PR_NUMBER" --role champion --watch-pid "$WATCH" >/dev/null; then
+  loom-daemon lease pr claim "$PR_NUMBER" --role champion --step champion_merge --watch-pid "$WATCH" >/dev/null; then
   ROUTING_RC=0
   if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
     # Label first: a failed label write leaves no marker, so the next pass

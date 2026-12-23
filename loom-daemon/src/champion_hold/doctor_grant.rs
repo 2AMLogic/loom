@@ -372,6 +372,36 @@ pub fn read(
     }
 }
 
+/// Where the cycle a consumption receipt reserved ended, among the trusted
+/// bodies that follow it, read as [`read`] reads it for the close pass: the
+/// first blocking review of the head the cycle submitted (the granted head
+/// when it submitted none), or a no-fix completion on the granted head. A
+/// verdict on any other head ends nothing. `None` when no end is on the thread
+/// before the next receipt, and for a refused launch, which ran no cycle and
+/// must not borrow a later one's review.
+pub(crate) fn cycle_end(receipt: &str, later: &[&str]) -> Option<usize> {
+    let (head, _, grant) = parse_consumed(receipt)?;
+    let result = result_head(receipt);
+    let mut own = later
+        .iter()
+        .take_while(|body| parse_consumed(body).is_none());
+    let refusal = format!("<!-- loom:doctor-grant-launch-refused grant={grant} receipt=");
+    let refused = prelaunch_recoverable(receipt)
+        || (result.is_none() && own.clone().any(|body| body.starts_with(&refusal)));
+    if refused {
+        return None;
+    }
+    let reviewed = result.unwrap_or(&head);
+    let unchanged = reviewed.eq_ignore_ascii_case(&head);
+    own.position(|body| {
+        (unchanged && no_fix_head(body).is_some_and(|done| done.eq_ignore_ascii_case(&head)))
+            || super::review_thrash::per_head(&[*body]).iter().any(|h| {
+                h.findings.is_blocking()
+                    && crate::verdict_gate::same_sha(&h.findings.head, reviewed)
+            })
+    })
+}
+
 /// The same-head proof belongs to the latest receipt on that head at the time
 /// of the proof. A later reservation's completion cannot revive an old receipt.
 fn no_fix_after(records: &[Value], receipt_at: usize, head: &str) -> bool {

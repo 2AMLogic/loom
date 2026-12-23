@@ -292,6 +292,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // The production reader (`cli/champion_hold_cmd.rs` `grant_reading`)
         // filters through `TrustPolicy::for_root` before the rule sees a record.
         ("champion_hold/capped_routing/tests.rs", "test fixture"),
+        // #17616: places a restoration by the grant cycle's verdicts, over the
+        // trusted records its callers pass. It fetches nothing itself.
+        ("champion_hold/capped_routing.rs", "parses already-filtered bodies"),
         ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea

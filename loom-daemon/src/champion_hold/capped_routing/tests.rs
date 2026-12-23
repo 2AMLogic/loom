@@ -374,6 +374,79 @@ fn a_later_edit_of_a_restored_receipt_does_not_answer_a_fresh_holds_cap() {
     }
 }
 
+/// A consumed grant at `H1` whose cycle submitted `H2`, a fresh hold notice on
+/// `H2`, the blocking review there, its cap record and the close's restoration,
+/// with `extra` posted between the receipt and the notice.
+fn closed_on_h2(extra: impl FnOnce(Thread) -> Thread) -> Thread {
+    extra(
+        Thread::default()
+            .hold()
+            .cap()
+            .recommendation()
+            .cycle(H1, true, H2),
+    )
+    .hold()
+    .blocked(H2)
+    .cap()
+    .restored()
+}
+
+#[test]
+fn a_verdict_on_another_head_does_not_end_the_cycle() {
+    // The review of `295ea7cc3`: a late rejection of the granted head is not
+    // the review of what the cycle submitted.
+    for closed in [
+        closed_on_h2(|t| t),
+        closed_on_h2(|t| t.blocked(H1)),
+        closed_on_h2(|t| t.blocked(H1).cap()),
+    ] {
+        assert_eq!(closed.at(H2), CappedRouting::Routed);
+        assert!(routing_stands(&closed.records()));
+        assert_eq!(classified(&closed), (false, "champion-hold"));
+    }
+}
+
+#[test]
+fn a_cancelled_launch_restores_its_own_episode_only() {
+    // Both restored shapes of a refused launch: the rewritten `cancelled`
+    // receipt, and a consumption receipt carrying the refusal.
+    let launched = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H1)
+        .restored();
+    let receipt = launched
+        .0
+        .iter()
+        .position(|r| doctor_grant::restored_routing(r["body"].as_str().unwrap()))
+        .unwrap();
+    let body = launched.bodies()[receipt].replace(&format!(" result={H1}"), "");
+    let grant = doctor_grant::parse_consumed(&body).unwrap().2;
+    let cancelled = format!(
+        "{}grant={grant} routing=restored -->\nDoctor did not launch.",
+        doctor_grant::CANCELLED
+    );
+    let pending = body.replacen(" -->", &format!(" {} -->", doctor_grant::CANCEL_PENDING), 1);
+    let proof = doctor_grant::cancellation_proof(grant, 1);
+    for (receipt_body, extra) in [(cancelled, None), (pending, None), (body, Some(proof))] {
+        let mut closed = launched.clone();
+        closed.0[receipt]["body"] = receipt_body.into();
+        if let Some(proof) = extra {
+            closed = closed.bot(&proof);
+        }
+        assert!(routing_stands(&closed.records()), "the restoration answers its own episode");
+        // The head has moved on, so the returned grant no longer stands. A
+        // later rejection of `H1` is still not this launch's review.
+        let mut next = closed.hold().blocked(H1).cap();
+        assert_eq!(next.at(H3), CappedRouting::Route);
+        // Rewording the old receipt moves `updated_at` past the new cap.
+        next.0[receipt]["updated_at"] = "2026-12-21T00:00:00Z".into();
+        assert_eq!(next.at(H3), CappedRouting::Route, "the edit answers nothing new");
+        assert!(!routing_stands(&next.records()));
+    }
+}
+
 /// The classifier's two questions on a thread whose `loom:operator` the fleet
 /// App applied: is the label stray, and what `champion-hold classify` prints.
 fn classified(thread: &Thread) -> (bool, &'static str) {
