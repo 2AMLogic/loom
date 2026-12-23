@@ -3783,18 +3783,21 @@ deny	write-confinement	X=( "$(echo a b)" ) tee "{{REPO}}/evil.sh" < /dev/null		w
 ask	force-scope	X=(a b) git -C "{{REPO}}" push --for{{}}ce origin HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	array prefix before force push	
 allow	write-confinement	X=(a $X b) cd /tmp/x && echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	array element $X is not the command word; cd tracked	
 deny	write-confinement	X=(a b) $X && echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	unresolvable command word after array prefix -> unknown cwd	
-deny	write-confinement	! pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind ! is tracked	
-deny	write-confinement	time pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind time	
-deny	write-confinement	time -p pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind time -p	
-deny	write-confinement	if true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind then	
-deny	write-confinement	while true; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind do (while)	
-deny	write-confinement	for x in 1; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; done		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind do (for)	
-deny	write-confinement	pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt		main-checkout		open-bug	#16989	popd behind ! restores main cwd	
-deny	write-confinement	pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt		main-checkout		open-bug	#16989	popd behind time restores main cwd	
+deny	write-confinement	! pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind ! is tracked	
+deny	write-confinement	time pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind time	
+deny	write-confinement	time -p pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind time -p	
+deny	write-confinement	if true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind then	
+deny	write-confinement	if false; then :; else pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind else	
+deny	write-confinement	if false; then :; elif true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind elif	
+deny	write-confinement	while true; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (while)	
+deny	write-confinement	until false; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (until)	
+deny	write-confinement	for x in 1; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (for)	
+deny	write-confinement	pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt		main-checkout			#16989	popd behind ! restores main cwd	
+deny	write-confinement	pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt		main-checkout			#16989	popd behind time restores main cwd	
 deny	write-confinement	{ pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; }		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	control: pushd in brace group	
 deny	write-confinement	! cd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	control: cd behind ! fails closed	
 deny	write-confinement	if true; then pushd {{WT}}/src; echo hi > f.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	pending-verdict	#16989	pushd behind keyword fails closed though bash writes in worktree	
-deny	write-confinement	pushd "/tmp/a" >/dev/null; if ( pushd "/tmp/b" >/dev/null ); then popd >/dev/null; fi; echo hi > f		main-checkout		open-bug	#16989	popd behind then returns to main checkout	
+deny	write-confinement	pushd "/tmp/a" >/dev/null; if ( pushd "/tmp/b" >/dev/null ); then popd >/dev/null; fi; echo hi > f		main-checkout			#16989	popd behind then returns to main checkout	
 deny	write-confinement	cd && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd goes to $HOME = main checkout; relative write lands there	
 deny	write-confinement	cd 2>/dev/null && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd with redirection goes to $HOME	
 deny	write-confinement	cd > /dev/null && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd with spaced stdout redirect goes to $HOME	

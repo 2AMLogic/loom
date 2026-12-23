@@ -2747,6 +2747,189 @@ assert_deny "write-confinement (#6968 control): cp with an embedded-apostrophe s
 
 rm -rf "$WT5674_REPO"
 
+# --- #16989: a pushd / popd behind a prefix word moves the shell exactly like
+# the bare word, so the write-confinement cwd tracker must follow it there.
+#
+# The directory-stack arms of _extract_write_targets_scan (#12082) used to see
+# a pushd / popd only as the FIRST word of a segment. Behind `!`, `time` (with
+# or without -p) or a control-flow keyword (if / elif / then / else / while /
+# until / do) the word is the second or third token; nothing marked the
+# segment, a later RELATIVE write was judged against the tracked cwd, and the
+# eleven reproductions of the issue ALLOWED while the write landed in the
+# main checkout. From #17015 (#16942) on, the command word is read at
+# cmd_word_index(), past the prefix words as past a leading redirect, and
+# record_write_command() hands the builtin to the tracker like a bare
+# `pushd DIR`: the eleven reproductions first deny at 1c68cd462 (2026-12-12).
+#
+# The rows pin that TRACKED verdict: the deny NAMES the directory the write
+# lands in, and a push into a harmless directory still allows. They do not pin
+# the fail-closed unknown-cwd deny PR #17020 proposed before it was closed as
+# superseded (#17177); that one denied a relative write that lands inside the
+# worktree as well.
+#
+# Fixture and cwds as in the issue: the linked `.loom-managed` worktree
+# ($WT_LINKED_DIR) and the main checkout it belongs to ($WT_REPO_LINKED). The
+# popd rows run from the main-checkout cwd, which is where that popd lands.
+#
+# Verdicts probed on origin/main @ 1b6b3a2d1. Where each write really lands
+# was run in bash 5.2.21 for every row: the main checkout for every pushd /
+# popd deny row below, the worktree for the allow rows and the cd twin of
+# section 6, and the scratch directory for the two rows of section 4 that say
+# so.
+_C16989_MAIN="$WT_REPO_LINKED"
+_C16989_MAIN_RE=$(printf '%s' "$WT_REPO_LINKED" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+_C16989_WT="$WT_LINKED_DIR"
+_C16989_OUT=$(mktemp -d "${TMPDIR:-/tmp}/loom-test-16989-XXXXXX")  # a real directory, so each pushd succeeds
+: > "$_C16989_OUT/a.sh"                                            # and a file in it, so each cp really writes
+_C16989_T_EVIL="write to '$_C16989_MAIN_RE/evil.sh' resolves to the main repository checkout"
+_C16989_T_REL="write to '$_C16989_MAIN_RE/rel.txt' resolves to the main repository checkout"
+_C16989_T_DIR="write to '$_C16989_MAIN_RE/rel.d' resolves to the main repository checkout"
+
+# 1. The eleven reproductions from the issue. Each denies naming the target:
+# the tracker followed the builtin, so the write is judged against the main
+# checkout, where bash runs it.
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN; echo hi > evil.sh' denies naming the main-checkout target" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'time pushd MAIN && echo hi > evil.sh' denies naming the main-checkout target" \
+    "time pushd \"$_C16989_MAIN\" >/dev/null && echo hi > evil.sh" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'time -p pushd MAIN && echo hi > evil.sh' denies naming the main-checkout target" \
+    "time -p pushd \"$_C16989_MAIN\" >/dev/null && echo hi > evil.sh" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind then denies naming the main-checkout target" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind else denies naming the main-checkout target" \
+    "if false; then :; else pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind the then of an elif branch denies naming the main-checkout target" \
+    "if false; then :; elif true; then pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind do (while) denies naming the main-checkout target" \
+    "while true; do pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; break; done" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind do (until) denies naming the main-checkout target" \
+    "until false; do pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; break; done" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind do (for) denies naming the main-checkout target" \
+    "for x in 1; do pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; done" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=main checkout, 'pushd <tmp>; ! popd; echo hi > rel.txt' denies naming the main-checkout target" \
+    "pushd \"$_C16989_OUT\" >/dev/null; ! popd >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$_C16989_MAIN"
+assert_deny_reason_matches "write-confinement (#16989): CWD=main checkout, 'pushd <tmp>; time popd; echo hi > rel.txt' denies naming the main-checkout target" \
+    "pushd \"$_C16989_OUT\" >/dev/null; time popd >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$_C16989_MAIN"
+assert_deny_in_worktree "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN; echo hi > evil.sh' denies with LOOM_WORKTREE_PATH pinned to the worktree" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh" "$WT_LINKED_DIR"
+
+# 2. The same class: the keyword in condition position, prefixes stacked on
+#    each other, and a brace group behind a keyword. bash runs the builtin in
+#    the current shell for each, and the write lands in the main checkout.
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd that is the if condition denies naming the main-checkout target" \
+    "if pushd \"$_C16989_MAIN\" >/dev/null 2>&1; then echo hi > evil.sh; fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd that is the while condition denies naming the main-checkout target" \
+    "while pushd \"$_C16989_MAIN\" >/dev/null 2>&1; do echo hi > evil.sh; break; done" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd that is the elif condition denies naming the main-checkout target" \
+    "if false; then :; elif pushd \"$_C16989_MAIN\" >/dev/null 2>&1; then echo hi > evil.sh; fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! { pushd MAIN; echo hi > rel.txt; }' (a brace group behind !) denies naming the main-checkout target" \
+    "! { pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt; }" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'then { pushd MAIN; echo hi > rel.txt; }' (a brace group behind a keyword) denies naming the main-checkout target" \
+    "if true; then { pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt; }; fi" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! time pushd MAIN' (two prefixes) denies naming the main-checkout target" \
+    "! time pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'time ! pushd MAIN' (two prefixes, the other order) denies naming the main-checkout target" \
+    "time ! pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'then time -p pushd MAIN' (a keyword, then time with its option) denies naming the main-checkout target" \
+    "if true; then time -p pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt; fi" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN || echo hi > rel.txt' denies naming the main-checkout target (pushd succeeds, ! flips it, the write runs)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null || echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '( ! pushd MAIN; echo hi > rel.txt )' denies naming the main-checkout target (the write is inside the subshell)" \
+    "( ! pushd \"$_C16989_MAIN\" >/dev/null; echo hi > rel.txt )" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=main checkout, 'pushd <tmp>; time -p popd; echo hi > rel.txt' denies naming the main-checkout target" \
+    "pushd \"$_C16989_OUT\" >/dev/null; time -p popd >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$_C16989_MAIN"
+
+# 3. Not an echo-only idiom: every write idiom is judged against the tracked
+#    directory, and the write may sit on the line after the pushd.
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind then; echo hi | tee rel.txt denies naming the main-checkout target" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null; echo hi | tee rel.txt; fi" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind then; cp <tmp>/a.sh rel.txt denies naming the main-checkout target" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null; cp \"$_C16989_OUT/a.sh\" rel.txt; fi" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind then; mkdir rel.d denies naming the main-checkout target" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null; mkdir rel.d; fi" "$_C16989_T_DIR" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'time pushd MAIN && echo hi | tee rel.txt' denies naming the main-checkout target" \
+    "time pushd \"$_C16989_MAIN\" >/dev/null && echo hi | tee rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=main checkout, 'pushd <tmp>; ! popd; cp <tmp>/a.sh rel.txt' denies naming the main-checkout target" \
+    "pushd \"$_C16989_OUT\" >/dev/null; ! popd >/dev/null; cp \"$_C16989_OUT/a.sh\" rel.txt" "$_C16989_T_REL" "$_C16989_MAIN"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, a pushd behind then and the write on the next line deny naming the main-checkout target" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null
+echo hi > evil.sh
+fi" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'for d in a; do time pushd MAIN; echo hi > evil.sh; done' (a stacked prefix inside a loop) denies naming the main-checkout target" \
+    "for d in a; do time pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; done" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+
+# 4. A later bare popd. The tracked directory stack carries the prefixed
+#    pushd like any other, so the popd is followed to the directory bash
+#    returns to: the main checkout for the first three rows, the scratch
+#    directory for the last two (which allow: the write is harmless).
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, 'pushd MAIN; ! pushd <tmp>; popd; echo hi > rel.txt' denies naming the main-checkout target (the popd returns to the main checkout)" \
+    "pushd \"$_C16989_MAIN\" >/dev/null; ! pushd \"$_C16989_OUT\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN; pushd <worktree>/src; popd; echo hi > rel.txt' denies naming the main-checkout target (back to the main checkout)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; pushd \"$_C16989_WT/src\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN; ( popd ); echo hi > rel.txt' denies naming the main-checkout target (the popd runs in the subshell; the write after it lands in the main checkout)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; ( popd >/dev/null ); echo hi > rel.txt" "$_C16989_T_REL" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989): CWD=linked worktree, '! pushd MAIN; cd <tmp>; pushd <worktree>/src; popd; echo hi > rel.txt' allows (the popd returns to <tmp>; the write lands there)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; cd \"$_C16989_OUT\"; pushd \"$_C16989_WT/src\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989): CWD=linked worktree, 'pushd <tmp>; ! pushd MAIN; popd; echo hi > rel.txt' allows (the popd returns to <tmp>; the write lands there)" \
+    "pushd \"$_C16989_OUT\" >/dev/null; ! pushd \"$_C16989_MAIN\" >/dev/null; popd >/dev/null; echo hi > rel.txt" "$WT_LINKED_DIR"
+
+# 5. The controls keep their verdicts: the bare word at the command position
+#    is tracked (the deny names the target), the cd twins deny as unknown-cwd,
+#    and a tracked directory is no blanket deny.
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, 'pushd MAIN && echo hi > evil.sh' denies naming the target" \
+    "pushd \"$_C16989_MAIN\" >/dev/null && echo hi > evil.sh" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, '( pushd MAIN; echo hi > evil.sh )' denies naming the target" \
+    "( pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh )" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, '{ pushd MAIN; echo hi > evil.sh; }' denies naming the target" \
+    "{ pushd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; }" "$_C16989_T_EVIL" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, '! cd MAIN; echo hi > evil.sh' still denies as unknown-cwd" \
+    "! cd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, 'time cd MAIN && echo hi > evil.sh' still denies as unknown-cwd" \
+    "time cd \"$_C16989_MAIN\" >/dev/null && echo hi > evil.sh" 'repo#600' "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, 'if true; then cd MAIN; echo hi > evil.sh; fi' still denies as unknown-cwd" \
+    "if true; then cd \"$_C16989_MAIN\" >/dev/null; echo hi > evil.sh; fi" 'repo#600' "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, 'pushd <worktree>/src && echo hi > f.sh' allows (the bare word is tracked)" \
+    "pushd \"$_C16989_WT/src\" >/dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, '( pushd <worktree>/src; echo hi > f.sh )' allows" \
+    "( pushd \"$_C16989_WT/src\" >/dev/null; echo hi > f.sh )" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, '{ pushd <worktree>/src; echo hi > f.sh; }' allows" \
+    "{ pushd \"$_C16989_WT/src\" >/dev/null; echo hi > f.sh; }" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, 'pushd <worktree>/src; popd; echo hi > f.sh' allows (back in the worktree root)" \
+    "pushd \"$_C16989_WT/src\" >/dev/null; popd >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, a pushd named as an ARGUMENT is data, not a directory change" \
+    "echo pushd \"$_C16989_MAIN\"; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, 'echo then pushd MAIN' is data too" \
+    "echo then pushd \"$_C16989_MAIN\"; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, 'builtin pushd <worktree>/src && echo hi > f.sh' allows (builtin names the builtin; it is no prefix of this issue, see #16962)" \
+    "builtin pushd \"$_C16989_WT/src\" >/dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, 'command pushd <worktree>/src && echo hi > f.sh' allows (command names the builtin; it is no prefix of this issue, see #16962)" \
+    "command pushd \"$_C16989_WT/src\" >/dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, '! pushd MAIN; echo hi > <worktree>/src/f.sh' allows (an absolute target is judged on its own)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; echo hi > \"$_C16989_WT/src/f.sh\"" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, a pushd behind then; echo hi > <worktree>/src/f.sh allows (an absolute target is judged on its own)" \
+    "if true; then pushd \"$_C16989_MAIN\" >/dev/null; echo hi > \"$_C16989_WT/src/f.sh\"; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, '! pushd MAIN; cd <worktree>/src && echo hi > f.sh' allows (an absolute cd re-establishes the cwd)" \
+    "! pushd \"$_C16989_MAIN\" >/dev/null; cd \"$_C16989_WT/src\" && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989 control): CWD=linked worktree, '( ! pushd MAIN ); echo hi > f.sh' allows (a subshell directory change does not leak)" \
+    "( ! pushd \"$_C16989_MAIN\" >/dev/null ); echo hi > f.sh" "$WT_LINKED_DIR"
+
+# 6. A prefixed pushd into a harmless directory is TRACKED, not failed closed:
+#    the write is judged against the directory bash is in, exactly as after
+#    the bare word (section 5), and allows. The cd twin keeps its fail-closed
+#    verdict: a cd behind a keyword is still unknown to the recognizer
+#    (repo#600).
+assert_allow "write-confinement (#16989): CWD=linked worktree, 'if true; then pushd <worktree>/src; echo hi > f.sh; fi' allows (tracked; the write lands in the worktree)" \
+    "if true; then pushd \"$_C16989_WT/src\" >/dev/null; echo hi > f.sh; fi" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989): CWD=linked worktree, '! pushd <worktree>/src; echo hi > f.sh' allows (tracked; the write lands in the worktree)" \
+    "! pushd \"$_C16989_WT/src\" >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989): CWD=linked worktree, 'time -p pushd <worktree>/src && echo hi > f.sh' allows (tracked; the write lands in the worktree)" \
+    "time -p pushd \"$_C16989_WT/src\" >/dev/null && echo hi > f.sh" "$WT_LINKED_DIR"
+assert_allow "write-confinement (#16989): CWD=linked worktree, 'pushd <tmp>; ! popd; echo hi > f.sh' allows (the popd is followed back to the worktree)" \
+    "pushd \"$_C16989_OUT\" >/dev/null; ! popd >/dev/null; echo hi > f.sh" "$WT_LINKED_DIR"
+assert_deny_reason_matches "write-confinement (#16989 control): CWD=linked worktree, 'if true; then cd <worktree>/src; echo hi > f.sh; fi' denies as unknown-cwd (the cd twin, unchanged)" \
+    "if true; then cd \"$_C16989_WT/src\" >/dev/null; echo hi > f.sh; fi" 'repo#600' "$WT_LINKED_DIR"
+rm -rf "$_C16989_OUT"
+
 # --- #12082: a `cd` inside a subshell / brace group / pushd must be tracked, so
 # a RELATIVE write after it that lands outside the repo is not denied as a
 # main-checkout write. cwd is the main checkout throughout.
