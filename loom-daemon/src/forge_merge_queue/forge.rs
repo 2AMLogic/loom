@@ -10,7 +10,10 @@
 use super::authz::{AuthzFacts, Fact};
 use super::group_authz::MemberFacts;
 use super::ops::PrState;
-use crate::claim_reconciliation::{extract_latest_verdict_sha, VerdictKind, VERDICT_HOLD_LABELS};
+use crate::claim_reconciliation::{
+    extract_latest_verdict_sha, verdict_marker_regex, VerdictKind, VERDICT_HOLD_LABELS,
+};
+use chrono::{DateTime, Utc};
 
 /// Judge's approval label.
 pub const APPROVED_LABEL: &str = "loom:pr";
@@ -60,6 +63,14 @@ pub struct GroupRun {
     pub failed_steps: u32,
 }
 
+/// One comment by a **trusted** author with the time the forge created it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedComment {
+    pub body: String,
+    /// RFC 3339; `None` when the forge gave no creation time.
+    pub created_at: Option<String>,
+}
+
 /// Forge operations outside the queue API. Implementations must not put a
 /// credential in any error text.
 pub trait LifecycleForge {
@@ -74,6 +85,14 @@ pub trait LifecycleForge {
     ///
     /// The listing could not be read or filtered.
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String>;
+    /// [`Self::trusted_comments`] with each comment's creation time, for a
+    /// reader that must compare a marker's age with another forge event
+    /// (#17709). Oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The listing could not be read or filtered.
+    fn trusted_comments_dated(&self, pr: u32) -> Result<Vec<TrustedComment>, String>;
     /// # Errors
     ///
     /// The comment was not confirmed posted.
@@ -118,6 +137,26 @@ pub trait LifecycleForge {
 
 fn has(labels: &[String], wanted: &[&str]) -> bool {
     labels.iter().any(|l| wanted.contains(&l.trim()))
+}
+
+/// When the current head was approved: the creation time of the newest
+/// trusted comment carrying an approved verdict marker (the same newest-wins
+/// and 7–40 hex prefix rules as [`facts_from`]), when that marker names
+/// `head`. `None` when no approval names `head` or the forge gave no readable
+/// time for the one that does. Pure.
+#[must_use]
+pub fn latest_approval_at(comments: &[TrustedComment], head: &str) -> Option<DateTime<Utc>> {
+    let re = verdict_marker_regex(VerdictKind::Approved)?;
+    let head = head.to_ascii_lowercase();
+    let (marker, at) = comments.iter().rev().find_map(|c| {
+        let newest = re.captures_iter(&c.body).last()?;
+        Some((newest[1].to_ascii_lowercase(), c.created_at.as_deref()))
+    })?;
+    if marker.len() < 7 || !head.starts_with(&marker) {
+        return None;
+    }
+    let at = DateTime::parse_from_rfc3339(at?).ok()?;
+    Some(at.with_timezone(&Utc))
 }
 
 /// Derive the live authorization facts from one snapshot and the trusted

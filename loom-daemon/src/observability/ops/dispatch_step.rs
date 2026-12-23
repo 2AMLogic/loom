@@ -936,6 +936,7 @@ mod tests {
         let captain = crate::fleet_dispatch::worker::Refusal {
             held_by: Some("host-b".into()),
             retry_after_s: Some(60),
+            hold_kind: None,
         };
         let at: DateTime<Utc> = "2026-10-17T12:00:00Z".parse().unwrap();
         let held = StepDispatch {

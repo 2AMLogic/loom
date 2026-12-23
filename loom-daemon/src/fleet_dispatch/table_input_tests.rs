@@ -553,6 +553,7 @@ fn a_verified_champion_release_only_ends_a_champion_hold() {
                     release: 1,
                     reviews: Some(2),
                     inputs: None,
+                    thread: None,
                 }),
                 ..if complete {
                     fp()
@@ -594,6 +595,55 @@ fn a_verified_champion_release_only_ends_a_champion_hold() {
             }
         }
     }
+}
+
+/// #17697: the run a release bought ended `held`, so the captain stored the
+/// release it evaluated, by head and thread. The operator releases again at
+/// the same head. A new thread lifts the hold before its time; the same
+/// thread is the release that run already evaluated and keeps the timer, and
+/// so is a thread not read (a claim that carries the release alone, from an
+/// older worker or a draw that could not read comments).
+#[test]
+fn a_second_release_at_the_same_head_is_told_apart_by_its_thread() {
+    use crate::step_dispatch::reeval_ladder::HoldObservation;
+    let step = "champion_merge";
+    let seen = |thread: Option<u64>, complete: bool| {
+        inputs(
+            step,
+            InputFingerprint {
+                released_hold: true,
+                hold_observation: Some(HoldObservation {
+                    release: 1,
+                    reviews: None,
+                    inputs: complete.then_some(7),
+                    thread,
+                }),
+                ..if complete {
+                    fp()
+                } else {
+                    InputFingerprint::default()
+                }
+            },
+        )
+    };
+    // What a `champion_held` merge sends: the release it evaluated, alone.
+    let evaluated = seen(Some(10), false);
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CHAMPION_HELD, Some(evaluated.clone()));
+    assert_eq!(stored(&t, 9, step).unwrap().until, at(100 + RUNGS[0]));
+    // The same release, seen whole or alone, and a thread not read.
+    for same in [
+        evaluated,
+        seen(Some(10), true),
+        seen(None, true),
+        seen(None, false),
+    ] {
+        let (reason, _) = refused_as(&claim(&mut t, 160, B, 9, step, Some(&same)));
+        assert_eq!(reason, RefusalReason::Held, "{same:?}");
+    }
+    // A new thread is a new release: the hold and its streak are gone.
+    granted(&claim(&mut t, 200, B, 9, step, Some(&seen(Some(11), true))));
+    assert!(stored(&t, 9, step).is_none());
 }
 
 #[test]

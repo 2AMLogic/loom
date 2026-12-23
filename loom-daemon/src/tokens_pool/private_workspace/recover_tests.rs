@@ -84,6 +84,9 @@ struct Engine {
     /// answer (`sealed_trust` true); `false` simulates a session image that
     /// predates sealed support.
     sealed_trust: BTreeMap<String, bool>,
+    /// Containers whose image answers standing authorizations from the clone
+    /// (#17695).
+    stale_standing_auth: std::collections::BTreeSet<String>,
     /// Per-container `private-workspace prepare` refusals (#17684), by name:
     /// the `error` text the in-container worker answers with. A container
     /// absent here prepares.
@@ -309,11 +312,13 @@ impl Engine {
                 // #15397: addressed by immutable id like the control probe,
                 // and the default answer is a current image.
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
-                let supported = self
-                    .find_name(target)
-                    .map(|name| self.sealed_trust.get(&name).copied().unwrap_or(true))
-                    .unwrap_or(true);
-                Ok(json!({"sealed_trust": supported}).to_string())
+                let name = self.find_name(target).unwrap_or_default();
+                let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
+                let mut report = json!({"sealed_trust": supported});
+                if !self.stale_standing_auth.contains(&name) {
+                    report["dispatched_standing_auth"] = json!(true);
+                }
+                Ok(report.to_string())
             }
             ["exec", rest @ ..] if rest.contains(&"prepare") => {
                 if let Some(error) = rest.iter().find_map(|arg| self.prepare_refusals.get(*arg)) {
@@ -4947,6 +4952,80 @@ fn a_judge_draw_skips_a_stale_image_seat_and_reserves_the_recorded_one() {
     );
     assert!(!probed_capabilities(&env.engine(), OTHER_ID), "a recorded seat is never probed");
     drop(selection);
+    drop(super::tests::reacquire(&bob.dir));
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// #17695: a seat whose image answers `champion.standingAuthorizations` from
+/// the clone's committed config takes no Champion job, before any work in it,
+/// while every other role still runs there.
+#[test]
+#[serial]
+fn champion_passes_over_a_seat_that_cannot_read_the_dispatched_authorizations() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _runtime_env = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_RUNTIME",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    judge_draw_env(&env);
+    // Both guarded roles need recorded hook trust to be offered the seat.
+    let controls = tempfile::tempdir().unwrap();
+    let trusted = super::containment_tests::profile(controls.path(), Some(&[]), &["fresh"]);
+    for file in bundle::PROFILE_CONTROLS {
+        std::fs::copy(trusted.join(file), env.config.profile.join(file)).unwrap();
+    }
+    env.with(|e| {
+        e.stale_standing_auth.insert(env.config.container.clone());
+    });
+    let (_tokens_dir, _tokens) = token_pool();
+    let root = env.workspace.path();
+    let reserve = |role: &str| {
+        dispatch::Selection::prepare_idle(
+            root,
+            None,
+            JobKind::Role,
+            None,
+            "champion-17695",
+            role,
+            dispatch::ForgeNeed::of_role(role),
+            None,
+            false,
+        )
+    };
+    let prepared = |env: &Env| {
+        env.engine()
+            .calls
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "prepare"))
+    };
+
+    let Err(error) = reserve("champion") else {
+        panic!("Champion must not start on an image that reads the committed set");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("alice failed: seat image too old for Champion"),
+        "{error}"
+    );
+    assert!(!prepared(&env), "refused before the clone was touched");
+
+    let judge = reserve("judge").unwrap().unwrap();
+    assert_eq!(judge.name, "alice", "the image still serves other roles");
+    drop(judge);
+    drop(super::tests::reacquire(&env.dir));
+
+    let bob = seed_seat(&env, "bob", OTHER_ID, true);
+    let champion = reserve("champion").unwrap().unwrap();
+    assert_eq!(champion.name, "bob");
+    drop(champion);
     drop(super::tests::reacquire(&bob.dir));
     drop(super::tests::reacquire(&env.dir));
 }

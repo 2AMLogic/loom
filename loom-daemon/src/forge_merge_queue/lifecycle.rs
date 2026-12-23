@@ -29,13 +29,14 @@ use super::authz::{
     CheckConclusion, DenyReason, HandoffError, Revocation, REQUIRED_CHECK_CONTEXT,
 };
 use super::events::{secs_between, EventKind, EventSink, QueueEvent};
-use super::forge::{read_facts, LifecycleForge, RemovalEvent};
+use super::forge::{latest_approval_at, read_facts, LifecycleForge, RemovalEvent};
 use super::grants::{marker_re, CommentGrantStore, GrantRecord};
 use super::group_authz::StatusApi;
 use super::mode::MergeMode;
 use super::ops::{self, DequeueOutcome, EnqueueOutcome, PrState, QueueApi, QueueError};
 use super::removal::{
-    classify, drop_prose, infra_decline_reason, infra_detail, infra_only, route, RemovalKind,
+    classify, drop_prose, infra_decline_reason, infra_detail, infra_only, route, superseded_prose,
+    RemovalKind, Superseded,
 };
 
 /// Everything a lifecycle step needs.
@@ -211,7 +212,9 @@ pub fn reconcile_pr(ctx: &Ctx<'_>, pr: u32) -> Reconciled {
                 }
             }
             None => match &rec {
-                GrantRecord::Live { at, .. } => reconcile_drop(ctx, &store, pr, &rec, at),
+                GrantRecord::Live { at, .. } => {
+                    reconcile_drop(ctx, &store, pr, &rec, at, &status.head_oid)
+                }
                 _ => Reconciled::Continue(None),
             },
         },
@@ -271,12 +274,20 @@ fn confirm_merge(ctx: &Ctx<'_>, pr: u32, rec: &GrantRecord) -> Reconciled {
     }
 }
 
+/// A live grant whose queue entry is gone: find GitHub's removal of it,
+/// revoke the grant and route the removal. The revoke marker is the dedup
+/// point: a later pass sees `Revoked` and never re-routes or re-comments.
+///
+/// `head` is the PR's current head. A removal that is stale news for it
+/// ([`superseded_route`]) is revoked but not routed, and answers
+/// [`Reconciled::Continue`] so a Champion's `step` goes on to the handoff.
 fn reconcile_drop(
     ctx: &Ctx<'_>,
     store: &CommentGrantStore<'_>,
     pr: u32,
     rec: &GrantRecord,
     granted_at: &str,
+    head: &str,
 ) -> Reconciled {
     let removals = match ctx.forge.removals(pr) {
         Ok(r) => r,
@@ -308,17 +319,36 @@ fn reconcile_drop(
         Some(held) => held,
         None => refine_infra(ctx, pr, rec, ev, classify(ev.reason.as_deref())),
     };
-    let prose = drop_prose(kind, ev.reason.as_deref(), Some(&ev.created_at), detail.as_deref());
-    // Revoke (with the verified reason) BEFORE any label transition. The
-    // revoke marker is also the dedup point: a later pass sees `Revoked` and
-    // never re-routes or re-comments this drop.
     let marker = if kind == RemovalKind::DroppedInfra {
         kind.as_str().to_string() // already `dropped-infra`; the bound reads it back
     } else {
         format!("dropped-{}", kind.as_str())
     };
+    // Revoke (with the verified reason) BEFORE any label transition.
+    // A removal handled late can be stale news for the current head (#17709):
+    // the grant is still revoked — it vouched for the head GitHub removed —
+    // but its route would undo a verdict written after it.
+    let why = superseded_route(ctx, pr, rec, head, ev, kind);
+    let prose = match &why {
+        Some(why) => superseded_prose(
+            kind,
+            ev.reason.as_deref(),
+            Some(&ev.created_at),
+            detail.as_deref(),
+            why,
+        ),
+        None => drop_prose(kind, ev.reason.as_deref(), Some(&ev.created_at), detail.as_deref()),
+    };
     if let Err(e) = store.revoke_with(pr, &marker, &prose) {
         return Reconciled::Undetermined(format!("revoke after drop: {e}"));
+    }
+    if let Some(why) = why {
+        ctx.removed_event(pr, rec, kind.as_str().to_string(), ev.reason.clone());
+        return Reconciled::Continue(Some(format!(
+            "drop ({}) {}: authorization revoked, labels unchanged",
+            kind.as_str(),
+            why.note()
+        )));
     }
     let r = route(kind);
     let route_error = if r.add.is_empty() && r.remove.is_empty() {
@@ -332,6 +362,43 @@ fn reconcile_drop(
         raw: ev.reason.clone(),
         route_error,
     }
+}
+
+/// Why a removal's label route does not apply (#17709), or `None` when it is
+/// routed as reported.
+///
+/// - **Earlier head.** The grant's `sha` is not the PR's current `head`, so
+///   GitHub removed a head the PR no longer has; whatever labels the current
+///   head carries are its own verdict's. A [`RemovalKind::Unknown`]
+///   removal is excepted: it still asks a human, whatever head it removed.
+/// - **Later approval, same head.** The newest trusted approval of the
+///   current head was written after the removal.
+///
+/// Both only ever answer from what was read. An unreadable head, an
+/// unreadable dated comment listing, or an approval without a forge creation
+/// time answers `None`: nothing is treated as superseded on a guess.
+fn superseded_route(
+    ctx: &Ctx<'_>,
+    pr: u32,
+    rec: &GrantRecord,
+    head: &str,
+    ev: &RemovalEvent,
+    kind: RemovalKind,
+) -> Option<Superseded> {
+    let GrantRecord::Live { sha, .. } = rec else {
+        return None;
+    };
+    if !head.is_empty() && !head.eq_ignore_ascii_case(sha) {
+        return (kind != RemovalKind::Unknown).then(|| Superseded::EarlierHead {
+            removed: sha.clone(),
+            current: head.to_string(),
+        });
+    }
+    let removed_at = parse(&ev.created_at)?;
+    let approved_at = latest_approval_at(&ctx.forge.trusted_comments_dated(pr).ok()?, head)?;
+    (approved_at > removed_at).then(|| Superseded::LaterApproval {
+        approved_at: approved_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
 }
 
 /// Reclassify a `check-failure` drop as `human-hold` while a Champion hold

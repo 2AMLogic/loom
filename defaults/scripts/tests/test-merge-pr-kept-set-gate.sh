@@ -137,7 +137,7 @@ for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1; do
                     assert_contains "$LAST_OUT" "changes protected files" "the refusal says why" ;;
         unreadable) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNREADABLE pr=7" "the unreadable sentinel names the PR" ;;
         moved)      assert_contains "$LAST_OUT" "stale=deadbeef now=cafef00d" "both heads are named" ;;
-        *)          assert_contains "$LAST_OUT" "first ships in 0.20.172. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
+        *)          assert_contains "$LAST_OUT" "first ships in 0.20.173. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
     esac
 done
 LOOM_DAEMON_BIN="$WORK/no-such-daemon" run_gate
