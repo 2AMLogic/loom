@@ -308,7 +308,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   below the checkout's own — a repository's directory, the gitfile of a
   checkout whose Git directory is elsewhere, or a link — keeps the checkout
   as `contains a nested Git repository (<path>)`. So does a directory laid
-  out as a bare repository. The pass exempts a committed fixture only when
+  out as a bare repository: at least two of a `HEAD` file, a `refs`
+  directory and an `objects` directory, so one whose objects live elsewhere
+  still counts and plain files with those names do not. The pass exempts a
+  committed fixture only when
   it finds blobs in the parent commit for every file in the directory tree.
   A submodule entry records only a commit ID. A directory the search
   cannot list keeps the checkout as `nested Git

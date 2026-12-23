@@ -11,7 +11,14 @@ use std::process::Command;
 use tempfile::TempDir;
 
 pub fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new("git")
+    git_command(dir, args).output().expect("git must spawn")
+}
+
+/// The hermetic command behind [`git_out`], for a test that must add to its
+/// environment (a repository whose objects are named by a variable).
+pub fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .args(args)
         .current_dir(dir)
         // Hermetic even when run from inside a git hook environment.
@@ -28,9 +35,8 @@ pub fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
         .env("GIT_AUTHOR_NAME", "Loom Test")
         .env("GIT_AUTHOR_EMAIL", "loom@example.com")
         .env("GIT_COMMITTER_NAME", "Loom Test")
-        .env("GIT_COMMITTER_EMAIL", "loom@example.com")
-        .output()
-        .expect("git must spawn")
+        .env("GIT_COMMITTER_EMAIL", "loom@example.com");
+    command
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> String {

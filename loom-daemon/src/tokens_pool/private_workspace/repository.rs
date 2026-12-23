@@ -3301,9 +3301,13 @@ pub(super) enum NestedRepository {
 /// - an entry named `.git`, whatever its type: a repository's directory, the
 ///   gitfile of a checkout whose Git directory is elsewhere, or a link to
 ///   one. Git tracks no path of that name, so nothing vouches for it;
-/// - a directory laid out as a bare repository (`objects` beside `HEAD` or
-///   `refs`), unless the checkout tracks everything in it — a committed
-///   fixture, which the checkout's own history restores.
+/// - a directory laid out as a Git directory: at least two of a `HEAD` file,
+///   a `refs` directory and an `objects` directory. Any two, because a
+///   repository may keep its objects elsewhere (`GIT_OBJECT_DIRECTORY`) and
+///   then has only `HEAD` and `refs`; by type, because build output holding
+///   plain files called `objects` and `refs` is not a repository. The
+///   exception is a directory the checkout tracks everything in — a
+///   committed fixture, which the checkout's own history restores.
 ///
 /// A symlink is never followed: removal deletes the link, not its target.
 /// `Err` is a failed Git query.
@@ -3331,17 +3335,21 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
         let listed = std::fs::read_dir(&dir).and_then(|entries| {
             for entry in entries {
                 let entry = entry?;
-                match entry.file_name().to_str() {
-                    Some(".git") => {
-                        git_entry = true;
-                        continue;
-                    }
-                    Some("HEAD") => head = true,
-                    Some("objects") => objects = true,
-                    Some("refs") => refs = true,
+                let name = entry.file_name();
+                if name == ".git" {
+                    git_entry = true;
+                    continue;
+                }
+                // Git's own entries, by name and by type: `HEAD` is never a
+                // directory, and the other two are nothing else.
+                let kind = entry.file_type()?;
+                match name.to_str() {
+                    Some("HEAD") => head = !kind.is_dir(),
+                    Some("objects") => objects = kind.is_dir(),
+                    Some("refs") => refs = kind.is_dir(),
                     _ => {}
                 }
-                if entry.file_type()?.is_dir() {
+                if kind.is_dir() {
                     children.push(entry.path());
                 } else if let Some(fixture) = &fixture {
                     untracked_file |= !fixture.blobs.contains(&entry.path());
@@ -3358,11 +3366,13 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
         if nested && git_entry {
             return Ok(Some(NestedRepository::Found(shown())));
         }
+        // Any two of Git's three entries; one alone is ordinary build output.
+        let git_directory = u8::from(head) + u8::from(objects) + u8::from(refs) >= 2;
         if let Some(fixture) = &fixture {
             if untracked_file {
                 return Ok(Some(NestedRepository::Found(fixture.path.clone())));
             }
-        } else if nested && objects && (head || refs) {
+        } else if nested && git_directory {
             let blobs = committed_blob_paths(checkout, relative)?;
             if blobs.is_empty() {
                 return Ok(Some(NestedRepository::Found(shown())));
