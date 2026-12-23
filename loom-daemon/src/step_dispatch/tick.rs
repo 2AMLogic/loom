@@ -675,7 +675,7 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
         taken.push(ExcludedItem {
             item: c.item.clone(),
             exclusion,
-            gate_until: None,
+            gate: None,
         });
         false
     });

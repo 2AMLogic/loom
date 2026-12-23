@@ -186,6 +186,7 @@ impl Gathered {
         ledger: &super::outcome_ledger::OutcomeLedger,
         now: DateTime<Utc>,
     ) -> super::outcome_ledger::StepCooldowns {
+        use super::outcome_ledger::{CooldownCause, Gate};
         let mut windows = super::outcome_ledger::StepCooldowns::default();
         for input in &self.inputs {
             let item = &input.item;
@@ -198,18 +199,22 @@ impl Gathered {
                 .inputs
                 .as_ref()
                 .and_then(|fp| fp.claim_revision(step.as_str()));
-            if let Some((until, cause)) = ledger
+            if let Some(gate) = ledger
                 .draw_window(target, role, head, item.hold_observation, revision)
-                .filter(|(until, _)| *until > now)
+                .filter(|gate| gate.until > now)
             {
-                windows.insert_caused(target, role, until, Some(cause));
+                windows.insert_gate(target, role, gate);
             }
             if let Some(rung) = self
                 .reevals
                 .get(&target)
                 .filter(|r| r.step == role && r.binds_for_draw(head, item.hold_observation))
             {
-                windows.insert(target, role, rung.due_at(now));
+                windows.insert_gate(
+                    target,
+                    role,
+                    Gate::new(rung.due_at(now), CooldownCause::ForgeLadder),
+                );
             }
         }
         windows

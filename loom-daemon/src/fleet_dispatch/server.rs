@@ -1089,6 +1089,7 @@ impl<I: Identity> Server<I> {
                     call.reason = Some(reason.as_str().to_string());
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
+                    .with_hold_kind(call.hold.as_ref().and_then(|hold| hold.kind.clone()))
                     .with_burst(burst)
             }
         };
