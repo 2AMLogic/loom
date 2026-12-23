@@ -636,18 +636,20 @@ on:
 - **Agent `gh` calls**: the front sends a read to the gateway only when it
   can classify it *and* name its owner for certain.
   - The reads it classifies: `issue|pr view|list`, `pr checks|diff`,
-    `repo view`, `run|workflow view|list`, `label list`, and `gh api <path>`
-    that is not `graphql`, has no method, field or input flag, and uses only
-    flags that shape is known to take.
+    `repo view`, `run|workflow view|list`, `label list`, `gh search
+    issues|prs` confined to exactly one `--repo owner/repo`, and
+    `gh api <path>` that is not `graphql`, has no method, field or input
+    flag, and uses only flags that shape is known to take.
   - A call whose `--json`/`--jq`/`--template` names a `viewer*` value is
     answered for the caller, so it stays on the caller, as do `issue|pr
     status`.
-  - The owner comes from the last `-R` (attached `-Rowner/repo` too), a
-    `repos/<o>/<r>` path, a positional `github.com` URL, `GH_REPO`, or a lone
-    `origin` remote. A flag's value is never read as a URL, and when two
+  - The owner comes from the last `-R` (attached `-Rowner/repo` and
+    `github.com/owner/repo` too), a `repos/<o>/<r>` path, a positional
+    `github.com` URL, `GH_REPO`, or a lone `origin` remote. A flag's value is never read as a URL, and when two
     sources disagree the call stays direct.
   - Everything else stays on the session's credential: every mutation,
-    `gh api -X …`, GraphQL, search, `gh release`, `gh auth git-credential`,
+    `gh api -X …`, GraphQL, any other search (it could come back short on a
+    credential that sees less), `gh release`, `gh auth git-credential`,
     `--watch`, `run view --log`, and any call on a TTY.
   - If the gateway attempt fails with a `5xx` or a transport error, the
     front tries an available reader or sheds. Separate one-shot fronts do

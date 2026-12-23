@@ -188,12 +188,12 @@ pub fn plan(
     }
     let pool = accounting::static_pool(args);
     let (pg, pu) = accounting::pages(args, false, None);
-    // A `--repo` gh resolves some other way (a URL, `HOST/OWNER/REPO`) names
-    // a repo this row cannot: it is left unattributed, never guessed from
-    // the checkout.
+    // A `--repo` gh resolves some other way (a URL, another host's
+    // `HOST/OWNER/REPO`) names a repo this row cannot: it is left
+    // unattributed, never guessed from the checkout.
     let (repo, origin) = if let Some(flag) = repo_flag(&words) {
-        match Some(flag).filter(|r| valid_slug(r)) {
-            Some(repo) => (Some(repo), "target"),
+        match super::read_route::github_slug(&flag) {
+            Some(repo) => (Some(repo.to_string()), "target"),
             None => (None, "none"),
         }
     } else if let Some(repo) =
