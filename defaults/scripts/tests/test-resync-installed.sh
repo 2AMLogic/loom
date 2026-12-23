@@ -2135,6 +2135,55 @@ for STATE in tracked untracked missing; do
     fi
 done
 
+# link_canonical_guard <dir>: turn <dir>'s copied Repo Skills guard into a link.
+link_canonical_guard() {
+    local channel
+    channel="$(mktemp -d "$WORKDIR/channel.XXXXXX")" &&
+        mv "$1/.claude/skills/repo" "$channel/repo" &&
+        ln -s "$channel/repo" "$1/.claude/skills/repo"
+}
+
+echo "Test group 15j: LINKED canonical guard -> an uncommitted edit to a tracked vendored guard is kept (#17668)"
+for STAGED in no yes; do
+    REPO="$(make_fixture)"
+    stage_dispatchers "$REPO" && write_canonical_guard "$REPO" && link_canonical_guard "$REPO" &&
+        write_vendored_source "$REPO" current || exit 1
+    GENERIC="$REPO/.loom/hooks/guard-destructive-generic.sh"
+    printf '#!/usr/bin/env bash\necho older\n' > "$GENERIC"
+    git -C "$REPO" add "$GENERIC" && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
+    echo '# local edit' >> "$GENERIC"
+    [[ "$STAGED" == no ]] || git -C "$REPO" add "$GENERIC"
+    OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
+    if grep -q '# local edit' "$GENERIC"; then
+        pass "(#17668) uncommitted edit kept (staged: $STAGED)"
+    else
+        fail "(#17668) uncommitted edit overwritten (staged: $STAGED): $OUT"
+    fi
+    assert_contains "$OUT" "local fix would be lost" "(#17668) the kept edit is reported (staged: $STAGED)"
+    OUT="$(cd "$REPO" && bash "$SCRIPT" --force 2>&1)"
+    if cmp -s "$GENERIC" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
+        pass "(#17668) --force refreshes it (staged: $STAGED)"
+    else
+        fail "(#17668) --force left it stale (staged: $STAGED): $OUT"
+    fi
+done
+
+echo "Test group 15k: --output where the staged commit links Repo Skills and the primary still has a copy (#17668)"
+REPO="$(make_fixture)"
+stage_dispatchers "$REPO" && write_canonical_guard "$REPO" && write_vendored_source "$REPO" current &&
+    git -C "$REPO" add -A && git -C "$REPO" commit -qm "chore: install Loom v0.0.1" || exit 1
+LINK_WT="$WORKDIR/link-wt"; LINK_STAGE="$WORKDIR/link-stage"
+git -C "$REPO" worktree add -q -b link-repo-skills "$LINK_WT" && link_canonical_guard "$LINK_WT" &&
+    git -C "$LINK_WT" add -A && git -C "$LINK_WT" commit -qm "chore: link Repo Skills" || exit 1
+RC=0; OUT="$(cd "$LINK_WT" && bash "$SCRIPT" --output "$LINK_STAGE" 2>&1)" || RC=$?
+assert_eq 0 "$RC" "(#17668) staged link: --output exits 0"
+if cmp -s "$LINK_STAGE/.loom/hooks/guard-destructive-generic.sh" "$REPO/defaults/hooks/guard-destructive-generic.sh"; then
+    pass "(#17668) staged link: the vendored guard is in the staged tree"
+else
+    fail "(#17668) staged link: the staged tree has no vendored guard: $OUT"
+fi
+rm -rf "$LINK_WT" "$LINK_STAGE"
+
 # --- (#4894) capability-gap canonical guard: vendored guard must be KEPT ----
 # The canonical guard carries the repo#29 VERSION marker but NOT the
 # write-confinement CAPABILITY marker (the Repo Skills 0.7.0 shape that

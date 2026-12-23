@@ -332,11 +332,17 @@ run_dry_run_preview() {
 # shared rule decides (#17473): only a compatible, copied Repo Skills guard can
 # replace it, never a linked one. A copy the target tracks in git also stays: it
 # is shared with every other checkout, as in resync-installed.sh (#4403, #17668).
+# Git's repository variables are cleared first: a spawned agent's GIT_DIR would
+# otherwise answer for its own worktree instead of the target.
 omit_vendored_guard() {
   local target="$1"
   _canonical_guard_replaces_vendored "$target" &&
-    ! git -C "$target" ls-files --error-unmatch -- \
-      .loom/hooks/guard-destructive-generic.sh >/dev/null 2>&1
+    ! (
+      # shellcheck disable=SC2046  # one variable name per line
+      unset $(git rev-parse --local-env-vars)
+      git -C "$target" ls-files --error-unmatch -- \
+        .loom/hooks/guard-destructive-generic.sh
+    ) >/dev/null 2>&1
 }
 
 # Install hooks and CLI wrapper that loom-daemon init doesn't handle.

@@ -1948,6 +1948,17 @@ dst_last_touch_is_install_baseline() {
     return 0
 }
 
+# vendored_guard_has_uncommitted_edit <dst>
+#   True (0) when $dst is the vendored generic guard, tracked, with a staged or
+#   unstaged edit. The commit-based rungs below cannot see such an edit. A
+#   linked Repo Skills guard used to keep resync away from this file, so
+#   refreshing it there (#17668) must not cost the edit. An empty file is damage
+#   to repair, not an edit.
+vendored_guard_has_uncommitted_edit() {
+    [[ "${1##*/}" == guard-destructive-generic.sh && -s "$1" ]] || return 1
+    [[ -n "$(consumer_checkout_git "$WRITE_ROOT" diff --name-only HEAD -- "$1" 2>/dev/null)" ]]
+}
+
 # dst_diverged_from_resync_lineage <dst> [src]
 #   True (0 / success) when this installed copy has diverged from pure upstream
 #   lineage and needs protecting. False (1) when it has not.
@@ -1968,6 +1979,7 @@ dst_last_touch_is_install_baseline() {
 dst_diverged_from_resync_lineage() {
     local dst="$1" src="${2:-}" subject
     dst_matches_installed_version "$src" "$dst" && return 1
+    vendored_guard_has_uncommitted_edit "$dst" && return 0
     dst_last_touch_is_install_baseline "$dst" && return 1
     subject="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%s' -- "$dst" 2>/dev/null)"
     [[ -n "$subject" ]] || return 1
@@ -2745,6 +2757,8 @@ remove_retired_files() {
 # #17668: only a COPIED canonical guard counts. Behind a linked
 # `.claude/skills/repo` the guard is whatever this machine's channel holds, so the
 # vendored one is synced like any other hook: installed, refreshed, never removed.
+# With --output the staged commit can add that link while the primary checkout
+# still holds a copy, so a link in either tree counts.
 
 # Read the two hooks as data, including during --dry-run. Only load code
 # shipped alongside the running resync, just like its other script libraries.
@@ -2758,7 +2772,8 @@ if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
         # shellcheck source=lib/guard-probes.sh
         source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" &&
             _guard_dispatcher_matches_probes "$_incoming_dispatcher" &&
-            _canonical_guard_replaces_vendored "$REPO_ROOT"
+            _canonical_guard_replaces_vendored "$REPO_ROOT" &&
+            ! _canonical_guard_linked "$WRITE_ROOT"
     ); then
     CANONICAL_GUARD_PRESENT=1
 fi

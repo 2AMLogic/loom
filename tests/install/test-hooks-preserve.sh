@@ -451,6 +451,28 @@ for force in false true; do
 done
 
 # ============================================================================
+# Test 14 (#17668): an inherited GIT_DIR, which spawned agents set to their own
+# worktree, must not decide whether the TARGET tracks the vendored guard.
+# ============================================================================
+echo ""
+echo "=== inherited GIT_DIR: the target's own index decides (#17668) ==="
+
+TARGET_DIR14="$(mktemp -d)"
+OTHER_DIR14="$(mktemp -d)"
+git init -q "$TARGET_DIR14"
+git init -q "$OTHER_DIR14"
+install_canonical_repo_skills_guard "$TARGET_DIR14"
+mkdir -p "$TARGET_DIR14/.loom/hooks"
+echo '# vendored' > "$TARGET_DIR14/$GENERIC"
+commit_all "$TARGET_DIR14"
+(
+  export GIT_DIR="$OTHER_DIR14/.git" GIT_WORK_TREE="$OTHER_DIR14"
+  install_hooks_and_cli "$LOOM_ROOT_DIR" "$TARGET_DIR14"
+)
+assert_eq "tracked vendored generic kept despite another repo's GIT_DIR" "yes" "$(has_generic "$TARGET_DIR14")"
+rm -rf "$TARGET_DIR14" "$OTHER_DIR14"
+
+# ============================================================================
 # Summary
 # ============================================================================
 echo ""

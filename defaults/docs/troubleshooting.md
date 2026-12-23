@@ -100,7 +100,11 @@ A deny that says **"No generic command guard can run in this checkout"** comes
 from `guard-destructive.sh` itself: the hook is installed, but the Repo Skills
 guard is missing or incompatible and Loom's vendored copy is not there either
 (#17668). Run `.loom/scripts/resync-installed.sh` from a terminal to restore the
-vendored copy, and commit it if the repo tracks `.loom/hooks/`.
+vendored copy, and commit it if the repo tracks `.loom/hooks/`. If the file is
+there but unreadable, `chmod +r` it. If `.loom/hooks` is a link into a
+machine-level Loom install, resync changes nothing: that install is damaged, so
+run `install.sh --host` from the Loom source, which names the damaged files and
+what to do.
 
 **If you need the session back before you can repair it**, set the escape hatch
 in the environment and relaunch:
