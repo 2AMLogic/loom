@@ -166,10 +166,10 @@ run_dispatcher_json() {
 # canonical (the stub's sentinel), vendored (a deny), none (fail-open, no
 # decision) or MULTI (more than one engine ran). Never none, never MULTI.
 engine_of_out() {
-  local out="$1" canonical=0 vendored=0
-  grep -q 'CANON-RAN' <<<"$out" && canonical=1
-  grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" && vendored=1
-  if (( canonical && vendored )); then echo MULTI
+  local out="$1" canonical vendored
+  canonical="$(grep -o 'CANON-RAN' <<<"$out" | grep -c . || true)"
+  vendored="$(grep -oE '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" | grep -c . || true)"
+  if (( canonical + vendored > 1 )); then echo MULTI
   elif (( canonical )); then echo canonical
   elif (( vendored )); then echo vendored
   else echo none; fi
@@ -466,10 +466,36 @@ pin "$REPO" .loom-project/project.json '{"guards":{"genericGuard":"auto"}}'
 check ".loom-project/project.json names the key first and decides" "canonical" \
   "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 pin "$REPO" .loom-project/project.json '{"guards":{"genericGuard":"vendored"}}'
-check "pinned in .loom-project/project.json: the vendored guard" "vendored" \
+pin "$REPO" .loom/config.json '{}'
+check "pinned in .loom-project/project.json alone: the vendored guard" "vendored" \
   "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
-echo "Case 14b: pinned, but no vendored engine → the compatible canonical guard still decides (#17633)"
+
+# Only guards.genericGuard in valid JSON counts (<label> <expected> <config> [<project tier>]).
+pin_case() {
+  rm -rf "$REPO/.loom-project"
+  pin "$REPO" .loom/config.json "$3"
+  [[ -z "${4:-}" ]] || pin "$REPO" .loom-project/project.json "$4"
+  check "$1" "$2" "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+}
+PINNED='{"guards":{"genericGuard":"vendored"}}'
+pin_case "the pair under another key does not pin" canonical '{"example":{"genericGuard":"vendored"}}'
+pin_case "truncated JSON does not pin" canonical '{"guards":{"genericGuard":"vendored"'
+pin_case "a non-object guards value does not pin" canonical '{"guards":"genericGuard"}'
+pin_case "a JSON-escaped value pins" vendored '{"guards":{"genericGuard":"\u0076endored"}}'
+pin_case "a note naming the key in the project tier does not mask the pin" vendored "$PINNED" '{"note":"genericGuard"}'
+pin_case "the key elsewhere in the project tier does not mask the pin" vendored "$PINNED" '{"x":{"genericGuard":"auto"}}'
+pin_case "an invalid project tier does not mask the pin" vendored "$PINNED" '{"guards":{"genericGuard":"auto"'
+pin_case "null in the project tier has the key and decides" canonical "$PINNED" '{"guards":{"genericGuard":null}}'
+rm -rf "$REPO/.loom-project"
+echo "Case 14b: pinned, but no usable vendored engine → the compatible canonical guard still decides (#17633)"
+: > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check "pinned, empty vendored engine: canonical, never none" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+mkdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check "pinned, a directory in its place: canonical, never none" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+rmdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
 check "pinned, no vendored engine: canonical, never none" "canonical" \
   "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 rm -rf "$(dirname "$(readlink "$REPO/.claude/skills/repo")")" "$REPO"
