@@ -1725,6 +1725,10 @@ pub(super) fn prepare_with(
     Ok(revision)
 }
 
+/// Opens the host's error for a preparation the in-container worker refused;
+/// the worker's own one-line text follows.
+pub(super) const PREPARE_REFUSED: &str = "private workspace preparation refused: ";
+
 fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(String, bool)> {
     let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
@@ -1742,7 +1746,7 @@ fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(
         report_reaped(path);
     }
     if let Some(error) = result["error"].as_str() {
-        bail!("private workspace preparation refused: {error}");
+        bail!("{PREPARE_REFUSED}{error}");
     }
     let revision = result["revision"]
         .as_str()
