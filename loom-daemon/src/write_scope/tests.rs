@@ -926,7 +926,10 @@ fn daemon_write_paths_are_scoped() {
             "claim_reconciliation/unanchored_verdict.rs",
             Via(PASS, "verdict pass: anchor + unmarked-approval re-queue (#9258)"),
         ),
-        ("claim_reconciliation/review_conflict.rs", Via(PASS, "conflict pass")),
+        (
+            "claim_reconciliation/review_conflict.rs",
+            Via(PASS, "conflict pass; `route_rejected` calls the gate itself (#17691)"),
+        ),
         ("claim_reconciliation/merge_sequence.rs", Via(PASS, "merge-sequence pass")),
         ("claim_reconciliation/merge_sequence_stall.rs", Via(PASS, "merge-sequence stall escalation")),
         (

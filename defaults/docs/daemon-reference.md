@@ -4707,16 +4707,33 @@ The per-tree companions above were only ever *stripped* here, never applied: a
 signal, so a Judge could claim a tree that cannot land. `claim_reconciliation::
 review_conflict::reconcile_review_conflicts` runs right after
 `reconcile_pr_verdicts` on the same tick and reads GitHub's `mergeable` for
-open `loom:review-requested` and `loom:merge-conflict` PRs.
+open `loom:review-requested`, `loom:pr` (#12041) and `loom:merge-conflict` PRs.
 
 | Property | Behavior |
 |----------|----------|
 | Kill switch | `LOOM_REVIEW_CONFLICT_RECONCILE` (`0`/`false`/`no`/`off` disables), nested inside `LOOM_STALE_CLAIM_RECONCILE`. Defaults **ON**. |
-| `CONFLICTING` + `loom:review-requested` | Comment, then Judge's own DIRTY transition: `loom:review-requested` → `loom:changes-requested` + `loom:merge-conflict` (routes to Doctor; Judge's review-requested find-work query no longer sees it). The comment carries `<!-- loom:base-conflict flagged -->` **and** a `verdict=changes-requested` verdict-sha marker for the head, so the stale-verdict pass reads it `Fresh` and re-queues it itself once a rebase moves the head. |
+| `CONFLICTING` + `loom:review-requested` or `loom:pr` | Comment, then Judge's own DIRTY transition: `loom:review-requested` / `loom:pr` → `loom:changes-requested` + `loom:merge-conflict` (routes to Doctor; neither Judge's nor Champion's find-work query sees it). An approval is set aside: the PR needs a fresh review. The comment carries `<!-- loom:base-conflict flagged -->` **and** a `verdict=changes-requested` verdict-sha marker for the head, so the stale-verdict pass reads it `Fresh` and re-queues it itself once a rebase moves the head. A flag already standing at this head is not repeated; only the labels are written. |
+| `CONFLICTING` + `loom:pr` + `loom:operator` or `loom:sequenced` | `loom:merge-conflict` is added and nothing else changes; it is removed again once the PR is `MERGEABLE`. |
 | `MERGEABLE` + `loom:merge-conflict` (no head move) | Returned to `loom:review-requested` — **only** if the newest state-changing comment is this pass's flag. A Judge's own DIRTY fallback or any later verdict is never undone here. |
 | `mergeable=UNKNOWN` | No information (GitHub computes it lazily) — no label change in either direction; re-read next tick. |
-| `loom:blocked` / `loom:operator` / `loom:frozen` | Never touched. |
+| `loom:blocked` / `loom:frozen`, and `loom:operator` without `loom:pr` | Never touched. |
 | `loom:reviewing` / `loom:treating` | Left to the agent in flight. |
+
+**After a Champion conflict rejection (#17691).** The pass reaches a workspace
+minutes to an hour apart. A `champion_merge` step that ended `rejected` left
+`loom:pr` on the PR, so every crew could draw it for another merge attempt until
+then. The step's captain release is now kept back until the next step tick, so
+no crew is granted the PR meanwhile. That tick (`step_dispatch::
+conflict_rejection`) re-reads the PR and settles it:
+
+| The PR at that tick | What happens |
+|---------------------|--------------|
+| Left `loom:pr`, was closed, or is `MERGEABLE` | Released as `verdict` (progress), as before. |
+| `CONFLICTING` | The transition above, through the same code. Released as `ci_wait`, a 5-minute hold for hosts whose PR listing predates the labels. The local ledger records `noop` / `base_conflict`. |
+| `UNKNOWN`, unreadable, or a write failed | No release as progress: `ci_wait`, and the PR is asked again on each step tick for up to an hour. |
+
+`LOOM_REVIEW_CONFLICT_RECONCILE=0` turns this off too. A release still kept back
+after 5 minutes is sent as `ci_wait`.
 
 #### Orphaned stacked children (parent closed unmerged, #12760)
 

@@ -20,7 +20,7 @@ fn both_flag_writes_land_each_on_its_own_retry() {
     assert_eq!(calls(&log, "pr edit 8909"), 2, "the relabel: refused, then landed");
     assert_eq!(refreshed.get(), 2, "one refresh per write");
     let lines = std::fs::read_to_string(&log).unwrap();
-    let last = lines.lines().last().unwrap();
+    let last = lines.lines().rfind(|l| l.starts_with("pr ")).unwrap();
     assert!(
         last.contains("--remove-label loom:review-requested")
             && last.contains("--add-label loom:changes-requested")

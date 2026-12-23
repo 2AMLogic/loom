@@ -50,6 +50,14 @@
 //!   current-head recovery signal stands ([`orphan_flag_at_head`]), and an
 //!   `UNKNOWN` or still-`CONFLICTING` head keeps it.
 //!
+//! # A Champion conflict rejection (#17691)
+//!
+//! The pass visits a workspace minutes to an hour apart. A Champion that
+//! rejects an approved PR for a conflict leaves `loom:pr` on it, so until the
+//! next visit every crew could draw it for another merge attempt. The step's
+//! end therefore applies this same transition to that one PR at once
+//! ([`route_rejected`]).
+//!
 //! # What it never does
 //!
 //! - `mergeable=UNKNOWN` (GitHub computes mergeability lazily and reports
@@ -274,6 +282,21 @@ pub fn flag_is_latest(bodies: &[String]) -> bool {
         .is_some_and(|b| b.contains(BASE_CONFLICT_MARKER))
 }
 
+/// Does the newest state-changing comment already flag the conflict at
+/// `head_sha`? Then that comment is the conflict's notice, and only the labels
+/// are missing. A cleared marker, a verdict or a flag for another head after it
+/// ends the conflict it describes. `bodies` as in [`flag_is_latest`].
+#[must_use]
+pub fn flag_stands_at(bodies: &[String], head_sha: &str) -> bool {
+    let at_head = format!("{VERDICT_MARKER_PREFIX}{head_sha} ");
+    flag_is_latest(bodies)
+        && bodies
+            .iter()
+            .rev()
+            .find(|b| b.contains(BASE_CONFLICT_MARKER))
+            .is_some_and(|b| b.contains(&at_head))
+}
+
 /// The flag comment. Carries a changes-requested verdict-sha marker so the
 /// stale-verdict pass treats the new label as a fresh verdict on `head_sha`.
 #[must_use]
@@ -428,12 +451,19 @@ pub fn conflict_candidates(
 }
 
 /// Comment first, then relabel — a failed comment aborts before any label is
-/// touched, so the transition never happens without its audit trail.
+/// touched, so the transition never happens without its audit trail. A flag
+/// already standing at this head ([`flag_stands_at`]: a peer's, or this one's
+/// whose relabel failed) is that trail, so only the labels are written
+/// (#17691). An unreadable thread may hold one: it aborts.
 fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str]) -> Result<()> {
     let n = number.to_string();
-    let body = flag_comment_body_removing(head_sha, removed);
-    // Each write is its own retry (#9247): one refresh, one re-run, each.
-    gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+    let bodies = forge::fetch_comment_bodies(gh_bin, root, number)
+        .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))?;
+    if !flag_stands_at(&bodies, head_sha) {
+        let body = flag_comment_body_removing(head_sha, removed);
+        // Each write is its own retry (#9247): one refresh, one re-run, each.
+        gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+    }
     let mut args = vec!["edit", n.as_str()];
     for label in removed {
         args.extend(["--remove-label", label]);
@@ -540,9 +570,21 @@ pub(super) fn reconcile_review_conflicts_sharing(
         open_pr_listing::mergeable_of(gh_bin, root, n, breaker.as_ref())
     });
     stats.checked = prs.len();
-    let mut attempted_write = false;
+    let attempted_write = apply(gh_bin, root, prs.values(), &mut stats);
+    (stats, (!attempted_write).then_some(raw))
+}
 
-    for pr in prs.values() {
+/// Carry out [`decide_review_conflict`] on each of `prs`, counting what was
+/// done in `stats`. The one implementation of every transition here, for the
+/// pass and for [`route_rejected`]. Returns whether any write was attempted.
+fn apply<'a>(
+    gh_bin: &Path,
+    root: &Path,
+    prs: impl IntoIterator<Item = &'a ConflictPr>,
+    stats: &mut ReviewConflictStats,
+) -> bool {
+    let mut attempted_write = false;
+    for pr in prs {
         match decide_review_conflict(pr) {
             ConflictAction::Flag { head_sha } => {
                 // #9686 deferral: a PR sequenced behind an OPEN predecessor
@@ -751,7 +793,66 @@ pub(super) fn reconcile_review_conflicts_sharing(
             ConflictAction::Keep(_) => {}
         }
     }
-    (stats, (!attempted_write).then_some(raw))
+    attempted_write
+}
+
+/// What [`route_rejected`] found on a PR Champion just rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedPr {
+    /// No conflict to route: GitHub says the PR merges (another criterion
+    /// failed), it left `loom:pr`, or this pass is switched off.
+    NoConflict,
+    /// The PR conflicts with its base, and its labels say so now or a hold or
+    /// an agent in flight owns them.
+    Conflict,
+    /// GitHub has not said yet (`UNKNOWN`), or the transition did not land.
+    /// Try again later.
+    Unsettled,
+}
+
+/// Apply the conflict transition to PR `number` right after a Champion merge
+/// step rejected it (#17691), instead of leaving it drawable until the next
+/// pass. `labels` is a read made just now. Idempotent: a repeated call
+/// finishes a transition that stopped half way and posts no second comment.
+///
+/// Only a conflict is acted on. Clearing one stays the pass's.
+pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32, labels: &[String]) -> RejectedPr {
+    if !super::reconciliation_enabled()
+        || !review_conflict_enabled()
+        || !labels.iter().any(|l| l == APPROVED)
+    {
+        return RejectedPr::NoConflict;
+    }
+    let breaker = BreakerHandle::global(ProbeMode::Inline);
+    let (mergeable, head_sha) =
+        open_pr_listing::mergeable_of(gh_bin, root, number, breaker.as_ref());
+    let pr = ConflictPr {
+        number,
+        head_sha,
+        mergeable,
+        labels: labels.to_vec(),
+        updated_at: None,
+    };
+    match (pr.mergeable, decide_review_conflict(&pr)) {
+        (Mergeable::Mergeable, _) => RejectedPr::NoConflict,
+        (Mergeable::Unknown, _)
+        | (Mergeable::Conflicting, ConflictAction::Keep(ConflictKeepReason::NoHeadSha)) => {
+            RejectedPr::Unsettled
+        }
+        (Mergeable::Conflicting, ConflictAction::Keep(_)) => RejectedPr::Conflict,
+        (Mergeable::Conflicting, _) => {
+            if !crate::write_scope::gate_root_with(root, gh_bin, "conflict rejection") {
+                return RejectedPr::Conflict;
+            }
+            let mut stats = ReviewConflictStats::default();
+            apply(gh_bin, root, [&pr], &mut stats);
+            if stats.flagged + stats.labeled + stats.deferred > 0 {
+                RejectedPr::Conflict
+            } else {
+                RejectedPr::Unsettled
+            }
+        }
+    }
 }
 
 #[cfg(test)]

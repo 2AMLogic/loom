@@ -1,0 +1,136 @@
+//! A Champion merge step's `rejected`, settled against the PR (#17691).
+//!
+//! `rejected` says a criterion failed, not what became of the PR. For a stale
+//! PR the session moved it out of `loom:pr`. For a base conflict it left
+//! `loom:pr` in place, so the next draw on any host was another merge step on
+//! the same conflict, about every two minutes, until the hourly conflict pass
+//! came round.
+//!
+//! So the step's end sends no release for a `rejected` line
+//! ([`crate::fleet_dispatch::worker::defer_release`]): the captain's row stays
+//! and no host is granted the PR. The next step tick settles it here, with the
+//! registry lock released, from a fresh read of the PR:
+//!
+//! | The PR now | Labels | Captain release | Ledger |
+//! |---|---|---|---|
+//! | left `loom:pr`, closed, or merges cleanly | none | `verdict` | as classified |
+//! | conflicts with its base | the conflict pass's own transition ([`route_rejected`]) | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
+//! | `mergeable=UNKNOWN`, or a write failed | none | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
+//! | could not be read | none | `ci_wait` | `probe_failed`, as for any step |
+//!
+//! The labels are what hold a conflicting PR: every host reads them, they
+//! survive a captain restart, and neither time nor a base move ends them. The
+//! `ci_wait` hold (5 min, no inputs) only covers a host whose listing predates
+//! them. It never delays the PR's return: a routed PR gets `loom:pr` back only
+//! from a Judge, whose own verdict clears every hold on the item.
+//!
+//! An unsettled PR is asked again on each later tick for [`RETRY_FOR`]
+//! ([`retry`]), so it reaches Doctor without another Champion session.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::outcome_ledger::{OutcomeClass, StepOutcome, BASE_CONFLICT};
+use crate::claim_reconciliation::review_conflict::{route_rejected, RejectedPr};
+use crate::fleet_dispatch::{table::CI_WAIT_OUTCOME, worker};
+use crate::step_role::StepRole;
+use crate::sweep_registry::step_spawn::ended::EndedStep;
+
+/// How long an unsettled rejection is asked again. The conflict pass was seen
+/// to visit a workspace about once an hour; past that it has the PR.
+pub const RETRY_FOR: Duration = Duration::from_secs(3600);
+
+/// One read of a PR: its labels, and whether it is closed.
+pub(super) type PrRead = (Vec<String>, bool);
+
+/// Unsettled PRs and when to stop asking, per workspace root.
+type Unsettled = HashMap<PathBuf, BTreeMap<u32, Instant>>;
+
+fn unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
+    static UNSETTLED: OnceLock<Mutex<Unsettled>> = OnceLock::new();
+    UNSETTLED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Is `outcome` a merge step's `rejected`, the one this module settles?
+#[must_use]
+pub fn is_rejection(role: StepRole, outcome: &StepOutcome) -> bool {
+    role == StepRole::ChampionMerge
+        && outcome.class == OutcomeClass::Verdict
+        && outcome.reason == "rejected"
+}
+
+fn route(gh_bin: &Path, root: &Path, item: u32, read: Option<&PrRead>) -> RejectedPr {
+    match read {
+        None => RejectedPr::Unsettled,
+        Some((_, true)) => RejectedPr::NoConflict,
+        Some((labels, false)) => route_rejected(gh_bin, root, item, labels),
+    }
+}
+
+/// Settle `step`, whose session reported `line`, given a `read` of its PR made
+/// just now: route a base conflict, send the release its end kept back, and
+/// return the line the ledger classifies. Any other step's line is returned as
+/// it is.
+pub(super) fn settle(
+    gh_bin: &Path,
+    root: &Path,
+    step: &EndedStep,
+    line: Option<StepOutcome>,
+    read: Option<&PrRead>,
+) -> Option<StepOutcome> {
+    let rejected = line.as_ref().is_some_and(|l| is_rejection(step.role, l));
+    let found = if rejected {
+        route(gh_bin, root, step.item, read)
+    } else {
+        RejectedPr::NoConflict
+    };
+    if found == RejectedPr::Unsettled {
+        unsettled()
+            .entry(root.to_path_buf())
+            .or_default()
+            .insert(step.item, Instant::now() + RETRY_FOR);
+    }
+    if found == RejectedPr::NoConflict {
+        worker::release_deferred(&step.sweep_id, OutcomeClass::Verdict.as_str());
+        return line;
+    }
+    log::info!(
+        "work_finder: PR #{} was rejected by {} and is {found:?} against its base (#17691)",
+        step.item,
+        step.sweep_id
+    );
+    worker::release_deferred(&step.sweep_id, CI_WAIT_OUTCOME);
+    Some(StepOutcome::new(OutcomeClass::Noop, BASE_CONFLICT))
+}
+
+/// Does `root` have a rejection to ask about again?
+pub(super) fn has_unsettled(root: &Path) -> bool {
+    unsettled().contains_key(root)
+}
+
+/// Ask again about each unsettled rejection of `root`, `read` giving the PR as
+/// it is now. One that is settled, or was asked about for [`RETRY_FOR`], is
+/// dropped.
+pub(super) fn retry(gh_bin: &Path, root: &Path, read: impl Fn(u32) -> Option<PrRead>) {
+    let waiting = unsettled().remove(root).unwrap_or_default();
+    let now = Instant::now();
+    let left: BTreeMap<u32, Instant> = waiting
+        .into_iter()
+        .filter(|(item, until)| {
+            *until > now
+                && route(gh_bin, root, *item, read(*item).as_ref()) == RejectedPr::Unsettled
+        })
+        .collect();
+    if !left.is_empty() {
+        unsettled().insert(root.to_path_buf(), left);
+    }
+}
+
+#[cfg(test)]
+#[path = "conflict_rejection_tests.rs"]
+mod tests;

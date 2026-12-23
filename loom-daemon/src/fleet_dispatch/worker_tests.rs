@@ -370,6 +370,60 @@ fn an_unclaimed_relaunch_is_pruned_before_shutdown() {
     assert_eq!(release_all(super::super::table::HOST_LOST_OUTCOME), 0);
 }
 
+/// #17691: a deferred release says nothing until it is settled, is sent once,
+/// and is no assignment: no reaper tick takes it for a vanished step. One that
+/// nobody settles goes out as a wait, and a lost host frees one with the rest.
+#[test]
+#[serial]
+fn a_deferred_release_is_sent_once_when_settled_overdue_or_lost() {
+    use crate::fleet_dispatch::table::{CI_WAIT_OUTCOME, HOST_LOST_OUTCOME};
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let ended = |sweep: &str| {
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
+            panic!("granted")
+        };
+        note_spawned(dir.path(), sweep, grant);
+        defer_release(sweep);
+        assert!(state().assignments.is_empty(), "no step runs under it");
+    };
+    ended("merge-1");
+    on_reaper_tick(dir.path(), &[]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(server.requests_to(proto::RELEASE_PATH).is_empty(), "kept back");
+    release_deferred("merge-1", "verdict");
+    release_deferred("merge-1", "verdict");
+    let released = server.wait_for(proto::RELEASE_PATH, 1);
+    assert_eq!(released[0]["assignment_id"], "a-1");
+    assert_eq!(released[0]["outcome"], "verdict");
+
+    ended("merge-2");
+    state().deferred.get_mut("merge-2").unwrap().since =
+        ago(DEFERRED_RELEASE_MAX + Duration::from_secs(1));
+    on_reaper_tick(dir.path(), &[]);
+    let released = server.wait_for(proto::RELEASE_PATH, 2);
+    assert_eq!(released.len(), 2, "the first was sent once: {released:?}");
+    assert_eq!(released[1]["outcome"], CI_WAIT_OUTCOME);
+
+    ended("merge-3");
+    assert_eq!(release_all(HOST_LOST_OUTCOME), 1);
+    let released = server.wait_for(proto::RELEASE_PATH, 3);
+    assert_eq!(released[2]["outcome"], HOST_LOST_OUTCOME);
+
+    // A step now running under the same assignment owns its row.
+    ended("merge-4");
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
+        panic!("granted")
+    };
+    note_spawned(dir.path(), "merge-5", grant);
+    release_deferred("merge-4", "verdict");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.requests_to(proto::RELEASE_PATH).len(), 3);
+    assert_eq!(state().assignments.len(), 1);
+}
+
 /// A granted step that vanished from its registry without an end is
 /// released; a refuse names its reason.
 #[test]

@@ -189,21 +189,13 @@ close is a silent, permanent wrong answer.
 
 **Scenario**: PR was mergeable when Judge approved, but another PR merged first causing conflicts.
 
-**Handling**:
-```bash
-MERGEABLE=$(gh pr view "$PR_NUMBER" --json mergeable --jq '.mergeable')
-if [ "$MERGEABLE" != "MERGEABLE" ]; then
-  echo "FAIL: Merge conflicts detected"
-  # Add comment explaining conflict
-  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "Cannot auto-merge: merge conflicts with base branch"
-fi
-```
+**Handling**: the `mergeable` criterion fails with `CONFLICTING`. Post the one `merge-conflict` comment from `champion-pr-merge.md`'s "PR Rejection Workflow", change no labels, and end the PR as `rejected`.
 
-**Decision**: skip and comment — notify only.
+**Decision**: comment once; the daemon hands the PR to Doctor.
 
-**Rationale**: Conflicts require human/Builder resolution. Champion should not attempt to resolve conflicts.
+**Rationale**: Champion does not resolve conflicts, and nothing it can do at this head changes the answer. When such a PR kept `loom:pr`, crews re-ran Champion on it about every two minutes (#17691). The daemon now swaps `loom:pr` for `loom:changes-requested` + `loom:merge-conflict` as soon as the rejection is recorded.
 
-**Next steps**: Builder or Doctor should resolve conflicts and re-request Judge review.
+**Next steps**: Doctor resolves the conflict and a Judge reviews the result. If the conflict clears at the same head, the daemon returns the PR to `loom:review-requested`.
 
 ---
 
@@ -729,7 +721,7 @@ Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For ex
 | No CI checks | Allow | Continue to merge |
 | Pending CI checks | Skip | Defer to next iteration |
 | Force-push after approval | Allow | If criteria still pass |
-| Merge conflicts | Fail | Comment and skip |
+| Merge conflicts | Route to Doctor | Comment once; the daemon swaps `loom:pr` → `loom:changes-requested` + `loom:merge-conflict` |
 | Stale PR (>24h) | Route to Doctor | Comment once (idempotent marker), swap `loom:pr` → `loom:changes-requested` |
 | Doctor-cycle-capped PR (`loom:blocked` + `loom:changes-requested`) | Three-way on forward progress | Distinct new defects → grant a cycle (remove `loom:blocked` only); same-defect/ambiguous → keep parked with rationale; approach not viable → add `loom:operator`, recommend closing (never close it) |
 | Proposal already recorded as dependency-deferred | Dependency-Defer Fast Path (run FIRST) | `--check-defer` still `DEFER` → block on the open blockers (#11860); `REEVALUATE` → fall through to the Idempotency check |

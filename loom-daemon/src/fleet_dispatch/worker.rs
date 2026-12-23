@@ -61,6 +61,12 @@
 //! under is kept apart from the assignments (no step runs under it), and a
 //! host that is lost frees it with everything else ([`release_all`]).
 //!
+//! A Champion merge step that ends `rejected` (#17691) is released only once
+//! the next step tick has read the PR: [`defer_release`] keeps the grant, so no
+//! host draws the PR in between, and [`release_deferred`] sends the outcome the
+//! read supports. One nobody settles goes out by itself after
+//! [`DEFERRED_RELEASE_MAX`].
+//!
 //! [`release_carries_inputs`]: crate::step_dispatch::input_fingerprint::release_carries_inputs
 //!
 //! # Burst
@@ -132,6 +138,11 @@ pub const URL_KEY: &str = "fleetDispatch.url";
 /// reaper's 30 s, so every reaper round sends one even with jitter, while
 /// the reapers of a host's other repos in the same round do not.
 pub const HEARTBEAT_GAP: Duration = Duration::from_secs(25);
+
+/// How long a deferred release waits for its settle ([`defer_release`]). A few
+/// step ticks (60 s by default), and well under the captain's assignment TTL.
+/// The captain runs one merge per repo, so a grant kept longer would stall it.
+pub const DEFERRED_RELEASE_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// The floor of how long a repo's live set stands without a refresh: three
 /// default reaper periods (30 s each). Past it the repo's reaper is taken to
@@ -347,9 +358,29 @@ struct State {
     /// assignments. The reaper prunes them at their deadlines. A lost host
     /// frees its remaining reservations through [`release_all`].
     relaunch_holds: HashMap<String, (Instant, Grant)>,
+    /// #17691: ended steps whose release waits for their settle
+    /// ([`defer_release`]), by sweep id; `since` is when each was deferred. No
+    /// step runs under them, so they are not assignments.
+    deferred: HashMap<String, Assigned>,
 }
 
 impl State {
+    /// Take out the deferred releases nothing settled within
+    /// [`DEFERRED_RELEASE_MAX`].
+    fn take_overdue_deferred(&mut self, now: Instant) -> Vec<Grant> {
+        let overdue: Vec<String> = self
+            .deferred
+            .iter()
+            .filter(|(_, a)| now.saturating_duration_since(a.since) > DEFERRED_RELEASE_MAX)
+            .map(|(id, _)| id.clone())
+            .collect();
+        overdue
+            .iter()
+            .filter_map(|id| self.deferred.remove(id))
+            .map(|a| a.grant)
+            .collect()
+    }
+
     fn reserve_relaunch(&mut self, grant: &Grant, wait: u64) {
         let until = Instant::now() + super::table::relaunch_hold_duration(wait);
         self.relaunch_holds
@@ -711,6 +742,10 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
     // #16601: the relaunch's own grant (the captain re-granted the held row)
     // ends the hold it waited in.
     s.relaunch_holds.remove(&grant.assignment_id);
+    // #17691: likewise a deferred release of the assignment this step now runs
+    // under: sending it later would end the live row.
+    s.deferred
+        .retain(|_, a| a.grant.assignment_id != grant.assignment_id);
     s.assignments.insert(
         sweep_id.to_string(),
         Assigned {
@@ -788,6 +823,27 @@ pub fn release_with_relaunch(
         outcome
     };
     send_release(&assigned.grant, outcome, inputs, Some(assigned.root), relaunch_in_s);
+}
+
+/// Step `sweep_id` ended, but what to tell the captain needs a forge read its
+/// end cannot make under the registry lock (#17691): keep the grant until
+/// [`release_deferred`]. The captain's row stays, so no other host is granted
+/// the item meanwhile. A no-op for a step the captain never granted.
+pub fn defer_release(sweep_id: &str) {
+    let mut s = state();
+    if let Some(mut assigned) = s.assignments.remove(sweep_id) {
+        assigned.since = Instant::now();
+        s.deferred.insert(sweep_id.to_string(), assigned);
+    }
+}
+
+/// Send the release [`defer_release`] kept back, with no inputs. A no-op for
+/// any other step.
+pub fn release_deferred(sweep_id: &str, outcome: &str) {
+    let Some(assigned) = state().deferred.remove(sweep_id) else {
+        return;
+    };
+    send_release(&assigned.grant, outcome, None, Some(assigned.root), None);
 }
 
 /// Add only this dispatch's successful evidence posts for this repo, PR and
@@ -924,6 +980,7 @@ pub fn release_all(outcome: &str) -> usize {
         s.prune_relaunch_holds(Instant::now());
         std::mem::take(&mut s.assignments)
             .into_values()
+            .chain(std::mem::take(&mut s.deferred).into_values())
             .map(|a| a.grant)
             .chain(
                 std::mem::take(&mut s.relaunch_holds)
@@ -1029,6 +1086,12 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         .host_root
         .clone()
         .unwrap_or_else(|| root.to_path_buf());
+    // #17691: a deferred release whose settle never came (the step tick is
+    // stopped, or the workspace has no forge target) still ends its row.
+    let overdue = state().take_overdue_deferred(Instant::now());
+    for grant in &overdue {
+        send_release(grant, super::table::CI_WAIT_OUTCOME, None, None, None);
+    }
     let (vanished, heartbeat) = {
         let mut s = state();
         s.prune_relaunch_holds(Instant::now());

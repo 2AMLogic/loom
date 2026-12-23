@@ -1081,13 +1081,27 @@ impl SweepRegistry {
                     Utc::now().timestamp(),
                 )
             });
-        crate::fleet_dispatch::worker::release_with_relaunch(
-            sweep_id,
-            release_class,
-            release_reason,
-            release_gate,
-            relaunch_in_s,
-        );
+        // #17691: a merge step that ends `rejected` says a criterion failed,
+        // not that the PR left the merge queue. The step tick's settle reads
+        // the PR with this lock released, routes a base conflict to Doctor and
+        // then releases (`step_dispatch::conflict_rejection`). Until then the
+        // captain's row keeps every host off the PR.
+        let settles_later = !self.config.skip_label_flip
+            && unlined.as_ref().is_some_and(|o| {
+                release_reason == Some(o.outcome.reason.as_str())
+                    && crate::step_dispatch::conflict_rejection::is_rejection(role, &o.outcome)
+            });
+        if settles_later {
+            crate::fleet_dispatch::worker::defer_release(sweep_id);
+        } else {
+            crate::fleet_dispatch::worker::release_with_relaunch(
+                sweep_id,
+                release_class,
+                release_reason,
+                release_gate,
+                relaunch_in_s,
+            );
+        }
         if !self.config.skip_label_flip {
             let reason = grant_refusal
                 .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)

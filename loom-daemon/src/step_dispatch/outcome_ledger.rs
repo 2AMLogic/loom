@@ -15,7 +15,7 @@
 //! |---|---|
 //! | `verdict`, reason `closed` (landed), on an issue | [`Effect::Landed`]: reclassify; never a Builder step again |
 //! | any other `verdict` | [`Effect::Advance`]: the next step comes from the labels |
-//! | `noop`, reason `ci_pending` or `broker_unavailable` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
+//! | `noop`, reason `ci_pending`, `broker_unavailable` or `base_conflict` (#17691) ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
@@ -251,7 +251,14 @@ pub const MEMORY_CEILING: &str = "memory_ceiling";
 /// started after it. `broker_unavailable` (#16588) is a Champion merge step
 /// whose session could not reach the status broker its target requires: the
 /// step's placement was wrong, not the item.
-pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
+pub const EXTERNAL_WAIT_NOOPS: [&str; 3] = ["ci_pending", BROKER_UNAVAILABLE, BASE_CONFLICT];
+
+/// The reason of a Champion merge step that rejected its PR while the PR
+/// conflicts with its base, or while GitHub has not said whether it does
+/// (#17691). The PR waits for Doctor, not for another merge attempt. The step's
+/// settle gives it (`super::conflict_rejection`); it is never an outcome-line
+/// token.
+pub const BASE_CONFLICT: &str = "base_conflict";
 
 /// The reason of a Champion merge step whose execution context could not
 /// resolve or probe the status broker its target requires (#16588): the

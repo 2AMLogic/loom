@@ -322,7 +322,10 @@ echo "PASS: No merge conflicts"
 - `CONFLICTING` - Has merge conflicts (FAIL)
 - `UNKNOWN` - GitHub still calculating, try again later (FAIL)
 
-**Rationale**: Conflicting PRs require human resolution before merging
+**Rationale**: Champion never resolves a conflict and never retries one. On
+`CONFLICTING`, comment through "PR Rejection Workflow" (`merge-conflict`),
+change no labels, and end the PR as `rejected`. The daemon then moves it to
+Doctor's conflict queue (#17691).
 
 **This criterion runs even when the merge is blocked by a hold (#6720).** A held
 PR that drifts into `CONFLICTING` is a *mechanical* state, not a hold condition

@@ -295,7 +295,7 @@ Use Step 5.5 in `./champion-pr-merge.md` after merge. For example, three TODOs a
 | No CI checks | Allow | Continue to merge |
 | Pending CI checks | Skip | Defer to next iteration |
 | Force-push after approval | Allow | If criteria still pass |
-| Merge conflicts | Fail | Comment and skip |
+| Merge conflicts | Route to Doctor | Comment once; the daemon swaps `loom:pr` → `loom:changes-requested` + `loom:merge-conflict` |
 | Stale PR (>24h) | Route to Doctor | Comment once (idempotent marker), swap `loom:pr` → `loom:changes-requested` |
 | Doctor-cycle-capped PR (`loom:blocked` + `loom:changes-requested`) | Three-way on forward progress | Distinct new defects → grant a cycle (remove `loom:blocked` only); same-defect/ambiguous → keep parked with rationale; approach not viable → add `loom:operator`, recommend closing (never close it) |
 | Proposal already recorded as dependency-deferred | Dependency-Defer Fast Path (run FIRST) | `--check-defer` still `DEFER` → block on the open blockers (#11860); `REEVALUATE` → fall through to the Idempotency check |

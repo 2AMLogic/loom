@@ -13,7 +13,9 @@
 //! 2. compute the role's [`PostState`] from that read ([`post_state`]), or
 //!    `None` when no read succeeded, never a default;
 //! 3. read the session's own outcome line from its log
-//!    ([`outcome_ledger::parse_outcome_line`]);
+//!    ([`outcome_ledger::parse_outcome_line`]). A Champion merge step's
+//!    `rejected` is settled against the PR first, which routes a base conflict
+//!    to Doctor and sends the captain release ([`conflict_rejection`], #17691);
 //! 4. [`outcome_ledger::classify`] the two, and record the result
 //!    ([`SweepRegistry::record_step_outcome`]), which arms the cooldowns the
 //!    next draw reads. A Builder attempt that ran on the GLM route and failed
@@ -42,6 +44,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use super::conflict_rejection;
 use super::glm_escalation;
 use super::outcome_ledger::{self, PostState};
 use super::session_ledger;
@@ -408,7 +411,7 @@ pub(crate) fn refusal_forge(
 /// Record every step of `root` that ended since the last tick (module docs).
 pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
     let steps = ended::take(root);
-    if steps.is_empty() {
+    if steps.is_empty() && !conflict_rejection::has_unsettled(root) {
         return;
     }
     let target = registry
@@ -423,6 +426,13 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         }
         return;
     };
+    let read_now = |item: u32| {
+        crate::comment_trust::records::fetch_issue_object(&slug, &item.to_string(), &root, false)
+            .as_ref()
+            .and_then(read_object)
+    };
+    // #17691: rejections an earlier tick could not settle.
+    conflict_rejection::retry(&gh_bin, &root, read_now);
     for step in steps {
         // The claim release's own read, taken before its restore write; else
         // one read now (nothing restored the claim, so nothing moved it).
@@ -431,18 +441,17 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
         // about the item — it is the absence of an observation, so the
         // read-now fallback runs for it exactly as for a step nothing
         // released. Only both reads failing together is `probe_failed`.
+        let mut read = None;
         let post = resolve_post(ended::take_post(&root, &step.sweep_id), || {
-            crate::comment_trust::records::fetch_issue_object(
-                &slug,
-                &step.item.to_string(),
-                &root,
-                false,
-            )
-            .as_ref()
-            .and_then(read_object)
-            .map(|(labels, closed)| post_state(step.role, &labels, closed))
+            read = read_now(step.item);
+            read.as_ref()
+                .map(|(labels, closed)| post_state(step.role, labels, *closed))
         });
-        let mut run = run_of(&step, outcome_line(&step).as_ref(), post);
+        // #17691: a merge step that rejected its PR over a base conflict hands
+        // it to Doctor here, and its held-back captain release goes out.
+        let line =
+            conflict_rejection::settle(&gh_bin, &root, &step, outcome_line(&step), read.as_ref());
+        let mut run = run_of(&step, line.as_ref(), post);
         // #16802: the issue inputs a failed GLM-route Builder attempt ran
         // against, read with the registry lock released.
         if glm_escalation::counts(step.role, run.runtime(), &run.outcome) {

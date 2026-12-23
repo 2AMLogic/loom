@@ -2693,7 +2693,10 @@ echo "PASS: No merge conflicts"
 - `CONFLICTING` - Has merge conflicts (FAIL)
 - `UNKNOWN` - GitHub still calculating, try again later (FAIL)
 
-**Rationale**: Conflicting PRs require human resolution before merging
+**Rationale**: Champion never resolves a conflict and never retries one. On
+`CONFLICTING`, comment through "PR Rejection Workflow" (`merge-conflict`),
+change no labels, and end the PR as `rejected`. The daemon then moves it to
+Doctor's conflict queue (#17691).
 
 **This criterion runs even when the merge is blocked by a hold (#6720).** A held
 PR that drifts into `CONFLICTING` is a *mechanical* state, not a hold condition
@@ -4708,7 +4711,7 @@ Only after that review set `FOLLOWON_TITLE` and `FOLLOWON_BODY_FILE` for this PR
 
 ## PR Rejection Workflow
 
-If ANY safety criterion fails, do NOT merge. How the failure is handled depends on whether it is **transient** (clears on its own or on the next push — pending CI, conflicts being resolved, `UNKNOWN` mergeability), **terminal** (the PR has gone stale and cannot clear without a rebase), a **merge-risk hold** (the `merge-risk` criterion judged the PR to need a human merge), or a **critical-file hold** (the `critical-files` criterion matched a critical-file pattern).
+If ANY safety criterion fails, do NOT merge. How the failure is handled depends on whether it is **transient** (clears on its own or on the next push — pending CI, `UNKNOWN` mergeability), a **merge conflict** (the daemon hands the PR to Doctor), **terminal** (the PR has gone stale and cannot clear without a rebase), a **merge-risk hold** (the `merge-risk` criterion judged the PR to need a human merge), or a **critical-file hold** (the `critical-files` criterion matched a critical-file pattern).
 
 **Merge-risk holds** keep `loom:pr` like a transient failure, but comment **once** behind the `<!-- champion:merge-risk-hold -->` idempotency marker because the condition does not clear on its own, and additionally carry `loom:blocked` with a reason-only park record (#11861; `loom:operator` before, #5502), added alongside the marker and removed alongside its reversal. Beside `loom:pr` with the marker it is the one allowed approval + park pair, which `pr-queue --role champion` keeps serving so the hold is re-evaluated (see [`.loom/docs/label-state-machine.md`](../../../.loom/docs/label-state-machine.md)). Unlike a transient failure, the hold is **sticky**: later ticks re-check it against the release conditions (`loom:auto-merge-ok`, an explicit operator clearing comment, a new push, a new Judge review) rather than re-deriving it from a fresh axis read, and any merge that reverses one carries a mandatory reversal comment (#4742). The exact commands live with the criterion itself — see "Safety Criteria → 2. Merge-Risk Judgment → Sticky holds / Hold behavior"; do not duplicate them here.
 
@@ -4717,6 +4720,8 @@ If ANY safety criterion fails, do NOT merge. How the failure is handled depends 
 ### Transient failures — keep `loom:pr`, retry next tick
 
 Add a comment explaining why, and **keep the `loom:pr` label** so the PR is re-evaluated on the next Champion tick once the blocking condition clears.
+
+**A merge conflict uses the same comment block but is not retried (#17691).** Post it with `CRITERION_KEY=merge-conflict` and leave every label alone. Once Champion ends the PR as `rejected`, the daemon re-reads `mergeable` and swaps `loom:pr` for `loom:changes-requested` + `loom:merge-conflict`, which is Doctor's queue. The PR comes back through a Judge: after Doctor pushes, or as `loom:review-requested` if the conflict clears at the same head. A held PR keeps `loom:pr` (see "Held-PR Health Pass").
 
 **Idempotency guard (mirrors the stale-PR pattern above, #4586; keyed on a stable
 identity rather than freeform prose, #4818).** A static failing criterion (e.g. a
@@ -4765,6 +4770,10 @@ REASON_KEY="<STABLE_IDENTITY>"
 REJECT_MARKER="<!-- champion:reject:$CRITERION_KEY:$REASON_KEY -->"
 REASON="<SPECIFIC_REASON>"  # human-readable prose for the comment body — free to vary
                             # tick to tick; no longer load-bearing for dedup
+WHAT_NEXT="Keeping \`loom:pr\` label. Champion will retry on the next tick once the blocking condition clears."
+if [ "$CRITERION_KEY" = merge-conflict ]; then
+  WHAT_NEXT="Champion will not retry while the conflict stands. The daemon moves this PR to \`loom:changes-requested\` + \`loom:merge-conflict\` for Doctor."
+fi
 
 # Idempotency guard: find the most recently posted rejection comment for this
 # criterion (any REASON_KEY) and compare its marker line, verbatim, against the
@@ -4794,7 +4803,7 @@ Cannot auto-merge:
 - <SPECIFIC_ACTION_1>
 - <SPECIFIC_ACTION_2>
 
-Keeping \`loom:pr\` label. Champion will retry on the next tick once the blocking condition clears.
+$WHAT_NEXT
 
 ---
 *Automated by Champion role*"
@@ -4802,7 +4811,7 @@ Keeping \`loom:pr\` label. Champion will retry on the next tick once the blockin
 fi
 ```
 
-**Do NOT remove the `loom:pr` label for transient failures** — the next tick retries automatically. This guard only gates the *comment*, never the retry itself — a still-failing PR is still re-evaluated (and, once the condition clears, still eligible to merge) on every tick; only the redundant comment is suppressed.
+**Do NOT remove the `loom:pr` label yourself, for a transient failure or a merge conflict** — the next tick retries a transient failure, and the daemon relabels a conflict. This guard only gates the *comment*, never the retry itself — a still-failing PR is still re-evaluated (and, once the condition clears, still eligible to merge) on every tick; only the redundant comment is suppressed.
 
 ### Stale PR (recency check failed), hold-plus-feedback or unheld — comment once, route to Doctor
 
