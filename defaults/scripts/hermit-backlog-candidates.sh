@@ -103,6 +103,10 @@ if declare -F loom_locate_daemon_bin >/dev/null 2>&1; then
 elif command -v loom-daemon >/dev/null 2>&1; then
     DAEMON_BIN="$(command -v loom-daemon)"
 fi
+# The digest author check runs from REPO_ROOT, so a relative path must not move.
+if [[ "$DAEMON_BIN" == */* && "$DAEMON_BIN" != /* ]]; then
+    DAEMON_BIN="$PWD/$DAEMON_BIN"
+fi
 
 # resolve_config_key <dotted.key> <default> <env_override>
 resolve_config_key() {
@@ -276,13 +280,14 @@ if [[ -z "$RESOLVED_NWO" ]]; then
 fi
 
 # Authenticate only rows with Champion's leading marker. Keep the REST author
-# metadata intact for the daemon's repository-specific trust policy.
+# metadata intact for the daemon's trust policy, which it reads from its working
+# directory: run it in the selected project, not wherever the caller stands.
 MARKED_ISSUES="$WORK_DIR/marked-issues.json"
 jq -c 'map(select(.body | strings | startswith("<!-- champion:merge-risk-hold-digest -->"))) | select(length > 0)' \
     "$FLAT_ISSUES" >"$MARKED_ISSUES"
 TRUSTED_DIGEST_NUMS='[]'
 if [[ -s "$MARKED_ISSUES" ]]; then
-    if [[ -z "$DAEMON_BIN" ]] || ! TRUSTED_DIGEST_NUMS="$("$DAEMON_BIN" forge trusted-comments <"$MARKED_ISSUES" | jq -ce 'map(.number)')"; then
+    if [[ -z "$DAEMON_BIN" ]] || ! TRUSTED_DIGEST_NUMS="$( (cd "$REPO_ROOT" && "$DAEMON_BIN" forge trusted-comments) <"$MARKED_ISSUES" | jq -ce 'map(.number)')"; then
         echo "hermit-backlog-candidates: could not verify digest authors; ignoring digest markers" >&2
         TRUSTED_DIGEST_NUMS='[]'
     fi
@@ -322,17 +327,19 @@ jq -n \
             end
         ];
 
+    def is_this_repo: ascii_downcase == ($repo | ascii_downcase);
+
     def extract_keyword_nums($kw):
         "(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)?#[0-9]+\\b" as $ref
         | "(?:[ \\t]*,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+)" as $separator
         | ("(?:" + $kw + ")[*_`]*[ \\t]*:?[*_`]*[ \\t]*") as $keyword
         | ($ref + "(?:" + $separator + $ref + ")*") as $list
-        # Consume standalone refs whole (e.g. other/fixes#33). Only a list
+        # Consume standalone refs whole (e.g. owner/fixes#33). Only a list
         # introduced by a keyword produces a capture.
         | [ tostring
             | scan("\\b(?:" + $ref + "|" + $keyword + "(" + $list + "))"; "i")
             | .[0] | strings | scan($ref) | split("#")
-            | select(.[0] == "" or (.[0] | ascii_downcase) == ($repo | ascii_downcase))
+            | select(.[0] == "" or (.[0] | is_this_repo))
             | .[1] | tonumber
           ];
 
@@ -343,7 +350,11 @@ jq -n \
               + ((.body // "") | extract_keyword_nums("close[sd]?|fix(?:e[sd])?|resolve[sd]?"))
               + [ ((.head.ref // "") | scan("(?:^|/)issue-([0-9]+)(?:[-/]|$)"; "i") | .[0] | tonumber) ]
               + [ ((.closingIssuesReferences // .closing_issues_references // [])[]?
-                   | if type == "object" then .number else . end
+                   | if type != "object" then .
+                     elif .repository.owner.login == null
+                       or ("\(.repository.owner.login)/\(.repository.name)" | is_this_repo) then .number
+                     else empty
+                     end
                    | select(type == "number")) ]
             )[]
         ] | unique;
