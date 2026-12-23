@@ -17,6 +17,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #17659**: worktree-reaper: keep a fixed-name build folder that holds a Git repository
+- **PR #17665**: fix: protect local blockers and Champion's digest from Hermit pruning
+- **PR #17663**: fix(dispatch): leave Champion's hold digest out of Curator dispatch and intake
+- **Issue #17654** (closed): worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it
+- **Issue #17664** (closed): hermit-backlog-candidates.sh offers unprunable issues: misses OWNER/REPO#N references and Champion's hold digest
+- **Issue #17660** (closed): Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877)
+
 ### 2026-12-22
 
 - **PR #17649**: chore(deps): Bump hono from 4.13.18 to 4.13.28 in /mcp-loom
@@ -4278,68 +4287,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #11787** (closed): issue.estimate coverage gap: operator-session curation sets loom:curated by hand and bypasses curation-complete (loom-ui: 58 of 62 curations since the gate have no estimate)
 - **Issue #9957** (closed): daemon: deliberate stops (SIGTERM) are silent autonomy losses — the watchdog goes down with it, the intent marker is deleted, and bootstrap cannot recover
 - **Issue #9081** (closed): guard-background-subagents misses a background Bash started by a foreground subagent: headless sweep exits, Builder's make verify reaped
-
-### 2026-10-23
-
-- **PR #13123**: chore(deps): Bump body-parser from 2.3.0 to 2.4.0 in /mcp-loom
-- **PR #13122**: chore(deps): Bump fast-uri from 3.1.8 to 3.1.9 in /mcp-loom
-- **PR #13119**: feat(telemetry): export Doctor claim lower bound and escalation facts on eta.dispatch_state
-- **PR #13117**: fix(champion): retry unreadable compares and carry a release across the requested change
-- **PR #13116**: docs(champion): close confirmed-superseded PRs during triage
-- **PR #13112**: chore(deps): Bump zod from 4.3.6 to 4.6.7 in /mcp-loom
-- **PR #13111**: refactor: rename lib/loom-tools.sh to lib/repo-root.sh with compat alias
-- **PR #13110**: refactor: drop shadowing assert_* copies from 15 test suites
-- **PR #13108**: fix: record quality metrics against the correlated input id
-- **PR #13106**: feat(merge-pr): port the post-merge stacked-child reconcile to one Rust orchestrator (#8191 slice)
-- **PR #13105**: feat: add epic revisit pass for starved epics
-- **PR #13103**: refactor: route five remaining atomic-write copies through fs_util::write_atomic
-- **PR #13097**: feat(champion): pass the kept-set hold for byte-matching resync PRs
-- **PR #13090**: fix: refuse to commit under a hostname-fallback git identity
-- **PR #13063**: feat: report and reset stale local branches reused by worktree.sh
-- **PR #13043**: fix: compose criticalFilesOnly standing authorizations per critical-file hit
-- **PR #13015**: feat(merge-pr): port the post-merge issue bookkeeping to one Rust orchestrator (#8191 slice)
-- **PR #13014**: feat: publish loom-tools release assets and add a daemon-free tools-only installer
-- **PR #11802**: ci: run Rust tests on label-file and defaults/forge-only PRs
-- **Issue #13115** (closed): Champion: close superseded PRs instead of parking them open under loom:blocked
-- **Issue #13114** (closed): Champion: carry an operator hold release across Doctor rebases when the PR's own diff is unchanged (or only the requested change)
-- **Issue #13109** (closed): Remove 26 shadowing assert_* copies (same arg order) in 15 test suites that already source lib/assert.sh
-- **Issue #13100** (closed): Quality-metrics capture writes input_id=0 so stats joins never match
-- **Issue #13099** (closed): Epic revisit: a periodic role pass that expands starved epics (or escalates them) so the fleet doesn't run dry with open epics
-- **Issue #13096** (closed): Champion: let a Loom resync pass the kept-set hold when every kept-set file byte-matches the upstream tag
-- **Issue #13088** (closed): Workers with no git identity commit as user@hostname; DCO repos then cycle Judge/Doctor before reaching the operator
-- **Issue #13065** (closed): Consolidate ~10 hand-rolled atomic-write helpers into fs_util::write_atomic
-- **Issue #13056** (closed): worktree.sh reuses a weeks-old local branch/worktree for an issue instead of starting from origin/main
-- **Issue #13042** (closed): Champion: let criticalFilesOnly standing authorizations compose per critical file
-- **Issue #12994** (closed): Champion: let the union of eligible criticalFilesOnly classes cover a PR's critical files
-- **Issue #12941** (closed): loom-tools Phase 2e: retire the historical lib/loom-tools.sh name — epic #12708
-- **Issue #12940** (closed): loom-tools Phase 2d: release loom-tools assets and a tools-only installer — epic #12708
-- **Issue #10181** (closed): ci: backend paths filter omits defaults/forge/**, so forge_inventory tests skip on manifest/baseline-only PRs
-- **Issue #10083** (closed): CI path filter skips label_registry Rust tests on label-file-only PRs (how #10072 turned main red)
-- **PR #13067**: refactor: add fs_util::write_atomic and migrate five duplicate helpers
-- **Issue #13094** (closed): [ci-daily] Docker Image Smokes (unfiltered)
-- **PR #13092**: chore(harness): track latest CLIs — codex 0.163.0→0.164.0
-- **PR #13033**: docs: name Champion merge criteria and kept-set entries by meaning, not number
-- **Issue #13030** (closed): Name Champion's criteria and kept-set entries by meaning, not number (criterion #3 → critical-files)
-- **PR #12990**: refactor: share git/ANSI helpers across worktree_cli verb modules
-- **PR #13000**: feat: add Champion ratification hard hold for specs that ratify on merge
-- **PR #13058**: fix: refuse post-verdict approvals when the caller holds no live Judge lease
-- **PR #13002**: feat: hold criterion #3 only on suspect manifest lines
-- **PR #13018**: fix: classify champion blast-eval workflows by capability, not basename
-- **Issue #12985** (closed): Dedupe git/ANSI helpers copied across worktree_cli verb modules
-- **Issue #12992** (closed): Champion: hard-hold PRs whose merge ratifies a spec/decision record (operator-only; never waived)
-- **Issue #13055** (closed): post-verdict.sh accepts a Judge verdict after the Judge's lease reclaim was refused
-- **Issue #12999** (closed): Champion criterion #3: hold critical files on suspect edits (dependencies, sources, build/install hooks), not on any edit
-- **Issue #12988** (closed): Champion blast eval: classify workflows by capability, not basename (align #12677 with #12958)
-- **PR #12996**: fix: anchor labels kept-set globs and ignore comments/GITHUB_TOKEN in forbiddenDiffPatterns
-- **Issue #12995** (closed): Champion: fix pattern over-matches (labels.json kept-set, comment lines, GITHUB_TOKEN) in forbiddenDiffPatterns
-- **PR #13032**: fix: record criterion #3 standing-authorization waivers in pre-merge comment
-- **Issue #13031** (closed): Champion champion_merge merged two PRs touching .github/workflows/ci.yml with no critical-file hold or self-release record
-- **PR #13083**: refactor(mcp-loom): remove empty log-tools stub module
-- **Issue #13079** (closed): Remove empty mcp-loom log-tools stub module (logs.ts)
-- **PR #13080**: fix(safehouse): send dispatch digests without a task_id
-- **Issue #13077** (closed): Narration: dispatch_digest_<seq> task ids collide across hosts and restarts
-- **PR #13084**: refactor(daemon): remove dead classify_input and stale dead_code allows
-- **Issue #13081** (closed): Remove dead InFlightAgent::classify_input and stale allow(dead_code) in activity db
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 
