@@ -126,6 +126,10 @@ rm -f "$WS/.loom/hooks/guard-destructive-generic.sh"
 run --root "$WS"
 assert_eq "a missing generic engine with no Repo Skills guard exits 2" "2" "$RC"
 assert_contains "the missing engine is reported as NO ENGINE" "NO ENGINE" "$ERR"
+: > "$WS/.loom/hooks/guard-destructive-generic.sh"
+run --root "$WS"
+assert_eq "an empty generic engine exits 2 too" "2" "$RC"
+assert_contains "the empty engine is reported as NO ENGINE" "NO ENGINE" "$ERR"
 
 # Which Repo Skills guard covers for it is the dispatcher's decision (#17668), so
 # the stubs are built from the shared marker list the subject reads.

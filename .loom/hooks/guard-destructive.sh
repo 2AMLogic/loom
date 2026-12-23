@@ -118,8 +118,10 @@ _generic_guard_pinned_vendored() {
     done
     return 1
 }
-if [[ -r "$CANONICAL_GUARD" && -f "$VENDORED_GUARD" && -r "$VENDORED_GUARD" && -s "$VENDORED_GUARD" ]] \
-    && _generic_guard_pinned_vendored; then
+_vendored_guard_usable() {
+    [[ -f "$VENDORED_GUARD" && -r "$VENDORED_GUARD" && -s "$VENDORED_GUARD" ]]
+}
+if [[ -r "$CANONICAL_GUARD" ]] && _vendored_guard_usable && _generic_guard_pinned_vendored; then
     exec bash "$VENDORED_GUARD"
 fi
 
@@ -129,7 +131,7 @@ if _canonical_guard_compatible "$CANONICAL_GUARD"; then
     exec bash "$CANONICAL_GUARD"
 fi
 
-if [[ -r "$VENDORED_GUARD" ]]; then
+if _vendored_guard_usable; then
     exec bash "$VENDORED_GUARD"
 fi
 
@@ -144,7 +146,7 @@ elif _canonical_guard_linked "$CANONICAL_ROOT"; then
 else
     PROBLEM="there is no Repo Skills guard (.claude/skills/repo)"
 fi
-MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks."
+MSG="No generic command guard can run in this checkout: $PROBLEM, and Loom's own copy (guard-destructive-generic.sh, next to guard-destructive.sh) is missing, empty or unreadable. Repair, from a terminal in the main checkout: run .loom/scripts/resync-installed.sh, then commit .loom/hooks/guard-destructive-generic.sh if this repository tracks .loom/hooks."
 echo "[loom] BROKEN GUARD INSTALL: $MSG" >&2
 if [[ "${LOOM_GUARD_WIRING_FAILOPEN:-0}" == "1" ]]; then
     printf '{"systemMessage":"%s"}\n' "Commands are running unguarded (LOOM_GUARD_WIRING_FAILOPEN=1). $MSG"

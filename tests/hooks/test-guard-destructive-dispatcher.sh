@@ -356,6 +356,12 @@ check "no guard → exit 0" "0" "$RC"
 OUT="$(LOOM_GUARD_WIRING_FAILOPEN=1 run_dispatcher "$REPO" "$DANGER")"
 check "LOOM_GUARD_WIRING_FAILOPEN=1: allowed, with a warning on stdout" "null yes" \
   "$(jq -r '"\(.hookSpecificOutput.permissionDecision) \(if (.systemMessage | contains("No generic command guard can run")) then "yes" else "no" end)"' <<<"$OUT" 2>/dev/null)"
+# An empty script exits 0 with no decision, so it is not an engine either.
+: > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "empty vendored guard" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+mkdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "a directory in its place" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
 rm -rf "$REPO"
 
 

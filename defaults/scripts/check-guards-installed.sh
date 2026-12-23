@@ -188,7 +188,9 @@ run_check() {
     if grep -qx 'guard-destructive.sh' <<< "$names"; then
         local hooks_dir="$root/.loom/hooks"
         [[ -f "$hooks_dir/guard-destructive.sh" ]] || hooks_dir="$machine_hooks"
-        if [[ ! -r "$hooks_dir/guard-destructive-generic.sh" ]]; then
+        local engine="$hooks_dir/guard-destructive-generic.sh"
+        # An empty file is no engine: it exits 0, which allows everything.
+        if [[ ! -f "$engine" || ! -r "$engine" || ! -s "$engine" ]]; then
             local skills_guard=".claude/skills/repo/hooks/guard-destructive.sh" why
             local repair="Repair: run .loom/scripts/resync-installed.sh (or re-run scripts/install-loom.sh), then commit the restored file if this repo tracks .loom/hooks/"
             # The dispatcher's own probes decide what it would run (#17668).
@@ -202,7 +204,7 @@ run_check() {
                 say "  ${YELLOW}degraded${NC}  guard-destructive-generic.sh — no bundled fallback engine at $hooks_dir; only the Repo Skills guard decides"
             elif _canonical_guard_compatible "$root/$skills_guard"; then
                 why=""
-                problem "  ${YELLOW}LINK ONLY${NC} guard-destructive-generic.sh — missing at $hooks_dir, and the Repo Skills guard is reached through a link. It works on this machine, but another machine's version may be missing or rejected, leaving no generic guard there. $repair"
+                problem "  ${YELLOW}LINK ONLY${NC} guard-destructive-generic.sh — missing, empty or unreadable at $hooks_dir, and the Repo Skills guard is reached through a link. It works on this machine, but another machine's version may be missing or rejected, leaving no generic guard there. $repair"
             elif [[ -e "$root/$skills_guard" ]]; then
                 why="the Repo Skills guard at $root/$skills_guard is unreadable or lacks a check guard-destructive.sh requires"
             elif _canonical_guard_linked "$root"; then
@@ -213,7 +215,7 @@ run_check() {
                 why="no Repo Skills guard found"
             fi
             if [[ -n "$why" ]]; then
-                problem "  ${RED}NO ENGINE${NC}  guard-destructive-generic.sh — missing or unreadable at $hooks_dir, and $why. guard-destructive.sh denies every command. $repair"
+                problem "  ${RED}NO ENGINE${NC}  guard-destructive-generic.sh — missing, empty or unreadable at $hooks_dir, and $why. guard-destructive.sh denies every command. $repair"
                 rc=2
             fi
         fi
