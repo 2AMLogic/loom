@@ -45,7 +45,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -617,6 +617,11 @@ impl<I: Identity> Server<I> {
     /// Set the full-refresh period (`fleetDispatch.queueRefreshSecs`).
     pub fn set_queue_refresh(&self, refresh: Duration) {
         self.queue().set_refresh(refresh);
+    }
+
+    /// Set whose issues the queue's classification trusts (#17660).
+    pub fn set_queue_trust(&self, trust: crate::comment_trust::TrustPolicy) {
+        self.queue().set_trust(trust);
     }
 
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -1941,11 +1946,20 @@ pub async fn run<I: Identity>(
 /// failed pull or read leaves the queue as it was (the failure mode is
 /// staleness, never a wrong entry). Cursors are in memory: a restart
 /// baselines every repo and waits for the first full refresh.
+///
+/// `root` is the captain's own workspace. Its trust rules are resolved with
+/// every worklist read and classify the whole queue (#17660): the fleet's
+/// Apps, its admin roster and a row's own `author_association` hold for every
+/// repo. `forge.trustedCommenters` is this workspace's alone, so a repo whose
+/// worker reads a different list can disagree with the captain about one
+/// issue. The worker's own classification decides what it spawns: it does
+/// not take an offer for an item its own rules pass.
 pub fn spawn_queue_feed<I: Identity>(
     server: Arc<Server<I>>,
     active: crate::forge_mirror::Active,
     http: reqwest::Client,
     origin: String,
+    root: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     use crate::discovery::mirror::MirrorBackend;
     use crate::forge_mirror::wake::{self, Cursors};
@@ -1979,17 +1993,22 @@ pub fn spawn_queue_feed<I: Identity>(
             }
             let backend = if full { &full_backend } else { &change_backend };
             let (active_r, backend_r) = (Arc::clone(&active), Arc::clone(backend));
+            let root_r = root.clone();
             let read = tokio::task::spawn_blocking(move || {
                 let mut backend = backend_r
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                backend.fetch_from(&active_r, chrono::Utc::now())
+                let worklist = backend.fetch_from(&active_r, chrono::Utc::now());
+                // File reads, so resolved here; as fresh as a worker's own
+                // gather, which resolves its rules on every tick.
+                (worklist, crate::comment_trust::TrustPolicy::for_root(&root_r))
             })
             .await;
-            let Ok(worklist) = read else {
+            let Ok((worklist, trust)) = read else {
                 log::warn!("fleet-dispatch: queue worklist read task failed");
                 continue;
             };
+            server.set_queue_trust(trust);
             server.feed_queue(&worklist, if full { None } else { Some(&changed) });
             if full {
                 repos = worklist.slugs();
@@ -2024,12 +2043,15 @@ pub fn queue_refresh_in(effective: &serde_json::Value) -> (Duration, Option<Stri
 
 /// Start the captain's queue from `effective`: apply
 /// `fleetDispatch.queueRefreshSecs`, build the mirror from `forge.mirror`
-/// (key read through `read_key`) and spawn [`spawn_queue_feed`]. The caller
-/// owns the handle for the process lifetime. An unset or unusable mirror
-/// logs a warning and leaves the queue off; it is never a startup failure.
+/// (key read through `read_key`) and spawn [`spawn_queue_feed`], which
+/// classifies under the trust rules of the captain's workspace `root`. The
+/// caller owns the handle for the process lifetime. An unset or unusable
+/// mirror logs a warning and leaves the queue off; it is never a startup
+/// failure.
 pub fn start_queue_feed<I: Identity>(
     server: &Arc<Server<I>>,
     effective: &serde_json::Value,
+    root: &Path,
     read_key: &crate::forge_mirror::KeyReader<'_>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (refresh, warning) = queue_refresh_in(effective);
@@ -2056,7 +2078,7 @@ pub fn start_queue_feed<I: Identity>(
         }
     };
     let origin = active.base_url.clone();
-    Some(spawn_queue_feed(Arc::clone(server), active, http, origin))
+    Some(spawn_queue_feed(Arc::clone(server), active, http, origin, root.to_path_buf()))
 }
 
 /// Spawn the expiry/counter sweep and the roster reload.

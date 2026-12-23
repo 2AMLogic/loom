@@ -5110,6 +5110,11 @@ Each work-finder listing of a workspace also runs a cadence-gated intake pass
 no `loom:*` label gets `loom:triage`, so Curator has one queue. Non-`loom:`
 labels such as `bug` do not count. Issues younger than 2 minutes are skipped (a
 filer may still be labeling), the pass is REST-only, idempotent, and batch-capped.
+Champion's Merge-Risk Hold Digest is the one exception (#17660): an issue with
+the digest's exact title, or a body starting with its marker, whose author the
+comment-trust rules believe is informational, so intake never labels it and the
+step classifier passes it as `digest`, with or without `loom:blocked`. The same
+title or marker from an untrusted author is an ordinary issue.
 `create-issue.sh` also adds `loom:triage` when the caller passes no `loom:*`
 label. **Requires the work finder**, which is opt-in and off by default
 (`LOOM_WORK_FINDER`, below): without it this pass never runs. When the work
