@@ -726,6 +726,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::Blocked
                 | PassReason::Epic
                 | PassReason::Tracker
+                | PassReason::Digest
                 | PassReason::Proposal
                 | PassReason::NoStage
                 | PassReason::Draft
