@@ -55,9 +55,9 @@ case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync in
   # Every difference the dry-run counted, as the path it names: its would-update/create/remove/move and blocked lines (the prune lines are read above). The dry-run reports .loom/ and .claude/ surfaces relative to their directory, so each label is put back into the tree's spelling before it is looked up.
   RS_DRIFT=$(printf '%s\n' "$RS_OUT" | sed -n 's/^[[:space:]]*would \(update\|create\|remove\|move\)[[:space:]]\{1,\}\([^[:space:]]*\).*/\2/p; s/^[[:space:]]*blocked[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' | sort -u)
   RS_BAD=; RS_OTHER=
-  while IFS= read -r RS_REL; do
-    [ -n "$RS_REL" ] || continue
-    case "$RS_REL" in hooks/*|scripts/*|roles/*|docs/*|runtimes/*|bin/*) RS_P=".loom/$RS_REL" ;; commands/loom/*|agents/*) RS_P=".claude/$RS_REL" ;; agents-skills/*) RS_P=".agents/skills/${RS_REL#agents-skills/}" ;; *) RS_P="$RS_REL" ;; esac
+  while IFS= read -r RS_LBL; do
+    [ -n "$RS_LBL" ] || continue
+    case "$RS_LBL" in hooks/*|scripts/*|roles/*|docs/*|runtimes/*|bin/*) RS_P=".loom/$RS_LBL" ;; commands/loom/*|agents/*) RS_P=".claude/$RS_LBL" ;; agents-skills/*) RS_P=".agents/skills/${RS_LBL#agents-skills/}" ;; *) RS_P="$RS_LBL" ;; esac
     if printf '%s\n' "$RS_PATHS" | grep -qxF -- "$RS_P"; then RS_BAD="$RS_BAD $RS_P"; else RS_OTHER="$RS_OTHER $RS_P"; fi
   done <<<"$RS_DRIFT"
   if [ "$RS_RC" = 0 ] || [ "$RS_RC" = 2 ]; then

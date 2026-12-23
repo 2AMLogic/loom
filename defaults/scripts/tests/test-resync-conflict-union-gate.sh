@@ -32,7 +32,7 @@
 #        a non-resync title                -> skipped: no release is fetched
 #        every "cannot run" shape          -> non-zero (fail closed)
 #        the #16188 race                   -> non-zero, naming the entries
-#   2b. the same gate on what blocked 2AMLogic/repo#1472 (#17732): a consumer
+#   2b. the same gate on what blocked example-org/tool-repo#202 (#17732): a consumer
 #       that keeps no tracked manifest, and a PR that carries only some of the
 #       release's outputs:
 #        no manifest, title names a release -> exit 0 (that tag's commit is
@@ -532,7 +532,7 @@ assert_contains "$(out race-pruned)" "already in sync" "the dry-run agrees: the 
 # =====================================================================
 # 2b. No manifest in the tree, and only the PR's own paths judged (#17732)
 # =====================================================================
-# What blocked 2AMLogic/repo#1472, as a fixture. That consumer gitignores
+# What blocked example-org/tool-repo#202, as a fixture. That consumer gitignores
 # .loom/install-metadata.json, so a PR worktree has none and the gate had no
 # release; and the PR's title carried the version as a suffix of the
 # versionless form. Its resync PR deliberately left alone the outputs the repo
