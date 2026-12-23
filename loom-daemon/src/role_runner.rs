@@ -1085,6 +1085,7 @@ fn note_pre_spawn_skip(logs_dir: &Path, role: &str, reason: &str) {
 }
 
 mod launch;
+pub(crate) use launch::failure_class::run_exit_class;
 use launch::run_role_with_timeout;
 
 /// SIGTERM the timed-out child's process group, give it [`TERMINATE_GRACE`]

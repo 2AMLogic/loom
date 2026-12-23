@@ -981,6 +981,7 @@ fn champion_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves
             sweep_id: SWEEP_ID.into(),
             step: StepRole::ChampionMerge,
             item: ITEM,
+            end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
             log: log_path.clone(),
             hold_auth_before: None,
         };
