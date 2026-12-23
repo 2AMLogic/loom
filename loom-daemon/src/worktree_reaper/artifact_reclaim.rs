@@ -12,6 +12,11 @@
 //! symlink at any level, inside the worktree, owned by this user). It
 //! measures every artifact directory it finds, kept or not.
 //!
+//! A fixed-name directory stays if Git lists tracked or non-ignored untracked
+//! files there, or cannot complete the query. Both phases check the directory
+//! itself, independently of changes elsewhere in the worktree. This also
+//! applies to a fixed-name `target/` with a valid Cargo layout (#17671).
+//!
 //! Besides the fixed names, [`collect`] reclaims agent-chosen cargo target
 //! directories at any name (`.loom-target/`, `.loom/target-doctor-<N>/`,
 //! #11193): discovered by content ([`build_tree::discover_build_roots`]) and
@@ -35,9 +40,8 @@
 //! # Nested Git repositories (#17654)
 //!
 //! The worktree's index says nothing about a separate repository inside a
-//! fixed-name directory: `git ls-files` is empty for a nested checkout, a
-//! linked worktree and a bare repository alike, so the tracked-files gate
-//! passes all three. After that gate [`collect`] therefore walks each
+//! fixed-name directory. Even an entirely ignored directory can contain a
+//! nested checkout, a linked worktree or a bare repository. [`collect`] walks each
 //! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
 //! and keeps the whole directory when it finds any, or when the walk cannot
 //! finish. A discovered Cargo root inside that directory shares the parent's
@@ -339,12 +343,49 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     }
 }
 
-/// Why a fixed-name artifact directory the index tracks nothing under must
-/// stay all the same (#17654), or `None` when it may go: it holds a Git
-/// repository of its own, or the walk for one could not finish.
-fn nested_repository_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+/// Check the outer worktree even when the candidate contains Git metadata or
+/// the worktree's own .git file is broken. Scope the query to the physical
+/// directory (`.`, including a different spelling on a case-folding volume)
+/// and its fixed name in the index (which may itself be a tracked entry).
+fn git_files_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(worktree.join(name))
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(["--git-dir=../.git", "--work-tree=..", "--literal-pathspecs"])
+        .args([
+            "ls-files",
+            "-t",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "--",
+            ".",
+        ])
+        .arg(format!("../{name}"))
+        .output();
+    // Git can warn about an unreadable directory and still exit successfully.
+    let Ok(out) = out else {
+        return Some("git cannot run to list files under it".into());
+    };
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Some("git cannot reliably list tracked and untracked files under it".into());
+    }
+    match out.stdout.first() {
+        None => None,
+        Some(b'?') => Some("contains non-ignored untracked files".into()),
+        Some(_) => Some("git tracks files under it: not build output".into()),
+    }
+}
+
+/// Preserve nested repositories (including ignored ones) and explain which
+/// repository was found before asking the enclosing worktree about its files.
+fn fixed_directory_keep_reason(worktree: &Path, name: &str) -> Option<String> {
     match build_tree::nested_repository(worktree, name) {
-        Ok(None) => None,
+        Ok(None) => git_files_keep_reason(worktree, name),
         Ok(Some(found)) => Some(format!(
             "holds a nested Git repository at {found}: its work may exist nowhere else"
         )),
@@ -446,13 +487,7 @@ fn collect_with_discovery(
                 ));
                 continue;
             }
-            let keep_reason = match build_tree::tracks_files_under(&worktree, &name) {
-                Some(false) => nested_repository_keep_reason(&worktree, &name),
-                Some(true) => Some("git tracks files under it: not build output".to_string()),
-                None => Some(
-                    "git cannot list tracked files under it: not proven build output".to_string(),
-                ),
-            };
+            let keep_reason = fixed_directory_keep_reason(&worktree, &name);
             let artifact = dir(&name, measured(&meta, &path));
             match keep_reason {
                 Some(why) => report.kept.push((artifact, why)),
@@ -535,7 +570,7 @@ fn check_removal(
             ))?;
         let identity_error = |e: io::Error| format!("cannot verify directory identity: {e}");
         let before = identity_and_ctime(directory.metadata().map_err(identity_error)?);
-        if let Some(why) = nested_repository_keep_reason(&artifact.worktree, &artifact.name) {
+        if let Some(why) = fixed_directory_keep_reason(&artifact.worktree, &artifact.name) {
             return Err(why);
         }
         check_processes(artifact, path, probes)?;

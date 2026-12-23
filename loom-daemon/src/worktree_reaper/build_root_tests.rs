@@ -387,3 +387,79 @@ fn the_pr_classifier_removes_a_merged_worktree_holding_only_proven_build_output(
         assert_eq!(std::mem::discriminant(&got), std::mem::discriminant(&want), "{name}: {got:?}");
     }
 }
+
+fn check_reportable_notes(
+    class: &WorktreeClass<'_>,
+    below_floor: bool,
+    folder: &str,
+    unrelated: bool,
+) {
+    use crate::test_git_helpers::{commit_file, run as git};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let wt = managed_worktree(&root, &format!("{}-8", class.prefix));
+    git(&wt, &["config", "core.excludesFile", "/dev/null"]);
+    let caches: &[&str] = if folder == "target" {
+        &["node_modules"]
+    } else {
+        &["node_modules", "target"]
+    };
+    let mut ignore = String::from("/.loom-managed\n");
+    for cache in caches {
+        ignore.push_str(&format!("/{cache}/\n"));
+    }
+    commit_file(&wt, ".gitignore", &ignore, "ignore generated output");
+    for cache in caches {
+        write(&wt.join(cache).join("output"), b"generated");
+    }
+    let notes = wt.join(folder).join("notes.md");
+    write(&notes, b"unfinished notes\n");
+    if unrelated {
+        write(&wt.join("other.txt"), b"other work");
+    } else {
+        assert_eq!(git(&wt, &["status", "--porcelain", "-uall"]), format!("?? {folder}/notes.md"));
+    }
+
+    // For a past-grace merged PR the notes alone must keep the entire worktree.
+    let probes = probes(&no_handles, &no_executables);
+    for (pass, dry_run) in [false, false, true].into_iter().enumerate() {
+        if class.prefix == "pr" {
+            assert_eq!((class.classify)(&wt, 8), WorktreeDecision::SkipUncommitted);
+        }
+        let report = if below_floor {
+            reclaim_idle_targets(std::slice::from_ref(&root), dry_run, &probes, &never_stop)
+        } else {
+            reclaim_kept(&root, class, dry_run, Duration::ZERO, &probes, &never_stop)
+        };
+        assert_eq!(fs::read(&notes).unwrap(), b"unfinished notes\n", "{report:?}");
+        assert!(reasons(&report)[folder].contains("untracked"), "{report:?}");
+        let expected = if pass == 0 { caches } else { &[] };
+        let removed: Vec<_> = report.removed.iter().map(|a| a.name.as_str()).collect();
+        let reclaimed: Vec<_> = report
+            .reclaimed
+            .iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        assert_eq!(removed, expected, "{report:?}");
+        assert_eq!(reclaimed, expected, "{report:?}");
+        assert!(caches.iter().all(|cache| !wt.join(cache).exists()));
+    }
+}
+
+#[test]
+#[serial]
+fn reportable_notes_survive_scheduled_and_below_floor_reclaim() {
+    use crate::env_test_support::EnvGuard;
+    use crate::worktree_activity::ACTIVITY_WINDOW_ENV;
+
+    let _env = EnvGuard::set(ACTIVITY_WINDOW_ENV, "0").and_set("LOOM_WORKTREE_ROOT", None);
+    let merged = |wt: &Path, _: u32| decide(wt, &Gates::default());
+    for class in [class("issue", &open_issue), class("pr", &merged)] {
+        for below_floor in [false, true] {
+            check_reportable_notes(&class, below_floor, "coverage", false);
+            check_reportable_notes(&class, below_floor, "coverage", true);
+            check_reportable_notes(&class, below_floor, "target", false);
+        }
+    }
+}
