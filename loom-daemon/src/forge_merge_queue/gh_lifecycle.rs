@@ -568,14 +568,17 @@ fn with_live<R>(
     Live::Ran(f(&ctx, &forge))
 }
 
+/// The merge-group authorization pass for one workspace: evaluate every live
+/// group and publish its status. No-op in direct mode. Called on its own
+/// schedule ([`super::group_schedule`]), not by the claim pass (#17666).
+pub(super) fn group_tick(gh: &Path, root: &Path) {
+    with_live(gh, root, |_, f| super::group_run::tick_groups(&gh.to_string_lossy(), f));
+}
+
 /// The daemon's periodic pass: reconcile every pending queued PR so a drop or
 /// a merge is seen within one successful tick. No-op in direct mode.
 pub fn daemon_tick(gh: &Path, root: &Path) {
-    let gh_s = gh.to_string_lossy().to_string();
-    let Live::Ran(res) = with_live(gh, root, |c, f| {
-        super::group_run::tick_groups(&gh_s, f);
-        sweep(c)
-    }) else {
+    let Live::Ran(res) = with_live(gh, root, |c, _| sweep(c)) else {
         return;
     };
     match res {
@@ -609,6 +612,9 @@ pub fn unresolved_line(why: &str) -> String {
 #[must_use]
 pub fn revoke_for_root(gh: &Path, root: &Path, pr: u32, reason: &str) -> Option<String> {
     match with_live(gh, root, |ctx, forge| {
+        // The group pass runs on another thread: without this, a group it
+        // read as granted could get its `success` posted over this re-fail.
+        let _writes = super::group_run::lock_group_writes();
         revoke_for_transition_groups(ctx, forge, pr, reason).map(|rev| group_transition_line(&rev))
     }) {
         Live::Direct => None,
