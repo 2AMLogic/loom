@@ -19,6 +19,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
+- **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
+- **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
+- **Issue #17441** (closed): notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
+- **Issue #11911** (closed): Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
 - **Issue #16989** (closed): guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
 - **PR #17722**: test(guard): pin a tracked pushd/popd behind a prefix word
 - **Issue #17058** (closed): guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement)
