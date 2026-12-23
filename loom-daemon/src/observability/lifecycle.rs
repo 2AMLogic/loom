@@ -1700,6 +1700,7 @@ pub fn role_invocation_classified(
 ) -> (crate::role_runner::RoleTickOutcome, Option<RoleTrace>, Option<RoleFailure>) {
     let started_at = Utc::now();
     let execution = role_execution_id(role, started_at);
+    let usage_owed = usage_owed::take();
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
@@ -1738,8 +1739,8 @@ pub fn role_invocation_classified(
         failure: failure.clone(),
         judge: judge.clone(),
     });
-    let (result, _) = crate::role_tick_telemetry::classify(&outcome);
-    let result = crate::role_tick_telemetry::result_label(result);
+    let (class, _) = crate::role_tick_telemetry::classify(&outcome);
+    let result = crate::role_tick_telemetry::result_label(class);
     // The fixed-reason admission attributes (deferred-for-load vs rejected vs
     // pool-gated vs mismatch) ride the finish alongside the host state there,
     // and a failure adds its class, exit code and status message (#10640).
@@ -1784,6 +1785,21 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
+    // #15911: once the root closes, nothing in the journal is open, so a stop
+    // before the caller's close pass would leave a run that recovery never
+    // sees and that retires with no usage record of either kind. The debt is
+    // made durable first; that close pass, or recovery, pays it.
+    //
+    // #17552: only for an outcome that close pass reads usage for. It writes
+    // a usage or `usage_missing` span for every `spawned()` result and
+    // neither for any other, so a debt owed on another outcome is one no
+    // live daemon would pay: the journal would be held until the next start
+    // and then marked `run_interrupted` for a run nothing interrupted.
+    if usage_owed && class.spawned() {
+        if let Some(trace) = &trace {
+            usage_owed::owe(&span, trace, role);
+        }
+    }
     finish_execution_inner(
         root,
         &execution,
@@ -1807,6 +1823,7 @@ pub mod role_runtime;
 pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
+pub mod usage_owed;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
     MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,

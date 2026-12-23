@@ -76,6 +76,15 @@ pub const DEFAULT_KEY_FILE: &str = "~/.config/2am/github-write-fleet-roles.key";
 /// Bound on one broker call, matching the status poster's command timeout.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// One answer from the broker: its status, its body text, and the wait its
+/// `Retry-After` header named in whole seconds, when it named one (#17593).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub body: String,
+    pub retry_after_s: Option<u64>,
+}
+
 /// How one request reaches the broker. Injected so the request/response
 /// contract is testable without a network.
 pub trait Transport {
@@ -83,6 +92,20 @@ pub trait Transport {
     /// Returns the HTTP status and the response body text; `Err` is a
     /// transport-level failure (unreachable, timeout, malformed answer).
     fn post_json(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String>;
+
+    /// [`Transport::post_json`] with the answer's `Retry-After` (#17593).
+    /// A transport that cannot read headers keeps this default, which
+    /// reports none.
+    ///
+    /// # Errors
+    /// As [`Transport::post_json`].
+    fn post_json_paced(&self, url: &str, key: &str, body: &str) -> Result<Answer, String> {
+        self.post_json(url, key, body).map(|(status, body)| Answer {
+            status,
+            body,
+            retry_after_s: None,
+        })
+    }
 }
 
 /// The production transport: `reqwest` on a private current-thread runtime,
@@ -93,6 +116,11 @@ pub struct Reqwest;
 
 impl Transport for Reqwest {
     fn post_json(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
+        self.post_json_paced(url, key, body)
+            .map(|answer| (answer.status, answer.body))
+    }
+
+    fn post_json_paced(&self, url: &str, key: &str, body: &str) -> Result<Answer, String> {
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
@@ -115,8 +143,19 @@ impl Transport for Reqwest {
                             .await
                             .map_err(|e| format!("send: {e}"))?;
                         let status = response.status().as_u16();
-                        let text = response.text().await.map_err(|e| format!("body: {e}"))?;
-                        Ok((status, text))
+                        // Whole seconds only: an HTTP-date form is left to
+                        // the body's own fields.
+                        let retry_after_s = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.trim().parse::<u64>().ok());
+                        let body = response.text().await.map_err(|e| format!("body: {e}"))?;
+                        Ok(Answer {
+                            status,
+                            body,
+                            retry_after_s,
+                        })
                     })
                 })
                 .join()
@@ -129,6 +168,10 @@ impl Transport for Reqwest {
 impl<T: Transport> Transport for &T {
     fn post_json(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
         (**self).post_json(url, key, body)
+    }
+
+    fn post_json_paced(&self, url: &str, key: &str, body: &str) -> Result<Answer, String> {
+        (**self).post_json_paced(url, key, body)
     }
 }
 
@@ -411,28 +454,47 @@ impl<T: Transport> Broker<T> {
         if (200..300).contains(&status) {
             serde_json::from_str(&text).map_err(|e| BrokerError::Unreadable(e.to_string()))
         } else {
-            // The broker's one error shape (2am#9336): `{error, detail,
-            // status, request_id}`, plus `applied` on a marker edit that
-            // failed after a write. A 4xx carries `detail`; a 5xx leaves it
-            // out and keeps it for the log. An answer that is not JSON, or
-            // names no `error`, is still a refusal at its status.
-            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let field = |name: &str| {
-                body.get(name)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            };
-            Err(BrokerError::Refused {
-                status,
-                code: field("error").unwrap_or_else(|| "unknown".to_owned()),
-                detail: field("detail").unwrap_or_default(),
-                request_id: field("request_id"),
-                applied: body
-                    .get("applied")
-                    .and_then(|a| serde_json::from_value::<Box<AppliedSteps>>(a.clone()).ok()),
-            })
+            Err(refusal(status, &text))
         }
+    }
+
+    /// One exchange for a caller that reads the answer itself (#17593): the
+    /// status, the body and the `Retry-After` the broker named. A non-2xx is
+    /// an [`Answer`], not an error, so the caller can tell a throttle from a
+    /// policy refusal; [`refusal`] words it. Nothing here retries.
+    ///
+    /// # Errors
+    /// [`BrokerError::Transport`] when the broker could not be reached.
+    pub fn exchange(&self, op: &str, request: &Value) -> Result<Answer, BrokerError> {
+        let url = format!("{}/v1/{op}", self.url.trim_end_matches('/'));
+        self.transport
+            .post_json_paced(&url, &self.key, &request.to_string())
+            .map_err(BrokerError::Transport)
+    }
+}
+
+/// The broker's one error shape (2am#9336) as a [`BrokerError::Refused`]:
+/// `{error, detail, status, request_id}`, plus `applied` on a marker edit
+/// that failed after a write. A 4xx carries `detail`; a 5xx leaves it out
+/// and keeps it for the log. An answer that is not JSON, or names no
+/// `error`, is still a refusal at its status.
+#[must_use]
+pub fn refusal(status: u16, text: &str) -> BrokerError {
+    let body: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    BrokerError::Refused {
+        status,
+        code: field("error").unwrap_or_else(|| "unknown".to_owned()),
+        detail: field("detail").unwrap_or_default(),
+        request_id: field("request_id"),
+        applied: body
+            .get("applied")
+            .and_then(|a| serde_json::from_value::<Box<AppliedSteps>>(a.clone()).ok()),
     }
 }
 
@@ -477,7 +539,7 @@ pub fn notify_request(repo: &str, number: i64, closed: i64) -> (Value, String) {
     )
 }
 
-fn hashed(domain: &[u8], parts: &[&str]) -> String {
+pub(crate) fn hashed(domain: &[u8], parts: &[&str]) -> String {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     h.update(domain);

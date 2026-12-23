@@ -1447,6 +1447,9 @@ and the legacy files are not consulted.
 
 Other files in the store (a README, a host inventory) are never fetched.
 
+`fleet.json` may also carry an optional top-level `burst` block, the fleet's
+burst definition (#17557): see [Burst](#burst--loom-daemon-burst-17557).
+
 **`repos.yml`** — only these keys are read; any others are ignored:
 
 ```yaml
@@ -5166,6 +5169,11 @@ Each work-finder listing of a workspace also runs a cadence-gated intake pass
 no `loom:*` label gets `loom:triage`, so Curator has one queue. Non-`loom:`
 labels such as `bug` do not count. Issues younger than 2 minutes are skipped (a
 filer may still be labeling), the pass is REST-only, idempotent, and batch-capped.
+Champion's Merge-Risk Hold Digest is the one exception (#17660): an issue with
+the digest's exact title, or a body starting with its marker, whose author the
+comment-trust rules believe is informational, so intake never labels it and the
+step classifier passes it as `digest`, with or without `loom:blocked`. The same
+title or marker from an untrusted author is an ordinary issue.
 `create-issue.sh` also adds `loom:triage` when the caller passes no `loom:*`
 label. **Requires the work finder**, which is opt-in and off by default
 (`LOOM_WORK_FINDER`, below): without it this pass never runs. When the work
@@ -6609,8 +6617,11 @@ knobs not yet audited here.
 | `autonomous.workFinder.spawnConcurrency` | — | `4` | How many step spawns the work finder's draw runs at once, each in a different repo (#12298). The draw fills its slots in rounds: each round draws one candidate for up to this many open slots, never two in one repo, runs the one-merge-per-repo gate for them in draw order, then spawns them together, so their resolvers, pre-claims and account-selection polls overlap. The child launches themselves stay serialised host-wide, at least `dispatchStaggerMs` apart across all repos (the #3887 startup-race gap, which is otherwise kept per repo), so a round never starts several children within milliseconds. Results are applied in draw order, and a refused slot draws again in the next round. Within one repo, claims and step-ledger writes stay one at a time and in order; `workFinder.maxConcurrent` and the free slots bound the tick. Before each round the shared GitHub rate-limit breaker is checked: when it has tripped since the tick started, the round is not spawned, its drawn candidates wait for a later tick (`deferred_capacity`, detail `rate_limit_breaker`), and the tick span records `loom.dispatch.spawn_hold`. `1` restores the serial spawns. Positive integer, at most 16; anything else uses the default. **Hot-applies** (read at each tick) |
 | `champion.mergeConcurrencyPerRepo` | `LOOM_CHAMPION_MERGE_CONCURRENCY` | `1` | How many Champion merge steps (`champion_merge` and `champion_hold_reevaluate`, which spawn the same role) may run at once in one repo (#13026). `1` is the serial lane of design §6: a second merge step in the repo leaves the draw pool as `merge_in_flight`. With N > 1 the repo defers its merge steps only once this host and the peers together have N merges in flight, and one tick spawns at most the free slots. `merge-pr.sh`'s head/base re-check and required-check freshness guard remain the only merge gate: a merge whose base moved re-validates or refuses. Set it in fleet `config.defaults` or per repo. Positive integer; zero, negative, fractional or non-numeric values use the default. Peers' merges count through the peer claim view, so the limit is fleet-wide only while peers are reachable (best effort, as before). The tick span records `loom.champion.merge_concurrency` (the largest value among the tick's repos) and `loom.champion.merges_in_flight`. **Queue-mode repos scale it with demand (#13367):** with `champion.mergeMode: queue` the effective limit is `clamp(ceil(eligible / laneK), configured value, 5)`, where `eligible` is the repo's `champion_merge` pool this tick, `laneK` is `autonomous.roleRunner.demandWidth.laneK` (default 10) and `5` is GitHub's default `max_entries_to_build` (the ruleset is not read per tick); the configured value is the floor, and a direct-mode repo keeps it unchanged. An approved PR flagged `loom:merge-conflict` is excluded before spawn as `PassReason::Conflicting` (Doctor's conflict queue owns it) and shows in `pick.decision` `excluded` with reason `conflicting`; the span's `loom.champion.merge_concurrency` is the effective limit. `loom.champion.merge_eligible` is the eligible `champion_merge` count summed across the tick's repos (`0`, not absent, when none). **Why is the merge queue half empty?** Group the tick spans (`loom.dispatch.draws` present) by `loom.champion.merge_eligible`, `loom.champion.merge_concurrency` and `loom.champion.merges_in_flight`: eligible high with in-flight below concurrency means the draw is the bottleneck (see `loom.dispatch.passes`); in-flight at concurrency means the limit is; eligible near zero means the debt is not approved yet. **Hot-applies** (read at each tick) |
 | `forge.mirror.discovery` | — | `"direct"` | The discovery chain a daemon walks each step tick (#12311). Without `forge.mirror`, the worker lists per repo. A configured `forge.gateway` can still route listings for owners with a live gateway profile. With both blocks unset, the worker uses its own `gh` credential. With a `forge.mirror` block, `"direct"` (the default, including the retired `"per_call"` spelling, #12307) lists per repo. `"worklist"` uses one `GET /v1/mirror/worklist` per tick, conditional on the last `ETag` (a `304` reuses the one in-memory `(etag, body)`, which is replaced every tick, dropped on restart and never persisted or merged with change events). Select `"direct"` to bypass the worklist while keeping the change stream. On `"worklist"`, a failed request sends every requested repo to the fallback listing. If the response omits a repo, its status is not `ok`, or its watermark cannot vouch for it, only that repo falls back. The fallback tiers are outage modes and **capped**: a repo is listed at most once per work-finder interval (the backstop pace; between listings the tick draws from that repo's last listing, held in memory only), and a gateway reserve `429` ends the tick's discovery with `loom.discovery.fallback_reason = reserve`, draws from the last listing and leaves `rate_limit_breaker` alone. A repo no tier answers for is tier `none`: nothing is drawn from it that tick, and running sessions are unaffected. There is never a writer tier. The `loom.dispatch.tick` span records `loom.discovery.tier`. The `gateway` tier identifies the configured listing tier. Use `route` on `loom.forge.calls` to see the path each request took (see `telemetry-schema.md`). On a worklist host the step gather's per-item reads follow the snapshot too (#12317): CI at a Judge head comes from the PR's check summary (pending, started inside the 6-hour window, holds the step), and stage-entry time from the row's `labels_at`; `pr_planning` and `stage_entry.events` reads happen only for a head with no summary (counted in `loom.discovery.live_reads.ci`) or a row with no `labels_at`. Examples of calls that can still reach GitHub in worklist mode include the landed pre-filter's closes-graph (`loom.discovery.live_reads.landed`) and the hold markers of `loom:blocked` PRs (`loom.discovery.live_reads.markers`), both tagged `purpose = discovery`. The direct backend is unchanged. Claim, lease, label-transition and merge reads never read the snapshot. Replaces #12306's `autonomous.workFinder.discovery`, still read as an alias when this key is unset (`"mirror"` is `"worklist"`). **Hot-applies** (read at each tick) |
+| `forge.writeWorker.enabled` | `LOOM_FORGE_WRITE_WORKER` (`1`/`0`, overrides either way) | `false` | Send fleet roles' ordinary issue and PR comments and eligible priority-only filings through the `github-write` Worker instead of direct to GitHub on the dispatch credential (#17593). Off by default, and with it off nothing reads the caller key or opens a connection. Routed writes, direct writes with their reasons, and what a throttle or a policy refusal does: [`github-authentication.md` § Content-creating writes through the write Worker](github-authentication.md#content-creating-writes-through-the-write-worker-17593). Read by each command when it runs, from the workspace of its working directory |
+| `forge.writeWorker.createLabels` | — | `["loom:important", "loom:very-important"]` | The `loom:` labels the Worker's policy sets at create for this fleet's caller (#17593). A filing that asks for any other `loom:` label is filed direct without asking the Worker. The list replaces the default. Proposal and intake stage labels always keep a filing direct until the Worker can provide provenance accepted by the promotion gate |
 | `autonomous.workFinder.landedPrefilter` | — | `false` | The landed pre-filter (#11853): before a `loom:issue` candidate without an open PR is dispatched, one batched GraphQL closes-graph query per workspace asks whether a PR that closes it has merged while it stays open, and routes such an issue to Curator (`loom:triage`) instead of a Builder. **Off by default since #12205** (it cost about 1.5k dispatch-App GraphQL calls an hour fleet-wide). Off, it makes no forge call and every candidate is dispatched as before #11853: a landed-but-open issue can reach a Builder again, bounded by the #11429 journal check, the 2.5 closed-issue guard and the no-op cooldown. On, the query asks only candidates without an open linked PR, at most once per half `LANDED_RECHECK` (15 min) per workspace, backs off 5 min after an unanswered query, and is a repo-targeted Hygiene read (reader pool or gateway; shed, never moved to the writer, when the readers are out of budget). `true` turns it on; anything else is off. **Hot-applies** (read on every call) |
-| `fleetDispatch.enabled` / `fleetDispatch.url` | — | `false` / unset | Captain-assigned dispatch, Phase 1 (#12450): with both set (normally in the per-host tier the fleet state store renders), each step claim first asks the captain's fleet-dispatch server at `url`. A refusal (`held`, `not_eligible`, `cap`) is a pass with no forge call; a grant runs today's pre-claim unchanged; `grace`, or no answer within 2 s (unreachable, a non-2xx, `403` included, logged at ERROR), claims as today. Three failed calls in a row enter fallback (no captain calls, one round per tick, no free `claim_lost`) until the heartbeat, which rides the reaper's 30 s tick, has succeeded for 5 minutes. If a repo's reaper stops refreshing its live steps, another repo's reaper tick drops them from the heartbeat once they exceed the stale window (three reaper intervals, at least 90 s) and releases their grants as `failed`. Off, nothing is called and dispatch is unchanged. **Hot-applies** (read on every use) |
+| `fleetDispatch.writeBudgetPerHour` | — | `1800` | **Fleet key** (`config.defaults` alone; the host tiers do not overlay it), read by the captain on every roster reload (#17578, sized by #17602): content-creating writes an hour it grants the fleet's writer identity. A positive whole number `1..=10000` (a larger value is clamped with a warning); `false` or `"off"` switches pacing off while the fleet-wide hold stands. Absent is the default; a zero, a non-integer or any other malformed value falls to the default with a warning and can never switch pacing off. The default allows about 50% headroom over the 2026-12-21 21:00Z replay workload (1,209 writes, an estimate from spawn counts, command counts and assumed merges, not a count of accepted writes). It is not derived from a known GitHub limit, and the App's own limit is unspecified. A claim spends a permit on its lease comment and is refused `write_queued` (with `retry_after_s`) when the identity has none; a direct write asks on `/v1/write-permit` (`loom-daemon fleet-dispatch write-permit acquire --class verdict|proposal`). Details and evidence: [content-creation-budget.md](content-creation-budget.md). **Hot-applies** (roster reload) |
+| `fleetDispatch.enabled` / `fleetDispatch.url` | — | `false` / unset | Captain-assigned dispatch, Phase 1 (#12450): with both set (normally in the per-host tier the fleet state store renders), each step claim first asks the captain's fleet-dispatch server at `url`. A refusal (`held`, `not_eligible`, `cap`, `write_held`, `write_queued`) is a pass with no forge call; a grant runs today's pre-claim unchanged; `grace`, or no answer within 2 s (unreachable, a non-2xx, `403` included, logged at ERROR), claims as today. Three failed calls in a row enter fallback (no captain calls, one round per tick, no free `claim_lost`) until the heartbeat, which rides the reaper's 30 s tick, has succeeded for 5 minutes. If a repo's reaper stops refreshing its live steps, another repo's reaper tick drops them from the heartbeat once they exceed the stale window (three reaper intervals, at least 90 s) and releases their grants as `failed`. Off, nothing is called and dispatch is unchanged. **Hot-applies** (read on every use) |
 | `fleetDispatch.request.initialBackoffSecs` / `.maxBackoffSecs` / `.jitter` / `.startupSecs` | — | `30` / `120` / `0.5` / `30` | Captain work requests (#12817): a fleet-mode host asks the captain's `POST /v1/next` for work when capacity becomes available, with **no fixed polling interval**. One request in flight at a time; capacity notifications coalesce. An **empty** answer (not an error) schedules the next request after `min(initial·2ⁿ, max)` seconds (30, 60, 120, 120, …) × `(1 − jitter·u)`, `u` uniform in `[0,1)` drawn per host and per delay: so the actual delay never exceeds `maxBackoffSecs` and keeps its spread at the cap (defaults: 15–30, 30–60, then 60–120 s). Receiving work resets the streak and asks again at once while capacity remains; repeated capacity checks do not reset it; no free slots stops requests. A *rise* in free slots wakes the pending request early, never closer than `initial·(1 − jitter)` (15 s) to the previous request, so a storm of slots freeing and filling cannot defeat the herd protection. The first request after start waits a random `[0, startupSecs)`. A failed call (no answer, non-2xx) is not an empty answer: the streak is kept, the retry waits the current delay, and the fallback hysteresis above applies unchanged. Validation: `initialBackoffSecs` > 0 and finite, `maxBackoffSecs` ≥ initial, `jitter` in `0..=1`, `startupSecs` in `0..=maxBackoffSecs`; an invalid block is logged and the last good one stays. A reload keeps the streak and the scheduled instant (pulled in to at most the new max from now) and applies the new values to the next delay drawn. Local capacity scheduling; it is not a dashboard or event-wake mechanism (the captain's queue follows the Cloudflare mirror, #12816). An assignment is a candidate: it still passes the worker's gates, live pre-check and forge pre-claim. The step tick is the wake: it reports its free slots every tick and a request goes out at the first tick on or after the schedule's due time. An offered item that is in the tick's gated pool spawns first (it holds a slot, is not a draw, and uses the `next` grant as its claim); one the gates left out is never spawned and is refused back to the captain (`not_eligible`) at the end of the tick. **Hot-applies** (read on every use) |
 | *(env only)* | `LOOM_OPEN_PR_MEMO` | `true` | Verified-open-PR memo for the #4123 open-PR dispatch guard (#6788). Falsy (`0`/`false`/`no`/`off`) disables; anything else (including unset) enables. When on, the guard (a) reuses a verified "issue #N has open linked PR #M" answer for 15 minutes instead of re-running the closes-graph query on every work-finder tick, and (b) when **both** the GraphQL probe and its #5911 REST fallback fail, re-verifies that one known PR over a single `GET repos/{owner}/{repo}/pulls/{M}` before conceding. The documented fail-open contract is unchanged: with no memo, or if that recheck also cannot answer, the guard still proceeds. In-memory only — a daemon restart clears it. Disable only to restore the exact pre-#6788 probe |
 | *(env only)* | `LOOM_GUARD_ISSUE_SNAPSHOT` | `true` | Conditional (ETag) issue reads for the 2.5 closed-issue and 2.7 park-label dispatch guards (W9). Falsy (`0`/`false`/`no`/`off`) restores the unconditional `guard.issue_state` / `guard.issue_labels` reads. When on, 2.5 reads `repos/{owner}/{repo}/issues/{N}` reader-first (`guard.issue_view`) and 2.7 reads it on the writer (`guard.issue_labels_view`), each with `If-None-Match` from its own store entry, so a re-attempted, unchanged candidate costs a free `304`. The verdict is always taken from the body the read serves. For 10 minutes after this daemon writes issue N of the repo (keyed by repo and number; a write whose repo is unknown, including a `{owner}/{repo}` placeholder path with no explicit target, is a wildcard that pins N in every repo; the parse is deliberately loose, so any numeric argument of a `gh issue|pr` write may be pinned, and a mis-parse can only add a pin, never drop one), both reads of N are sent without an ETag and keep their identity: 2.5 stays reader-first, 2.7 stays on the writer. Any failure falls back to the unconditional read |
@@ -6636,7 +6647,8 @@ knobs not yet audited here.
 | *(env only — n/a)* | `LOOM_FORGE_CREDENTIAL_STALE_GRACE_SECS` | `1800` | How long after the **first** failure of a consecutive credential-refresh-failure streak the main-health gate treats its forge answers as untrustworthy and holds each repo's previous verdict (#5630). Env-only: the credentials are daemon-global, so a per-repo config key would be ambiguous. Zero/invalid → default. See [Stale-credential gate hold](#stale-credential-gate-hold-5630) below |
 | `autonomous.roleRunner.enabled` | `LOOM_ROLE_RUNNER` | `false` | Periodic standalone support-role runner on/off (#4015). **Resolved per registered root** (#4377) — see the callout below the table. **Live** — every `roleRunner.*` key (`enabled`, `roles`, `onIdle`, `model`, …) is re-read from that root's config on every role-runner tick, not cached at daemon startup; no restart needed for a config-only change (#5963) |
 | `autonomous.roleRunner.roles` | *(config only)* | the 7 **interval-default** roles (`architect` excluded, #5656) | Subset of `champion`/`curator`/`judge`/`doctor`/`auditor`/`guide`/`hermit`/`architect` to dispatch on the interval cadence; explicit empty array runs none. **The absent-key default is the interval-default subset, not the whole table**: `architect` is idle-addressable-only (see `onIdle` below) and is never swept in by the "unset ⇒ all defaults" fallback — naming it here explicitly is the deliberate opt-in to a timer-driven architect (1h cadence). **Allowlist, not an addition** — must be updated by hand when a new interval-default role ships, or it silently never dispatches (#5339); a non-empty pinned list missing an interval-default entry warns, once per resolved-config change, in one workspace-named aggregated line (#6163) (omitting `architect` never warns — that is correct, not stale; neither does omitting a role named in `onIdle`, which dispatches on the idle edge instead). Also resolved from each root's own config |
-| `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier |
+| `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier. Below `roleIntervalSecs` for a role it names (#17558) |
+| `autonomous.roleRunner.roleIntervalSecs` | *(config only)* | *(unset)* | **Per-role cadence**, `{"<role>": N}` (#17558), between the env var and the uniform `intervalSecs`: **env > `roleIntervalSecs.<role>` > `intervalSecs` > the role's built-in**. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry; an absent or non-object map changes nothing. This is the key a [burst](#burst--loom-daemon-burst-17557) overlay names to quicken some roles and leave the rest alone — a burst's rows sit above the fleet tier and below `.loom-local/local.json`, so a host that wants a role to keep its own cadence through a burst sets that role here (or `roleIntervalSecs: null` to opt the whole map out). **Live**: the role loops re-resolve their interval whenever the burst overlay changes, so a quickened role's next tick moves up at once and returns to baseline at the burst's end, with no restart; a run already in flight is untouched |
 | `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | the 7 interval-default roles | **The ceiling on concurrently-running role agents (#6102)** — the role-runner counterpart of `workFinder.maxConcurrent`, which bounds sweep dispatch **only**. Counted **process-wide across every managed workspace and every role** (the host is shared; a per-root ceiling would bound nothing on a 25-workspace box) but resolved from each root's own config, like `architectMaxProposals`. Since #9391 role loops dispatch repositories **concurrently** (one instance per `(repository, role)`), bounded by this ceiling plus the per-role `roleMaxConcurrent` budgets. A tick that reaches it stops admitting and logs one `WARN` summary line per role; the deferred roots retry next tick — distinct from the `debug!`-level per-`(root, role)` overlap skip (#4364). Zero/non-integer at either tier drops to the next (a `0` ceiling is `enabled: false` spelled confusingly). **Live** — re-read every tick. See [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102) |
 | `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **3** at the default ceiling | **Per-role budget under the host ceiling (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the ceiling is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
 | `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven curator/auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main`, curator only with open `loom:triage` issues, guide only on a changed ready/backlog set; unobserved inputs fail open. A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven curator, auditor and guide triggers](#event-driven-curator-auditor-and-guide-triggers-10816) |
@@ -8773,6 +8785,378 @@ label: the write is idempotent and each is preceded by a re-read.
    the key, not the environment, now stands them down. A host still on an older
    daemon must keep the variable until it is upgraded.
 
+### Burst — `loom-daemon burst` (#17557)
+
+A **burst** is a time-boxed fleet config overlay: for a few hours the fleet
+runs a stronger configuration, then returns to its normal one with nobody
+having to act. Two things that a store-side switch conflates are split:
+
+- **The fleet store defines the burst.** A `burst` block in the compiled
+  `fleet.json` says what a burst is. It changes rarely, by pull request.
+- **The captain owns the interval.** Whether a burst is running, since when,
+  until when, who asked and why is runtime state on the host named
+  `fleet.captain`. Starting or stopping one writes **no store commit** and
+  rewrites **no rendered config tier**.
+
+This section covers the captain's side: the definition, the three verbs, the
+bounds and the history, then how crew daemons apply the overlay (#17558).
+
+**The definition** (`fleet.json`, top level; optional):
+
+```json
+{
+  "burst": {
+    "overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+    "default_hours": 1,
+    "max_hours": 4
+  }
+}
+```
+
+| Key | Contract |
+|---|---|
+| `overlay` | Config fragment containing only the capacity and model settings listed below |
+| `default_hours` | Number above zero (fractions allowed): the length of `burst on` without `--hours` |
+| `max_hours` | Maximum interval from start to deadline, between `default_hours` and 24 hours inclusive |
+| `schedule` | Optional object: the calendar the captain runs on its own (see **The schedule** below). Without it the store is **manual-only**: only `burst on` starts a burst |
+
+Lengths are read to the whole second. A store without the block defines no
+burst. A malformed block refuses every burst verb with the reason, and — like
+`dispatch.dispatchers` and `loom_min_version` — fails only its own reader: the
+roster, run state and config tiers are still read. Other keys in the block are
+ignored here.
+
+**Allowed overlay settings.** The store reader and each crew daemon validate
+the whole fragment. A disallowed key, type or value rejects the entire burst
+and the crew logs the reason and returns to baseline.
+
+| Under | Accepted settings and bounds |
+|---|---|
+| `autonomous` | `model` |
+| `autonomous.roleRunner` | `model`, `roleModels`, `effort`, `roleEfforts`, `intervalSecs` and per-role `roleIntervalSecs` (60–86,400 seconds), `maxConcurrent` and per-role `roleMaxConcurrent` (1–16) |
+| `autonomous.workFinder` | `maxConcurrent` (1–16) |
+| `autonomous.modelFallback` | Boolean `enabled` and a `chain` of up to 16 model names |
+| `runtimes.roleDraw` | Complete rows for attempts 1–32 in object or list form. Each row may name up to 32 candidates with integer weights 0–1,000 |
+
+Per-role settings use canonical Loom role names. A role effort may also use
+`role@runtime`. Accepted effort levels are `off`, `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`. Runtime and profile identifiers start with
+a letter or digit and accept letters, digits, dots, underscores and hyphens.
+Model names also accept slash-separated identifiers, up to 128 bytes in all.
+Provider exclusions and role enablement stay under file-tier control.
+
+The worker checks each absolute deadline against its own clock. It accepts an
+answer only while the deadline is in the future and at most 24 hours away.
+The dispatch URL and enable flag come exclusively from file tiers. Turning
+dispatch off or changing the URL drops the burst. Re-enabling dispatch
+requires a fresh answer from the configured captain. To opt a host out of
+fleet dispatch, set `fleetDispatch.enabled` to `false` in the daemon
+workspace's `.loom-local/local.json`. The in-memory state is visible in
+the running daemon's logs. A one-shot config query shows the file tiers.
+**Which workspaces a burst covers.** The daemon's own workspace (the one
+whose `fleetDispatch` tier the captain answered) and its issue worktrees are
+always covered. Any other workspace, with its issue worktrees, is covered
+only when the fleet store's roster manages it, as this daemon's last roster
+pass read it: the workspace is in the roster's desired set (`fleet: true` or
+`maintain`, not `firewall`) at `root/dir`. This is the same computation
+`fleet-config roster` uses to call a registered workspace *unmanaged*. Sending
+every workspace's claims to the same captain does not by itself make a
+workspace part of the fleet that defined the burst. A roster member that
+declares its own `fleet.repo` / `fleet.ref` in its config tiers is further
+covered only when they match the daemon workspace's declaration; an unusable
+declaration (not `OWNER/REPO`, a bad ref) is not covered. The
+`LOOM_FLEET_REPO` / `LOOM_FLEET_REF` environment is not consulted for any of
+this.
+
+It fails closed. A crew with no fleet store, or one whose roster has not been
+read since the daemon started, applies the burst to its own workspace only. A
+roster pass that fails (an invalid `fleet.json`, an unreadable registry)
+forgets the membership, so only the daemon's own workspace keeps the burst
+until a pass reads the roster again. A pass skipped because the forge was
+unreachable keeps the last membership it read. A workspace outside the
+roster, including one whose `local.json` is malformed, keeps its baseline.
+The membership is in memory only and is read on every config resolution
+without any git or network call.
+
+**The schedule (#17559).** With a `schedule` the captain starts and ends
+bursts from the store's calendar, so a fleet can run one or two bursts a week
+with nobody at the switch. The operator's manual controls keep precedence:
+`burst off` ends a scheduled burst and it is not reopened, `burst on` over one
+extends it, and a manual burst already running at a scheduled occurrence is
+left exactly as it is.
+
+```json
+{
+  "burst": {
+    "overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+    "default_hours": 1,
+    "max_hours": 4,
+    "schedule": {
+      "weekly": ["tue 14:00", "sat 09:30"],
+      "hours": 2,
+      "cooldown_hours": 48,
+      "gate": {"utilization_below": 0.6, "weekly_reset_required": true}
+    }
+  }
+}
+```
+
+| Key | Contract |
+|---|---|
+| `weekly` | Required. One entry, or a list of them: `<day> <HH:MM>`. The day is `mon`..`sun` (a full name such as `tuesday` reads too, in any case) and the time is 24-hour. **Times are UTC**: the store is one document read by hosts in many zones, so no other zone is read. A trailing `Z` or `UTC` is accepted for explicitness; anything else is malformed. An entry listed twice is malformed |
+| `hours` | Optional, above zero: how long each occurrence runs. `default_hours` when omitted. It may exceed `max_hours`: the reader accepts it and the captain refuses each occurrence, recording why |
+| `cooldown_hours` | Optional, zero or more, default `0` (none): an occurrence is skipped when a burst ended within this long before it |
+| `gate` | Optional: the utilisation policy an occurrence must pass (see **The gate** below) |
+
+Every key in `schedule` and `gate` must be one of these: unknown keys are
+malformed there, so a typo such as `hour` never quietly means a default. A
+`null` `schedule` or `gate` reads as absent.
+
+**Calendar and time zone.** One `weekly` entry is one recurring occurrence.
+Each occurrence's identity is the instant it was scheduled to start, UTC, for
+example `2026-12-22T14:00:00Z`. An occurrence falls due at that instant, and
+the captain — the host named `fleet.captain`, from its `fleet-dispatch serve`
+maintenance sweep, on its own clock — decides it **once**, at the first sweep
+at or after it, under the ledger lock. A repeated, a concurrent and a
+restarted evaluation of the same occurrence add nothing: the history holds at
+most one decision and at most one start for it. Two entries, and the same
+entry in two different weeks, are separate occurrences. No occurrence needs a
+store change or a crew-local timer to start. The history is the captain
+host's own, as for a manual burst: a captain moved to another host
+mid-window finds no record of the first host's decisions.
+
+**Interrupted and missed windows.** An occurrence's window is
+`[scheduled start, scheduled start + hours)`. Reached late but inside its
+window, it starts at once and still ends at the window's end. First reached
+after its window (the captain was down, or the schedule was added later): it
+is skipped as `window_missed`, never started. `burst off` ends a scheduled
+interval and the occurrence is not reopened, not even after a restart; a
+restart by itself ends nothing, since the deadline is absolute. An older
+occurrence that a later one of the same entry has superseded is never
+evaluated: no record. A manual interval active at the occurrence keeps its
+deadline and the occurrence is skipped as `burst_active`. A valid manual
+extension of a scheduled interval keeps its new deadline beyond the
+calendar's end.
+
+**Changing or turning off the calendar.** The captain reads the burst
+definition when `fleet-dispatch serve` starts and again on every roster
+reload (every 300 s), and each read replaces the last. So a store change
+reaches a running captain within one reload interval, with no restart:
+
+- **To turn the calendar off**, remove `burst.schedule` from the store (or the
+  whole `burst` block). From the next reload no occurrence is decided, so
+  nothing new starts. A scheduled interval already running is not cut short:
+  it ends at its own deadline, or at once with `burst off`.
+- **`burst off`** ends the running interval, scheduled or manual, and that
+  occurrence is never reopened, not even after a restart. It does not read
+  the definition, so it works whatever the store says. The calendar's later
+  occurrences are still due: remove `schedule` to stop those.
+- **Stopping the captain's `fleet-dispatch serve`** also stops the calendar,
+  and dispatch with it.
+
+The reload fails closed. A `schedule` that
+becomes **malformed** starts nothing from the next reload on, and the reason
+is logged (once per change). A store that **cannot be read** does the same:
+the reader bridges a forge outage with its cached snapshot only while the
+forge confirmed that snapshot current within the last hour (a confirmation
+time in the future, from a clock stepped back, is not trusted); past that,
+or with no cache at all, no scheduled burst starts until a read succeeds, and
+the reason is logged at every reload while the outage lasts. A
+usable read brings the calendar back, and an occurrence whose window is still
+open then starts for the rest of it. A missed window is not made up. At most
+one definition read is in flight; a slow one delays the next, never the
+sweep.
+
+**The gate (#17559)** weighs the captain's own token-pool probe, the same
+`.ranking` and weekly sidecar its heartbeat publishes:
+
+| Key | Contract |
+|---|---|
+| `utilization_below` | Required, a fraction (`0.6` is 60%): every weighed account's measured 7-day utilisation must be **below** it. At exactly the threshold the occurrence is skipped |
+| `accounts` | Optional, a non-empty list of unique account names: the accounts weighed. When omitted, every account the pool's `.ranking` names is weighed |
+| `weekly_reset_required` | Optional, default `false`: each weighed account's reading must carry its 7-day reset, and that reset must still lie ahead of the occurrence. `.ranking`'s own reset column is the *binding* window (5h for an account that is not exhausted), so it is never taken as a weekly reset |
+| `max_age_minutes` | Optional, at least one second, default `60`: the probe may be at most this old at the occurrence |
+
+The rules, in the order they are applied, each a recorded skip when it fails:
+
+1. **Missing**: there is no weekly sidecar beside `.ranking`, it was
+   superseded by a newer `.ranking`, or the observation names no account at
+   all (a gate never passes with nothing weighed) — `no_observation`.
+2. **Stale**: the sidecar's `written_at` is older than `max_age_minutes` —
+   `stale_observation`.
+3. **Selection**: the named accounts, or every `.ranking` account, in name
+   order. One with no weekly reading (its probe failed, or only its 5h usage
+   is known) fails the occurrence — `missing_reading`.
+4. **Weekly reset**, when required: a reading with no 7-day reset, or one
+   whose reset has passed, fails it — `weekly_reset`.
+5. **Utilisation**: the largest reading is not below the threshold —
+   `utilization`.
+
+There is no averaging: one hot or unknown account is enough to skip. A fleet
+that wants a burst regardless names the accounts that matter, or omits the
+gate. An eligible reading between occurrences starts nothing. The sidecar
+carries each reading's 7-day reset beside it (`resets`); one written before
+that key has none, so with `weekly_reset_required` it reads as unknown.
+
+**The verbs** — run on the captain; each takes `--workspace <PATH>` (default:
+the current repo; its config names `fleet.captain` and `fleet.repo`) and
+`--offline` (read the definition from the cached store snapshot):
+
+```sh
+loom-daemon burst on [--hours N] --reason "…" [--by WHO]
+loom-daemon burst off --reason "…" [--by WHO]
+loom-daemon burst status [--json]
+```
+
+| Verb | Does |
+|---|---|
+| `on` | With no burst running, starts one of `--hours` (default `burst.default_hours`). Over a running burst it asks for the burst to end `--hours` **from now**: accepted only when that is later than the current deadline. The interval keeps its original start, and its whole length, start to new deadline, is held to `burst.max_hours`. A refused request leaves the deadline where it was |
+| `off` | Ends the running burst now. With none running it changes nothing and exits `0` |
+| `status` | Prints whether a burst is running, its start, its absolute deadline, who started it and why, and each extension; when none is running, the last one and how it ended. `--json` carries the same values under `active`, `interval` and `last_ended` |
+
+`--by` defaults to this host's identity. `--by` and `--reason` are one line of
+plain text (at most 100 and 500 characters).
+
+Because `on` over a running burst means "until `--hours` from now", repeating
+a request never stacks time: the same command a minute later moves the
+deadline by a minute.
+
+**A real off.** The interval carries its own absolute deadline, and the state
+at any instant is computed from the history and the clock: a burst is active
+while it has no end record and `now < until`. At exactly `until` it is over,
+whether or not any process was running then. A restarted captain reads the
+same start and deadline as before; one restarted after the deadline reads
+inactive.
+
+**Who may run it.** Every verb resolves the [captain gate](#fleet-captain-8848)
+first:
+
+| Gate | Outcome |
+|---|---|
+| This host is `fleet.captain` | The verb runs |
+| Another host is | Refused, exit `3`, naming the captain. Nothing is written on this host, so it cannot hold an interval of its own |
+| No `fleet.captain` | Refused, exit `4`: no host owns a burst, and none is started |
+
+`off` and `status` act on a running interval whatever the store says at that
+moment — ending a burst, and seeing one, never wait on the forge. With nothing
+running they need the definition, so a fleet that defines no burst gets a
+refusal from all three verbs rather than "inactive".
+
+The interval lives on the captain host. Moving `fleet.captain` to another host
+does not move a running burst with it: the new captain starts with none, and
+the old one is refused from then on.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Started, extended, stopped, already not active, or the status was printed |
+| `2` | Error: an unusable flag, or the workspace, the store or the ledger could not be read or written |
+| `3` | A captain is configured and it is not this host |
+| `4` | No fleet captain is configured |
+| `5` | Refused by the definition: none in the store (or no `fleet.repo`), a malformed one, over `max_hours`, or an `on` that would not move the deadline later |
+
+**The history.** The captain keeps one append-only file,
+`<loom dir>/fleet-burst/<OWNER>/<REPO>/history.jsonl` (`<loom dir>` is
+`~/.loom`; `OWNER/REPO` is the fleet store, so every workspace of one fleet on
+the captain shares one interval). It is the only state: there is no second
+"current" file to drift from it. Each line is one JSON record:
+
+| Field | Meaning |
+|---|---|
+| `seq` | The record's place in the history, from 1 |
+| `event` | `started`, `extended`, `stopped`, `expired`, `refused` or `skipped` |
+| `at` | When it took effect, UTC. For `expired` this is the deadline |
+| `by`, `source`, `reason` | Who asked, through what, and why. `source` is `manual`, `deadline` (an expiry: `captain` / `deadline reached`) or `schedule` (the calendar's decision: `captain`, and the rule that decided it) |
+| `interval`, `started_at`, `until` | The interval concerned, its start and its deadline once the record is applied. On a refusal over a running burst, the deadline that stands |
+| `previous_until` | On `extended`: the deadline it replaced |
+| `requested_seconds` | On a start, an extension or a refused `on`: the length asked for |
+| `refusal` | On `refused`: `no_definition`, `invalid_definition`, `over_maximum`, `not_later` or `invalid_length` |
+| `recorded_at` | On `expired`: when the captain wrote it down |
+| `occurrence` | On a scheduled decision or the interval it started (#17559): the occurrence's identity, its scheduled start |
+| `skip` | On `skipped` (#17559): `window_missed`, `burst_active`, `cooldown`, `no_observation`, `stale_observation`, `missing_reading`, `weekly_reset` or `utilization` |
+
+Every `on` the captain decides is recorded, refusals included; an `off` with
+nothing running, and a `status`, record nothing. The calendar records every
+occurrence it decides, a start, a skip or a refusal, with the occurrence's
+identity, time, source and reason, so a week without a burst can be read back
+to its cause. The **expiry record** is written once, by the captain's
+maintenance sweep, or whichever burst command next reads the ledger, at or
+after the deadline (under the ledger lock, after re-reading, so two readers
+cannot both write it). Until then the interval is already over — the record is
+bookkeeping, not the switch. A line cut short by a crash is skipped with a
+warning; skipping can only shorten what the history claims.
+
+**Telemetry.** Each record is also exported as one `loom.burst` span
+([`telemetry-schema.md`](telemetry-schema.md)), as is an `on` or `off` the
+captain gate refused (`not_captain` / `no_captain`), which has no history to
+go to. The CLI is a one-shot process: spans are queued under the workspace's
+`.loom/logs/burst-ops-queue.*.jsonl` and flushed once, for at most ten
+seconds; what does not flush is sent by the next burst command.
+
+**Through the daemon (MCP, #17560).** An attended MCP session has the same
+switch: `mcp-loom` advertises `burst_on`, `burst_off` and `burst_status`, each
+one `Request::Burst` round trip over the daemon's socket
+(`{"type":"Burst","payload":{"verb":"on",…}}`). The daemon runs the verb on
+**its own workspace** through the code the CLI runs, so the captain gate, the
+store's bounds, the ledger and the wording are the CLI's: a burst started from
+a session is the one `loom-daemon burst status` shows from a shell, with the
+same absolute deadline, and an over-limit extension gets the CLI's refusal,
+byte for byte, with the deadline preserved. The reply's payload is
+`{code, stdout, stderr}` — `code` is the exit code below. The records a verb
+appends are exported from the daemon's own ops sink.
+
+**On the crew** (#17558). The captain's `fleet-dispatch serve` reads the
+ledger and the store's cached definition on each heartbeat, work request
+(`/v1/next`) and claim, and every answer carries the result as an optional
+`burst` field — the interval's id, its absolute `until`, and the store's
+overlay — or omits it with none running. A crew daemon never reads a ledger:
+it applies what the latest answer said, as one config tier **above the
+per-repo fleet tier and below the host-local tier** (per-repo fleet < burst <
+host-local), for new work only. A launch that already resolved its model,
+effort or draw keeps them.
+
+- **Reaching every worker.** The heartbeat (every reaper tick, at most one
+  per 25 s) is how a burst reaches an idle host: it needs no claim for any
+  target, and a manual stop reaches the same hosts the same way, by the next
+  answer.
+- **Fresh confirmation, always.** The overlay lives in memory only, so a
+  restarted daemon begins with none. An answer carrying no burst (none
+  running, or a captain from before #17558) ends it; a call that got no
+  answer sets it aside at once, so a missed response never keeps the stronger
+  model mix active; and the worker's own clock ends it — at `now >= until`
+  the next launch uses the baseline, with a warm config cache and no further
+  reply. The dispatch fallback is unchanged by any of this.
+- **Mixed versions.** A worker with `fleetDispatch.enabled` off never hears
+  from the captain and never applies a burst. A new worker against an older
+  captain reads every answer as "no burst"; an older worker ignores the field.
+- **Nothing else moves.** Flipping the state is no store commit: the store
+  revision and the rendered per-repo config do not change, and the key's
+  *source* still names a file tier (`config get`, `source_of`). A pause or a
+  drain still holds new work with a burst active.
+- **Cadence.** A burst quickens roles through
+  `autonomous.roleRunner.roleIntervalSecs` (below): the role loops re-resolve
+  their interval when the overlay changes, so the named roles' next ticks
+  move up and return to baseline at the burst's end, in the same daemon
+  process. An unrelated role keeps its cadence. A notification that fails
+  (`release`, `refuse`, the filing lock) says nothing about the burst and
+  leaves the overlay alone.
+- **Reported (#17560).** What the crew applies is what an operator comparing
+  runs can read. `loom-daemon status` prints `Burst: active until <until>`
+  (the instant exactly as `burst status` writes it) or `Burst: baseline`,
+  and `--json` carries the same as `burst` (`--section burst` selects it
+  alone) — read **live** from the overlay on every status build, against the
+  daemon's own workspace, so a deadline this host's clock has passed reads as
+  baseline whether or not the captain says so; an uncovered workspace reads as
+  baseline on an active host. The MCP `daemon_status` tool carries the line
+  too. Each completed work-finder tick stamps the same view into its saved
+  summary (`last_work_finder_tick.burst`, what `loom-daemon health` reads) and
+  its `work_finder: tick — …` line (`burst active until <until>` / `burst
+  baseline`): a snapshot of that tick, so the previous tick stays as it was
+  until the next completes. Each `loom.runtime.run` span carries
+  `loom.burst.active` — `true` / `false`, whether the overlay was in force for
+  **that launch's** configuration, read with it in the daemon that prepared the
+  launch, so a run held open across an edge keeps its own value; the attribute
+  survives the span sanitizer and the Collector's privacy filter.
+
 ### Role-runner host roster (#6704, phases A and B)
 
 The design record — [`role-runner-roster.md`](role-runner-roster.md) — picked
@@ -9706,6 +10090,33 @@ the pre-#8116 behavior. A worktree the daemon cannot read is never reclaimed
 from — absent evidence is not evidence of absence, as everywhere else in the
 reaper. The gate only defers the *artifact* reclaim; whole-worktree removal is
 unaffected (it is already gated on the issue being closed).
+
+**Nested Git repositories (#17654).** A `target/`, `node_modules/`, `.venv/` or
+other fixed-name directory that holds a Git repository of its own is kept
+whole: an entry named `.git` (a checkout or a linked worktree) or a directory
+with `HEAD` and either `objects` or `commondir`, at any depth. A bare
+repository with an external common directory can still hold private refs. The
+worktree's index tracks nothing under such a repository, so no other gate sees
+it, and its uncommitted edits and unpublished commits may exist nowhere else.
+The kept line names it (`holds a nested Git repository at <path>`); a walk that
+cannot finish keeps the directory too (`nested Git repository check
+incomplete`). A leftover test fixture or a tool's cache clone is not told apart
+from real work, so the directory stays on every pass, the below-floor one
+included, until the repository is deleted or the worktree itself is removed.
+A Cargo target inside a fixed-name directory shares its parent's decision,
+even if the directory at that name is replaced during discovery. The reaper
+checks membership again before removal and keeps a target whose membership
+it cannot establish.
+For example, on a case-insensitive volume, the reaper recognizes
+`Target/cargo` by the filesystem identity of its parent when `target` is
+stored as `Target`. A gitfile stored as `.GiT` counts wherever the volume
+resolves Git's lookup of `.git`.
+The reaper repeats the repository scan just before removing a fixed-name
+directory or reporting its removal in a dry run. After the process probes,
+it checks that the path still names the directory it scanned. A changed
+directory or a failed identity check keeps the candidate. Independently
+discovered Cargo targets outside those directories use the build-tree proof
+(#17652).
 
 #### Pressure-triggered deep clean (#5919)
 
@@ -11939,6 +12350,25 @@ configured; when its limit resets, the next spawn returns to it:
   work; a 429 the harness retried **past** is not the run's outcome and never
   takes one. No step-down applies to it.
 
+  **The rate-limit retry (#16601).** When exit-time feedback marks a key,
+  the ledger records a relaunch for the same item and step. The pair waits
+  for the key's reset deadline, or ten minutes if the mark has no deadline.
+  The rate limit costs no item-failure attempt. The captain reserves the
+  assignment for the host that has the worktree. The host gets up to five
+  minutes after the cooldown to reclaim it, subject to a 24-hour reservation
+  cap. A peer that claims at the reset deadline still gets `held`.
+
+  The retry runs in the worktree on the original runtime (`source=relaunch`).
+  A refusal before spawn preserves the pin, retry count and excluded runtimes.
+  The captain receives the next local wait when the worker gives back a grant.
+  A lost forge claim follows the existing external lease hold. Three rate-limited
+  relaunches on one runtime exclude it from the next runtime selection. A new
+  runtime counts its own attempts and must also have access to the worktree.
+  The relaunch's containment rejection ends the retry and leaves the worktree
+  intact. A session that finishes with another outcome, an item verdict, or
+  the retry's 24-hour lifetime also ends it. A 1310 (`provider_exhausted`)
+  schedules nothing.
+
 `roles` restricts the dispatched subset (an explicit empty array runs none;
 unknown names are ignored with a warning). **It is an allowlist, not an
 addition** — a repo that pins it must add every newly-shipped default role by
@@ -12196,8 +12626,8 @@ The steps below are what turns a registered root into a *self-feeding* one.
 
 **1. Choose a config surface.** `autonomous.roleRunner.enabled` is read from the
 root's own **effective** config, which `config_resolver::resolve_effective_config`
-(`loom-daemon/src/config_resolver.rs`) deep-merges from five tiers,
-lowest → highest priority:
+(`loom-daemon/src/config_resolver.rs`) deep-merges from five file tiers plus
+one in-memory overlay, lowest → highest priority:
 
 | # | Tier | Path | Tracked? |
 |---|------|------|----------|
@@ -12205,7 +12635,8 @@ lowest → highest priority:
 | 2 | legacy per-repo | `<root>/.loom/config.json` | yes |
 | 3 | project | `<root>/.loom-project/project.json` | yes (Epic #3835 Phase 6) |
 | 4 | per-repo fleet tier (#11738) | `<root>/.loom-local/fleet-repo.json`, written by the fleet sync from the fleet config's `repos[].config` | no (git-ignored) |
-| 5 | host-local | `<root>/.loom-local/local.json` | no (git-ignored) |
+| 5 | burst overlay (#17558) | none: the fleet store's `burst.overlay`, in memory while the captain's answers say a burst is running — see [Burst](#burst--loom-daemon-burst-17557) | no — never a file |
+| 6 | host-local | `<root>/.loom-local/local.json` | no (git-ignored) |
 
 Two valid ways to flip a root on, with very different blast radii:
 

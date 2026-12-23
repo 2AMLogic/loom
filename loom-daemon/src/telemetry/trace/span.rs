@@ -146,6 +146,12 @@ pub enum SpanName {
     /// Its own root trace.
     #[serde(rename = "loom.fleet_dispatch.call")]
     FleetDispatchCall,
+    /// One edge of a captain-managed burst (#17557): an instant span, its
+    /// own root, for each start, extension, manual stop, expiry and refusal,
+    /// naming who asked, through what and why, and the interval's start and
+    /// deadline.
+    #[serde(rename = "loom.burst")]
+    Burst,
     /// One worktree-reaper pass over one repo and worktree class (Issue
     /// #12461): an instant span, its own root, with the pass's scanned /
     /// removed / failed / preserved counts, preserved by fixed reason, and the
@@ -265,6 +271,7 @@ impl SpanName {
             Self::BuildGateRun => "build_gate.run",
             Self::MainRedAutofile => "main_red.autofile",
             Self::FleetDispatchCall => "loom.fleet_dispatch.call",
+            Self::Burst => "loom.burst",
             Self::ReaperPass => "reaper.pass",
             Self::ReaperRemoval => "reaper.removal",
             Self::SeatReclaim => "loom.seat_reclaim",
@@ -357,6 +364,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #16598: the API-key pool label a launch selected, on the
                     // run span and the attempt that closes above it.
                     | "loom.pool.key"
+                    // #17560: whether the fleet burst overlay was in force
+                    // for the launch, on its `loom.runtime.run` span.
+                    | "loom.burst.active"
                     | "loom.configured_model"
                     | "loom.result"
                     | "loom.failure_class"
@@ -416,6 +426,12 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     | "loom.step.outcome.verdict"
                     | "loom.step.outcome.reason_set"
                     | "loom.step.outcome.head_sha"
+                    // #16734: why a failed step stopped, and the work a
+                    // failed Builder left behind.
+                    | "loom.step.failure_category"
+                    | "loom.step.artifact.commits_ahead"
+                    | "loom.step.artifact.branch_pushed"
+                    | "loom.step.artifact.pr_open"
                     | "loom.recovered"
                     | "loom.timing_source"
                     | "loom.tool.name"

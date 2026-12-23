@@ -64,6 +64,8 @@ pub enum Commands {
     NativeMcp(crate::native_tools::mcp::McpArgs),
     /// Record or inspect non-blocking unattended harness/environment friction (#17334).
     ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Record or list runs of the no-caller operator scripts (#17622).
+    ScriptInvocation(crate::script_invocation::ScriptInvocationArgs),
     /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
     ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
@@ -1092,6 +1094,12 @@ pub enum Commands {
     /// Fleet dispatch (#12449): `serve` runs the captain's claim arbiter.
     /// Args live in `super::fleet_dispatch_cmd`.
     FleetDispatch(super::fleet_dispatch_cmd::FleetDispatchArgs),
+
+    /// Captain-managed burst (#17557): `on` starts or extends a time-boxed
+    /// fleet config overlay, `off` ends it, `status` reports it. Run on the
+    /// fleet captain; the store only defines the burst. Args live in
+    /// `super::burst_cmd`.
+    Burst(super::burst_cmd::BurstArgs),
 
     /// Read the resolved effective config (#12591): `get <key>` prints the
     /// value and the tier it came from. Args live in `super::config_get`.
@@ -2362,9 +2370,11 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
         Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ScriptInvocation(args) => crate::script_invocation::dispatch(args),
         Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
+        Commands::Burst(args) => super::burst_cmd::dispatch(args),
         Commands::Config(args) => super::config_get::dispatch(args),
         Commands::Stats {
             command,

@@ -41,6 +41,7 @@ mod scope_memory;
 mod session_output;
 mod stage_entry;
 mod stage_occupancy;
+mod step_stderr;
 mod token_ranking;
 mod tokens_snapshot;
 mod work_started;
@@ -714,7 +715,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::MainCiWatch(_)
         | TelemetryRecord::DaemonExit(_)
         | TelemetryRecord::RunStateRequest(_)
-        | TelemetryRecord::ScopeMemory(_) => {
+        | TelemetryRecord::ScopeMemory(_)
+        | TelemetryRecord::StepStderr(_) => {
             // Issue #9764: the body is the producer-redacted readable text,
             // and these kinds override BOTH timestamps — the source event's
             // time and the producer's read time are separate facts here, and
@@ -738,7 +740,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| champion_run::log_parts(r))
                 .or_else(|| merge_queue_observed::log_parts(r))
                 .or_else(|| merge_queue_regime::log_parts(r))
-                .or_else(|| main_ci_watch::log_parts(r))?;
+                .or_else(|| main_ci_watch::log_parts(r))
+                .or_else(|| step_stderr::log_parts(r))?;
             time_unix_nano = parts.source_at;
             observed_time_unix_nano = parts.observed_at;
             body_override = Some(parts.body);
@@ -1336,7 +1339,11 @@ pub(super) fn build_metrics_request_indexed(
 }
 
 #[cfg(test)]
-pub(super) use tests::{build_logs_request, build_metrics_request};
+// `pub(crate)`: the step-span tests (#16734) export a `step.stderr` record
+// through the real logs encoder from outside this module.
+pub(crate) use tests::build_logs_request;
+#[cfg(test)]
+pub(super) use tests::build_metrics_request;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

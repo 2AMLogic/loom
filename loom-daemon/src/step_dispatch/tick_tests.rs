@@ -1438,6 +1438,71 @@ fn a_writer_limited_refusal_is_a_capacity_wait() {
     assert!(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).is_some(),);
 }
 
+/// #17575: a content-creation block (this host's lease comment was refused)
+/// or the captain's `write_held` for it is the fleet's, not one owner's: the
+/// first such refusal in a tick closes every workspace for the rest of the
+/// tick, so nothing else asks for a lease comment, and the closed rows carry
+/// the reason.
+#[test]
+fn a_content_block_or_a_write_hold_closes_the_fleet_for_the_tick() {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
+        let rows: Vec<RestIssue> = (1..=10)
+            .map(|n| row(n, &["loom:triage"], "", false))
+            .collect();
+        let mut spawner = FakeSpawner {
+            refuse_first: Some((1, reason)),
+            ..FakeSpawner::default()
+        };
+        let tick = run_with(
+            vec![
+                workspace(0, "acme/one", &rows),
+                workspace(1, "ACME/two", &rows),
+                workspace(2, "other/three", &rows),
+            ],
+            limits(6),
+            &mut spawner,
+        );
+        assert_eq!(spawner.asked.len(), 1, "{reason}: {:?}", spawner.asked);
+        assert_eq!(tick.passes.get(reason), Some(&1), "{reason}");
+        assert_eq!(tick.report.dispatched, 0, "{reason}");
+        let closed: Vec<_> = tick
+            .report
+            .queue
+            .iter()
+            .filter(|r| r.key.number != 1)
+            .collect();
+        assert!(!closed.is_empty());
+        for r in closed {
+            assert_eq!(r.disposition, Some(Qd::DeferredCapacity), "{reason}: {}", r.key.number);
+            assert_eq!(r.detail.as_deref(), Some(reason), "{reason}: {}", r.key.number);
+        }
+    }
+}
+
+/// #17575: both are a wait for the block to lift — a capacity wait, never a
+/// dispatch error. So is #17578's wait for a content-creation permit.
+#[test]
+fn a_content_block_and_a_write_hold_are_capacity_waits() {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
+        assert_eq!(disposition_of(reason), Qd::DeferredCapacity, "{reason}");
+        assert_eq!(refusal_skip(reason), PickSkipReason::Cap, "{reason}");
+    }
+    assert_eq!(
+        crate::fleet_dispatch::worker::refusal_token(
+            crate::fleet_dispatch::proto::RefusalReason::WriteHeld
+        ),
+        REFUSAL_CAPTAIN_WRITE_HELD
+    );
+}
+
 #[test]
 fn other_refusals_still_redraw_in_the_same_owner() {
     let rows: Vec<RestIssue> = (1..=10)

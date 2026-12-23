@@ -389,8 +389,11 @@ fn merge_outcome(outcome: merge_exec::Outcome) -> MergeOutcome {
         // next tick's `land_pr` head-pin check (against `Revert::built`)
         // concludes `revert_head_moved` before any CI read or merge call, and
         // the revert is left for a human.
+        // #17578: a deferred write merged nothing and waits for the captain's
+        // permit, so it is a hold for a later tick, never a failed attempt.
         merge_exec::Outcome::HeldRequiredCheck { warning }
-        | merge_exec::Outcome::StrictBaseUpdated { warning } => {
+        | merge_exec::Outcome::StrictBaseUpdated { warning }
+        | merge_exec::Outcome::WriteDeferred { warning } => {
             MergeOutcome::Held(String::from_utf8_lossy(&warning).trim().to_string())
         }
         merge_exec::Outcome::HeadMoved { current_sha, .. } => MergeOutcome::HeadMoved {
@@ -427,6 +430,16 @@ mod tests {
         assert_eq!(forge.pr_comments(7).unwrap(), ["confirmed notice"]);
         std::fs::write(&listing, format!("{rows} [")).unwrap();
         assert!(forge.pr_comments(7).is_none());
+    }
+
+    #[test]
+    fn a_deferred_write_holds_the_revert_for_a_later_tick() {
+        let deferred = merge_exec::Outcome::WriteDeferred {
+            warning: b"Merge held: no permit\n".to_vec(),
+        };
+        assert!(
+            matches!(merge_outcome(deferred), MergeOutcome::Held(why) if why == "Merge held: no permit")
+        );
     }
 
     #[test]

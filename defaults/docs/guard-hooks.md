@@ -771,6 +771,23 @@ You can also add project-specific guards to protect read-only directories from a
 
 **At runtime the canonical Repo Skills guard wins** when it is present **and passes all four dispatcher probes** (version + write-confinement capability + search/jq-mask capability + `--body @path` literal-string capability, #4894 / #5916 / #5974 — the shared list in `defaults/hooks/guard-destructive.sh`, #17473; see the bullet above): `guard-destructive.sh` is a dispatcher, so the vendored `guard-destructive-generic.sh` is a *fallback*, never a second guard running alongside it. A canonical guard that has the `repo#29` fix but not (yet) the write-confinement, search/jq-mask, and/or `--body @path` categories still routes to the vendored fallback.
 
+**A repository can keep the vendored guard anyway: `guards.genericGuard: "vendored"` (#17633).** The dispatcher then runs `guard-destructive-generic.sh` even when a compatible Repo Skills guard is present:
+
+```json
+{
+  "guards": {
+    "genericGuard": "vendored"
+  }
+}
+```
+
+- **Default:** unset. Any other value also leaves the probe-based choice above unchanged, so a repository that never sets the key is unaffected.
+- **Where it is read:** the main checkout's `.loom-project/project.json`, else its `.loom/config.json`. The first file that has `guards.genericGuard` decides; a file that is not valid JSON is skipped. There is no environment override. The project hook wiring resolves the main checkout, so a worktree's own copy is not read; anything that can write the main checkout's config can change the choice.
+- **Fail-safe:** when the vendored guard is missing or empty, or `jq` is not available, the key does nothing and the compatible Repo Skills guard still runs. In a copy-mode Loom install that does not track the vendored copy, resync removes it once a compatible guard is detected (table below), so the key has no effect there unless the copy is committed. A linked Loom install uses the copy in its shared payload.
+- **Not equivalent:** the two guards have diverged, and each has rules the other lacks (for example, `tmpfs-scratch-dir` is only in Repo Skills). Expect some commands to be judged differently after changing it.
+
+Loom's own checkout sets it. The vendored guard is the one its hook suites test and the only one that records the `guard.verdict` and `guard.shadow` spans, so linking Repo Skills there must not change which guard runs. `loom-daemon/tests/guard_dispatcher_telemetry.rs` runs the project's real hook with the link resolved and checks this.
+
 Whether the vendored copy is **installed** is a separate, per-repo choice, and both answers are supported:
 
 | Repo layout | Vendored `.loom/hooks/guard-destructive-generic.sh` | What `resync-installed.sh` does |
@@ -3128,6 +3145,8 @@ It writes one `guard.shadow` instant span to the execution's trace journal **onl
 Never the command, a path or a reason text. Outside a traced execution the hook spawns nothing.
 
 Turn it off with `guards.rustShadow: false` (`.loom-project/project.json`, else `.loom/config.json`; read by the binary) or `LOOM_GUARD_RUST_SHADOW=0` (`0|false|no|off`; checked by the hook, which then spawns nothing). Default **on**. Without `--shadow`, `loom-daemon guard bash` is the enforcing hook contract (nothing on allow, the decision JSON on ask/deny, exit 0); nothing wires it as a hook yet.
+
+To read the two records — the four switch-over gates of [#17242](https://github.com/2AMLogic/loom/issues/17242) and the per-rule weekly review — use the saved query `defaults/observability/signoz/guard-soak.sql` in the Loom repository, documented in [the SigNoz README](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/README.md). Its header states what a hand-written query gets wrong: the false-deny gate is on the decision Rust **enforces** (`loom.guard.verdict`), while agreement and the missed-catastrophic gate are on the **effective** decision (enforced, else `loom.guard.would`), and the two spans join on the execution and the command hash, never on rule.
 
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 

@@ -209,6 +209,15 @@ fn launch_log(account: &str, model: &str, output: &str) -> String {
     )
 }
 
+/// The captured 1302 event as a harness that stamps nothing writes it
+/// (SYNTHETIC: the capture without its `timestamp`). The ladder cannot tell
+/// such a refusal from a replay and leaves it the flat 60 seconds (#16600),
+/// which is the hold these tests time; the stamped event, which the ladder
+/// sizes, is `a_ladder_hold_sized_from_a_launch_log_is_published_once`'s.
+fn rate_limit_event() -> String {
+    CAPTURED_ZAI_RATE_LIMIT_EVENT.replace("\"timestamp\":1794828816841,", "")
+}
+
 /// The host's launch-log ingest reads `account`'s failed run, whose evidence
 /// was first seen at `seen` (`None`: the exit-time pass with no earlier
 /// instant).
@@ -225,7 +234,7 @@ fn ingest(
 /// Mark `account` of `host` through the log ingest, the way a failed run on
 /// it does, and return the mark.
 fn ingested(host: &Host, account: &str, seen: u64) -> BadMark {
-    ingest(host, account, CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(seen))
+    ingest(host, account, CLASS, &rate_limit_event(), Some(seen))
         .unwrap()
         .mark
         .unwrap()
@@ -316,7 +325,7 @@ fn a_class_scoped_hold_leaves_other_classes_available_until_its_reset() {
     let b = Host::fleet(&captain, B, &["alpha"]);
     let clock = pin(&captain, T0);
 
-    let feedback = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let feedback = ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0)).unwrap();
     assert_eq!(feedback.classification, Classification::RateLimited);
     let mark = feedback.mark.unwrap();
     assert_eq!(mark.model_class.as_deref(), Some(CLASS));
@@ -481,7 +490,7 @@ fn an_unrelated_success_a_role_exit_or_another_account_cannot_prove_recovery() {
     unchanged();
     // A role run that merely ended — cleanly, or on something that is not a
     // quota refusal — is not a provider's answer.
-    let log = launch_log("alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT);
+    let log = launch_log("alpha", CLASS, &rate_limit_event());
     assert!(
         ingest_launch_log_in(&a.site, &log, ANCHOR, Some(0), None).is_none(),
         "an exit-0 run is no opinion at all"
@@ -569,7 +578,7 @@ fn a_recovery_another_host_reported_releases_the_originating_hosts_mark_too() {
     );
 
     // Delayed failure delivery: A's exit-time pass over the same launch log.
-    let replay = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let replay = ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0)).unwrap();
     assert!(replay.mark.is_none(), "{replay:?}");
     assert!(replay.detail.contains("NOT re-marked"), "{}", replay.detail);
     assert!(a.active("alpha", Some(CLASS)).is_none());
@@ -716,6 +725,45 @@ fn when_publication_fails_the_mark_still_holds_on_its_own_host() {
 /// If the read is unavailable, malformed, times out or reaches a captain from
 /// before the exchange, the host uses its normal local selection rules: an
 /// eligible account is selected, and a local hold still withholds.
+/// #16600: a Z.ai hold the ladder sizes from an unproxied launch's log is
+/// news for the fleet exactly as a flat one — published once, when it is
+/// written — and the same log read again is news neither way.
+#[test]
+fn a_ladder_hold_sized_from_a_launch_log_is_published_once() {
+    use crate::api_keys_pool::bad_marks::backoff::test_jitter;
+
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha"]);
+    let _jitter = test_jitter::pin(0);
+    let clock = pin(&captain, T0);
+    // SYNTHETIC: the captured 1302 event, stamped in the tests' own clock.
+    let event = CAPTURED_ZAI_RATE_LIMIT_EVENT
+        .replace("\"timestamp\":1794828816841", &format!("\"timestamp\":{}000", T0));
+    let log = launch_log("alpha", CLASS, &event);
+    let replay = || ingest_launch_log_in(&a.site, &log, ANCHOR, Some(1), None).unwrap();
+
+    let feedback = replay();
+    assert_eq!(
+        feedback.mark.and_then(|mark| mark.resets_at),
+        Some(T0 + 30),
+        "{}",
+        feedback.detail
+    );
+    captain.reported(1);
+    assert_eq!(captain.reports()[0]["observations"][0]["resets_at"], T0 + 30);
+
+    // Read again while the hold stands: covered, and not published again.
+    clock.set(T0 + 1);
+    captain.set(T0 + 1);
+    assert!(replay().mark.is_some());
+    // Read again once it has lapsed: nothing held, nothing published.
+    clock.set(T0 + 31);
+    captain.set(T0 + 31);
+    let feedback = replay();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert_eq!(captain.reports().len(), 1);
+}
+
 #[test]
 fn a_host_that_cannot_read_the_captain_chooses_by_its_own_rules() {
     let unavailable = TestServer::dead_url();
@@ -869,7 +917,7 @@ fn an_unblock_on_the_host_that_marked_lets_that_host_launch_again() {
     // What the provider says after the unblock is marked again.
     clock.set(T0 + 20);
     captain.set(T0 + 20);
-    assert!(ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0 + 20))
+    assert!(ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0 + 20))
         .unwrap()
         .mark
         .is_some());
@@ -937,4 +985,155 @@ fn a_pool_root_that_is_not_the_shared_pool_is_a_local_link() {
     assert_eq!(Link::for_root(tmp.path(), &root), Link::Local);
     assert_eq!(Link::Local.captain(), None);
     assert_eq!(Link::Shared(None).captain(), None);
+}
+
+// ---------------------------------------------------------------------------
+// #16600 review: a host's own fleet observation never outranks its own marks.
+// ---------------------------------------------------------------------------
+
+/// The review's probe, with real pool writes and the real exchange: host A's
+/// Z.ai ladder climbs to its fourth step and publishes that long hold; then an
+/// admission seen *before* the last refusal is recorded late, and the backoff
+/// shortens A's local hold to a first step. The exchange never shortens the
+/// published copy. A's own selection goes by its own (shorter) mark — the
+/// fleet's copy of A's observation is A's word, not new evidence — while host
+/// B, which has only the fleet's copy, still honours it until its reset.
+#[test]
+fn a_hosts_own_fleet_observation_does_not_outlast_its_shortened_local_hold() {
+    use crate::api_keys_pool::bad_marks::backoff;
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha", "beta"]);
+    let b = Host::fleet(&captain, B, &["alpha", "beta"]);
+    let clock = pin(&captain, T0);
+    let refuse = |at_ms: u64| {
+        let refused = backoff::refuse_jittered(
+            &a.site.root,
+            "alpha",
+            Some(CLASS),
+            at_ms,
+            "rate limited",
+            || 0,
+        )
+        .unwrap();
+        if let backoff::Outcome::Held {
+            mark: bad_marks::MarkWrite::Written(mark),
+            ..
+        } = refused.outcome
+        {
+            publish_mark(&a.site, PROVIDER, &mark, Classification::RateLimited, Delivery::Awaited);
+        }
+    };
+
+    // Three refusals at T-9, then a fourth at T-3: the fourth step, 240 s.
+    for ms in 0..3 {
+        refuse((T0 - 9) * 1000 + ms);
+    }
+    refuse((T0 - 3) * 1000);
+    let long = a.active("alpha", Some(CLASS)).unwrap();
+    assert_eq!(long.resets_at, Some(T0 - 3 + 240), "{long:?}");
+
+    // The admission the provider gave at T-5 is recorded only now, the way
+    // the proxy records it once its response has streamed.
+    let _ = recovered(&a.site, PROVIDER, "alpha", Some(CLASS), T0 - 5).unwrap();
+    backoff::recover(&a.site.root, "alpha", (T0 - 5) * 1000).unwrap();
+    let short = a.active("alpha", Some(CLASS)).unwrap();
+    assert_eq!(short.resets_at, Some(T0 - 3 + 30), "the late admission shortened the hold");
+
+    // The fleet still holds A's first, longer word.
+    let held = captain.snapshot();
+    let published = held
+        .observations
+        .iter()
+        .find(|o| o.account == "alpha" && o.kind != KeyMarkKind::Recovered)
+        .unwrap();
+    assert_eq!((published.reported_by.as_str(), published.resets_at), (A, Some(T0 - 3 + 240)));
+
+    // Past the shortened hold, before the published one ends.
+    clock.set(T0 + 28);
+    captain.set(T0 + 28);
+    assert_eq!(a.active("alpha", Some(CLASS)), None, "A's own hold has ended");
+    assert_eq!(a.chosen(Some(CLASS)), "alpha", "A goes by its own, shorter hold");
+    assert_eq!(b.chosen(Some(CLASS)), "beta", "a peer still honours the fleet's copy");
+    let refused = {
+        let lone = Host::fleet(&captain, B, &["alpha"]);
+        lone.refused(Some(CLASS))
+    };
+    assert!(refused.contains(&format!("held by a fleet observation from {A}")), "{refused}");
+}
+
+/// One failure observation, as the captain hands it back.
+fn reported(reported_by: &str, resets_at: u64) -> ReportedObservation {
+    ReportedObservation {
+        provider: PROVIDER.to_string(),
+        account: "alpha".to_string(),
+        model_class: Some(CLASS.to_string()),
+        kind: KeyMarkKind::RateLimited,
+        resets_at: Some(resets_at),
+        observed_at: T0,
+        reported_by: reported_by.to_string(),
+    }
+}
+
+/// [`Snapshot::hold`]'s reporter rule: a failure this host reported is set
+/// aside, a peer's holds, and so does any record whose reporter is not
+/// provably this host — an empty `reported_by` included (fail closed). With
+/// no host to compare against, nothing is set aside.
+#[test]
+fn only_a_failure_this_host_reported_is_set_aside_by_its_own_selection() {
+    let now = T0 + 1;
+    let hold = |by: &str, this_host: Option<&str>| {
+        let snapshot = Snapshot {
+            observations: vec![reported(by, T0 + 300)],
+        };
+        snapshot
+            .hold(PROVIDER, "alpha", Some(CLASS), now, &[], this_host)
+            .map(|o| o.reported_by.clone())
+    };
+    assert_eq!(hold(A, Some(A)), None, "this host's own observation");
+    assert_eq!(hold(B, Some(A)), Some(B.to_string()), "a peer's observation");
+    assert_eq!(hold("", Some(A)), Some(String::new()), "no reporter named: a peer's");
+    assert_eq!(hold(A, None), Some(A.to_string()), "no host to compare: nothing set aside");
+    assert_eq!(hold(A, Some("")), Some(A.to_string()), "an empty host id sets nothing aside");
+
+    // A peer's record still holds when this host's own record of the same
+    // account sits beside it.
+    let both = Snapshot {
+        observations: vec![reported(A, T0 + 900), reported(B, T0 + 300)],
+    };
+    let peer = both
+        .hold(PROVIDER, "alpha", Some(CLASS), now, &[], Some(A))
+        .unwrap();
+    assert_eq!((peer.reported_by.as_str(), peer.resets_at), (B, Some(T0 + 300)));
+}
+
+/// A captain answer whose records carry no `reported_by` at all is not a
+/// readable fleet: the read fails as a malformed one does, and selection
+/// goes by the host's own marks — no hold is guessed onto, or off, a record
+/// that cannot say who reported it.
+#[test]
+fn a_read_whose_records_name_no_reporter_falls_back_to_the_local_rules() {
+    let legacy = TestServer::start(|_, _| {
+        (
+            200,
+            json!({"server_epoch": "test", "observations": [{
+                "provider": PROVIDER,
+                "account": "alpha",
+                "model_class": CLASS,
+                "kind": "rate_limited",
+                "resets_at": T0 + 300,
+                "observed_at": T0,
+            }]}),
+        )
+    });
+    let captain = Captain {
+        url: legacy.url(),
+        host_id: A.into(),
+    };
+    assert!(
+        Snapshot::read(&captain).is_err(),
+        "a record without its reporter does not parse"
+    );
+    let a = Host::new(Link::Shared(Some(captain)), &["alpha", "beta"]);
+    let _clock = test_clock::pin(T0 + 1);
+    assert_eq!(a.chosen(Some(CLASS)), "alpha", "no fleet hold from an unreadable answer");
 }

@@ -32,6 +32,45 @@
 //! under it ([`crate::target_orphan_reclaim::production_open_handles`],
 //! which refuses when it cannot look).
 //!
+//! # Nested Git repositories (#17654)
+//!
+//! The worktree's index says nothing about a separate repository inside a
+//! fixed-name directory: `git ls-files` is empty for a nested checkout, a
+//! linked worktree and a bare repository alike, so the tracked-files gate
+//! passes all three. After that gate [`collect`] therefore walks each
+//! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
+//! and keeps the whole directory when it finds any, or when the walk cannot
+//! finish. A discovered Cargo root inside that directory shares the parent's
+//! decision. Discovery and removal both check this membership against the
+//! current directories. An inconclusive lookup keeps the discovered root.
+//! [`remove`] repeats the scan for each fixed-name candidate before
+//! its final process and open-handle probes, including on dry runs. The
+//! pathname must still identify the scanned directory after the probes.
+//!
+//! A literal fixed-name prefix covers its descendants across directory
+//! replacements. For other spellings the reaper compares filesystem identities,
+//! so `Target/cargo` stays covered when the volume resolves `target` to
+//! `Target`. The scan looks up `.git`, or `HEAD` with `objects` or `commondir`,
+//! the same way Git does. On a case-insensitive volume it also finds a
+//! gitfile stored as `.GiT`.
+//!
+//! Every such directory is kept, including one whose repository is nobody's
+//! work: a dependency's fixture, a tool's cache clone, or a test fixture left
+//! under `target/tmp/` by a killed test process (this repository's
+//! `sandbox_exec_cli` tests make one there). Nothing on disk tells those from
+//! work. That fixture is a repository with a commit, its own config and a
+//! linked worktree, which is also what a repository a person keeps only
+//! locally looks like, and neither has a remote its commits could be checked
+//! against. A wrong guess one way destroys commits and edits that exist
+//! nowhere else; the other way costs disk that can still be had back. The
+//! directory is kept on every pass, the below-floor one included, until the
+//! repository is gone or the worktree itself is removed, and each pass logs
+//! it at `info` with its bytes and the repository's path, which is how an
+//! operator finds one worth deleting by hand.
+//!
+//! Cargo targets outside fixed-name directories use [`build_tree::prove_build_tree`]
+//! to decide what may sit inside them (#17652).
+//!
 //! # Logging (#11071)
 //!
 //! Every removal logs `category=worktree_target_idle` with the worktree,
@@ -40,9 +79,10 @@
 //! skip reasons were `debug`, so a 31-hour stretch in which every kept
 //! worktree on loom-worker-1 was skipped left no trace in the daemon log.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 use chrono::Utc;
 
@@ -212,13 +252,17 @@ pub struct WorktreeClass<'a> {
     pub classify: &'a dyn Fn(&Path, u32) -> WorktreeDecision,
 }
 
+fn fixed_artifact_names() -> impl Iterator<Item = &'static str> {
+    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
+        .iter()
+        .map(|p| p.trim_end_matches('/'))
+}
+
 /// The artifact directories present at the top of `worktree`: a directory,
 /// or a symlink (reported so it can be kept with a reason). A regular file
 /// that shares a pattern name (`Cargo.lock`) is never one.
 fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
-    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-        .iter()
-        .map(|p| p.trim_end_matches('/'))
+    fixed_artifact_names()
         .filter_map(|name| {
             let path = worktree.join(name);
             let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -227,17 +271,44 @@ fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
         .collect()
 }
 
-/// Content-discovered cargo build roots below `worktree` (#11193), minus
-/// those the fixed-name list already covers.
-fn discovered_roots(worktree: &Path) -> Vec<BuildRoot> {
-    build_tree::discover_build_roots(worktree)
-        .into_iter()
-        .filter(|root| {
-            !crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-                .iter()
-                .any(|p| p.trim_end_matches('/') == root.rel)
-        })
-        .collect()
+fn identity_and_ctime(m: fs::Metadata) -> (u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+/// The fixed-name directory that owns this Cargo root's reclaim decision, if
+/// any. A literal fixed prefix stays covered across directory replacements.
+/// For aliases, compare filesystem identities and change times. Recheck the
+/// observed ancestors, including the worktree where the fixed names live,
+/// before accepting a negative answer.
+fn fixed_ancestor(worktree: &Path, rel: &str) -> io::Result<Option<&'static str>> {
+    let rel = Path::new(rel);
+    if let Some(name) = fixed_artifact_names().find(|name| rel.starts_with(name)) {
+        return Ok(Some(name));
+    }
+
+    let stamp = |path: &Path| fs::symlink_metadata(path).map(identity_and_ctime);
+    let mut ancestors = Vec::new();
+    for ancestor in rel.ancestors() {
+        let path = worktree.join(ancestor);
+        ancestors.push((stamp(&path)?, path));
+    }
+    for name in fixed_artifact_names() {
+        match stamp(&worktree.join(name)) {
+            Ok(fixed) if ancestors.iter().any(|(seen, _)| *seen == fixed) => return Ok(Some(name)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for (before, path) in ancestors {
+        if stamp(&path)? != before {
+            return Err(io::Error::other(format!(
+                "{} changed during the fixed-name lookup",
+                path.display()
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a discovered build root must stay, or `None` when it may go: it must
@@ -268,6 +339,21 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     }
 }
 
+/// Why a fixed-name artifact directory the index tracks nothing under must
+/// stay all the same (#17654), or `None` when it may go: it holds a Git
+/// repository of its own, or the walk for one could not finish.
+fn nested_repository_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    match build_tree::nested_repository(worktree, name) {
+        Ok(None) => None,
+        Ok(Some(found)) => Some(format!(
+            "holds a nested Git repository at {found}: its work may exist nowhere else"
+        )),
+        Err(why) => Some(format!(
+            "nested Git repository check incomplete ({why}): not proven free of one"
+        )),
+    }
+}
+
 fn root_bytes(worktree: &Path, root: &BuildRoot) -> u64 {
     if root.symlink {
         return 0;
@@ -292,6 +378,26 @@ pub fn collect(
     activity_window: Duration,
     euid: u32,
     report: &mut ReclaimReport,
+) -> Vec<ArtifactDir> {
+    collect_with_discovery(
+        repo_root,
+        class,
+        now,
+        activity_window,
+        euid,
+        report,
+        &build_tree::discover_build_roots,
+    )
+}
+
+fn collect_with_discovery(
+    repo_root: &Path,
+    class: &WorktreeClass<'_>,
+    now: SystemTime,
+    activity_window: Duration,
+    euid: u32,
+    report: &mut ReclaimReport,
+    discover: &dyn Fn(&Path) -> Vec<BuildRoot>,
 ) -> Vec<ArtifactDir> {
     let mut candidates = Vec::new();
     for entry in super::enumerate_worktree_dirs(repo_root) {
@@ -320,21 +426,13 @@ pub fn collect(
             let decision = (class.classify)(&worktree, num);
             reclaim_skip_reason(&decision, &worktree, now, activity_window)
         };
-        if let Some(reason) = skip {
-            for (name, path, meta) in artifact_dirs(&worktree) {
+        for (name, path, meta) in artifact_dirs(&worktree) {
+            if let Some(reason) = &skip {
                 report
                     .kept
                     .push((dir(&name, measured(&meta, &path)), reason.clone()));
+                continue;
             }
-            for root in discovered_roots(&worktree) {
-                let bytes = root_bytes(&worktree, &root);
-                report.kept.push((dir(&root.rel, bytes), reason.clone()));
-            }
-            report.skipped.push((num, reason));
-            continue;
-        }
-
-        for (name, path, meta) in artifact_dirs(&worktree) {
             if let Err(why) = vet_path_inside(&worktree, &path) {
                 report
                     .kept
@@ -348,24 +446,42 @@ pub fn collect(
                 ));
                 continue;
             }
-            match build_tree::tracks_files_under(&worktree, &name) {
-                Some(false) => candidates.push(dir(&name, measured(&meta, &path))),
-                Some(true) => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
-                    "git tracks files under it: not build output".to_string(),
-                )),
-                None => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
+            let keep_reason = match build_tree::tracks_files_under(&worktree, &name) {
+                Some(false) => nested_repository_keep_reason(&worktree, &name),
+                Some(true) => Some("git tracks files under it: not build output".to_string()),
+                None => Some(
                     "git cannot list tracked files under it: not proven build output".to_string(),
-                )),
-            }
-        }
-        for root in discovered_roots(&worktree) {
-            let artifact = dir(&root.rel, root_bytes(&worktree, &root));
-            match build_root_keep_reason(&worktree, &root, euid) {
+                ),
+            };
+            let artifact = dir(&name, measured(&meta, &path));
+            match keep_reason {
                 Some(why) => report.kept.push((artifact, why)),
                 None => candidates.push(artifact),
             }
+        }
+        for root in discover(&worktree) {
+            match fixed_ancestor(&worktree, &root.rel) {
+                Ok(Some(_)) => continue, // The fixed directory is reported as a whole.
+                Ok(None) => {}
+                Err(e) => {
+                    report.kept.push((
+                        dir(&root.rel, 0),
+                        format!("cannot verify fixed directory membership: {e}"),
+                    ));
+                    continue;
+                }
+            }
+            let artifact = dir(&root.rel, root_bytes(&worktree, &root));
+            match skip
+                .clone()
+                .or_else(|| build_root_keep_reason(&worktree, &root, euid))
+            {
+                Some(why) => report.kept.push((artifact, why)),
+                None => candidates.push(artifact),
+            }
+        }
+        if let Some(reason) = skip {
+            report.skipped.push((num, reason));
         }
     }
     candidates
@@ -375,6 +491,69 @@ pub fn collect(
 #[must_use]
 pub fn never_stop(_: &ArtifactDir) -> Option<String> {
     None
+}
+
+fn check_processes(
+    artifact: &ArtifactDir,
+    path: &Path,
+    probes: &ArtifactProbes<'_>,
+) -> Result<(), String> {
+    let holders = (probes.executing_within)(path);
+    if !holders.is_empty() {
+        return Err(ProtectedArtifact {
+            name: artifact.name.clone(),
+            holders,
+        }
+        .reason());
+    }
+    match (probes.open_handles)(path) {
+        Some(false) => Ok(()),
+        Some(true) => Err("a process holds a file open under it".into()),
+        None => {
+            Err("open-handle probe unavailable (no /proc, no lsof): cannot verify it is free"
+                .into())
+        }
+    }
+}
+
+/// Revalidate the candidate immediately before a real or reported removal.
+fn check_removal(
+    artifact: &ArtifactDir,
+    path: &Path,
+    probes: &ArtifactProbes<'_>,
+) -> Result<(), String> {
+    if fixed_artifact_names().any(|name| name == artifact.name) {
+        // Pin the inode across the scan and probes so even an unlinked inode
+        // cannot be recycled before we compare it with the pathname.
+        let directory = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!(
+                "nested Git repository check incomplete (cannot open {} as a non-symlink directory: {e})",
+                artifact.name
+            ))?;
+        let identity_error = |e: io::Error| format!("cannot verify directory identity: {e}");
+        let before = identity_and_ctime(directory.metadata().map_err(identity_error)?);
+        if let Some(why) = nested_repository_keep_reason(&artifact.worktree, &artifact.name) {
+            return Err(why);
+        }
+        check_processes(artifact, path, probes)?;
+        let after = identity_and_ctime(fs::symlink_metadata(path).map_err(identity_error)?);
+        if after != before {
+            return Err("directory changed during the repository scan or process probes".into());
+        }
+        return Ok(());
+    }
+
+    check_processes(artifact, path, probes)?;
+    // A previously independent path may now pass through a link or
+    // name part of a fixed directory. Only the parent may reclaim it.
+    match fixed_ancestor(&artifact.worktree, &artifact.name) {
+        Ok(Some(name)) => Err(format!("covered by fixed directory {name}")),
+        Ok(None) => vet_path_inside(&artifact.worktree, path),
+        Err(e) => Err(format!("cannot verify fixed directory membership: {e}")),
+    }
 }
 
 /// Phase two: remove `candidates` largest first, asking `stop` before each.
@@ -410,32 +589,9 @@ pub fn remove(
             continue;
         }
         let path = artifact.path();
-        let holders = (probes.executing_within)(&path);
-        if !holders.is_empty() {
-            let reason = ProtectedArtifact {
-                name: artifact.name.clone(),
-                holders,
-            }
-            .reason();
-            report.kept.push((artifact, reason));
+        if let Err(why) = check_removal(&artifact, &path, probes) {
+            report.kept.push((artifact, why));
             continue;
-        }
-        match (probes.open_handles)(&path) {
-            Some(false) => {}
-            Some(true) => {
-                report
-                    .kept
-                    .push((artifact, "a process holds a file open under it".into()));
-                continue;
-            }
-            None => {
-                report.kept.push((
-                    artifact,
-                    "open-handle probe unavailable (no /proc, no lsof): cannot verify it is free"
-                        .into(),
-                ));
-                continue;
-            }
         }
         if dry_run {
             record_removal(report, artifact);

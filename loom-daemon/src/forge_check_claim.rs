@@ -1044,6 +1044,30 @@ pub fn live_leases_by_freshness(
         .collect()
 }
 
+/// Minimum lookback (`48h`) for bounded `?since=<RFC3339>&per_page=100`
+/// lease-comment listings: covers `LEASE_ORDER_LOOKBACK_SECS` (90s),
+/// `FIRST_RENEWAL_WINDOW_SECS` (360s), `resolve_lease_ttl_minutes()`
+/// (default 15m; expanded to `4 * ttl` when configured larger), and
+/// multi-hour step timeouts while avoiding 40+-page `per_page=30` walks
+/// across months-old threads.
+pub const MIN_LEASE_COMMENTS_LOOKBACK_SECS: i64 = 48 * 3600;
+
+/// Query string (`?since=<YYYY-MM-DDTHH:MM:SSZ>&per_page=100`, matching
+/// `cli::lease_cli`'s endpoint shape) for bounded REST issue-comment
+/// lease/yield reads. GitHub filters `/issues/{n}/comments?since=` on
+/// `updated_at >= since`, retaining every live or recently-yielded lease.
+#[must_use]
+pub fn lease_comments_query_suffix(now: DateTime<Utc>, ttl_minutes: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    let ttl_secs = (ttl_minutes * 60.0).clamp(0.0, 365.0 * 24.0 * 3600.0) as i64;
+    let lookback_secs = ttl_secs
+        .saturating_mul(4)
+        .max(MIN_LEASE_COMMENTS_LOOKBACK_SECS);
+    let since = (now - chrono::Duration::seconds(lookback_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    format!("?since={since}&per_page=100")
+}
+
 /// The `gh api --paginate --jq` filter for an issue's lease and lease-yield
 /// comments, author attached for the trust filter: the one read leg 3 makes,
 /// shared with the Doctor's activity guard (#12105). A reader that walks the
@@ -1084,10 +1108,11 @@ fn read_freshest_live_lease_for(
     // #12555: a reader or the gateway answers, never the writer (#12394).
     // A lagging read can only miss a lease: the caller's own (it is about to
     // claim anyway) or a peer's (which the writer reads no fresher).
+    let query = lease_comments_query_suffix(now, ttl_minutes);
     let inv = crate::claim_reconciliation::gh_call::read("claim.lease_comments", gh_bin, root)
         .args([
             "api",
-            &format!("repos/{{owner}}/{{repo}}/issues/{issue}/comments"),
+            &format!("repos/{{owner}}/{{repo}}/issues/{issue}/comments{query}"),
             "--paginate",
             "--jq",
             &jq,

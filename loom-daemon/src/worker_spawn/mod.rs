@@ -1177,7 +1177,10 @@ fn prepare_worker<'a>(
     replay_proof: Option<&'a replay::ReplayProof>,
 ) -> Result<PreparedWorker<'a>, LaunchError> {
     let mut trace_identity = crate::telemetry::trace::TraceAttributes::new();
-    let config = crate::config_resolver::resolve_effective_config(root);
+    // #17560: whether the burst overlay was in force is a fact of this
+    // launch's configuration, read with the configuration itself; the span
+    // below reports it even if the overlay changes before the span is written.
+    let (config, burst) = crate::config_resolver::resolve_launch_config(root);
     let resolution = resolve_launch_runtime(root, &config)
         .map_err(|e| e.or_stage(LaunchStage::RuntimeResolution))?;
     let runtime = resolution.runtime.clone();
@@ -1217,6 +1220,11 @@ fn prepare_worker<'a>(
     if let Some(role) = invocation_role {
         trace_identity.insert("loom.role".into(), role.to_owned());
     }
+    // #17560: an uncovered workspace on an active crew host reads `false`.
+    trace_identity.insert(
+        crate::fleet_burst::overlay::ACTIVE_ATTRIBUTE.into(),
+        if burst { "true" } else { "false" }.into(),
+    );
     let scripts = args.scripts_dir.unwrap_or_else(|| scripts_dir(root));
     // #11300 slice 3, item 5: an uncontained native launch whose profile
     // declares `credentialProxy` arms a loopback-only proxy inside the native
@@ -1752,6 +1760,12 @@ fn prepare_worker<'a>(
                     if let Some(model) = &model {
                         command.env("LOOM_MODEL", model);
                     }
+                }
+                if let Some(model) = &model {
+                    trace_identity.insert("loom.model".into(), model.clone());
+                }
+                if let (_, Some(effort)) = adapter_launch_facts(&runtime, &args.args) {
+                    trace_identity.insert("loom.effort".into(), effort);
                 }
                 let launch = credential::tier3_launch_record(&runtime, model.as_deref(), &selected);
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {

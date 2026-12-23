@@ -18,16 +18,36 @@
 //! | [`TOKENS_REFRESH_PATH`] | [`TokensRefreshRequest`] | [`TokensRefreshResponse`] |
 //! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
 //! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
+//! | [`WRITE_PERMIT_PATH`] | [`WritePermitRequest`] | [`WritePermitResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
 //! `403` caller not in the roster or `host_id` not the caller's, `404`/`405`
 //! wrong route, `411`/`413` body length, `503` identity backend unavailable.
 //!
+//! A `refuse` whose token is `content_creation_blocked` (#17575) also arms
+//! the captain's fleet-wide hold on content-creating writes
+//! ([`super::write_hold`]): every host's claim is then refused
+//! [`RefusalReason::WriteHeld`] until the hold ends and one probe write
+//! lands.
+//!
+//! A content-creating write that stays direct asks the captain for a permit
+//! first (#17578): `/v1/write-permit` names its writer identity and its
+//! class, and the captain answers `granted: true`, or `granted: false` with
+//! `write_held` (the hold stands) or `write_queued` (the identity's budget
+//! has no permit free) and `retry_after_s`. A claim takes its lease
+//! comment's permit through the same gate, so a claim can be refused
+//! [`RefusalReason::WriteQueued`] the same way.
+//!
 //! Readers are tolerant: unknown fields are ignored, so a later phase can add
 //! fields without breaking an older peer. `step` travels as the step wire
 //! name ([`crate::step_role::StepRole::as_str`]) in a plain string so a live
 //! entry from a newer worker cannot poison a whole heartbeat.
+//!
+//! The heartbeat, the work request and the claim each also carry the
+//! captain's [`BurstState`](BurstState) (`burst`, #17558) while a burst is
+//! running, and omit it otherwise: a crew daemon's overlay follows the latest
+//! answer, so it never depends on there having been a claim for a target.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -67,8 +87,11 @@ pub const KEY_MARKS_PATH: &str = "/v1/key-marks";
 /// (#16596): what every host reported, for a host about to choose a key.
 pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
 
+/// `POST` path of a content-creating write's permit request (#17578).
+pub const WRITE_PERMIT_PATH: &str = "/v1/write-permit";
+
 /// Every path.
-pub const PATHS: [&str; 11] = [
+pub const PATHS: [&str; 12] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -80,6 +103,7 @@ pub const PATHS: [&str; 11] = [
     TOKENS_REFRESH_PATH,
     KEY_MARKS_PATH,
     KEY_MARKS_READ_PATH,
+    WRITE_PERMIT_PATH,
 ];
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
@@ -104,6 +128,9 @@ pub const REFUSE_REASONS: &[&str] = &[
     crate::step_dispatch::doctor_grant::REASON_GONE,
     crate::step_dispatch::doctor_grant::REASON_ROUTING,
     "writer_rate_limited",
+    // #17575: GitHub refused the lease comment as content creation; the
+    // captain holds every host's claim on it.
+    crate::writer_limit::CONTENT_BLOCK_OUTCOME,
     "roll_paused",
     "spawn_failed",
     "label_flip_failed",
@@ -194,6 +221,11 @@ pub struct LiveStep {
     pub started_at: Option<DateTime<Utc>>,
 }
 
+/// The captain's burst state, riding each of its answers (#17558): which
+/// interval is running, its absolute deadline and the store's overlay. See
+/// [`crate::fleet_burst::overlay`] for what a crew daemon does with it.
+pub type BurstState = crate::fleet_burst::overlay::BurstState;
+
 /// `POST /v1/heartbeat`: the host's live set, free slots and runnable roles.
 /// Sent every 30 s; the server rebuilds its table from these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +288,13 @@ pub struct HeartbeatResponse {
     /// and ignored by an old worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_releases: Option<Vec<crate::tokens_pool::health::CodexQuotaRelease>>,
+    /// The captain's burst state (#17558): the overlay a crew daemon lays over
+    /// its per-repo fleet tier while the interval runs, until `until`. `None`
+    /// with no burst running, and on a captain from before #17558; a worker
+    /// from before it ignores the field. An answer that carries `None` ends
+    /// any overlay the worker had in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 /// `POST /v1/claim`: "may I claim this item I drew?"
@@ -300,6 +339,19 @@ pub enum RefusalReason {
     /// it had ended. A worker that predates it reads it as [`Self::Other`]
     /// and still refuses.
     Unchanged,
+    /// The fleet-wide hold on content-creating writes stands (#17575): a
+    /// host saw GitHub's content-creation block, so every claim that would
+    /// begin with a lease comment waits, whoever asks. `retry_after_s` is the
+    /// hold's remaining time (or the short wait while the one probe write is
+    /// in flight). A worker that predates it reads it as [`Self::Other`]
+    /// and still refuses.
+    WriteHeld,
+    /// The writer identity's content-creation budget has no permit free
+    /// (#17578): a claim begins with a lease comment, so it waits for one
+    /// like any direct write. `retry_after_s` is when a permit will be. A
+    /// worker that predates it reads it as [`Self::Other`] and still
+    /// refuses.
+    WriteQueued,
     /// A reason this build does not know (a newer server). Never sent by
     /// this server.
     #[serde(other)]
@@ -317,6 +369,8 @@ impl RefusalReason {
             Self::Cap => "cap",
             Self::Cooldown => "cooldown",
             Self::Unchanged => "unchanged",
+            Self::WriteHeld => "write_held",
+            Self::WriteQueued => "write_queued",
             Self::Other => "other",
         }
     }
@@ -326,7 +380,7 @@ impl RefusalReason {
 /// `{granted: false, reason, held_by?, retry_after_s}`, both with
 /// `server_epoch`. One struct with optional halves, so a reader needs no
 /// tagged-union support.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClaimResponse {
     pub server_epoch: String,
     pub granted: bool,
@@ -355,6 +409,10 @@ pub struct ClaimResponse {
     /// (#12875).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_end: Option<String>,
+    /// The captain's burst state (#17558), as on [`HeartbeatResponse::burst`]:
+    /// every answer says, so a worker's overlay follows the latest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 impl ClaimResponse {
@@ -372,7 +430,15 @@ impl ClaimResponse {
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
+            burst: None,
         }
+    }
+
+    /// This answer, carrying the captain's burst state (#17558).
+    #[must_use]
+    pub fn with_burst(mut self, burst: Option<BurstState>) -> Self {
+        self.burst = burst;
+        self
     }
 
     /// This grant, carrying the lineage of the assignment it replaces
@@ -406,6 +472,7 @@ impl ClaimResponse {
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
+            burst: None,
         }
     }
 }
@@ -418,6 +485,15 @@ pub struct RefuseRequest {
     pub host_id: String,
     pub assignment_id: String,
     pub reason: String,
+    /// A `content_creation_blocked` refusal's `Retry-After` seconds, when
+    /// GitHub named one (#17575): the captain's hold lasts that long, else
+    /// its configured default. Absent from an older worker and on every
+    /// other reason; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    /// The next local cooldown of a reserved relaunch that did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_in_s: Option<u64>,
 }
 
 /// `POST /v1/release`: the step ended. `outcome` is the step's outcome class
@@ -436,6 +512,11 @@ pub struct ReleaseRequest {
     /// The step kind of the run ([`ClaimRequest::kind`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// #16601: seconds until the owning host can reclaim the worktree
+    /// relaunch. The captain adds a bounded pickup window. Absent on every
+    /// other release and on a rate limit with no key mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_in_s: Option<u64>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order
@@ -503,6 +584,41 @@ pub struct FilingLockResponse {
     /// Seconds before asking again is worthwhile, on a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
+}
+
+/// `POST /v1/write-permit`: a content-creating write that stays direct
+/// asks for its permit (#17578). `writer` is the identity GitHub will count
+/// the write against (an `app-<id>`, a bot's login); `class` says which
+/// kind of write, so a proposal waits before a claim, a verdict or a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritePermitRequest {
+    pub host_id: String,
+    pub writer: String,
+    pub class: super::write_budget::Class,
+}
+
+/// The answer to a permit request: `{granted: true}` or `{granted: false,
+/// reason, retry_after_s}`, with `server_epoch`. A refusal is an answer
+/// (HTTP 200), never a failure. `reason` is [`RefusalReason::WriteHeld`] or
+/// [`RefusalReason::WriteQueued`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritePermitResponse {
+    pub server_epoch: String,
+    pub granted: bool,
+    /// [`RefusalReason::WriteHeld`] or [`RefusalReason::WriteQueued`], on a
+    /// refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RefusalReason>,
+    /// Seconds before asking again is worthwhile, on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    /// Set on every grant: the caller answers it with `/v1/refuse`
+    /// (`content_creation_blocked`) when GitHub refused its write (which arms
+    /// the hold, #17575), or `/v1/release` (`outcome: success`) when it
+    /// landed, naming this as `assignment_id`. An unanswered probe lapses in
+    /// 120 s like a probe claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_id: Option<String>,
 }
 
 /// `POST /v1/filing-unlock`: the burst ended (#13918). Holder-scoped: a no-op
@@ -725,7 +841,7 @@ pub struct Assignment {
 
 /// The answer to `next`. An empty `assignments` is an answer, not an error:
 /// nothing fits this host now, and the worker draws nothing locally.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NextResponse {
     pub server_epoch: String,
     /// Seconds since the captain's queue last read the full worklist; absent
@@ -734,6 +850,9 @@ pub struct NextResponse {
     pub queue_age_s: Option<u64>,
     #[serde(default)]
     pub assignments: Vec<Assignment>,
+    /// The captain's burst state (#17558), as on [`HeartbeatResponse::burst`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 /// The answer to `refuse` and `release`.
@@ -764,6 +883,7 @@ pub struct ErrorResponse {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fleet_dispatch::write_budget::Class;
     use serde_json::json;
 
     #[test]
@@ -829,6 +949,7 @@ mod tests {
             token_probe: None,
             codex_holds: None,
             codex_releases: None,
+            burst: None,
         })
         .unwrap();
         assert_eq!(none, json!({"server_epoch": "e1", "grace": false}));
@@ -861,6 +982,7 @@ mod tests {
             token_probe: Some(snapshot.clone()),
             codex_holds: None,
             codex_releases: None,
+            burst: None,
         })
         .unwrap();
         assert_eq!(
@@ -924,11 +1046,53 @@ mod tests {
             RefusalReason::Cap,
             RefusalReason::Cooldown,
             RefusalReason::Unchanged,
+            RefusalReason::WriteHeld,
+            RefusalReason::WriteQueued,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
         }
         let r: RefusalReason = serde_json::from_value(json!("queue_full")).unwrap();
         assert_eq!(r, RefusalReason::Other);
+    }
+
+    /// #17575: a content-creation block rides `/v1/refuse` as its own
+    /// counted token, with the refusal's `Retry-After` when it named one.
+    /// `retry_after_s` is additive both ways: an old worker's request omits
+    /// it, a new one's round-trips, and an old captain reads either.
+    #[test]
+    fn a_content_block_refusal_is_counted_and_its_retry_after_is_optional() {
+        assert!(REFUSE_REASONS.contains(&crate::writer_limit::CONTENT_BLOCK_OUTCOME));
+        let old = json!({"host_id": "h", "assignment_id": "a-1", "reason": "claim_lost"});
+        let req: RefuseRequest = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(req.retry_after_s, None);
+        assert_eq!(serde_json::to_value(&req).unwrap(), old);
+        let new = RefuseRequest {
+            host_id: "h".into(),
+            assignment_id: "a-1".into(),
+            reason: crate::writer_limit::CONTENT_BLOCK_OUTCOME.into(),
+            retry_after_s: Some(120),
+            relaunch_in_s: None,
+        };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!(
+            wire,
+            json!({"host_id": "h", "assignment_id": "a-1",
+                   "reason": "content_creation_blocked", "retry_after_s": 120})
+        );
+        assert_eq!(serde_json::from_value::<RefuseRequest>(wire.clone()).unwrap(), new);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainRefuse {
+            host_id: String,
+            assignment_id: String,
+            reason: String,
+        }
+        assert_eq!(
+            serde_json::from_value::<OldCaptainRefuse>(wire)
+                .unwrap()
+                .reason,
+            "content_creation_blocked"
+        );
     }
 
     /// #12873: `LiveStep.started_at` is additive in both directions. An old
@@ -976,6 +1140,7 @@ mod tests {
         let resp = NextResponse {
             server_epoch: "e".into(),
             queue_age_s: Some(4),
+            burst: None,
             assignments: vec![Assignment {
                 assignment_id: "a-1".into(),
                 repo: "a/b".into(),
@@ -986,6 +1151,64 @@ mod tests {
         };
         let wire = serde_json::to_value(&resp).unwrap();
         assert_eq!(serde_json::from_value::<NextResponse>(wire).unwrap(), resp);
+    }
+
+    /// #17558: the burst state rides the heartbeat, the work request and the
+    /// claim, and is optional on each. An old captain's answer (no field)
+    /// reads as no burst; this build's writer leaves `None` off the wire.
+    #[test]
+    fn the_burst_state_rides_every_answer_and_is_optional() {
+        let state = BurstState {
+            interval: "20261221T090000Z-1".into(),
+            until: "2026-12-21T10:00:00Z".parse().unwrap(),
+            overlay: json!({"autonomous": {"modelFallback": {"enabled": true}}}),
+        };
+        let heartbeat = HeartbeatResponse {
+            server_epoch: "e1".into(),
+            grace: false,
+            token_probe: None,
+            codex_holds: None,
+            codex_releases: None,
+            burst: Some(state.clone()),
+        };
+        let wire = serde_json::to_value(&heartbeat).unwrap();
+        assert_eq!(wire["burst"]["interval"], json!("20261221T090000Z-1"));
+        assert_eq!(wire["burst"]["until"], json!("2026-12-21T10:00:00Z"));
+        assert_eq!(
+            wire["burst"]["overlay"],
+            json!({"autonomous": {"modelFallback": {"enabled": true}}})
+        );
+        assert_eq!(
+            serde_json::from_value::<HeartbeatResponse>(wire.clone())
+                .unwrap()
+                .burst,
+            Some(state.clone())
+        );
+        let next: NextResponse = serde_json::from_value(
+            json!({"server_epoch": "e1", "assignments": [], "burst": wire["burst"]}),
+        )
+        .unwrap();
+        assert_eq!(next.burst, Some(state.clone()));
+        let grant: ClaimResponse = serde_json::from_value(json!({
+            "server_epoch": "e1", "granted": true, "assignment_id": "a-1", "ttl_s": 1200,
+            "burst": wire["burst"]
+        }))
+        .unwrap();
+        assert_eq!(grant.burst, Some(state.clone()));
+
+        let old: HeartbeatResponse =
+            serde_json::from_value(json!({"server_epoch": "e1", "grace": false})).unwrap();
+        assert_eq!(old.burst, None);
+        let none =
+            serde_json::to_value(ClaimResponse::granted("e1", "a-1".into(), 1200).with_burst(None))
+                .unwrap();
+        assert!(none.get("burst").is_none());
+        assert_eq!(
+            ClaimResponse::refused("e1", RefusalReason::Held, None, 30)
+                .with_burst(Some(state.clone()))
+                .burst,
+            Some(state)
+        );
     }
 
     #[test]
@@ -1010,6 +1233,57 @@ mod tests {
         .unwrap();
         assert!(!held.granted && held.ttl_s.is_none());
         assert!(PATHS.contains(&FILING_LOCK_PATH) && PATHS.contains(&FILING_UNLOCK_PATH));
+    }
+
+    /// #17578: a permit request names its writer and class; a grant is bare
+    /// unless it is the hold's probe, and a refusal is `write_held` or
+    /// `write_queued` with `retry_after_s`.
+    #[test]
+    fn a_write_permit_round_trips_and_each_answer_serialises_only_its_half() {
+        let req: WritePermitRequest = serde_json::from_value(json!({
+            "host_id": "worker-a", "writer": "app-4486636", "class": "proposal", "extra": 1
+        }))
+        .unwrap();
+        assert_eq!(req.class, Class::Proposal);
+        let grant = WritePermitResponse {
+            server_epoch: "e".into(),
+            granted: true,
+            reason: None,
+            retry_after_s: None,
+            permit_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&grant).unwrap(),
+            json!({"server_epoch": "e", "granted": true})
+        );
+        let probe = WritePermitResponse {
+            permit_id: Some("w-1".into()),
+            ..grant.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&probe).unwrap(),
+            json!({"server_epoch": "e", "granted": true, "permit_id": "w-1"})
+        );
+        let queued = WritePermitResponse {
+            granted: false,
+            reason: Some(RefusalReason::WriteQueued),
+            retry_after_s: Some(15),
+            ..grant
+        };
+        assert_eq!(
+            serde_json::to_value(&queued).unwrap(),
+            json!({"server_epoch": "e", "granted": false, "reason": "write_queued", "retry_after_s": 15})
+        );
+        let held: WritePermitResponse = serde_json::from_value(json!({
+            "server_epoch": "e", "granted": false, "reason": "write_held", "retry_after_s": 60
+        }))
+        .unwrap();
+        assert_eq!(held.reason, Some(RefusalReason::WriteHeld));
+        assert!(serde_json::from_value::<WritePermitRequest>(
+            json!({"host_id": "worker-a", "writer": "app-1", "class": "letter"})
+        )
+        .is_err());
+        assert!(PATHS.contains(&WRITE_PERMIT_PATH));
     }
 
     /// #16722: the fingerprint and kind are additive both ways. An old

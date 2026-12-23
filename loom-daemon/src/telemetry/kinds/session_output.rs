@@ -419,7 +419,7 @@ pub struct SessionOutputRecord {
     /// Why events were lost — required on [`OutputCategory::Gap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_reason: Option<String>,
-    /// The redaction policy applied at the producer edge, e.g. `producer/v2`.
+    /// The redaction policy applied at the producer edge, e.g. `producer/v3`.
     pub redaction: String,
     /// Producer-lag percentiles for the run, on status records only. `None` on
     /// a content record, and `None` on a status record for a run that has not

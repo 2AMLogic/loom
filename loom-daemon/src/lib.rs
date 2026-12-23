@@ -214,6 +214,7 @@ pub mod fetch_headroom;
 pub mod filing_lock;
 pub mod fleet;
 pub mod fleet_alert;
+pub mod fleet_burst;
 pub mod fleet_captain;
 pub mod fleet_curation_broker;
 pub mod fleet_dispatch;
@@ -263,6 +264,7 @@ pub mod forge_suspect_critical_diff;
 pub mod forge_tree_unchanged;
 pub mod forge_version_only_diff;
 pub mod forge_wait_checks;
+pub mod forge_write_worker;
 pub mod fs_util;
 /// Generated content a quarantine must never stash: name-based artifacts and
 /// content-verified cargo build trees (#5690, #11075).
@@ -438,6 +440,7 @@ pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
 pub mod script_helpers;
+pub mod script_invocation;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;
 pub mod self_spawn_log;

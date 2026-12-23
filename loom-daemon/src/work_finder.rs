@@ -2226,8 +2226,19 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             // Publish before any logging so `loom-daemon health` sees the same
             // tick the log line describes (#4761).
             let plan = dispatch_plan::PlanInputs::new(max_concurrent, interval, &shard_decisions);
-            let (completed_at, span_completed) =
-                publish_tick(&report, max_concurrent, tick_started, &roots, Some(&plan));
+            // #17560: the burst this tick ran under, read once at completion
+            // for the published summary and the tick line alike, against the
+            // daemon's own workspace. A snapshot: a burst that ends after this
+            // leaves the summary as it was until the next tick completes.
+            let burst = crate::fleet_burst::overlay::view_for(&fallback_root);
+            let (completed_at, span_completed) = publish_tick(
+                &report,
+                max_concurrent,
+                tick_started,
+                &roots,
+                Some(&plan),
+                burst.clone(),
+            );
             let published = Instant::now();
             previous_published = Some(published);
             log::info!(
@@ -2259,6 +2270,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 token_limit,
                 min_workspace_healthy,
                 workspaces: roots.len(),
+                burst,
             };
             tick_line::log(&report, &tick_line);
             // #10624: which repos the build back-off deferred (INFO on change).

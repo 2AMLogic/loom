@@ -6463,9 +6463,12 @@ fn a_due_seat_gets_one_turn_before_the_job_and_none_until_its_interval_passes() 
         |_| {},
         |env| {
             let root = env.workspace.path();
+            let window = std::time::Duration::from_secs(30);
             let (_guard, seen) = reclaim_engine(env, Reclaim::Answer);
 
+            let admitting = std::time::Instant::now();
             let (prepared, captured) = capture::capture(|| prepare(root, &env.config));
+            let admitted_in = admitting.elapsed();
             let selection = prepared.unwrap().expect("admitted after its turn");
             assert!(selection.lease().is_some());
             drop(selection);
@@ -6474,20 +6477,30 @@ fn a_due_seat_gets_one_turn_before_the_job_and_none_until_its_interval_passes() 
                 assert_eq!(seen.len(), 1, "exactly one turn");
                 let (argv, timeout) = &seen[0];
                 // The lookup before the exec is charged to the window, so
-                // the exec gets what remains of it — never more.
+                // the exec gets what remains of it — never more, and never
+                // less than the window less all this admission took. That
+                // is measured rather than assumed: how long the lookup takes
+                // is the runner's business, not this test's (#17640).
                 assert!(
-                    *timeout <= std::time::Duration::from_secs(30)
-                        && *timeout > std::time::Duration::from_secs(29),
-                    "the exec is bounded by the window: {timeout:?}"
+                    *timeout <= window && *timeout + admitted_in >= window,
+                    "the exec is bounded by the window: {timeout:?}, admitted in {admitted_in:?}"
                 );
                 let budget = argv
                     .windows(2)
                     .find(|pair| pair[0] == "--env" && pair[1].starts_with(BUDGET_ENV))
                     .map(|pair| pair[1].split('=').nth(1).unwrap().parse::<u128>().unwrap())
                     .expect("the verb is told the share of the window it may work for");
+                // The verb reserves two seconds but keeps at least half of
+                // the time actually left when the exec starts.
+                let remaining_ms = timeout.as_millis();
+                assert_eq!(
+                    budget,
+                    remaining_ms.saturating_sub(2_000).max(remaining_ms / 2),
+                    "verb budget for an exec with {timeout:?} remaining"
+                );
                 assert!(
-                    (27_990..=28_000).contains(&budget),
-                    "the window less the 2 s reserve, in milliseconds: {budget}"
+                    budget <= 28_000,
+                    "never more than the window less the 2 s reserve: {budget}"
                 );
                 assert!(
                     !argv.iter().any(|arg| arg == "--version"),

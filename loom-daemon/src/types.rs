@@ -1,5 +1,5 @@
 use crate::errors::DaemonError;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -39,6 +39,15 @@ pub enum Request {
         head: String,
         by: String,
     },
+    /// Run one `loom-daemon burst` verb on this host (#17560): the captain's
+    /// switch, for an attended MCP session. Answered in `handle_client` (it
+    /// needs `fallback_root`, the daemon's own workspace) with
+    /// [`Response::Burst`]: what the CLI would print and the code it would
+    /// exit with, from the same `crate::cli::burst_cmd::execute` the CLI runs.
+    /// The captain gate, the store's bounds and the ledger are the CLI's, so
+    /// a crew daemon cannot establish an interval of its own here. The
+    /// payload is the verb itself: `{"verb":"on","reason":"…"}`.
+    Burst(BurstVerb),
     CreateTerminal {
         config_id: String,
         name: String,
@@ -530,6 +539,8 @@ pub enum Response {
         state: String,
         root: PathBuf,
     },
+    /// Result of [`Request::Burst`] (#17560).
+    Burst(BurstReply),
     TerminalCreated {
         id: TerminalId,
     },
@@ -1073,6 +1084,86 @@ impl AgentResidueStatus {
     }
 }
 
+/// A `loom-daemon burst` verb as [`Request::Burst`] carries it (#17560): the
+/// CLI's `on`, `off` and `status`, with the flags an attended session gives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "snake_case")]
+pub enum BurstVerb {
+    /// Start a burst, or extend the one that is running. `hours` is
+    /// `--hours` (the store's default when absent).
+    On {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hours: Option<f64>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// End the running burst now.
+    Off {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Whether a burst is running, in the form `burst status` prints.
+    Status {
+        /// `burst status --json`; absent on the wire when `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        json: bool,
+    },
+}
+
+/// What a [`Request::Burst`] came to (#17560): `loom-daemon burst`'s own
+/// answer, as the CLI prints it and exits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstReply {
+    /// The code the CLI exits with: `0` done; `2` an unusable flag, or a
+    /// workspace, store or ledger that could not be read or written; `3` this
+    /// host is not the captain; `4` no captain is configured; `5` refused by
+    /// the store's definition (none, malformed, over its maximum, or an `on`
+    /// that would not move the deadline later).
+    pub code: i32,
+    /// What the CLI prints on stdout.
+    pub stdout: String,
+    /// What the CLI prints on stderr: a refusal's or an error's wording.
+    pub stderr: String,
+}
+
+/// The fleet burst as this daemon applies it (#17560): what the captain's
+/// last answer said, as the crew sees it, or the baseline.
+///
+/// Rides [`DaemonStatusReport::burst`] (read live on every status build, so
+/// a deadline this host's clock has passed reads as baseline whether or not
+/// the captain answers again) and [`WorkFinderTickSummary::burst`] (a
+/// snapshot of the tick that completed, never re-read). The captain's own
+/// view is `loom-daemon burst status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstView {
+    /// Whether the captain's burst overlay is in force for new launches.
+    pub active: bool,
+    /// The interval's id in the captain's history, while active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
+    /// The absolute deadline this host applies: at this instant the overlay
+    /// is over, whatever the captain says next. `None` at baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl BurstView {
+    /// The burst in one phrase, as `loom-daemon status` and the work
+    /// finder's tick line print it: `active until 2026-12-21T10:00:00Z`
+    /// (the instant exactly as `burst status` writes it) or `baseline`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self.until {
+            Some(until) if self.active => {
+                format!("active until {}", until.to_rfc3339_opts(SecondsFormat::Secs, true))
+            }
+            _ => "baseline".to_string(),
+        }
+    }
+}
+
 /// The autonomous-mode operability snapshot returned by `Request::DaemonStatus`
 /// and rendered by the `loom-daemon status` CLI subcommand.
 ///
@@ -1533,6 +1624,14 @@ pub struct DaemonStatusReport {
     /// computed one. `#[serde(default)]` keeps that wire data compatible.
     #[serde(default)]
     pub safehouse: Option<SafehouseStatus>,
+    /// The fleet burst as this daemon applies it (#17560): the overlay the
+    /// captain's last answer put in force for this host and its absolute
+    /// deadline, read live from [`crate::fleet_burst::overlay`] on every
+    /// build against the daemon's own workspace (`active: false` with no
+    /// deadline at baseline). `None` only for a pre-#17560 wire payload from
+    /// an older daemon binary — never misread as "no burst".
+    #[serde(default)]
+    pub burst: Option<BurstView>,
     /// Whether the autonomous work-finder loop is enabled for THIS running
     /// daemon process (Issue #4693), via
     /// [`crate::work_finder::resolve_enabled`] read from the daemon's own
