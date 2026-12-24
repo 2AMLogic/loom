@@ -1002,6 +1002,13 @@ fn daemon_write_paths_are_scoped() {
         ("role_runner/roster.rs", Gated),
         ("dep_classify/forge.rs", OriginResolved("dep_classify/cli.rs")),
         ("cli/notify_cleared_blockers.rs", Gated),
+        (
+            "cli/notify_cleared_blockers/pending.rs",
+            Via(
+                "cli/notify_cleared_blockers.rs",
+                "notice delivery, reached only after that file's `LocalWriter::target()` gate",
+            ),
+        ),
         (DISPATCH, Gated),
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
@@ -1019,6 +1026,17 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("work_finder/main_red_autofile.rs", Gated),
+        // #16710: the post-merge revert watch, behind gate_repo_with in
+        // main_ci_watch::reconcile (the daemon tick and `main-ci-watch tick`).
+        ("main_ci_watch.rs", Gated),
+        (
+            "main_ci_watch/forge.rs",
+            Via(
+                "main_ci_watch.rs",
+                "revert branch push, revert PR open/label/comment/merge (#16710); \
+                 `register` only reads",
+            ),
+        ),
         // #11853: label swap + routing comment, each behind gate_repo_with.
         ("work_finder/landed_prefilter.rs", Gated),
         (
@@ -1133,8 +1151,9 @@ fn daemon_write_paths_are_scoped() {
                  may_write_from in lifecycle_cli.rs inside its queue-mode branch. The \
                  automated callers are behind other gates: `daemon_tick` and the disarm \
                  path's `revoke_for_root` run only from claim_reconciliation/pass_loop.rs \
-                 after gate_root_with, and forge_disable_auto_merge.rs's call follows its \
-                 shell-vetted guard. Both are no-ops (no forge call) in direct mode; an \
+                 after gate_root_with, `group_tick` only from group_schedule.rs after the \
+                 same gate, and forge_disable_auto_merge.rs's call follows its \
+                 shell-vetted guard. All are no-ops (no forge call) in direct mode; an \
                  unresolved mode/repo reports `NOT confirmed` rather than writing; opt-in via \
                  champion.mergeMode=queue",
             ),
@@ -1194,6 +1213,11 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/lease_release.rs", Gated),
+        // #17628: both writes of the native publisher. The POST asks
+        // `may_write_from_with_connection`; the DELETE of a losing publisher's
+        // own comment runs only once that answered Allow, against the same
+        // repository.
+        ("cli/lease_publish.rs", Gated),
         (
             "fleet/drain_reset.rs",
             OperatorOnly("`fleet drain`: the operator's own worker, by name (the claim resetter, split out of fleet/drain.rs by #10089)"),

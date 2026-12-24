@@ -64,6 +64,7 @@ pub mod reeval_ladder;
 pub mod review_lane_park;
 pub mod review_thrash;
 pub mod session_ledger;
+pub mod spawn_wait;
 pub mod stage_entry;
 pub mod state_rows;
 pub mod step_end;

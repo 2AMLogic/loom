@@ -29,6 +29,14 @@
 //! A refusal after a captain's grant gives the grant back
 //! ([`give_back`]), and the spawned step carries it to its release.
 //!
+//! A grant that **deferred its lease comment** (#17576) changes two points
+//! of this order: the pre-claim in phase 4 runs with `--lease-deferred`
+//! (every check, nothing written), and the record that tells the session its
+//! comment is deferred is written just before the spawn in phase 5 — so the
+//! session's own `lease pr claim` posts nothing either — and is removed if
+//! the spawn fails. The daemon's writer starts in phase 7
+//! ([`super::lease`]).
+//!
 //! The item's lock taken in phase 3 is what keeps another dispatcher off the
 //! item while the lock is released.
 
@@ -200,7 +208,15 @@ impl SweepRegistry {
             }
         }
         let inputs = request.inputs.clone();
-        match blocking(|| captain_claim(&config.workspace_root, item, role, inputs.as_ref())) {
+        // #17576: a merge, a review or a fix asks to start without its lease
+        // comment when the captain's write gate stands. A Doctor drawn under
+        // a cycle grant does not: the grant is consumed, in one forge write,
+        // only once the step holds its lease, so it needs the comment first.
+        let defer_lease = crate::fleet_dispatch::proto::defers_lease(role.as_str())
+            && request.cycle_grant.is_none();
+        match blocking(|| {
+            captain_claim(&config.workspace_root, item, role, inputs.as_ref(), defer_lease)
+        }) {
             Ok(Some(granted)) => {
                 let _ = grant.set(granted);
             }
@@ -210,6 +226,8 @@ impl SweepRegistry {
                 return Err(refuse(refusal));
             }
         }
+        // An offered grant may carry a deferral this step cannot honour.
+        let lease_deferred = defer_lease && grant.get().is_some_and(|g| g.lease_deferred());
         lap(&mut timings.claim);
         // After the captain: resolving the listing target can ask the forge.
         let target = (role == StepRole::Builder)
@@ -286,8 +304,9 @@ impl SweepRegistry {
                 drop(reg);
                 return Err(refuse(StepRefusal::new("claimed", format!("{e:#}"))));
             }
-            (role != StepRole::Builder && !config.skip_label_flip)
-                .then(|| reg.step_claim_command(item, role, &sweep_id, launch.runtime()))
+            (role != StepRole::Builder && !config.skip_label_flip).then(|| {
+                reg.step_claim_command(item, role, &sweep_id, launch.runtime(), lease_deferred)
+            })
         };
         let mut claim = None;
         if let Some(cmd) = claim_cmd {
@@ -324,6 +343,22 @@ impl SweepRegistry {
                         lap(&mut timings.claim);
                         result?;
                         claimed = true;
+                    }
+                    // #17576: the session must find the record before its own
+                    // `lease pr claim` runs, so it is written before the spawn.
+                    if lease_deferred {
+                        crate::pr_lease_reap::mark_deferred(
+                            &reg.config.workspace_root,
+                            &sweep_id,
+                            u64::from(item),
+                            role.as_str(),
+                        )
+                        .map_err(|e| {
+                            StepRefusal::new(
+                                "spawn_failed",
+                                format!("the deferred lease record could not be written: {e}"),
+                            )
+                        })?;
                     }
                     reg.spawn_prepared_step(request, &sweep_id, launch, host_gate, nonce)
                 },

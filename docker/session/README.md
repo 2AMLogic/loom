@@ -228,11 +228,15 @@ packages and files anywhere **except**:
   contracts observe them.
 
 A daemon roll **refuses** a derived image that is not rebuilt: the
-version-skew reconciler never recreates an override seat (not from its own
-digest pin and never from the stock tag), and a create-time verification
-against the new daemon's enforced constants fails closed. The fix is always
-"rebuild FROM the new base, push, update the digest pin, stop and start the
-seat" — never pointing the pin back at the stock image.
+version-skew reconciler never recreates a host-mounted override seat (not
+from its own digest pin and never from the stock tag), and a create-time
+verification against the new daemon's enforced constants fails closed. The
+fix is always "rebuild FROM the new base, push, update the digest pin" —
+never pointing the pin back at the stock image — then either `stop` and
+`start` the seat, or, for a private-clone seat recorded as following the pin
+(created from it without `--image`, or marked once with `loom-daemon
+accounts session follow-pin`, issue #17632), nothing more: the reconcile
+pass moves the idle seat onto the new pin once that pin's bundle verifies.
 
 **`accounts.session.extraMounts` is for data, not tools.** System-package
 tools are linked against shared libraries across `/usr`; no per-path mount
@@ -509,9 +513,24 @@ the session image follows a release by about 25 minutes.
 An explicit `--image` selects the starting image. A tag or digest in the
 current or legacy stock repository still follows the daemon's release once
 idle, unless the seat is already on a newer release. The reconciler keeps
-images from other repositories and any recorded `accounts.session.image`
-digest pin. To move a derived image to a new release, rebuild it `FROM` the
-new base, update its configured digest, then stop and start the seat.
+images from other repositories, a seat started with `--image`, and the
+recorded `accounts.session.image` digest pin of a seat that does not follow
+it.
+
+**A seat can follow the configured pin (#17632).** The seat's record says how
+its image was chosen. A seat started without `--image` while
+`accounts.session.image` is set *follows the pin*: an idle following seat is
+moved onto the pin whenever it changes (from its previous digest, or from a
+stock image), after the new pin is pulled and its sealed bundle is proven
+against this daemon. A seat started with `--image` never moves, even when
+that equalled the pin; and a seat whose record predates this — every seat
+created before #17632 — is never moved onto the pin until an operator marks
+it once with `loom-daemon accounts session follow-pin`, which marks every
+private seat on the host, reports each, converts no seat started with
+`--image` and touches no container. Rolls onto the pin are limited to two
+seats per host and pass. To move a seat that does not follow the pin to a
+new release by hand, rebuild the image `FROM` the new base, update the
+configured digest, then stop and start the seat.
 
 **Several repositories per account (#10795).** The first `--private-clone`
 repository stays at `/workspace/repo` (an existing single-repository volume,

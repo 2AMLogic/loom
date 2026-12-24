@@ -1,12 +1,15 @@
-//! Closed hold-cause vocabulary for `workspace_halted` rows (Issue #9017).
+//! Closed hold-cause vocabulary for a held workspace (Issue #9017).
 //!
-//! The multi-workspace tick folds several independent per-root and
-//! daemon-global hold signals into one `halted: &[bool]`, so a
-//! `workspace_halted` row could previously say only "repo dispatch held
-//! (red main, gate, token pool or drain)" — never which one. This
-//! seam module owns the named-cause counterpart: a small closed vocabulary
-//! plus the per-root fold that computes it. It lives in its own file, as
-//! `tick_report.rs` and `pool_preflight.rs` were split out of `work_finder.rs`.
+//! The work finder's loop folds several independent per-root and daemon-global
+//! hold signals into one `halted: &[bool]`, which on its own can say only
+//! "repo dispatch held" — never whether by a red main, a gate run, the token
+//! pool or a drain. This seam module owns the named-cause counterpart: a
+//! small closed vocabulary plus the per-root fold that computes it. The step
+//! tick records the causes on its report ([`super::TickReport::note_halts`])
+//! and the loop publishes them for `fleet.state`; the tick's own result
+//! reads them (`observability::ops::dispatch::halted_result`). It lives in
+//! its own file, as `tick_report.rs` and `pool_preflight.rs` were split out
+//! of `work_finder.rs`.
 //!
 //! The bool fold stays authoritative for *routing* (a root is held or it is
 //! not); the cause is the *attribution* layered on top. Deriving the bool as
@@ -24,10 +27,7 @@ use std::path::PathBuf;
 pub mod since;
 pub use since::publish;
 
-use super::ready_queue::{self, TickQueueRow};
-use super::WorkItem;
 use crate::main_health_gate::WorkspaceHealthStates;
-use crate::types::QueueDisposition;
 
 /// Why one workspace's dispatch is held this tick. A closed vocabulary: the
 /// `detail` a `workspace_halted` row carries on public views is one of these
@@ -185,45 +185,6 @@ pub fn causes_per_root(
             draining.then_some(HaltCause::Drain)
         })
         .collect()
-}
-
-/// Record every `ready` item of held workspace `idx` as a `workspace_halted`
-/// row naming its cause (#9017). `causes` is optional and parallel to the
-/// tick's `halted` slice; a missing entry (or a legacy no-cause caller passing
-/// `None`) records a cause-less row, byte-for-byte the pre-#9017 behaviour.
-/// Lives here rather than inline in the tick loop, like the rest of this
-/// module.
-pub fn record_halted(
-    rows: &mut Vec<TickQueueRow>,
-    ready: &[WorkItem],
-    idx: usize,
-    workspace_weight: u32,
-    red: bool,
-    causes: Option<&[Option<HaltCause>]>,
-) {
-    let cause = causes.and_then(|c| c.get(idx).copied()).flatten();
-    for item in ready {
-        let key = ready_queue::key_of(idx, workspace_weight, item, red);
-        let detail = cause.map(|c| c.as_str().to_string());
-        ready_queue::record_skip(rows, key, item, QueueDisposition::WorkspaceHalted, detail);
-    }
-}
-
-/// Record every ready item of a weight-0 root (#11742) as
-/// [`QueueDisposition::WorkspaceHalted`] with the [`HaltCause::WeightZero`]
-/// cause: the draw never picks the root, so no row may stay unresolved.
-pub fn record_weight_zero(rows: &mut Vec<TickQueueRow>, ready: &[WorkItem], idx: usize, red: bool) {
-    let detail = Some(HaltCause::WeightZero.as_str().to_string());
-    for item in ready {
-        let key = ready_queue::key_of(idx, 0, item, red);
-        ready_queue::record_skip(
-            rows,
-            key,
-            item,
-            QueueDisposition::WorkspaceHalted,
-            detail.clone(),
-        );
-    }
 }
 
 #[cfg(test)]

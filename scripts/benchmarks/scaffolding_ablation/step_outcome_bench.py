@@ -40,6 +40,7 @@ from run_ablation import (  # noqa: E402
     CODEX_RATES,
     SPAWN_CLAUDE,
     _next_claude_seat,
+    prompt_digest,
 )
 from tasks import (  # noqa: E402
     LOOM_WT as REPO_ROOT,
@@ -57,7 +58,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 
@@ -323,10 +323,24 @@ def handle_merge_pr_sh(st: dict, argv: list[str]) -> int:
     return 0
 
 
+def real_daemon_bin() -> str:
+    """Path of the real `loom-daemon`, or "". Never this mock: the fixture links it onto PATH
+    first as `loom-daemon`, so an unfiltered `which` re-execs the mock forever (#17719)."""
+    override = os.environ.get("REAL_LOOM_DAEMON_BIN")
+    if override and os.path.isfile(override):
+        return override
+    me = os.path.realpath(__file__)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(d, "loom-daemon") if d else ""
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.realpath(cand) != me:
+            return cand
+    return ""
+
+
 def handle_loom_daemon(st: dict, argv: list[str]) -> int:
     if argv and argv[0] in ("tokens", "accounts", "api-keys", "resolve-model", "resolve-role-model", "claude-config", "expand-prompt"):
-        real_bin = os.environ.get("REAL_LOOM_DAEMON_BIN") or shutil.which("loom-daemon") or ""
-        if real_bin and os.path.isfile(real_bin):
+        real_bin = real_daemon_bin()
+        if real_bin:
             os.execv(real_bin, [real_bin, *argv])
     record_call(st, "loom-daemon", argv)
     if not argv or argv[0] in ("-h", "--help"):
@@ -474,6 +488,9 @@ def handle_gh(st: dict, argv: list[str]) -> int:
         save_state(st)
         return _emit_json({"nameWithOwner": "2AMLogic/mock", "defaultBranchRef": {"name": "main"}}, argv[1:])
     if top == "api":
+        if argv[1:2] == ["graphql"] and any("rateLimit" in a for a in argv[2:]):
+            save_state(st)
+            return _emit_json({"data": {"rateLimit": {"limit": 5000, "remaining": 4900, "cost": 1, "resetAt": "2026-12-08T02:00:00Z"}}}, argv[1:])
         if any("rate_limit" in a for a in argv[1:]):
             save_state(st)
             return _emit_json({"resources": {"core": {"remaining": 4900}, "graphql": {"remaining": 4900}}}, argv[1:])
@@ -605,8 +622,8 @@ def main() -> int:
         "claude-config",
         "expand-prompt",
     ):
-        real_bin = os.environ.get("REAL_LOOM_DAEMON_BIN") or shutil.which("loom-daemon") or ""
-        if real_bin and os.path.isfile(real_bin):
+        real_bin = real_daemon_bin()
+        if real_bin:
             os.execv(real_bin, [real_bin, *argv])
 
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -657,9 +674,13 @@ def _next_healthy_codex_home() -> tuple[str, str]:
                     if d.is_dir() and (d / "auth.json").is_file():
                         valid.append((d.name, str(d)))
             _HEALTHY_CODEX_HOMES = valid
-        live = [x for x in (_HEALTHY_CODEX_HOMES or []) if x[0] not in _DEAD_CODEX_HOMES]
+        homes = _HEALTHY_CODEX_HOMES or []
+        live = [x for x in homes if x[0] not in _DEAD_CODEX_HOMES]
         if not live:
-            return ("default", str(pathlib.Path.home() / ".codex"))
+            if not homes:
+                return ("default", str(pathlib.Path.home() / ".codex"))
+            _DEAD_CODEX_HOMES.clear()
+            live = list(homes)
         choice = live[_HEALTHY_CODEX_IDX % len(live)]
         _HEALTHY_CODEX_IDX += 1
         return choice
@@ -1195,6 +1216,7 @@ def _run_trial(
         in_cr = int(u.get("cache_read_input_tokens") or 0)
         return {
             "status": "error" if result_obj.get("is_error") else "ok",
+            "model_usage": sorted((result_obj.get("modelUsage") or {}).keys()),
             "num_turns": int(result_obj.get("num_turns") or 0),
             "wall_s": round(wall_s, 2),
             "total_context_input_tokens": in_u + in_cw + in_cr,
@@ -1334,6 +1356,7 @@ def execute_one(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "model": model,
         "tier": tier,
         "arm": arm,
+        "prompt_digest": prompt_digest(prompt),
         "telemetry": tel_clean,
         "grade": grade,
     }

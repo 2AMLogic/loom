@@ -42,6 +42,14 @@
 //! asks for its own on `/v1/write-permit`. With the store's pacing off
 //! (#17602) no permit is ever refused for want of a budget, and the hold
 //! alone gates, grants still named.
+//!
+//! A claim that can start without its lease comment (#17576: a merge, a
+//! review or a fix, by the operator's `defer-write` ruling) asks `defer_lease`
+//! and is granted through a closed gate with `lease_deferred`: it spends no
+//! permit and writes nothing, and the worker writes the comment afterwards
+//! through `/v1/write-permit`. `next` offers such steps the same way while
+//! the gate stands. Every other claim — a Builder's, whose label flip is
+//! idempotent and whose lease comment is its only mutex — is gated as before.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -64,7 +72,7 @@ use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome}
 use super::identity::{Identity, IdentityError};
 use super::key_marks::Exchange;
 use super::proto::{
-    AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
+    defers_lease, AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
     FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
     HeartbeatResponse, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
     KeyMarksResponse, NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest,
@@ -95,6 +103,12 @@ pub const NO_PROGRESS_REASON: &str = "no_progress_cooldown";
 /// last no-progress run of the same kind (#16722). On the wire it is
 /// [`RefusalReason::Unchanged`].
 pub const UNCHANGED_REASON: &str = "unchanged_inputs";
+
+/// The span reason of a grant that deferred its lease comment (#17576): the
+/// write gate stood, and the worker that asked to start the step without the
+/// comment was granted anyway, spending nothing. On the wire it is
+/// [`ClaimResponse::lease_deferred`](super::proto::ClaimResponse::lease_deferred).
+pub const LEASE_DEFERRED_REASON: &str = "lease_deferred";
 
 /// Wall-clock epoch seconds, the domain Codex hold deadlines (#15091) and
 /// API-key observation deadlines (#16596) live in — the server's [`Clock`]
@@ -972,6 +986,7 @@ impl<I: Identity> Server<I> {
         call.item = Some((req.repo.clone(), req.item, req.step.clone()));
         let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
         let mut hold_event = None;
+        let mut lease_deferred = false;
         let decision = self.with_table(|t, now, counters| {
             // #17575: the fleet-wide write hold gates every claim before the
             // item's own policy, since a claim begins with the lease comment.
@@ -992,7 +1007,17 @@ impl<I: Identity> Server<I> {
             // once the table grants the claim.
             let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
-            if !renews_own {
+            // #17576: a step that starts without its lease comment (a merge,
+            // a review or a fix) is granted through a closed gate when its
+            // worker says it can: nothing is written before the step starts,
+            // so nothing here waits for the gate, and no permit is spent.
+            // The comment asks for its own on `/v1/write-permit`.
+            let deferred = !renews_own
+                && !matches!(permit, Permit::Open | Permit::Probe)
+                && req.defer_lease == Some(true)
+                && defers_lease(&req.step);
+            lease_deferred = deferred;
+            if !renews_own && !deferred {
                 let refused = match permit {
                     Permit::Held { retry_after_s } => {
                         Some((RefusalReason::WriteHeld, retry_after_s))
@@ -1046,8 +1071,9 @@ impl<I: Identity> Server<I> {
             }
             // A granted claim spends its lease comment's permit. The one the
             // gate offered as the probe, once granted: every other claim now
-            // waits for its lease comment's answer.
-            if !renews_own {
+            // waits for its lease comment's answer. A deferred grant writes
+            // no comment: it is never the probe and spends nothing.
+            if !renews_own && !deferred {
                 if let ClaimDecision::Granted { assignment_id, .. } = &d {
                     let spent = gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
                     debug_assert!(matches!(spent, Decision::Granted));
@@ -1055,6 +1081,9 @@ impl<I: Identity> Server<I> {
                         hold_event = Some(gate.probe_started(now, host, assignment_id));
                     }
                 }
+            }
+            if deferred && matches!(d, ClaimDecision::Granted { .. }) {
+                call.reason = Some(LEASE_DEFERRED_REASON.to_string());
             }
             d
         });
@@ -1071,8 +1100,18 @@ impl<I: Identity> Server<I> {
             } => {
                 call.result = "granted";
                 call.assignment_id = Some(assignment_id.clone());
+                if lease_deferred {
+                    log::info!(
+                        "fleet-dispatch: {step} claim of {repo} #{item} granted to {host} with \
+                         its lease comment deferred (#17576)",
+                        step = call.item.as_ref().map_or("-", |(_, _, s)| s.as_str()),
+                        repo = call.item.as_ref().map_or("-", |(r, _, _)| r.as_str()),
+                        item = call.item.as_ref().map_or(0, |(_, i, _)| *i),
+                    );
+                }
                 ClaimResponse::granted(&self.epoch, assignment_id, ttl_s)
                     .with_lineage(lineage.as_ref())
+                    .with_lease_deferred(lease_deferred)
                     .with_burst(burst)
             }
             ClaimDecision::Refused {
@@ -1089,6 +1128,7 @@ impl<I: Identity> Server<I> {
                     call.reason = Some(reason.as_str().to_string());
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
+                    .with_hold_kind(call.hold.as_ref().and_then(|hold| hold.kind.clone()))
                     .with_burst(burst)
             }
         };
@@ -1104,7 +1144,11 @@ impl<I: Identity> Server<I> {
     /// empty while it stands or a probe is in flight, and offers at most one
     /// item as the probe once its time passed. The content-creation budget
     /// (#17578) stops the offers once the writer identity has no permit
-    /// free (`write_queued`, with the wait).
+    /// free (`write_queued`, with the wait). While the gate stands, a worker
+    /// that can start a step without its lease comment (#17576) is offered
+    /// only the steps that can — a merge, a review or a fix — each with its
+    /// comment deferred: no permit is spent, and nothing is written before
+    /// the step starts.
     fn next(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: NextRequest = self.parse(host, body)?;
         let (mut by_repo, age) = {
@@ -1124,6 +1168,7 @@ impl<I: Identity> Server<I> {
         };
         let slots = usize::try_from(req.free_slots).unwrap_or(usize::MAX);
         let mut hold_event = None;
+        let mut lease_deferred = false;
         let assignments = self.with_table(|t, now, counters| {
             let mut out: Vec<Assignment> = Vec::new();
             let mut gate = self
@@ -1136,11 +1181,19 @@ impl<I: Identity> Server<I> {
             let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
             let probe = permit == Permit::Probe;
+            // #17576: the gate stands. A worker that can start a step without
+            // its lease comment is offered only the steps that can, each
+            // deferred: no permit is spent, and nothing is written before the
+            // step starts. Any other worker is answered empty, as before.
             if let Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } = permit {
-                call.reason = Some(refusal_reason(permit).as_str().to_string());
-                call.retry_after_s = Some(retry_after_s);
-                return out;
+                if req.defer_lease != Some(true) {
+                    call.reason = Some(refusal_reason(permit).as_str().to_string());
+                    call.retry_after_s = Some(retry_after_s);
+                    return out;
+                }
             }
+            let deferred = !matches!(permit, Permit::Open | Permit::Probe);
+            lease_deferred = deferred;
             let slots = if probe { slots.min(1) } else { slots };
             'rounds: while out.len() < slots {
                 let mut progressed = false;
@@ -1153,20 +1206,25 @@ impl<I: Identity> Server<I> {
                         let item = u64::from(e.item);
                         if !req.roles_ok.iter().any(|r| r == e.step.role_name())
                             || t.row(&e.repo, item).is_some()
+                            || (deferred && !defers_lease(step))
                         {
                             continue;
                         }
                         // Before every grant, not once a round: the last
-                        // permit pays for one row only.
-                        let permit = gate
-                            .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
-                            .0;
-                        match permit {
-                            Permit::Open | Permit::Probe => {}
-                            Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
-                                call.reason = Some(refusal_reason(permit).as_str().to_string());
-                                call.retry_after_s = Some(retry_after_s);
-                                break 'rounds;
+                        // permit pays for one row only. A deferred offer
+                        // writes no comment and needs none.
+                        if !deferred {
+                            let permit = gate
+                                .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
+                                .0;
+                            match permit {
+                                Permit::Open | Permit::Probe => {}
+                                Permit::Held { retry_after_s }
+                                | Permit::Queued { retry_after_s } => {
+                                    call.reason = Some(refusal_reason(permit).as_str().to_string());
+                                    call.retry_after_s = Some(retry_after_s);
+                                    break 'rounds;
+                                }
                             }
                         }
                         match t.claim(now, host, &e.repo, item, step) {
@@ -1175,15 +1233,21 @@ impl<I: Identity> Server<I> {
                                 ttl_s,
                                 ..
                             } => {
-                                let spent =
-                                    gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
-                                debug_assert!(matches!(spent, Decision::Granted));
+                                if !deferred {
+                                    let spent = gate.take(
+                                        now,
+                                        write_budget::DEFAULT_WRITER,
+                                        Class::Verdict,
+                                    );
+                                    debug_assert!(matches!(spent, Decision::Granted));
+                                }
                                 out.push(Assignment {
                                     assignment_id,
                                     repo: e.repo.clone(),
                                     item,
                                     step: step.to_string(),
                                     ttl_s,
+                                    lease_deferred: deferred,
                                 });
                                 progressed = true;
                                 break;
@@ -1216,7 +1280,11 @@ impl<I: Identity> Server<I> {
             "granted"
         };
         if call.reason.is_none() {
-            call.reason = assignments.is_empty().then(|| "empty".to_string());
+            call.reason = match assignments.first() {
+                Some(_) if lease_deferred => Some(LEASE_DEFERRED_REASON.to_string()),
+                Some(_) => None,
+                None => Some("empty".to_string()),
+            };
         }
         Ok(self.ok(&NextResponse {
             server_epoch: self.epoch.clone(),

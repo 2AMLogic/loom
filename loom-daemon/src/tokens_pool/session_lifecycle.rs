@@ -128,6 +128,24 @@ pub fn image_reference(image: &str) -> &str {
     image.split('@').next().unwrap_or(image)
 }
 
+/// The digest of an image reference (`sha256:…` after `@`), when it pins one.
+#[must_use]
+pub fn image_digest(image: &str) -> Option<&str> {
+    image.split_once('@').map(|(_, digest)| digest)
+}
+
+/// Whether two references name the same image. By digest when both carry
+/// one — `repo@sha256:A` and `repo@sha256:B` are different images, where
+/// [`image_reference`] cannot tell (#17632) — else by reference without the
+/// digest, so what Docker records for a pulled tag still matches the tag.
+#[must_use]
+pub fn same_image(a: &str, b: &str) -> bool {
+    match (image_digest(a), image_digest(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => image_reference(a) == image_reference(b),
+    }
+}
+
 /// Whether `image` names the stock session image — this release's repository
 /// or the legacy one — at any tag or digest. In the absence of a recorded
 /// override these images follow the daemon's release ([`release_session_image`]).

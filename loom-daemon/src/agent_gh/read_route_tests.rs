@@ -29,8 +29,44 @@ fn classified_reads() {
         "api -H Accept:application/json repos/{owner}/{repo}/branches",
         "api user",
         "api repos/acme/repo -i",
+        "search issues --repo acme/repo --match comments pending --limit 20 --json number --jq .[].number",
+        "search prs crash -Racme/repo --state open --json number,title",
     ] {
         assert!(is_read(&argv(a)), "{a}");
+    }
+}
+
+/// A search answers from what its credential can see, so one that is not
+/// confined to a single named repo could come back short from a gateway or
+/// a reader, and one about `@me` would answer for the App.
+#[test]
+fn a_search_not_confined_to_one_repo_stays_direct() {
+    for a in [
+        "search issues foo",
+        "search issues foo --owner acme",
+        "search issues foo --repo acme/a --repo acme/b",
+        "search issues foo --repo acme/a -Racme/b",
+        "search issues foo --repo acme/a,acme/b",
+        "search issues foo --repo ghe.example.com/acme/repo",
+        "search issues foo --repo github.com/acme/repo",
+        "search issues foo --repo repo",
+        "search issues repo:acme/b --repo acme/a",
+        "search issues foo REPO:acme/b --repo acme/a",
+        "search issues org:acme --repo acme/a",
+        "search issues user:acme --repo acme/a",
+        "search issues owner:acme --repo acme/a",
+        "search issues author:@me --repo acme/a",
+        "search issues --author @me --repo acme/a",
+        "search issues --author=@me --repo acme/a",
+        "search issues foo --repo acme/a --web",
+        "search issues foo --repo acme/a -w",
+        "search issues foo --repo acme/a --unknown-flag x",
+        "search issues --repo acme/a -- -label:bug",
+        "search code foo --repo acme/a",
+        "search repos foo",
+        "search",
+    ] {
+        assert!(!is_read(&argv(a)), "{a}");
     }
 }
 
@@ -105,9 +141,27 @@ fn the_owner_comes_only_from_an_unambiguous_source() {
         t("api repos/{owner}/{repo}/branches", None, &remote).as_deref(),
         Some("remote-owner")
     );
+    // gh's `HOST/OWNER/REPO` naming github.com is the plain slug.
+    assert_eq!(
+        t("pr view 7 --repo github.com/Acme/repo", None, &remote).as_deref(),
+        Some("acme")
+    );
+    assert_eq!(t("issue list", Some("github.com/acme/repo"), &remote).as_deref(), Some("acme"));
+    assert_eq!(
+        t("pr view https://github.com/a/r/pull/1 -R github.com/a/r", None, &none).as_deref(),
+        Some("a")
+    );
+    // A search's words are query text, never a target.
+    assert_eq!(
+        t("search issues https://github.com/evil/x --repo acme/repo", None, &remote).as_deref(),
+        Some("acme")
+    );
     // Ambiguous or unresolvable: no owner, so the call stays direct.
     assert_eq!(t("issue list", None, &none), None);
     assert_eq!(t("pr view 7 -R ghe.example.com/acme/repo", None, &remote), None);
+    assert_eq!(t("issue list", Some("ghe.example.com/acme/repo"), &remote), None);
+    assert_eq!(t("pr view 7 -R github.com/acme", None, &remote), None);
+    assert_eq!(t("pr view 7 -R github.com/acme/repo/x", None, &remote), None);
     assert_eq!(t("pr view https://ghe.example.com/acme/repo/pull/7", None, &remote), None);
     assert_eq!(t("api user", None, &remote), None);
     assert_eq!(t("api orgs/acme/teams", None, &remote), None);

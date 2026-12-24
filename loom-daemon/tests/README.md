@@ -160,6 +160,25 @@ client.ping().await?;
 let id = client.create_terminal("my-terminal", None).await?;
 ```
 
+### `connect_stream`
+
+The retry both connect paths share. **Never call `UnixStream::connect` on a
+daemon socket directly**: `TestDaemon::start()` returns once the socket *file*
+exists, and the daemon's `bind(2)` creates that file before its `listen(2)`, so
+a single connect can be refused (#17690 — the CI flake that cost an unrelated
+PR a rerun).
+
+```rust
+// TestClient::connect wraps it; use the free function only when the test
+// needs a raw stream (e.g. to send bytes send_request cannot).
+let mut stream = connect_stream(socket_path).await?;
+```
+
+It gives up after 8 attempts (~6.35s of backoff) with an error that names the
+socket. `harness_connect_retry.rs` reproduces the window on demand and pins
+both halves: the retry gets through, and a daemon that never listens still
+fails within a bound — but not before the budget is spent.
+
 ## Test Status
 
 ✅ **All 9 integration tests passing**

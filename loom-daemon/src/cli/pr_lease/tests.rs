@@ -792,6 +792,8 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
             runtime: None,
+            lease_deferred: false,
+            write_deferred: false,
         },
         me,
         gh: Gh {
@@ -1164,6 +1166,25 @@ fn a_step_claim_whose_read_back_fails_is_refused_and_its_lease_released() {
     assert_eq!(ctx(dir.path(), stepped_judge("sweep-peer")).claim(), EXIT_HELD);
 }
 
+/// #17616: the capped-hold routing block writes under this claim, so it names
+/// the step. The same read-back failure lets a role-only claim through.
+#[test]
+fn only_a_stepped_champion_claim_refuses_an_unverified_order() {
+    for (step, exit) in [
+        (None, EXIT_HELD),
+        (Some(StepRole::ChampionMerge), EXIT_UNVERIFIED),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fail_read_back(dir.path());
+        let me = who(Role::Champion, "sweep-c");
+        let mut claim = ctx(dir.path(), me);
+        claim.common.step = step;
+        assert_eq!(claim.claim(), exit, "{step:?}");
+        assert_eq!(dir.path().join("patched").exists(), step.is_some(), "withdrawn");
+    }
+}
+
 #[test]
 fn a_step_claim_whose_withdrawal_also_fails_still_refuses() {
     let dir = TempDir::new().unwrap();
@@ -1528,6 +1549,7 @@ fn adjacent_workspaces_with_the_same_step_id_drain_only_their_own_journal() {
         sweep_id: sweep.to_string(),
         step: StepRole::ChampionMerge,
         item: 77,
+        end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
         log_text: None,
         hold_auth_before: None,
     });

@@ -200,6 +200,11 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
     const REVIEWED: &[(&str, &str)] = &[
         // Reads: `fetch_comment_bodies` returns trusted bodies only.
         ("claim_reconciliation.rs", "reader via forge::fetch_comment_bodies"),
+        // #17709: `latest_approval_at` dates the newest approved marker of a
+        // head from `LifecycleForge::trusted_comments_dated`, which
+        // `forge_merge_queue/gh_lifecycle.rs` filters through
+        // `TrustPolicy::trusted_listing` before any marker is read.
+        ("forge_merge_queue/forge.rs", "parses already-filtered dated comments"),
         (
             "claim_reconciliation/liveness.rs",
             "reader via TrustPolicy::trusted_records (#10235)",
@@ -234,6 +239,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
         // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
         ("merge_pr/hold_release/tests.rs", "test fixture"),
+        // FakeHost supplies in-memory hold and approval markers. The live
+        // SystemHost filters the forge listing through TrustPolicy::trusted_bodies.
+        ("merge_pr/review_signal_guards/tests.rs", "test fixture"),
         // #10235: in-memory `PrComment` fixtures for the liveness predicate; no forge read.
         ("claim_reconciliation/liveness_tests.rs", "test fixture"),
         ("claim_reconciliation/read_cache_tests.rs", "test"),
@@ -262,6 +270,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // issuer to prove the grant and verdict readers follow the target
         // checkout's comment policy; it reads no forge comments itself.
         ("forge_merge_queue/authz_tests.rs", "test fixture"),
+        // #17666: fixture only. A fake `gh` serves the canned verdict comment to
+        // the group pass, whose reader (`forge_merge_queue/gh_lifecycle.rs`)
+        // filters through `TrustPolicy::for_root`.
+        ("forge_merge_queue/group_schedule_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
@@ -288,6 +300,13 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("champion_hold/review_thrash/tests.rs", "test fixture"),
         ("step_dispatch/review_thrash_tests.rs", "test fixture"),
         ("champion_hold/doctor_grant/tests.rs", "test fixture"),
+        // #17616: in-memory records for the pure routing rule; no forge read.
+        // The production reader (`cli/champion_hold_cmd.rs` `grant_reading`)
+        // filters through `TrustPolicy::for_root` before the rule sees a record.
+        ("champion_hold/capped_routing/tests.rs", "test fixture"),
+        // #17616: places a restoration by the grant cycle's verdicts, over the
+        // trusted records its callers pass. It fetches nothing itself.
+        ("champion_hold/capped_routing.rs", "parses already-filtered bodies"),
         ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea

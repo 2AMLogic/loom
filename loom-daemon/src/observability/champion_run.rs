@@ -109,6 +109,7 @@ mod tests {
             sweep_id: format!("step-{}-{item}-1", role.as_str()),
             step: role,
             item,
+            end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
             log_text: None,
             hold_auth_before: Some("aaaa".into()),
         }

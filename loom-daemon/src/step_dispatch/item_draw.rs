@@ -118,7 +118,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
-use super::outcome_ledger::StepCooldowns;
+use super::outcome_ledger::{Gate, StepCooldowns};
 use super::stage_entry::{Source, StageEntry};
 use crate::host_affinity::HostConstraint;
 use crate::priority_pick::{Level, PickRng};
@@ -368,6 +368,14 @@ pub struct DrawInput {
     pub host_constraint: HostConstraint,
     /// The item's creation time (issue, or PR for a PR-only item).
     pub created_at: Option<DateTime<Utc>>,
+    /// When the issue's self-declared re-check interval stops holding it
+    /// (#6685, `work_finder::recheck_interval`): a Builder step before then
+    /// is [`Exclusion::RecheckInterval`]. `None` declares nothing.
+    pub recheck_until: Option<DateTime<Utc>>,
+    /// The issue's `## Affected Files` paths (#9781), for the same-tick
+    /// overlap gate (`work_finder::affected_files::Surfaces`). `None` is an
+    /// unknown surface: it neither blocks nor occupies.
+    pub surface: Option<std::collections::BTreeSet<String>>,
     /// The stage-entry provider's answer, when it had one.
     pub stage_entry: Option<StageEntry>,
 }
@@ -381,6 +389,9 @@ pub enum Exclusion {
     PoolExhausted,
     /// A Builder step in a repo whose build back-off is engaged.
     BuildBackoff,
+    /// A Builder step whose issue is still inside its self-declared
+    /// `loom:recheck-interval` window (#6685).
+    RecheckInterval,
     /// The installed worktree helper cannot enforce Builder ownership.
     InstallIncompatible,
     /// The outcome ledger has the `(item, step)` cooling down (#11900).
@@ -413,6 +424,7 @@ impl Exclusion {
             Self::Pass(reason) => reason.as_str(),
             Self::PoolExhausted => "pool_exhausted",
             Self::BuildBackoff => "build_backoff",
+            Self::RecheckInterval => "recheck_interval",
             Self::InstallIncompatible => super::tick::REFUSAL_INSTALL_INCOMPATIBLE,
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
@@ -497,9 +509,10 @@ impl Candidate {
 pub struct ExcludedItem {
     pub item: Item,
     pub exclusion: Exclusion,
-    /// When the gate lifts, for a [`Exclusion::CoolingDown`] item: the end of
-    /// its `(item, step)` window. `None` for a gate with no per-item end.
-    pub gate_until: Option<DateTime<Utc>>,
+    /// The `(item, step)` window that keeps an [`Exclusion::CoolingDown`]
+    /// item out, with what armed it (#17408). `None` for every other
+    /// exclusion: none of them has a per-item end.
+    pub gate: Option<Gate>,
 }
 
 /// One workspace's items, weighed.
@@ -531,7 +544,7 @@ impl Weighing {
             self.excluded_items.push(ExcludedItem {
                 item: candidate.item.clone(),
                 exclusion,
-                gate_until: None,
+                gate: None,
             });
             false
         });
@@ -600,12 +613,12 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
     let mut pool = Vec::new();
     let mut excluded: BTreeMap<Exclusion, usize> = BTreeMap::new();
     let mut excluded_items: Vec<ExcludedItem> = Vec::new();
-    let mut exclude = |input: &DrawInput, exclusion: Exclusion, gate_until| {
+    let mut exclude = |input: &DrawInput, exclusion: Exclusion, gate| {
         *excluded.entry(exclusion).or_default() += 1;
         excluded_items.push(ExcludedItem {
             item: input.item.clone(),
             exclusion,
-            gate_until,
+            gate,
         });
     };
     for (input, work) in inputs.iter().zip(&capped) {
@@ -632,13 +645,20 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
             exclude(input, Exclusion::BuildBackoff, None);
             continue;
         }
+        // #6685: the issue says how rarely it needs re-checking; its own
+        // last forge activity is the clock. Independent of the ledger's
+        // cooldowns below, which it never reads.
+        if step == Step::Builder && input.recheck_until.is_some_and(|until| until > ctx.now) {
+            exclude(input, Exclusion::RecheckInterval, None);
+            continue;
+        }
         let target = input.item.target().unwrap_or_default();
-        if ctx
+        let gate = ctx
             .cooldowns
-            .is_cooling(target, StepRole::from(step), ctx.now)
-        {
-            let until = ctx.cooldowns.until(target, StepRole::from(step));
-            exclude(input, Exclusion::CoolingDown, until);
+            .gate(target, StepRole::from(step))
+            .filter(|gate| gate.until > ctx.now);
+        if gate.is_some() {
+            exclude(input, Exclusion::CoolingDown, gate);
             continue;
         }
         let (age_minutes, age_source) = stage_age(input, ctx.now);

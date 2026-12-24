@@ -160,7 +160,7 @@ ROLE_DEPENDENCIES=(
 is_role_configured() {
     local role="$1"
     local configured_roles="$2"
-    echo "$configured_roles" | grep -q "^${role}$"
+    grep -q "^${role}$" <<< "$configured_roles"
 }
 
 # Main validation logic

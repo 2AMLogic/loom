@@ -1683,7 +1683,7 @@ pub fn assess_roles(inputs: &HealthInputs) -> HealthSection {
 /// [`assess_role_liveness`] treats its silence as abnormal (issue #6201 AC3:
 /// "has not ticked within k× its interval"). `4` sits comfortably above
 /// ordinary single-tick jitter (a skipped interval from the in-progress guard
-/// (#4364), the concurrent-role-agent ceiling (#6102), or the GitHub
+/// (#4364), the shared host budget (#6102, #17548), or the GitHub
 /// rate-limit cooldown (#4429) — each skips AT MOST the current tick, never
 /// several in a row under normal operation) while still catching #6201's
 /// actual incident (nine days of total silence for `curator`, whose 300s

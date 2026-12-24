@@ -1457,3 +1457,265 @@ fn ensure_normalizes_direct_and_child_script_watch_pids_to_agy_ancestor() {
     let publish = argv(&dir_child, "publish-argv").unwrap();
     assert!(publish.contains("-ce4f0f6ac"), "{publish}");
 }
+
+// ---- #17628: an install without sweep-lease-publish.sh reaches the native publisher ----
+
+use super::super::lease_publish::{LeaseForge, LeaseForgeFactory, LeaseRecord, PostFailure};
+use crate::sweep_registry::SweepRegistry;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// A checkout that carries the renewal script but no publish script.
+fn checkout_without_publish(renew: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let scripts = dir.path().join(".loom").join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    write_executable(&scripts.join("sweep-lease-renew.sh"), renew);
+    dir
+}
+
+#[derive(Default)]
+struct ForgeLog {
+    /// What each read answers: forge N reads from entry N on, and the last
+    /// entry repeats (so a later attempt meets a later listing).
+    listings: Vec<Option<Vec<LeaseRecord>>>,
+    post_failure: Option<PostFailure>,
+    forges: usize,
+    posts: usize,
+    published: Option<(String, String)>,
+}
+
+/// Hands every publish an in-memory forge that shares one log.
+#[derive(Default, Clone)]
+struct FakeForges(Rc<RefCell<ForgeLog>>);
+
+struct FakeLeaseForge {
+    log: Rc<RefCell<ForgeLog>>,
+    /// This forge's first listing.
+    first: usize,
+    reads: usize,
+}
+
+impl LeaseForgeFactory for FakeForges {
+    fn forge(&mut self, _root: &Path, _issue: u64, _strict: bool) -> Box<dyn LeaseForge> {
+        let mut log = self.0.borrow_mut();
+        log.forges += 1;
+        Box::new(FakeLeaseForge {
+            log: Rc::clone(&self.0),
+            first: log.forges - 1,
+            reads: 0,
+        })
+    }
+}
+
+impl LeaseForge for FakeLeaseForge {
+    fn read(&mut self) -> Option<Vec<LeaseRecord>> {
+        let log = self.log.borrow();
+        let index = (self.first + self.reads).min(log.listings.len() - 1);
+        self.reads += 1;
+        log.listings[index].clone()
+    }
+
+    fn post(&mut self, body: &str) -> Result<Option<u64>, PostFailure> {
+        let mut log = self.log.borrow_mut();
+        if let Some(failure) = &log.post_failure {
+            return Err(failure.clone());
+        }
+        log.posts += 1;
+        let (host, sweep_id) = SweepRegistry::parse_lease_marker_line(body).unwrap();
+        log.published = Some((host, sweep_id));
+        Ok(Some(9001))
+    }
+
+    fn remove_own(&mut self, _id: u64) {}
+}
+
+fn native_record(host: &str, sweep: &str, age_secs: i64) -> LeaseRecord {
+    LeaseRecord {
+        id: Some(500),
+        row: lease_row(host, sweep, age_secs),
+    }
+}
+
+fn native(log: ForgeLog) -> FakeForges {
+    FakeForges(Rc::new(RefCell::new(log)))
+}
+
+#[test]
+fn without_the_publish_script_ensure_publishes_natively_and_renews_that_lease() {
+    let dir = checkout_without_publish(RENEW_OK);
+    let forges = native(ForgeLog {
+        listings: vec![Some(Vec::new())],
+        ..Default::default()
+    });
+    let outcome =
+        args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    let Outcome::Renewing { host, sweep_id, .. } = &outcome else {
+        panic!("unexpected outcome: {outcome:?}")
+    };
+    assert_eq!(outcome.ownership(), Ownership::Owned);
+    let log = forges.0.borrow();
+    assert_eq!((log.forges, log.posts), (1, 1), "the native publisher was reached exactly once");
+    assert_eq!(log.published.as_ref(), Some(&(host.clone(), sweep_id.clone())));
+    // The renewal threads the identity the native publisher resolved.
+    let renew = argv(&dir, "renew-argv").unwrap();
+    assert!(renew.contains(&format!("--host {host} --sweep-id {sweep_id}")), "{renew}");
+    assert!(argv(&dir, "publish-argv").is_none(), "no script ran");
+}
+
+#[test]
+fn with_the_publish_script_present_the_script_is_still_the_publisher() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let forges = native(ForgeLog::default());
+    assert!(matches!(
+        args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone()),
+        Outcome::Renewing { host, .. } if host == "host-abc12345"
+    ));
+    assert_eq!(
+        forges.0.borrow().forges,
+        0,
+        "the native publisher is not reached behind the script"
+    );
+    assert_eq!(argv(&dir, "publish-argv").unwrap().trim(), "publish 8193");
+}
+
+#[test]
+fn a_native_peer_refusal_is_the_publishers_exit_four_and_starts_no_renewal() {
+    let own = crate::cli::pr_lease::published_host();
+    let forges = native(ForgeLog {
+        listings: vec![Some(vec![
+            native_record("peer-host", "sweep-peer", 60),
+            native_record(&own, "sweep-own", 60),
+        ])],
+        ..Default::default()
+    });
+    let dir = checkout_without_publish(RENEW_OK);
+    let outcome =
+        args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    assert_eq!(outcome, Outcome::PublishDeclined(Some(4)));
+    assert_eq!(outcome.ownership(), Ownership::PeerOwned);
+    assert!(argv(&dir, "renew-argv").is_none());
+    assert_eq!(forges.0.borrow().posts, 0, "a live peer outranks this host's own fresh record");
+}
+
+#[test]
+fn a_failed_native_post_is_exit_two_and_indeterminate() {
+    let forges = native(ForgeLog {
+        listings: vec![Some(Vec::new())],
+        post_failure: Some(PostFailure::Post("HTTP 502".to_string())),
+        ..Default::default()
+    });
+    let dir = checkout_without_publish(RENEW_OK);
+    let outcome =
+        args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    assert_eq!(outcome, Outcome::PublishDeclined(Some(2)));
+    assert_eq!(outcome.ownership(), Ownership::Indeterminate);
+    assert!(argv(&dir, "renew-argv").is_none());
+}
+
+#[test]
+fn a_missing_renewal_script_skips_before_any_publisher_is_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::create_dir_all(dir.path().join(".loom/scripts")).unwrap();
+    let forges = native(ForgeLog::default());
+    let outcome =
+        args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    assert!(matches!(outcome, Outcome::ScriptsMissing(_)));
+    assert_eq!(forges.0.borrow().forges, 0);
+}
+
+#[test]
+fn strict_ensure_without_the_publish_script_reports_ownership_and_never_defers() {
+    let own = crate::cli::pr_lease::published_host();
+    for (listings, expected, ownership) in [
+        // A live peer, and this host's own fresh lease under ANOTHER sweep.
+        (
+            vec![
+                Some(vec![native_record("peer-host", "sweep-peer", 60)]),
+                Some(vec![native_record(&own, "sweep-other", 60)]),
+            ],
+            Outcome::PublishDeclined(Some(4)),
+            Ownership::PeerOwned,
+        ),
+        (vec![None], Outcome::PublishDeclined(Some(2)), Ownership::Indeterminate),
+    ] {
+        for listings in listings {
+            let forges = native(ForgeLog {
+                listings: vec![listings],
+                ..Default::default()
+            });
+            let dir = checkout_without_publish(RENEW_OK);
+            let mut a = args(&dir);
+            a.require_ownership = true;
+            let outcome =
+                a.ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+            assert_eq!(outcome, expected);
+            assert_eq!(outcome.ownership(), ownership);
+            assert!(!a.defers_retry(&outcome), "a strict verdict is final: no deferred publisher");
+        }
+    }
+    // Held means this caller's exact identity: the session's own sweep id.
+    let pid = std::process::id();
+    let sweep = session_sweep_id_with_conversation(pid, None).unwrap();
+    let forges = native(ForgeLog {
+        listings: vec![Some(vec![native_record(&own, &sweep, 60)])],
+        ..Default::default()
+    });
+    let dir = checkout_without_publish(RENEW_OK);
+    let mut a = args(&dir);
+    a.watch_pid = pid;
+    a.require_ownership = true;
+    let outcome = a.ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    assert_eq!(
+        outcome,
+        Outcome::Renewing {
+            host: own,
+            sweep_id: sweep,
+            loop_pid: Some("424242".to_string()),
+        }
+    );
+    assert_eq!(forges.0.borrow().posts, 0, "a held lease is reused, never reposted");
+
+    // The same declines do start one for an ordinary caller.
+    let a = args(&checkout_without_publish(RENEW_OK));
+    assert!(a.defers_retry(&Outcome::PublishDeclined(Some(4))));
+    assert!(a.defers_retry(&Outcome::PublishDeclined(Some(2))));
+    assert!(!a.defers_retry(&Outcome::PublishDeclined(Some(1))));
+    assert!(!a.defers_retry(&Outcome::NoAgentSession));
+}
+
+#[test]
+fn the_deferred_retry_reaches_the_native_publisher_once_the_peer_ages_out() {
+    let peer = "peer-host";
+    // The first attempt meets a fresh peer; by the retry its lease is stale.
+    let forges = native(ForgeLog {
+        listings: vec![
+            Some(vec![native_record(peer, "sweep-peer", 60)]),
+            Some(vec![native_record(peer, "sweep-peer", 1200)]),
+        ],
+        ..Default::default()
+    });
+    let dir = checkout_without_publish(RENEW_OK);
+    let a = args(&dir);
+    let t = FakeTime::new();
+    let end = deferred::retry_loop_with(
+        &a,
+        &in_session(),
+        || t.elapsed(),
+        |s| t.sleep(s),
+        || true,
+        |_| Ok(OpenPrProbe::NoneOpen),
+        |_| {},
+        &mut forges.clone(),
+    );
+    assert!(
+        matches!(end, deferred::DeferredEnd::Settled(Outcome::Renewing { .. })),
+        "{end:?}"
+    );
+    let log = forges.0.borrow();
+    assert_eq!(log.forges, 2, "the decline and the retry each reached the native publisher");
+    assert_eq!(log.posts, 1, "only the retry published");
+    assert!(argv(&dir, "renew-argv").unwrap().contains("--host"));
+}

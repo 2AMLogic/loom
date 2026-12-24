@@ -264,10 +264,8 @@ fn a_pinned_repository_without_the_vendored_engine_falls_back_to_the_linked_guar
 #[test]
 fn the_committed_skill_link_keeps_the_decision_and_both_records_where_it_resolves() {
     let committed = Path::new(SOURCE).join(".claude/skills/repo");
-    let Ok(target) = std::fs::read_link(&committed) else {
-        eprintln!("not checked: {} is not a symlink in this checkout", committed.display());
-        return;
-    };
+    let target =
+        std::fs::read_link(&committed).expect(".claude/skills/repo is a committed symlink");
     if !committed.join("hooks/guard-destructive.sh").is_file() {
         eprintln!("not checked: {} does not resolve on this host", target.display());
         return;

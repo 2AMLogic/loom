@@ -1,21 +1,18 @@
-//! [`TickReport`] and the per-candidate `dispatch()` outcome classification
-//! (Issue #8907), split out of `work_finder.rs`. Both tick loops call
-//! [`record_dispatch_outcome`], so the single- and multi-workspace ticks
-//! cannot drift apart on how a typed refusal is counted, logged or exported.
+//! [`TickReport`], the work finder's per-tick counters and queue, split out
+//! of `work_finder.rs`. The step tick ([`crate::step_dispatch`]) fills it; the
+//! loop publishes it and the observability exporter reads it.
+//!
+//! The per-candidate `dispatch()` outcome classification that lived here
+//! (Issue #8907) went with the `loom:issue` scheduling tick (#17747): a step
+//! spawn records its own refusal, and the tick counts a listing failure with
+//! [`TickReport::note_error`].
 
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use super::halt_cause::HaltCause;
 use super::ready_queue;
 #[path = "tick_error_kind.rs"]
 pub mod error_kind;
-use crate::sweep_registry::{
-    AlreadyLandedDispatchError, ClaimLockDispatchError, CollisionDispatchError,
-    DispatchBackoffError, LandedEvidence, LeaseOrderDispatchError, LiveClaimDispatchError,
-    OpenPrDispatchError, ParkedIssueDispatchError, TokenSelectionDispatchError,
-    WorkspaceCommandsMissingDispatchError,
-};
 use crate::types::QueueDisposition as Qd;
 use error_kind::DispatchErrorKind;
 
@@ -31,6 +28,56 @@ pub struct RepoDepth {
     pub pool: std::collections::BTreeMap<&'static str, usize>,
     /// Excluded items by `Exclusion::as_str`.
     pub excluded: std::collections::BTreeMap<&'static str, usize>,
+}
+
+/// Why a candidate that passed every per-item skip reason waited for a later
+/// tick (#17721): the parts of [`TickReport::deferred_capacity`], each
+/// exported as its own `loom.dispatch.decisions` reason. Until #17721 one
+/// `capacity` reason covered them all, so a host with free slots could not
+/// say whether a full slot, a rate limit or a running spawn held the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CapacityWait {
+    /// Every slot was taken: the concurrency cap held the candidate.
+    Slots,
+    /// A GitHub rate limit holds the claim: the shared breaker stopped the
+    /// tick's spawns (#12298), or the candidate's writer route is confirmed
+    /// exhausted until its reset (#13746).
+    RateLimited,
+    /// A spawn is still running: the candidate's own outlasted the tick's
+    /// wait (#14560), or its workspace's earlier attempt has not settled.
+    SpawnWait,
+    /// A content-creating write is held: GitHub blocked content creation, or
+    /// the captain holds the fleet's writes for it (#17575, #17578).
+    WriteHeld,
+    /// The tick's draw stopped before it reached the candidate while a slot
+    /// stayed free: the tick's passes or a slot's draws ran out, the draw
+    /// overflowed, or every repo left the draw (a captain `cap`, an
+    /// unverified claim). The tick span's `loom.dispatch.stop` and
+    /// `loom.dispatch.passes` say which.
+    DrawStopped,
+}
+
+impl CapacityWait {
+    /// Every wait, in the order `loom.dispatch.decisions` lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Slots,
+        Self::RateLimited,
+        Self::SpawnWait,
+        Self::WriteHeld,
+        Self::DrawStopped,
+    ];
+
+    /// The `loom.dispatch.decisions` reason.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slots => "capacity",
+            Self::RateLimited => "rate_limited",
+            Self::SpawnWait => "spawn_wait",
+            Self::WriteHeld => "write_held",
+            Self::DrawStopped => "draw_stopped",
+        }
+    }
 }
 
 /// Per-tick outcome counts, for observability and test assertions.
@@ -50,8 +97,25 @@ pub struct TickReport {
     /// Issues skipped because a live sweep already exists for them (registry
     /// in-flight set, or an idempotency no-op from `dispatch()`).
     pub skipped_in_flight: usize,
-    /// Issues deferred to a future tick because the concurrency cap was reached.
+    /// Issues deferred to a future tick by a capacity-style wait: every
+    /// [`CapacityWait`] summed. The tick line, `loom-daemon health`, the
+    /// capacity advisory and the idle-slot signals read this total;
+    /// `loom.dispatch.decisions` splits it by wait (#17721), so a full slot
+    /// is `capacity` and each other wait has its own reason.
     pub deferred_capacity: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a GitHub rate limit ([`CapacityWait::RateLimited`], #17721).
+    pub deferred_rate_limited: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a running spawn ([`CapacityWait::SpawnWait`], #17721).
+    pub deferred_spawn_wait: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) that
+    /// waited on a held content-creating write ([`CapacityWait::WriteHeld`],
+    /// #17721).
+    pub deferred_write_held: usize,
+    /// The part of [`deferred_capacity`](Self::deferred_capacity) the tick's
+    /// draw stopped short of ([`CapacityWait::DrawStopped`], #17721).
+    pub deferred_stopped: usize,
     /// Issues deferred to a future tick because the **build back-off**
     /// (#9410, [`build_backoff`](super::build_backoff)) was engaged: review +
     /// merge debt is high, so no new unstarred issue build is admitted. Its
@@ -81,16 +145,11 @@ pub struct TickReport {
     /// with the parent sweep, so without this guard an issue whose approved PR is
     /// still open would be re-dispatched the moment its sweep exits.
     pub skipped_pr_open: usize,
-    /// The subset of [`skipped_pr_open`](Self::skipped_pr_open) the batched
-    /// open-PR pre-filter (#8865, [`super::open_pr_prefilter`]) skipped from
-    /// the open-PR listing, with no `dispatch()` attempt and so no
-    /// [`Admission`] and no dispatch backoff. The remainder are refusals
-    /// `dispatch()`'s own guard still made (the listing could not be read).
-    ///
-    /// In-process only: it is not on the tick line and not exported in
-    /// `loom.dispatch.decisions`. Tests read it to tell the two paths apart;
-    /// an operator tells them apart by the admission span, which only an
-    /// in-dispatch refusal has.
+    /// The subset of [`skipped_pr_open`](Self::skipped_pr_open) the retired
+    /// batched open-PR pre-filter (#8865) skipped, with no `dispatch()`
+    /// attempt. Nothing increments it since the step tick replaced that
+    /// dispatch pass (#17747); it stays `0` because
+    /// `loom.dispatch.pr_open_prefiltered` is an exported metric.
     pub pr_open_prefiltered: usize,
     /// The step gather's cost and coverage this tick (#12074): how long it
     /// took, how many repos it read and how many the tick deadline cut.
@@ -106,20 +165,25 @@ pub struct TickReport {
     /// when no step tick ran.
     pub discovery: Option<crate::discovery::SnapshotStats>,
     /// Why the step tick stopped spawning before its slots were filled
-    /// (#12298): `rate_limit_breaker` when the breaker tripped mid-tick.
+    /// (#12298): `rate_limit_breaker` when the breaker tripped mid-tick,
+    /// `spawn_wait` when its wait on its spawns ended (#14560).
     /// `None` when it never stopped.
     pub spawn_hold: Option<String>,
     /// Issues skipped because they are inside a per-issue dispatch-backoff
-    /// window after a failed dispatch (Issue #4485) — either filtered out before
-    /// the capacity gate via [`WorkDispatcher::backed_off`](super::WorkDispatcher::backed_off), or refused by the
-    /// registry's step-2.8 guard with the typed [`DispatchBackoffError`](crate::sweep_registry::DispatchBackoffError).
+    /// window after a failed dispatch (Issue #4485): filtered out before the
+    /// capacity gate, or refused by the registry's step-2.8 guard with the
+    /// typed [`DispatchBackoffError`](crate::sweep_registry::DispatchBackoffError).
     /// Attributed here rather than to [`errors`](Self::errors) because a backoff
-    /// refusal is a deliberate skip, not a failure.
+    /// refusal is a deliberate skip, not a failure. Nothing increments it since
+    /// the step tick replaced the `loom:issue` scheduling tick's dispatch pass
+    /// (#17747); it stays `0` because the tick line reports `backoff-skip`.
     pub skipped_backoff: usize,
     /// The subset of [`skipped_backoff`](Self::skipped_backoff) whose window
     /// was armed specifically by the open-PR guard (#4123) refusing dispatch,
-    /// rather than a real dispatch failure (Issue #7606) — filtered out
-    /// before the capacity gate via [`WorkDispatcher::pr_open_backed_off`](super::WorkDispatcher::pr_open_backed_off).
+    /// rather than a real dispatch failure (Issue #7606). Nothing increments
+    /// it since the step tick replaced the `loom:issue` scheduling tick's
+    /// dispatch pass (#17747); it stays `0` because the tick line reports
+    /// `pr-open-backoff`.
     /// Mutually exclusive with `skipped_backoff`: a candidate counted here is
     /// never also counted there. Makes the #4485 ladder's steady-state
     /// deferral of a guarded issue visible as its own tally, distinct from
@@ -129,12 +193,9 @@ pub struct TickReport {
     /// Issues skipped because they are inside a no-op re-dispatch cooldown
     /// window (Issue #6670): a sweep self-reported "no actionable delta this
     /// pass" via `RecordNoopRelease` and the cooldown it armed has not yet
-    /// elapsed. Filtered out before the capacity gate via
-    /// [`WorkDispatcher::noop_cooldown`](super::WorkDispatcher::noop_cooldown), exactly like
-    /// [`skipped_quarantined`](Self::skipped_quarantined) /
-    /// [`skipped_backoff`](Self::skipped_backoff) — a distinct counter because
-    /// this is a **successful, empty** pass, never a crash or a failed
-    /// dispatch.
+    /// elapsed. Counted where the step tick passes on the item — a distinct
+    /// counter because this is a **successful, empty** pass, never a crash or
+    /// a failed dispatch.
     pub skipped_noop_cooldown: usize,
     /// Issues skipped because a **hard-exclusion rule** applies (Issue #7528) —
     /// one counter covering both halves of that fix:
@@ -143,8 +204,7 @@ pub struct TickReport {
     ///    [`crate::hard_exclusion::HARD_EXCLUSION_LABELS`] entry (`external`
     ///    today), so no role has standing to act on it at all; or
     /// 2. a previous sweep for it already declined on such a rule and the
-    ///    reaper's decline cooldown ([`WorkDispatcher::declined`](super::WorkDispatcher::declined)) has not
-    ///    elapsed.
+    ///    reaper's decline cooldown has not elapsed.
     ///
     /// Deliberately its own counter rather than folded into
     /// [`skipped_labeled`](Self::skipped_labeled): a park label says "a human
@@ -155,14 +215,13 @@ pub struct TickReport {
     pub skipped_declined: usize,
     /// Issues skipped because they are inside a **PR-less retry window** (Issue
     /// #7972): a previous dispatch claimed the issue, released it, and left no
-    /// pull request behind. Filtered out before the capacity gate via
-    /// [`WorkDispatcher::prless_retry`](super::WorkDispatcher::prless_retry), exactly like
-    /// [`skipped_noop_cooldown`](Self::skipped_noop_cooldown) — and a distinct
-    /// counter because it measures a distinct pathology: not a crash
-    /// (`skipped_quarantined`), not a failed dispatch (`skipped_backoff`), not
-    /// a deliberate empty pass (`skipped_noop_cooldown`), but a **full,
-    /// apparently-healthy sweep that produced nothing** and would otherwise be
-    /// re-offered on the very next tick.
+    /// pull request behind — a distinct counter because it measures a
+    /// distinct pathology: not a crash (`skipped_quarantined`), not a failed
+    /// dispatch (`skipped_backoff`), not a deliberate empty pass
+    /// (`skipped_noop_cooldown`), but a **full, apparently-healthy sweep that
+    /// produced nothing** and would otherwise be re-offered on the very next
+    /// tick. Nothing increments it since the step tick replaced the
+    /// `loom:issue` scheduling tick's dispatch pass (#17747).
     pub skipped_prless_retry: usize,
     /// Issues refused because their work already landed (Issue #11429).
     pub skipped_already_landed: usize,
@@ -261,10 +320,15 @@ pub struct TickReport {
     /// One entry per `dispatch()` call this tick, in call order (Issue #8907):
     /// exported as `loom.dispatch.admission` child spans of the tick span.
     pub admissions: Vec<Admission>,
-    /// Occupied concurrency slots when the tick finished (Issue #8929), or
-    /// `None` when the tick returned before measuring it (a halted
-    /// single-workspace tick). Feeds `loom.dispatch.idle_slots`.
+    /// Occupied concurrency slots when the tick finished (Issue #8929), steps
+    /// and role runs together under the host's one budget (#17548), or `None`
+    /// when the tick returned before measuring it (a halted single-workspace
+    /// tick). Feeds `loom.dispatch.idle_slots` and the plan's free slots.
     pub occupancy: Option<usize>,
+    /// The steps alone among [`Self::occupancy`] (#17548): the sweep pool's
+    /// own reading, which `loom.dispatch.busy_slots{role="sweep"}` reports and
+    /// the per-role step points break down. Role runs are the difference.
+    pub step_occupancy: Option<usize>,
     /// The shaped candidate order pass 2 iterated, as `(workspace_idx,
     /// issue)` (Issue #9288): the global draw order. Recorded before pass 2
     /// runs, so it is
@@ -287,6 +351,54 @@ pub struct TickReport {
 }
 
 impl TickReport {
+    /// Count one candidate deferred by `wait` (#17721): the total and, unless
+    /// a full slot held it, the wait's own part.
+    pub fn defer(&mut self, wait: CapacityWait) {
+        self.defer_by(wait, 1);
+    }
+
+    /// [`Self::defer`] for `n` candidates at once.
+    pub fn defer_by(&mut self, wait: CapacityWait, n: usize) {
+        self.deferred_capacity += n;
+        let slot = match wait {
+            CapacityWait::Slots => return,
+            CapacityWait::RateLimited => &mut self.deferred_rate_limited,
+            CapacityWait::SpawnWait => &mut self.deferred_spawn_wait,
+            CapacityWait::WriteHeld => &mut self.deferred_write_held,
+            CapacityWait::DrawStopped => &mut self.deferred_stopped,
+        };
+        *slot += n;
+    }
+
+    /// How many candidates waited on `wait`. A full slot is the total less
+    /// every other wait, so the legacy loops, which count the total alone,
+    /// still read their whole deferral as `capacity`.
+    #[must_use]
+    pub fn waits(&self, wait: CapacityWait) -> usize {
+        match wait {
+            CapacityWait::Slots => self.deferred_capacity.saturating_sub(
+                self.deferred_rate_limited
+                    + self.deferred_spawn_wait
+                    + self.deferred_write_held
+                    + self.deferred_stopped,
+            ),
+            CapacityWait::RateLimited => self.deferred_rate_limited,
+            CapacityWait::SpawnWait => self.deferred_spawn_wait,
+            CapacityWait::WriteHeld => self.deferred_write_held,
+            CapacityWait::DrawStopped => self.deferred_stopped,
+        }
+    }
+
+    /// A GitHub rate limit held work out of this tick (#17721): the breaker
+    /// stopped its spawns, or a candidate waited on an exhausted writer
+    /// route. `loom.dispatch.held{reason="rate_limited"}`.
+    #[must_use]
+    pub fn rate_limited(&self) -> bool {
+        self.deferred_rate_limited > 0
+            || self.spawn_hold.as_deref()
+                == Some(crate::step_dispatch::tick::HOLD_RATE_LIMIT_BREAKER)
+    }
+
     /// Count one error of `kind` (#11973).
     pub fn note_error(&mut self, kind: DispatchErrorKind) {
         self.errors += 1;
@@ -334,7 +446,7 @@ impl TickReport {
     /// Record this tick's holds (#11649): [`Self::halted`] when any of the
     /// first `n` workspaces is held, and [`Self::halt_causes`] as the distinct
     /// causes `causes` (parallel to `halted`, optional) names at held indices.
-    /// A cause at a not-held index is ignored, as `record_halted` does.
+    /// A cause at a not-held index is ignored.
     ///
     /// #11857: also [`Self::held_roots`] (the held count) and
     /// [`Self::halt_partial`]. The hold explains the tick only when it covered
@@ -379,25 +491,12 @@ impl TickReport {
     pub fn halted_fully(&self) -> bool {
         self.halted && !self.halt_partial
     }
-
-    /// This report with no occupancy reading and none of the admission
-    /// context a multi-workspace tick records for its dispatch plan (#9288),
-    /// for comparing an idle
-    /// tick against [`TickReport::default`] in tests. The shaped order itself
-    /// (`plan_order`) is kept: an idle tick has none.
-    #[cfg(test)]
-    #[must_use]
-    pub fn without_occupancy(self) -> Self {
-        TickReport {
-            occupancy: None,
-            workspace_draw: None,
-            ..self
-        }
-    }
 }
 
 /// One `dispatch()` attempt (Issue #8907), exported as a
 /// `loom.dispatch.admission` span under the tick's `loom.dispatch.tick` span.
+/// The step tick records no admissions: a step spawn emits its own span, so
+/// [`TickReport::admissions`] stays empty and the exporter emits none.
 ///
 /// Equality ignores the timestamps: two ticks that made the same attempts
 /// with the same outcomes are the same tick (`TickReport` equality is how the
@@ -428,173 +527,6 @@ impl PartialEq for Admission {
 }
 
 impl Eq for Admission {}
-
-/// How one `dispatch()` outcome is counted: queue disposition and detail,
-/// plus the admission span's result and reason.
-struct Outcome {
-    disposition: Qd,
-    detail: Option<String>,
-    result: &'static str,
-    reason: &'static str,
-}
-
-impl Outcome {
-    fn new(
-        disposition: Qd,
-        detail: Option<String>,
-        result: &'static str,
-        reason: &'static str,
-    ) -> Self {
-        Outcome {
-            disposition,
-            detail,
-            result,
-            reason,
-        }
-    }
-}
-
-/// Count, log and record one `dispatch()` outcome for `issue`, started at
-/// `started_at`. Returns the ready-queue disposition and detail for the row;
-/// the caller consumes a capacity slot only for [`Qd::Dispatched`].
-///
-/// Typed refusals are matched by downcast, never by string. Each keeps the
-/// counter it always had (so the tick log line and `loom-daemon health` are
-/// unchanged); the lease-order, token-selection, collision and claim-lock
-/// refusals are additionally tallied in their own subset counters, which
-/// `loom.dispatch.decisions` reports under their own reasons (#8907).
-pub fn record_dispatch_outcome(
-    report: &mut TickReport,
-    issue: u32,
-    workspace_idx: usize,
-    started_at: DateTime<Utc>,
-    outcome: &Result<bool>,
-) -> (Qd, Option<String>) {
-    let counted = classify(report, issue, outcome);
-    report.admissions.push(Admission {
-        issue,
-        workspace_idx,
-        started_at,
-        ended_at: Utc::now().max(started_at),
-        result: counted.result,
-        reason: counted.reason,
-    });
-    (counted.disposition, counted.detail)
-}
-
-fn classify(report: &mut TickReport, issue: u32, outcome: &Result<bool>) -> Outcome {
-    let e = match outcome {
-        Ok(true) => {
-            // Issue #7482: the only place the past-tense "dispatched" line is
-            // logged — a confirmed new spawn, past every pre-spawn guard.
-            log::info!("work_finder: dispatched issue #{issue}");
-            report.dispatched += 1;
-            return Outcome::new(Qd::Dispatched, None, "dispatched", "dispatched");
-        }
-        Ok(false) => {
-            // Idempotency no-op: a sweep with the same key was already running
-            // (label-flip lag). An in-flight skip that consumes no slot.
-            report.skipped_in_flight += 1;
-            return Outcome::new(Qd::InFlight, None, "in_flight", "in_flight");
-        }
-        Err(e) => e,
-    };
-    let why = Some(ready_queue::short_detail(&e.to_string()));
-    if let Some(open_pr) = e.downcast_ref::<OpenPrDispatchError>() {
-        // Open-PR guard (#4123): a skip, not a failure. #6350: name the PR.
-        report.skipped_pr_open += 1;
-        log::info!(
-            "work_finder: skipping issue #{issue} — it already has an open linked PR #{} \
-             (#4123 open-PR guard)",
-            open_pr.pr
-        );
-        let detail = Some(format!("open PR #{}", open_pr.pr));
-        Outcome::new(Qd::OpenPr, detail, "refused", "pr_open")
-    } else if let Some(parked) = e.downcast_ref::<ParkedIssueDispatchError>() {
-        // Park-label guard (#4444): the listing was stale; same reason as the
-        // query-side filter, so the same `labeled-skip` counter.
-        report.skipped_labeled += 1;
-        log::info!(
-            "work_finder: skipping issue #{issue} — it carries `{}` on the forge (#4444 \
-             park-label guard; the candidate listing was stale)",
-            parked.label
-        );
-        Outcome::new(Qd::Parked, Some(parked.label.to_string()), "refused", "labeled")
-    } else if let Some(landed) = e.downcast_ref::<AlreadyLandedDispatchError>() {
-        // #11429: the issue is closed, or this host just landed it.
-        log::info!("work_finder: skipping issue #{issue} — {e}");
-        if landed.evidence == LandedEvidence::ForgeClosedNotPlanned {
-            report.skipped_already_closed += 1;
-            Outcome::new(Qd::AlreadyClosed, None, "refused", "already_closed")
-        } else {
-            report.skipped_already_landed += 1;
-            let detail = Some(landed.detail().to_string());
-            Outcome::new(Qd::AlreadyLanded, detail, "refused", "already_landed")
-        }
-    } else if e.downcast_ref::<DispatchBackoffError>().is_some() {
-        // Dispatch backoff (#4485), possibly armed mid-tick by a reap.
-        report.skipped_backoff += 1;
-        log::info!("work_finder: skipping issue #{issue} — {e}");
-        Outcome::new(Qd::DispatchBackoff, why, "refused", "backoff")
-    } else if e.downcast_ref::<LiveClaimDispatchError>().is_some() {
-        // Live-claim guard (#4556): genuinely in flight, but a weaker signal
-        // lied (the #4275 duplicate-dispatch signature), hence WARN.
-        report.skipped_in_flight += 1;
-        log::warn!("work_finder: skipping issue #{issue} — {e}");
-        Outcome::new(Qd::InFlight, why, "refused", "in_flight")
-    } else if e.downcast_ref::<LeaseOrderDispatchError>().is_some() {
-        // Lease-order tie-break loss (#6287). `dispatch()` already armed this
-        // issue's backoff (#6350), so it stays on `skipped_backoff`, and is
-        // also tallied as `lease_order_lost` (#8907).
-        report.skipped_backoff += 1;
-        report.refused_lease_order += 1;
-        log::info!("work_finder: skipping issue #{issue} — {e}");
-        Outcome::new(Qd::DispatchBackoff, why, "refused", "lease_order_lost")
-    } else if e
-        .downcast_ref::<WorkspaceCommandsMissingDispatchError>()
-        .is_some()
-    {
-        // Defense in depth (#6440): the per-tick snapshot should have caught
-        // it; reaching here means the condition appeared mid-tick.
-        report.skipped_workspace_commands_missing += 1;
-        log::warn!("work_finder: skipping issue #{issue} — {e}");
-        Outcome::new(Qd::WorkspaceCommandsMissing, why, "refused", "workspace_commands_missing")
-    } else if let Some(held) = e.downcast_ref::<crate::workspace_hold::WorkspaceHeldDispatchError>()
-    {
-        // Defense in depth (#10719): the per-tick pre-filter holds the whole
-        // workspace; reaching here means the hold was set mid-tick.
-        log::info!("work_finder: skipping issue #{issue} — {e}");
-        let cause = held.kind.halt_cause().as_str();
-        Outcome::new(Qd::WorkspaceHalted, Some(cause.to_string()), "refused", cause)
-    } else if e.downcast_ref::<TokenSelectionDispatchError>().is_some() {
-        // Empty/unusable token pool (#4689, typed by #6614): a real failure,
-        // still on `errors`, named because the remedy is the pool. The registry
-        // has armed this issue's backoff and the cross-issue pool hold.
-        report.note_error(DispatchErrorKind::TokenSelection);
-        report.refused_token_selection += 1;
-        log::warn!(
-            "work_finder: dispatch for issue #{issue} died at token selection — the token pool \
-             is empty or every account is bad-marked (#6614): {e}"
-        );
-        Outcome::new(Qd::DispatchError, why, "error", "token_selection_failed")
-    } else if e.downcast_ref::<CollisionDispatchError>().is_some() {
-        // Cross-host collision enforcement (#5789): a peer already claimed it.
-        report.note_error(DispatchErrorKind::ClaimCollision);
-        report.refused_claim_collision += 1;
-        log::info!("work_finder: skipping issue #{issue} — {e}");
-        Outcome::new(Qd::DispatchError, why, "refused", "claim_collision")
-    } else if e.downcast_ref::<ClaimLockDispatchError>().is_some() {
-        // The local claim lock is already held (#8907).
-        report.note_error(DispatchErrorKind::ClaimLock);
-        report.refused_claim_lock += 1;
-        log::warn!("work_finder: dispatch for issue #{issue} failed: {e}");
-        Outcome::new(Qd::DispatchError, why, "refused", "claim_lock_held")
-    } else {
-        report.note_error(DispatchErrorKind::of_dispatch(e));
-        log::warn!("work_finder: dispatch for issue #{issue} failed: {e}");
-        Outcome::new(Qd::DispatchError, why, "error", "error")
-    }
-}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

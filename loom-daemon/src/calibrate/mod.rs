@@ -83,16 +83,16 @@ pub struct HostMeasurements {
     /// [`Self::ranking_present`] is `false`).
     pub total_accounts: usize,
     /// The currently resolved `autonomous.workFinder.maxConcurrent` — the
-    /// per-machine **sweep-dispatch** cap, and nothing else limits it (#12406) (env > config > default —
-    /// [`crate::work_finder::resolve_max_concurrent_with_config`]).
+    /// host's one agent budget, and nothing else limits it (#12406) (env >
+    /// config > default — [`crate::work_finder::resolve_max_concurrent_with_config`]).
     ///
-    /// **It bounds sweeps only (#6102).** Role-runner agents are spawned by
-    /// [`crate::role_runner`]'s own interval / idle loops and never pass
-    /// through work-finder admission, so this number is only half of this
-    /// host's agent budget — see [`Self::role_agent_max_concurrent`]. Calibrate
-    /// used to call it "**the** per-machine tuning term", which is what led an
-    /// operator to lower it from 16 to 8 after a load-induced hard halt and
-    /// still measure 1.15 load-per-core with a single sweep in flight.
+    /// **It bounds every agent on the host (#17548).** Step dispatch and the
+    /// role runner share all of its slots ([`crate::host_budget`]), so this
+    /// number is the whole agent budget, steps and role runs together. Until
+    /// #17548 the role runner held a separate ceiling and this knob reached
+    /// the steps only, which is what led an operator to lower it from 16 to 8
+    /// after a load-induced hard halt and still measure 1.15 load-per-core
+    /// with a single sweep in flight.
     pub configured_max_concurrent: usize,
     /// Whether `LOOM_WORK_FINDER_MAX_CONCURRENT` is set in the environment —
     /// when `true`, editing `.loom/config.json` has no effect until the env var
@@ -117,21 +117,9 @@ pub struct HostMeasurements {
     pub build_slots: usize,
     /// Whether the role runner is enabled for this workspace
     /// ([`crate::role_runner::resolve_enabled`], #6102). When `true`, this host
-    /// carries a second population of agents that
-    /// [`Self::configured_max_concurrent`] does not bound, and the advice below
-    /// says so instead of attributing all host busy-ness to sweeps.
+    /// also runs role agents, which take their slots from the same
+    /// [`Self::configured_max_concurrent`] budget as the steps (#17548).
     pub role_runner_enabled: bool,
-    /// The resolved concurrent role-agent ceiling
-    /// ([`crate::role_runner::resolve_max_concurrent`], #6102) — the second
-    /// half of this host's agent budget, tuned by
-    /// `autonomous.roleRunner.maxConcurrent` /
-    /// `LOOM_ROLE_RUNNER_MAX_CONCURRENT`.
-    ///
-    /// Role agents and sweeps are admitted by different subsystems against
-    /// different queues, so they are reported as two ceilings that sum to a
-    /// worst-case agent count, which is the number an operator sizing a host
-    /// needs.
-    pub role_agent_max_concurrent: usize,
 }
 
 impl HostMeasurements {
@@ -156,12 +144,12 @@ impl HostMeasurements {
                 .as_ref()
                 .map(|p| p.display().to_string()),
             "build_slots": self.build_slots,
-            // The other half of this host's agent budget (#6102) — a separate
-            // ceiling.
+            // The role runner draws from the same budget as the steps
+            // (#17548); its `max_concurrent` is that one ceiling.
             "role_runner": {
                 "enabled": self.role_runner_enabled,
-                "max_concurrent": self.role_agent_max_concurrent,
-                "bounded_by_work_finder_max_concurrent": false,
+                "max_concurrent": self.configured_max_concurrent,
+                "bounded_by_work_finder_max_concurrent": true,
             },
         })
     }
@@ -217,8 +205,8 @@ pub fn measure(workspace_root: &Path) -> HostMeasurements {
     let max_concurrent_source =
         crate::config_resolver::source_of(workspace_root, "autonomous.workFinder.maxConcurrent");
 
-    // Role-runner agent budget (#6102) — read from the same root's config as
-    // every other knob above.
+    // The role runner's on/off switch (#6102), read from the same root's
+    // config as every other knob above.
     let role_runner_config = crate::role_runner::read_role_runner_config(workspace_root);
 
     HostMeasurements {
@@ -233,14 +221,7 @@ pub fn measure(workspace_root: &Path) -> HostMeasurements {
         max_concurrent_env_override,
         max_concurrent_source,
         build_slots: crate::build_slot::resolve_slots(),
-        // Role-runner agent budget (#6102): resolved the same way the daemon's
-        // own role loops resolve it, so calibrate can never print a ceiling
-        // different from the one that will actually refuse a tick. NOT the live
-        // in-flight count — `calibrate` is a separate one-shot process with no
-        // view of the running daemon's guard (`loom-daemon status` is where the
-        // live count is reported, exactly as it is for sweeps).
         role_runner_enabled: crate::role_runner::resolve_enabled(&role_runner_config),
-        role_agent_max_concurrent: crate::role_runner::resolve_max_concurrent(&role_runner_config),
     }
 }
 
@@ -275,52 +256,38 @@ pub fn advice(m: &HostMeasurements) -> String {
              re-measure.{}",
             m.configured_max_concurrent,
             idle * 100.0,
-            role_agent_caveat(m)
+            role_agent_note(m)
         ),
         Some(idle) => format!(
             "maxConcurrent={} is the cap and the host is only {:.0}% idle — it is already close \
              to what this machine sustains; do not raise it further without freeing CPU.{}",
             m.configured_max_concurrent,
             idle * 100.0,
-            role_agent_caveat(m)
+            role_agent_note(m)
         ),
         None => format!(
             "maxConcurrent={} is the cap, but no CPU idle sample is available on this host — \
              run this again (or read `loom-daemon status`) once the daemon has sampled, then \
              tune.{}",
             m.configured_max_concurrent,
-            role_agent_caveat(m)
+            role_agent_note(m)
         ),
     }
 }
 
 /// The sentence appended to every `maxConcurrent`-centric reading when the role
-/// runner is enabled (#6102): a warning that the knob being discussed does not
-/// bound the other population of agents on this host.
+/// runner is enabled (#17548): its agents share the budget being discussed.
 ///
-/// Empty when the role runner is disabled — there is no second population to
-/// warn about, and the pre-#6102 advice text is then exactly right.
-///
-/// This exists because the advice is what an operator acts on after a
-/// load-induced crash. Saying "maxConcurrent=16 binds and the host is only 41%
-/// idle — do not raise it further" while silently omitting that up to N more
-/// role agents are admitted outside that number is not a wording problem: it
-/// sends the operator to tune a knob that cannot deliver the relief implied.
-fn role_agent_caveat(m: &HostMeasurements) -> String {
+/// Empty when the role runner is disabled — no role agent runs, and the
+/// reading is exactly right as it stands.
+fn role_agent_note(m: &HostMeasurements) -> String {
     if !m.role_runner_enabled {
         return String::new();
     }
     format!(
-        " NOTE (#6102): this knob bounds SWEEP dispatch only. The role runner is enabled here \
-         and admits up to {} more concurrent agent(s) outside it \
-         (autonomous.roleRunner.maxConcurrent / LOOM_ROLE_RUNNER_MAX_CONCURRENT), so this host's \
-         worst-case agent count is {} + {} = {}. If load is high with few sweeps in flight, \
-         lower the role-agent ceiling — lowering maxConcurrent will not reach that load.",
-        m.role_agent_max_concurrent,
-        m.configured_max_concurrent,
-        m.role_agent_max_concurrent,
+        " NOTE: the role runner is enabled here and its agents share this budget (#17548), so \
+         maxConcurrent={} bounds every agent on the host, steps and role runs alike.",
         m.configured_max_concurrent
-            .saturating_add(m.role_agent_max_concurrent)
     )
 }
 
@@ -418,38 +385,21 @@ pub fn report_human(m: &HostMeasurements) -> String {
         ),
         (None, true) => String::new(),
     });
-    // #6102 AC1: report the OTHER agent ceiling right next to `maxConcurrent`,
-    // so an operator reading "Currently configured" sees this host's whole
-    // agent budget rather than the sweep half of it.
+    // The role runner shares the one budget (#17548).
     out.push_str(&format!(
-        "  autonomous.roleRunner.maxConcurrent = {} (role runner is {})\n",
-        m.role_agent_max_concurrent,
+        "  role runner: {}\n",
         if m.role_runner_enabled {
-            "ENABLED"
+            "ENABLED — its agents take their slots from the cap above (one host budget, #17548)"
         } else {
             "disabled — no role agents run"
         }
     ));
-    out.push_str(
-        "                  (SEPARATE from maxConcurrent above: role agents are spawned by the \
-         role runner's own interval/idle loops and never pass through work-finder admission, so \
-         maxConcurrent has never bounded them — #6102)\n",
-    );
 
     out.push_str(&format!(
         "\nConcurrency cap: {} (maxConcurrent, nothing else limits it — #12406)\n",
         m.configured_max_concurrent
     ));
-    out.push_str("  bounds: SWEEP dispatch only (#6102)\n");
-    if m.role_runner_enabled {
-        out.push_str(&format!(
-            "  worst-case agents on this host: {} sweep(s) + {} role agent(s) = {}\n",
-            m.configured_max_concurrent,
-            m.role_agent_max_concurrent,
-            m.configured_max_concurrent
-                .saturating_add(m.role_agent_max_concurrent)
-        ));
-    }
+    out.push_str("  bounds: every agent on this host, steps and role runs alike (#17548)\n");
 
     out.push_str(&format!("\nReading: {}\n", advice(m)));
     out.push_str(
@@ -488,13 +438,10 @@ mod tests {
             max_concurrent_env_override: false,
             max_concurrent_source: Some(std::path::PathBuf::from("/repo/.loom/config.json")),
             build_slots: 1,
-            // #6102: the base fixture keeps the role runner OFF so every
-            // pre-#6102 advice assertion below reads the unchanged text (the
-            // caveat sentence is appended only when there is a second agent
-            // population to warn about). `role_runner_enabled_host()` is the
-            // fixture that turns it on.
+            // The base fixture keeps the role runner OFF so the advice reads
+            // without the shared-budget note; `role_runner_enabled_host()`
+            // turns it on.
             role_runner_enabled: false,
-            role_agent_max_concurrent: 7,
         }
     }
 
@@ -508,13 +455,10 @@ mod tests {
         }
     }
 
-    /// The #6102 incident shape: a busy host whose `maxConcurrent` binds while
-    /// the role runner is ALSO enabled, so a second population of agents is
-    /// admitted entirely outside that knob.
+    /// A busy host with the role runner enabled: its agents share the budget.
     fn role_runner_enabled_host() -> HostMeasurements {
         HostMeasurements {
             role_runner_enabled: true,
-            role_agent_max_concurrent: 7,
             cpu_idle_fraction: Some(0.05),
             loadavg_1m: Some(32.4),
             ..idle_worker_host()
@@ -547,59 +491,54 @@ mod tests {
     }
 
     // ========================================================================
-    // Role-agent budget (#6102) — maxConcurrent bounds sweeps only
+    // One host budget (#17548) — the role runner shares maxConcurrent
     // ========================================================================
 
-    /// AC1: `calibrate`'s reading is what an operator acts on after a
-    /// load-induced crash. When the role runner is enabled it must say that
-    /// `maxConcurrent` bounds sweep dispatch only, and name the ceiling that
-    /// does bound the other agents — otherwise it sends the operator to tune a
-    /// knob that cannot deliver the relief implied (exactly what happened when
-    /// this host's `maxConcurrent` went 16 → 8 and load stayed at 1.15/core).
+    /// `calibrate`'s reading is what an operator acts on after a load-induced
+    /// crash. With the role runner enabled it says the agents share the knob.
     #[test]
-    fn advice_warns_that_max_concurrent_does_not_bound_role_agents() {
+    fn advice_says_role_agents_share_the_budget() {
         let text = advice(&role_runner_enabled_host());
         assert!(
-            text.contains("bounds SWEEP dispatch only"),
+            text.contains("its agents share this budget (#17548)"),
             "the reading must scope the knob it is discussing: {text}"
         );
         assert!(
-            text.contains("autonomous.roleRunner.maxConcurrent"),
-            "the reading must name the knob that DOES bound role agents: {text}"
-        );
-        // 3 (fixture maxConcurrent) + 7 (role ceiling) = 10 worst-case agents.
-        assert!(
-            text.contains("3 + 7 = 10"),
-            "the reading must state this host's worst-case agent count: {text}"
+            !text.contains("roleRunner.maxConcurrent"),
+            "the retired role ceiling is no knob to tune: {text}"
         );
     }
 
-    /// The caveat is appended only when there IS a second agent population —
-    /// with the role runner off, the pre-#6102 advice is already accurate and
-    /// must not grow a spurious warning.
+    /// The note is appended only when the role runner is on.
     #[test]
-    fn advice_omits_the_role_agent_caveat_when_the_role_runner_is_disabled() {
+    fn advice_omits_the_role_agent_note_when_the_role_runner_is_disabled() {
         for m in [idle_worker_host(), saturated_host()] {
             let text = advice(&m);
-            assert!(!text.contains("#6102"), "role runner disabled ⇒ no role-agent caveat: {text}");
+            assert!(!text.contains("#17548"), "role runner disabled ⇒ no note: {text}");
         }
     }
 
     #[test]
-    fn human_report_lists_the_role_agent_ceiling_next_to_max_concurrent() {
+    fn human_report_says_the_role_runner_shares_the_cap() {
         let text = report_human(&role_runner_enabled_host());
         assert!(
-            text.contains("autonomous.roleRunner.maxConcurrent = 7"),
-            "the configured section must show both ceilings: {text}"
+            text.contains("ENABLED — its agents take their slots from the cap above"),
+            "the configured section must scope the cap: {text}"
         );
         assert!(
-            text.contains("bounds: SWEEP dispatch only"),
+            text.contains("bounds: every agent on this host, steps and role runs alike (#17548)"),
             "the cap block must scope itself: {text}"
         );
-        assert!(
-            text.contains("worst-case agents on this host: 3 sweep(s) + 7 role agent(s) = 10"),
-            "{text}"
-        );
+        assert!(!text.contains("worst-case agents"), "no second ceiling to add: {text}");
+    }
+
+    #[test]
+    fn json_reports_one_ceiling_for_both_dispatchers() {
+        let runner =
+            report_json(&role_runner_enabled_host())["measurements"]["role_runner"].clone();
+        assert_eq!(runner["enabled"], true);
+        assert_eq!(runner["max_concurrent"], 3, "the same ceiling as the steps");
+        assert_eq!(runner["bounded_by_work_finder_max_concurrent"], true);
     }
 
     // ========================================================================

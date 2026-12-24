@@ -360,6 +360,7 @@ fn a_checkout_git_resolves_elsewhere_is_kept() {
         path: path.to_path_buf(),
         locked: false,
         head: None,
+        branch: None,
     };
     let kept = free_directly(&volume.repo(), entry(&path));
     assert!(kept.contains("resolves the checkout to another directory"), "{kept}");
@@ -596,6 +597,7 @@ fn inherited_git_settings_child() {
         path: path.into(),
         locked: false,
         head: None,
+        branch: None,
     };
     println!("verdict: {}", free_directly(Path::new(&clone), entry));
 }

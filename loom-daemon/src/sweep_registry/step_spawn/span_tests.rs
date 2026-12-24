@@ -1558,6 +1558,44 @@ mod failure_facts {
             .iter()
             .any(|(r, c)| matches!(r, TelemetryRecord::StepStderr(_)) && c.is_some()));
 
+        // #17686: a failed Claude step whose only diagnostic is its wrapper's.
+        let claude_item = ITEM + 32;
+        let claude_id = insert_unconfigured_step(&mut reg, claude_item, StepRole::Judge, pid);
+        reg.entries.get_mut(&claude_id).unwrap().runtime = "claude".into();
+        let claude_log = reg.compute_step_log_path(claude_item, StepRole::Judge);
+        std::fs::create_dir_all(claude_log.parent().unwrap()).unwrap();
+        let named = "[2026-12-22T19:18:17Z] [ERROR] Non-transient error detected - not retrying";
+        std::fs::write(
+            &claude_log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={claude_id} item={claude_item} step=judge ====\n\
+                 # LOOM_CLI_START runtime=claude\n\
+                 [2026-12-22T19:18:15Z] [INFO] Attempt 1/5: Starting Claude CLI\n\
+                 {named}\n"
+            ),
+        )
+        .unwrap();
+        let _claude_span = open_sweep_span(dir.path(), &claude_id, pid);
+        let (_, claude_captured) = crate::observability::ops::capture::capture(|| {
+            reg.end_step(
+                &claude_id,
+                claude_item,
+                StepRole::Judge,
+                Utc::now(),
+                StepEnd::Exited(Some(1)),
+                None,
+            );
+        });
+        let texts: Vec<_> = claude_captured
+            .records_with_context
+            .iter()
+            .filter_map(|(r, _)| match r {
+                TelemetryRecord::StepStderr(r) => Some(r.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, [named]);
+
         // Roll interruption: not a failure, so no failure_category and no step.stderr.
         let roll_item = ITEM + 31;
         let roll_id = insert_unconfigured_step(&mut reg, roll_item, StepRole::Builder, pid);
@@ -1764,10 +1802,10 @@ mod verdict {
         assert_eq!(c[HEAD], "aaa111");
         assert_eq!(c["loom.step.outcome.class"], "verdict", "the raw class stays");
         // A headless verdict carries no head attribute, never a fabricated one.
-        let p = projection("reviewed", "judge_step_v1", None);
+        let p = projection("reviewed", "judge_step_v2", None);
         let c = close_attrs(Some(&p));
         assert_eq!(c[VERDICT], "reviewed");
-        assert_eq!(c[REASON_SET], "judge_step_v1");
+        assert_eq!(c[REASON_SET], "judge_step_v2");
         assert!(!c.contains_key(HEAD));
     }
 
@@ -1902,7 +1940,7 @@ mod verdict {
         }
     }
 
-    /// The line-only fallback names `reviewed` under `judge_step_v1` with the
+    /// The line-only fallback names `reviewed` under `judge_step_v2` with the
     /// head captured at the evaluation — a PR that advanced between the
     /// evaluation and the capture cannot change it (the close reads no PR
     /// tip; the journaled head is the only one it can name).
@@ -1911,7 +1949,7 @@ mod verdict {
     fn a_line_only_verdict_closes_reviewed_with_the_evaluated_head() {
         let sweep = closed_step(31, &[reviewed(1, 31, "ccc333")], LINE);
         assert_eq!(sweep.attributes[VERDICT], "reviewed");
-        assert_eq!(sweep.attributes[REASON_SET], "judge_step_v1");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_step_v2");
         assert_eq!(sweep.attributes[HEAD], "ccc333");
     }
 
@@ -2005,6 +2043,7 @@ mod verdict {
             sweep_id: "step-doctor-31-1".into(),
             step: StepRole::Doctor,
             item: 31,
+            end: StepEnd::Exited(Some(0)),
             log: root.path().join("none.log"),
             hold_auth_before: None,
         };

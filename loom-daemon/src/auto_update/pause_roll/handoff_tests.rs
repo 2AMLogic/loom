@@ -57,6 +57,99 @@ fn rss_restart_handoff_accounts_for_every_agent_once() {
     verify_handoff(RollTarget::rss_restart("0.19.887"));
 }
 
+/// #17746: the same pause, read from a manifest a pre-change release wrote
+/// (`v0.20.174`, which has no `issue_sweeps_attended`). H4 paused the agent
+/// for resume; H5 does not resume it. The sweep is requeued through the forge
+/// and its claim released.
+#[test]
+fn h5_requeues_the_paused_issue_sweep_of_a_pre_change_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (gh, gh_log) = fake_gh(&root, "loom:building");
+    let record = root.join("resumed.env");
+    let spawn_body = format!(
+        "printf 'resume=%s\\nitem=%s\\ndone\\n' \"$LOOM_RESUME_SESSION_ID\" \"$LOOM_DAEMON_ITEM_ID\" \
+         >> \"{}\"\nsleep 300",
+        record.display()
+    );
+    let mut registry = real_registry(&root, Some(gh.clone()), &spawn_body);
+    let mut paused = FakeAgent::spawn(&root, "paused");
+    let (paused_id, paused_dir) = register(&mut registry, &root, &paused, 101, 900);
+    let hook = spawn_parking_agent(paused_dir);
+
+    // ---- H4, this binary ------------------------------------------------------
+    let pause_host = Arc::new(RegistryHost {
+        registry: Arc::new(Mutex::new(registry)),
+        root: root.clone(),
+        events: Mutex::default(),
+        leases: Mutex::default(),
+    });
+    let drain = DrainState::new();
+    let mut plan = begin(&drain, &root, tuning(6000));
+    plan.target = super::tests::target();
+    plan.tuning.forge_floor = Duration::from_secs(20);
+    let H4Outcome::Paused { manifest_id, .. } = run_h4(&drain, pause_host.clone(), &plan) else {
+        panic!("H4 must end Paused");
+    };
+    assert!(paused.gone());
+    hook.join().unwrap();
+    let LoadOutcome::Loaded(written) = pause_manifest::load(&plan.manifest_path, Utc::now()) else {
+        panic!("H5 must be able to load what H4 wrote");
+    };
+    assert_eq!(item(&written, &paused_id).status, ItemStatus::Paused);
+
+    // ---- The restart: the manifest as `v0.20.174` wrote this same pause ------
+    let mut as_pre_change = serde_json::to_value(&written).unwrap();
+    assert!(as_pre_change
+        .as_object_mut()
+        .unwrap()
+        .remove("issue_sweeps_attended")
+        .is_some());
+    as_pre_change["written_by"]["version"] = serde_json::json!("0.20.174");
+    std::fs::write(&plan.manifest_path, as_pre_change.to_string()).unwrap();
+    roll_pause::hold::release(&paused_id, &manifest_id);
+    drop(pause_host);
+    let mut registry = real_registry(&root, Some(gh), &spawn_body);
+    arm_for(&root, &written);
+    assert_eq!(registry.reconstruct().unwrap(), 0, "recovery leaves the manifest's item alone");
+    assert!(
+        !gh_calls(&gh_log).contains("issue edit"),
+        "H4 wrote nothing for the paused item"
+    );
+
+    // ---- H5 --------------------------------------------------------------------
+    let resume_host = ResumeRegistryHost::new(registry);
+    let H5Outcome::Finished(status) =
+        pause_resume::run_h5(resume_host.clone(), &resume_plan(&plan))
+    else {
+        panic!("H5 must finish");
+    };
+
+    assert_eq!((status.resumed, status.recovered), (0, 0));
+    assert_eq!(status.requeued_by_reason[pause_resume::REASON_LEGACY_ISSUE_SWEEP], 1);
+    assert!(resume_host.launches.lock().unwrap().is_empty());
+    assert!(!record.exists(), "no session was resumed");
+    assert!(!root.join(".loom/locks/issue-101/owner.json").exists(), "the claim is released");
+    let calls = gh_calls(&gh_log);
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.starts_with("issue edit 101") && l.contains("loom:issue")),
+        "{calls}"
+    );
+    assert!(
+        calls.contains(&format!("`{}`", pause_resume::REASON_LEGACY_ISSUE_SWEEP)),
+        "{calls}"
+    );
+    let done = archived(&plan, &manifest_id);
+    assert_eq!(done.phase, Phase::Resumed);
+    let it = item(&done, &paused_id);
+    assert_eq!(
+        (it.status.clone(), it.reason.as_deref()),
+        (ItemStatus::Requeued, Some(pause_resume::REASON_LEGACY_ISSUE_SWEEP))
+    );
+}
+
 fn verify_handoff(target: RollTarget) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -102,6 +195,10 @@ fn verify_handoff(target: RollTarget) {
         (manifest_id.as_str(), Phase::Paused)
     );
     assert_eq!(written.roll.target_source.as_ref(), Some(&plan.target.source));
+    assert!(
+        written.issue_sweeps_attended,
+        "H4 of this binary warrants its Issue sweeps (#17746)"
+    );
     let p = item(&written, &paused_id);
     assert!(p.pid_started_at.is_some(), "the observed process start is recorded");
     let session = p

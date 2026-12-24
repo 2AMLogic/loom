@@ -1215,7 +1215,8 @@ fn a_proxied_zai_success_before_the_exit_pass_proves_the_replay_over() {
     // The harness retried and the provider took it: what `recover_at_proxy` does.
     clock.set(T0 + 5);
     let site = super::super::fleet::Site::resolve(tmp.path(), ZAI).unwrap();
-    backoff::recover(&pool_root(tmp.path()), "alpha", (T0 + 5) * 1000).unwrap();
+    backoff::recover(&pool_root(tmp.path()), "alpha", Some("glm-5.3-flash"), (T0 + 5) * 1000)
+        .unwrap();
     super::super::fleet::recovered(&site, ZAI, "alpha", Some("glm-5.3-flash"), T0 + 5).unwrap();
     assert!(zai_active(tmp.path(), "alpha").is_none());
 
@@ -1380,7 +1381,8 @@ fn the_exit_pass_does_not_restore_a_hold_an_admission_proved_over() {
     let tmp = zai_workspace(&["alpha"]);
     zai_proxy_refusal(tmp.path(), "alpha", T0);
     clock.set(T0 + 40);
-    backoff::recover(&pool_root(tmp.path()), "alpha", (T0 + 40) * 1000).unwrap();
+    backoff::recover(&pool_root(tmp.path()), "alpha", Some("glm-5.3-flash"), (T0 + 40) * 1000)
+        .unwrap();
     clock.set(T0 + 41);
     let contents =
         zai_log("alpha", &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0)));
@@ -1453,6 +1455,22 @@ fn zai_streak_file(workspace: &Path) -> std::path::PathBuf {
 fn zai_streak(workspace: &Path, name: &str) -> serde_json::Value {
     let body = std::fs::read_to_string(zai_streak_file(workspace)).unwrap();
     serde_json::from_str::<serde_json::Value>(&body).unwrap()[name].clone()
+}
+
+/// The admissions a Z.ai key's streak records, per scope: the class the
+/// admitted request ran on, and when.
+fn zai_admissions(workspace: &Path, name: &str) -> Vec<(Option<String>, u64)> {
+    zai_streak(workspace, name)["admitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|admission| {
+            (
+                admission["class"].as_str().map(str::to_string),
+                admission["at_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect()
 }
 
 fn zai_refusals(workspace: &Path, name: &str) -> usize {
@@ -1537,7 +1555,10 @@ fn a_completed_run_on_the_key_restarts_its_ladder() {
     assert!(ingest_launch_log(tmp.path(), &done, ANCHOR, Some(0)).is_none());
     assert!(zai_active(tmp.path(), "alpha").is_none());
     // The latest admission is the one recorded, the refusals before it gone.
-    assert_eq!(zai_streak(tmp.path(), "alpha")["last_success_ms"], (T0 + 100) * 1000 + 800);
+    assert_eq!(
+        zai_admissions(tmp.path(), "alpha"),
+        [(Some("glm-5.3-flash".to_string()), (T0 + 100) * 1000 + 800)]
+    );
     assert_eq!(zai_streak(tmp.path(), "alpha")["refusals"], serde_json::json!([]));
 
     // The refused log, read again, is proved over.
@@ -1799,7 +1820,10 @@ fn a_completed_run_without_stamped_events_writes_nothing() {
     // One stamped admission is enough: recorded, and still nothing marked.
     let done = zai_log("alpha", &format!("{}\nall done", zai_text(T0)));
     assert!(ingest_launch_log(tmp.path(), &done, ANCHOR, Some(0)).is_none());
-    assert_eq!(zai_streak(tmp.path(), "alpha")["last_success_ms"], T0 * 1000 + 200);
+    assert_eq!(
+        zai_admissions(tmp.path(), "alpha"),
+        [(Some("glm-5.3-flash".to_string()), T0 * 1000 + 200)]
+    );
     assert!(bad_marks::read_marks(&pool_root(tmp.path()), ZAI)
         .unwrap()
         .is_empty());
@@ -1833,7 +1857,10 @@ fn a_completed_pi_run_reports_the_admissions_its_messages_used() {
     clock.set(T0 + 5);
     assert!(ingest_launch_log(tmp.path(), &pi(&used), ANCHOR, Some(0)).is_none());
     assert!(zai_active(tmp.path(), "alpha").is_none());
-    assert_eq!(zai_streak(tmp.path(), "alpha")["last_success_ms"], (T0 + 4) * 1000);
+    assert_eq!(
+        zai_admissions(tmp.path(), "alpha"),
+        [(Some("glm-5.3-flash".to_string()), (T0 + 4) * 1000)]
+    );
 }
 
 /// A streak file that cannot be read costs the log path the ladder, never

@@ -70,7 +70,7 @@ async fn the_old_binary_does_not_pause_again_for_the_target_that_just_failed() {
 // ============================================================================
 
 /// Leave `issue` as H4 leaves a paused sweep and return its manifest item.
-fn paused_on_disk(
+pub(super) fn paused_on_disk(
     reg: &SweepRegistry,
     root: &Path,
     issue: u32,
@@ -101,7 +101,7 @@ fn paused_on_disk(
     it
 }
 
-fn lock_file(root: &Path, issue: u32) -> PathBuf {
+pub(super) fn lock_file(root: &Path, issue: u32) -> PathBuf {
     root.join(format!(".loom/locks/issue-{issue}/owner.json"))
 }
 

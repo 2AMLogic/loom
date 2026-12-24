@@ -175,22 +175,22 @@ fn no_readable_signal_is_never_a_stall() {
     let _ = reg.cancel(&out.sweep_id, Duration::from_secs(2));
 }
 
-/// Issue #11429 regression (#7649): the stalled sweep sampled its PR, so
-/// `cancel()` journals a `landed` outcome just before the recovery
-/// re-dispatch. The open-PR guard runs before the landed-journal check, so the
-/// recovery still sees `OpenPrDispatchError` and converts to `PrSet([9200])`.
+/// Issue #11429 regression: the stalled sweep sampled its PR, so `cancel()`
+/// journals a `landed` outcome just before the recovery re-dispatch. The
+/// open-PR guard runs before the landed-journal check, so the recovery still
+/// sees `OpenPrDispatchError`, and since #11911 that refusal is final: the PR
+/// is left to the step engine, with no `PrSet([9200])` sweep (#7649 retired).
 #[test]
 #[serial]
-fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
+fn review_stall_recovery_dispatches_nothing_after_a_landed_cancel() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path();
     std::env::set_var("LOOM_REPO", "rjwalters/loom");
     let (mut reg, gh_log) = open_pr_review_stall_registry(ws, "9200", 0);
 
     // 1. Dispatch a sweep for issue 9100 and mark it past startup with a
-    //    worktree carrying uncommitted bytes — the recovery conversion
-    //    below must leave this file untouched (never clean/reset the
-    //    worktree, per the issue's explicit constraint).
+    //    worktree carrying uncommitted bytes — the refused recovery below
+    //    must leave this file untouched (never clean/reset the worktree).
     let out = reg
         .dispatch(&SweepKind::Issue(9100), None, None, None, None)
         .unwrap();
@@ -220,8 +220,7 @@ fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
 
     // 3. Zero timeout forces the stall verdict. The Issue-keyed recovery
     //    re-dispatch hits the real #4123 open-PR guard (PR #9200 is
-    //    open) and is refused — the fix converts that refusal into a
-    //    `PrSet([9200])` dispatch instead of stranding the recovery.
+    //    open) and is refused, and nothing is dispatched in its place.
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
 
     let tel =
@@ -230,7 +229,7 @@ fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
         tel.contains(r#""disposition":"landed""#) && tel.contains(r#""pr_number":9200"#),
         "the cancelled sweep journalled a landing: {tel}"
     );
-    assert_eq!(restarts, 1, "the conversion counts as one recovered sweep");
+    assert_eq!(restarts, 0, "a refused recovery restarts nothing");
 
     // No Issue-kind sweep for 9100 is running — no Builder/Curator was
     // re-spawned for it.
@@ -238,10 +237,17 @@ fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
         running_issue_sweep_id(&reg, 9100).is_none(),
         "the Issue-keyed recovery must not run — its open PR already exists"
     );
-    // A PrSet([9200]) sweep IS running — Judge/Doctor -> Merge picks up
-    // the existing PR directly.
-    let prset_id = running_prset_sweep_id(&reg, &[9200])
-        .expect("the recovery must convert to a PrSet([9200]) dispatch");
+    // No PR-set sweep either (#11911): PR #9200 is the work finder's to draw
+    // as a step, and this daemon took no claim lock on it.
+    assert!(
+        running_prset_sweep_id(&reg, &[9200]).is_none(),
+        "the daemon must not start a PR-set sweep for the open PR"
+    );
+    assert!(reg.children.is_empty(), "no child process was spawned in its place");
+    assert!(
+        !reg.config.locks_dir().join("pr-9200").exists(),
+        "no PR claim lock may be taken for PR #9200"
+    );
 
     // Bounded retry bookkeeping unchanged: the single allowed attempt for
     // issue 9100 is consumed exactly like an ordinary Issue-kind restart.
@@ -252,7 +258,7 @@ fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
     assert_eq!(
         std::fs::read_to_string(wt.join("dirty.txt")).unwrap(),
         "uncommitted Builder output\n",
-        "the PrSet conversion must never touch the issue's worktree"
+        "a refused recovery must never touch the issue's worktree"
     );
 
     // `cancel()` left the issue at loom:building (its PR is open, #11852 —
@@ -278,7 +284,5 @@ fn review_stall_recovery_converts_to_prset_after_a_landed_cancel() {
              recovery; got: {calls:?}"
     );
 
-    // Cleanup: cancel the lingering PrSet child + release its PR lock.
-    let _ = reg.cancel(&prset_id, Duration::from_secs(2));
     std::env::remove_var("LOOM_REPO");
 }
