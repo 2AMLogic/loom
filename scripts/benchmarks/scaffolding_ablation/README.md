@@ -53,7 +53,8 @@ explicitly: its default is a sibling of the checkout root, which `.loom/worktree
   One failing grader does not stop the batch.
 - `attempts`: the Codex profiles that exited before a first turn (a spent or rate-limited
   subscription). The trial is run again on the next profile, up to five times, and is a
-  void only if they all refuse.
+  void only if they all refuse. A multi-stage (`pipeline`) trial is refused when any one of
+  its stages is; the attempt keeps what the stages before it spent.
 
 Codex `exec --json` does not report the served model snapshot, so a Codex trial carries the
 requested model and the CLI version only.
