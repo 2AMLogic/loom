@@ -2305,6 +2305,34 @@ fn policy_text_held_in_a_string_no_document_is_read_from_is_not_ignored() {
                  \"Action\":\"s3:*\",\"Resource\":\"*\"}}]}}'"
         ))
     );
+    // Removing the text is a change to it: the dropped policy may have been a `Deny`.
+    let idle = "on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:\n      - run: true\n";
+    let denying = workflow("s3:*", "").replace("\"Allow\"", "\"Deny\"");
+    let twice = format!("{denying}{}", denying.lines().last().unwrap_or_default());
+    for (base, head) in [
+        (denying.clone(), idle.to_string()),
+        (twice, denying.clone()),
+    ] {
+        let verdict = decide(base, head);
+        assert!(
+            matches!(&verdict, Verdict::Unreadable(why) if why.contains("does not evaluate changed")),
+            "{verdict:?}"
+        );
+    }
+    // So is deleting the file that holds it.
+    let removed = entries(serde_json::json!([
+        {"filename": file, "status": "removed", "patch": "@@\n-x\n"}
+    ]));
+    let verdict = decide_files(
+        &removed,
+        move |_| Ok(denying.clone()),
+        |_| Err("a removed file has no head".into()),
+        no_recovery,
+    );
+    assert!(
+        matches!(&verdict, Verdict::Unreadable(why) if why.contains("does not evaluate changed")),
+        "{verdict:?}"
+    );
     // The same in a YAML file that is not a workflow, and as a block of policy text.
     let config = |lines: &str| format!("setup:\n  script:\n    {lines}\n");
     assert_eq!(

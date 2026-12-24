@@ -55,9 +55,10 @@
 //!   file, any other change to the file is **unreadable** (exit 3). So are a condition operator
 //!   this verb does not know or one that orders by a value that changed, a statement that
 //!   starts or stops naming a `Principal` or a `Resource` or that switches between naming and
-//!   excluding its actions or resources, an `Allow` only the union of two base statements
-//!   covers, and a document that does not parse. Policy text held in a string that is no
-//!   document (`run:` blocks, templates) is not evaluated either: a change to it is unreadable.
+//!   excluding its actions or resources, and a document that does not parse. Statements are
+//!   compared one at a time, so an `Allow` only the union of two base statements covers is
+//!   reported as widened. Policy text held in a string that is no document (`run:` blocks,
+//!   templates) is not evaluated either: adding, editing or removing it is unreadable.
 //!   **IAM elsewhere** (HCL, CDK, a template, code) is read line by line from the changed
 //!   lines: an added `Effect` of `Allow` where none was removed widens, as does a removed
 //!   `Effect` of `Deny` where none was added; any other changed line of a statement is
@@ -2208,12 +2209,17 @@ fn iam_cmp(base: &Grants, head: &Grants) -> Cmp {
                 );
             }
         }
-        if let Some(text) = head.iam_text.iter().find_map(|(text, n)| {
-            (n > &base.iam_text.get(text).copied().unwrap_or(0)).then_some(text.as_str())
-        }) {
+        // Both directions: a removed text may have held a `Deny`.
+        let more = |a: &'_ Grants, b: &Grants| {
+            a.iam_text
+                .iter()
+                .find(|(text, n)| **n > b.iam_text.get(*text).copied().unwrap_or(0))
+                .map(|(text, _)| text.clone())
+        };
+        if let Some(text) = more(head, base).or_else(|| more(base, head)) {
             return Cmp::Unknown(format!(
                 "IAM policy text this verb does not evaluate changed: {}",
-                short(text)
+                short(&text)
             ));
         }
     }
