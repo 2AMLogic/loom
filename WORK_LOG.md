@@ -19,6 +19,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17607**: feat(guard): sample completed shadow evaluations and record deadline exits
+- **PR #17767**: build-tree: accept what the pinned cargo writes into a target root (#17655)
+- **PR #17727**: recover: report a broken worktree entry instead of aborting with exit 128
+- **PR #17705**: fix(guard): close the guards.genericGuard edge cases from the #17674 review
+- **PR #17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator
+- **PR #17658**: fix: keep merged seat worktrees that hold a nested Git repository
+- **PR #17701**: fix(private-workspace): clear inherited GIT_* before workspace Git calls
+- **Issue #17568** (closed): Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
+- **Issue #17655** (closed): prove_build_tree rejects trees from current cargo because of .cargo-build-lock
+- **Issue #17224** (closed): session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry
+- **Issue #17680** (closed): guards.genericGuard: remaining edge cases from the second review of #17674
+- **Issue #17651** (closed): seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **Issue #17694** (closed): Seat Git calls inherit GIT_* settings that can point them at another repository
 - **PR #17790**: fix(step-dispatch): run the retired loom:issue tick's behaviors on the step tick
 - **PR #17788**: One shared host budget for step dispatch and the role runner
 - **PR #17787**: bench(scaffolding-ablation): full set recorded with its December report; 97 Codex trials void at the weekly limit
