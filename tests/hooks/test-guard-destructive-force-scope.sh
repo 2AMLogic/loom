@@ -167,6 +167,197 @@ assert_allow "forceScope protected: multi-refspec force-push +feature/x and HEAD
 assert_ask "forceScope default(all): multi-refspec force-push asks" \
     "git push --force origin feature/x feature/y" "$FORCE_ALL_REPO"
 
+# ---- #17809: a push is forced without a flag too. ----
+#
+# Git forces a push when the refspec starts with '+' — for that refspec only —
+# and `-f` is still `-f` inside a short-option cluster (-uf, -fu). Each form
+# now gets the decision `git push --force origin <same refspec>` gets, in
+# every mode, with one exception that is stricter on purpose: a refspec that
+# names main/master itself is the literal force-push-to-main and hard-denies
+# in EVERY mode, in any refspec position. The phrases are assembled from
+# $_PROT so this file never carries one raw.
+#
+# The '+' refspecs with HEAD need main checked out whatever the host's
+# init.defaultBranch is, so these repos get it explicitly.
+make_main_repo() {
+    local dir
+    dir=$(make_sql_repo "$1")
+    git -C "$dir" checkout -q -b main >/dev/null 2>&1 || true
+    echo "$dir"
+}
+PLUS_ALL_REPO=$(make_main_repo '{"champion":{"auto_merge_max_lines":200}}')
+PLUS_PROT_REPO=$(make_main_repo '{"guards":{"forceScope":"protected"}}')
+PLUS_OFF_REPO=$(make_main_repo '{"guards":{"forceScope":"off"}}')
+_PLUS_MAIN="+$_PROT"
+
+# `+main`: the force-push-to-main hard deny, in every mode, first or second.
+assert_deny "#17809: +main hard-denies (all)" \
+    "git push origin $_PLUS_MAIN" "$PLUS_ALL_REPO"
+assert_deny "#17809: +main hard-denies (protected)" \
+    "git push origin $_PLUS_MAIN" "$PLUS_PROT_REPO"
+assert_deny "#17809: +main hard-denies (off)" \
+    "git push origin $_PLUS_MAIN" "$PLUS_OFF_REPO"
+assert_deny "#17809: double-quoted +main hard-denies (protected)" \
+    "git push origin \"$_PLUS_MAIN\"" "$PLUS_PROT_REPO"
+assert_deny "#17809: single-quoted +main hard-denies (off)" \
+    "git push origin '$_PLUS_MAIN'" "$PLUS_OFF_REPO"
+assert_deny "#17809: backslash-escaped +main hard-denies (off)" \
+    "git push origin \\$_PLUS_MAIN" "$PLUS_OFF_REPO"
+assert_deny "#17809: +master hard-denies (off)" \
+    "git push origin +$_MB" "$PLUS_OFF_REPO"
+assert_deny "#17809: +main as the second of two refspecs hard-denies (all)" \
+    "git push origin feature/x $_PLUS_MAIN" "$PLUS_ALL_REPO"
+assert_deny "#17809: +main as the second of two refspecs hard-denies (protected)" \
+    "git push origin feature/x $_PLUS_MAIN" "$PLUS_PROT_REPO"
+assert_deny "#17809: +main as the second of two refspecs hard-denies (off)" \
+    "git push origin feature/x $_PLUS_MAIN" "$PLUS_OFF_REPO"
+assert_deny "#17809: -C-prefixed push of +main hard-denies (off)" \
+    "git -C $PLUS_OFF_REPO push origin $_PLUS_MAIN" "$PLUS_OFF_REPO"
+
+# Every other '+' refspec takes its flagged form's decision, per mode.
+assert_ask "#17809: +HEAD:main asks (all)" \
+    "git push origin +HEAD:$_PROT" "$PLUS_ALL_REPO"
+assert_ask "#17809: +HEAD:main asks (protected)" \
+    "git push origin +HEAD:$_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: +HEAD:main allowed (off)" \
+    "git push origin +HEAD:$_PROT" "$PLUS_OFF_REPO"
+assert_ask "#17809: +refs/heads/x:refs/heads/main asks (all)" \
+    "git push origin +refs/heads/x:refs/heads/$_PROT" "$PLUS_ALL_REPO"
+assert_ask "#17809: +refs/heads/x:refs/heads/main asks (protected)" \
+    "git push origin +refs/heads/x:refs/heads/$_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: +refs/heads/x:refs/heads/main allowed (off)" \
+    "git push origin +refs/heads/x:refs/heads/$_PROT" "$PLUS_OFF_REPO"
+assert_ask "#17809: +HEAD with main checked out asks (all)" \
+    "git push origin +HEAD" "$PLUS_ALL_REPO"
+assert_ask "#17809: +HEAD with main checked out asks (protected)" \
+    "git push origin +HEAD" "$PLUS_PROT_REPO"
+assert_allow "#17809: +HEAD with main checked out allowed (off)" \
+    "git push origin +HEAD" "$PLUS_OFF_REPO"
+assert_ask "#17809: +feature asks as the flagged form does (all)" \
+    "git push origin +feature" "$PLUS_ALL_REPO"
+assert_allow "#17809: +feature allowed as the flagged form is (protected)" \
+    "git push origin +feature" "$PLUS_PROT_REPO"
+assert_allow "#17809: +feature allowed as the flagged form is (off)" \
+    "git push origin +feature" "$PLUS_OFF_REPO"
+assert_ask "#17809: control, flagged form of +feature asks (all)" \
+    "git push --force origin feature" "$PLUS_ALL_REPO"
+assert_allow "#17809: control, flagged form of +feature allowed (protected)" \
+    "git push --force origin feature" "$PLUS_PROT_REPO"
+assert_allow "#17809: control, flagged form of +feature allowed (off)" \
+    "git push --force origin feature" "$PLUS_OFF_REPO"
+
+# Without a force flag the '+' forces its own refspec only.
+assert_ask "#17809: main +feature/x asks (all): the '+' refspec is forced" \
+    "git push origin $_PROT +feature/x" "$PLUS_ALL_REPO"
+assert_allow "#17809: main +feature/x allowed (protected): main itself is not forced" \
+    "git push origin $_PROT +feature/x" "$PLUS_PROT_REPO"
+assert_allow "#17809: +feature/x +feature/y allowed (protected)" \
+    "git push origin +feature/x +feature/y" "$PLUS_PROT_REPO"
+assert_ask_env "#17809: a '+' refspec naming the configured default branch asks (protected)" \
+    "LOOM_DEFAULT_BRANCH=develop" "git push origin +feature/x +develop" "$PLUS_PROT_REPO"
+assert_ask_reason_matches "#17809: +HEAD:main asks naming the protected branch (protected)" \
+    "git push origin +HEAD:$_PROT" "targets protected branch" "$PLUS_PROT_REPO"
+assert_allow "#17809: +HEAD on own working branch allowed (protected)" \
+    "git push origin +HEAD" "$FORCE_PROT_FEATURE"
+assert_allow "#17809: +main:x pushes to x, allowed (protected)" \
+    "git push origin +$_PROT:feature/x" "$PLUS_PROT_REPO"
+assert_allow "#17809: +main:x pushes to x, allowed (off)" \
+    "git push origin +$_PROT:feature/x" "$PLUS_OFF_REPO"
+assert_ask "#17809: +mainline is another branch: a forced push, asks (all)" \
+    "git push origin +${_PROT}line" "$PLUS_ALL_REPO"
+assert_allow "#17809: +mainline is another branch: allowed (protected)" \
+    "git push origin +${_PROT}line" "$PLUS_PROT_REPO"
+assert_allow "#17809: +mainline is another branch: allowed (off)" \
+    "git push origin +${_PROT}line" "$PLUS_OFF_REPO"
+
+# refs/heads/<protected> is the protected branch, for both forms.
+assert_ask "#17809: --force origin refs/heads/main asks (protected)" \
+    "git push --force origin refs/heads/$_PROT" "$FORCE_PROT_DEFAULT"
+assert_ask "#17809: -f origin refs/heads/master asks (protected)" \
+    "git push -f origin refs/heads/$_MB" "$FORCE_PROT_DEFAULT"
+assert_ask_env "#17809: --force origin refs/heads/<default branch> asks (protected)" \
+    "LOOM_DEFAULT_BRANCH=develop" "git push --force origin refs/heads/develop" "$FORCE_PROT_DEFAULT"
+assert_ask "#17809: +refs/heads/main asks (protected)" \
+    "git push origin +refs/heads/$_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: --force origin refs/heads/main allowed (off)" \
+    "git push --force origin refs/heads/$_PROT" "$FORCE_OFF_REPO"
+assert_allow "#17809: --force origin refs/heads/feature allowed (protected)" \
+    "git push --force origin refs/heads/feature/x" "$FORCE_PROT_DEFAULT"
+
+# A short-option cluster carrying f is -f.
+assert_deny "#17809: -uf origin main denies as -f origin main does (all)" \
+    "git push -uf origin $_PROT" "$PLUS_ALL_REPO"
+assert_deny "#17809: -uf origin main denies as -f origin main does (protected)" \
+    "git push -uf origin $_PROT" "$PLUS_PROT_REPO"
+assert_deny "#17809: -uf origin main denies as -f origin main does (off)" \
+    "git push -uf origin $_PROT" "$PLUS_OFF_REPO"
+assert_deny "#17809: -fu origin master denies (off)" \
+    "git push -fu origin $_MB" "$PLUS_OFF_REPO"
+assert_deny "#17809: -u -f origin main denies (off)" \
+    "git push -u -f origin $_PROT" "$PLUS_OFF_REPO"
+assert_ask "#17809: -fu origin feature asks as -f origin feature does (all)" \
+    "git push -fu origin feature" "$PLUS_ALL_REPO"
+assert_ask "#17809: -fu origin refs/heads/main asks (protected)" \
+    "git push -fu origin refs/heads/$_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: -fu origin feature allowed (protected)" \
+    "git push -fu origin feature" "$PLUS_PROT_REPO"
+assert_allow "#17809: -fu origin feature allowed (off)" \
+    "git push -fu origin feature" "$PLUS_OFF_REPO"
+assert_allow "#17809: -of origin main is a push option, not a force: allowed (all)" \
+    "git push -of origin $_PROT" "$PLUS_ALL_REPO"
+assert_allow "#17809: -of origin main is a push option, not a force: allowed (protected)" \
+    "git push -of origin $_PROT" "$PLUS_PROT_REPO"
+# As for the six literals, a -C before push keeps the force-op block's ask
+# instead of the hard deny (write-confinement #16866 pins the same for --force).
+assert_ask "#17809: -uf origin main behind a -C asks (all), as --force does" \
+    "git -C $PLUS_ALL_REPO push -uf origin $_PROT" "$PLUS_ALL_REPO"
+assert_allow "#17809: -uf origin main behind a -C allowed (off), as --force is" \
+    "git -C $PLUS_OFF_REPO push -uf origin $_PROT" "$PLUS_OFF_REPO"
+
+# Stated decisions for the neighbours that are not '+' refspecs. --mirror
+# force-updates and prunes every remote ref, so it asks in "all" and in
+# "protected" even from an own working branch; it is not one of the literal
+# main/master hard denies, so "off" still allows it. A delete is not a force
+# op and stays allowed in every mode.
+assert_ask "#17809: --mirror forces every ref: asks (all)" \
+    "git push --mirror origin" "$PLUS_ALL_REPO"
+assert_ask "#17809: --mirror asks from an own working branch too (protected)" \
+    "git push --mirror origin" "$FORCE_PROT_FEATURE"
+assert_ask_reason_matches "#17809: --mirror asks from an own working branch via force-op:protected" \
+    "git push --mirror --quiet origin" "force-updates and deletes every ref" "$FORCE_PROT_FEATURE"
+assert_allow "#17809: --mirror is not a literal hard deny: allowed (off)" \
+    "git push --mirror origin" "$PLUS_OFF_REPO"
+assert_allow "#17809: a delete refspec is not a force op: :main allowed (all)" \
+    "git push origin :$_PROT" "$PLUS_ALL_REPO"
+assert_allow "#17809: a delete refspec is not a force op: :main allowed (protected)" \
+    "git push origin :$_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: a delete refspec is not a force op: :main allowed (off)" \
+    "git push origin :$_PROT" "$PLUS_OFF_REPO"
+assert_allow "#17809: --delete main allowed (protected)" \
+    "git push origin --delete $_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: -d origin main allowed (protected)" \
+    "git push -d origin $_PROT" "$PLUS_PROT_REPO"
+
+# A '+' in quoted text is data, and an unforced push is untouched.
+assert_allow "#17809: a commit message quoting the +main push does not trigger the guard" \
+    "git commit -m \"git push origin $_PLUS_MAIN\"" "$PLUS_ALL_REPO"
+assert_allow "#17809: an echo of the +main push does not trigger the guard" \
+    "echo \"git push origin $_PLUS_MAIN\"" "$PLUS_OFF_REPO"
+assert_allow "#17809: a quoted +main in a later command of a chain is not a refspec" \
+    "git push origin feature/x && echo \"$_PLUS_MAIN pushed\"" "$PLUS_OFF_REPO"
+assert_allow "#17809: a quoted argument holding a +main is not a refspec" \
+    "git push origin \"release $_PLUS_MAIN\"" "$PLUS_OFF_REPO"
+assert_allow "#17809: a space-plus in prose is not a force op" \
+    'git commit -m "add a + b"' "$PLUS_ALL_REPO"
+assert_allow "#17809: an unforced git push origin main is unchanged (all)" \
+    "git push origin $_PROT" "$PLUS_ALL_REPO"
+assert_allow "#17809: an unforced git push origin main is unchanged (protected)" \
+    "git push origin $_PROT" "$PLUS_PROT_REPO"
+assert_allow "#17809: an unforced git push origin main is unchanged (off)" \
+    "git push origin $_PROT" "$PLUS_OFF_REPO"
+
+rm -rf "$PLUS_ALL_REPO" "$PLUS_PROT_REPO" "$PLUS_OFF_REPO"
+
 # ---- protected mode: `cd <worktree> &&` prefix before an "@HEAD@"-target force
 # op (#5156). ----
 # Regression: the hook's reported session cwd can still be the MAIN repo root

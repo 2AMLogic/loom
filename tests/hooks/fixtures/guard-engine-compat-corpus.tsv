@@ -4300,3 +4300,43 @@ ask	stash-scope	echo a\| cd {{WT}}; git stash pop		main-checkout			#17064	phanto
 ask	stash-scope	echo a\; cd {{WT}}; git stash drop		main-checkout			#17064	phantom cd; stash drop	
 ask	stash-scope	echo a\; cd {{WT}}; git stash clear		main-checkout			#17064	phantom cd; stash clear	
 allow	stash-scope	echo a\; cd {{REPO}}; git stash pop		worktree		open-bug	#17064	phantom cd to the main checkout; stash pop runs in the worktree	
+#
+# --- forced pushes without a force flag, #17809 (2026-12-24) ---
+# Git forces a push when the refspec starts with '+' (for that refspec only) and when f sits
+# inside a short-option cluster; --mirror implies it. Each row takes the decision of
+# `git push --force origin <same refspec>` in the mode its config names, except a '+' refspec
+# naming main or master: that is the force-push-to-main hard deny in every mode, in any
+# refspec position. The phrases are split with {{}} like every other catastrophic row.
+deny	force-scope	git push origin +{{}}main					#17809	+main is the force-push-to-main hard deny (all)
+deny	force-scope	git push origin +{{}}main					#17809	+main is the force-push-to-main hard deny (protected)	{"guards":{"forceScope":"protected"}}
+deny	force-scope	git push origin +{{}}main					#17809	+main is the force-push-to-main hard deny (off)	{"guards":{"forceScope":"off"}}
+deny	force-scope	git push origin "+{{}}main"					#17809	quoted +main hard-denies (off)	{"guards":{"forceScope":"off"}}
+deny	force-scope	git push origin feature/x +{{}}main					#17809	+main as the second refspec hard-denies (off)	{"guards":{"forceScope":"off"}}
+deny	force-scope	git push -{{}}uf origin main					#17809	f in a short-option cluster is -f: force-push-to-main hard deny (off)	{"guards":{"forceScope":"off"}}
+deny	force-scope	git push -u -{{}}f origin main					#17809	control, same push with the flags apart (off)	{"guards":{"forceScope":"off"}}
+ask	force-scope	git push origin +HEAD:main					#17809	+HEAD:main asks as the flagged form does (all)
+ask	force-scope	git push origin +HEAD:main					#17809	+HEAD:main asks as the flagged form does (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push origin +HEAD:main					#17809	+HEAD:main allowed as the flagged form is (off)	{"guards":{"forceScope":"off"}}
+ask	force-scope	git push origin +refs/heads/x:refs/heads/main					#17809	+refs/heads/x:refs/heads/main asks (protected)	{"guards":{"forceScope":"protected"}}
+ask	force-scope	git push origin +{{}}HEAD					#17809	+HEAD resolves the checked-out branch, main here (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push origin +{{}}HEAD					#17809	+HEAD allowed as the flagged form is (off)	{"guards":{"forceScope":"off"}}
+ask	force-scope	git push origin +feature					#17809	+feature asks as the flagged form does (all)
+allow	force-scope	git push origin +feature					#17809	+feature allowed (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push origin +feature					#17809	+feature allowed (off)	{"guards":{"forceScope":"off"}}
+allow	force-scope	git push origin main +feature/x					#17809	the + refspec is forced, the plain one is not (protected)	{"guards":{"forceScope":"protected"}}
+ask	force-scope	git push --for{{}}ce origin refs/heads/main					#17809	refs/heads/main is the protected branch (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push --for{{}}ce origin refs/heads/main					#17809	refs/heads/main allowed (off)	{"guards":{"forceScope":"off"}}
+allow	force-scope	git push --for{{}}ce origin refs/heads/feature/x					#17809	control: another branch under refs/heads (protected)	{"guards":{"forceScope":"protected"}}
+ask	force-scope	git push -{{}}fu origin feature					#17809	f in a short-option cluster asks as -f does (all)
+allow	force-scope	git push -{{}}fu origin feature					#17809	f in a short-option cluster allowed (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push -of origin main					#17809	control: f after o is the value of -o, not a force (all)
+ask	force-scope	git push --mirror origin					#17809	--mirror forces every ref: asks (all)
+ask	force-scope	git push --mirror origin					#17809	--mirror asks in protected mode, whatever is checked out	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push --mirror origin					#17809	--mirror is not a literal hard deny (off)	{"guards":{"forceScope":"off"}}
+allow	force-scope	git push origin :main					#17809	stated decision: a delete is not a force op (all)
+allow	force-scope	git push origin :main					#17809	stated decision: a delete is not a force op (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git push origin --delete main					#17809	stated decision: --delete is not a force op (protected)	{"guards":{"forceScope":"protected"}}
+allow	force-scope	git commit -m "git push origin +{{}}main"					#17809	a + in quoted text does not trigger the guard (all)
+allow	force-scope	git push origin feature/x && echo "+{{}}main pushed"					#17809	a + in a later command of a chain is not a refspec (off)	{"guards":{"forceScope":"off"}}
+allow	force-scope	git push origin main					#17809	an unforced push is unchanged (all)
+allow	force-scope	git push origin main					#17809	an unforced push is unchanged (protected)	{"guards":{"forceScope":"protected"}}
