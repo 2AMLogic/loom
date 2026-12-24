@@ -816,10 +816,12 @@ macro_rules! metric_name_table {
             /// finder's issue sweeps, the role name for role-runner agents.
             DispatchBusySlots = "loom.dispatch.busy_slots",
 
-            /// The role-runner agent ceiling (`autonomous.roleRunner.maxConcurrent`).
+            /// The shared host budget (`autonomous.workFinder.maxConcurrent`),
+            /// which the role runner shares with step dispatch (#17548).
             DispatchRoleMaxConcurrent = "loom.dispatch.role_max_concurrent",
 
-            /// Role-runner agent slots idle: the ceiling minus agents in flight.
+            /// Slots a role run could take now: the shared budget less the
+            /// steps and the role runs in flight.
             DispatchRoleIdleSlots = "loom.dispatch.role_idle_slots",
 
             /// Seconds the oldest live step of a role has been running, labelled
@@ -1373,8 +1375,10 @@ impl MetricName {
             Self::DispatchBusySlots => {
                 "Busy agent slots, by role (sweep, role-runner role, or step role with pool=step)."
             }
-            Self::DispatchRoleMaxConcurrent => "The role-runner concurrent agent ceiling.",
-            Self::DispatchRoleIdleSlots => "Role-runner agent slots idle under the ceiling.",
+            Self::DispatchRoleMaxConcurrent => {
+                "The shared host budget (steps and role runs together)."
+            }
+            Self::DispatchRoleIdleSlots => "Slots free under the shared budget.",
             Self::DispatchRunningOldestAgeSec => {
                 "Seconds the oldest live step of a role has been running (pool=step)."
             }

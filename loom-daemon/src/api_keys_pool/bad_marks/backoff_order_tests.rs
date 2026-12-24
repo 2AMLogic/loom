@@ -678,6 +678,47 @@ fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
     }
 }
 
+/// The old ladder's marks for `alpha`, then its streak, for a key the bound
+/// had let go of: six refusals of [`CLASS`] held at the cap, three let go
+/// before them — the last at T+93 — and one admission at T. In the shape
+/// before this one; or, `rewritten`, as a daemon of this shape has already
+/// read it and written it back: the range of what was let go as its two
+/// keys, the admission of no known class, and no class among the refusals
+/// let go.
+fn old_format(root: &Path, rewritten: bool) {
+    escalate_bad_until_for_class(root, PROVIDER, "alpha", PROXY, T + 99 + 900, CLASS, T + 99)
+        .unwrap();
+    let refusal = |at: u64| {
+        serde_json::json!({
+            "at_ms": s(T + at), "until": T + at + 900, "jitter": 0, "class": CLASS
+        })
+    };
+    let refusals: Vec<serde_json::Value> = (94..100).map(refusal).collect();
+    let streaks = if rewritten {
+        serde_json::json!({
+            "alpha": {
+                "refusals": refusals,
+                "admitted": [{ "at_ms": s(T) }],
+                "evicted": 3,
+                "evicted_from": { "at_ms": 0, "jitter": i32::MIN },
+                "evicted_through": { "at_ms": s(T + 93), "jitter": i32::MAX }
+            },
+            "beta": { "refusals": [], "evicted": 0 }
+        })
+    } else {
+        serde_json::json!({
+            "alpha": {
+                "refusals": refusals,
+                "last_success_ms": s(T),
+                "evicted": 3,
+                "evicted_through_ms": s(T + 93)
+            },
+            "beta": {}
+        })
+    };
+    std::fs::write(path(root, PROVIDER), streaks.to_string()).unwrap();
+}
+
 /// A streak file written before this change — each refusal with its own
 /// `until`, the bound's `evicted_through_ms`, one `last_success_ms` — is
 /// read without error: its marks stand until they expire, and the streak
@@ -688,30 +729,7 @@ fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
 fn an_old_format_streak_file_is_read_and_migrated() {
     let (_tmp, root) = pool();
     let _clock = test_clock::pin(T + 100);
-    // The marks the old ladder wrote, then its streak.
-    escalate_bad_until_for_class(&root, PROVIDER, "alpha", PROXY, T + 99 + 900, CLASS, T + 99)
-        .unwrap();
-    let refusals: Vec<serde_json::Value> = (94..100)
-        .map(|at| {
-            serde_json::json!({
-                "at_ms": s(T + at), "until": T + at + 900, "jitter": 0, "class": CLASS
-            })
-        })
-        .collect();
-    std::fs::write(
-        path(&root, PROVIDER),
-        serde_json::json!({
-            "alpha": {
-                "refusals": refusals,
-                "last_success_ms": s(T),
-                "evicted": 3,
-                "evicted_through_ms": s(T + 93)
-            },
-            "beta": {}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    old_format(&root, false);
     // The next refusal reads it, and is at the cap.
     let next = refuse_jittered(&root, "alpha", CLASS, s(T + 100), PROXY, || 0).unwrap();
     assert!(
@@ -736,4 +754,200 @@ fn an_old_format_streak_file_is_read_and_migrated() {
     std::fs::write(path(&root, PROVIDER), "{}").unwrap();
     let first = refuse_jittered(&root, "alpha", OTHER, s(T + 100), PROXY, || 0).unwrap();
     assert!(matches!(first.outcome, Outcome::Held { cooldown: 30, .. }), "{first:?}");
+}
+
+/// #17772: what a migrated streak let go is known as its range alone, so no
+/// admission before the range's end is exact for it. One read late — a
+/// launch log's success — leaves the count and the range in place and the
+/// kept refusals at the cap; one past the end clears the bound and re-ranks
+/// what is left from the first step. The same once a daemon of this shape
+/// has already migrated and rewritten the streak.
+#[test]
+fn a_migrated_bound_stands_until_an_admission_is_past_its_end() {
+    let class = CLASS.map(str::to_string);
+    let cap = reset::LOCAL_BACKOFF_CAP_SECS;
+    for rewritten in [false, true] {
+        let (_tmp, root) = pool();
+        let _clock = test_clock::pin(T + 100);
+        old_format(&root, rewritten);
+        recover(&root, "alpha", CLASS, s(T + 50)).unwrap();
+        let streak = final_state(&root).streak;
+        assert_eq!(streak["evicted"], 3, "rewritten {rewritten}: {streak}");
+        assert_eq!(streak["evicted_from"]["at_ms"], 0, "rewritten {rewritten}");
+        assert_eq!(streak["evicted_through"]["at_ms"], s(T + 93), "rewritten {rewritten}");
+        assert!(streak.get("evicted_classes").is_none(), "rewritten {rewritten}: {streak}");
+        let kept = streak["refusals"].as_array().unwrap();
+        assert_eq!(kept.len(), 6, "rewritten {rewritten}");
+        for counted in kept {
+            assert_eq!(
+                counted["until"].as_u64().unwrap(),
+                counted["at_ms"].as_u64().unwrap() / 1000 + cap,
+                "rewritten {rewritten}: every kept refusal stays at the cap"
+            );
+        }
+        assert_eq!(
+            streak["admitted"],
+            serde_json::json!([{ "at_ms": s(T) }, { "class": CLASS, "at_ms": s(T + 50) }]),
+            "rewritten {rewritten}"
+        );
+        // The old ladder's mark stands, and the next refusal is at the cap.
+        assert_eq!(holds(&root, T + 100), BTreeMap::from([(class.clone(), T + 999)]));
+        let next = refuse_jittered(&root, "alpha", CLASS, s(T + 100), PROXY, || 0).unwrap();
+        assert!(matches!(next.outcome, Outcome::Held { cooldown, .. } if cooldown == cap));
+        assert_eq!(holds(&root, T + 100), BTreeMap::from([(class.clone(), T + 100 + cap)]));
+        // Past the end: exact. The refusals before it go; the rest re-rank.
+        recover(&root, "alpha", CLASS, s(T + 98)).unwrap();
+        let streak = final_state(&root).streak;
+        assert_eq!(streak["evicted"], 0, "rewritten {rewritten}: {streak}");
+        assert!(
+            streak.get("evicted_from").is_none() && streak.get("evicted_through").is_none(),
+            "rewritten {rewritten}: {streak}"
+        );
+        assert_eq!(
+            streak["refusals"],
+            serde_json::json!([
+                { "at_ms": s(T + 98), "until": T + 128, "jitter": 0, "class": CLASS },
+                { "at_ms": s(T + 99), "until": T + 159, "jitter": 0, "class": CLASS },
+                { "at_ms": s(T + 100), "until": T + 220, "jitter": 0, "class": CLASS },
+            ]),
+            "rewritten {rewritten}"
+        );
+        // The old ladder's mark was seen at T+99, after that admission, and
+        // stands as the re-ranked hold's floor; past it the hold is the
+        // ladder's own, and the ladder starts again.
+        assert_eq!(holds(&root, T + 100), BTreeMap::from([(class.clone(), T + 999)]));
+        recover(&root, "alpha", CLASS, s(T + 100)).unwrap();
+        assert_eq!(holds(&root, T + 100), BTreeMap::from([(class.clone(), T + 130)]));
+        let next = refuse_jittered(&root, "alpha", CLASS, s(T + 101), PROXY, || 0).unwrap();
+        assert!(
+            matches!(next.outcome, Outcome::Held { cooldown: 60, .. }),
+            "rewritten {rewritten}: {next:?}"
+        );
+    }
+}
+
+/// #17772: the refusals let go since the migration do not stand in for what
+/// it let go. One dated before the range's end and read late is let go at
+/// once, its class recorded and held at the cap; admissions past those, and
+/// still before the end, let them go — and leave the count and the range in
+/// place and the kept refusals at the cap. An admission past the end is
+/// exact.
+#[test]
+fn a_migrated_bound_outlives_later_refusals_let_go_before_its_end() {
+    let cap = reset::LOCAL_BACKOFF_CAP_SECS;
+    let (_tmp, root) = pool();
+    let _clock = test_clock::pin(T + 100);
+    old_format(&root, false);
+    let next = refuse_jittered(&root, "alpha", CLASS, s(T + 100), PROXY, || 0).unwrap();
+    assert!(matches!(next.outcome, Outcome::Held { cooldown, .. } if cooldown == cap));
+    // Read late, dated before the end (T+93): let go at once.
+    for (class, at) in [(OTHER, T + 91), (CLASS, T + 92)] {
+        let late = refuse_jittered(&root, "alpha", class, s(at), PROXY, || 0).unwrap();
+        assert_eq!(late.outcome, Outcome::Evicted, "{late:?}");
+    }
+    let streak = final_state(&root).streak;
+    assert_eq!(streak["evicted"], 5, "{streak}");
+    assert_eq!(
+        streak["evicted_classes"],
+        serde_json::json!([
+            { "class": CLASS, "at_ms": s(T + 92) },
+            { "class": OTHER, "at_ms": s(T + 91) },
+        ]),
+        "{streak}"
+    );
+    assert_eq!(streak["evicted_through"]["at_ms"], s(T + 93), "{streak}");
+    assert_eq!(
+        holds(&root, T + 100),
+        BTreeMap::from([
+            (CLASS.map(str::to_string), T + 100 + cap),
+            (OTHER.map(str::to_string), T + 91 + cap),
+        ])
+    );
+    // Past both, before the end: both let go, the bound not.
+    recover(&root, "alpha", OTHER, s(T + 92)).unwrap();
+    recover(&root, "alpha", CLASS, s(T + 92) + 500).unwrap();
+    let streak = final_state(&root).streak;
+    assert_eq!(streak["evicted"], 5, "{streak}");
+    assert_eq!(streak["evicted_from"]["at_ms"], 0, "{streak}");
+    assert_eq!(streak["evicted_through"]["at_ms"], s(T + 93), "{streak}");
+    assert!(streak.get("evicted_classes").is_none(), "{streak}");
+    let kept = streak["refusals"].as_array().unwrap();
+    assert_eq!(kept.len(), 7, "{streak}");
+    for counted in kept {
+        assert_eq!(
+            counted["until"].as_u64().unwrap(),
+            counted["at_ms"].as_u64().unwrap() / 1000 + cap,
+            "{streak}"
+        );
+    }
+    assert_eq!(
+        holds(&root, T + 100),
+        BTreeMap::from([(CLASS.map(str::to_string), T + 100 + cap)]),
+        "the other class's hold went with its refusal; this one's stays at the cap"
+    );
+    // Past the end: exact.
+    recover(&root, "alpha", CLASS, s(T + 98)).unwrap();
+    let streak = final_state(&root).streak;
+    assert_eq!(streak["evicted"], 0, "{streak}");
+    assert!(
+        streak.get("evicted_from").is_none() && streak.get("evicted_through").is_none(),
+        "{streak}"
+    );
+    assert_eq!(
+        streak["refusals"],
+        serde_json::json!([
+            { "at_ms": s(T + 98), "until": T + 128, "jitter": 0, "class": CLASS },
+            { "at_ms": s(T + 99), "until": T + 159, "jitter": 0, "class": CLASS },
+            { "at_ms": s(T + 100), "until": T + 220, "jitter": 0, "class": CLASS },
+        ]),
+        "{streak}"
+    );
+}
+
+/// #17772: refusals pushed out of the bound since the migration are let go
+/// after its end, and move none of it. An admission before the end leaves
+/// the count, the range and the kept refusals as they were; one past
+/// everything let go is exact.
+#[test]
+fn a_migrated_bound_outlives_the_refusals_pushed_out_since() {
+    let cap = reset::LOCAL_BACKOFF_CAP_SECS;
+    let (_tmp, root) = pool();
+    let _clock = test_clock::pin(T + 100);
+    old_format(&root, false);
+    for n in 0..=58 {
+        let next = refuse_jittered(&root, "alpha", CLASS, s(T + 100) + n, PROXY, || 0).unwrap();
+        assert!(matches!(next.outcome, Outcome::Held { cooldown, .. } if cooldown == cap));
+    }
+    // Sixty-five kept: the oldest, T+94, is let go — past the end, which
+    // moves to it.
+    let streak = final_state(&root).streak;
+    assert_eq!(streak["refusals"].as_array().unwrap().len(), STREAK_BOUND, "{streak}");
+    assert_eq!(streak["evicted"], 4, "{streak}");
+    assert_eq!(streak["evicted_from"]["at_ms"], 0, "{streak}");
+    assert_eq!(streak["evicted_through"]["at_ms"], s(T + 94), "{streak}");
+    assert_eq!(
+        streak["evicted_classes"],
+        serde_json::json!([{ "class": CLASS, "at_ms": s(T + 94) }]),
+        "{streak}"
+    );
+    // Before the end: in place.
+    recover(&root, "alpha", CLASS, s(T + 50)).unwrap();
+    let after = final_state(&root).streak;
+    assert_eq!(after["evicted"], 4, "{after}");
+    assert_eq!(after["evicted_from"]["at_ms"], 0, "{after}");
+    assert_eq!(after["evicted_through"]["at_ms"], s(T + 94), "{after}");
+    assert_eq!(after["evicted_classes"], streak["evicted_classes"], "{after}");
+    assert_eq!(after["refusals"], streak["refusals"], "{after}");
+    // Past everything let go: exact — the first step, from the first kept.
+    recover(&root, "alpha", CLASS, s(T + 95)).unwrap();
+    let streak = final_state(&root).streak;
+    assert_eq!(streak["evicted"], 0, "{streak}");
+    assert!(
+        streak.get("evicted_from").is_none() && streak.get("evicted_through").is_none(),
+        "{streak}"
+    );
+    let kept = streak["refusals"].as_array().unwrap();
+    assert_eq!(kept.len(), STREAK_BOUND, "{streak}");
+    assert_eq!(kept[0]["at_ms"], s(T + 95), "{streak}");
+    assert_eq!(kept[0]["until"], T + 95 + 30, "{streak}");
 }

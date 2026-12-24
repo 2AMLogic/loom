@@ -674,9 +674,13 @@ def _next_healthy_codex_home() -> tuple[str, str]:
                     if d.is_dir() and (d / "auth.json").is_file():
                         valid.append((d.name, str(d)))
             _HEALTHY_CODEX_HOMES = valid
-        live = [x for x in (_HEALTHY_CODEX_HOMES or []) if x[0] not in _DEAD_CODEX_HOMES]
+        homes = _HEALTHY_CODEX_HOMES or []
+        live = [x for x in homes if x[0] not in _DEAD_CODEX_HOMES]
         if not live:
-            return ("default", str(pathlib.Path.home() / ".codex"))
+            if not homes:
+                return ("default", str(pathlib.Path.home() / ".codex"))
+            _DEAD_CODEX_HOMES.clear()
+            live = list(homes)
         choice = live[_HEALTHY_CODEX_IDX % len(live)]
         _HEALTHY_CODEX_IDX += 1
         return choice

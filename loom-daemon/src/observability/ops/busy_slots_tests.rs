@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::{busy_points, role_ceiling, SWEEP_ROLE};
+use super::{busy_points, SWEEP_ROLE};
 use crate::observability::ops::{capture, register_global_ops_sink, OpsSink};
 use crate::observability::queue::DurableQueue;
-use crate::role_runner::{RoleRunnerConfig, DEFAULT_ROLES};
+use crate::role_runner::DEFAULT_ROLES;
 use crate::telemetry::ops::{
     bounded_labels, MetricName, MetricPoint, MetricValue, STEP_OCCUPANCY_PROCESS_ID,
 };
@@ -41,6 +41,7 @@ fn sweep_busy_plus_idle_slots_is_the_sweep_ceiling() {
     let max_concurrent = 5;
     let report = TickReport {
         occupancy: Some(3),
+        step_occupancy: Some(3),
         ..TickReport::default()
     };
     let (idle, _) = crate::observability::ops::turnaround::idle_points(
@@ -49,7 +50,7 @@ fn sweep_busy_plus_idle_slots_is_the_sweep_ceiling() {
         None,
         chrono::Utc::now(),
     );
-    let busy = busy_points(report.occupancy, None);
+    let busy = busy_points(report.step_occupancy, None);
     assert_eq!(
         busy,
         vec![MetricPoint::int(MetricName::DispatchBusySlots, 3).label("role", SWEEP_ROLE)]
@@ -57,6 +58,30 @@ fn sweep_busy_plus_idle_slots_is_the_sweep_ceiling() {
     let total = sum(&busy, MetricName::DispatchBusySlots, |_| true)
         + sum(&idle, MetricName::DispatchIdleSlots, |_| true);
     assert_eq!(total, 5);
+}
+
+/// #17548: role runs hold slots of the same budget, so the tick's idle slots
+/// deduct them too, while the `sweep` series stays the steps' own count.
+#[test]
+fn role_runs_leave_fewer_idle_slots_under_the_shared_budget() {
+    let report = TickReport {
+        occupancy: Some(5),
+        step_occupancy: Some(3),
+        ..TickReport::default()
+    };
+    let (idle, _) =
+        crate::observability::ops::turnaround::idle_points(&report, 5, None, chrono::Utc::now());
+    let running = BTreeMap::from([("judge", 2)]);
+    let points = busy_points(report.step_occupancy, Some((&running, 5)));
+    let sweep = sum(&points, MetricName::DispatchBusySlots, |r| r == SWEEP_ROLE);
+    let roles = sum(&points, MetricName::DispatchBusySlots, |r| r != SWEEP_ROLE);
+    let idle_roles = sum(&points, MetricName::DispatchRoleIdleSlots, |_| true);
+    assert_eq!((sweep, roles, idle_roles), (3, 2, 0), "the shared budget is full");
+    assert_eq!(
+        sweep + roles + sum(&idle, MetricName::DispatchIdleSlots, |_| true),
+        5,
+        "one budget closes over steps and roles"
+    );
 }
 
 #[test]
@@ -73,7 +98,8 @@ fn role_busy_by_role_plus_role_idle_is_the_role_ceiling() {
     let busy = sum(&points, MetricName::DispatchBusySlots, |r| r != SWEEP_ROLE);
     let idle = sum(&points, MetricName::DispatchRoleIdleSlots, |_| true);
     let ceiling = sum(&points, MetricName::DispatchRoleMaxConcurrent, |_| true);
-    assert_eq!((busy, idle, ceiling), (3, 3, 6));
+    // Three roles and one step hold four of the six shared slots.
+    assert_eq!((busy, idle, ceiling), (3, 2, 6));
     // Every built-in role reports, 0 included: measured, not absent.
     for spec in DEFAULT_ROLES {
         assert!(
@@ -104,30 +130,6 @@ fn an_unknown_role_is_counted_and_idle_never_goes_negative() {
 #[test]
 fn nothing_measured_emits_nothing() {
     assert!(busy_points(None, None).is_empty());
-}
-
-#[test]
-fn the_role_ceiling_is_the_largest_enabled_roots() {
-    let root = |enabled: Option<bool>, max: Option<usize>| RoleRunnerConfig {
-        enabled,
-        max_concurrent: max,
-        ..RoleRunnerConfig::default()
-    };
-    if std::env::var_os(crate::role_runner::ROLE_RUNNER_ENABLE_ENV).is_some()
-        || std::env::var_os(crate::role_runner::ROLE_RUNNER_MAX_CONCURRENT_ENV).is_some()
-    {
-        return; // the env tier would override the configs under test
-    }
-    assert_eq!(role_ceiling(&[]), 0);
-    assert_eq!(role_ceiling(&[root(Some(false), Some(9))]), 0, "disabled roots hold no slots");
-    assert_eq!(
-        role_ceiling(&[
-            root(Some(true), Some(3)),
-            root(Some(true), Some(5)),
-            root(None, Some(9))
-        ]),
-        5
-    );
 }
 
 /// #11906: a step's slots, broken down by its role under `pool="step"`,
@@ -166,6 +168,7 @@ fn record_tick_binds_slots_to_the_reporting_process() {
         let dir = tempfile::tempdir().unwrap();
         let report = TickReport {
             occupancy: Some(2),
+            step_occupancy: Some(2),
             ..TickReport::default()
         };
         let tick = |roots: &[PathBuf]| {

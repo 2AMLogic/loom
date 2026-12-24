@@ -320,10 +320,15 @@ pub struct TickReport {
     /// One entry per `dispatch()` call this tick, in call order (Issue #8907):
     /// exported as `loom.dispatch.admission` child spans of the tick span.
     pub admissions: Vec<Admission>,
-    /// Occupied concurrency slots when the tick finished (Issue #8929), or
-    /// `None` when the tick returned before measuring it (a halted
-    /// single-workspace tick). Feeds `loom.dispatch.idle_slots`.
+    /// Occupied concurrency slots when the tick finished (Issue #8929), steps
+    /// and role runs together under the host's one budget (#17548), or `None`
+    /// when the tick returned before measuring it (a halted single-workspace
+    /// tick). Feeds `loom.dispatch.idle_slots` and the plan's free slots.
     pub occupancy: Option<usize>,
+    /// The steps alone among [`Self::occupancy`] (#17548): the sweep pool's
+    /// own reading, which `loom.dispatch.busy_slots{role="sweep"}` reports and
+    /// the per-role step points break down. Role runs are the difference.
+    pub step_occupancy: Option<usize>,
     /// The shaped candidate order pass 2 iterated, as `(workspace_idx,
     /// issue)` (Issue #9288): the global draw order. Recorded before pass 2
     /// runs, so it is

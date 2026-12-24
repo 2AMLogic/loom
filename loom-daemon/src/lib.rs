@@ -287,6 +287,7 @@ pub mod hard_exclusion;
 pub mod health;
 pub mod hooks_home;
 pub mod host_affinity;
+pub mod host_budget;
 pub mod host_identity;
 pub mod host_loss;
 pub mod host_optout;

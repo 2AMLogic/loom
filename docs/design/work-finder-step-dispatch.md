@@ -51,7 +51,7 @@ These were ruled 2026-10-13/14 and are not reopened here.
 
 ## 2. Problem
 
-The finder lists only `loom:issue` (`work_finder/forge.rs:183`) and spawns `/loom:sweep` (`sweep_registry/spawn_process.rs:122-136`). Support roles run on fixed role-runner intervals, under their own ceiling.
+The finder lists only `loom:issue` (`work_finder/forge.rs:183`) and spawns `/loom:sweep` (`sweep_registry/spawn_process.rs:122-136`). Support roles run on fixed role-runner intervals, sharing the steps' ceiling since #17548.
 
 Measured on a multi-host fleet on 2026-10-13/14:
 
@@ -190,7 +190,7 @@ The stage-entry provider is a three-source adapter, tried in order:
 
 ### 4.4 Slots and spawn
 
-- **Slots.** Steps draw from `workFinder.maxConcurrent` on every root: the tick fills every one of its `maxConcurrent - occupancy` free slots (#12406). The role runner keeps its own ceiling for the non-item roles until the two budgets merge (#17548, split out of #11911).
+- **Slots.** Steps and role runs draw from one host budget, `workFinder.maxConcurrent` (#17548, the `default-3-shared` decision), on every root: the tick fills every one of its `maxConcurrent - occupancy` free slots (#12406), where `occupancy` counts the steps, the step spawns still pending and the role runs in flight together. The ceiling keeps the work finder's own precedence (env > `hyperparameters.dispatch.maxConcurrent` > `autonomous.workFinder.maxConcurrent` > the compiled fallback of 3), read from the primary workspace and live for both dispatchers; there is no new config key. **No slot is reserved for either dispatcher**: under a sustained step backlog the steps may fill every slot, and a role is refused until one frees. The contention policy is one lock (`host_budget::HostBudget`): a step counts live from its registry (an adopted run included, before the first tick), a step spawn holds a *reservation* from its admission until its claim lands or fails, and a role run holds its `(root, role)` key for the run's lifetime (a roll-resumed run rejoins unbounded and still counts). A step and a role racing for the last slot admit at most one, whatever a tick's earlier snapshot said. `autonomous.roleRunner.maxConcurrent` and `LOOM_ROLE_RUNNER_MAX_CONCURRENT` are accepted and ignored, with one warning per knob per process; `roleMaxConcurrent` still bounds its role.
 - **The tick** is `step_dispatch::driver::StepDriver::tick`, called from the work-finder loop in place of the `loom:issue` finder. Per root it lists and classifies (`step_dispatch::gather`), weighs with the registry's live state (`step_cooldowns`, the Champion ladder's due times, `pool_exhausted_roles`), and runs `step_dispatch::tick::run`. The seed's `workspace` input is the forge slug `pick.decision` names as `repo`.
 - **Resolvers.** A step uses the role runner's resolvers for its role (`role_runner/model_resolution.rs`, `resolve_role_runner_model` and `resolve_role_runner_effort`) and admits against the pool of the resolved runtime. Only Builder steps keep the per-issue experiment arm (`sweep_registry/model_dispatch.rs`).
 - **The lock.** The spawn (`SweepRegistry::spawn_step_unlocked`) releases the registry lock around the runtime admission's private-clone containment (#8787), a non-Builder step's pre-claim and the account-selection poll, as `private_dispatch::prepare` does for sweeps.

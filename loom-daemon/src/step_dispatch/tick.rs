@@ -191,20 +191,35 @@ pub const PASS_MERGE: &str = "merge_in_flight";
 /// spawner's `held()` while the breaker is open, the held rows' `detail` and
 /// the tick span's `loom.dispatch.spawn_hold`.
 pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
+/// The spawn hold of the host's shared budget (#17548): the spawner's
+/// `held()` once the budget is full, the reason of a spawn whose slot a role
+/// run took between the tick's count and its claim, the held rows' `detail`
+/// and the tick span's `loom.dispatch.spawn_hold`.
+pub const HOLD_HOST_BUDGET: &str = "host_budget";
 
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
-/// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`.
-/// A hold this does not know is logged and counted as a stopped draw, never
-/// as a rate limit.
+/// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`,
+/// the shared budget's a full cap (a role run or a newer step holds the
+/// slot). A hold this does not know is logged and counted as a stopped draw,
+/// never as a rate limit.
 fn wait_of_hold(hold: &str) -> CapacityWait {
     match hold {
         HOLD_RATE_LIMIT_BREAKER => CapacityWait::RateLimited,
         HOLD_SPAWN_WAIT => CapacityWait::SpawnWait,
+        HOLD_HOST_BUDGET => CapacityWait::Slots,
         other => {
             log::error!("work_finder: unclassified spawn hold {other:?}");
             CapacityWait::DrawStopped
         }
     }
+}
+
+/// Record a spawn refused by the shared budget (#17548): the row waits for a
+/// later tick, named by the hold, which stops the tick's draws.
+fn note_budget_held(report: &mut TickReport, key: &PriorityCandidate) {
+    resolve(&mut report.queue, key, Qd::DeferredCapacity, Some(HOLD_HOST_BUDGET.to_string()));
+    report.defer(CapacityWait::Slots);
+    report.spawn_hold = Some(HOLD_HOST_BUDGET.to_string());
 }
 
 /// The steps serialised behind a repo's Champion merge (design §6).
@@ -640,6 +655,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
+        // #17548: the shared budget filled since the tick counted its slots.
+        HOLD_HOST_BUDGET => Qd::DeferredCapacity,
         // #16802: a Builder draw escalated to Codex that found no Codex seat
         // waits for headroom; it never falls back to Claude.
         crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,
@@ -1136,6 +1153,10 @@ pub(crate) fn run_with_role_holds(
                 pending += 1;
             }
             SpawnResult::Refused(reason) => {
+                if reason == HOLD_HOST_BUDGET {
+                    note_budget_held(&mut report, &key);
+                    break;
+                }
                 let disposition = disposition_of(&reason);
                 if disposition == Qd::DispatchError {
                     report.errors += 1;
@@ -1197,6 +1218,7 @@ pub(crate) fn run_with_role_holds(
     let mut free_ci_pending = 0u32;
     let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
+    let mut budget_held = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
     let mut carry: Option<DrawRecord> = None;
@@ -1410,6 +1432,15 @@ pub(crate) fn run_with_role_holds(
                     pending += 1;
                 }
                 SpawnResult::Refused(reason) => {
+                    // #17548: a role run took the slot between the tick's
+                    // count and this claim. The budget is full, so the rest
+                    // of the batch and the tick's draws wait for a later tick.
+                    if reason == HOLD_HOST_BUDGET {
+                        note_budget_held(&mut report, &key);
+                        done.insert(p.slot);
+                        budget_held = true;
+                        continue;
+                    }
                     let disposition = disposition_of(&reason);
                     if disposition == Qd::DispatchError {
                         report.errors += 1;
@@ -1519,7 +1550,7 @@ pub(crate) fn run_with_role_holds(
             slot += 1;
             keep
         });
-        if exhausted {
+        if exhausted || budget_held {
             break;
         }
     }
