@@ -15,11 +15,11 @@
 //!   `(root, role)`, and the label state machine (`loom:reviewing`,
 //!   `loom:treating`, ...) arbitrates between roles, as it already does
 //!   between hosts. No role declares repository exclusivity.
-//! - **Budgets.** The host ceiling (`autonomous.roleRunner.maxConcurrent`)
-//!   still counts every role together; the per-role budget
-//!   (`autonomous.roleRunner.roleMaxConcurrent`, default
-//!   [`default_role_max_concurrent`]) stops one role from taking every slot.
-//!   Both are checked under one lock in
+//! - **Budgets.** The host budget (`autonomous.workFinder.maxConcurrent`,
+//!   shared with step dispatch since #17548) counts every agent on the host
+//!   together; the per-role budget (`autonomous.roleRunner.roleMaxConcurrent`,
+//!   default [`default_role_max_concurrent`]) stops one role from taking
+//!   every slot. Both are checked under one lock in
 //!   [`RoleRunGuard::admit_with_role_budget`].
 //! - **Queue gating.** A role with a label-defined work queue
 //!   ([`work_queue_labels`]) is not spawned for a repository whose queue is
@@ -270,7 +270,7 @@ pub fn parse_role_max_concurrent(block: &serde_json::Value) -> BTreeMap<String, 
 }
 
 /// The per-role budget when `roleMaxConcurrent` names no value for a role:
-/// half the host ceiling, at least 1 (3 at the default ceiling of 7).
+/// half the host ceiling, at least 1 (1 at the fallback ceiling of 3).
 ///
 /// A default of 1 would change nothing (the old serial loop was one run per
 /// role); a default equal to the ceiling would let one role take every slot.
@@ -290,8 +290,8 @@ pub fn role_runner_block(root: &Path) -> serde_json::Value {
 }
 
 /// Read `root`'s own `autonomous.roleRunner.roleMaxConcurrent` (resolved per
-/// root and hot-applied every tick, like `maxConcurrent`). Kept out of
-/// [`RoleRunnerConfig`] so its many exhaustive test literals stay untouched.
+/// root and hot-applied every tick). Kept out of [`RoleRunnerConfig`] so its
+/// many exhaustive test literals stay untouched.
 #[must_use]
 pub fn read_role_max_concurrent(root: &Path) -> BTreeMap<String, usize> {
     parse_role_max_concurrent(&role_runner_block(root))
@@ -317,9 +317,9 @@ pub fn resolve_role_max_concurrent(
 /// A host-level limit that refused an admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitRefusal {
-    /// The host ceiling (`maxConcurrent`, all roles together).
+    /// The host budget (`maxConcurrent`, steps and roles together).
     Ceiling {
-        /// Role runs in flight across every workspace.
+        /// Steps, pending step spawns and role runs, together.
         active: usize,
         /// The ceiling compared against.
         ceiling: usize,
@@ -375,25 +375,25 @@ impl RootTickDecision {
     }
 }
 
-/// Admit `(root, role)` against `config`'s host ceiling and `role`'s budget.
+/// Admit `(root, role)` against the host's one budget and `role`'s budget.
 /// The tail of `decide_root_tick_detailed`, shared so tests can drive
-/// admission without the enablement/sharding prefix.
+/// admission without the enablement/sharding prefix. `_config` is the
+/// caller's resolved block, no longer consulted: the ceiling is the budget's.
 #[must_use]
 pub fn admit_root_tick(
     root: &Path,
     role: &'static str,
     prompt: String,
     in_progress: &InProgressGuard,
-    config: &RoleRunnerConfig,
+    _config: &RoleRunnerConfig,
 ) -> RootTickDecision {
-    let ceiling = resolve_max_concurrent(config);
+    let ceiling = in_progress.ceiling();
     let budgets = parse_role_max_concurrent(&role_runner_block(root));
     let budget = resolve_role_max_concurrent(&budgets, role, ceiling);
     match RoleRunGuard::admit_with_role_budget(
         in_progress.clone(),
         root.to_path_buf(),
         role,
-        ceiling,
         budget,
     ) {
         RoleAdmission::Admitted(guard) => RootTickDecision::Admit { prompt, guard },
@@ -418,10 +418,10 @@ pub fn admit_root_tick(
 pub fn refusal_summary_line(role: &str, refusal: LimitRefusal, deferred: usize) -> String {
     match refusal {
         LimitRefusal::Ceiling { active, ceiling } => format!(
-            "role_runner: {role} tick stopped admitting — {active} role agent(s) already in \
-             flight at the host ceiling of {ceiling} (autonomous.roleRunner.maxConcurrent / \
-             {ROLE_RUNNER_MAX_CONCURRENT_ENV}, #6102); {deferred} root(s) deferred to the next \
-             tick"
+            "role_runner: {role} tick stopped admitting — {active} agent(s) already in flight \
+             (steps and roles) at the host budget of {ceiling} \
+             (autonomous.workFinder.maxConcurrent / LOOM_WORK_FINDER_MAX_CONCURRENT, #17548); \
+             {deferred} root(s) deferred to the next tick"
         ),
         LimitRefusal::RoleBudget { active, budget } => format!(
             "role_runner: {role} tick stopped admitting — {active} {role} run(s) already in \

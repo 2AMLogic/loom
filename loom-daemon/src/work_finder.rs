@@ -767,7 +767,10 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
         // fires.
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
-        let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
+        // #17548: the step tick draws from the host's one budget, the role
+        // loops' own guard, so steps and role runs share every slot.
+        let mut step_driver =
+            crate::step_dispatch::driver::StepDriver::new(role_in_progress.clone());
         let mut previous_published = None;
         loop {
             let wait_started = Instant::now();

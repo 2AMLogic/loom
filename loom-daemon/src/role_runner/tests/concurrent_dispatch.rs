@@ -30,6 +30,16 @@ fn workspace(config: &str) -> tempfile::TempDir {
 
 const ENABLED: &str = r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#;
 
+/// A guard with the shared ceiling published at 6, so a role's default
+/// budget is 3 (#9391: half the host budget) and the concurrency these
+/// tests measure is the dispatcher's, not the fallback's (#17548). A test
+/// that needs another ceiling publishes it on the guard.
+fn new_in_progress_guard() -> InProgressGuard {
+    let set = super::new_in_progress_guard();
+    set.set_ceiling(6);
+    set
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -358,14 +368,15 @@ fn ac3_judge_and_doctor_run_in_the_same_repository_at_once() {
 #[test]
 fn ac4_role_budget_refuses_the_third_judge_but_not_another_role() {
     let set = new_in_progress_guard();
+    set.set_ceiling(4);
     let root = |n: u8| PathBuf::from(format!("/tmp/loom-9391-budget-{n}"));
-    let _j1 = RoleRunGuard::admit_with_role_budget(set.clone(), root(1), "judge", 4, 2)
+    let _j1 = RoleRunGuard::admit_with_role_budget(set.clone(), root(1), "judge", 2)
         .into_guard()
         .unwrap();
-    let _j2 = RoleRunGuard::admit_with_role_budget(set.clone(), root(2), "judge", 4, 2)
+    let _j2 = RoleRunGuard::admit_with_role_budget(set.clone(), root(2), "judge", 2)
         .into_guard()
         .unwrap();
-    match RoleRunGuard::admit_with_role_budget(set.clone(), root(3), "judge", 4, 2) {
+    match RoleRunGuard::admit_with_role_budget(set.clone(), root(3), "judge", 2) {
         RoleAdmission::RoleBudgetReached {
             role,
             active,
@@ -375,15 +386,15 @@ fn ac4_role_budget_refuses_the_third_judge_but_not_another_role() {
         }
         other => panic!("expected RoleBudgetReached, got {other:?}"),
     }
-    let _c = RoleRunGuard::admit_with_role_budget(set.clone(), root(4), "curator", 4, 2)
+    let _c = RoleRunGuard::admit_with_role_budget(set.clone(), root(4), "curator", 2)
         .into_guard()
         .expect("curator has its own budget");
-    let _d = RoleRunGuard::admit_with_role_budget(set.clone(), root(5), "doctor", 4, 2)
+    let _d = RoleRunGuard::admit_with_role_budget(set.clone(), root(5), "doctor", 2)
         .into_guard()
-        .expect("fourth run fits the host ceiling of 4");
-    // Host ceiling (4) now full: checked before the role budget.
+        .expect("fourth run fits the host budget of 4");
+    // The host budget (4) is now full: checked before the role budget.
     assert!(matches!(
-        RoleRunGuard::admit_with_role_budget(set.clone(), root(6), "champion", 4, 2),
+        RoleRunGuard::admit_with_role_budget(set.clone(), root(6), "champion", 2),
         RoleAdmission::CeilingReached {
             active: 4,
             ceiling: 4
@@ -391,7 +402,7 @@ fn ac4_role_budget_refuses_the_third_judge_but_not_another_role() {
     ));
     // InProgress is checked first of all.
     assert!(matches!(
-        RoleRunGuard::admit_with_role_budget(set, root(1), "judge", 4, 2),
+        RoleRunGuard::admit_with_role_budget(set, root(1), "judge", 2),
         RoleAdmission::InProgress
     ));
 }
@@ -403,6 +414,7 @@ fn ac4_role_budget_is_read_from_config_by_the_tick_decision() {
     let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true,"roleMaxConcurrent":{"judge":2}}}}"#;
     let roots: Vec<tempfile::TempDir> = (0..4).map(|_| workspace(cfg)).collect();
     let in_progress = new_in_progress_guard();
+    in_progress.set_ceiling(4);
     let mut held = Vec::new();
     for t in &roots[..2] {
         let config = read_role_runner_config(t.path());
@@ -432,12 +444,12 @@ fn ac4_idle_edge_runs_count_against_the_role_budget() {
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
     let root = workspace(r#"{"autonomous":{"roleRunner":{"roleMaxConcurrent":{"judge":1}}}}"#);
     let set = new_in_progress_guard();
+    set.set_ceiling(7);
     // An interval judge run elsewhere already holds the whole budget of 1.
     let _held = RoleRunGuard::admit_with_role_budget(
         set.clone(),
         PathBuf::from("/tmp/loom-9391-idle-other"),
         "judge",
-        7,
         1,
     )
     .into_guard()
@@ -820,7 +832,11 @@ fn ac7_a_panicking_run_logs_its_root_and_the_loop_keeps_ticking() {
 
 // -- AC8: refusal log volume ---------------------------------------------------
 
-fn refusal_tick(config: &str, roots: usize) -> (TickReport, Vec<(log::Level, String)>) {
+fn refusal_tick(
+    config: &str,
+    roots: usize,
+    ceiling: usize,
+) -> (TickReport, Vec<(log::Level, String)>) {
     let rt = runtime();
     let _enter = rt.enter();
     let dirs: Vec<tempfile::TempDir> = (0..roots).map(|_| workspace(config)).collect();
@@ -829,6 +845,7 @@ fn refusal_tick(config: &str, roots: usize) -> (TickReport, Vec<(log::Level, Str
     let mut d =
         dispatcher("judge", gated_factory(paths.clone(), gate.clone()), admit_only("judge"));
     let in_progress = new_in_progress_guard();
+    in_progress.set_ceiling(ceiling);
     let _open = OpenOnDrop(gate.clone());
     let mut report = TickReport::default();
     let records = crate::test_log_capture::capture_logs(|| {
@@ -851,10 +868,13 @@ fn refusal_lines(records: &[(log::Level, String)]) -> Vec<&(log::Level, String)>
         .collect()
 }
 
+/// AC8: a tick that stops at the shared host budget (#17548, published at
+/// 1 here) logs ONE summary line naming the limit and the deferrals, not a
+/// WARN per deferred root.
 #[test]
 fn ac8_a_ceiling_refusal_logs_one_line_per_tick_not_one_per_root() {
-    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true,"maxConcurrent":1}}}"#;
-    let (report, records) = refusal_tick(cfg, 5);
+    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#;
+    let (report, records) = refusal_tick(cfg, 5, 1);
     assert_eq!(report.spawned.len(), 1);
     assert_eq!(
         report.refusal,
@@ -872,7 +892,7 @@ fn ac8_a_ceiling_refusal_logs_one_line_per_tick_not_one_per_root() {
 #[test]
 fn ac8_a_role_budget_refusal_logs_one_line_per_tick() {
     let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true,"roleMaxConcurrent":{"judge":2}}}}"#;
-    let (report, records) = refusal_tick(cfg, 5);
+    let (report, records) = refusal_tick(cfg, 5, 4);
     assert_eq!(report.spawned.len(), 2);
     assert_eq!(
         report.refusal,
@@ -895,6 +915,11 @@ fn ac8_a_role_budget_refusal_logs_one_line_per_tick() {
 /// joined before the next tick (as the loop's `select!` would reap them).
 /// Returns how many runs each root got.
 fn spawns_per_root(config: &str, roots: usize, ticks: usize) -> Vec<usize> {
+    spawns_per_root_under(config, roots, ticks, 4)
+}
+
+/// [`spawns_per_root`] with the shared ceiling published at `ceiling`.
+fn spawns_per_root_under(config: &str, roots: usize, ticks: usize, ceiling: usize) -> Vec<usize> {
     let rt = runtime();
     let _enter = rt.enter();
     let dirs: Vec<tempfile::TempDir> = (0..roots).map(|_| workspace(config)).collect();
@@ -902,6 +927,7 @@ fn spawns_per_root(config: &str, roots: usize, ticks: usize) -> Vec<usize> {
     let tick_gate = TickGate::default();
     let mut d = dispatcher("judge", tick_gate.factory(), admit_only("judge"));
     let in_progress = new_in_progress_guard();
+    in_progress.set_ceiling(ceiling);
     let mut counts = vec![0usize; roots];
     for _ in 0..ticks {
         let gate = OpenOnDrop(tick_gate.current());
@@ -939,12 +965,12 @@ fn fairness_role_budget_rotates_through_every_root() {
     assert_fair(&spawns_per_root(cfg2, 5, 3), "budget 2, 3 ticks");
 }
 
-/// The same rotation when the host ceiling (`maxConcurrent`) is what refuses.
+/// The same rotation when the shared host budget (#17548) is what refuses.
 #[test]
 fn fairness_host_ceiling_rotates_through_every_root() {
-    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true,"maxConcurrent":1}}}"#;
-    assert_fair(&spawns_per_root(cfg, 4, 4), "ceiling 1, 4 ticks");
-    assert_eq!(spawns_per_root(cfg, 4, 6), vec![2, 2, 1, 1], "ceiling 1, 6 ticks");
+    let cfg = r#"{"autonomous":{"roleRunner":{"enabled":true}}}"#;
+    assert_fair(&spawns_per_root_under(cfg, 4, 4, 1), "ceiling 1, 4 ticks");
+    assert_eq!(spawns_per_root_under(cfg, 4, 6, 1), vec![2, 2, 1, 1], "ceiling 1, 6 ticks");
 }
 
 /// While the admitted run is still going, the next tick's walk starts just
