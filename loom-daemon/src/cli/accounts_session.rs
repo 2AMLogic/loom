@@ -158,6 +158,17 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+    /// Mark every private-clone seat on this host as following the configured
+    /// `accounts.session.image` (issue #17632). A seat whose record does not
+    /// say how its image was chosen is never moved onto the pin; once marked,
+    /// the reconciler moves it onto the pin whenever that changes, once it is
+    /// idle. Reports each seat. A seat recorded as started with `--image` is
+    /// never converted, a busy one is reported for a later run. Stops,
+    /// starts and asks nothing of any container; safe to repeat.
+    FollowPin {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub(crate) fn handle_session_command(
@@ -333,12 +344,26 @@ pub(crate) fn handle_session_command(
                     .map_or("idle", |job| job.owner.as_str()),
                 trust
             );
-            println!("{}: image={}", status.config.account, status.image.as_deref().unwrap_or("-"));
+            println!(
+                "{}: image={} expected_image={} follows_pin={}",
+                status.config.account,
+                status.image.as_deref().unwrap_or("-"),
+                status.expected_image.as_deref().unwrap_or("-"),
+                status.follows_pin,
+            );
             if let Some((running, expected)) = status.image_difference() {
                 println!(
                     "{}: image differs from the expected one: running {running}, expected {expected}. \
-                     The reconciler updates idle stock seats and keeps configured overrides and newer releases.",
-                    status.config.account
+                     {}",
+                    status.config.account,
+                    if status.follows_pin {
+                        "The reconciler moves an idle seat that follows accounts.session.image \
+                         onto the configured pin."
+                    } else {
+                        "The reconciler updates idle stock seats and keeps configured overrides \
+                         and newer releases; `accounts session follow-pin` marks a seat to \
+                         follow accounts.session.image."
+                    }
                 );
             }
             if !status.extra_mounts.is_empty() {
@@ -355,6 +380,70 @@ pub(crate) fn handle_session_command(
                     mounts.join(", ")
                 );
             }
+        }
+        Ok(())
+    }
+    /// `accounts session follow-pin` (#17632): one line per seat, then a
+    /// failure when any seat was left unmarked, so a script notices to rerun.
+    fn print_follow(
+        seats: &[private::SeatFollow],
+        workspace: &std::path::Path,
+        json: bool,
+    ) -> Result<()> {
+        use private::FollowOutcome;
+        if json {
+            println!("{}", serde_json::to_string_pretty(seats)?);
+        } else if seats.is_empty() {
+            println!("no private-clone seat is registered on this host; nothing to mark");
+        }
+        let configured = crate::tokens_pool::session_image::read_session_image_config(workspace);
+        if !json
+            && configured
+                .as_ref()
+                .is_ok_and(|config| config.image.is_none())
+        {
+            println!(
+                "note: accounts.session.image is not configured in this workspace; a marked \
+                 seat follows it once it is"
+            );
+        }
+        if !json {
+            for seat in seats {
+                let (what, why) = match seat.outcome {
+                    FollowOutcome::Marked => {
+                        ("marked: follows accounts.session.image", String::new())
+                    }
+                    FollowOutcome::AlreadyFollowed => {
+                        ("already follows accounts.session.image", String::new())
+                    }
+                    FollowOutcome::Explicit => (
+                        "not marked: started with --image, and an explicitly chosen image is \
+                         never replaced",
+                        String::new(),
+                    ),
+                    FollowOutcome::Busy => (
+                        "not marked: a job or command holds the account",
+                        "; rerun once it is idle".to_owned(),
+                    ),
+                    FollowOutcome::Unreadable => (
+                        "not marked: its record could not be read",
+                        seat.error
+                            .as_deref()
+                            .map_or_else(String::new, |error| format!(" ({error})")),
+                    ),
+                };
+                println!("{}: {what}{why}", seat.account);
+            }
+        }
+        let pending = seats
+            .iter()
+            .filter(|seat| matches!(seat.outcome, FollowOutcome::Busy | FollowOutcome::Unreadable))
+            .count();
+        if pending > 0 {
+            anyhow::bail!(
+                "{pending} seat(s) were not marked (see above); rerun the command once they are \
+                 idle or their records can be read"
+            );
         }
         Ok(())
     }
@@ -532,6 +621,9 @@ pub(crate) fn handle_session_command(
                 );
             }
             Ok(())
+        }
+        SessionAction::FollowPin { json } => {
+            print_follow(&private::follow_all()?, &workspace, json)
         }
         SessionAction::Stop {
             name,

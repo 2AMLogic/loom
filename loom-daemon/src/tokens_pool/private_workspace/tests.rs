@@ -1207,6 +1207,7 @@ fn config() -> Config {
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     }
 }
 
@@ -1389,6 +1390,7 @@ fn ambiguous_lease_is_durable_and_stopped_container_recovery_retains_last_owner(
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     };
     assert!(lease
         .recover(&config, Some(&serde_json::json!({"Id":"new", "State":{"Running":false}})))
@@ -2815,6 +2817,7 @@ fn a_target_without_a_recorded_bind_stays_private() {
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: vec![id.slug.clone()],
+        image_choice: None,
     };
     assert_eq!(
         mirror::bound_objects(&config, &config.primary()).as_deref(),
@@ -2870,6 +2873,7 @@ fn save_writes_pretty_private_json_atomically_and_requires_existing_parent_dir()
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     };
 
     let path = dir.join("workspace.json");

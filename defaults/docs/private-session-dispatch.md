@@ -604,7 +604,7 @@ The host daemon, the seat image and the installed prompts can differ in age:
 | Host | Image | What happens |
 |---|---|---|
 | new | new | The seat uses the host's set. Prompts older than #17695 do too. |
-| new | old | The image would answer from the clone, so Champion is not started on the seat (`seat image too old for Champion`) and the draw moves on. Other roles still run there. A stock seat is rolled to the daemon's release once idle; a configured override image has to be rebuilt. |
+| new | old | The image would answer from the clone, so Champion is not started on the seat (`seat image too old for Champion`) and the draw moves on. Other roles still run there. A stock seat is rolled to the daemon's release once idle; a configured override image has to be rebuilt, and a seat recorded as following the pin — or marked once with `loom-daemon accounts session follow-pin` — is then rolled onto it once idle (#17632); any other override seat is stopped and started by hand. |
 | old | new | Nothing is passed, so the set is unresolved. Older prompts read the null value as no classes and record no digest and no marker; such a hold is re-read on a push, a newer trusted comment or review, or `loom:auto-merge-ok`. |
 | old | old | A current prompt treats the image's answer as unresolved. An older prompt still reads the committed set: update the host. |
 

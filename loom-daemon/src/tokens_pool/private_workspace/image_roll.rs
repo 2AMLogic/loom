@@ -6,7 +6,7 @@
 //! seat kept is read off the container it ends on — the verified replacement,
 //! or its restored original — so a record never says `present` for something
 //! that was not looked at.
-use super::super::session_lifecycle::{image_reference, mark_session_managed};
+use super::super::session_lifecycle::{mark_session_managed, same_image};
 use super::{docker, lifecycle::reports_running, Config};
 use crate::observability::ops::session_image_roll::{
     record, RollChecks, RollOutcome, RollReason, RollRecord,
@@ -106,7 +106,9 @@ pub(super) fn replace(
             docker::inspect(&target_config.container)?.context("replacement disappeared")?;
         ensure!(
             candidate["Config"]["Labels"][docker::REPLACES_LABEL] == id
-                && candidate["Config"]["Image"].as_str().map(image_reference) == Some(image),
+                && candidate["Config"]["Image"]
+                    .as_str()
+                    .is_some_and(|created| same_image(created, image)),
             "unexpected replacement identity or image"
         );
         verify_running(target_config, &candidate, Some(id))?;

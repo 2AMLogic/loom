@@ -138,6 +138,9 @@ pub enum RollReason {
     /// The expected image is neither local nor pullable; the pull is retried
     /// on a backoff (#13493, #16053).
     ImageUnavailable,
+    /// This pass's per-host limit of rolls onto the configured
+    /// `accounts.session.image` was spent; re-checked next pass (#17632).
+    HostLimit,
     // ---- failed -----------------------------------------------------------
     /// The replacement failed and the original was restored and verified
     /// running.
@@ -180,6 +183,7 @@ impl RollReason {
             Self::Changed => "changed",
             Self::LockUnknown => "lock_unknown",
             Self::ImageUnavailable => "image_unavailable",
+            Self::HostLimit => "host_limit",
             Self::ReplacementRestored => "replacement_restored",
             Self::InterruptedRestored => "interrupted_restored",
             Self::RollbackFailed => "rollback_failed",
@@ -448,6 +452,7 @@ mod tests {
             RollReason::Changed,
             RollReason::LockUnknown,
             RollReason::ImageUnavailable,
+            RollReason::HostLimit,
             RollReason::ReplacementRestored,
             RollReason::RollbackFailed,
             RollReason::InterruptedRestoreFailed,

@@ -25,16 +25,22 @@ fn v(text: &str) -> DaemonVersion {
 /// Alice's seat: running, private-clone, created from `image`, on a host
 /// daemon of `host`.
 fn seed_stale(lifecycle: &SessionLifecycle<Fake>, host: &str, image: &str) {
+    seed_stale_as(lifecycle, "alice", host, image);
+}
+
+/// [`seed_stale`] for the seat of `name`.
+fn seed_stale_as(lifecycle: &SessionLifecycle<Fake>, name: &str, host: &str, image: &str) {
     let fake = lifecycle.runner();
-    fake.seed(&container_name("alice"), true, false, Some(Path::new(private_workspace::REPO)));
+    let container = container_name(name);
+    fake.seed(&container, true, false, Some(Path::new(private_workspace::REPO)));
     fake.mounts
         .lock()
         .unwrap()
-        .insert(container_name("alice"), Vec::new());
+        .insert(container.clone(), Vec::new());
     fake.containers
         .lock()
         .unwrap()
-        .get_mut(&container_name("alice"))
+        .get_mut(&container)
         .unwrap()
         .image = Some(image.into());
     *fake.host_version.lock().unwrap() = Some(v(host));
@@ -83,6 +89,21 @@ fn pass_with_roll(
     state: &mut ReconcileState,
     now: u64,
 ) -> Vec<Outcome> {
+    pass_configured(lifecycle, env, private, recover, roll, state, now, None)
+}
+
+/// [`pass_with_roll`] with the pass's resolved `accounts.session` settings.
+#[allow(clippy::too_many_arguments)]
+fn pass_configured(
+    lifecycle: &mut SessionLifecycle<Fake>,
+    env: &Env,
+    private: &dyn Fn(&AccountDescriptor) -> anyhow::Result<bool>,
+    recover: &PrivateRecovery<'_>,
+    roll: &PrivateRoll<'_>,
+    state: &mut ReconcileState,
+    now: u64,
+    session_config: Option<&SessionImageConfig>,
+) -> Vec<Outcome> {
     let index = AccountIndex::from_inventories(&[&env.accounts]);
     let fake = lifecycle.runner().clone();
     let registered = fake.registered.lock().unwrap().clone();
@@ -92,6 +113,7 @@ fn pass_with_roll(
         recover_private: recover,
         roll_private: roll,
         host_version: fake.host_version.lock().unwrap().clone(),
+        session_config,
         ..fake_inputs(&fake, &index, private, Path::new("/srv/checkouts"), &registered)
     };
     reconcile_accounts(lifecycle, &env.accounts, &inputs, &mut observe, state, now)
@@ -909,4 +931,469 @@ fn a_newer_release_is_one_kept_record_and_never_a_roll() {
     let (_, again) =
         capture(|| roll_pass(&mut lifecycle, &env, &private(), &rolling, &mut state, 60));
     assert!(again.metrics.is_empty(), "{:?}", again.metrics);
+}
+
+// ---- #17632: a seat recorded as following the configured pin -----------------
+
+const PIN: &str =
+    "ghcr.io/example/derived@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEXT_PIN: &str =
+    "ghcr.io/example/derived@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const THIRD_PIN: &str =
+    "ghcr.io/example/derived@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// Record the seat of `name` (a private account of `env`) with the image
+/// provenance `choice`: `pin`, `explicit`, or `None` for a record written
+/// before #17632.
+fn record_choice(env: &Env, name: &str, choice: Option<&str>) {
+    let account = env.accounts.iter().find(|a| a.id.name == name).unwrap();
+    let profile = &account.credential_reference;
+    let dir = profile
+        .parent()
+        .unwrap()
+        .join(".private-sessions")
+        .join(profile.file_name().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut record = serde_json::json!({
+        "schema_version": 1,
+        "account": name,
+        "container": container_name(name),
+        "engine": "engine-a",
+        "repository": "https://forge.example/a/b",
+        "base": "main",
+        "volume": format!("loom-codex-workspace-{name}"),
+        "profile": profile,
+    });
+    if let Some(choice) = choice {
+        record["image_choice"] = serde_json::json!(choice);
+    }
+    std::fs::write(dir.join("workspace.json"), record.to_string()).unwrap();
+}
+
+/// The resolved `accounts.session` settings with `image` as the pin.
+fn pinned(image: &str) -> SessionImageConfig {
+    SessionImageConfig {
+        image: Some(image.into()),
+        ..SessionImageConfig::default()
+    }
+}
+
+/// What the seat of `name` runs.
+fn running_named(fake: &Fake, name: &str) -> String {
+    fake.containers.lock().unwrap()[&container_name(name)]
+        .image
+        .clone()
+        .unwrap()
+}
+
+/// A roll that answers like the real one for whichever seat it is asked
+/// about, naming each `(account, image)` it was asked for.
+fn rolling_named<'a>(
+    fake: Fake,
+    asked: &'a RefCell<Vec<(String, String)>>,
+) -> impl Fn(&AccountDescriptor, &str, &dyn Fn() -> bool) -> Result<Rolled> + 'a {
+    move |account: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| {
+        asked
+            .borrow_mut()
+            .push((account.id.name.clone(), image.into()));
+        fake.containers
+            .lock()
+            .unwrap()
+            .get_mut(&container_name(&account.id.name))
+            .unwrap()
+            .image = Some(image.into());
+        Ok(Rolled::Recreated)
+    }
+}
+
+fn no_recovery(_: &AccountDescriptor, _: Option<&str>, _: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// A seat recorded as following the pin is rolled onto it whatever it runs —
+/// a stock image, or the previous digest of the pin's own repository — and
+/// then left alone.
+#[test]
+#[serial]
+fn a_seat_that_follows_the_pin_is_rolled_onto_it_whatever_it_runs() {
+    for running in [LATEST, PIN] {
+        let env = setup(&["alice"], &["alice"]);
+        let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+        seed_stale(&lifecycle, "0.20.41", running);
+        record_choice(&env, "alice", Some("pin"));
+        let asked = Cell::new(0);
+        let roll = rolling(lifecycle.runner().clone(), &asked);
+        let mut state = ReconcileState::default();
+        let config = pinned(NEXT_PIN);
+        assert_eq!(
+            pass_configured(
+                &mut lifecycle,
+                &env,
+                &private(),
+                &no_recovery,
+                &roll,
+                &mut state,
+                0,
+                Some(&config),
+            ),
+            vec![Outcome::PrivateImageRecreated {
+                from: running.into(),
+                to: NEXT_PIN.into(),
+            }]
+        );
+        assert_eq!(asked.get(), 1);
+        assert_eq!(running_image(&lifecycle), NEXT_PIN);
+        // On the pin now: confirmed, then left alone.
+        for now in [60, 120] {
+            assert_eq!(
+                pass_configured(
+                    &mut lifecycle,
+                    &env,
+                    &private(),
+                    &no_recovery,
+                    &roll,
+                    &mut state,
+                    now,
+                    Some(&config),
+                ),
+                vec![Outcome::Running]
+            );
+        }
+        assert_eq!(asked.get(), 1);
+    }
+}
+
+/// Only a seat whose record says so follows the pin: a record without
+/// provenance, or one chosen with `--image`, is asked for today's target; and
+/// a following seat with no pin configured this pass is too.
+#[test]
+#[serial]
+fn only_a_seat_recorded_as_following_is_asked_for_the_pin() {
+    let asked = RefCell::new(Vec::new());
+    let noting = |_: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        asked.borrow_mut().push(image.to_owned());
+        Ok(Rolled::Kept)
+    };
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    for choice in [None, Some("explicit")] {
+        record_choice(&env, "alice", choice);
+        asked.borrow_mut().clear();
+        assert_eq!(
+            pass_configured(
+                &mut lifecycle,
+                &env,
+                &private(),
+                &no_recovery,
+                &noting,
+                &mut ReconcileState::default(),
+                0,
+                Some(&pinned(NEXT_PIN)),
+            ),
+            vec![Outcome::Running]
+        );
+        assert_eq!(*asked.borrow(), vec![release("0.20.41")], "{choice:?}");
+    }
+    record_choice(&env, "alice", Some("pin"));
+    asked.borrow_mut().clear();
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &noting,
+            &mut ReconcileState::default(),
+            0,
+            None,
+        ),
+        vec![Outcome::Running]
+    );
+    assert_eq!(*asked.borrow(), vec![release("0.20.41")]);
+}
+
+/// The pin was refused for this daemon (its sealed control bundle does not
+/// match): reported, nothing counted against the seat, and not asked again
+/// until the pin changes.
+#[test]
+#[serial]
+fn a_pin_refused_for_this_daemon_is_not_retried_until_it_changes() {
+    let asked = RefCell::new(Vec::new());
+    let refusing = |_: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        asked.borrow_mut().push(image.to_owned());
+        Err(private_workspace::TargetRefused(image.to_owned()).into())
+    };
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", LATEST);
+    record_choice(&env, "alice", Some("pin"));
+    let mut state = ReconcileState::default();
+    for now in 0..3 {
+        assert_eq!(
+            pass_configured(
+                &mut lifecycle,
+                &env,
+                &private(),
+                &no_recovery,
+                &refusing,
+                &mut state,
+                now * 60,
+                Some(&pinned(NEXT_PIN)),
+            ),
+            vec![Outcome::Running],
+            "the seat is intact and healthy: no failure is counted"
+        );
+    }
+    assert_eq!(*asked.borrow(), vec![NEXT_PIN.to_owned()], "one attempt per pair");
+    // Rebuilt and re-pinned: another pair, attempted.
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &refusing,
+            &mut state,
+            180,
+            Some(&pinned(THIRD_PIN)),
+        ),
+        vec![Outcome::Running]
+    );
+    assert_eq!(*asked.borrow(), vec![NEXT_PIN.to_owned(), THIRD_PIN.to_owned()]);
+    assert_eq!(running_image(&lifecycle), LATEST, "never touched");
+    assert!(lifecycle.runner().mutations().is_empty());
+}
+
+/// The per-host limit: with more seats due than [`skew::PIN_ROLLS_PER_PASS`],
+/// the ones past it keep serving on their image, each as one `deferred`
+/// record, and a later pass takes its turn.
+#[test]
+#[serial]
+fn rolls_onto_the_pin_are_limited_per_pass_and_the_seats_past_the_limit_keep_serving() {
+    use crate::observability::ops::capture::capture;
+    use crate::telemetry::ops::MetricName;
+
+    let names = ["alice", "bob", "carol"];
+    let env = setup(&names, &names);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    for name in names {
+        seed_stale_as(&lifecycle, name, "0.20.41", LATEST);
+        record_choice(&env, name, Some("pin"));
+    }
+    let asked = RefCell::new(Vec::new());
+    let roll = rolling_named(lifecycle.runner().clone(), &asked);
+    let mut state = ReconcileState::default();
+    let config = pinned(NEXT_PIN);
+    let (outcomes, captured) = capture(|| {
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            0,
+            Some(&config),
+        )
+    });
+    let recreated = Outcome::PrivateImageRecreated {
+        from: LATEST.into(),
+        to: NEXT_PIN.into(),
+    };
+    assert_eq!(
+        outcomes,
+        vec![
+            recreated.clone(),
+            recreated.clone(),
+            Outcome::PrivateImageDeferred {
+                reason: DeferReason::HostLimit,
+            },
+        ]
+    );
+    assert_eq!(
+        RefCell::borrow(&asked)
+            .iter()
+            .map(|(name, image)| format!("{name}:{image}"))
+            .collect::<Vec<_>>(),
+        [format!("alice:{NEXT_PIN}"), format!("bob:{NEXT_PIN}")],
+    );
+    assert_eq!(running_named(lifecycle.runner(), "carol"), LATEST, "still in service");
+    let deferred: Vec<_> = captured
+        .metrics
+        .iter()
+        .filter(|point| point.name == MetricName::CodexSessionImageRolls)
+        .map(|point| point.labels.clone())
+        .collect();
+    assert!(
+        deferred.iter().any(|labels| labels["account"] == "carol"
+            && labels["outcome"] == "deferred"
+            && labels["reason"] == "host_limit"
+            && labels["expected"]
+                == "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            && labels["version"] == "latest"),
+        "{deferred:?}"
+    );
+    // The next pass takes its turn.
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            60,
+            Some(&config),
+        ),
+        vec![Outcome::Running, Outcome::Running, recreated]
+    );
+    assert_eq!(asked.borrow().len(), 3);
+    assert_eq!(running_named(lifecycle.runner(), "carol"), NEXT_PIN);
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            120,
+            Some(&config),
+        ),
+        vec![Outcome::Running, Outcome::Running, Outcome::Running]
+    );
+    assert_eq!(asked.borrow().len(), 3, "nothing is rolled twice");
+}
+
+/// A seat the roll never touches spends nothing of the limit.
+#[test]
+#[serial]
+fn a_busy_seat_leaves_the_roll_limit_to_the_others() {
+    let names = ["alice", "bob", "carol"];
+    let env = setup(&names, &names);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    for name in names {
+        seed_stale_as(&lifecycle, name, "0.20.41", LATEST);
+        record_choice(&env, name, Some("pin"));
+    }
+    let asked = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let busy_alice = std::rc::Rc::clone(&asked);
+    let fake = lifecycle.runner().clone();
+    let roll = move |account: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| {
+        busy_alice.borrow_mut().push(account.id.name.clone());
+        if account.id.name == "alice" {
+            return Err(AccountBusy("private session is busy").into());
+        }
+        fake.containers
+            .lock()
+            .unwrap()
+            .get_mut(&container_name(&account.id.name))
+            .unwrap()
+            .image = Some(image.into());
+        Ok(Rolled::Recreated)
+    };
+    let mut state = ReconcileState::default();
+    let config = pinned(NEXT_PIN);
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            0,
+            Some(&config),
+        ),
+        vec![
+            Outcome::PrivateImageDeferred {
+                reason: DeferReason::Busy,
+            },
+            Outcome::PrivateImageRecreated {
+                from: LATEST.into(),
+                to: NEXT_PIN.into(),
+            },
+            Outcome::PrivateImageRecreated {
+                from: LATEST.into(),
+                to: NEXT_PIN.into(),
+            },
+        ]
+    );
+    let asked = RefCell::borrow(&asked);
+    assert_eq!(*asked, ["alice", "bob", "carol"]);
+    // Idle at last: rolled, within the limit.
+    let asked = Cell::new(0);
+    let roll = rolling(lifecycle.runner().clone(), &asked);
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            60,
+            Some(&config),
+        ),
+        vec![
+            Outcome::PrivateImageRecreated {
+                from: LATEST.into(),
+                to: NEXT_PIN.into(),
+            },
+            Outcome::Running,
+            Outcome::Running,
+        ]
+    );
+}
+
+/// An interrupted roll of a following seat is settled toward the pin, the
+/// image its replacement would carry.
+#[test]
+#[serial]
+fn an_interrupted_roll_of_a_following_seat_settles_toward_the_pin() {
+    let env = setup(&["alice"], &["alice"]);
+    let mut lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+    seed_stale(&lifecycle, "0.20.41", &release("0.20.41"));
+    let backup = seed_backup(&lifecycle, &"a".repeat(64));
+    lifecycle
+        .runner()
+        .containers
+        .lock()
+        .unwrap()
+        .get_mut(&container_name("alice"))
+        .unwrap()
+        .restarting = true;
+    record_choice(&env, "alice", Some("pin"));
+    let fake = lifecycle.runner().clone();
+    let gone = backup.clone();
+    let roll = move |_: &AccountDescriptor, image: &str, _: &dyn Fn() -> bool| -> Result<Rolled> {
+        assert_eq!(image, NEXT_PIN, "the settle names the seat's own target");
+        let mut containers = fake.containers.lock().unwrap();
+        let seat = containers.get_mut(&container_name("alice")).unwrap();
+        seat.restarting = false;
+        seat.running = true;
+        containers.remove(&gone);
+        Ok(Rolled::Unchanged)
+    };
+    let mut state = ReconcileState::default();
+    assert_eq!(
+        pass_configured(
+            &mut lifecycle,
+            &env,
+            &private(),
+            &no_recovery,
+            &roll,
+            &mut state,
+            0,
+            Some(&pinned(NEXT_PIN)),
+        ),
+        vec![Outcome::Restarting]
+    );
+    assert!(!lifecycle
+        .runner()
+        .containers
+        .lock()
+        .unwrap()
+        .contains_key(&backup));
 }
