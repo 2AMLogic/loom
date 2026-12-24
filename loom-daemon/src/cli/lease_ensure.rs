@@ -69,14 +69,6 @@ use std::process::{Command, Stdio};
 
 use super::lease_publish;
 
-/// The installed script every publish ends in: the bounded renewal loop. The
-/// publish script is not required — this binary serves the publisher itself
-/// (`lease publish`, #17628) — so only its absence skips the issue.
-fn renewal_script_missing(root: &Path) -> Option<Outcome> {
-    (!root.join(".loom/scripts/sweep-lease-renew.sh").is_file())
-        .then(|| Outcome::ScriptsMissing(root.to_path_buf()))
-}
-
 /// Absolute cap on the renewal loop's lifetime, in seconds (4h).
 ///
 /// The watched pid is the *session's* own harness process, which for an
@@ -457,9 +449,6 @@ pub(crate) enum Outcome {
     NoAgentSession,
     /// `--workspace` is not inside a Loom checkout.
     NoRepoRoot(String),
-    /// The renewal script is not present under the resolved root (publish
-    /// falls back to this binary's own publisher, #17628).
-    ScriptsMissing(PathBuf),
     /// `sweep-lease-publish.sh` could not be run at all.
     PublishUnavailable(String),
     /// Publish declined (exit 4: a live peer holds it) or failed (exit 2).
@@ -543,11 +532,6 @@ impl Outcome {
             Self::NoRepoRoot(why) => {
                 format!("could not resolve a Loom repo root: {why} — skipping issue #{issue}")
             }
-            Self::ScriptsMissing(root) => format!(
-                "sweep-lease-renew.sh not found under {} — skipping issue #{issue} (best-effort, \
-                 mirrors #6179's fail-open contract)",
-                root.display()
-            ),
             Self::PublishUnavailable(why) => format!(
                 "could not run sweep-lease-publish.sh: {why} — proceeding without a lease on \
                  issue #{issue}"
@@ -736,9 +720,6 @@ impl LeaseEnsureArgs {
         };
         let publish_script = root.join(".loom/scripts/sweep-lease-publish.sh");
         let renew_script = root.join(".loom/scripts/sweep-lease-renew.sh");
-        if let Some(outcome) = renewal_script_missing(&root) {
-            return outcome;
-        }
 
         let watch_pid = self.effective_watch_pid(env, proc_lookup);
 
@@ -769,7 +750,14 @@ impl LeaseEnsureArgs {
         };
         match published {
             Ok((host, sweep_id)) => {
-                self.start_renewal(&renew_script, &root, &host, &sweep_id, watch_pid)
+                // The installed script keeps the contract's name; an install
+                // that carries none of it reaches this binary's own loop
+                // (#17629), as it reaches the native publisher above.
+                if renew_script.is_file() {
+                    self.start_renewal(&renew_script, &root, &host, &sweep_id, watch_pid)
+                } else {
+                    forges.start_renewal(self, &root, &host, &sweep_id, watch_pid)
+                }
             }
             Err(outcome) => outcome,
         }
@@ -893,21 +881,59 @@ impl LeaseEnsureArgs {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let result = crate::proc_exec::output(&mut command);
-
-        match result {
-            Ok(o) if o.status.success() => {
-                let pid = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                Outcome::Renewing {
-                    host: host.to_string(),
-                    sweep_id: sweep_id.to_string(),
-                    loop_pid: (!pid.is_empty()).then_some(pid),
-                }
-            }
-            Ok(o) => Outcome::RenewalFailed(o.status.code()),
-            Err(_) => Outcome::RenewalFailed(None),
-        }
+        renewal_outcome(crate::proc_exec::output(&mut command), host, sweep_id)
     }
+}
+
+/// What one `start` — the script's or this binary's own — reported.
+fn renewal_outcome(
+    result: std::io::Result<std::process::Output>,
+    host: &str,
+    sweep_id: &str,
+) -> Outcome {
+    match result {
+        Ok(o) if o.status.success() => {
+            let pid = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            Outcome::Renewing {
+                host: host.to_string(),
+                sweep_id: sweep_id.to_string(),
+                loop_pid: (!pid.is_empty()).then_some(pid),
+            }
+        }
+        Ok(o) => Outcome::RenewalFailed(o.status.code()),
+        Err(_) => Outcome::RenewalFailed(None),
+    }
+}
+
+/// Start the bounded renewal loop through this binary's own `lease renewer
+/// start`, for an install that carries no `sweep-lease-renew.sh` (#17629):
+/// the same argv [`LeaseEnsureArgs::start_renewal`] hands the script, and the
+/// same stdio discipline (the loop keeps a copy of whatever stderr it is
+/// given for its whole life, so that is the null device).
+pub(crate) fn start_renewal_natively(
+    args: &LeaseEnsureArgs,
+    root: &Path,
+    host: &str,
+    sweep_id: &str,
+    watch_pid: u32,
+) -> Outcome {
+    let Some(mut command) = super::lease_renew::start_command(
+        args.issue,
+        host,
+        sweep_id,
+        watch_pid,
+        Some(args.max_age),
+    ) else {
+        return Outcome::RenewalFailed(None);
+    };
+    pin_running_binary(&mut command);
+    command
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    mark_inherited_fds_cloexec();
+    renewal_outcome(crate::proc_exec::output(&mut command), host, sweep_id)
 }
 
 /// Keep the publish/renew script chain on the binary that is running it

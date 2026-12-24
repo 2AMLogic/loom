@@ -82,8 +82,8 @@ fn minted_json(
 
 /// `forge token`.
 pub(crate) fn token(repo: &str, access: &str, force: bool) -> Result<()> {
-    let access = match access {
-        "read" | "write" => access,
+    match access {
+        "read" | "write" => {}
         other => {
             println!(
                 "{}",
@@ -91,17 +91,37 @@ pub(crate) fn token(repo: &str, access: &str, force: bool) -> Result<()> {
             );
             return Ok(());
         }
-    };
+    }
+    match token_report(repo, access, force) {
+        Some(report) => println!("{report}"),
+        None => println!("{}", json!({"status": "not_configured", "access": access})),
+    }
+    Ok(())
+}
+
+/// The installation token `forge token` reports for `repo` under `access`
+/// (`read`: the repo's reader App, else the writer's), when one was minted.
+/// `None` when no App is configured for the owner or the mint failed, so a
+/// caller that asks per call (#10229's renewal) runs on the ambient
+/// credential instead.
+pub(crate) fn minted_token(repo: &str, access: &str, force: bool) -> Option<String> {
+    token_report(repo, access, force)?
+        .get("token")?
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// The JSON line `forge token` answers for an `access` it accepts: `None`
+/// only when no App is configured for `repo`'s owner.
+fn token_report(repo: &str, access: &str, force: bool) -> Option<Value> {
     let ws = workspace();
     let roster = forge_identity::resolve(&ws);
     let mut fallback_reason = None;
     if access == "read" {
         match forge_identity::reader_for(&roster, repo) {
             Some(reader) => match minted_json(mint_as(&ws, reader, repo, force), reader, "read") {
-                Ok(v) => {
-                    println!("{v}");
-                    return Ok(());
-                }
+                Ok(v) => return Some(v),
                 Err(reason) => {
                     fallback_reason =
                         Some(format!("reader {} could not mint: {reason}", reader.app_id))
@@ -111,22 +131,16 @@ pub(crate) fn token(repo: &str, access: &str, force: bool) -> Result<()> {
         }
     }
     let owner = repo.split_once('/').map_or(repo, |(o, _)| o);
-    let Some(writer) = forge_identity::writer_for_owner(&roster, owner) else {
-        println!("{}", json!({"status": "not_configured", "access": access}));
-        return Ok(());
-    };
+    let writer = forge_identity::writer_for_owner(&roster, owner)?;
     match minted_json(mint_as(&ws, writer, repo, force), writer, "write") {
         Ok(mut v) => {
             if let Some(r) = fallback_reason {
                 v["fallback_reason"] = json!(r);
             }
-            println!("{v}");
+            Some(v)
         }
-        Err(reason) => {
-            println!("{}", json!({"status": "error", "access": access, "message": reason}))
-        }
+        Err(reason) => Some(json!({"status": "error", "access": access, "message": reason})),
     }
-    Ok(())
 }
 
 /// `forge is-fleet`.

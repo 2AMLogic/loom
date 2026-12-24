@@ -694,19 +694,27 @@ pub(crate) fn refresh_lease_once(
     sweep_id: &str,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
+    // The installed script `exec`s the native cycle; an installed tree that
+    // carries none of it reaches this binary's own verb (#17629).
     let script = workspace_root.join(dispatch::LEASE_RENEW_SCRIPT_REL);
-    if !script.is_file() {
-        return Err(format!("no {} in this workspace", dispatch::LEASE_RENEW_SCRIPT_REL));
-    }
-    let mut cmd = Command::new(&script);
-    cmd.arg("renew-once")
-        .arg(issue.to_string())
-        .arg("--host")
-        .arg(host)
-        .arg("--sweep-id")
-        .arg(sweep_id)
-        .current_dir(workspace_root)
-        .stdin(Stdio::null());
+    let mut cmd = if script.is_file() {
+        let mut cmd = Command::new(&script);
+        cmd.arg("renew-once")
+            .arg(issue.to_string())
+            .arg("--host")
+            .arg(host)
+            .arg("--sweep-id")
+            .arg(sweep_id);
+        cmd
+    } else {
+        crate::cli::lease_renew::renew_once_command(issue, host, sweep_id).ok_or_else(|| {
+            format!(
+                "no {} in this workspace and no renewal binary",
+                dispatch::LEASE_RENEW_SCRIPT_REL
+            )
+        })?
+    };
+    cmd.current_dir(workspace_root).stdin(Stdio::null());
     // Vet and perform the lease write under the root owner's credential, not the
     // daemon's process-global one (#5401): on a cross-owner root the latter is
     // refused by the write-scope probe. The recovery variant covers a roll that

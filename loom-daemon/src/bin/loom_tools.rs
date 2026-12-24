@@ -787,7 +787,7 @@ mod tests {
     fn lease_keeps_the_daemon_argv_and_classifies_by_effect() {
         on_main_sized_stack(|| {
             // (argv tail, uses the issue-mode gate)
-            let table: [(&[&str], bool); 10] = [
+            let table: [(&[&str], bool); 16] = [
                 (&["ensure", "7", "--watch-pid", "1", "--force"], true),
                 (&["publish", "7"], true),
                 (&["publish", "7", "--host", "h", "--require-ownership"], true),
@@ -800,6 +800,13 @@ mod tests {
                 (&["renewer", "stop", "--issue", "7"], false),
                 (&["renewer", "sanitize-exec", "--check"], false),
                 (&["pr", "check", "7", "--role", "judge"], false),
+                // #17629: the renewal verbs gate by effect, like `publish`.
+                (&["renewer", "start", "7", "--watch-pid", "1"], true),
+                (&["renewer", "start", "bogus"], false),
+                (&["renewer", "renew-once", "7"], true),
+                (&["renewer", "renew-once"], false),
+                (&["renewer", "claim", "7", "--pid", "1", "--token", "t"], false),
+                (&["renewer", "check", "7", "--token", "t"], false),
             ];
             for (tail, issue_gate) in table {
                 let mut argv = vec!["loom-tools", "lease"];

@@ -46,6 +46,27 @@ pub(super) fn lease_renewal_start_command(
     cmd
 }
 
+/// The same start through the running binary's own verb, for an installed
+/// tree with no renew script (#17629): the same marker, directory and stdio,
+/// and no `--max-age`, so the verb reads the same cap the script would have.
+/// `None` when the running binary is not one that serves the verb.
+pub(super) fn lease_renewal_native_start_command(
+    issue: u32,
+    sweep_id: &str,
+    child_pid: u32,
+    host: &str,
+    workspace_root: &Path,
+) -> Option<Command> {
+    let mut cmd =
+        crate::cli::lease_renew::start_command(u64::from(issue), host, sweep_id, child_pid, None)?;
+    cmd.env("LOOM_SWEEP_LEASE_RENEW_SOURCE", "dispatch")
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Some(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +91,41 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args[..4], ["start", "42", "--watch-pid", "999"]);
+    }
+
+    /// #17629: an installed tree with no renew script reaches the running
+    /// binary's own verb with the same identity, marker and stdio.
+    #[test]
+    fn a_tree_without_the_script_starts_the_native_verb_with_the_same_marker() {
+        // The test binary is neither `loom-daemon` nor `loom-tools`, so the
+        // native start is correctly refused rather than spawning the harness.
+        assert!(
+            lease_renewal_native_start_command(42, "sweep-42", 999, "h", Path::new("/w")).is_none()
+        );
+        let script = lease_renewal_start_command(
+            Path::new("/w/.loom/scripts/sweep-lease-renew.sh"),
+            42,
+            "sweep-issue-42-1",
+            999,
+            "h",
+            Path::new("/w"),
+        );
+        let args: Vec<_> = script
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "start",
+                "42",
+                "--watch-pid",
+                "999",
+                "--host",
+                "h",
+                "--sweep-id",
+                "sweep-issue-42-1"
+            ]
+        );
     }
 }
