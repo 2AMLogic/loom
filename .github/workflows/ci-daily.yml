@@ -27,7 +27,9 @@
 # A red daily run nobody reads is worse than none, because it trains people to
 # ignore red. The `report` job at the bottom opens or updates exactly ONE
 # tracking issue per failing job (stable title `[ci-daily] <job name>`), and
-# closes it on the next run where that same job is green. See
+# closes it on the next run where that same job is green. Only a run on the
+# default branch writes them: dispatched on any other branch or tag, this is a
+# probe of that one commit and `report` is skipped (#17817). See
 # .loom/docs/ci-principles.md ("The daily backstop and its tracking issues").
 #
 # SigNoz needs nothing here: CI telemetry reaches the store through the
@@ -801,7 +803,21 @@ jobs:
     # `always()` would also run after the operator cancels the run, and a
     # cancelled job is not a failing job. `!cancelled()` runs after failures
     # and successes and nothing else.
-    if: ${{ !cancelled() }}
+    #
+    # Only a run on the default branch writes the tracking issues (#17817).
+    # They describe `main`, and a `workflow_dispatch` of any other branch or
+    # tag exercises that one commit instead: the dispatch of
+    # feature/issue-17801 opened an issue for a macOS failure `main` had
+    # already fixed, and closed a standing one on the strength of the
+    # branch's green (run 51641701258). The `schedule` arm is first on
+    # purpose -- a scheduled run always writes, so the nightly never depends
+    # on the payload field the second arm reads. A manual dispatch of the
+    # default branch still writes. Anywhere else this job is `skipped`, and
+    # the run's own job results are untouched by that.
+    if: >-
+      ${{ !cancelled() &&
+      (github.event_name == 'schedule' ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
