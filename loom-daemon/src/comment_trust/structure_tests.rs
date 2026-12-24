@@ -65,6 +65,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "cli/lease_co_occupancy.rs",
         "lease + lease-yield reader in read_rows (FETCH_SITES, #9631)",
     ),
+    (
+        "cli/lease_fence.rs",
+        "lease + lease-yield reader over `read_records` (the filtered fetch in \
+         cli/lease_co_occupancy.rs, FETCH_SITES, #17630); names the lease prefix only to split \
+         lease rows from yield rows",
+    ),
     ("comment_trust/records.rs", "the H14 filter itself"),
     ("dep_classify/cli.rs", "reads IssueView from dep_classify/forge.rs (trusted)"),
     ("dep_classify/consts.rs", "constants"),

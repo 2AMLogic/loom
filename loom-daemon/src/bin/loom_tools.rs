@@ -787,7 +787,7 @@ mod tests {
     fn lease_keeps_the_daemon_argv_and_classifies_by_effect() {
         on_main_sized_stack(|| {
             // (argv tail, uses the issue-mode gate)
-            let table: [(&[&str], bool); 10] = [
+            let table: [(&[&str], bool); 15] = [
                 (&["ensure", "7", "--watch-pid", "1", "--force"], true),
                 (&["publish", "7"], true),
                 (&["publish", "7", "--host", "h", "--require-ownership"], true),
@@ -795,6 +795,11 @@ mod tests {
                 // whatever the mode resolves to.
                 (&["publish"], false),
                 (&["publish", "bogus"], false),
+                (&["fence", "7"], true),
+                (&["fence", "7", "--host", "h", "--sweep-id", "s"], true),
+                (&["fence"], false),
+                (&["fence", "bogus"], false),
+                (&["fence", "7", "--ttl-minutes", "abc"], false),
                 (&["co-occupancy", "7"], true),
                 (&["release", "7"], true),
                 (&["renewer", "stop", "--issue", "7"], false),

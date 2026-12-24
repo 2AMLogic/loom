@@ -128,6 +128,7 @@ pub(crate) mod lease_co_occupancy;
 pub(crate) mod linked_install;
 pub use lease_cli::{handle_lease_command, LeaseCli};
 pub(crate) mod lease_ensure;
+pub(crate) mod lease_fence;
 pub(crate) mod lease_publish;
 pub(crate) mod lease_release;
 pub(crate) mod lease_renewer;
