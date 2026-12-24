@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17805**: fix(doctor): read the resync drift gate's dry-run lines with POSIX sed, and run its suite under a strict sed
+- **Issue #17800** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **Issue #17802** (closed): [ci-daily] Full Suite (clean, unpartitioned)
 - **PR #17758**: feat(session): private seats follow the configured image pin once marked (#17632)
 - **PR #17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain
