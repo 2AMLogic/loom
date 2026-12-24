@@ -21,9 +21,9 @@
 //!
 //! - `head`: the PR head SHA.
 //! - `base`: the base branch SHA. Used for the kinds in [`BASE_KINDS`]: the
-//!   merge kinds, where a new base can make a held or refused merge go, and
-//!   the Doctor, whose no-op on an inherited-red base must see the fix land
-//!   there.
+//!   ordinary merge, where a new base can make a refused merge go, and the
+//!   Doctor, whose no-op on an inherited-red base must see the fix land
+//!   there. A hold re-evaluation does not read it (#17692, [`BASE_KINDS`]).
 //! - `labels`: [`labels_field`] — the PR's labels with retired names read as
 //!   their replacement and the claim labels (`kind: claim` in the label
 //!   registry: `loom:reviewing`, `loom:treating`, …) left out.
@@ -62,10 +62,25 @@ pub const SCOPED_KINDS: [&str; 4] = [
     "champion_hold_reevaluate",
 ];
 
-/// The scoped kinds for which the base SHA is an input: the two that decide a
-/// merge, and the Doctor (a no-op on a red base it inherited waits for the
-/// fix to land on that base, #16722).
-pub const BASE_KINDS: [&str; 3] = ["doctor", "champion_merge", "champion_hold_reevaluate"];
+/// The scoped kinds for which the base SHA is an input: the ordinary merge,
+/// and the Doctor (a no-op on a red base it inherited waits for the fix to
+/// land on that base, #16722).
+///
+/// A hold re-evaluation is not one (#17692). What ends a Champion hold is on
+/// the PR: a new head, a trusted comment or review after the notice, an
+/// explicit release, a changed standing authorization
+/// (`champion-pr-merge.md`, "Sticky holds"). None of the three hold kinds
+/// ([`crate::champion_hold::standing_hold`]) names the base as a release.
+/// While it was an input here, every merge to the base branch changed
+/// [`InputFingerprint::revision`], and with it the forge rung's `inputs`
+/// hash ([`super::reeval_ladder::HoldObservation`]) and both of the
+/// captain's checks, so each merge restarted Champion on a held PR whose
+/// thread had ever been answered. The one Champion rule that reads base
+/// content, the resync waiver's `.github/labels.yml` and `.gitignore` proof,
+/// runs inside a pass that something else started; a hold at its recorded
+/// head with nothing newer on it was never drawn for a base move
+/// (`gather::hold_at_recorded_head` passes it before any comparison).
+pub const BASE_KINDS: [&str; 2] = ["doctor", "champion_merge"];
 
 /// Comment markers the dispatch itself writes while it holds or gives back
 /// an item. A comment carrying one is the run's own bookkeeping, never a new
