@@ -787,8 +787,14 @@ mod tests {
     fn lease_keeps_the_daemon_argv_and_classifies_by_effect() {
         on_main_sized_stack(|| {
             // (argv tail, uses the issue-mode gate)
-            let table: [(&[&str], bool); 6] = [
+            let table: [(&[&str], bool); 10] = [
                 (&["ensure", "7", "--watch-pid", "1", "--force"], true),
+                (&["publish", "7"], true),
+                (&["publish", "7", "--host", "h", "--require-ownership"], true),
+                // A usage error reaches no forge: it keeps the script's exit 1
+                // whatever the mode resolves to.
+                (&["publish"], false),
+                (&["publish", "bogus"], false),
                 (&["co-occupancy", "7"], true),
                 (&["release", "7"], true),
                 (&["renewer", "stop", "--issue", "7"], false),
@@ -804,6 +810,42 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.needs_issue_mode_gate(), issue_gate, "{argv:?}");
+            }
+        });
+    }
+
+    /// #17628: `lease publish` takes the script's argv verbatim, flags after
+    /// the issue number included, so its own parser can keep the script's
+    /// exit 1 for a usage error where clap would exit 2.
+    #[test]
+    fn lease_publish_takes_the_script_argv_verbatim() {
+        on_main_sized_stack(|| {
+            for (tail, expected) in [
+                (
+                    vec!["publish", "7", "--host", "h", "--sweep-id", "s"],
+                    vec!["7", "--host", "h", "--sweep-id", "s"],
+                ),
+                (vec!["publish", "7", "--require-ownership"], vec!["7", "--require-ownership"]),
+                (
+                    vec!["publish", "7", "--ttl-minutes", "0.5", "--bogus"],
+                    vec!["7", "--ttl-minutes", "0.5", "--bogus"],
+                ),
+                (vec!["publish", "--host", "h", "7"], vec!["--host", "h", "7"]),
+                (vec!["publish", "bogus"], vec!["bogus"]),
+                (vec!["publish"], vec![]),
+            ] {
+                let mut argv = vec!["loom-tools", "lease"];
+                argv.extend(&tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Lease(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert_eq!(
+                    c.publish_args().map(<[String]>::to_vec),
+                    Some(expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                    "{argv:?}"
+                );
             }
         });
     }
