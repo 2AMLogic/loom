@@ -539,6 +539,11 @@ impl RollRequeueNotice {
             "session-down" => "the agent's session container refused the resumed session",
             "role-disabled" => "the role is no longer enabled for this repository",
             "resume-timeout" => "the resume budget ran out before this agent was reached",
+            "legacy-issue-sweep" => {
+                "the daemon no longer starts issue sweeps on its own, and this one was paused by \
+                 a version that still could, so it was handed back to the queue instead of being \
+                 resumed"
+            }
             r if r.starts_with("guard-refused:") => {
                 "a dispatch guard refused to resume the agent after the restart"
             }

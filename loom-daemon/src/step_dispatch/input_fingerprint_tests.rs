@@ -477,3 +477,62 @@ fn an_amended_review_body_is_a_change() {
         Comparison::Changed
     );
 }
+
+/// #17697: which release of a hold an ordinary merge answers. Champion's
+/// hold notices and the trusted comments that are not Champion's output tell
+/// two releases at one head apart; the acknowledgement a run posts for a
+/// release carries the same hold record but is no hold, so it does not.
+#[test]
+fn a_release_is_told_apart_by_the_thread_around_it() {
+    use serde_json::json;
+    let comment =
+        |id: u64, body: &str| json!({"id": id, "body": body, "updated_at": "2026-12-03T13:40:00Z"});
+    let hold = format!(
+        "{}\n<!-- champion:hold-state head=abc123 -->\nHolding\n\n*Automated by Champion role*",
+        crate::champion_hold::MERGE_RISK_HOLD_MARKER
+    );
+    let released = format!(
+        "{}\n<!-- champion:hold-state head=abc123 -->\nReleased.\n\n*Automated by Champion role*",
+        crate::champion_hold::CRITICAL_FILE_RELEASED_MARKER
+    );
+    let first = vec![comment(1, "Approved at this head."), comment(2, &hold)];
+    let thread = release_thread(&first);
+    assert_eq!(
+        thread,
+        release_thread(&[comment(2, &hold), comment(1, "Approved at this head.")])
+    );
+    assert_eq!(
+        thread,
+        release_thread(&[
+            comment(2, &hold),
+            comment(1, "Approved at this head."),
+            comment(3, &released)
+        ]),
+        "the run's own acknowledgement of the release is not a new release"
+    );
+    assert_eq!(
+        thread,
+        release_thread(&[
+            comment(1, "Approved at this head."),
+            comment(2, &hold),
+            comment(3, "<!-- loom:pr-lease-released role=champion host=h -->"),
+        ]),
+        "bookkeeping is not a release"
+    );
+    assert_ne!(
+        thread,
+        release_thread(&[first.as_slice(), &[comment(3, "clear the hold")]].concat()),
+        "a release comment is a new release"
+    );
+    let second = format!(
+        "{}\n<!-- champion:hold-state head=abc123 -->\nHolding again\n\n*Automated by Champion role*",
+        crate::champion_hold::CRITICAL_FILE_HOLD_MARKER
+    );
+    assert_ne!(
+        thread,
+        release_thread(&[first.as_slice(), &[comment(3, &second)]].concat()),
+        "a new hold notice is a new release"
+    );
+    // A comment that cannot be read whole proves nothing.
+    assert_eq!(release_thread(&[json!({"id": 3})]), None);
+}

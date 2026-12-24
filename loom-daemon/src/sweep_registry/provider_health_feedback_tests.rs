@@ -579,7 +579,7 @@ fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
     registry.apply_provider_health_feedback(&step_id, Some(1));
     assert_eq!(
         take(&step_id),
-        Some(ProviderRefusal::Exhausted),
+        Some((ProviderRefusal::Exhausted, None)),
         "the step's end is told the seat was exhausted"
     );
     assert_eq!(take(&step_id), None, "taken once");
@@ -640,6 +640,7 @@ fn step_sweep_on_rate_seat(dir: &Path, item: u32, harness_output: &str) -> (Swee
 
 fn take_refusal(sweep_id: &str) -> Option<ProviderRefusal> {
     crate::sweep_registry::step_spawn::capture::take_step_provider_refusal(sweep_id)
+        .map(|(refusal, _)| refusal)
 }
 
 /// One completed model step, the shape of each of #16562's eight: the

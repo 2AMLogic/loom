@@ -137,6 +137,10 @@ fn every_retired_label_has_its_mapping_entry() {
         // #11860: Champion's revise verdict sets loom:triage (and drops
         // loom:curated, the entry's `also_remove`).
         ("loom:needs-revision", Some("loom:triage"), true, "#11860"),
+        // #12094: Curator's queue for an undocumented block. Nothing has
+        // applied it since #11301 removed the daemon tick, and its last open
+        // carrier closed.
+        ("loom:blocked-unnamed", None, true, "#12094"),
     ];
     let got: Vec<(&str, Option<&str>, bool, &str)> = reg()
         .retired

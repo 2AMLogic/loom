@@ -70,7 +70,7 @@ pub(super) fn apply_role_observability(
 }
 
 // #10640: why a launched tick failed, for its `loom.role_attempt` span.
-mod failure_class;
+pub(super) mod failure_class;
 
 /// The failure a launched role child that exited with `code` reports, read
 /// by the real classifier against its tick region (#10640) — so the
@@ -517,7 +517,7 @@ pub(super) fn run_role_with_timeout(
         }
     };
 
-    let build_session_evidence = || {
+    let build_session_evidence = |exit_code: Option<i32>| {
         let log_region = read_tick_session_region(&log_path, log_start, &tick_anchor);
         let (claude_session_id, claude_resumed) = match session.as_ref() {
             Some(s) => match s.resume.as_ref() {
@@ -551,6 +551,7 @@ pub(super) fn run_role_with_timeout(
             codex_account,
             codex_home,
             codex_handle_file,
+            exit_code,
         }
     };
 
@@ -563,7 +564,7 @@ pub(super) fn run_role_with_timeout(
                 // classifier instead of re-reading the entire append-only log
                 // from byte 0 per check.
                 let tick_log = output.read(&log_path);
-                let evidence = build_session_evidence();
+                let evidence = build_session_evidence(status.code());
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
                     "success",
@@ -626,7 +627,7 @@ pub(super) fn run_role_with_timeout(
                 // (naming the real cause and the role's own log path) over an
                 // arbitrary tail-window fragment of stderr, when one is
                 // present — see `describe_role_failure`.
-                let evidence = build_session_evidence();
+                let evidence = build_session_evidence(status.code());
                 let evidence_ref = evidence.as_ref();
                 crate::observability::lifecycle::role_child_exited_with_evidence(
                     if status.code().is_some() {
@@ -704,7 +705,7 @@ pub(super) fn run_role_with_timeout(
                         &log_path,
                         load_per_core,
                         |observed_exit| {
-                            let evidence = build_session_evidence();
+                            let evidence = build_session_evidence(None);
                             if observed_exit {
                                 crate::observability::lifecycle::role_child_exited_with_evidence(
                                     "timeout",

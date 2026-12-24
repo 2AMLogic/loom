@@ -222,7 +222,8 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 /// can leave the observed rollup green, so that wait stays time-only. A
 /// generic exit 7 may be an unavailable merge queue and also stays timed. Every
 /// other gate is a read that failed (`facts_unread`), a placement or guard
-/// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
+/// miss (`broker_unavailable`, `host_checkout_required`, `pin_missing`,
+/// `guard_refused`), a wait that
 /// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
 /// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
 /// failure does not establish an unchanged PR, so none of them sends inputs.
@@ -497,6 +498,25 @@ pub(crate) fn hold_comments(
         Some(stamp) => format!("{thread}/{stamp}"),
         None => thread,
     })
+}
+
+/// Which release of a hold an ordinary merge evaluates (#17697). Removing
+/// `loom:blocked` leaves nothing the tick can read, so two releases at one
+/// head are told apart by the trusted thread around them: Champion's hold
+/// notices, and the trusted comments that are not Champion's own output
+/// (bookkeeping left out, as everywhere). A hold notice is kept because the
+/// run a release bought may post one before it holds the PR again; the
+/// acknowledgement it posts for the release is not, because the run that
+/// posts it must not buy a second run for the same release. `None` (unread)
+/// when a comment carries no id or body. Pure.
+pub(crate) fn release_thread(comments: &[serde_json::Value]) -> Option<u64> {
+    let thread = trusted_from_comments(comments.iter().filter(|c| {
+        !c["body"].as_str().is_some_and(|body| {
+            crate::champion_hold::is_champion_output(body)
+                && !crate::champion_hold::is_hold_notice(body)
+        })
+    }))?;
+    revision(&thread)
 }
 
 /// A Doctor writes a proof comment after it claims. Hash the observed

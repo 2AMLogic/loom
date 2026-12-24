@@ -481,6 +481,12 @@ pub struct RosterPass {
     /// Origin repair authority from this live roster read only. Never restored from disk.
     #[serde(skip)]
     expected_origins: std::collections::HashMap<PathBuf, String>,
+    /// The workspaces this live roster read manages here (its desired set,
+    /// normalized as the plan compares them): the burst overlay's membership
+    /// proof (#17558). `None` when the roster was not read or failed. Never
+    /// restored from disk.
+    #[serde(skip)]
+    managed: Option<Vec<PathBuf>>,
     /// One line per planned change, in apply order.
     pub drift: Vec<String>,
     /// Changes this pass actually applied.
@@ -1127,6 +1133,7 @@ fn run_pass(inputs: &PassInputs, pass: &str, mode: Mode, now: DateTime<Utc>) -> 
         now,
         crate::workspace_registry::default_registry_path,
     );
+    publish_membership(&inputs.workspace, &roster);
     // #10711: the floor, from the snapshot the halves above just refreshed,
     // into the process-wide value — never the config tiers, whose
     // `autonomous.autoUpdate` changes need a restart.
@@ -1165,6 +1172,21 @@ fn last_recorded_state() -> Option<crate::fleet_store::state::RunState> {
     cached_status()
         .or_else(probe_status)
         .and_then(|s| s.state.desired)
+}
+
+/// Hand the burst overlay (#17558) this pass's roster membership. A pass that
+/// read the roster replaces it; one that failed forgets it (no overlay beyond
+/// the dispatch root until a roster is read again); one skipped because the
+/// forge was unreachable keeps the last confirmed set, since nothing said
+/// membership changed.
+fn publish_membership(workspace: &Path, roster: &RosterPass) {
+    match (&roster.managed, roster.skipped.is_some()) {
+        (Some(roots), _) => {
+            crate::fleet_burst::overlay::record_roster(workspace, Some(roots.clone()));
+        }
+        (None, true) => {}
+        (None, false) => crate::fleet_burst::overlay::record_roster(workspace, None),
+    }
 }
 
 /// The roster half of [`run_pass`], and the per-repo fleet tier (#11738) from
@@ -1243,6 +1265,11 @@ fn roster_half(
             Some((normalize(&parsed.root.join(&r.dir)), url))
         })
         .collect();
+    let managed = parsed
+        .desired()
+        .iter()
+        .map(|want| normalize(&want.path))
+        .collect();
     let plan = roster::plan(&parsed, &registered, &normalize, &is_cloned);
     let clones = if clone {
         let memory = roster_clone::memory::global();
@@ -1254,6 +1281,7 @@ fn roster_half(
     let mut roster =
         roster_clone::summarize(&plan, write, &clones, &mut |c| apply_change(&registry_path, c));
     roster.expected_origins = expected_origins;
+    roster.managed = Some(managed);
     // After the roster, so a repo cloned this pass gets its tier this pass.
     let repos = repo_config::pass(&loaded.snapshot, &home, &is_cloned, config_mode, now);
     (roster, repos)

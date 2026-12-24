@@ -332,6 +332,7 @@ fn end_step(
         failure: None,
         stage: role.as_str().to_owned(),
         log_path,
+        usage: None,
     });
 }
 

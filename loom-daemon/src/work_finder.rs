@@ -10,21 +10,15 @@
 //!
 //! # Shape (mirrors [`crate::epic_supervisor`])
 //!
-//! Per tick, the finder:
-//!
-//! 1. Queries the forge for ready work — `gh issue list --label loom:issue
-//!    --state open --json number,labels` via [`GhWorkSource`], the direct
-//!    analogue of [`crate::epic_supervisor::forge::GhEpicSource`].
-//! 2. Filters out issues that are **already in flight** (present in the
-//!    [`SweepRegistry`](crate::sweep_registry::SweepRegistry) as a `Running`
-//!    sweep) or that defensively carry any [`SKIP_LABELS`] entry
-//!    (`loom:building` / `loom:blocked` / `loom:operator`).
-//! 3. For each remaining issue, dispatches through the existing
-//!    [`SweepRegistry::dispatch`](crate::sweep_registry::SweepRegistry::dispatch)
-//!    path — up to the operator's cap, `autonomous.workFinder.maxConcurrent`
-//!    (#12406: the cap is that setting and nothing else).
-//!    `dispatch()` already flips `loom:issue → loom:building`, acquires the
-//!    per-issue `mkdir`-atomic claim lock, and spawns the rotated-token child.
+//! Per tick, the loop runs one **step tick**
+//! ([`crate::step_dispatch::driver::StepDriver::tick`], #11909): the only
+//! item dispatch path since #17567. The step engine lists each repo's open
+//! issues and pull requests, classifies every item into the one step its
+//! state calls for ([`step_item`]), draws the steps to run under the
+//! operator's cap, and spawns each through the registry's step spawn, which
+//! flips the claim label, takes the per-item claim lock and starts the
+//! rotated-token child. The old `loom:issue`-only scheduling loop that lived
+//! here (`tick`, `tick_multi` and their pre-filters) was removed in #17747.
 //!
 //! # The cap is the operator's setting (#12406)
 //!
@@ -51,37 +45,29 @@
 //!
 //! # Idempotency & fail-safe
 //!
-//! The finder never reimplements the claim/label/dedup machinery — it reuses
-//! the three layers `dispatch()` already provides:
+//! The loop never reimplements the claim/label/dedup machinery: the step
+//! spawn reuses the registry's idempotency key, its per-item `mkdir`-atomic
+//! claim lock and its in-flight dedup (an item with a live claim is never
+//! drawn twice, even if the forge listing still shows it ready).
 //!
-//! - **Idempotency key** — each dispatch uses `workfinder-<issue>` so a running
-//!   sweep with the same key short-circuits to a no-op (`was_new = false`).
-//! - **Claim lock** — `dispatch()` acquires `.loom/locks/issue-<N>` atomically;
-//!   a collision (e.g. a concurrent epic-supervisor sweep for the same child)
-//!   fails loudly and is logged, never double-dispatched.
-//! - **Registry dedup** — the authoritative "already in-flight" check is the
-//!   registry itself: an issue with a live `Running` entry is skipped
-//!   even if the forge still shows `loom:issue` (label-flip lag).
-//!
-//! A forge-query error aborts *that* tick only; the caller logs it and the next
-//! tick proceeds normally. A single dispatch error is logged and counted, never
-//! fatal — one wedged issue must not starve the rest, and nothing propagates a
-//! panic out of the detached loop task.
+//! A forge-query error fails *that* repo's listing only; the step tick
+//! counts it and the next tick proceeds normally. One wedged repo never
+//! starves the others, and nothing propagates a panic out of the detached
+//! loop task.
 //!
 //! # Why a plain `tokio::spawn` (not a dedicated OS thread)
 //!
 //! Unlike [`crate::epic_supervisor`], whose concrete dispatcher is
 //! spawn-and-wait (`Command::status()` blocks for the whole Architect/Champion
-//! process lifetime, holding the #3707 mutex), every call into
-//! [`SweepRegistry::dispatch`](crate::sweep_registry::SweepRegistry::dispatch)
-//! returns quickly: it spawns the child via `Command::spawn` and returns the
-//! handle immediately for the reaper to reap later. The finder holds no mutex
+//! process lifetime, holding the #3707 mutex), the registry's spawn paths
+//! return quickly: the child is spawned via `Command::spawn` and its handle
+//! is left for the reaper to reap later. The finder holds no mutex
 //! across a long call, so a plain `tokio::spawn` interval task on the shared
 //! daemon runtime is sufficient and correct — matching the reaper task
 //! ([`crate::sweep_registry::spawn_reaper_task`]) rather than the epic
 //! supervisor's OS-thread machinery.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,11 +77,6 @@ use anyhow::Result;
 use crate::capacity::{self, CapacityAdvisory};
 use crate::event_bus::EventBus;
 use crate::main_health_gate::WorkspaceHealthStates;
-#[cfg(test)]
-use crate::sweep_registry::{
-    DispatchBackoffError, LeaseOrderDispatchError, LiveClaimDispatchError, OpenPrDispatchError,
-    ParkedIssueDispatchError, WorkspaceCommandsMissingDispatchError,
-};
 use crate::tokens::token_pool_size_at_dir;
 use crate::types::Event;
 use crate::workspace_pool::WorkspacePool;
@@ -150,7 +131,7 @@ pub mod open_pr_prefilter;
 pub mod operator_priority;
 mod ordering;
 pub mod ready_queue;
-mod recheck_interval;
+pub mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
@@ -159,15 +140,14 @@ mod supervisor;
 mod tick_report;
 mod tick_summary;
 mod tick_watchdog;
-mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
-use crate::types::QueueDisposition as Qd;
 pub use labels::*;
 pub use main_red_fix::RedMainLane;
 pub use ordering::{candidate_cmp, PriorityCandidate};
-use tick_report::record_dispatch_outcome;
-pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickReport};
+pub use tick_report::{
+    error_kind::DispatchErrorKind, Admission, CapacityWait, RepoDepth, TickReport,
+};
 #[cfg(test)]
 use tick_summary::reset_last_tick_summary;
 pub use tick_summary::{
@@ -182,9 +162,10 @@ pub use tick_summary::{
 /// One ready-work candidate fetched from the forge: its issue number and the
 /// labels it currently carries (for defensive [`SKIP_LABELS`] filtering).
 ///
-/// Keeping this a plain data struct (no forge I/O) makes [`tick`] a pure
-/// function of already-fetched data, mirroring the [`crate::epic_supervisor`]
-/// design. A [`WorkSource`] materializes these from the forge.
+/// Keeping this a plain data struct (no forge I/O) makes the red-main-fix
+/// lane ([`main_red_fix::evaluate`]) a pure function of already-fetched data,
+/// mirroring the [`crate::epic_supervisor`] design. The step engine's gather
+/// materializes these from the forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
     /// The issue number.
@@ -199,29 +180,14 @@ pub struct WorkItem {
     pub created_at: Option<String>,
     /// The issue's markdown body, when the listing supplied it (#4827).
     ///
-    /// The ETag-cached REST listing already returns it at zero extra cost, and
-    /// the self-declared re-check interval marker is read out of it (see
-    /// [`Self::recheck_interval`]). `None` (a synthetic item, or a listing
-    /// without bodies) simply carries no marker.
+    /// The ETag-cached REST listing already returns it at zero extra cost;
+    /// the red-main-fix lane reads its marker out of it. `None` (a synthetic
+    /// item, or a listing without bodies) carries none.
     pub body: Option<String>,
-    /// The issue's RFC-3339 `updatedAt` timestamp, when the listing supplied
-    /// it (Issue #6685) — the ETag-cached REST listing already returns it at
-    /// zero extra cost (see [`crate::forge_listing::RestIssue::updated_at`]).
-    ///
-    /// Used as the "last checked" proxy for [`Self::is_within_recheck_interval`]:
-    /// every dispatch (the `loom:issue → loom:building` label flip) and every
-    /// sweep pass that appends so much as a comment advances an issue's own
-    /// `updatedAt`, so it is a reasonable stand-in for "when was this last
-    /// looked at" without the work-finder maintaining its own per-issue
-    /// last-dispatch clock. `None` (a synthetic item, or a listing without
-    /// timestamps) simply disables the recheck-interval check for that item.
-    pub updated_at: Option<String>,
     /// Who filed the issue, when the listing supplied it (#10118). Only a
     /// trusted author's red-main-fix marker admits an unpromoted row (#9548);
     /// `None` (a synthetic item) is never trusted. See [`main_red_fix`].
     pub author: Option<crate::comment_trust::Author>,
-    /// Open native sub-issues (#11483); see [`tracking_parent`].
-    pub open_sub_issues: Option<u32>,
 }
 
 impl WorkItem {
@@ -240,9 +206,7 @@ impl WorkItem {
             labels,
             created_at,
             body: None,
-            updated_at: None,
             author: None,
-            open_sub_issues: None,
         }
     }
 
@@ -250,13 +214,6 @@ impl WorkItem {
     #[must_use]
     pub fn with_body(mut self, body: Option<String>) -> Self {
         self.body = body;
-        self
-    }
-
-    /// Builder-style setter for the issue's `updatedAt` timestamp (#6685).
-    #[must_use]
-    pub fn with_updated_at(mut self, updated_at: Option<String>) -> Self {
-        self.updated_at = updated_at;
         self
     }
 
@@ -376,9 +333,9 @@ impl WorkItem {
 
 /// Fetches the ready-to-build `loom:issue` items the finder iterates each tick.
 ///
-/// Abstracting the forge read behind a trait keeps [`tick`] testable with a
-/// fake source and lets the concrete `gh` query evolve independently — exactly
-/// as [`crate::epic_supervisor::EpicSource`] does.
+/// Abstracting the forge read behind a trait lets the concrete `gh` query
+/// evolve independently — exactly as
+/// [`crate::epic_supervisor::EpicSource`] does.
 pub trait WorkSource {
     /// Return one [`WorkItem`] per open `loom:issue`.
     ///
@@ -396,315 +353,20 @@ pub trait WorkSource {
     fn listing_complete(&self) -> bool {
         true
     }
-
-    /// Every open `loom:very-important` issue of this repo, in any state
-    /// (`loom:issue`, `loom:building`, in curation, ...), for the flood cap
-    /// ([`vi_cap`], #11509), so an issue being built keeps the workspace's
-    /// very-important slot. `None` when unknown (a failed read, or a source
-    /// without the listing): the cap then counts the ready listing alone.
-    /// Called only on a tick whose ready listing holds a very-important issue.
-    fn list_open_very_important(&mut self) -> Option<Vec<WorkItem>> {
-        None
-    }
 }
 
-/// Performs the actual sweep dispatches the finder schedules and reports which
-/// issues are already in flight.
+/// The red-main-fix lane's view of one workspace's registry
+/// ([`main_red_fix::evaluate`]).
 ///
-/// The finder owns *when* and *whether* (scheduling + the concurrency cap); the
-/// dispatcher owns *how* (the registry `dispatch()` call and the in-flight
-/// query). Splitting it out keeps [`tick`] unit-testable without a real
-/// registry or `gh` credentials.
+/// Item dispatch itself is the step engine's ([`crate::step_dispatch`],
+/// #11909): since #17567 nothing schedules a sweep through this trait. What
+/// remains is what the lane asks of the workspace — its in-flight sweeps (a
+/// fix already running is not waiting), whether CI reads `main` red when the
+/// main-health gate is off, and the lane's two operator-facing actions.
 pub trait WorkDispatcher {
     /// The set of issue numbers that currently have a live (`Running`)
     /// sweep — the authoritative "already in-flight" view.
     fn in_flight(&self) -> HashSet<u32>;
-
-    /// The set of issue numbers currently **quarantined** for repeated
-    /// insta-crashing (Issue #3939). The finder skips these entirely — they are
-    /// filtered out of the candidate list *before* the concurrency budget is
-    /// filled, so a workspace whose only candidates are quarantined never
-    /// reserves a shared dispatch slot (no cross-repo starvation).
-    ///
-    /// Defaults to empty so a dispatcher that does not model quarantine (e.g. a
-    /// test fake) opts out with zero boilerplate.
-    fn quarantined(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The set of issue numbers currently inside a **per-issue dispatch backoff
-    /// window** after a failed dispatch (Issue #4485). Skipped exactly like
-    /// [`quarantined`](Self::quarantined) — filtered out *before* the
-    /// concurrency budget is filled, so a backed-off candidate never reserves a
-    /// shared dispatch slot.
-    ///
-    /// Complements (does not replace) the registry-side step-2.8 guard: this
-    /// keeps a backed-off issue from consuming a slot and from logging a refusal
-    /// every tick, while the guard is the authoritative brake that also covers
-    /// the watchdog / IPC / epic-supervisor dispatch paths.
-    ///
-    /// Defaults to empty so a dispatcher that does not model the backoff (e.g. a
-    /// test fake) opts out with zero boilerplate.
-    fn backed_off(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The absolute expiry of each entry in [`backed_off`](Self::backed_off)
-    /// (Issue #9311), when known — same membership, keyed the same way, a
-    /// sibling snapshot rather than a replacement so `backed_off`'s existing
-    /// callers and fakes are unaffected. Populates `dispatch_plan`'s
-    /// `held_until` field; the work finder's own skip decision still reads
-    /// `backed_off` alone.
-    ///
-    /// Defaults to empty so a dispatcher that does not model the backoff
-    /// (e.g. a test fake) opts out with zero boilerplate.
-    fn dispatch_backoff_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        HashMap::new()
-    }
-
-    /// The subset of [`backed_off`](Self::backed_off) whose window was armed
-    /// specifically by the open-PR guard (#4123) refusing dispatch, rather
-    /// than a real dispatch failure (Issue #7606). Checked immediately after
-    /// `backed_off` so a candidate matching both is attributed once, to this
-    /// more specific reason (`pr-open-backoff` rather than `backoff-skip`) —
-    /// this is the pre-`dispatch()` visibility for the ladder
-    /// [`crate::sweep_registry::SweepRegistry::record_open_pr_guard_backoff`]
-    /// arms: a guarded issue's steady-state re-dispatch attempts drop to the
-    /// ladder's cadence, and this counter makes that deferral visible instead
-    /// of folding it into the generic backoff tally.
-    ///
-    /// Defaults to empty so a dispatcher that does not model this cause (e.g.
-    /// a test fake) opts out with zero boilerplate — every backed-off
-    /// candidate then falls through to the pre-#7606 `skipped_backoff`
-    /// counter unchanged.
-    fn pr_open_backed_off(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The set of issue numbers currently inside a **no-op re-dispatch
-    /// cooldown window** (Issue #6670): a sweep self-reported "no actionable
-    /// delta this pass" (checkpoint written, claim released cleanly, zero
-    /// forge/issue mutation) and the cooldown it armed has not yet elapsed.
-    /// Skipped exactly like [`quarantined`](Self::quarantined) /
-    /// [`backed_off`](Self::backed_off) — filtered out *before* the
-    /// concurrency budget is filled, so a cooling-down candidate never
-    /// reserves a shared dispatch slot.
-    ///
-    /// Distinct from and independent of both `quarantined` and `backed_off`:
-    /// this is armed only by an explicit self-report
-    /// (`RecordNoopRelease`/`loom-daemon noop-cooldown record`), never
-    /// inferred from a crash or a failed-dispatch classification, so an issue
-    /// can be quarantined, backed off, and no-op-cooling-down all at once
-    /// without any of the three interfering with the others.
-    ///
-    /// Defaults to empty so a dispatcher that does not model the cooldown
-    /// (e.g. a test fake) opts out with zero boilerplate.
-    fn noop_cooldown(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The absolute expiry of each entry in [`noop_cooldown`](Self::noop_cooldown)
-    /// (Issue #9311), when known — a sibling snapshot, mirroring
-    /// [`dispatch_backoff_expiry`](Self::dispatch_backoff_expiry). Defaults to
-    /// empty so a dispatcher that does not model the cooldown (e.g. a test
-    /// fake) opts out with zero boilerplate.
-    fn noop_cooldown_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        HashMap::new()
-    }
-
-    /// The set of issue numbers currently inside a **hard-exclusion decline
-    /// cooldown window** (Issue #7528): a sweep for this issue exited cleanly
-    /// without a checkpoint while the issue carried a
-    /// [`crate::hard_exclusion::HARD_EXCLUSION_LABELS`] entry — i.e. it
-    /// declined on a label rule, not on the work — and the cooldown the reaper
-    /// armed has not yet elapsed. Skipped exactly like
-    /// [`quarantined`](Self::quarantined) / [`backed_off`](Self::backed_off) /
-    /// [`noop_cooldown`](Self::noop_cooldown) — filtered out *before* the
-    /// concurrency budget is filled.
-    ///
-    /// This is the **backstop** half of #7528, not the primary filter: the
-    /// candidate filter drops a hard-excluded issue outright (see
-    /// [`crate::hard_exclusion::declining_label`]), so this set only ever
-    /// matters for issues that reached dispatch by some other route — a label
-    /// added after dispatch, an explicit `dispatch_sweep`/CLI dispatch, a
-    /// watchdog or reaper-driven resume.
-    ///
-    /// Defaults to empty so a dispatcher that does not model the cooldown
-    /// (e.g. a test fake) opts out with zero boilerplate.
-    fn declined(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The absolute expiry of each entry in [`declined`](Self::declined)
-    /// (Issue #9311), when known — a sibling snapshot, mirroring
-    /// [`dispatch_backoff_expiry`](Self::dispatch_backoff_expiry). Defaults to
-    /// empty so a dispatcher that does not model the cooldown (e.g. a test
-    /// fake) opts out with zero boilerplate.
-    fn declined_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        HashMap::new()
-    }
-
-    /// The set of issue numbers currently inside a **PR-less retry window**
-    /// (Issue #7972): a previous dispatch claimed the issue, released it, and
-    /// left no pull request behind, and the window the reaper armed has not yet
-    /// elapsed. Skipped exactly like [`quarantined`](Self::quarantined) /
-    /// [`backed_off`](Self::backed_off) / [`noop_cooldown`](Self::noop_cooldown)
-    /// — filtered out *before* the concurrency budget is filled.
-    ///
-    /// A fourth, distinct bound, keyed on the one signal the observed #7893
-    /// loop could not fake: **did the dispatch produce a PR?** That loop
-    /// advanced its checkpoint on every attempt, which reset the quarantine
-    /// tally and cleared the dispatch backoff, so it re-claimed the same issue
-    /// fourteen times in four hours — several times inside the same minute —
-    /// without ever tripping `quarantined`, `backed_off` or `noop_cooldown`.
-    ///
-    /// Defaults to empty so a dispatcher that does not model the bound (e.g. a
-    /// test fake) opts out with zero boilerplate.
-    fn prless_retry(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    /// The absolute expiry of each entry in [`prless_retry`](Self::prless_retry)
-    /// (Issue #9311), when known — a sibling snapshot, mirroring
-    /// [`dispatch_backoff_expiry`](Self::dispatch_backoff_expiry). Defaults to
-    /// empty so a dispatcher that does not model the bound (e.g. a test fake)
-    /// opts out with zero boilerplate.
-    fn prless_retry_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        HashMap::new()
-    }
-
-    /// Whether this dispatcher's workspace is missing
-    /// `.claude/commands/loom/sweep.md` — the **structural, workspace-level**
-    /// refusal the registry's step-2.4 guard (#4027) enforces via the typed
-    /// [`WorkspaceCommandsMissingDispatchError`](crate::sweep_registry::WorkspaceCommandsMissingDispatchError). Unlike
-    /// [`quarantined`](Self::quarantined) / [`backed_off`](Self::backed_off),
-    /// this is not a per-issue set: EVERY candidate in this workspace would
-    /// be refused identically, so callers check it once per workspace per
-    /// tick and skip the entire candidate batch — instead of calling
-    /// `dispatch()` once per ready issue only to rediscover the same
-    /// refusal and log it every time (Issue #6440's 865-refusals-in-an-hour
-    /// incident).
-    ///
-    /// Defaults to `false` so a dispatcher that does not model this (e.g. a
-    /// test fake) opts out with zero boilerplate.
-    fn workspace_commands_missing(&self) -> bool {
-        false
-    }
-
-    /// Cumulative count of cross-host dispatch collisions this dispatcher's
-    /// registry has observed (Issue #4085, Phase 0 of #4028) — dispatches whose
-    /// pre-flip label read showed a peer host claimed the issue first. Read once
-    /// per tick and surfaced on the per-tick summary line so an operator can
-    /// watch the baseline collision rate. Defaults to `0` so a dispatcher that
-    /// does not model collision detection (e.g. a test fake, or a registry with
-    /// detection disabled) opts out with zero boilerplate.
-    fn collisions(&self) -> u64 {
-        0
-    }
-
-    /// Additional label names — beyond the hardcoded [`PARK_LABELS`] —
-    /// this dispatcher's workspace wants treated as a skip/park signal
-    /// (Issue #6685), resolved once per workspace via
-    /// [`resolve_extra_skip_labels_with_config`] (env > config
-    /// `autonomous.workFinder.extraSkipLabels` > default `[]`, mirroring
-    /// every other `autonomous.workFinder.*` knob's precedence). Read fresh
-    /// each tick, alongside [`quarantined`](Self::quarantined) /
-    /// [`backed_off`](Self::backed_off) / [`noop_cooldown`](Self::noop_cooldown),
-    /// and checked via [`WorkItem::is_skipped_with_extra`] at the same point
-    /// [`WorkItem::is_skipped`] is checked today.
-    ///
-    /// Defaults to empty so a dispatcher that does not model this (e.g. a
-    /// test fake) opts out with zero boilerplate and **zero behavior
-    /// change** — an empty list makes `is_skipped_with_extra` byte-for-byte
-    /// `is_skipped`.
-    fn extra_skip_labels(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// The capabilities **this worker/host declares it holds** (#6893), used to
-    /// decide whether a mechanical operator hold's declared
-    /// `<!-- loom:capability=<name> -->` requirements are met — see
-    /// [`WorkItem::is_skipped_with_capabilities`]. Read fresh each tick,
-    /// alongside [`extra_skip_labels`](Self::extra_skip_labels).
-    ///
-    /// Defaults to **empty**, which is both the zero-boilerplate opt-out for a
-    /// test fake and the real default on every host: the production
-    /// implementation resolves it from the `LOOM_WORKER_CAPABILITIES`
-    /// environment variable (never from repo config — see
-    /// [`crate::capability`]'s "declared by the host, never by the repo"), and
-    /// nothing sets that variable by default. An empty set makes
-    /// `is_skipped_with_capabilities` byte-for-byte `is_skipped_with_extra`,
-    /// i.e. **zero behavior change**.
-    fn declared_capabilities(&self) -> BTreeSet<String> {
-        BTreeSet::new()
-    }
-
-    /// This host's identity (#7456), used to decide whether a candidate's
-    /// host-affinity constraint (`loom:host:<id>` label / `<!--
-    /// loom:requires-host=<id> -->` marker — see [`crate::host_affinity`])
-    /// matches this worker. Read once per tick, alongside
-    /// [`declared_capabilities`](Self::declared_capabilities).
-    ///
-    /// Defaults to [`crate::sweep_registry::host_identity`] — the same
-    /// `fleet.hostId` / `$LOOM_HOST_ID` / persisted-id resolution every
-    /// other host-identity consumer in the daemon (peer-claim
-    /// self-recognition, observability) already uses, so this feature can
-    /// never disagree with them about what "this host" means. A test fake
-    /// overrides this to a fixed string rather than mutating process-global
-    /// env vars.
-    fn current_host_id(&self) -> String {
-        crate::sweep_registry::host_identity()
-    }
-
-    /// Dispatch a build sweep for `issue`. Returns `true` when a **new** sweep
-    /// was started, `false` when the dispatch was an idempotency no-op (a sweep
-    /// with the same key was already running).
-    ///
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the dispatch fails (e.g. a claim-lock collision).
-    /// The caller logs and counts it; it is never fatal.
-    fn dispatch(&mut self, issue: u32) -> Result<bool>;
-
-    /// The batched open-PR pre-filter (#8865, [`open_pr_prefilter`]): the
-    /// issues in `candidates` with a VERIFIED open linked PR, each mapped to
-    /// that PR. Asked at most once per workspace per tick; the multi-workspace
-    /// tick skips those candidates without calling
-    /// [`dispatch`](Self::dispatch). It can only remove candidates:
-    /// anything not verified (unreadable listing included) must be left out,
-    /// and still meets `dispatch()`'s own open-PR guard. Defaults to empty.
-    fn open_pr_blocked(&self, _candidates: &[u32]) -> HashMap<u32, u32> {
-        HashMap::new()
-    }
-
-    /// What the pre-filter asks (#12025): [`open_pr_blocked`](Self::open_pr_blocked)
-    /// plus whether a listing was read at all. An
-    /// [`OpenPrAnswer::Unreadable`](open_pr_prefilter::OpenPrAnswer::Unreadable)
-    /// workspace's unverified candidates are not dispatched this tick (fail
-    /// closed). Defaults to `NotAsked(open_pr_blocked(..))`: the pre-#12025 path.
-    fn open_pr_answer(&self, candidates: &[u32]) -> open_pr_prefilter::OpenPrAnswer {
-        open_pr_prefilter::OpenPrAnswer::NotAsked(self.open_pr_blocked(candidates))
-    }
-
-    /// The landed pre-filter (#11853, [`landed_prefilter`]): the issues in
-    /// `candidates` that are still open although a PR closing them merged,
-    /// each mapped to that PR. `open_pr` are the workspace's candidates the
-    /// open-PR pre-filter blocked this tick. Asked at most once per workspace
-    /// per tick, after [`open_pr_blocked`](Self::open_pr_blocked); like it,
-    /// it can only remove candidates. Defaults to empty.
-    fn landed_closing_prs(&self, _candidates: &[u32], _open_pr: &[u32]) -> HashMap<u32, u32> {
-        HashMap::new()
-    }
-
-    /// The landed-cooldown lift (#11901, [`landed_prefilter::lift_in`]): of
-    /// `held`, this workspace's listed candidates inside a dispatch-backoff
-    /// window, the ones whose landed cooldown was just lifted because the
-    /// issue was reopened after its landing or Curator kept it. The tick then
-    /// treats them as not backed off. Defaults to empty.
-    fn lift_landed_cooldowns(&self, _held: &[u32]) -> HashSet<u32> {
-        HashSet::new()
-    }
 
     /// Whether this workspace's `main` is red by its latest CI conclusion —
     /// the red-main-fix lane's fallback when the main-health gate is disabled
@@ -723,848 +385,6 @@ pub trait WorkDispatcher {
     /// File, reuse or close this repo's auto-filed red-main fix issue
     /// (#11766, [`main_red_autofile`]). Defaults to a no-op.
     fn autofile_red_main(&mut self, _lane: RedMainLane) {}
-
-    /// Count of in-flight sweeps that occupy the work-finder's concurrency
-    /// budget (Issue #4003).
-    ///
-    /// Defaults to `in_flight().len()` — the pre-#4003 behavior — for
-    /// dispatchers that don't model a startup-proof discount (e.g. test
-    /// fakes). [`RegistryDispatcher`] overrides this to exclude a sweep that
-    /// has been dispatched longer than its registry's startup-proof grace
-    /// window with zero observed startup signal (no worktree, no checkpoint,
-    /// no log output past the spawn header), so a wedged child frees its slot
-    /// for a healthy queued sweep well before the (unchanged, 300s) startup
-    /// watchdog would act. `in_flight()` itself — the dedup set used to skip
-    /// an issue that already has a live sweep — is deliberately UNCHANGED by
-    /// this: dedup safety comes from the registry's claim lock and the forge
-    /// `loom:building` label, not from occupancy accounting, so discounting a
-    /// wedged sweep here only ever lets a *different* queued issue take its
-    /// slot.
-    fn occupancy(&self) -> usize {
-        self.in_flight().len()
-    }
-}
-
-// ============================================================================
-// Tick
-// ============================================================================
-
-/// Log — once per skipped candidate — *why* a mechanical operator hold
-/// stayed parked, naming the capability gap (#6893 AC1/AC3).
-///
-/// This is the daemon-side half of "turn a silent stall into a capability
-/// request": the item is still parked (it must be — nothing about it changed),
-/// but the reason is now stated instead of being invisible inside a
-/// `labeled-skip` tally. The forge-comment half of AC1 lives on the sweep side
-/// (`sweep.md`'s capability-lane section), which is
-/// the surface that actually resolves these items: the daemon's own candidate
-/// listing is `loom:issue`-filtered and re-evaluates the same rows every tick,
-/// so commenting from here would either spam the issue or need a whole
-/// dedup-state mechanism to avoid it.
-///
-/// Costs nothing on the overwhelmingly common path: [`MechanicalRouting::NotApplicable`]
-/// for every item that is not a capability-only `loom:blocked` park, and
-/// the routing is short-circuited entirely when this host declared no
-/// capabilities.
-///
-/// [`MechanicalRouting::NotApplicable`]: crate::capability::MechanicalRouting::NotApplicable
-fn log_capability_gap(item: &WorkItem, held_capabilities: &BTreeSet<String>) {
-    use crate::capability::MechanicalRouting;
-    if held_capabilities.is_empty() {
-        return;
-    }
-    match item.mechanical_routing(held_capabilities) {
-        MechanicalRouting::MissingCapabilities { missing } => {
-            log::info!(
-                "work_finder: issue #{} is a capability-only park but this worker does not hold \
-             the capability it declares: {} (held: {}). It stays parked — file/comment a \
-             capability request naming the gap rather than waiting (#6893)",
-                item.number,
-                missing.join(", "),
-                held_capabilities
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-        MechanicalRouting::NoDeclaration { unknown } if !unknown.is_empty() => log::info!(
-            "work_finder: issue #{} declares capability value(s) outside the closed vocabulary \
-             and fails closed (stays parked): {}. Fix the marker or extend the vocabulary in \
-             defaults/docs/label-state-machine.md (#6892)",
-            item.number,
-            unknown.join(", ")
-        ),
-        // A bare mechanical item with no marker at all parks exactly as it did
-        // before this lane existed — that is not news, so it is not logged.
-        MechanicalRouting::NoDeclaration { .. }
-        | MechanicalRouting::NotApplicable
-        | MechanicalRouting::ProposeDispatch => {}
-    }
-}
-
-/// Run one work-finder tick: fetch ready issues, filter, and dispatch up to the
-/// fixed concurrency cap.
-///
-/// The count of live sweeps at tick start (`dispatcher.in_flight().len()`) is
-/// treated as the current occupancy; the finder dispatches only while
-/// `occupancy < max_concurrent`, incrementing occupancy per new dispatch so a
-/// single tick never overshoots the cap.
-///
-/// # Reactive main-health halt (Phase C, #3812)
-///
-/// When `halted` is `true` the main-health gate has observed a red `main`, so
-/// this tick dispatches **zero** new issues (existing in-flight sweeps are never
-/// touched) and returns early with [`TickReport::halted`] set. `seen` still
-/// reflects the backlog so the loop can log "backlog is N but halted." The
-/// caller resumes normally once a green gate run clears the flag.
-///
-/// # Errors
-///
-/// Propagates a source (`list_ready_issues`) error so the caller can log it and
-/// retry next tick. Individual dispatch errors are logged and counted in
-/// [`TickReport::errors`] rather than aborting the tick.
-pub fn tick(
-    source: &mut impl WorkSource,
-    dispatcher: &mut impl WorkDispatcher,
-    max_concurrent: usize,
-    halted: bool,
-) -> Result<TickReport> {
-    tick_with_lanes(source, dispatcher, max_concurrent, halted, RedMainLane::default())
-}
-
-/// Like [`tick`], plus the in-workspace priority order
-/// ([`ready_queue::sort_lanes`]: level, oldest, number) and the #9244 red-main
-/// lane: a halted repo whose `main` is verified red still admits its
-/// `<!-- loom:main-red-fix -->` issues and nothing else (`lane`).
-///
-/// # Errors
-///
-/// Same as [`tick`].
-pub fn tick_with_lanes(
-    source: &mut impl WorkSource,
-    dispatcher: &mut impl WorkDispatcher,
-    max_concurrent: usize,
-    halted: bool,
-    lane: RedMainLane,
-) -> Result<TickReport> {
-    let mut ready = source.list_ready_issues()?;
-    // #10118: unpromoted red-main fixes stay only while `main` is red.
-    let red = main_red_fix::evaluate(lane, &mut ready, dispatcher);
-    let mut report = TickReport {
-        seen: ready.len(),
-        ..TickReport::default()
-    };
-    report.note_listing(0, source.listing_complete());
-    // #11509: one `loom:very-important` per workspace; the rest rank important.
-    vi_cap::enforce(0, source, &mut ready, &mut report);
-    // #11547: a verified red-main fix leads the order while `main` is red.
-    ready_queue::sort_lanes(&mut ready, red);
-
-    // Reactive backstop: a red `main` halts all new dispatch this tick — except
-    // its verified red-main fixes (#9244), which the loop below lets through.
-    if halted && !lane.admits_fixes_while_halted() {
-        report.halted = true;
-        // Surface the running collision baseline even on a halted tick (#4085) —
-        // no dispatch happens, so the total is just carried forward.
-        report.collisions = dispatcher.collisions();
-        return Ok(report);
-    }
-
-    let in_flight = dispatcher.in_flight();
-    let quarantined = dispatcher.quarantined();
-    let backed_off = dispatcher.backed_off();
-    // The subset of `backed_off` armed by the open-PR guard rather than a
-    // real dispatch failure (Issue #7606) — checked alongside `backed_off`
-    // so the pre-filter below can attribute the skip more specifically.
-    let pr_open_backed_off = dispatcher.pr_open_backed_off();
-    let noop_cooldown = dispatcher.noop_cooldown();
-    // Hard-exclusion decline cooldown (#7528) — resolved once per tick,
-    // mirroring `noop_cooldown` above. Empty on every host until a sweep
-    // actually declines on a label rule.
-    let declined = dispatcher.declined();
-    // PR-less retry windows (#7972) — resolved once per tick, mirroring
-    // `noop_cooldown` / `declined` above. Empty until a dispatch actually
-    // releases an issue without leaving a PR behind.
-    let prless_retry = dispatcher.prless_retry();
-    // Per-workspace additional skip-label list (#6685) — resolved once per
-    // tick, mirroring every other dispatcher-supplied set above.
-    let extra_skip_labels = dispatcher.extra_skip_labels();
-    // Capabilities this host declares it holds (#6893) — resolved once per
-    // tick, like `extra_skip_labels` above. Empty on every host that has not
-    // opted in, which makes the check below byte-for-byte the pre-#6893 one.
-    let held_capabilities = dispatcher.declared_capabilities();
-    // This host's identity (#7456) — resolved once per tick, like
-    // `held_capabilities` above, so an issue's host-affinity constraint can
-    // be checked per candidate without a repeated env/hostname resolution.
-    let current_host_id = dispatcher.current_host_id();
-    let now = chrono::Utc::now();
-    // Workspace-commands guard tripwire (#6440, quarantining #4027 guard
-    // 2.4): read ONCE per tick, not once per candidate — every ready issue in
-    // this workspace would be refused identically, so the loop below skips
-    // the whole batch on this single flag instead of calling `dispatch()`
-    // per candidate to rediscover (and log) the same structural refusal.
-    let workspace_commands_missing = dispatcher.workspace_commands_missing();
-    // Occupancy (Issue #4003) is a distinct, possibly-smaller count than
-    // `in_flight.len()`: a dispatcher may discount a spawned-but-unproven
-    // sweep past its startup-proof grace window. `in_flight` itself stays the
-    // full dedup set for the `contains()` check below.
-    let mut occupancy = dispatcher.occupancy();
-
-    report.halted = halted;
-    for item in ready {
-        if halted && !item.is_main_red_fix() {
-            continue;
-        }
-        // 0. Workspace-commands guard tripwire (#6440): the whole workspace
-        //    is missing .claude/commands/loom/sweep.md, so every candidate
-        //    is refused identically. Skip without ever calling dispatch().
-        if workspace_commands_missing {
-            report.skipped_workspace_commands_missing += 1;
-            continue;
-        }
-        // 0b. Host-affinity constraint (#7456): the issue pins itself to
-        //     specific host id(s) via a `loom:host:<id>` label and/or a
-        //     `<!-- loom:requires-host=<id> -->` body marker (any-of
-        //     semantics; see `crate::host_affinity`). A non-matching host
-        //     skips with a single INFO line and none of a real skip label's
-        //     state side effects — no claim flip (`dispatch()` is never
-        //     called), no comment, no cooldown/backoff record — because this
-        //     candidate is not actionable on this host at all, not merely
-        //     deferred. Checked before every other gate so it never reserves
-        //     a slot or consults any per-issue state either. The empty
-        //     constraint (the default — no issue references this
-        //     convention) always matches, so this is a no-op for every
-        //     candidate that predates #7456.
-        let host_constraint = item.host_constraint();
-        if !host_constraint.matches(&current_host_id) {
-            report.skipped_host_constraint += 1;
-            log::info!(
-                "work_finder: skipping issue #{} — requires host {}, this is {}",
-                item.number,
-                host_constraint.describe(),
-                current_host_id
-            );
-            continue;
-        }
-        // 1. Defensive skip-label filter (stale forge cache), extended with
-        //    this workspace's configured extra skip-label list (#6685) and made
-        //    capability-aware for mechanical operator holds
-        //    (#6893 — inert unless this host declared capabilities).
-        if item.is_skipped_with_capabilities(&extra_skip_labels, &held_capabilities) {
-            report.skipped_labeled += 1;
-            log_capability_gap(&item, &held_capabilities);
-            continue;
-        }
-        if let Some(open) = item.open_sub_issues_blocking() {
-            report.skipped_labeled += 1;
-            log::info!("{}", tracking_parent::skip_line(item.number, open));
-            continue;
-        }
-        // 1a. Hard-exclusion labels (#7528): the same rule the Curator and
-        //     Builder role prompts enforce (`external` today — see
-        //     `crate::hard_exclusion`), applied HERE so the issue never costs
-        //     a dispatch, a claim flip, or an agent session in the first
-        //     place. Before #7528 this rule lived only in the markdown
-        //     prompts, so such an issue was dispatched every tick, declined
-        //     ~90s later, and had its claim released straight back into the
-        //     candidate pool.
-        //
-        //     Counted under its own `declined-skip` reason rather than
-        //     `labeled-skip`: this is not an operator park, it is "no role has
-        //     standing to act on this issue yet".
-        if let Some(rule) = crate::hard_exclusion::declining_label(&item.labels) {
-            report.skipped_declined += 1;
-            labels::log_hard_exclusion_skip(item.number, rule);
-            continue;
-        }
-        // 1b. Self-declared re-check interval (#6685): the issue's own body
-        //     names a minimum polling interval and its own last forge
-        //     activity is still within it. Independent of and never reads
-        //     `noop_cooldown` state.
-        if item.is_within_recheck_interval(now) {
-            report.skipped_recheck_interval += 1;
-            continue;
-        }
-        // 2. Authoritative in-flight dedup against the registry.
-        if in_flight.contains(&item.number) {
-            report.skipped_in_flight += 1;
-            continue;
-        }
-        // 2b. Insta-crash quarantine (#3939): skip a repeatedly-insta-crashing
-        //     issue rather than re-dispatching it every tick. Checked before the
-        //     capacity gate so a quarantined issue never consumes a slot.
-        if quarantined.contains(&item.number) {
-            report.skipped_quarantined += 1;
-            continue;
-        }
-        // 2b2. Dispatch backoff (#4485): this issue's last dispatch failed and
-        //      its backoff window has not elapsed. Skipped here — before the
-        //      capacity gate, like quarantine — so it neither reserves a slot
-        //      nor re-flips its label every tick. Issue #7606: when the window
-        //      was armed by the open-PR guard rather than a real dispatch
-        //      failure, attribute it to the more specific `pr_open_backoff`
-        //      counter instead — mutually exclusive with `skipped_backoff`.
-        if backed_off.contains(&item.number) {
-            if pr_open_backed_off.contains(&item.number) {
-                report.skipped_pr_open_backoff += 1;
-            } else {
-                report.skipped_backoff += 1;
-            }
-            continue;
-        }
-        // 2b3. No-op re-dispatch cooldown (#6670): a sweep self-reported "no
-        //      actionable delta this pass" and its cooldown window has not yet
-        //      elapsed. Skipped here — before the capacity gate, like quarantine
-        //      and backoff — so it neither reserves a slot nor re-flips its
-        //      label every tick, and independently of both those mechanisms.
-        if noop_cooldown.contains(&item.number) {
-            report.skipped_noop_cooldown += 1;
-            continue;
-        }
-        // 2b4. Hard-exclusion decline cooldown (#7528): a previous sweep for
-        //      this issue declined on a hard-exclusion label rule and the
-        //      window the reaper armed has not elapsed. The backstop for
-        //      issues that reached dispatch by a route step 1a does not cover
-        //      (a label added after dispatch, an explicit CLI/IPC dispatch, a
-        //      watchdog resume). Skipped here — before the capacity gate, like
-        //      quarantine/backoff/no-op — so it neither reserves a slot nor
-        //      re-flips its label every tick.
-        if declined.contains(&item.number) {
-            report.skipped_declined += 1;
-            continue;
-        }
-        // 2b5. PR-less retry window (#7972): a previous dispatch claimed this
-        //      issue, released it, and left no pull request behind, and the
-        //      window the reaper armed has not elapsed. Skipped here — before
-        //      the capacity gate, like every sibling brake — so it neither
-        //      reserves a slot nor re-flips its label every tick. Distinct
-        //      from all four above: the loop this bounds advanced its
-        //      checkpoint on every attempt, so it reset the quarantine tally
-        //      and cleared the dispatch backoff while producing nothing.
-        if prless_retry.contains(&item.number) {
-            report.skipped_prless_retry += 1;
-            continue;
-        }
-        // 3. Fixed concurrency cap — defer the rest to a future tick. No
-        //    priority overflows it (#11508).
-        if occupancy >= max_concurrent {
-            report.deferred_capacity += 1;
-            continue;
-        }
-        // 4. Dispatch. The registry's idempotency key + claim lock make a
-        //    double-dispatch of an already-running issue a no-op / loud error.
-        let started = chrono::Utc::now();
-        let outcome = dispatcher.dispatch(item.number);
-        if record_dispatch_outcome(&mut report, item.number, 0, started, &outcome).0
-            == Qd::Dispatched
-        {
-            occupancy += 1;
-        }
-    }
-
-    report.occupancy = Some(occupancy);
-    // Read the cumulative cross-host collision total AFTER the dispatch loop so
-    // any collision recorded during this tick's dispatches is included (#4085).
-    report.collisions = dispatcher.collisions();
-
-    Ok(report)
-}
-
-/// Run one **multi-workspace** work-finder tick across N `(source, dispatcher)`
-/// pairs — one per registered workspace (#3928) — sharing a **single global**
-/// concurrency budget.
-///
-/// This is the multi-repo generalization of [`tick`]. Three properties are
-/// load-bearing (and directly map to the issue's acceptance criteria):
-///
-/// 1. **Single global budget.** The occupancy seed is the *sum* of every
-///    dispatcher's own [`WorkDispatcher::occupancy`] count (Issue #4003: this
-///    may discount a spawned-but-not-yet-proven-started sweep, so it can be
-///    smaller than the sum of `in_flight().len()`), and `occupancy` is
-///    incremented across workspace boundaries, so the combined dispatches of
-///    all workspaces in one tick never exceed `max_concurrent`. The token pool
-///    and scratch volume the cap protects are machine-level, so the budget
-///    must be shared, not
-///    replicated per repo.
-/// 2. **Per-workspace error isolation.** A source (`list_ready_issues`) failure
-///    for one workspace is logged and counted in [`TickReport::errors`], then the
-///    loop **continues** to the next workspace — one repo's bad auth / deleted
-///    remote / forge outage never blocks the others.
-/// 3. **Empty-registry equivalence.** With a single workspace (the empty-registry
-///    fallback), this reduces to the same schedule [`tick`] produces, so wiring
-///    it in for N=1 preserves the pre-#3928 behavior.
-///
-/// # Per-repo main-health gate (#3930)
-///
-/// `halted` is a slice **parallel to `workspaces`**: `halted[i] == true` means
-/// repo `i`'s `main` is currently red, so its own dispatch loop is skipped this
-/// tick while sibling repos keep dispatching against the shared global budget. A
-/// halted workspace's backlog is still polled and accumulated into
-/// [`TickReport::seen`] (mirroring the pre-#3930 aggregate-log behavior), and its
-/// in-flight sweeps still seed the shared occupancy (they are never touched). A
-/// missing entry (`halted.len() < workspaces.len()`) defaults to *not halted*.
-/// [`TickReport::halted`] is set when **any** workspace was gated this tick — in
-/// the single-workspace (empty-registry) case this reduces to the pre-#3930
-/// single-flag semantics byte-for-byte.
-///
-/// Unlike [`tick`], a source error is **not** propagated (there is no single
-/// caller to retry — the other workspaces must still run); it is folded into the
-/// returned [`TickReport`].
-///
-/// # Cross-repo priority ordering (#3946)
-///
-/// `priorities` is a slice **parallel to `workspaces`**: `priorities[i]` is
-/// workspace `i`'s draw weight (#11742; higher = drawn more, 0 = never; a
-/// missing entry defaults to [`crate::workspace_registry::DEFAULT_WORKSPACE_WEIGHT`]).
-/// Rather than dispatching each workspace's backlog in registration order, this
-/// gathers every eligible candidate across all workspaces and orders them by
-/// **weighted workspace draws** ([`workspace_draw`], #11103): each draw picks a
-/// workspace at random weighted by its priority (a workspace with
-/// `loom:very-important` work next wins), then takes that workspace's next
-/// candidate by level, oldest `createdAt`, number. The single shared
-/// concurrency budget is filled in that order, so a higher-priority tool repo
-/// is usually served first without a permanently-full tier starving the rest.
-/// The cap/budget mechanics are unchanged — this only orders the queue.
-///
-/// The plain multi-workspace tick: no halt causes, lanes or build back-off.
-/// See [`tick_multi_with_build_backoff`].
-pub fn tick_multi<S: WorkSource, D: WorkDispatcher>(
-    workspaces: &mut [(S, D)],
-    priorities: &[u32],
-    max_concurrent: usize,
-    halted: &[bool],
-) -> TickReport {
-    tick_multi_with_build_backoff(workspaces, priorities, max_concurrent, halted, None, &[], &[])
-}
-
-/// Like [`tick_multi`], but additionally honors the **build
-/// back-off** (#9410, [`build_backoff`]): `build_backoff_held` is parallel to
-/// `workspaces` (#10624 — a repo's own debt, or the optional host ceiling);
-/// pass 2 defers every candidate of a held workspace, whatever its priority
-/// ([`Qd::DeferredBuildBackoff`], #11508). Checked before the cap gate;
-/// in-flight sweeps are untouched. An empty or all-`false` slice is
-/// [`tick_multi`] byte-for-byte.
-///
-/// `halt_causes` (optional, parallel to `halted`) names WHICH hold tripped
-/// workspace `i` (#9017): `halt_causes[i]` is the closed-vocabulary cause
-/// recorded in that workspace's `workspace_halted` rows (`None` for a
-/// not-held root). `None` keeps rows cause-less. `halted` stays
-/// authoritative for routing: a cause at a not-held index is ignored, and a
-/// held index without a cause records a cause-less row.
-pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
-    workspaces: &mut [(S, D)],
-    priorities: &[u32],
-    max_concurrent: usize,
-    halted: &[bool],
-    halt_causes: Option<&[Option<halt_cause::HaltCause>]>,
-    lanes: &[RedMainLane],
-    build_backoff_held: &[bool],
-) -> TickReport {
-    use crate::workspace_registry::DEFAULT_WORKSPACE_WEIGHT;
-
-    let mut report = TickReport {
-        build_backoff_held: build_backoff::any_held(build_backoff_held, workspaces.len()),
-        ..TickReport::default()
-    };
-
-    // Snapshot per-workspace in-flight sets *first* (immutable borrow) so the
-    // dedup filtering below always has the full in-flight view.
-    let in_flights: Vec<HashSet<u32>> = workspaces.iter().map(|(_, d)| d.in_flight()).collect();
-    // The global occupancy seed (Issue #4003) is the sum of each dispatcher's
-    // OWN occupancy count, which may discount a spawned-but-unproven sweep —
-    // distinct from (and never larger than) the in-flight dedup sets above.
-    let mut occupancy: usize = workspaces.iter().map(|(_, d)| d.occupancy()).sum();
-    // The same-tick affected-files overlap gate (#9781): a scheduling signal,
-    // not a cap.
-    let mut overlap = affected_files::OverlapGate::default();
-
-    // Snapshot each workspace's quarantined set (#3939) alongside its in-flight
-    // set. Quarantined candidates are dropped in pass 1 *before* the global sort
-    // and slot fill, so a workspace whose only candidates are quarantined never
-    // reserves a shared dispatch slot — its slots go to healthy sibling work.
-    let quarantined_sets: Vec<HashSet<u32>> =
-        workspaces.iter().map(|(_, d)| d.quarantined()).collect();
-
-    // Snapshot each workspace's dispatch-backoff set (#4485) alongside its
-    // quarantined set — dropped in pass 1 for the same reason: a backed-off
-    // candidate must not reserve a shared slot it cannot use.
-    let mut backed_off_sets: Vec<HashSet<u32>> =
-        workspaces.iter().map(|(_, d)| d.backed_off()).collect();
-
-    // Sibling snapshot of `backed_off_sets`' absolute expiry (Issue #9311),
-    // read alongside it so `dispatch_plan::annotate` can publish
-    // `held_until` — the skip decision above still reads `backed_off_sets`
-    // alone, unaffected.
-    let backed_off_until: Vec<HashMap<u32, chrono::DateTime<chrono::Utc>>> = workspaces
-        .iter()
-        .map(|(_, d)| d.dispatch_backoff_expiry())
-        .collect();
-
-    // Snapshot each workspace's open-PR-guard-armed subset of `backed_off`
-    // (Issue #7606) alongside it, so pass 1 can attribute a pre-filtered skip
-    // more specifically than the generic `skipped_backoff` tally.
-    let pr_open_backed_off_sets: Vec<HashSet<u32>> = workspaces
-        .iter()
-        .map(|(_, d)| d.pr_open_backed_off())
-        .collect();
-
-    // Snapshot each workspace's no-op-cooldown set (#6670) alongside its
-    // dispatch-backoff set — dropped in pass 1 for the same reason: a
-    // cooling-down candidate must not reserve a shared slot it cannot use, and
-    // independently of both the quarantine and backoff sets above.
-    let noop_cooldown_sets: Vec<HashSet<u32>> =
-        workspaces.iter().map(|(_, d)| d.noop_cooldown()).collect();
-
-    // Sibling snapshot of `noop_cooldown_sets`' absolute expiry (Issue #9311),
-    // mirroring `backed_off_until`.
-    let noop_cooldown_until: Vec<HashMap<u32, chrono::DateTime<chrono::Utc>>> = workspaces
-        .iter()
-        .map(|(_, d)| d.noop_cooldown_expiry())
-        .collect();
-
-    // Snapshot each workspace's hard-exclusion decline set (#7528) alongside
-    // its no-op-cooldown set, dropped in pass 1 for the same reason.
-    let declined_sets: Vec<HashSet<u32>> = workspaces.iter().map(|(_, d)| d.declined()).collect();
-
-    // Sibling snapshot of `declined_sets`' absolute expiry (Issue #9311),
-    // mirroring `backed_off_until`.
-    let declined_until: Vec<HashMap<u32, chrono::DateTime<chrono::Utc>>> = workspaces
-        .iter()
-        .map(|(_, d)| d.declined_expiry())
-        .collect();
-
-    // Snapshot each workspace's PR-less retry set (#7972) alongside the
-    // decline set, dropped in pass 1 for the same reason: an issue whose last
-    // dispatch produced no pull request must not reserve a shared slot to
-    // produce none again.
-    let prless_retry_sets: Vec<HashSet<u32>> =
-        workspaces.iter().map(|(_, d)| d.prless_retry()).collect();
-
-    // Sibling snapshot of `prless_retry_sets`' absolute expiry (Issue #9311),
-    // mirroring `backed_off_until`.
-    let prless_retry_until: Vec<HashMap<u32, chrono::DateTime<chrono::Utc>>> = workspaces
-        .iter()
-        .map(|(_, d)| d.prless_retry_expiry())
-        .collect();
-
-    // Snapshot each workspace's additional skip-label list (#6685) — a
-    // per-workspace/per-repo configured list of extra
-    // label names, beyond the hardcoded `PARK_LABELS`, this workspace wants
-    // treated as a skip/park signal.
-    let extra_skip_label_sets: Vec<Vec<String>> = workspaces
-        .iter()
-        .map(|(_, d)| d.extra_skip_labels())
-        .collect();
-
-    // Snapshot each workspace's declared host capabilities (#6893), used by the
-    // capability-aware operator-hold exemption in pass 1. Empty on
-    // every host that has not opted in, which leaves the filter unchanged.
-    let held_capability_sets: Vec<BTreeSet<String>> = workspaces
-        .iter()
-        .map(|(_, d)| d.declared_capabilities())
-        .collect();
-
-    // Snapshot each workspace's host identity (#7456) alongside the declared
-    // capability sets — every workspace on one daemon process shares the same
-    // physical host, so in practice these are all equal, but reading through
-    // each dispatcher keeps this byte-for-byte consistent with the
-    // single-workspace `tick_with_lanes` path and with test fakes
-    // that override it.
-    let current_host_ids: Vec<String> = workspaces
-        .iter()
-        .map(|(_, d)| d.current_host_id())
-        .collect();
-
-    // Snapshot each workspace's workspace-commands-missing flag (#6440,
-    // quarantining #4027 guard 2.4) alongside the other pre-filters. Unlike
-    // those, this is a per-WORKSPACE bool, not a per-issue set: when set,
-    // pass 1 below skips gathering ANY candidate from that workspace this
-    // tick — the whole point is to stop calling `dispatch()` once per ready
-    // issue in a structurally broken workspace, every tick.
-    let commands_missing: Vec<bool> = workspaces
-        .iter()
-        .map(|(_, d)| d.workspace_commands_missing())
-        .collect();
-
-    // Whether any workspace was gated this tick, derived **directly from the
-    // shared per-repo halt flags** rather than accumulated as a side effect of
-    // the candidate-gathering loop (#3974 AC3).
-    //
-    // The loop below `continue`s on a `list_ready_issues` error *before* it
-    // reaches the halt check, so the old accumulate-in-loop form reported
-    // `halted = false` for a repo that was in fact halted whenever the forge
-    // query failed. During the 2026-07-26 incident `gh` was dead in the
-    // daemon's process tree, so the listing failed every tick and the finder
-    // logged "main-health gate cleared — resuming dispatch" in the same window
-    // the gate was logging "still RED". Reading the flags directly means the
-    // two loops can never disagree: this is the same `WorkspaceHealthStates`
-    // the gate writes. `TickReport::note_halts` (#11649), at the end of the
-    // tick, folds them together with their named causes.
-
-    // Pass 1 (mutable source reads): gather every eligible candidate across all
-    // workspaces, applying the per-workspace skip-label / in-flight filters and
-    // the per-repo halt gate. Nothing is dispatched yet — ordering must be
-    // decided globally, so dispatch happens in pass 2 after the sort.
-    let mut candidates: Vec<PriorityCandidate> = Vec::new();
-    for (idx, (source, dispatcher)) in workspaces.iter_mut().enumerate() {
-        let mut ready = match source.list_ready_issues() {
-            Ok(r) => r,
-            Err(e) => {
-                // Per-workspace isolation: log, count, and move on — the other
-                // workspaces are still polled and dispatched this same tick.
-                report.note_listing_failure(idx, &e);
-                log::warn!("work_finder: listing ready issues for workspace #{idx} failed: {e}");
-                // A rate-limit failure trips the global breaker (#4429) so the
-                // NEXT tick skips its gh fan-out entirely; this tick still
-                // isolates per-workspace as before.
-                crate::rate_limit_breaker::global_observe_failure(&e.to_string(), "work_finder");
-                continue;
-            }
-        };
-        // #10118: resolve the lane first — unpromoted red-main fixes are
-        // dropped from `ready` (and from `seen`) unless `main` is red.
-        report.note_listing(idx, source.listing_complete());
-        let lane = lanes.get(idx).copied().unwrap_or_default();
-        let red = main_red_fix::evaluate(lane, &mut ready, dispatcher);
-        // #11509: one `loom:very-important` per workspace; the rest rank important.
-        vi_cap::enforce(idx, source, &mut ready, &mut report);
-        report.seen += ready.len();
-        let workspace_weight = priorities
-            .get(idx)
-            .copied()
-            .unwrap_or(DEFAULT_WORKSPACE_WEIGHT);
-        let q = &mut report.queue;
-
-        // Per-repo main-health gate (#3930): a red repo skips only its own
-        // dispatch loop this tick. `seen` above still reflects its backlog so the
-        // caller can log "backlog is N but halted"; its in-flight sweeps stay in
-        // the global occupancy seed and are never touched. #9244: a verified-red
-        // repo with no other hold still admits its red-main fixes (only those).
-        let repo_halted = halted.get(idx).copied().unwrap_or(false);
-        if repo_halted && !lane.admits_fixes_while_halted() {
-            // #9017: name WHICH hold tripped, not just that one did.
-            halt_cause::record_halted(q, &ready, idx, workspace_weight, red, halt_causes);
-            continue;
-        }
-        if workspace_weight == 0 {
-            halt_cause::record_weight_zero(q, &ready, idx, red); // #11742: after holds, which name their own cause
-            continue;
-        }
-
-        // Workspace-commands guard tripwire (#6440): the whole workspace is
-        // missing .claude/commands/loom/sweep.md, so every one of its ready
-        // issues would be refused identically by dispatch()'s #4027 guard.
-        // Skip the entire batch in one counter bump instead of gathering N
-        // candidates only to have each one individually refused.
-        if commands_missing[idx] {
-            report.skipped_workspace_commands_missing += ready.len();
-            for item in &ready {
-                let key = ready_queue::key_of(idx, workspace_weight, item, red);
-                ready_queue::record_skip(q, key, item, Qd::WorkspaceCommandsMissing, None);
-            }
-            continue;
-        }
-
-        // #11901: a listed candidate whose landed cooldown no longer holds
-        // (reopened, or kept by Curator) is lifted before the backoff skip.
-        let held: Vec<u32> = ready
-            .iter()
-            .map(|i| i.number)
-            .filter(|n| backed_off_sets[idx].contains(n))
-            .collect();
-        if !held.is_empty() {
-            for n in dispatcher.lift_landed_cooldowns(&held) {
-                backed_off_sets[idx].remove(&n);
-            }
-        }
-        let in_flight = &in_flights[idx];
-        let now = chrono::Utc::now();
-
-        for item in ready {
-            overlap.note_surface(idx, &item, in_flight.contains(&item.number));
-            let key = ready_queue::key_of(idx, workspace_weight, &item, red);
-            // `held_until` (Issue #9311): `None` for every disposition but
-            // the five time-boxed holds below, which pass their computed
-            // expiry explicitly as the third argument.
-            let mut skip =
-                |d: Qd,
-                 detail: Option<String>,
-                 held_until: Option<chrono::DateTime<chrono::Utc>>| {
-                    ready_queue::record_skip_held(q, key.clone(), &item, d, detail, held_until);
-                };
-            if repo_halted && !item.is_main_red_fix() {
-                skip(Qd::WorkspaceHalted, None, None);
-                continue;
-            }
-            // Host-affinity constraint (#7456) — checked first, before any
-            // other filter, mirroring `tick_with_lanes`'s step 0b:
-            // see that step's comment for the full rationale (no claim flip,
-            // no comment, no cooldown record — not actionable on this host).
-            let host_constraint = item.host_constraint();
-            if !host_constraint.matches(&current_host_ids[idx]) {
-                report.skipped_host_constraint += 1;
-                skip(Qd::HostConstraint, Some(host_constraint.describe()), None);
-                log::info!(
-                    "work_finder: skipping issue #{} — requires host {}, this is {}",
-                    item.number,
-                    host_constraint.describe(),
-                    current_host_ids[idx]
-                );
-                continue;
-            }
-            if item.is_skipped_with_capabilities(
-                &extra_skip_label_sets[idx],
-                &held_capability_sets[idx],
-            ) {
-                report.skipped_labeled += 1;
-                skip(Qd::Parked, ready_queue::park_label(&item, &extra_skip_label_sets[idx]), None);
-                log_capability_gap(&item, &held_capability_sets[idx]);
-                continue;
-            }
-            if let Some(open) = item.open_sub_issues_blocking() {
-                report.skipped_labeled += 1;
-                skip(Qd::Parked, Some(tracking_parent::skip_detail(open)), None);
-                log::info!("{}", tracking_parent::skip_line(item.number, open));
-                continue;
-            }
-            // Hard-exclusion labels (#7528) — mirrors
-            // `tick_with_lanes`'s step 1a: see that step's comment
-            // for the full rationale (no role has standing, so never dispatch,
-            // never claim, never spend a session).
-            if let Some(rule) = crate::hard_exclusion::declining_label(&item.labels) {
-                report.skipped_declined += 1;
-                skip(Qd::HardExclusion, Some(rule.to_string()), None);
-                labels::log_hard_exclusion_skip(item.number, rule);
-                continue;
-            }
-            // Self-declared re-check interval (#6685): the issue's own body
-            // names a minimum polling interval and its own last forge
-            // activity is still within it — drop before the global queue,
-            // independent of and never reading `noop_cooldown` state.
-            if item.is_within_recheck_interval(now) {
-                report.skipped_recheck_interval += 1;
-                skip(Qd::RecheckInterval, None, item.recheck_interval_until());
-                continue;
-            }
-            if in_flight.contains(&item.number) {
-                report.skipped_in_flight += 1;
-                skip(Qd::InFlight, None, None);
-                continue;
-            }
-            // Insta-crash quarantine (#3939): drop before the candidate ever
-            // enters the global queue, so it consumes no shared slot.
-            if quarantined_sets[idx].contains(&item.number) {
-                report.skipped_quarantined += 1;
-                skip(Qd::Quarantined, None, None);
-                continue;
-            }
-            // Dispatch backoff (#4485): a failing issue inside its backoff
-            // window — drop before the global queue, like quarantine. Issue
-            // #7606: attribute a window armed by the open-PR guard to the
-            // more specific `pr_open_backoff` counter instead, mutually
-            // exclusive with `skipped_backoff`.
-            if backed_off_sets[idx].contains(&item.number) {
-                let held_until = backed_off_until[idx].get(&item.number).copied();
-                if pr_open_backed_off_sets[idx].contains(&item.number) {
-                    report.skipped_pr_open_backoff += 1;
-                    skip(Qd::OpenPrBackoff, None, held_until);
-                } else {
-                    report.skipped_backoff += 1;
-                    skip(Qd::DispatchBackoff, None, held_until);
-                }
-                continue;
-            }
-            // No-op re-dispatch cooldown (#6670): a self-reported "no
-            // actionable delta" pass whose cooldown has not yet elapsed —
-            // drop before the global queue, like quarantine and backoff, and
-            // independently of both.
-            if noop_cooldown_sets[idx].contains(&item.number) {
-                report.skipped_noop_cooldown += 1;
-                skip(Qd::NoopCooldown, None, noop_cooldown_until[idx].get(&item.number).copied());
-                continue;
-            }
-            // Hard-exclusion decline cooldown (#7528): a previous sweep for
-            // this issue declined on a label rule and its window has not
-            // elapsed — drop before the global queue, like the three brakes
-            // above and independently of all of them.
-            if declined_sets[idx].contains(&item.number) {
-                report.skipped_declined += 1;
-                skip(Qd::Declined, None, declined_until[idx].get(&item.number).copied());
-                continue;
-            }
-            // PR-less retry window (#7972): a previous dispatch claimed this
-            // issue, released it, and left no PR behind — drop before the
-            // global queue, like the four brakes above and independently of
-            // all of them.
-            if prless_retry_sets[idx].contains(&item.number) {
-                report.skipped_prless_retry += 1;
-                skip(Qd::PrlessRetry, None, prless_retry_until[idx].get(&item.number).copied());
-                continue;
-            }
-            // One key feeds both the view and dispatch, so they cannot drift.
-            ready_queue::record_candidate(q, &key, &item);
-            candidates.push(key);
-        }
-    }
-
-    // Workspace-first order (#11103): weighted workspace draws, each placing
-    // the drawn workspace's next candidate (level, oldest, number).
-    let candidates = workspace_draw::order(candidates, priorities, &mut report);
-
-    report.plan_order = candidates
-        .iter()
-        .map(|c| (c.workspace_idx, c.number))
-        .collect();
-
-    // #8865: one open-PR listing read per workspace answers for all of its
-    // candidates, lazily at the first one to reach the dispatch point.
-    let mut open_prs = open_pr_prefilter::OpenPrPrefilter::new(&candidates);
-
-    // Pass 2 (mutable dispatcher calls): fill the single shared concurrency
-    // budget in the sorted global order, routing each candidate back to its
-    // owning workspace's dispatcher.
-    for cand in candidates {
-        let q = &mut report.queue;
-        // Build back-off (#9410), per repo since #10624: a WIP policy no
-        // priority bypasses (#11508). A verified red-main fix does (#9244):
-        // it is what lets the repo merge again and drain the debt.
-        if build_backoff::defers(build_backoff_held, &cand) {
-            report.deferred_build_backoff += 1;
-            ready_queue::resolve(q, &cand, Qd::DeferredBuildBackoff, None);
-            continue;
-        }
-        // Shared global cap across all workspaces — defer once the combined
-        // occupancy hits the budget, regardless of which workspace still has
-        // ready items.
-        if occupancy >= max_concurrent {
-            report.deferred_capacity += 1;
-            ready_queue::resolve(q, &cand, Qd::DeferredCapacity, None);
-            continue;
-        }
-        // File overlap (#9781) — checked LAST, so a deferral only ever names
-        // a candidate the cap would have admitted.
-        if overlap.defer(&cand, &mut report) {
-            continue;
-        }
-        let dispatcher = &mut workspaces[cand.workspace_idx].1;
-        // A candidate with a verified open linked PR is resolved `OpenPr`
-        // here without a dispatch attempt; every other one is dispatched and
-        // counted (`record_dispatch_outcome`) exactly as before (#8865).
-        let (disposition, detail) = open_prs.dispatch(dispatcher, &cand, &mut report);
-        ready_queue::resolve(&mut report.queue, &cand, disposition, detail);
-        if disposition == Qd::Dispatched {
-            occupancy += 1;
-            overlap.occupy(&cand);
-        }
-    }
-
-    report.note_halts(halted, halt_causes, workspaces.len()); // #11649
-    report.occupancy = Some(occupancy);
-    // Sum the cumulative cross-host collision totals across every workspace's
-    // dispatcher (#4085), read after pass 2 so this tick's collisions count.
-    report.collisions = workspaces.iter().map(|(_, d)| d.collisions()).sum();
-    report
 }
 
 // ============================================================================
@@ -1696,8 +516,8 @@ fn env_extra_skip_labels() -> Option<Vec<String>> {
 /// module uses (see [`read_work_finder_config`]), not a new scheme.
 ///
 /// Resolved once per workspace (a static per-repo label list, not a
-/// live-changing input), then supplied to [`WorkDispatcher::extra_skip_labels`] by the
-/// concrete dispatcher.
+/// live-changing input), then read where an item is classified
+/// (`step_dispatch::gather`, `step_dispatch::doctor_grant`).
 ///
 /// **Never returns [`BUILDING_LABEL`]**, even if an operator's config or env
 /// var names it — defensively filtered out here so a misconfiguration can
@@ -1738,12 +558,11 @@ pub fn resolve_extra_skip_labels_with_config(config: &WorkFinderConfig) -> Vec<S
 ///    check (#8121), so `loom-daemon workspace add|remove|set-weight` is
 ///    hot-applied without a daemon restart even while gh polling is
 ///    suppressed.
-/// 2. Builds one `(GhWorkSource, RegistryDispatcher)` pair per root — the source
-///    scoped to that repo via [`GhWorkSource::for_root`], the dispatcher over
-///    that root's own [`SweepRegistry`](crate::sweep_registry::SweepRegistry)
-///    from the shared [`WorkspacePool`] (so each sweep spawns with `current_dir`
-///    set to its own repo root, and `.loom/locks` / `.loom/logs` /
-///    `.loom/sweep-checkpoint` are correctly scoped).
+/// 2. Hands the roots, with each root's own
+///    [`SweepRegistry`](crate::sweep_registry::SweepRegistry) reachable
+///    through the shared [`WorkspacePool`], to the step tick (so each step
+///    spawns with `current_dir` set to its own repo root, and `.loom/locks` /
+///    `.loom/logs` / `.loom/sweep-checkpoint` are correctly scoped).
 /// 3. Runs one step tick with the **single global** cap, the operator's
 ///    `maxConcurrent` (#12406).
 ///
@@ -1923,7 +742,10 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
         // fires.
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
-        let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
+        // #17548: the step tick draws from the host's one budget, the role
+        // loops' own guard, so steps and role runs share every slot.
+        let mut step_driver =
+            crate::step_dispatch::driver::StepDriver::new(role_in_progress.clone());
         let mut previous_published = None;
         loop {
             let wait_started = Instant::now();
@@ -2088,10 +910,11 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             // regardless of gate state, and a gate in flight holds its own root
             // regardless of drain state.
             let draining = drain.load(std::sync::atomic::Ordering::Relaxed);
-            // #9410/#10624: in-memory reads of the role runner's demand ledger,
-            // one per root — no forge call; fails open when unobserved.
-            let ledger = crate::role_runner::demand::global();
-            let build_backoff_held = build_backoff.step(&fallback_root, &roots, ledger);
+            // #9410/#10624/#17748: in-memory reads of the debt the step tick's
+            // listings recorded, one per root — no forge call; fails open when
+            // unobserved.
+            let build_backoff_held =
+                build_backoff.step(&fallback_root, &roots, build_backoff::ledger());
             // Per-root claude-wrapper pre-flight-advisory hold (#5030): consult
             // each root's own SweepRegistry breaker. A workspace that has
             // accumulated `threshold` consecutive pre-flight deaths (broken
@@ -2226,8 +1049,19 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             // Publish before any logging so `loom-daemon health` sees the same
             // tick the log line describes (#4761).
             let plan = dispatch_plan::PlanInputs::new(max_concurrent, interval, &shard_decisions);
-            let (completed_at, span_completed) =
-                publish_tick(&report, max_concurrent, tick_started, &roots, Some(&plan));
+            // #17560: the burst this tick ran under, read once at completion
+            // for the published summary and the tick line alike, against the
+            // daemon's own workspace. A snapshot: a burst that ends after this
+            // leaves the summary as it was until the next tick completes.
+            let burst = crate::fleet_burst::overlay::view_for(&fallback_root);
+            let (completed_at, span_completed) = publish_tick(
+                &report,
+                max_concurrent,
+                tick_started,
+                &roots,
+                Some(&plan),
+                burst.clone(),
+            );
             let published = Instant::now();
             previous_published = Some(published);
             log::info!(
@@ -2259,6 +1093,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 token_limit,
                 min_workspace_healthy,
                 workspaces: roots.len(),
+                burst,
             };
             tick_line::log(&report, &tick_line);
             // #10624: which repos the build back-off deferred (INFO on change).
@@ -2474,9 +1309,3 @@ pub use configured_max::{ConfiguredMax, ConfiguredMaxReloader};
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
-
-/// Work-finder coverage for the #7972 PR-less retry skip set. Its own file
-/// (with its own minimal fakes) rather than part of `tests` above.
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod prless_retry_tests;

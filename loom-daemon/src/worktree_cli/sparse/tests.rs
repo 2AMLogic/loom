@@ -32,7 +32,7 @@ fn os(v: &[&str]) -> Vec<OsString> {
 #[test]
 fn cone_is_user_paths_then_defaults_then_extras() {
     assert_eq!(
-        cone_paths(&os(&["src/lib", "docs"]), None),
+        cone_paths(&os(&["src/lib", "docs"]), &[], None),
         os(&[
             "src/lib",
             "docs",
@@ -45,13 +45,32 @@ fn cone_is_user_paths_then_defaults_then_extras() {
 }
 
 #[test]
+fn a_tracked_default_follows_the_defaults_and_precedes_the_extras() {
+    // #17675. With nothing tracked the entry is absent, so the cone above is
+    // this one minus `.repo`.
+    let extra = OsString::from("vendor");
+    assert_eq!(
+        cone_paths(&os(&["src/lib"]), &[".repo"], Some(&extra)),
+        os(&[
+            "src/lib",
+            ".claude",
+            ".loom",
+            ".githooks",
+            "scripts",
+            ".repo",
+            "vendor"
+        ])
+    );
+}
+
+#[test]
 fn extras_split_on_bash_default_ifs_only() {
     // Space, tab and newline separate; runs of them do not produce empty
     // fields. A carriage return is NOT in bash's default IFS, so it stays
     // inside the field.
     let extra = OsString::from("  vendor\tthird_party\n\ntools  a\rb ");
     assert_eq!(
-        cone_paths(&os(&["x"]), Some(&extra)),
+        cone_paths(&os(&["x"]), &[], Some(&extra)),
         os(&[
             "x",
             ".claude",
@@ -71,13 +90,13 @@ fn extras_are_not_glob_expanded() {
     // The retired unquoted `(${LOOM_WORKTREE_ALWAYS_INCLUDE})` expanded `*`
     // against the caller's cwd. The port passes it through untouched.
     let extra = OsString::from("docs/*");
-    let cone = cone_paths(&os(&["x"]), Some(&extra));
+    let cone = cone_paths(&os(&["x"]), &[], Some(&extra));
     assert_eq!(cone.last(), Some(&OsString::from("docs/*")));
 }
 
 #[test]
 fn duplicates_are_kept_as_the_retired_concatenation_kept_them() {
-    let cone = cone_paths(&os(&["scripts"]), None);
+    let cone = cone_paths(&os(&["scripts"]), &[], None);
     assert_eq!(cone.iter().filter(|p| *p == "scripts").count(), 2);
 }
 
@@ -140,38 +159,51 @@ fn worktree_config(wt: &Path, key: &str) -> Option<String> {
 /// plus a linked worktree at `<dir>/repo/.loom/worktrees/issue-<n>` for each
 /// `n` in `worktrees`. Returns the main repo.
 fn repo_with_worktrees(dir: &Path, worktrees: &[u32]) -> PathBuf {
+    repo_with(dir, &[], worktrees)
+}
+
+/// [`repo_with_worktrees`] with each path in `tracked` committed as a file
+/// too, before any worktree branches off.
+fn repo_with(dir: &Path, tracked: &[&str], worktrees: &[u32]) -> PathBuf {
     let repo = dir.join("repo");
     fs::create_dir_all(&repo).expect("mkdir");
     git(&repo, &["init", "-q", "-b", "main"]);
-    for (path, body) in [
-        ("src/lib/a.txt", "a"),
-        ("docs/b.md", "b"),
-        ("top.txt", "top"),
-        ("scripts/s.sh", "s"),
-    ] {
+    for path in ["src/lib/a.txt", "docs/b.md", "top.txt", "scripts/s.sh"]
+        .into_iter()
+        .chain(tracked.iter().copied())
+    {
         let file = repo.join(path);
         fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
-        fs::write(&file, body).expect("write");
+        fs::write(&file, path).expect("write");
     }
     fs::write(repo.join(".gitignore"), ".loom/\n").expect("write");
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
     for n in worktrees {
-        let wt = repo.join(format!(".loom/worktrees/issue-{n}"));
-        git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                &format!("feature/issue-{n}"),
-                wt.to_str().expect("utf-8"),
-                "main",
-            ],
-        );
+        add_worktree(&repo, *n, false);
     }
     repo
+}
+
+/// A linked worktree for issue `n` on `feature/issue-<n>`, from `main`; with
+/// `no_checkout`, left as `git worktree add --no-checkout` does, which is the
+/// create arm's precondition. Returns its path.
+fn add_worktree(repo: &Path, n: u32, no_checkout: bool) -> PathBuf {
+    let wt = repo.join(format!(".loom/worktrees/issue-{n}"));
+    let branch = format!("feature/issue-{n}");
+    let mut args = vec!["worktree", "add", "-q"];
+    if no_checkout {
+        args.push("--no-checkout");
+    }
+    args.extend(["-b", &branch, wt.to_str().expect("utf-8"), "main"]);
+    git(repo, &args);
+    wt
+}
+
+/// `git sparse-checkout list` in `wt`: git prints the cone sorted, whatever
+/// order it was set in.
+fn sparse_list(wt: &Path) -> String {
+    git(wt, &["sparse-checkout", "list"])
 }
 
 fn opts(repo: &Path, wt: &Path, arm: Arm, mode: Mode) -> Options {
@@ -339,20 +371,7 @@ fn an_unwritable_sentinel_fails_with_1_after_the_cone_applied() {
 fn create_arm_configures_a_no_checkout_worktree() {
     let dir = tmpdir("create");
     let repo = repo_with_worktrees(&dir, &[]);
-    let wt = repo.join(".loom/worktrees/issue-7");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--no-checkout",
-            "-b",
-            "feature/issue-7",
-            wt.to_str().expect("utf-8"),
-            "main",
-        ],
-    );
+    let wt = add_worktree(&repo, 7, true);
     assert!(!wt.join("top.txt").exists(), "fixture: nothing checked out yet");
 
     let code = run(&opts(&repo, &wt, Arm::Create, Mode::Sparse(os(&["src/lib"]))));
@@ -366,6 +385,80 @@ fn create_arm_configures_a_no_checkout_worktree() {
         "the create arm leaves the sentinel to its caller, which wrote it before calling"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// `.repo/`: in the cone only when the commit tracks it (#17675)
+// ---------------------------------------------------------------------------
+
+const REPO_METADATA: &str = ".repo/install-metadata.json";
+
+/// The re-configure arm. The worktree starts full, so it has the file to
+/// begin with; the claim under test is that narrowing the cone keeps it.
+#[test]
+fn reconfigure_keeps_a_tracked_repo_dir_and_still_appends_the_extras() {
+    let dir = tmpdir("reconf-repo");
+    let repo = repo_with(&dir, &[REPO_METADATA], &[7]);
+    let wt = repo.join(".loom/worktrees/issue-7");
+    assert!(wt.join(REPO_METADATA).exists(), "fixture: a full checkout");
+
+    let mut options = opts(&repo, &wt, Arm::Reconfigure, Mode::Sparse(os(&["src/lib"])));
+    options.extra_include = Some("vendor".into());
+    let code = run(&options);
+
+    assert_eq!(code, 0);
+    assert!(wt.join(REPO_METADATA).exists(), "tracked .repo/ stays materialized");
+    assert!(!wt.join("docs/b.md").exists(), "out-of-cone file removed");
+    assert_eq!(sparse_list(&wt), ".claude\n.githooks\n.loom\n.repo\nscripts\nsrc/lib\nvendor\n");
+
+    // `--full` never builds a cone, so the directory comes back with the rest.
+    assert_eq!(run(&opts(&repo, &wt, Arm::Reconfigure, Mode::Full)), 0);
+    assert!(wt.join("docs/b.md").exists());
+    assert!(wt.join(REPO_METADATA).exists());
+    assert_ne!(worktree_config(&wt, "core.sparseCheckout").as_deref(), Some("true"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The create arm, where the index is still empty and the answer has to come
+/// from `HEAD`.
+#[test]
+fn create_arm_materializes_a_tracked_repo_dir() {
+    let dir = tmpdir("create-repo");
+    let repo = repo_with(&dir, &[REPO_METADATA], &[]);
+    let wt = add_worktree(&repo, 7, true);
+    assert!(!wt.join("top.txt").exists(), "fixture: nothing checked out yet");
+
+    let code = run(&opts(&repo, &wt, Arm::Create, Mode::Sparse(os(&["src/lib"]))));
+
+    assert_eq!(code, 0);
+    assert!(wt.join(REPO_METADATA).exists(), "tracked .repo/ is in the cone from the start");
+    assert!(!wt.join("docs/b.md").exists(), "out-of-cone file stays out");
+    assert_eq!(sparse_list(&wt), ".claude\n.githooks\n.loom\n.repo\nscripts\nsrc/lib\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The other side of the contract: a commit without `.repo/` gets the cone it
+/// always got, on both arms. Adding the directory to the constant instead
+/// would fail here and in `shell_and_port_agree_across_the_corpus`.
+#[test]
+fn a_commit_without_repo_dir_gets_the_cone_it_always_got() {
+    let unconed = ".claude\n.githooks\n.loom\nscripts\nsrc/lib\n";
+    for arm in [Arm::Create, Arm::Reconfigure] {
+        let tag = match arm {
+            Arm::Create => "no-repo-create",
+            Arm::Reconfigure => "no-repo-reconf",
+        };
+        let dir = tmpdir(tag);
+        let repo = repo_with(&dir, &[], &[]);
+        let wt = add_worktree(&repo, 7, arm == Arm::Create);
+
+        let code = run(&opts(&repo, &wt, arm, Mode::Sparse(os(&["src/lib"]))));
+
+        assert_eq!(code, 0);
+        assert!(!wt.join(".repo").exists(), "{tag}: nothing to materialize, nothing listed");
+        assert_eq!(sparse_list(&wt), unconed, "{tag}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

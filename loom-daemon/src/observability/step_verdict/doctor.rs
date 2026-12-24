@@ -6,10 +6,14 @@
 //! `operator-decision apply`, a `park-record apply`), then the step's
 //! `LOOM_STEP_OUTCOME role=doctor` `class=` / `reason=`. The head is the one
 //! `forge doctor-handback` confirmed the PR is at after the push (#16102),
-//! else the last journaled comment marker that named one, else it is absent —
-//! never a forge read, so a later push cannot stand in for the repaired
-//! commit. `doctor_cycles` has no journaled signal today, so the record
-//! omits it.
+//! even when verification failed or a rival verdict raced the hand-back.
+//! With no such confirmation, the record uses the last journaled marker's
+//! head, when available. The projection never re-reads the forge.
+//! `doctor_cycles` has no journaled signal today, so the record omits it.
+//!
+//! A `verdict` sets `applied` when the newest recorded hand-back succeeded
+//! (#17555). An unlinked record with `applied=false` needs PR timeline
+//! evidence to establish whether a push occurred.
 //!
 //! | class     | reasons                  |
 //! |-----------|--------------------------|
@@ -18,6 +22,9 @@
 //! | `refused` | `escalated`, `gave_up`   |
 //! | `failed`  | `failed`                 |
 
+use super::super::pick_journal::{
+    HANDBACK_FAILED_ACTION, HANDBACK_RACED_ACTION, HANDBACK_SUCCEEDED_ACTION,
+};
 use super::{Event, Evidence, Projection, Projector};
 
 /// The Doctor step's reason set.
@@ -37,8 +44,7 @@ const ROLE: &str = "doctor";
 /// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
 pub const HANDBACK_BY: &str = super::super::pick_journal::DOCTOR_HANDBACK_BY;
 
-/// The `action` of the hand-back write `forge doctor-handback` journals
-/// (#16102).
+/// The legacy `action` for a hand-back that confirmed a head (#16102).
 pub const HANDBACK_ACTION: &str = super::super::pick_journal::HANDED_BACK_ACTION;
 
 pub(super) const PROJECTOR: Projector = Projector {
@@ -60,24 +66,39 @@ fn reason_word(text: &str, _is_pr: bool, item: u32) -> Option<String> {
     super::outcome_field(text, ROLE, item, "reason")
 }
 
-/// The head of the newest hand-back write that named one (#16102), the write
-/// that confirmed the PR is at the pushed SHA; else the newest marker's.
-fn head_sha(e: &Evidence) -> Option<String> {
-    let handback = e.events.iter().rev().find_map(|event| match event {
+/// The hand-back outcomes and the heads they confirmed, newest first.
+fn handbacks(e: &Evidence) -> impl Iterator<Item = (&str, Option<&str>)> {
+    e.events.iter().rev().filter_map(|event| match event {
         Event::Applied {
             by,
             action,
             head_sha,
             ..
-        } if by == HANDBACK_BY && action == HANDBACK_ACTION => head_sha.clone(),
+        } if by == HANDBACK_BY
+            && matches!(
+                action.as_str(),
+                HANDBACK_ACTION
+                    | HANDBACK_SUCCEEDED_ACTION
+                    | HANDBACK_RACED_ACTION
+                    | HANDBACK_FAILED_ACTION
+            ) =>
+        {
+            Some((action.as_str(), head_sha.as_deref()))
+        }
         _ => None,
-    });
-    handback.or_else(|| {
-        e.events.iter().rev().find_map(|event| match event {
-            Event::Marker { head_sha, .. } => head_sha.clone(),
-            _ => None,
-        })
     })
+}
+
+/// The newest head confirmed by `doctor-handback`, or the newest marker head.
+fn head_sha(e: &Evidence) -> Option<String> {
+    handbacks(e)
+        .find_map(|(_, head)| head.map(str::to_owned))
+        .or_else(|| {
+            e.events.iter().rev().find_map(|event| match event {
+                Event::Marker { head_sha, .. } => head_sha.clone(),
+                _ => None,
+            })
+        })
 }
 
 fn project(e: &Evidence) -> Option<Projection> {
@@ -110,7 +131,10 @@ fn project(e: &Evidence) -> Option<Projection> {
     }
     let token = e.reason.as_deref().map(|r| r.replace('-', "_"));
     let p = match e.outcome.as_deref() {
-        Some("verdict") => super::projection("verdict", "fixed_pushed", REASON_SET),
+        Some("verdict") => Projection {
+            wrote: matches!(handbacks(e).next(), Some((HANDBACK_SUCCEEDED_ACTION, _))),
+            ..super::projection("verdict", "fixed_pushed", REASON_SET)
+        },
         Some("noop") => super::projection("noop", "no_change", REASON_SET),
         Some("refused") if token.as_deref() == Some("gave_up") => {
             super::projection("refused", "gave_up", REASON_SET)

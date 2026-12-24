@@ -66,6 +66,7 @@
 //! | PR with none of those | Champion triage; a draft passes `draft` |
 //! | issue `loom:epic` | pass `epic` |
 //! | issue whose body carries the `<!-- loom:tracker -->` marker | pass `tracker` |
+//! | Champion's merge-risk hold digest (its title or leading marker, from a trusted author; #17660), whatever its labels | pass `digest` |
 //! | a proposal label (`loom:architect`, `loom:hermit`, `loom:auditor`) without `loom:curated` or `loom:issue` | pass `proposal` |
 //! | issue `loom:issue` + `loom:blocked`, capability-only park, every capability held | Builder (capability lane) |
 //! | the same, a capability not held | pass `capability_missing` |
@@ -76,6 +77,10 @@
 //! | `loom:triage`, whatever other stage label it carries (#12713) | Curator |
 //! | `loom:issue` | Builder |
 //! | `loom:curated` | Champion promote |
+//!
+//! Applied after the table: either Builder row above whose issue has an open
+//! native sub-issue passes `tracking_parent` (#11483), and is drawn again, with
+//! no label change, once every child is closed.
 //! | no stage label | Curator |
 //!
 //! The design's "cooling down" row is not here: cooldowns are local draw
@@ -221,6 +226,27 @@ pub struct IssueInput {
     /// a living tracker with no finite deliverable, never drawn as work.
     #[serde(default)]
     pub tracker: bool,
+    /// The issue is Champion's merge-risk hold digest, written by a trusted
+    /// author ([`crate::stale_blocked::digest::is_trusted_digest`], #17660):
+    /// an informational issue Champion overwrites every pass, never drawn as
+    /// work, with or without the `loom:blocked` it was created with.
+    #[serde(default)]
+    pub digest: bool,
+    /// Open native sub-issues, when the listing carries the summary (#11483,
+    /// #17750): a parent with at least one open child gets no Builder step
+    /// ([`PassReason::TrackingParent`]). `None` (Gitea, an older payload) or
+    /// `0` keeps the issue drawable.
+    #[serde(default)]
+    pub open_sub_issues: Option<u32>,
+}
+
+impl IssueInput {
+    /// The open native sub-issues that make this a tracking parent no Builder
+    /// step is drawn for this tick, or `None` when it may be built (#11483).
+    #[must_use]
+    pub fn open_sub_issues_blocking(&self) -> Option<u32> {
+        self.open_sub_issues.filter(|&open| open > 0)
+    }
 }
 
 /// A merged PR that references an issue.
@@ -335,6 +361,12 @@ pub struct PullMarkers {
     /// Champion only while the live head is still that head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_bound_head: Option<String>,
+    /// The head a waiting protected assessment named
+    /// (`champion_hold::ProtectedHold::Waiting`): a protected merge, whose
+    /// Champion step needs a host checkout while the live head is still
+    /// that head (#16710, [`Item::host_checkout`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_waiting_head: Option<String>,
     /// The standing ratification hold's Doctor handoff is still pending
     /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
     /// retries it, and no PR input records whether the retry can succeed.
@@ -495,6 +527,11 @@ pub struct Item {
     /// head against the PR's live head (`step_dispatch::gather`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    /// #16710: set on a Champion merge step whose PR is a protected merge at
+    /// its live head (`step_dispatch::gather::protected_merges_at_head`): the
+    /// spawn places it on a host checkout, which can register the revert watch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_checkout: bool,
     /// #17447: set on a Doctor step the cap alone would have refused, drawn
     /// under an operator's one-cycle grant at the PR's current head; the
     /// spawn consumes the grant before the session launches and carries its
@@ -539,6 +576,10 @@ pub enum ItemState {
     Blocked,
     Epic,
     Tracker,
+    /// A parent whose native sub-issues are still open (#11483): its
+    /// children are the work.
+    TrackingParent,
+    Digest,
     Proposal,
     ReviewRequested,
     ChangesRequested,
@@ -650,6 +691,11 @@ pub enum PassReason {
     CapabilityMissing,
     Epic,
     Tracker,
+    /// A parent with at least one open native sub-issue (#11483, #17750):
+    /// no Builder step until every child is closed.
+    TrackingParent,
+    /// Champion's merge-risk hold digest (#17660): informational, not work.
+    Digest,
     Proposal,
     NoStage,
     /// An open draft PR with no stage label (#12499): unfinished, never Judged.
@@ -709,6 +755,8 @@ impl PassReason {
             Self::CapabilityMissing => "capability_missing",
             Self::Epic => "epic",
             Self::Tracker => "tracker",
+            Self::TrackingParent => "tracking_parent",
+            Self::Digest => "digest",
             Self::Proposal => "proposal",
             Self::NoStage => "no_stage",
             Self::Draft => "draft",
@@ -986,6 +1034,7 @@ fn classify_item(
                     && has(&pr_labels, APPROVED)
             })
             .and_then(|p| p.markers.second_review.clone()),
+        host_checkout: false,
         // #17447: the grant rides only on the Doctor step the cap would
         // have refused, so an uncapped PR's ordinary Doctor step never
         // consumes a grant that happens to stand on it.
@@ -1091,7 +1140,15 @@ fn decide(
     let Some(issue) = issue else {
         return pass(ItemState::NoStage, P::NoStage);
     };
-    decide_issue(issue, issue_labels, &inputs.host)
+    let (state, verdict) = decide_issue(issue, issue_labels, &inputs.host);
+    // #11483: a parent decomposed into native sub-issues keeps `loom:issue`
+    // while its slices land as `Part of #N`, so a Builder dispatched on it
+    // declines. With a child still open it gets no Builder step, whatever
+    // row above gave it one; closed or absent children leave it be.
+    if verdict == Verdict::Step(Step::Builder) && issue.open_sub_issues_blocking().is_some() {
+        return pass(ItemState::TrackingParent, P::TrackingParent);
+    }
+    (state, verdict)
 }
 
 /// Doctor candidates with a stackable or unknown base need a trusted thread
@@ -1209,6 +1266,12 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
     }
     if issue.tracker {
         return pass(ItemState::Tracker, PassReason::Tracker);
+    }
+    // Ahead of every stage row, the unlabeled one included: a maintainer may
+    // remove the digest's creation-time `loom:blocked`, and the issue is no
+    // more Curator's work without it (#17660).
+    if issue.digest {
+        return pass(ItemState::Digest, PassReason::Digest);
     }
     // A proposal that is already promoted (`loom:issue`) or curated is item
     // work; Champion's own proposal query skips those too (`champion.md`
@@ -1516,6 +1579,10 @@ impl PullMarkers {
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
             protected_bound_head: match &protected {
                 ProtectedHold::Bound(head) => head.clone(),
+                _ => None,
+            },
+            protected_waiting_head: match &protected {
+                ProtectedHold::Waiting(head) => Some(head.clone()),
                 _ => None,
             },
             retry_ratification: champion_hold::ratification_handoff_pending(bodies),

@@ -9,6 +9,7 @@ struct Fake {
     commits: String,
     fail_helpers: Vec<&'static str>,
     close_fails: bool,
+    close_defers: bool,
     timeline: HashMap<String, String>,
     calls: RefCell<Vec<String>>,
 }
@@ -36,9 +37,15 @@ impl Host for Fake {
             .push(format!("{func} {}", args[..args.len().min(4)].join(" ")));
         !self.fail_helpers.contains(&func)
     }
-    fn close_issue(&self, _: &str, i: &str, _: &str) -> bool {
+    fn close_issue(&self, _: &str, i: &str, _: &str) -> Close {
         self.calls.borrow_mut().push(format!("close {i}"));
-        !self.close_fails
+        if self.close_defers {
+            Close::Deferred
+        } else if self.close_fails {
+            Close::Failed
+        } else {
+            Close::Closed
+        }
     }
     fn label_events(&self, _: &str, i: &str) -> Option<String> {
         self.calls.borrow_mut().push(format!("timeline {i}"));
@@ -223,6 +230,56 @@ fn branch_close_failure_is_a_warning() {
     assert_eq!(levels(&r), ["WARNING"]);
 }
 
+/// #17578: a close the captain's write budget deferred sent nothing, so the
+/// pass defers (a later pass retries it) instead of reporting itself done —
+/// from the shell verb and from the observation replay alike.
+#[test]
+fn a_deferred_branch_close_defers_the_pass() {
+    let mut f = Fake::default();
+    f.kinds.insert("42".into(), "open".into());
+    f.timeline
+        .insert("42".into(), reopened_timeline(BEFORE_MERGE));
+    f.close_defers = true;
+    for input in [inputs("x"), observed("x")] {
+        match run(Pass::BranchClose, &input, &facts(""), &f) {
+            Outcome::Defer(r) => {
+                assert_eq!(levels(&r), ["WARNING"]);
+                assert!(r[0].1.contains("nothing was sent"), "{r:?}");
+            }
+            other => panic!("a deferral is not done: {other:?}"),
+        }
+    }
+}
+
+/// #17578: the real host maps the facade's held write to
+/// [`Close::Deferred`], with nothing reaching `gh`. A loopback stub captain
+/// that holds every write; fleet mode named only in a temp workspace.
+#[test]
+#[serial_test::serial]
+fn system_host_reports_a_held_close_as_deferred() {
+    use crate::fleet_dispatch::{proto, test_server::TestServer, worker::reset_for_test};
+    reset_for_test();
+    crate::fleet_dispatch::write_permit::enable_for_test();
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(|path, _| match path {
+        proto::WRITE_PERMIT_PATH => (
+            200,
+            serde_json::json!({"server_epoch":"e1","granted":false,"reason":"write_held","retry_after_s":3600}),
+        ),
+        _ => (200, serde_json::json!({"server_epoch":"e1","known":false})),
+    });
+    assert!(server.url().starts_with("http://127.0.0.1:"), "{}", server.url());
+    crate::sweep_registry::test_support::write_config(
+        tmp.path(),
+        &serde_json::json!({"fleetDispatch": {"enabled": true, "url": server.url()}}).to_string(),
+    );
+    let (gh, log) = logging_gh(tmp.path(), "gh-held");
+    let host = SystemHost::for_merge_observation(&gh, tmp.path());
+    assert_eq!(host.close_issue("o/r", "6", "closed by the merge"), Close::Deferred);
+    assert!(!log.exists() || logged(&log).is_empty(), "nothing reached gh");
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 1);
+}
+
 const MERGED_AT: &str = "2026-11-21T10:00:00Z";
 const AFTER_MERGE: &str = "2026-11-21T11:30:00Z";
 const BEFORE_MERGE: &str = "2026-11-20T08:00:00Z";
@@ -397,7 +454,7 @@ pub(in crate::merge_pr) fn exercise(host: &SystemHost) {
         host.label_events("o/r", "6").as_deref().map(str::trim),
         Some(r#"[{"event":"labeled"}]"#)
     );
-    assert!(host.close_issue("o/r", "6", "closed by the merge"));
+    assert_eq!(host.close_issue("o/r", "6", "closed by the merge"), Close::Closed);
 }
 
 fn logged(log: &std::path::Path) -> Vec<String> {

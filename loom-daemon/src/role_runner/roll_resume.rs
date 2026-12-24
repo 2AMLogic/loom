@@ -6,13 +6,10 @@
 //! no claim lock, so the three things a sweep's lock carries are seeded here
 //! instead, **before** the run is relaunched:
 //!
-//! 1. **The in-progress guard.** The resumed run takes `(root, role, lane 0)`
-//!    in the role runner's shared [`InProgressGuard`] through the same
-//!    admission a live tick uses ([`RoleRunGuard::try_acquire`]), so no
-//!    interval or idle tick starts a second run of the role beside it. Lane
-//!    `0` is the one classic run per `(root, role)`; a resumed run is always
-//!    that one (only doctor's per-repository width opens lanes above it, and
-//!    those are admitted by the live dispatcher, never by a resume).
+//! 1. **The in-progress guard.** The resumed run takes `(root, role)` in the
+//!    role runner's shared [`InProgressGuard`] through the same admission a
+//!    live tick uses ([`RoleRunGuard::try_acquire`]), so no interval or idle
+//!    tick starts a second run of the role beside it.
 //! 2. **The issue-creation mutex**, when the run held it
 //!    ([`crate::issue_creation_mutex::seed_hold`]).
 //! 3. **Its claim breadcrumb**, carried to the new run's item dir so a later
@@ -213,18 +210,13 @@ pub(crate) fn launch(
             crate::observability::lifecycle::roll_interruption::set_resumed_from(&resumed_from);
             // The prompt is unused: a resume passes the saved session instead.
             let started_at = begin_role_tick();
-            let outcome = runner.invoke(name, "");
-            record_role_tick(name, &root, &outcome);
+            let invocation = invocation::InvocationOutcome::invoke(&mut runner, name, "");
+            record_role_tick(name, &root, &invocation.outcome);
             // #15920: close the tick's telemetry here, on the thread that ran
             // it — the handle may never be joined — so a resumed run leaves
             // the same `role_tick.outcome` record and usage span a live tick
             // does.
-            let outcome = close_role_tick(
-                &root,
-                name,
-                started_at,
-                invocation::InvocationOutcome::capture(outcome, &runner),
-            );
+            let outcome = close_role_tick(&root, name, started_at, invocation);
             let _ = tx.send(outcome);
         });
     if let Err(e) = spawned {

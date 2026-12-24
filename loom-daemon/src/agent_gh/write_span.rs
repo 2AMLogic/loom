@@ -13,14 +13,25 @@
 //! and exit status reach the agent byte for byte. With no ambient context
 //! [`run`] declines and the caller execs, exactly as before. Reads, ETag-served
 //! routes and unclassified writes are never touched.
+//!
+//! Every argv that creates content is spanned (#17574), by the same rule that
+//! classifies the span ([`route::creates_content`]): a creation with no span
+//! would be missing from the content-creation count.
+//!
+//! The front is also where a write that did **not** come from the daemon
+//! asks the captain for its content-creation permit (#17578, [`gate`]): a
+//! script's `gh pr create`, a role agent's `gh issue comment`, a review. The
+//! daemon's own spawns ask in the facade ([`GhInvocation::execute`]) and mark
+//! their child, so a `gh` that is this front never asks twice.
 
 use std::ffi::OsString;
 use std::path::Path;
 
+use crate::fleet_dispatch::write_permit;
 use crate::gh_invocation::billing::{Billing, BillingClass};
 use crate::gh_invocation::telemetry::{self, InvocationSpan, Outcome};
 use crate::gh_invocation::{
-    accounting, transparent, AccessIntent, GhBinSource, GhInvocation, GhTarget, Operation,
+    accounting, route, transparent, AccessIntent, GhBinSource, GhInvocation, GhTarget, Operation,
     ParentContext,
 };
 
@@ -37,13 +48,19 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 /// The `github.operation` of a write `gh` argv the front spans, or `None`
-/// for anything else (reads, and writes this slice does not span).
+/// for anything else (reads, and writes that are not spanned).
 #[must_use]
 pub fn operation_of(args: &[String]) -> Option<&'static str> {
-    let (command, verb) = (args.first()?, args.get(1)?);
     if has_flag(args, "--help") || args.iter().any(|a| a == "-h" || a == "--web" || a == "-w") {
         return None;
     }
+    comment_or_edit_of(args).or_else(|| creation_of(args))
+}
+
+/// The pull request and comment writes spanned whether or not they create
+/// content (#13170).
+fn comment_or_edit_of(args: &[String]) -> Option<&'static str> {
+    let (command, verb) = (args.first()?, args.get(1)?);
     match (command.as_str(), verb.as_str()) {
         ("pr", "create") => Some("pr.create"),
         ("pr" | "issue", "comment") => Some(if has_flag(args, "--delete-last") {
@@ -68,6 +85,29 @@ pub fn operation_of(args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Any other content creation (#17574): an issue, a review, a closing or
+/// reopening comment, a `gh api` `POST`, under any alias or behind a leading
+/// global flag.
+fn creation_of(args: &[String]) -> Option<&'static str> {
+    if !route::creates_content(args) {
+        return None;
+    }
+    Some(match route::classify(args).command {
+        "api" => "api.rest",
+        "issue create" | "issue new" => "issue.create",
+        "issue comment" | "pr comment" => "comment.create",
+        "issue close" => "issue.close",
+        "issue reopen" => "issue.reopen",
+        "pr create" | "pr new" => "pr.create",
+        "pr close" => "pr.close",
+        "pr reopen" => "pr.reopen",
+        "pr review" => "pr.review",
+        "pr revert" => "pr.revert",
+        // A creation the classifier learns before this table is still spanned.
+        _ => "content.create",
+    })
+}
+
 /// The head a `pr create` publishes: `HEAD` of `cwd`, which is the branch
 /// `gh` itself would use. `None` — not a guess — when the call names its
 /// head (`--head`) or `HEAD` cannot be read.
@@ -88,9 +128,69 @@ fn head_sha(args: &[String], cwd: Option<&Path>) -> Option<String> {
     }
 }
 
+/// Ask the captain for `args`' content-creation permit (#17578), the way
+/// the daemon facade does for its own `gh` spawns — so a write that reaches
+/// GitHub through the front (a script's `gh pr create`, a role agent's
+/// `gh issue comment`) is paced exactly like one the daemon sends itself.
+///
+/// `None` when there is nothing to ask: the argv creates no content the
+/// budget paces (a read, a label or body edit), this host is not in fleet
+/// mode, or `booked` — a daemon facade spawned this front and asked for the
+/// write itself (`LOOM_GH_BOOKED`), or its parent already holds the permit
+/// ([`write_permit::PERMITTED_ENV`]): one write, one permit.
+///
+/// Blocking: it waits for a permit up to `LOOM_WRITE_PERMIT_WAIT_SECS`.
+pub fn gate(args: &[String], booked: bool) -> Option<write_permit::Answer> {
+    use crate::gh_invocation::AccessIntent;
+    if booked || env_on(write_permit::PERMITTED_ENV) || !write_permit::asking_enabled() {
+        return None;
+    }
+    let class = write_permit::class_for_argv(args, AccessIntent::Write, None)?;
+    // `Off` (no captain configured for this host) asked nothing: report it
+    // as `None` like every other "nothing to ask", so `Some(_)` always means
+    // the captain was asked and answered.
+    match write_permit::acquire(
+        &write_permit::ambient_root(),
+        crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
+        class,
+        write_permit::wait_from_env(),
+    ) {
+        write_permit::Answer::Off => None,
+        answer => Some(answer),
+    }
+}
+
+fn env_on(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+
+/// The `github.operation` of a gated write the span table has no name for:
+/// `pr merge`, and the `api` merge's `PUT` is still a REST write. A merge is
+/// not content creation (#17574's vocabulary), so it is spanned only when a
+/// permit is held.
+fn permitted_op(args: &[String]) -> &'static str {
+    match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("pr"), Some("merge")) => "pr.merge",
+        _ => "api.rest",
+    }
+}
+
 /// Run `raw` as a spanned child of `next` and return its exit code, or `None`
-/// when this call is not spanned (not a classified write, or no ambient trace
+/// when this call is not spanned (not a spanned write, or no ambient trace
 /// context) and the caller must exec as before.
+///
+/// `booked` is whether a `gh` facade invocation spawned this front (its
+/// child carries [`crate::gh_invocation::BOOKED_ENV`]): that caller's span is
+/// the same GitHub call, so this span leaves the content creation to it
+/// (`github.write_class` `other_write`, #17574) and the fleet's count of
+/// `content_creating` spans sees one per creation.
+///
+/// `gate` is the captain's answer for this write ([`gate`]; `None` when
+/// nothing was asked). A grant makes the call a child whatever the trace
+/// context — there has to be an "after" to answer the permit with
+/// ([`write_permit::settle`]) — and its stderr is tee'd, so GitHub's
+/// content-creation block ([`write_permit::Settled::Blocked`]) is reported
+/// with its `Retry-After`. A wait never reaches here: the caller exits 75.
 #[must_use]
 pub fn run(
     next: &Path,
@@ -98,30 +198,54 @@ pub fn run(
     sentinel: (&str, OsString),
     cwd: Option<&Path>,
     repo: Option<&str>,
+    booked: bool,
+    gate: Option<&write_permit::Answer>,
 ) -> Option<i32> {
     let args = raw
         .iter()
         .map(|a| a.to_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()?;
-    let op = operation_of(&args)?;
-    // The facade's own gate: an ambient `LOOM_TRACEPARENT`, nothing else.
-    let parent = ParentContext::ambient();
-    if matches!(parent, ParentContext::Missing) {
+    let spanned = operation_of(&args);
+    let permit = gate.and_then(write_permit::Answer::permit).cloned();
+    if spanned.is_none() && permit.is_none() {
         return None;
     }
+    // The facade's own gate: an ambient `LOOM_TRACEPARENT`, nothing else —
+    // unless a permit is held, which needs the child run to be answered.
+    let parent = ParentContext::ambient();
+    if matches!(parent, ParentContext::Missing) && permit.is_none() {
+        return None;
+    }
+    let op = spanned.unwrap_or_else(|| permitted_op(&args));
     let target = repo
         .and_then(|r| GhTarget::repo(r).ok())
         .unwrap_or(GhTarget::None);
     let inv = GhInvocation::new(Operation::new(op), AccessIntent::Write, target, NO_DEADLINE)
         .args(raw)
         .parent(parent);
-    let mut span = InvocationSpan::open(&inv);
+    let mut span = InvocationSpan::open(&inv).with_creation_counted_by_caller(booked);
     if op == "pr.create" {
         span = span.with_head_sha(head_sha(&args, cwd).as_deref());
     }
-    let result = transparent::run_inherited(next, raw, &[sentinel]);
-    let result = result.map_err(crate::proc_exec::ExecError::Spawn);
+    let env = [sentinel];
+    let (result, stderr): (Result<std::process::ExitStatus, crate::proc_exec::ExecError>, String) =
+        if permit.is_some() {
+            match transparent::run_tee_stderr(next, raw, &env) {
+                Ok((status, tail)) => (Ok(status), tail),
+                Err(e) => (Err(crate::proc_exec::ExecError::Spawn(e)), String::new()),
+            }
+        } else {
+            (
+                transparent::run_inherited(next, raw, &env)
+                    .map_err(crate::proc_exec::ExecError::Spawn),
+                String::new(),
+            )
+        };
     let (outcome, code) = telemetry::classify_passthrough(&result);
+    if let Some(permit) = &permit {
+        let success = matches!(&result, Ok(status) if status.success());
+        write_permit::settle(&Some(permit.clone()), write_permit::Settled::of(success, &stderr));
+    }
     let env_token = ["GH_TOKEN", "GITHUB_TOKEN"]
         .iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));

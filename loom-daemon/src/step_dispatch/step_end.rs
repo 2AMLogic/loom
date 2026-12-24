@@ -321,6 +321,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
             Some(outcome_ledger::BROKER_UNAVAILABLE)
         }
+        // #16710: a protected merge no host-checkout runtime could take.
+        crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON => {
+            Some(outcome_ledger::HOST_CHECKOUT_REQUIRED)
+        }
         // #16802: a Builder draw escalated to Codex that found no Codex seat
         // is a wait for headroom, so it cools down like a pool gate — the
         // fixed refusal cooldown, never the doubling admission streak.
@@ -363,33 +367,34 @@ fn refusal_ledger_reason(
 
 /// Record a spawn-time refusal of `(item, role)` in the ledger, so the next
 /// draw skips the pair while it cools down and the `claim_lost` counter
-/// counts (the integrated review's M1).
+/// counts (the integrated review's M1). For a pending worktree relaunch,
+/// return its next wait so the captain can keep the reservation.
 pub fn record_refusal(
     root: &Path,
     registry: &Arc<Mutex<SweepRegistry>>,
     request: &StepSpawnRequest,
     refusal: Option<&StepRefusal>,
     retried_pool: bool,
-) {
-    let Some(reason) = refusal_ledger_reason(refusal, retried_pool) else {
-        return;
-    };
-    let run = StepRun {
-        item: request.item,
-        step: request.role,
-        sweep_id: String::new(),
-        outcome: outcome_ledger::StepOutcome::new(outcome_ledger::OutcomeClass::Refused, reason),
-        ran_for: std::time::Duration::ZERO,
-        failure_class: None,
-        attempt: None,
-        // #16802: no session ran, so no attempt is counted.
-        inputs: None,
-    };
-    let Ok(mut reg) = registry.lock() else {
-        return;
-    };
-    let mut forge = refusal_forge(&reg, root);
-    reg.record_step_outcome(&run, &mut forge);
+) -> Option<u64> {
+    let mut reg = registry.lock().ok()?;
+    if let Some(reason) = refusal_ledger_reason(refusal, retried_pool) {
+        let run = StepRun {
+            item: request.item,
+            step: request.role,
+            sweep_id: String::new(),
+            outcome: outcome_ledger::StepOutcome::new(
+                outcome_ledger::OutcomeClass::Refused,
+                reason,
+            ),
+            ran_for: std::time::Duration::ZERO,
+            failure_class: None,
+            attempt: None,
+            inputs: None,
+        };
+        let mut forge = refusal_forge(&reg, root);
+        reg.record_step_outcome(&run, &mut forge);
+    }
+    reg.relaunch_wait_secs(request.item, request.role)
 }
 
 /// The forge a spawn-time refusal's ledger write goes through (#12621): the
@@ -1388,6 +1393,7 @@ mod tests {
                 runtime: None,
                 pr_recovery: None,
                 hold_observation: None,
+                rate_limit: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

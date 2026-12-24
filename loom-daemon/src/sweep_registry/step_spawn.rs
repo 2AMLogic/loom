@@ -75,6 +75,11 @@
 //! `LOOM_MERGE_QUEUE_BROKER_REQUIRED`, so a session that cannot see the
 //! requirement still refuses before any grant.
 //!
+//! A protected merge (#16710) is barred the same way, for that PR alone:
+//! registering its revert watch needs the host daemon's control socket. With
+//! no host-checkout runtime left the step is refused
+//! [`placement::HOST_CHECKOUT_REQUIRED_REASON`].
+//!
 //! # The Codex escalation (#16802)
 //!
 //! After two Builder attempts on an issue ran on the GLM route and failed
@@ -96,20 +101,39 @@
 //! is sent back as `refuse` with its token, and the step's end as `release`.
 //! With the flag off the call is never made.
 //!
+//! # A deferred lease comment (#17576)
+//!
+//! A merge, a review or a fix may start on the captain's grant while the
+//! captain's write gate stands (GitHub blocked content creation, or the
+//! fleet's budget is out), by the operator's `defer-write` ruling of
+//! 2026-12-22. Such a step asks with `defer_lease`, and a grant answered
+//! `lease_deferred` changes two things here and nothing else: the pre-claim
+//! runs every check of `lease pr claim` and writes nothing
+//! (`--lease-deferred`), and after the spawn the daemon writes the comment
+//! itself ([`lease`]) once the gate admits it. Until then the step's claim
+//! is the captain's table alone; the session's own `lease pr` reads the
+//! deferral beside its lease file. A Builder's claim is never deferred: its
+//! label flip is idempotent, so its lease comment's forge order is its only
+//! cross-host mutex. Nor is a granted Doctor's: the cycle grant is consumed
+//! only once the step holds its lease.
+//!
 //! # After the spawn
 //!
 //! Every step's lease is renewed while it runs ([`lease`]); every step has
 //! its role's timeout, and the reaper kills a step past it ([`timeout`]);
 //! its end emits the role tick's capture ([`capture`]).
 
+use super::lease_step::LeaseWrite;
 use super::*;
 use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
+use crate::main_ci_watch::placement;
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
 use crate::pr_planning::CiGateReading;
 use crate::runtime_preference::role_draw::RoleDrawRecord;
 use crate::step_dispatch::{
     doctor_grant::Reservation,
     glm_escalation::{self, Escalation},
+    rate_limit_retry::{self, RelaunchPlan},
 };
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
@@ -121,6 +145,7 @@ pub(super) mod claude_command;
 pub(crate) use claude_command::UNRESOLVED;
 pub mod draw_claims;
 pub mod ended;
+pub(crate) mod failure_facts;
 pub mod launch_gate;
 pub(crate) mod lease;
 mod pool_state;
@@ -185,6 +210,11 @@ pub struct StepSpawnRequest {
     /// granted head — and the session's prompt carries its scope. `None`
     /// for every other step.
     pub cycle_grant: Option<crate::champion_hold::doctor_grant::Grant>,
+    /// #16710: this Champion merge step's PR is a protected merge at its live
+    /// head, so only a session that can register the revert watch with the
+    /// host daemon may take it: the launch bars private-clone containment
+    /// ([`crate::main_ci_watch::placement`]). `false` for every other step.
+    pub host_checkout: bool,
 }
 
 impl StepSpawnRequest {
@@ -204,6 +234,7 @@ impl StepSpawnRequest {
             inputs: None,
             exclude_runtimes: Vec::new(),
             cycle_grant: None,
+            host_checkout: false,
         }
     }
 
@@ -261,6 +292,11 @@ pub struct StepRefusal {
     /// facts the spawn records as a route hold. `None` for every other
     /// refusal.
     pub writer_limit: Option<Box<crate::writer_limit::WriterLimited>>,
+    /// GitHub's content-creation block behind a `content_creation_blocked`
+    /// refusal (#17575): the handoff the claim child emitted (or the lease
+    /// comment's own stderr, for a Builder step), so `give_back` tells the
+    /// captain, which holds the fleet. `None` for every other refusal.
+    pub content_block: Option<Box<crate::writer_limit::ContentBlock>>,
     /// The runtime reported no usable seat. The captain and the local draw
     /// both use this signal to back off after a launch refusal.
     pub(crate) seat_unavailable: bool,
@@ -280,10 +316,26 @@ impl StepRefusal {
             captain: None,
             hold_secs: None,
             writer_limit: None,
+            content_block: None,
             seat_unavailable: false,
             ci_gate: None,
             escalation: None,
         }
+    }
+
+    /// #17575: GitHub refused the lease comment as content creation
+    /// (`block`): no claim taken, and the captain is told, so every host
+    /// stands down until the block lifts.
+    pub(crate) fn content_block(block: crate::writer_limit::ContentBlock) -> Self {
+        let mut refusal = Self::new(
+            crate::writer_limit::CONTENT_BLOCK_OUTCOME,
+            format!(
+                "GitHub blocked content creation ({}) — no claim taken; the captain holds the fleet",
+                block.stage.as_str()
+            ),
+        );
+        refusal.content_block = Some(Box::new(block));
+        refusal
     }
 
     /// #16802: the refusal of a draw this escalation pinned to Codex.
@@ -329,31 +381,36 @@ pub(crate) fn captain_claim(
     item: u32,
     role: StepRole,
     inputs: Option<&crate::fleet_dispatch::table::Inputs>,
+    defer_lease: bool,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role, inputs) {
+    match crate::fleet_dispatch::worker::claim(root, item, role, inputs, defer_lease) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
     }
 }
 
-/// Give a granted claim back: tell the server why the step did not run, and
-/// name the assignment on the refusal's span (#12450).
-pub(crate) fn give_back(
-    grant: Option<&crate::fleet_dispatch::worker::Grant>,
-    mut refusal: StepRefusal,
-) -> StepRefusal {
-    if let Some(grant) = grant {
-        let reason = if refusal.seat_unavailable {
-            crate::session_exec::refusal::SEAT_BUSY_REASON
-        } else {
-            refusal.reason
-        };
-        crate::fleet_dispatch::worker::refuse(grant, reason);
-        refusal.assignment_id = Some(grant.assignment_id.as_str().into());
-    }
-    refusal
+/// Return the captain grant after the caller has accounted for the refusal.
+fn give_back(
+    grant: &crate::fleet_dispatch::worker::Grant,
+    refusal: &StepRefusal,
+    relaunch_in_s: Option<u64>,
+) {
+    let reason = if refusal.seat_unavailable {
+        crate::session_exec::refusal::SEAT_BUSY_REASON
+    } else {
+        refusal.reason
+    };
+    crate::fleet_dispatch::worker::refuse_for_relaunch(
+        grant,
+        reason,
+        refusal
+            .content_block
+            .as_deref()
+            .and_then(|b| b.retry_after_s),
+        relaunch_in_s,
+    );
 }
 
 impl std::fmt::Display for StepRefusal {
@@ -395,6 +452,26 @@ impl StepLaunch {
     pub(crate) fn runtime(&self) -> Option<&str> {
         self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
     }
+}
+
+/// The runtimes a launch must leave out (#16709's request exclusions, and a
+/// fallback relaunch's given-up runtimes, #16601), without copying the
+/// request's list when there is nothing to add.
+fn launch_exclusions<'a>(
+    request: &'a StepSpawnRequest,
+    relaunch: Option<&RelaunchPlan>,
+) -> std::borrow::Cow<'a, [String]> {
+    let given_up = relaunch.map(RelaunchPlan::excluded).unwrap_or_default();
+    if given_up.is_empty() {
+        return std::borrow::Cow::Borrowed(&request.exclude_runtimes);
+    }
+    let mut all = request.exclude_runtimes.clone();
+    for runtime in given_up {
+        if !all.contains(runtime) {
+            all.push(runtime.clone());
+        }
+    }
+    std::borrow::Cow::Owned(all)
 }
 
 /// #16709: an independent-review Judge step (`request.exclude_runtimes`
@@ -675,15 +752,19 @@ pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepR
 /// The refusal of a `champion_merge` launch whose admission was rejected
 /// (#16588): `broker_unavailable` when the target requires the host's status
 /// broker and the one-line rejection says a private-clone session was barred
-/// for it — so no host-checkout runtime was left on this worker — else the
-/// ordinary `runtime_rejected`. Pure.
+/// for it — so no host-checkout runtime was left on this worker. A protected
+/// merge barred for its revert watch (#16710) is `host_checkout_required` the
+/// same way. Anything else is the ordinary `runtime_rejected`. Pure.
 pub(crate) fn launch_refusal(
     rejection: &crate::runtime_admission::RuntimeRejection,
     broker_target: Option<&str>,
+    host_checkout: bool,
 ) -> StepRefusal {
     let line = rejection.refusal_line();
     if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
         StepRefusal::new(status_route::BROKER_UNAVAILABLE_REASON, line)
+    } else if host_checkout && line.contains(placement::HOST_CHECKOUT_CONTAINMENT_NOTE) {
+        StepRefusal::new(placement::HOST_CHECKOUT_REQUIRED_REASON, line)
     } else {
         StepRefusal::new("runtime_rejected", line)
     }
@@ -836,47 +917,57 @@ impl SweepRegistry {
         let episode_start = Utc::now();
         self.flip_label_to_building(item)
             .map_err(|e| StepRefusal::new("label_flip_failed", format!("{e:#}")))?;
-        let wrote = self.write_lease_comment_for(item, sweep_id, Some(StepRole::Builder));
+        let comment = self.write_lease_comment_for(item, sweep_id, Some(StepRole::Builder));
         self.note_label_flip(item);
-        let (loss, refusal) = if !wrote {
-            (
+        let wrote = comment == LeaseWrite::Written;
+        let (loss, refusal) = match comment {
+            LeaseWrite::Written => {
+                match self.resolve_lease_order_strict(item, sweep_id, episode_start) {
+                    LeaseOrderDecision::Proceed => return Ok(()),
+                    LeaseOrderDecision::Unverified => (
+                        Loss::Unverified,
+                        StepRefusal::new(
+                            "claim_unverified",
+                            "the lease order could not be read back",
+                        ),
+                    ),
+                    LeaseOrderDecision::Yield {
+                        earliest_host,
+                        earliest_sweep_id,
+                    } => {
+                        let detail = format!(
+                            "a peer's earlier lease holds it ({earliest_host} {earliest_sweep_id})"
+                        );
+                        (
+                            Loss::Peer {
+                                host: earliest_host,
+                                sweep: earliest_sweep_id,
+                            },
+                            StepRefusal::new("claim_lost", detail),
+                        )
+                    }
+                    // Not produced in the strict mode; a refusal is the safe reading.
+                    LeaseOrderDecision::YieldToLeaselessClaim { .. } => (
+                        Loss::Peer {
+                            host: "leaseless".to_string(),
+                            sweep: "leaseless".to_string(),
+                        },
+                        StepRefusal::new("claim_lost", "a leaseless claim holds it"),
+                    ),
+                }
+            }
+            // #17575: GitHub refused the write as content creation: no claim
+            // is taken, and the refusal tells the captain, which holds the fleet.
+            LeaseWrite::ContentBlocked(block) => {
+                (Loss::Unverified, StepRefusal::content_block(block))
+            }
+            LeaseWrite::Failed => (
                 Loss::Unverified,
                 StepRefusal::new(
                     "claim_unverified",
                     "the Builder lease comment could not be written",
                 ),
-            )
-        } else {
-            match self.resolve_lease_order_strict(item, sweep_id, episode_start) {
-                LeaseOrderDecision::Proceed => return Ok(()),
-                LeaseOrderDecision::Unverified => (
-                    Loss::Unverified,
-                    StepRefusal::new("claim_unverified", "the lease order could not be read back"),
-                ),
-                LeaseOrderDecision::Yield {
-                    earliest_host,
-                    earliest_sweep_id,
-                } => {
-                    let detail = format!(
-                        "a peer's earlier lease holds it ({earliest_host} {earliest_sweep_id})"
-                    );
-                    (
-                        Loss::Peer {
-                            host: earliest_host,
-                            sweep: earliest_sweep_id,
-                        },
-                        StepRefusal::new("claim_lost", detail),
-                    )
-                }
-                // Not produced in the strict mode; a refusal is the safe reading.
-                LeaseOrderDecision::YieldToLeaselessClaim { .. } => (
-                    Loss::Peer {
-                        host: "leaseless".to_string(),
-                        sweep: "leaseless".to_string(),
-                    },
-                    StepRefusal::new("claim_lost", "a leaseless claim holds it"),
-                ),
-            }
+            ),
         };
         Err(self.roll_back_builder_claim(item, sweep_id, wrote, &loss, episode_start, refusal))
     }
@@ -884,6 +975,9 @@ impl SweepRegistry {
     /// Undo a step's claim: the forge claim when one was taken (`claimed`), and
     /// the lock.
     fn unwind_step_claim(&mut self, item: u32, role: StepRole, sweep_id: &str, claimed: bool) {
+        // #17576: no step runs under a spawn that did not happen, so nothing
+        // writes its deferred lease comment.
+        crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {
@@ -946,13 +1040,11 @@ impl SweepRegistry {
             if reason == "token_selection_failed" {
                 self.record_role_tick_pool_exhausted(role.role_name());
             }
-            let refusal = give_back(
-                assignment.as_ref(),
-                StepRefusal::new(
-                    reason,
-                    format!("step preflight refused the launch; see {}", log_path.display()),
-                ),
+            let mut refusal = StepRefusal::new(
+                reason,
+                format!("step preflight refused the launch; see {}", log_path.display()),
             );
+            refusal.assignment_id = assignment.as_ref().map(|g| g.assignment_id.as_str().into());
             self.record_step_dispatch(
                 &request,
                 dispatch_step::RESULT_REFUSED,
@@ -1233,28 +1325,47 @@ impl SweepRegistry {
     /// `escalation` (#16802) pins the admission to Codex: a Builder draw on an
     /// issue whose last two GLM-route attempts failed. A launch it cannot
     /// serve is refused [`glm_escalation::WAIT_REASON`], never on Claude.
+    #[cfg(test)]
     pub(crate) fn resolve_step_launch(
         config: &SweepRegistryConfig,
         request: &StepSpawnRequest,
         escalation: Option<&Escalation>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
-        let launch = Self::admit_step_launch(config, request, escalation).map_err(|refusal| {
-            if !request.exclude_runtimes.is_empty()
-                && matches!(refusal.reason, "runtime_rejected" | "no_token_pool" | "pool_exhausted")
-            {
-                StepRefusal::new(
-                    crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
-                    format!(
-                        "no independent runtime for #{} (excluding {}): {}",
-                        request.item,
-                        request.exclude_runtimes.join(", "),
-                        refusal.detail
-                    ),
-                )
-            } else {
-                refusal
-            }
-        })?;
+        Self::resolve_step_relaunch(config, request, escalation, None)
+    }
+
+    /// [`Self::resolve_step_launch`] for a launch that may be a rate-limited
+    /// step's relaunch (#16601): `relaunch` runs it on the runtime it ran
+    /// on, or on the walk's next eligible runtime once that one's budget is
+    /// spent, and never in a private-clone session, which cannot see the
+    /// worktree the refused launch left its edits in.
+    pub(crate) fn resolve_step_relaunch(
+        config: &SweepRegistryConfig,
+        request: &StepSpawnRequest,
+        escalation: Option<&Escalation>,
+        relaunch: Option<&RelaunchPlan>,
+    ) -> std::result::Result<StepLaunch, StepRefusal> {
+        let launch =
+            Self::admit_step_launch(config, request, escalation, relaunch).map_err(|refusal| {
+                if !request.exclude_runtimes.is_empty()
+                    && matches!(
+                        refusal.reason,
+                        "runtime_rejected" | "no_token_pool" | "pool_exhausted"
+                    )
+                {
+                    StepRefusal::new(
+                        crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
+                        format!(
+                            "no independent runtime for #{} (excluding {}): {}",
+                            request.item,
+                            request.exclude_runtimes.join(", "),
+                            refusal.detail
+                        ),
+                    )
+                } else {
+                    refusal
+                }
+            })?;
         match excluded_runtime_refusal(request, &launch) {
             Some(refusal) => Err(refusal),
             None => Ok(launch),
@@ -1265,6 +1376,7 @@ impl SweepRegistry {
         config: &SweepRegistryConfig,
         request: &StepSpawnRequest,
         escalation: Option<&Escalation>,
+        relaunch: Option<&RelaunchPlan>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
         use crate::role_runner::model_resolution as models;
         let root = &config.workspace_root;
@@ -1344,8 +1456,21 @@ impl SweepRegistry {
             }
             _ => None,
         };
+        // #16710: a protected merge registers its revert watch with the host
+        // daemon, whose control socket no private-clone session mounts. Only
+        // that PR's merge step is barred; ordinary merges keep private seats.
+        let host_checkout = role == StepRole::ChampionMerge && request.host_checkout;
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
+        } else if host_checkout {
+            containment.bar_containment(placement::HOST_CHECKOUT_CONTAINMENT_NOTE);
+        }
+        // #16601: a relaunch must run where the refused session's worktree
+        // is, the host checkout. Bar containment, so the walk never offers a
+        // private-clone session, which cannot see that worktree — and whose
+        // own dirty clone refuses preparation anyway.
+        if relaunch.is_some() {
+            containment.bar_containment(rate_limit_retry::CONTAINMENT_NOTE);
         }
         let mut preparer = claude_command::StepPreparer {
             config,
@@ -1353,6 +1478,9 @@ impl SweepRegistry {
             seats: containment,
             command: Default::default(),
         };
+        // #16601: an escalation in force wins over the relaunch's placement.
+        let relaunch = relaunch.filter(|_| escalation.is_none());
+        let exclusions = launch_exclusions(request, relaunch);
         let statically = crate::runtime_preference::admit_static(
             root,
             name,
@@ -1360,7 +1488,7 @@ impl SweepRegistry {
             None,
             None,
             &mut preparer,
-            &request.exclude_runtimes,
+            &exclusions,
         );
         let logs = root.join(".loom").join("logs");
         let chosen = crate::role_runner::runtime_preflight::check(
@@ -1370,7 +1498,8 @@ impl SweepRegistry {
             Some(&statically),
             &mut preparer,
             escalation,
-            &request.exclude_runtimes,
+            relaunch,
+            &exclusions,
         )
         .map_err(|outcome| {
             if preparer.command.skipped {
@@ -1384,7 +1513,7 @@ impl SweepRegistry {
             }
             let refusal = match &outcome {
                 crate::role_runner::RoleTickOutcome::RuntimeRejected(rejection) => {
-                    launch_refusal(rejection, broker_target.as_deref())
+                    launch_refusal(rejection, broker_target.as_deref(), host_checkout)
                 }
                 other => refusal_of(other),
             };
@@ -1406,7 +1535,7 @@ impl SweepRegistry {
         let admitted = match chosen.admitted.map_or(statically, Ok) {
             Ok(admitted) => admitted,
             Err(rejection) => {
-                return Err(launch_refusal(&rejection, broker_target.as_deref())
+                return Err(launch_refusal(&rejection, broker_target.as_deref(), host_checkout)
                     .with_seat_unavailable(preparer.seats.seat_unavailable()));
             }
         };

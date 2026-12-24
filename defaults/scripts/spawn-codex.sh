@@ -767,7 +767,7 @@ if [[ "$HAS_PROMPT" == "true" && -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${LOOM_CO
     fi
     _daemon_bin="$(loom_locate_daemon_bin "$WORKSPACE")"
     if [[ -z "$_daemon_bin" ]] \
-        || ! "$_daemon_bin" tokens select --help 2>&1 | grep -q -- '--provider'; then
+        || ! { _select_help="$("$_daemon_bin" tokens select --help 2>&1)" && grep -q -- '--provider' <<< "$_select_help"; }; then
         log_error "No loom-daemon binary supporting provider-aware account selection was found."
         exit 78
     fi
@@ -1360,7 +1360,7 @@ if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
     _codex_prof_role="$(loom_extract_prompt_role "$PROMPT")"
     _codex_prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_codex_prof_role")"
-    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$PROMPT")"
+    _codex_prof_eff="$(loom_resolve_effective_prompt_profile "$_codex_prof_req" "codex" "${EFFECTIVE_MODEL:-${EXPLICIT_MODEL:-${LOOM_MODEL:-}}}" "$PROMPT" "${WORKSPACE:-$(pwd)}")"
     if [[ "$_codex_prof_eff" == "minimal" ]]; then
         PROMPT="$(loom_expand_role_prompt "$PROMPT" "${WORKSPACE:-$(pwd)}" "minimal")"
     fi

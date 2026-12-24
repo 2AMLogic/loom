@@ -17,6 +17,15 @@
 //!   only for issue sweeps (`dispatch.rs`), while `child_env_markers` told
 //!   every step it was renewed; a Builder step now takes that path, every
 //!   other step this one.
+//! - **A deferred lease comment** (#17576): when the captain's grant let the
+//!   step start while its write gate stood, there is no lease to attach to.
+//!   The pre-claim ran the checks and wrote nothing (`--lease-deferred`),
+//!   and once the child exists the daemon writes the comment itself
+//!   ([`SweepRegistry::spawn_deferred_lease_writer`]): `lease pr claim
+//!   --write-deferred --watch-pid <child>`, which asks the gate for the
+//!   write's permit, posts nothing once the child has ended, and on landing
+//!   starts the renewer as an ordinary claim would. Until it lands the
+//!   step's claim is the captain's table alone.
 //! - **Reap**, when the step ends: `lease pr reap` for every lease still
 //!   listed, as the role runner does for a timed-out run (#11931), so a peer
 //!   need not wait out the TTL.
@@ -34,6 +43,20 @@ const EXIT_ACTIVE: i32 = 7;
 /// The deadline for one `lease pr claim`: bounded reads and one post, each
 /// with its own `gh` deadline (as `pr_lease_reap::REAP_TIMEOUT`).
 const CLAIM_TIMEOUT: Duration = pr_lease_reap::REAP_TIMEOUT;
+
+/// #17576: how long a deferred lease comment's writer asks the gate in one
+/// attempt, and the deadline of the attempt around it (the claim's own
+/// bounded reads and post after the wait).
+const DEFERRED_PERMIT_WAIT: Duration = crate::cli::pr_lease::DEFERRED_PERMIT_WAIT;
+const DEFERRED_WRITE_TIMEOUT: Duration = crate::cli::pr_lease::DEFERRED_WRITE_TIMEOUT;
+
+/// #17576: how long the writer of a deferred lease comment keeps asking the
+/// gate while the step runs. A hold is at most 15 minutes (`MAX_HOLD`), a
+/// re-armed one longer; past this the comment is left unwritten.
+const DEFERRED_LEASE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// #17576: the pause between two attempts a closed gate refused.
+const DEFERRED_WRITE_RETRY: Duration = Duration::from_secs(15);
 
 /// The `lease pr` argv (after the binary) for a step's lease: the pre-claim
 /// (`claim`, no `watch_pid`), or the renewal start (`attach --watch-pid`,
@@ -76,6 +99,45 @@ pub(crate) fn claim_args(
     args.extend([
         "--workspace".to_string(),
         root.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+/// The pre-claim's argv ([`claim_args`], no watched pid) for a step whose
+/// lease comment is deferred (#17576): every check, nothing written. Pure.
+#[must_use]
+pub(crate) fn pre_claim_args(
+    root: &Path,
+    item: u32,
+    role: StepRole,
+    sweep_id: &str,
+    runtime: Option<&str>,
+    lease_deferred: bool,
+) -> Vec<String> {
+    let mut args = claim_args(root, item, role, sweep_id, None, runtime);
+    if lease_deferred {
+        args.push("--lease-deferred".to_string());
+    }
+    args
+}
+
+/// The argv of a deferred step's lease writer (#17576): the ordinary claim,
+/// watching the child it is written for, asking the captain's gate before
+/// the post. Pure.
+#[must_use]
+pub(crate) fn deferred_write_args(
+    root: &Path,
+    item: u32,
+    role: StepRole,
+    sweep_id: &str,
+    pid: u32,
+    runtime: Option<&str>,
+) -> Vec<String> {
+    let mut args = claim_args(root, item, role, sweep_id, None, runtime);
+    args.extend([
+        "--watch-pid".to_string(),
+        pid.to_string(),
+        "--write-deferred".to_string(),
     ]);
     args
 }
@@ -225,27 +287,14 @@ impl SweepRegistry {
                 return None;
             }
         };
-        let root = &self.config.workspace_root;
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .current_dir(root)
-            .env(pr_lease_reap::LEASE_FILE_ENV, pr_lease_reap::path_for(root, sweep_id))
-            .stdin(Stdio::null())
-            // The claim's stdout is its typed handoff channel (#13746); on a
-            // won claim it stays the `host sweep` line, on a stand-down the
-            // bounded writer facts. Piped for every verb; nobody reads the
-            // renewal's.
-            .stdout(Stdio::piped())
-            .stderr(if pipe_stderr {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        if let Some(gh) = &self.config.gh_bin {
-            cmd.env("LOOM_GH_BIN", gh);
-        }
-        crate::credential_preflight::apply_gh_config_for_root(&mut cmd, root);
-        Some(cmd)
+        Some(lease_command_with(
+            &bin,
+            &self.config.workspace_root,
+            sweep_id,
+            args,
+            pipe_stderr,
+            self.config.gh_bin.as_deref(),
+        ))
     }
 
     /// The pre-claim's `lease pr claim` command, built under the lock and
@@ -256,10 +305,11 @@ impl SweepRegistry {
         role: StepRole,
         sweep_id: &str,
         runtime: Option<&str>,
+        lease_deferred: bool,
     ) -> Option<Command> {
         let root = &self.config.workspace_root;
         let _ = std::fs::remove_file(pr_lease_reap::path_for(root, sweep_id));
-        let args = claim_args(root, item, role, sweep_id, None, runtime);
+        let args = pre_claim_args(root, item, role, sweep_id, runtime, lease_deferred);
         self.lease_command(sweep_id, &args, true)
     }
 
@@ -282,6 +332,12 @@ impl SweepRegistry {
             drop(self.start_lease_renewal_loop(item, sweep_id, pid, log_path));
             return;
         }
+        // #17576: the deferral's record was written just before the spawn,
+        // so a step that has one started without its lease comment.
+        if pr_lease_reap::deferred_path_for(&self.config.workspace_root, sweep_id).exists() {
+            self.spawn_deferred_lease_writer(item, role, sweep_id, pid, runtime);
+            return;
+        }
         let args =
             claim_args(&self.config.workspace_root, item, role, sweep_id, Some(pid), runtime);
         let Some(cmd) = self.lease_command(sweep_id, &args, false) else {
@@ -299,6 +355,84 @@ impl SweepRegistry {
             });
         if let Err(e) = spawned {
             log::warn!("sweep_registry: {sweep_id}: no lease-renewal thread ({e})");
+        }
+    }
+
+    /// #17576: write a deferred step's lease comment once the captain's
+    /// write gate admits it. The step already runs: the pre-claim ran every
+    /// check and wrote nothing, so there is no lease to attach a renewer to.
+    /// A detached thread runs `lease pr claim --write-deferred --watch-pid
+    /// <child>` for the step until the comment lands (the claim then starts
+    /// the renewer itself), the step ends, the claim's own checks refuse it,
+    /// or [`DEFERRED_LEASE_DEADLINE`] passes — each attempt asking the gate
+    /// for the write's permit and waiting as long as
+    /// [`DEFERRED_PERMIT_WAIT`]. An attempt that outlives the step posts
+    /// nothing. Past the deadline the comment is never written: the step ran
+    /// on the captain's claim with no forge record of its lease, which is
+    /// the audit trail's degradation during a hold, and is logged as such.
+    fn spawn_deferred_lease_writer(
+        &self,
+        item: u32,
+        role: StepRole,
+        sweep_id: &str,
+        pid: u32,
+        runtime: Option<&str>,
+    ) {
+        let root = &self.config.workspace_root;
+        let args = deferred_write_args(root, item, role, sweep_id, pid, runtime);
+        let Ok(bin) = crate::daemon_bin_resolve::resolve_daemon_bin() else {
+            log::warn!(
+                "sweep_registry: {sweep_id}: no loom-daemon binary; the deferred lease comment \
+                 on #{item} will not be written"
+            );
+            return;
+        };
+        // A `Command` is spent by one run, so every attempt is built anew.
+        let build = {
+            let (root, id, args, gh) =
+                (root.clone(), sweep_id.to_string(), args, self.config.gh_bin.clone());
+            move || {
+                let mut cmd = lease_command_with(&bin, &root, &id, &args, true, gh.as_deref());
+                cmd.env("LOOM_WRITE_PERMIT_WAIT_SECS", DEFERRED_PERMIT_WAIT.as_secs().to_string());
+                cmd
+            }
+        };
+        let id = sweep_id.to_string();
+        let spawned = std::thread::Builder::new()
+            .name(format!("step-lease-write-{item}"))
+            .spawn(move || {
+                let started = Instant::now();
+                loop {
+                    match run_bounded(build(), DEFERRED_WRITE_TIMEOUT).0 {
+                        ClaimRun::Exited(EXIT_HELD) => {
+                            log::info!(
+                                "sweep_registry: {id}: deferred lease comment landed on #{item}"
+                            );
+                            return;
+                        }
+                        run => {
+                            let again = matches!(
+                                run,
+                                ClaimRun::Exited(EXIT_UNVERIFIED)
+                                    | ClaimRun::TimedOut
+                                    | ClaimRun::Signaled
+                            ) && crate::daemon_install_state::pid_alive(pid)
+                                && started.elapsed() < DEFERRED_LEASE_DEADLINE;
+                            if !again {
+                                log::warn!(
+                                    "sweep_registry: {id}: deferred lease comment on #{item} not \
+                                     written ({run:?}); the step's claim is the captain's table \
+                                     alone (#17576)"
+                                );
+                                return;
+                            }
+                            std::thread::sleep(DEFERRED_WRITE_RETRY);
+                        }
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("sweep_registry: {sweep_id}: no lease-write thread ({e})");
         }
     }
 
@@ -323,13 +457,48 @@ impl SweepRegistry {
     }
 }
 
+/// A `loom-daemon lease pr …` child of this daemon: its lease file named in
+/// the environment, its stdout the typed handoff channel, its stderr piped
+/// or dropped, the writer's `gh` and the config for `root` applied. The one
+/// builder the pre-claim, the renewal and the deferred writer share.
+fn lease_command_with(
+    bin: &Path,
+    root: &Path,
+    sweep_id: &str,
+    args: &[String],
+    pipe_stderr: bool,
+    gh: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(root)
+        .env(pr_lease_reap::LEASE_FILE_ENV, pr_lease_reap::path_for(root, sweep_id))
+        .stdin(Stdio::null())
+        // The claim's stdout is its typed handoff channel (#13746); on a
+        // won claim it stays the `host sweep` line, on a stand-down the
+        // bounded writer facts. Piped for every verb; nobody reads the
+        // renewal's.
+        .stdout(Stdio::piped())
+        .stderr(if pipe_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    if let Some(gh) = gh {
+        cmd.env("LOOM_GH_BIN", gh);
+    }
+    crate::credential_preflight::apply_gh_config_for_root(&mut cmd, root);
+    cmd
+}
+
 /// Run a pre-claim command ([`SweepRegistry::step_claim_command`]); no
 /// registry state is read, so the caller holds no lock. The facts of the
 /// run, won or refused (#12183). A confirmed writer rate limit the child
 /// handed over (`writer_limit::parse_handoff` of its stdout, the one typed
 /// channel vendor output cannot reach) is the distinct
-/// `writer_rate_limited` refusal (#13746); every other way the claim fails
-/// stays `claim_unverified`.
+/// `writer_rate_limited` refusal (#13746); a content-creation block handed
+/// over the same way is `content_creation_blocked` (#17575); every other way
+/// the claim fails stays `claim_unverified`.
 pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimFacts, StepRefusal> {
     let Some(cmd) = cmd else {
         let mut refusal = StepRefusal::new("claim_unverified", "no loom-daemon binary");
@@ -352,13 +521,22 @@ pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimF
     };
     // The typed handoff only ever upgrades the child's own unverified
     // exit: an EXIT_HELD (or any other) run never reads one.
-    let writer_limited = if run.code() == Some(EXIT_UNVERIFIED) {
-        stdout
-            .as_deref()
-            .and_then(crate::writer_limit::parse_handoff)
-    } else {
-        None
-    };
+    let unverified = run.code() == Some(EXIT_UNVERIFIED);
+    let writer_limited = unverified
+        .then(|| {
+            stdout
+                .as_deref()
+                .and_then(crate::writer_limit::parse_handoff)
+        })
+        .flatten();
+    // #17575: the content-creation block hands over on its own line.
+    let content_block = (unverified && writer_limited.is_none())
+        .then(|| {
+            stdout
+                .as_deref()
+                .and_then(crate::writer_limit::parse_content_block_handoff)
+        })
+        .flatten();
     match claim_verdict(&run) {
         Ok(()) => Ok(facts),
         Err(mut refusal) => {
@@ -371,6 +549,8 @@ pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimF
                     format!("the writer is rate-limited ({}): {}", limited.stage.as_str(), reset),
                 );
                 refusal.writer_limit = Some(Box::new(limited));
+            } else if let Some(block) = content_block {
+                refusal = StepRefusal::content_block(block);
             } else if let Some(tail) = &facts.stderr_tail {
                 refusal.detail = format!("{} (stderr: {tail})", refusal.detail);
             }
@@ -481,5 +661,36 @@ mod facts_tests {
         let line = handoff.handoff_line();
         let e = claim(&format!("echo '{line}'; exit 4")).unwrap_err();
         assert_eq!(e.reason, "claim_lost");
+    }
+
+    /// #17575: a content-creation block handed over on stdout is its own
+    /// refusal, so the spawn tells the captain; vendor stderr saying so is
+    /// still unverified, and the primary handoff wins when both are present.
+    #[test]
+    fn a_content_block_handoff_is_its_own_refusal() {
+        let block = crate::writer_limit::ContentBlock::classify(
+            crate::writer_limit::WriterStage::LeasePost,
+            "gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation (HTTP 403)",
+        )
+        .unwrap();
+        let claim = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script])
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped());
+            run_step_claim(Some(cmd))
+        };
+        let line = block.handoff_line();
+        let e = claim(&format!("echo boom >&2; echo '{line}'; exit 5")).unwrap_err();
+        assert_eq!(e.reason, crate::writer_limit::CONTENT_BLOCK_OUTCOME);
+        assert_eq!(e.content_block.as_deref(), Some(&block));
+        assert!(e.writer_limit.is_none());
+        assert_eq!(e.claim.as_ref().and_then(|c| c.stderr_tail.as_deref()), Some("boom"));
+        // Vendor stderr alone never names the block.
+        let e = claim("echo 'temporarily blocked from content creation' >&2; exit 5").unwrap_err();
+        assert_eq!(e.reason, "claim_unverified");
+        assert!(e.content_block.is_none());
+        // A handoff on a won claim is ignored.
+        assert!(claim(&format!("echo '{line}'; exit 0")).is_ok());
     }
 }

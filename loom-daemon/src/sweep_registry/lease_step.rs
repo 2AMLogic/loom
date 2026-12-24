@@ -121,17 +121,19 @@ impl SweepRegistry {
 
     /// Write a lease record (Issue #6179) for `issue`, naming `step` when the
     /// claimant is a step (#11898). Bounded, and a `gh` failure only logs and
-    /// never fails the dispatch or undoes the claim; the result says whether
-    /// the comment was posted, for a caller (the Builder step, #12133) that
-    /// must refuse without it. Other callers ignore it.
+    /// never fails the dispatch or undoes the claim; the result says how the
+    /// write ended, for a caller (the Builder step, #12133) that must refuse
+    /// without it — as `content_creation_blocked` when GitHub blocked the
+    /// write (#17575), so the captain learns of the block. Other callers
+    /// ignore it.
     pub(crate) fn write_lease_comment_for(
         &self,
         issue: u32,
         sweep_id: &str,
         step: Option<StepRole>,
-    ) -> bool {
+    ) -> LeaseWrite {
         if self.config.skip_label_flip {
-            return true;
+            return LeaseWrite::Written;
         }
         let gh = self.resolved_gh();
         let host = self.published_host_id();
@@ -150,7 +152,7 @@ impl SweepRegistry {
         match self.run_counted(comment) {
             Ok(Some(output)) if output.status.success() => {
                 self.prune_expired_leases(issue, &host);
-                true
+                LeaseWrite::Written
             }
             Ok(Some(output)) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -160,21 +162,39 @@ impl SweepRegistry {
                     output.status.code(),
                     stderr.trim()
                 );
-                false
+                // #17575: GitHub's content-creation block is named as itself,
+                // so the step's refusal tells the captain.
+                crate::writer_limit::ContentBlock::classify(
+                    crate::writer_limit::WriterStage::LeasePost,
+                    &stderr,
+                )
+                .map_or(LeaseWrite::Failed, LeaseWrite::ContentBlocked)
             }
             Ok(None) => {
                 log::warn!(
                     "lease comment for #{issue} exceeded {}s, killed (#3973)",
                     timeout.as_secs()
                 );
-                false
+                LeaseWrite::Failed
             }
             Err(e) => {
                 log::warn!("lease comment for #{issue} failed: {e}");
-                false
+                LeaseWrite::Failed
             }
         }
     }
+}
+
+/// How a lease comment write ended ([`SweepRegistry::write_lease_comment_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeaseWrite {
+    /// The forge took the comment.
+    Written,
+    /// GitHub refused it: content creation is blocked under a secondary
+    /// limit (#17575), with the refusal's bounded facts.
+    ContentBlocked(crate::writer_limit::ContentBlock),
+    /// Any other failure: no comment was posted.
+    Failed,
 }
 
 #[cfg(test)]

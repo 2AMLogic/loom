@@ -510,3 +510,193 @@ fn a_head_mismatch_is_never_answered_with_a_branch_update() {
     assert_eq!(res.exit_code(), 3);
     assert!(host.update_calls.borrow().is_empty());
 }
+
+/// #17578: the merge asks the captain for its permit before the first forge
+/// write, as a verdict (the last to wait).
+mod write_permit {
+    use super::*;
+    use crate::fleet_dispatch::write_permit::{Answer, Permit, Settled};
+    use std::cell::RefCell;
+
+    /// A host whose captain's answer is fixed, recording what it was asked
+    /// to settle.
+    struct Gated<'a> {
+        inner: &'a FakeHost,
+        answer: Answer,
+        asks: Cell<usize>,
+        settled: RefCell<Vec<(String, Settled)>>,
+    }
+
+    impl Gated<'_> {
+        fn new(inner: &FakeHost, answer: Answer) -> Gated<'_> {
+            Gated {
+                inner,
+                answer,
+                asks: Cell::new(0),
+                settled: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    use std::cell::Cell;
+
+    impl Host for Gated<'_> {
+        fn merge_pr(
+            &self,
+            repo: &str,
+            pr_number: &str,
+            expected_head_sha: &str,
+            merge_method: &str,
+        ) -> MergeCallResult {
+            self.inner
+                .merge_pr(repo, pr_number, expected_head_sha, merge_method)
+        }
+
+        fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String {
+            self.inner.get_pr_nocache(repo, pr_number)
+        }
+
+        fn update_branch(
+            &self,
+            repo: &str,
+            pr_number: &str,
+            head_repo: &str,
+            expected_head_sha: &str,
+        ) -> Result<(), UpdateBranchError> {
+            self.inner
+                .update_branch(repo, pr_number, head_repo, expected_head_sha)
+        }
+
+        fn sleep_secs(&self, secs: u64) {
+            self.inner.sleep_secs(secs);
+        }
+
+        fn write_permit(&self) -> Option<Answer> {
+            self.asks.set(self.asks.get() + 1);
+            Some(self.answer.clone())
+        }
+
+        fn settle_write_permit(&self, permit: &Permit, settled: Settled) {
+            self.settled.borrow_mut().push((permit.id.clone(), settled));
+        }
+    }
+
+    fn wait(reason: &str) -> Answer {
+        Answer::Wait {
+            reason: reason.into(),
+            retry_after_s: Some(30),
+        }
+    }
+
+    fn grant() -> Answer {
+        Answer::Granted {
+            permit: Some(Permit::new("http://captain", "w-3")),
+        }
+    }
+
+    fn merged() -> FakeHost {
+        FakeHost::new(
+            vec![MergeCallResult {
+                success: true,
+                response: Vec::new(),
+            }],
+            vec![r#"{"merged":true,"merged_at":"2026-12-22T03:00:00Z"}"#],
+        )
+    }
+
+    /// Held or queued: no forge write, the `HOLD` sentinel and exit 5 — the
+    /// caller re-queues on a later pass — and the captain is asked once, as
+    /// a verdict, with nothing to settle.
+    #[test]
+    fn a_held_merge_writes_nothing_and_holds() {
+        for reason in ["write_held", "write_queued"] {
+            let inner = merged();
+            let gated = Gated::new(&inner, wait(reason));
+            let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &gated);
+            assert!(matches!(result.outcome, Outcome::WriteDeferred { .. }), "{reason}");
+            assert_eq!(result.exit_code(), EXIT_REQUIRED_CHECK_HOLD);
+            let wire = String::from_utf8(result.render_wire()).unwrap();
+            assert!(wire.contains("LOOM-MERGE-EXEC HOLD\n"), "{wire}");
+            assert!(wire.contains(reason), "{wire}");
+            assert!(wire.contains("retry after 30s"), "{wire}");
+            assert!(inner.merge_calls.borrow().is_empty(), "no merge was sent");
+            assert_eq!(inner.gets.borrow().len(), 1, "and no read either");
+            assert_eq!(gated.asks.get(), 1);
+            assert!(gated.settled.borrow().is_empty());
+        }
+    }
+
+    /// Granted and merged: the permit is released once, after the merge.
+    #[test]
+    fn a_granted_merge_is_released_once_it_lands() {
+        let inner = merged();
+        let gated = Gated::new(&inner, grant());
+        let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &gated);
+        assert!(matches!(result.outcome, Outcome::Merged { .. }));
+        assert_eq!(inner.merge_calls.borrow().len(), 1);
+        assert_eq!(*gated.settled.borrow(), vec![("w-3".to_string(), Settled::Landed)]);
+    }
+
+    /// A granted merge GitHub refuses as content creation reports the
+    /// refusal with its `Retry-After`: the fleet hold arms. An unrelated
+    /// refusal releases the permit and keeps its ordinary failure.
+    #[test]
+    fn a_blocked_merge_reports_the_block_and_an_ordinary_one_does_not() {
+        let block = "gh: You have exceeded a secondary rate limit and have been temporarily \
+                     blocked from content creation. Please wait a few minutes before you try \
+                     again. (HTTP 403; retry-after: 90)";
+        let refused = |response: &str| {
+            FakeHost::new(
+                vec![MergeCallResult {
+                    success: false,
+                    response: response.as_bytes().to_vec(),
+                }],
+                vec![
+                    r#"{"merged":false,"state":"open"}"#,
+                    r#"{"head":{"sha":"abc"}}"#,
+                ],
+            )
+        };
+        let inner = refused(block);
+        let gated = Gated::new(&inner, grant());
+        let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &gated);
+        assert!(matches!(result.outcome, Outcome::Failed { .. }));
+        assert_eq!(
+            *gated.settled.borrow(),
+            vec![(
+                "w-3".to_string(),
+                Settled::Blocked {
+                    retry_after_s: Some(90)
+                }
+            )]
+        );
+
+        let inner = refused("HTTP 405: Pull Request is not mergeable");
+        let gated = Gated::new(&inner, grant());
+        let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &gated);
+        assert!(matches!(result.outcome, Outcome::Failed { .. }));
+        assert_eq!(*gated.settled.borrow(), vec![("w-3".to_string(), Settled::Landed)]);
+    }
+
+    /// Fleet mode off, a fail-open, or a host that asks nothing (every
+    /// test host before #17578): the merge goes as it did.
+    #[test]
+    fn an_ungated_merge_goes_as_it_did() {
+        let inner = merged();
+        let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &inner);
+        assert!(matches!(result.outcome, Outcome::Merged { .. }));
+        for answer in [
+            Answer::Off,
+            Answer::FailOpen {
+                reason: "transport".into(),
+            },
+            Answer::Granted { permit: None },
+        ] {
+            let inner = merged();
+            let gated = Gated::new(&inner, answer);
+            let result = execute(&Inputs::new("o/r", "7", "abc", "squash"), &gated);
+            assert!(matches!(result.outcome, Outcome::Merged { .. }));
+            assert!(gated.settled.borrow().is_empty(), "nothing to answer");
+        }
+    }
+}

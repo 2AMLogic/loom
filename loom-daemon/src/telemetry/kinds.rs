@@ -184,6 +184,9 @@ pub mod completion_narrated;
 pub mod daemon_exit;
 /// `hold.transition` (#12665) — a hold label applied to or removed from a PR.
 pub mod hold_transition;
+/// `main_ci_watch.event` (#16710) — a protected merge landing, its revert, or
+/// a watch that could not conclude.
+pub mod main_ci_watch;
 /// `merge.authorization.evaluated` (#12666) — one merge-group authorization evaluation.
 pub mod merge_authorization;
 /// `merge.lane_wait` (#13029) — a Champion merge step held behind another PR's merge.
@@ -245,6 +248,8 @@ pub mod session_output;
 /// `token_ranking.refresh` (#10744) — one token-ranking refresh round.
 pub mod token_ranking_refresh;
 
+/// `step.stderr` (#16734) — a failed step's bounded, scrubbed stderr tail.
+pub mod step_stderr;
 /// `stage.work_started` (#11641) — a role agent began working an item in a stage.
 pub mod work_started;
 
@@ -622,6 +627,18 @@ macro_rules! telemetry_kind_table {
             /// default branch (Issue #16000). OTLP-only. See
             /// [`crate::telemetry::kinds::checkout_branch_parked`].
             CheckoutBranchParked = "checkout.branch_parked" => $crate::telemetry::kinds::checkout_branch_parked::CheckoutBranchParkedRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// A protected merge tied to its landed commit, the revert that
+            /// followed a red required check, or a watch that could not
+            /// conclude (#16710). OTLP-only. See [`main_ci_watch`].
+            MainCiWatch = "main_ci_watch.event" => $crate::telemetry::kinds::main_ci_watch::MainCiWatchRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// A failed step's bounded, producer-scrubbed diagnostic stderr
+            /// tail (Issue #16734), joined to its failing `loom.sweep` span.
+            /// OTLP-only. See [`step_stderr`].
+            StepStderr = "step.stderr" => $crate::telemetry::kinds::step_stderr::StepStderrRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

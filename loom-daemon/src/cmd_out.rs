@@ -117,7 +117,22 @@ pub enum Unavailable {
     /// [`Unavailable::Shed`]: an operator must not go looking for a quota
     /// problem. Its text matches no rate-limit signature either.
     DeadlineReached,
+    /// Not run (#17578): a content-creating write the captain's budget said
+    /// to wait for (`write_held`, the fleet-wide hold, or `write_queued`, the
+    /// writer identity out of permits) and none came within the bounded
+    /// wait. Nothing was sent, so nothing had side effects; the write is
+    /// retryable once `retry_after_s` passed. Its text matches no
+    /// rate-limit signature, and it begins with
+    /// [`crate::fleet_dispatch::write_permit::DEFERRED_TOKEN`] so a
+    /// `String`-typed caller can still tell it apart.
+    WriteDeferred {
+        reason: String,
+        retry_after_s: Option<u64>,
+    },
 }
+
+/// The stable text a [`Unavailable::WriteDeferred`] Display begins with.
+pub const WRITE_DEFERRED_PREFIX: &str = "write_deferred:";
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,6 +148,15 @@ impl std::fmt::Display for Unavailable {
                 "deferred: reader budget low until {} (loom-shed)",
                 chrono::DateTime::<chrono::Utc>::from(*until)
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            Unavailable::WriteDeferred {
+                reason,
+                retry_after_s,
+            } => write!(
+                f,
+                "{WRITE_DEFERRED_PREFIX} the captain said to wait ({reason}{}) — nothing was \
+                 sent; retry once it passed",
+                retry_after_s.map_or_else(String::new, |s| format!("; retry after {s}s"))
             ),
         }
     }

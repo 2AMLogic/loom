@@ -37,12 +37,25 @@
 //! unparseable, wrong schema, stale) yields an empty map — the same "unknown,
 //! not a fabricated value" contract `.ranking`'s `5h_util` holds.
 //!
+//! # The seven-day reset rides beside it (#17559)
+//!
+//! The sidecar also carries each account's 7-day reset (`resets`, the
+//! probe's `anthropic-ratelimit-*-7d-reset`), beside the utilisation it was
+//! measured against. `.ranking`'s own reset column is the **binding** window
+//! (`check::limit_reset`: 5h for an account that is not exhausted), so a
+//! reader that needs the weekly window — the fleet's burst schedule gate,
+//! `fleet_burst::scheduler` — must take it from here, paired with the reading.
+//! An older sidecar without the key reads as "no reset known", never as a
+//! reset borrowed from the other window. [`observe_pool`] is that reader: the
+//! sidecar and the `.ranking` beside it as one observation of the pool.
+//!
 //! [`AccountResult::s7d_utilization`]: super::check::AccountResult::s7d_utilization
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
 
 use super::check::ProbeReport;
 
@@ -77,10 +90,26 @@ pub fn write_weekly_utilization_sidecar(
             by_account.insert(account.name.clone(), serde_json::json!(util));
         }
     }
+    // The 7-day reset of the same probe, for the account it belongs to (#17559).
+    let mut resets = serde_json::Map::new();
+    for account in &report.accounts {
+        if account.status == "unsupported" {
+            continue;
+        }
+        if let Some(reset) = account
+            .s7d_reset
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            resets.insert(account.name.clone(), json!(reset));
+        }
+    }
     let payload = serde_json::json!({
         "schema": SIDECAR_SCHEMA,
         "written_at": now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "accounts": by_account,
+        "resets": resets,
     });
     super::monitor::write_ranking_text(&payload.to_string(), &tokens_dir.join(SIDECAR_FILE_NAME))
 }
@@ -94,36 +123,123 @@ pub fn write_weekly_utilization_sidecar(
 /// than the whole file.
 #[must_use]
 pub fn read_weekly_utilization_sidecar(tokens_dir: &Path) -> BTreeMap<String, f64> {
-    let Ok(raw) = std::fs::read_to_string(tokens_dir.join(SIDECAR_FILE_NAME)) else {
-        return BTreeMap::new();
-    };
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return BTreeMap::new();
-    };
-    if data.get("schema").and_then(serde_json::Value::as_i64) != Some(SIDECAR_SCHEMA) {
-        return BTreeMap::new();
+    read_sidecar(tokens_dir)
+        .map(|sidecar| {
+            sidecar
+                .accounts
+                .into_iter()
+                .map(|(name, reading)| (name, reading.utilization))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One account's weekly reading: its measured 7-day utilisation, and the
+/// reset the probe measured it against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeeklyReading {
+    /// 7-day utilization (0..=1).
+    pub utilization: f64,
+    /// When the account's 7-day window resets, when the probe reported one.
+    pub reset: Option<DateTime<Utc>>,
+}
+
+/// The sidecar as one probe wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeeklySidecar {
+    /// When the `--ranking` run wrote the sidecar.
+    pub written_at: DateTime<Utc>,
+    /// One reading per account the probe measured a 7-day utilization for.
+    pub accounts: BTreeMap<String, WeeklyReading>,
+}
+
+/// The sidecar, as [`write_weekly_utilization_sidecar`] wrote it. `None`
+/// under every condition its utilisation map reads empty for: the file is
+/// absent, unreadable, not valid JSON, an unsupported schema, or older than
+/// the `.ranking` beside it. A non-numeric, negative or non-finite value, or
+/// an unparseable reset, drops that one account rather than the whole file.
+#[must_use]
+pub fn read_sidecar(tokens_dir: &Path) -> Option<WeeklySidecar> {
+    let raw = std::fs::read_to_string(tokens_dir.join(SIDECAR_FILE_NAME)).ok()?;
+    let data = serde_json::from_str::<Value>(&raw).ok()?;
+    if data.get("schema").and_then(Value::as_i64) != Some(SIDECAR_SCHEMA) {
+        return None;
     }
-    let Some(written_at) = data
+    let written_at = data
         .get("written_at")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-    else {
-        return BTreeMap::new();
-    };
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())?
+        .with_timezone(&Utc);
     if ranking_is_newer_than(tokens_dir, written_at) {
-        return BTreeMap::new();
+        return None;
     }
-    let Some(accounts) = data.get("accounts").and_then(serde_json::Value::as_object) else {
-        return BTreeMap::new();
-    };
-    accounts
+    let accounts = data.get("accounts").and_then(Value::as_object)?;
+    let resets = data.get("resets").and_then(Value::as_object);
+    let accounts = accounts
         .iter()
         .filter_map(|(name, util)| {
-            let util = util.as_f64().filter(|u| u.is_finite() && *u >= 0.0)?;
-            Some((name.clone(), util))
+            let utilization = util.as_f64().filter(|u| u.is_finite() && *u >= 0.0)?;
+            let reset = resets
+                .and_then(|resets| resets.get(name))
+                .and_then(Value::as_str)
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            Some((name.clone(), WeeklyReading { utilization, reset }))
         })
-        .collect()
+        .collect();
+    Some(WeeklySidecar {
+        written_at,
+        accounts,
+    })
+}
+
+/// One account of the pool as a probe saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolAccount {
+    /// The account name (the `.token` file stem).
+    pub name: String,
+    /// Its measured 7-day utilisation, when the probe reported one.
+    pub weekly_utilization: Option<f64>,
+    /// When its 7-day window resets, when the probe reported one.
+    pub weekly_reset: Option<DateTime<Utc>>,
+}
+
+/// One probe of a pool: its `.ranking` rows joined to the weekly sidecar
+/// written beside them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoolObservation {
+    /// When the probe ran (the sidecar's `written_at`).
+    pub observed_at: DateTime<Utc>,
+    /// Every account `.ranking` names, in its order. An account the probe
+    /// took no weekly reading of is present with `None`s: unknown, not zero.
+    pub accounts: Vec<PoolAccount>,
+}
+
+/// Observe the pool in `tokens_dir` (#17559): its `.ranking` rows, each with
+/// the weekly reading and reset the sidecar beside it carries. `None` when
+/// there is nothing to weigh: no sidecar (or one superseded by a newer
+/// `.ranking`, see the module doc), no readable `.ranking`, or a `.ranking`
+/// naming no account. Never a fabricated value.
+#[must_use]
+pub fn observe_pool(tokens_dir: &Path) -> Option<PoolObservation> {
+    let sidecar = read_sidecar(tokens_dir)?;
+    let ranking = std::fs::read_to_string(tokens_dir.join(".ranking")).ok()?;
+    let accounts: Vec<PoolAccount> = ranking
+        .lines()
+        .filter_map(super::select::parse_ranking_line)
+        .map(|row| {
+            let reading = sidecar.accounts.get(&row.name).copied();
+            PoolAccount {
+                name: row.name,
+                weekly_utilization: reading.map(|r| r.utilization),
+                weekly_reset: reading.and_then(|r| r.reset),
+            }
+        })
+        .collect();
+    (!accounts.is_empty()).then_some(PoolObservation {
+        observed_at: sidecar.written_at,
+        accounts,
+    })
 }
 
 /// Whether `.ranking` in `tokens_dir` was rewritten after a sidecar stamped

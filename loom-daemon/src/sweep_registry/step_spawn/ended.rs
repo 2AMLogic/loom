@@ -96,6 +96,24 @@ pub struct AttemptEvidence {
     pub pr_recovery: Option<PrRecovery>,
     /// Release evidence at launch, retained until the Champion rung is written.
     pub hold_observation: Option<crate::step_dispatch::reeval_ladder::HoldObservation>,
+    /// #16601: the cooldown the rate limit put on the key the launch ran
+    /// against (`ProviderRefusal::RateLimited`'s own), which the relaunch
+    /// waits for. `None` for every other end, and for a rate limit whose
+    /// feedback recorded no mark.
+    pub rate_limit: Option<RateLimitCooldown>,
+}
+
+/// The cooldown a terminal rate limit put on the key a launch ran against
+/// (#16601): what the provider's exit-time feedback bad-marked
+/// (`api_keys_pool::BadMark`), carried beside [`ProviderRefusal::RateLimited`]
+/// so the relaunch can wait for it instead of for a fixed delay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitCooldown {
+    /// The pool key the refused launch ran against.
+    pub key: String,
+    /// Unix seconds after which the key is selectable again; `None` when the
+    /// mark holds it until an explicit unmark.
+    pub resets_at: Option<u64>,
 }
 
 /// What became of a clean-exit Builder step's pushed, PR-less branch

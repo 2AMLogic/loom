@@ -686,6 +686,10 @@ case " $* " in
       echo 'gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)' >&2
       exit 1
     }}
+    [ -f "$D/fail_post_content_block" ] && {{
+      echo 'gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please wait a few minutes before you try again. (HTTP 403)' >&2
+      exit 1
+    }}
     [ -f "$D/fail_post_auth" ] && {{ echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }}
     prev=""; body=""
     for a in "$@"; do [ "$prev" = "-f" ] && body="${{a#body=}}"; prev="$a"; done
@@ -788,6 +792,8 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
             runtime: None,
+            lease_deferred: false,
+            write_deferred: false,
         },
         me,
         gh: Gh {
@@ -882,6 +888,7 @@ fn a_ratelimited_post_is_a_writer_refusal_and_writes_nothing() {
     let limited = match err {
         PostFailure::WriterLimited(l) => l,
         PostFailure::Other(why) => panic!("not classified: {why}"),
+        PostFailure::ContentBlocked(_) => panic!("a primary limit is not a content block"),
     };
     assert_eq!(limited.stage, crate::writer_limit::WriterStage::LeasePost);
     assert_eq!(limited.status, Some(403));
@@ -905,12 +912,42 @@ fn a_secondary_or_auth_post_refusal_keeps_its_own_diagnostic() {
         match c.gh.post_detail(77, "x") {
             Err(PostFailure::Other(why)) => {
                 assert!(!why.contains("writer rate-limited"), "{fixture}: {why}");
+                assert!(!why.contains("content creation blocked"), "{fixture}: {why}");
                 assert!(!why.is_empty(), "{fixture} names its cause");
             }
             Err(PostFailure::WriterLimited(_)) => panic!("{fixture} must not classify"),
+            Err(PostFailure::ContentBlocked(_)) => {
+                panic!("{fixture} is not a content-creation block")
+            }
             Ok(_) => panic!("{fixture} must fail"),
         }
     }
+}
+
+/// #17575: GitHub's content-creation block on the lease POST is its own
+/// typed handoff on stdout (so the daemon's preclaim tells the captain, and
+/// a vendor stderr line alone never does), with the public exit contract
+/// unchanged: unverified, nothing written.
+#[test]
+fn a_content_creation_block_hands_over_on_stdout_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    fs::write(dir.path().join("fail_post_content_block"), "").unwrap();
+    let c = ctx(dir.path(), who(Role::Judge, "s"));
+    assert_eq!(c.claim(), EXIT_UNVERIFIED, "the exit contract is unchanged");
+    assert!(posted(dir.path()).is_empty(), "no claim taken");
+    let block = match c.gh.post_detail(77, "x") {
+        Err(PostFailure::ContentBlocked(b)) => b,
+        Err(other) => panic!("not the content block: {other:?}"),
+        Ok(_) => panic!("the POST must fail"),
+    };
+    assert_eq!(block.stage, crate::writer_limit::WriterStage::LeasePost);
+    let line = block.stderr_line();
+    assert!(line.starts_with("content creation blocked: stage=comment_post"), "{line}");
+    assert!(line.ends_with("— no claim taken; stand down"), "{line}");
+    let handoff = block.handoff_line();
+    assert!(handoff.starts_with("loom-claim-content-blocked "), "{handoff}");
+    assert_eq!(crate::writer_limit::parse_content_block_handoff(&handoff), Some(block));
 }
 
 // ---- a POST that names no id (#17280) --------------------------------------
@@ -1127,6 +1164,25 @@ fn a_step_claim_whose_read_back_fails_is_refused_and_its_lease_released() {
     // Once reads recover, a peer finds the PR free at once, not after a TTL.
     fs::remove_file(dir.path().join("fail_reads")).unwrap();
     assert_eq!(ctx(dir.path(), stepped_judge("sweep-peer")).claim(), EXIT_HELD);
+}
+
+/// #17616: the capped-hold routing block writes under this claim, so it names
+/// the step. The same read-back failure lets a role-only claim through.
+#[test]
+fn only_a_stepped_champion_claim_refuses_an_unverified_order() {
+    for (step, exit) in [
+        (None, EXIT_HELD),
+        (Some(StepRole::ChampionMerge), EXIT_UNVERIFIED),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fail_read_back(dir.path());
+        let me = who(Role::Champion, "sweep-c");
+        let mut claim = ctx(dir.path(), me);
+        claim.common.step = step;
+        assert_eq!(claim.claim(), exit, "{step:?}");
+        assert_eq!(dir.path().join("patched").exists(), step.is_some(), "withdrawn");
+    }
 }
 
 #[test]
@@ -1493,6 +1549,7 @@ fn adjacent_workspaces_with_the_same_step_id_drain_only_their_own_journal() {
         sweep_id: sweep.to_string(),
         step: StepRole::ChampionMerge,
         item: 77,
+        end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
         log_text: None,
         hold_auth_before: None,
     });

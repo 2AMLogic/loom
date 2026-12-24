@@ -34,6 +34,7 @@
 //! | In-run exhaustion marking for a live daemon-dispatched sweep (#11286) | [`live_watch`] |
 //! | A shared key's automatic mark published to the fleet and every host's honoured before launch (#16597) | [`fleet`] |
 //! | A later provider success releasing the automatic marks it proves over, on every host (#16597) | [`fleet`], [`bad_marks::release_for_class`] |
+//! | A Z.ai key's transient refusals at the egress proxy backing off per key, reset by an admitted request (#16600) | [`bad_marks::backoff`], [`reset::local_backoff_secs`] |
 //!
 //! Two rows stay open, both documented where they bite rather than hidden: no
 //! health probe exists for an opaque API key, so [`select`] leaves its ranking

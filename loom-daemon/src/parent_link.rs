@@ -282,6 +282,17 @@ fn split_state_with_gh(gh: &Path, root: &Path, slug: &str, parent: u32) -> Resul
     split_state_within(gh_call::GH_TIMEOUT, gh, root, slug, parent)
 }
 
+/// [`split_state`] with the caller's own deadline on each read, for a writer
+/// that must tell an unreadable state from an unfinished split (#17729).
+pub(crate) fn split_state_bounded(
+    timeout: Duration,
+    root: &Path,
+    slug: &str,
+    parent: u32,
+) -> Result<SplitState> {
+    split_state_within(timeout, &gh_program(), root, slug, parent)
+}
+
 /// [`split_state`] for a daemon writer that would (re-)arm `loom:issue` on
 /// `parent`: the children of a **finished split tracker** — children exist
 /// and every one is closed, what `forge parent split-state` reports as

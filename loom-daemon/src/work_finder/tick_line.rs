@@ -179,6 +179,9 @@ pub struct TickLine {
     pub token_limit: usize,
     pub min_workspace_healthy: usize,
     pub workspaces: usize,
+    /// The fleet burst the daemon applied as this tick completed (#17560):
+    /// the same snapshot the published summary carries.
+    pub burst: crate::types::BurstView,
 }
 
 /// Whether the tick did anything worth an INFO line.
@@ -213,7 +216,7 @@ pub fn render(report: &TickReport, t: &TickLine) -> String {
          {} host-constraint-skip, \
          {} pr-open-skip, \
          {} deferred (capacity), {} deferred (build back-off, #9410), \
-         {} error(s), {} cross-host-collision(s)",
+         {} error(s), {} cross-host-collision(s); burst {} (#17560)",
         t.max_concurrent,
         t.pool_size,
         t.token_limit,
@@ -236,7 +239,8 @@ pub fn render(report: &TickReport, t: &TickLine) -> String {
         report.deferred_capacity,
         report.deferred_build_backoff,
         report.errors,
-        report.collisions
+        report.collisions,
+        t.burst.describe(),
     )
 }
 
@@ -276,12 +280,38 @@ mod tests {
             token_limit: 4,
             min_workspace_healthy: 4,
             workspaces: 1,
+            burst: Default::default(),
         };
         assert!(worth_logging(&report));
         let line = render(&report, &t);
         assert!(line.starts_with("work_finder: tick — cap 12 "), "{line}");
         assert!(line.contains("1 dispatched"), "{line}");
+        assert!(line.ends_with("; burst baseline (#17560)"), "a baseline tick says so: {line}");
         assert!(!worth_logging(&TickReport::default()));
+    }
+
+    /// #17560: the line reports the burst this tick ran under, with the
+    /// deadline exactly as `burst status` writes it, or the baseline.
+    #[test]
+    fn the_tick_line_names_the_burst_and_its_deadline() {
+        use chrono::TimeZone as _;
+        let report = TickReport::default();
+        let mut t = TickLine {
+            max_concurrent: 1,
+            pool_size: 1,
+            token_limit: 1,
+            min_workspace_healthy: 1,
+            workspaces: 1,
+            burst: crate::types::BurstView {
+                active: true,
+                interval: Some("20261221T090000Z-1".to_string()),
+                until: Some(Utc.with_ymd_and_hms(2026, 12, 21, 10, 0, 0).unwrap()),
+            },
+        };
+        let line = render(&report, &t);
+        assert!(line.ends_with("; burst active until 2026-12-21T10:00:00Z (#17560)"), "{line}");
+        t.burst = Default::default();
+        assert!(render(&report, &t).ends_with("; burst baseline (#17560)"));
     }
 
     fn reclaim_report(skipped: Option<&str>) -> EagerReclaimReport {

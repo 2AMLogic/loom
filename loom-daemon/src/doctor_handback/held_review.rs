@@ -134,9 +134,8 @@ pub(crate) trait Forge {
     fn add(&mut self, label: &str) -> bool;
     fn remove(&mut self, label: &str) -> bool;
     fn snapshot(&mut self) -> Option<Snapshot>;
-    /// The PR is at `head`, the pushed SHA, as the final read returned it once
-    /// the requeue held (#16102) — the head a Doctor step's record names as
-    /// repaired. The forge's spelling, never the caller's expected head's.
+    /// The pushed SHA confirmed by the final read, in the forge's spelling.
+    /// The label checks can still interrupt the hand-back.
     fn pushed_head(&mut self, _head: &str) {}
 }
 
@@ -238,19 +237,21 @@ pub(crate) fn route(forge: &mut impl Forge, mode: Mode, expected: &str) -> Outco
         // leave any later claim for the ordinary lease/claim reconciliation.
         let _ = forge.remove(CLAIM);
     }
-    let requeued = forge.snapshot().filter(|snap| {
-        same_sha(&snap.head_sha, expected)
-            && snap.has(BLOCKED)
-            && (snap.has(QUEUE) || snap.has(REVIEWING))
-            && !snap.has(APPROVED)
-            && (mode == Mode::Recover || !snap.has(CLAIM))
-    });
-    match requeued {
-        Some(snap) => {
-            forge.pushed_head(&snap.head_sha);
-            Outcome::Requeued
-        }
-        None => Outcome::Interrupted,
+    let Some(snapshot) = forge
+        .snapshot()
+        .filter(|snap| same_sha(&snap.head_sha, expected))
+    else {
+        return Outcome::Interrupted;
+    };
+    forge.pushed_head(&snapshot.head_sha);
+    if snapshot.has(BLOCKED)
+        && (snapshot.has(QUEUE) || snapshot.has(REVIEWING))
+        && !snapshot.has(APPROVED)
+        && (mode == Mode::Recover || !snapshot.has(CLAIM))
+    {
+        Outcome::Requeued
+    } else {
+        Outcome::Interrupted
     }
 }
 

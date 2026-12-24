@@ -9,9 +9,9 @@
 //! - **Champion** is dispatched as `/loom:champion --non-item`
 //!   (`champion-targeted.md`): proposals, epics, Doctor-cap parked PRs,
 //!   rollout checks and the batch-wide census, which have no item to draw.
-//!   `autonomous.roleRunner.championMode` (#11859) is retired: `"non-item"`
-//!   is the only behaviour, and `"all"` (or any other value) is ignored with
-//!   a warning.
+//!   `autonomous.roleRunner.championMode` (#11859) is retired and has no
+//!   modes left (#11911): the key is still parsed, and any value but
+//!   `"non-item"` is ignored with a warning, once per value.
 //! - **Curator, Judge and Doctor** ([`STEP_ROLES`]) never tick on an
 //!   interval or on the idle edge: the daemon spawns no interval loop for
 //!   them (`daemon_service`), so naming one in `autonomous.roleRunner.roles`
@@ -40,52 +40,42 @@ pub const NON_ITEM_ARG: &str = "--non-item";
 /// tick on the role runner.
 pub const STEP_ROLES: [&str; 3] = ["curator", "judge", "doctor"];
 
-/// The value `championMode` was configured to, kept only so its retirement
-/// can be warned about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ChampionMode {
-    /// `"all"`: retired, ignored.
-    #[default]
-    All,
-    /// `"non-item"`: the only behaviour.
-    NonItem,
-}
+/// The one `championMode` spelling that still matches what the role runner
+/// does. Case and surrounding whitespace are ignored.
+pub const NON_ITEM_MODE: &str = "non-item";
 
-impl ChampionMode {
-    /// The config spelling.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::NonItem => "non-item",
-        }
-    }
-
-    /// Parse a config value. Case and surrounding whitespace are ignored;
-    /// nothing else is accepted.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "all" => Some(Self::All),
-            "non-item" => Some(Self::NonItem),
-            _ => None,
-        }
-    }
-}
-
-/// Read `championMode` from an `autonomous.roleRunner` block. Any value but
-/// `"non-item"` is ignored with a warning: Champion runs non-item only.
+/// The configured `championMode` when it names a behaviour that no longer
+/// exists: anything but [`NON_ITEM_MODE`], rendered as its JSON text. `None`
+/// when the key is absent or says `"non-item"`.
+///
+/// The key is still parsed, never rejected, so a host whose config sets it
+/// keeps starting (#11911).
 #[must_use]
-pub fn parse_champion_mode(block: &serde_json::Value) -> Option<ChampionMode> {
+pub fn retired_champion_mode(block: &serde_json::Value) -> Option<String> {
     let raw = block.get(CHAMPION_MODE_KEY)?;
-    let parsed = raw.as_str().and_then(ChampionMode::parse);
-    if parsed != Some(ChampionMode::NonItem) {
+    let is_non_item = raw
+        .as_str()
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case(NON_ITEM_MODE));
+    (!is_non_item).then(|| raw.to_string())
+}
+
+/// Warn, once per distinct value, that an `autonomous.roleRunner` block sets
+/// `championMode` to something other than `"non-item"`. The value is ignored:
+/// Champion runs non-item only.
+pub fn warn_retired_champion_mode(block: &serde_json::Value) {
+    let Some(value) = retired_champion_mode(block) else {
+        return;
+    };
+    let first = warned()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((CHAMPION_MODE_KEY.to_string(), value.clone()));
+    if first {
         log::warn!(
-            "role_runner: autonomous.roleRunner.{CHAMPION_MODE_KEY} = {raw} is retired and \
-             ignored: Champion runs its non-item queues only (#11909)"
+            "role_runner: autonomous.roleRunner.{CHAMPION_MODE_KEY} = {value} is retired and \
+             ignored: Champion runs its non-item queues only (#11909, #11911)"
         );
     }
-    parsed
 }
 
 /// The argument to append to `role`'s slash command, if any: Champion's

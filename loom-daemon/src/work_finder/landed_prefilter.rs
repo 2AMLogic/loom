@@ -69,7 +69,8 @@
 //! when this host routed it, or after [`LANDED_RECHECK`] otherwise. If it was
 //! reopened after the merge, or the answer is *kept*, the cooldown is lifted
 //! here and on every peer and the issue dispatches this tick, rather than
-//! after six hours ([`lift_in`], #11901).
+//! after six hours ([`lift`], #11901). The step gather runs it on every tick's
+//! `loom:issue` rows ([`lift_in`], #17750).
 //!
 //! # Cost
 //!
@@ -103,9 +104,9 @@
 //!
 //! [`ENABLED_KEY`] (`autonomous.workFinder.landedPrefilter`, read live from
 //! the workspace's effective config on every call) gates the whole
-//! pre-filter, and defaults to **off**. Off, [`landed_in`] and [`lift_in`]
-//! make no forge call and return nothing: every candidate goes to
-//! `dispatch()` exactly as before #11853. What that costs: an open issue
+//! pre-filter, and defaults to **off**. Off, [`landed_in_counted`]
+//! makes no forge call and returns nothing: a landed issue is classified
+//! like any other, exactly as before #11853. What that costs: an open issue
 //! whose closing PR merged is not routed to Curator, so it can be dispatched
 //! to a Builder again. Such a sweep finds the work done; the #11429 journal
 //! check (on the host that landed it), the 2.5 closed-issue guard and the
@@ -725,21 +726,8 @@ fn caches() -> &'static Mutex<HashMap<PathBuf, LandedCache>> {
     CACHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// [`super::WorkDispatcher::landed_closing_prs`] for the production
-/// dispatcher: [`detect`] against the live forge, then the landed cooldown
-/// armed for each landed candidate. Empty whenever nothing can be verified.
-/// The registry lock is never held across a forge call.
-#[must_use]
-pub fn landed_in(
-    registry: &Arc<Mutex<SweepRegistry>>,
-    candidates: &[u32],
-    open_pr: &[u32],
-) -> HashMap<u32, u32> {
-    landed_in_counted(registry, candidates, open_pr).0
-}
-
-/// [`landed_in`] and how many closes-graph queries it sent to the forge (a
-/// cached answer sends none), for the tick span's
+/// The landed candidates, and how many closes-graph queries it sent to the
+/// forge (a cached answer sends none), for the tick span's
 /// `loom.discovery.live_reads.landed` (#12317).
 #[must_use]
 pub fn landed_in_counted(
@@ -785,13 +773,17 @@ pub fn landed_in_counted(
     (landed, forge.reads)
 }
 
-/// [`super::WorkDispatcher::lift_landed_cooldowns`] for the production
-/// dispatcher (#11901): [`lift`] over the `held` candidates under this host's
-/// own landed cooldown, then each lifted one's cooldown cleared here and on
-/// every peer. Empty whenever nothing can be verified. The registry lock is
-/// never held across a forge call.
-#[must_use]
-pub fn lift_in(registry: &Arc<Mutex<SweepRegistry>>, held: &[u32]) -> HashSet<u32> {
+/// [`lift`] over the `held` candidates under this workspace's own landed
+/// cooldown (#11901), then each lifted one's cooldown cleared here and on
+/// every peer. Returns the lifted issues and the closes-graph queries it sent
+/// (0 whenever nothing can be verified: no held candidate is under a landed
+/// cooldown, or the pre-filter is off). The registry lock is never held across
+/// a forge call.
+///
+/// Called by the step gather after [`landed_in_counted`] (#17750): the step
+/// tick is the only dispatch path, so a reopened or Curator-kept issue has its
+/// six-hour window lifted on the next tick that lists it.
+pub fn lift_in(registry: &Arc<Mutex<SweepRegistry>>, held: &[u32]) -> (HashSet<u32>, u64) {
     let (mine, target) = match registry.lock() {
         Ok(reg) => {
             let landed = reg.landed_cooldown_issues();
@@ -802,13 +794,13 @@ pub fn lift_in(registry: &Arc<Mutex<SweepRegistry>>, held: &[u32]) -> HashSet<u3
                 .collect();
             (mine, reg.open_pr_listing_target())
         }
-        Err(_) => return HashSet::new(),
+        Err(_) => return (HashSet::new(), 0),
     };
     let Some((gh_bin, root, slug)) = target.filter(|_| !mine.is_empty()) else {
-        return HashSet::new();
+        return (HashSet::new(), 0);
     };
     if !prefilter_enabled(&root) {
-        return HashSet::new();
+        return (HashSet::new(), 0);
     }
     let mut forge = GhLandedForge {
         gh_bin,
@@ -830,7 +822,7 @@ pub fn lift_in(registry: &Arc<Mutex<SweepRegistry>>, held: &[u32]) -> HashSet<u3
             }
         }
     }
-    lifted.into_iter().collect()
+    (lifted.into_iter().collect(), forge.reads)
 }
 
 /// The live forge: `gh` against `slug` from the workspace `root`.

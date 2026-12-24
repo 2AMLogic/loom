@@ -8,7 +8,7 @@
 //! the agent's pick journal ([`super::pick_journal`], #10432: the serving
 //! queue `pr-queue` printed, the listings the agent `gh` front served, the
 //! writes the agent issued) and, as a fallback, the queue listing the role's
-//! own gate probe (`forge_queue_probe` / `forge_merge_probe`) already fetched,
+//! own gate probe (`forge_queue_probe`) already fetched,
 //! stashed in a thread-local by [`record_gate_listing`]. The probe, the launch
 //! and the end-of-tick emit run on the same blocking thread, and
 //! [`emit_role_tick`] drains both, so a tick can never see a previous tick's.
@@ -41,7 +41,7 @@ use crate::step_dispatch::item_draw::{
 use crate::telemetry::kinds::pick_decision::{
     source, split_into_chunks, PickAction, PickCandidate, PickDecisionRecord, PickDraw,
     PickDrawCandidate, PickItemClosure, PickItemDraw, PickItemDrawStep, PickItemExclusion,
-    PickItemPoolEntry, PickItemRepo, PickLane, PickQueuePath, PickQueueRead, PickQueueReadStatus,
+    PickItemPoolEntry, PickItemRepo, PickQueuePath, PickQueueRead, PickQueueReadStatus,
     PickQueueSkip, PickQueueUnobserved, PickReadError, PickSkipReason, PickSortKey, PickTick,
     PickVerdict, PickViDemotion, PickWorkspaceDraw, CHUNK_BYTES, WORK_FINDER_ROLE,
 };
@@ -74,39 +74,6 @@ thread_local! {
     /// failed (#16179); the text stays in-process.
     static SERVING_QUEUE_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
-
-thread_local! {
-    /// The lane plan the admission of this thread's run computed (#10630).
-    static LANE_PLAN: RefCell<Vec<crate::role_runner::concurrent_dispatch::lane_rule::RepoLane>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-/// Stash the per-repository lane plan the admission computed, for the run's
-/// end-of-tick record (#10630).
-pub fn stash_lane_plan(
-    _root: &Path,
-    plan: Vec<crate::role_runner::concurrent_dispatch::lane_rule::RepoLane>,
-) {
-    LANE_PLAN.with(|s| *s.borrow_mut() = plan);
-}
-
-fn take_lane_plan() -> Vec<PickLane> {
-    LANE_PLAN.with(|s| {
-        std::mem::take(&mut *s.borrow_mut())
-            .into_iter()
-            .take(MAX_PICK_LANES)
-            .map(|r| PickLane {
-                repo: repo_label(&r.root),
-                debt: r.debt,
-                wanted: r.wanted,
-                lanes: r.lanes,
-            })
-            .collect()
-    })
-}
-
-/// Most repositories one record lists lanes for.
-const MAX_PICK_LANES: usize = 32;
 
 /// Stash the open PR rows of a gate listing the role runner already made.
 pub fn record_gate_listing(root: &Path, label: &str, rows: &[RestIssue]) {
@@ -146,7 +113,6 @@ pub fn clear_gate_listings() {
     GATE_LISTINGS.with(|s| s.borrow_mut().clear());
     GATE_LISTING_FAILURES.with(|s| s.borrow_mut().clear());
     SERVING_QUEUE_FAILURE.with(|s| s.borrow_mut().take());
-    LANE_PLAN.with(|s| s.borrow_mut().clear());
     super::pick_journal::discard();
 }
 
@@ -208,18 +174,6 @@ fn emit_in(record: PickDecisionRecord, context: Option<&crate::telemetry::trace:
         for chunk in split_into_chunks(record, CHUNK_BYTES) {
             sink.emit_record_in(TelemetryRecord::PickDecision(chunk), context.cloned());
         }
-    }
-}
-
-/// Always drains the stash (it must not leak into the next tick on this
-/// thread); converts it (a cached local `git` read per repository) only with an
-/// exporter running.
-fn take_lane_plan_if_exporting() -> Vec<PickLane> {
-    if exporting() {
-        take_lane_plan()
-    } else {
-        LANE_PLAN.with(|s| s.borrow_mut().clear());
-        Vec::new()
     }
 }
 
@@ -643,7 +597,9 @@ pub const RATE_LIMIT_HELD: &str = "rate_limit_held";
 
 /// A tick the work finder skipped before listing anything (#12083): an empty,
 /// unobserved record so a breaker-skipped tick reads as a tick with a named
-/// `dispatch_result`, not as silence. `outcome` stays `skipped`.
+/// `dispatch_result`, not as silence. `outcome` stays `skipped`. Since
+/// #17721 the same token is the `loom.dispatch.result` of a tick the breaker
+/// stopped mid-tick (`ops::dispatch::tick_result`).
 #[must_use]
 pub fn skipped_work_finder_record(
     host: &str,
@@ -937,7 +893,6 @@ pub fn emit_role_tick(
     let serving_queue_failed = take_serving_queue_failure();
     let journal = super::pick_journal::take(root);
     let step = super::step_verdict::take_staged_step();
-    let lane_plan = take_lane_plan_if_exporting();
     if !exporting() {
         return;
     }
@@ -986,7 +941,6 @@ pub fn emit_role_tick(
         },
     };
     let mut record = role_record(tick, result, observed, &repo_label(root), holds);
-    record.lanes = lane_plan;
     // #16179: the class the `role_tick.outcome` record carries for this tick.
     record.failure_class = failure_class;
     emit_in(record, trace.map(|t| &t.context));

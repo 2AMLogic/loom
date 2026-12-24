@@ -75,6 +75,8 @@ use serde_json::Value;
 use super::merge_route::{self, Route};
 use super::response;
 use super::strict_base;
+use crate::fleet_dispatch::write_budget::Class;
+use crate::fleet_dispatch::write_permit::{self, Answer, Settled};
 
 pub use super::response::is_required_status_check_response;
 
@@ -181,6 +183,10 @@ pub enum Outcome {
     /// about to have) moved to the update's merge commit, so the caller
     /// re-queues and the new head's CI runs.
     StrictBaseUpdated { warning: Vec<u8> },
+    /// Exit 5 (#17578): the captain's content-creation budget said to wait
+    /// for the merge's permit. Nothing was written; re-queue for a later
+    /// pass, like a required-check hold.
+    WriteDeferred { warning: Vec<u8> },
     /// The shell would have stopped on a helper error under `set -e`.
     HelperError(HelperError),
 }
@@ -208,9 +214,9 @@ impl ExecutionResult {
             Outcome::Failed { .. } => 1,
             Outcome::HelperError(ref err) => err.code,
             Outcome::HeadMoved { .. } => EXIT_HEAD_MOVED,
-            Outcome::HeldRequiredCheck { .. } | Outcome::StrictBaseUpdated { .. } => {
-                EXIT_REQUIRED_CHECK_HOLD
-            }
+            Outcome::HeldRequiredCheck { .. }
+            | Outcome::StrictBaseUpdated { .. }
+            | Outcome::WriteDeferred { .. } => EXIT_REQUIRED_CHECK_HOLD,
         }
     }
 
@@ -249,7 +255,9 @@ impl ExecutionResult {
                 out.extend_from_slice(message);
                 out.push(b'\n');
             }
-            Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
+            Outcome::HeldRequiredCheck { warning }
+            | Outcome::StrictBaseUpdated { warning }
+            | Outcome::WriteDeferred { warning } => {
                 out.extend_from_slice(SENTINEL_HOLD.as_bytes());
                 out.push(b'\n');
                 out.extend_from_slice(warning);
@@ -298,6 +306,20 @@ pub trait Host {
 
     /// Sleep for `secs` seconds.
     fn sleep_secs(&self, secs: u64);
+
+    /// Ask the captain for the merge's content-creation permit (#17578):
+    /// a merge is paced with the verdicts, the last to wait. `None` — the
+    /// default, and every test host — asks nothing and paces nothing;
+    /// [`SystemHost`] asks the fleet captain and answers the grant.
+    fn write_permit(&self) -> Option<write_permit::Answer> {
+        None
+    }
+
+    /// Answer a permit [`Host::write_permit`] granted once the merge attempt
+    /// is over: it landed, or GitHub refused it as content creation (the
+    /// fleet hold arms).
+    fn settle_write_permit(&self, _permit: &write_permit::Permit, _settled: write_permit::Settled) {
+    }
 }
 
 fn rec(level: &str, text: impl Into<String>) -> Record {
@@ -448,6 +470,39 @@ fn merge_and_verify(
     host: &dyn Host,
     records: &mut Vec<Record>,
 ) -> Result<Outcome, HelperError> {
+    // #17578: the merge asks the captain for its permit before the first
+    // forge write. Held, nothing is written and the caller re-queues (exit 5).
+    let gate = host.write_permit();
+    if let Some((reason, retry_after_s)) = gate.as_ref().and_then(Answer::wait) {
+        return Ok(Outcome::WriteDeferred {
+            warning: format!(
+                "Merge held: PR #{} — the captain said to wait for the writer's content-creation \
+                 permit ({reason}{}). Nothing was written.",
+                inputs.pr_number,
+                retry_after_s.map_or_else(String::new, |s| format!("; retry after {s}s"))
+            )
+            .into_bytes(),
+        });
+    }
+    let mut blocked: Option<Option<u64>> = None;
+    let outcome = merge_and_verify_loop(inputs, host, records, &mut blocked);
+    if let (Some(permit), Ok(outcome)) = (gate.as_ref().and_then(Answer::permit), outcome.as_ref())
+    {
+        let settled = match (&outcome, blocked) {
+            (Outcome::Merged { .. }, _) | (_, None) => Settled::Landed,
+            (_, Some(retry_after_s)) => Settled::Blocked { retry_after_s },
+        };
+        host.settle_write_permit(permit, settled);
+    }
+    outcome
+}
+
+fn merge_and_verify_loop(
+    inputs: &Inputs,
+    host: &dyn Host,
+    records: &mut Vec<Record>,
+    blocked: &mut Option<Option<u64>>,
+) -> Result<Outcome, HelperError> {
     let mut delay = inputs.initial_delay_secs;
 
     for attempt in 1..=inputs.max_retries {
@@ -459,6 +514,14 @@ fn merge_and_verify(
         );
         if call.success {
             break;
+        }
+        // #17575: GitHub's content-creation block on a granted merge is
+        // reported to the captain (the fleet hold arms), with its Retry-After.
+        if let Some(block) = crate::writer_limit::ContentBlock::classify(
+            crate::writer_limit::WriterStage::LeasePost,
+            &String::from_utf8_lossy(&call.response),
+        ) {
+            *blocked = Some(block.retry_after_s);
         }
 
         // Check if it merged despite error (race condition).
@@ -703,6 +766,23 @@ forge_update_branch_pinned "$@" 2>&1 || exit 1
         if secs > 0 {
             std::thread::sleep(Duration::from_secs(secs));
         }
+    }
+
+    fn write_permit(&self) -> Option<Answer> {
+        use crate::fleet_dispatch::write_budget::DEFAULT_WRITER;
+        if !write_permit::asking_enabled() {
+            return None;
+        }
+        Some(write_permit::acquire(
+            &write_permit::ambient_root(),
+            DEFAULT_WRITER,
+            Class::Verdict,
+            write_permit::wait_from_env(),
+        ))
+    }
+
+    fn settle_write_permit(&self, permit: &write_permit::Permit, settled: Settled) {
+        write_permit::settle(&Some(permit.clone()), settled);
     }
 }
 

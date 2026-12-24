@@ -74,6 +74,9 @@ struct FakeForge {
     fail_helpers: Vec<&'static str>,
     calls: RefCell<Vec<String>>,
     classify_calls: RefCell<usize>,
+    /// How many `close_issue` calls the captain's write budget defers
+    /// (#17578): each sends nothing — no close, no comment.
+    defer_closes: RefCell<usize>,
 }
 
 impl FakeForge {
@@ -183,13 +186,20 @@ fn fake_helper(f: &FakeForge, func: &str, args: &[&str]) -> bool {
     }
     true
 }
-fn fake_close_issue(f: &FakeForge, _repo: &str, issue: &str, comment: &str) -> bool {
+fn fake_close_issue(f: &FakeForge, _repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
     f.calls.borrow_mut().push(format!("close {issue}"));
+    {
+        let mut deferred = f.defer_closes.borrow_mut();
+        if *deferred > 0 {
+            *deferred -= 1;
+            return bookkeeping::Close::Deferred;
+        }
+    }
     if let Some(i) = f.issues.borrow_mut().get_mut(issue) {
         i.state = "closed".into();
         i.comments.push(comment.to_string());
     }
-    true
+    bookkeeping::Close::Closed
 }
 
 impl Forge for FakeForge {
@@ -244,7 +254,7 @@ impl Forge for FakeForge {
     fn helper(&self, func: &str, args: &[&str]) -> bool {
         fake_helper(self, func, args)
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         fake_close_issue(self, repo, issue, comment)
     }
     fn add_label(&self, _repo: &str, issue: &str, label: &str) -> bool {
@@ -276,7 +286,7 @@ impl bookkeeping::Host for FakeForge {
     fn helper(&self, func: &str, args: &[&str]) -> bool {
         fake_helper(self, func, args)
     }
-    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bool {
+    fn close_issue(&self, repo: &str, issue: &str, comment: &str) -> bookkeeping::Close {
         fake_close_issue(self, repo, issue, comment)
     }
     fn label_events(&self, repo: &str, issue: &str) -> Option<String> {
@@ -1247,6 +1257,73 @@ fn the_branch_derived_close_defers_on_an_unreadable_reopen_timeline() {
     f.reopened_at("42", BEFORE_MERGE);
     run(&f, &store, true);
     assert_eq!(f.state("42"), "closed");
+    assert!(store.load(9).unwrap().complete());
+}
+
+/// #17578: a branch close the captain's write budget deferred sent nothing,
+/// so the pass stays unmarked; the next tick closes the issue exactly once,
+/// with one comment.
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn a_deferred_branch_close_is_retried_and_closes_once() {
+    let mut f = FakeForge::default();
+    f.merged = vec![MergedPull {
+        body: String::new(),
+        ..merged_row()
+    }];
+    f.close_targets.borrow_mut().replace(String::new());
+    f.issues
+        .borrow_mut()
+        .insert("42".into(), FakeIssue::open(&["loom:building"]));
+    f.timeline_at("42", BEFORE_MERGE);
+    *f.defer_closes.borrow_mut() = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.state("42"), "open", "a deferred close sent nothing");
+    assert_eq!(f.comment_count("42"), 0);
+    let rec = store.load(9).unwrap();
+    assert!(!rec.complete());
+    assert!(
+        !rec.done.iter().any(|d| d == BRANCH_CLOSE),
+        "a deferral must not be recorded as done"
+    );
+    // Granted on the next tick: closed, once.
+    run(&f, &store, true);
+    assert_eq!(f.state("42"), "closed");
+    assert_eq!(f.comment_count("42"), 1);
+    assert!(store.load(9).unwrap().complete());
+    // A further tick has nothing left to do: still one close, one comment.
+    run(&f, &store, true);
+    assert_eq!(f.calls().iter().filter(|c| *c == "close 42").count(), 2);
+    assert_eq!(f.comment_count("42"), 1);
+}
+
+/// #17578: the same for the close check's linked-issue close (`Closes #N`).
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn a_deferred_linked_close_is_retried_and_closes_once() {
+    let mut f = FakeForge::default();
+    f.merged = vec![MergedPull {
+        body: "Closes #3\n".into(),
+        ..merged_row()
+    }];
+    f.close_targets.borrow_mut().replace("3\n".to_string());
+    f.issues
+        .borrow_mut()
+        .insert("3".into(), FakeIssue::open(&["loom:building"]));
+    f.timeline_at("3", BEFORE_MERGE);
+    *f.defer_closes.borrow_mut() = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let store = RecordStore::for_root(dir.path());
+    run(&f, &store, true);
+    assert_eq!(f.state("3"), "open", "a deferred close sent nothing");
+    assert_eq!(f.comment_count("3"), 0);
+    let rec = store.load(9).unwrap();
+    assert!(!rec.done.iter().any(|d| d == CLOSE_CHECK));
+    run(&f, &store, true);
+    assert_eq!(f.state("3"), "closed");
+    assert_eq!(f.comment_count("3"), 1);
     assert!(store.load(9).unwrap().complete());
 }
 
@@ -2288,7 +2365,10 @@ esac"#
         );
         assert_eq!(forge.read_issue("o/r", "5"), "");
         assert_eq!(forge.issue_kind("o/r", "5"), "");
-        assert!(forge.close_issue("o/r", "5", "closed by the merge"));
+        assert_eq!(
+            forge.close_issue("o/r", "5", "closed by the merge"),
+            bookkeeping::Close::Closed
+        );
     });
     let lines: Vec<String> = std::fs::read_to_string(&log)
         .unwrap()

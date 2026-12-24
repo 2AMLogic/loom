@@ -118,11 +118,14 @@ fn step(
             operator_hold_issue: None,
             inputs: None,
             second_review: None,
+            host_checkout: false,
             cycle_grant: None,
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),
         created_at: Some(at("2026-10-01T00:00:00Z")),
+        recheck_until: None,
+        surface: None,
         stage_entry: None,
     }
 }

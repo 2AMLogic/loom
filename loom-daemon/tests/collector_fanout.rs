@@ -282,6 +282,66 @@ const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
         "x postgres://u:pw123456@db.example.com/db y",
         "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
     ),
+    // #17544: the password holds a literal `@`. It is replaced in full and
+    // the host after the LAST `@` survives. Stopping at the first one left
+    // `KE` behind, or let `email` take `KE@db.example.com` for an address.
+    (
+        "x postgres://u:FA@KE@localhost:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@localhost/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@db.example.com:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com:5432/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@db.example.com/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
+    ),
+    // A pathless URL in single quotes beside another quoted value holding
+    // an `@`. The search for the last `@` stops at the closing quote, so the
+    // host and port stay and the neighbour is not taken for the destination.
+    (
+        "['redis://u:FAKE@localhost:6379','@nightly']",
+        "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']",
+    ),
+    (
+        "['redis://u:FA@KE@localhost:6379','@nightly']",
+        "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']",
+    ),
+    // The same bound whatever the delimiter: backtick quotes, a quoted
+    // neighbour whose `@` does not lead it, no quotes at all before `,@`,
+    // an apostrophe in the username, and a v1 token marker for a username
+    // with no opening quote.
+    (
+        "`postgres://u:FA@KE@localhost:6379`,`@nightly`",
+        "`postgres://u:[REDACTED:url-userinfo]@localhost:6379`,`@nightly`",
+    ),
+    (
+        "'redis://u:FAKE@localhost:6379','ops@nightly'",
+        "'redis://u:[REDACTED:url-userinfo]@localhost:6379','ops@nightly'",
+    ),
+    (
+        "redis://u:FAKE@localhost:6379,@nightly",
+        "redis://u:[REDACTED:url-userinfo]@localhost:6379,@nightly",
+    ),
+    (
+        "['postgres://o'u:pw123456@localhost','@tag']",
+        "['postgres://o'u:[REDACTED:url-userinfo]@localhost','@tag']",
+    ),
+    (
+        "https://[REDACTED:github-token]:pw123456@localhost','@nightly'",
+        "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'",
+    ),
+    // A password holding an `@` and then a delimiter is replaced in full:
+    // ending it at the comma would export `KE,pw123456`.
+    (
+        "x postgres://u:FA@KE,pw123456@localhost:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+    ),
     (
         "mail someone@example.com or read postgres://localhost:5432/db",
         "mail [REDACTED:email] or read postgres://localhost:5432/db",
@@ -670,14 +730,21 @@ fn gateway_scrubs_exactly_the_declared_ci_log_classes() {
     // which would rewrite every kind's body — still fails.
     const SESSION_OUTPUT_GUARD: &str =
         r#"attributes["loom.session.output.event_id"] != nil and IsString(body)"#;
+    const STEP_STDERR_GUARD: &str =
+        r#"attributes["loom.step.stderr.redaction"] != nil and IsString(body)"#;
     let mut statements: Vec<&str> = Vec::new();
     for statement in &all_statements {
         let ci = statement.contains(&guard);
         let session_output = statement.contains(SESSION_OUTPUT_GUARD);
-        assert!(
-            ci ^ session_output,
+        let step_stderr = statement.contains(STEP_STDERR_GUARD);
+        assert_eq!(
+            [ci, session_output, step_stderr]
+                .into_iter()
+                .filter(|matched| *matched)
+                .count(),
+            1,
             "a body rewrite must be scoped to exactly one kind's records \
-             (ci.job.log or session.output), not zero and not both: {statement}"
+             (ci.job.log, session.output, or step.stderr), not zero and not multiple: {statement}"
         );
         if ci {
             statements.push(statement);
@@ -819,10 +886,70 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
     assert!(scrub < privacy, "the scrub stage must precede transform/privacy: {pipeline}");
 }
 
-/// Issue #17521, no Docker: the producer half of the URL-password contract,
-/// on the same fixture the gateway test below sends. The producer must turn
-/// each raw body into the expected one, and must leave an expected body
-/// alone — that is what a body from this producer then looks like at the
+/// Issue #16734, no Docker: `step.stderr` carries the bounded, producer-scrubbed
+/// stderr tail of a failed step; `transform/step_stderr_redaction` re-applies
+/// the full `SESSION_OUTPUT_SCRUB_CLASSES` set in exact order before `transform/privacy`.
+#[test]
+fn gateway_scrubs_exactly_the_declared_step_stderr_classes() {
+    use loom_daemon::telemetry::kinds::session_output::redact::SESSION_OUTPUT_SCRUB_CLASSES;
+
+    let all_statements: Vec<&str> = CONFIG
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("replace_pattern(body,"))
+        .collect();
+    const STEP_STDERR_GUARD: &str =
+        r#"attributes["loom.step.stderr.redaction"] != nil and IsString(body)"#;
+    let statements: Vec<&str> = all_statements
+        .iter()
+        .copied()
+        .filter(|statement| statement.contains(STEP_STDERR_GUARD))
+        .collect();
+    assert!(!statements.is_empty());
+    let mut classes: Vec<String> = Vec::new();
+    for statement in &statements {
+        // A pattern can also mention a marker (`url-userinfo`), so read the
+        // class from the replacement argument, as the session.output test does.
+        let (_, replacement) = statement
+            .rsplit_once(r#"", ""#)
+            .expect("replacement argument");
+        let (_, marker) = replacement
+            .split_once("[REDACTED:")
+            .expect("every body rewrite replaces with a [REDACTED:<class>] marker");
+        let (class, _) = marker.split_once(']').expect("a closed marker");
+        let class = class.to_string();
+        if classes.last() != Some(&class) {
+            classes.push(class);
+        }
+    }
+    assert_eq!(
+        classes,
+        SESSION_OUTPUT_SCRUB_CLASSES
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect::<Vec<String>>(),
+        "the collector's step.stderr scrub classes and SESSION_OUTPUT_SCRUB_CLASSES disagree"
+    );
+    let pipeline = CONFIG
+        .lines()
+        .find(|line| {
+            line.trim()
+                .starts_with("processors: [memory_limiter, transform/")
+        })
+        .expect("logs pipeline processors line");
+    let scrub = pipeline
+        .find("transform/step_stderr_redaction")
+        .expect("transform/step_stderr_redaction must be in the logs pipeline");
+    let privacy = pipeline
+        .find("transform/privacy")
+        .expect("transform/privacy must be in the logs pipeline");
+    assert!(scrub < privacy, "the scrub stage must precede transform/privacy: {pipeline}");
+}
+
+/// Issue #17521 and #17544, no Docker: the producer half of the URL-password
+/// contract, on the same fixture the gateway test below sends. The producer
+/// must turn each raw body into the expected one, and must leave an expected
+/// body alone — that is what a body from this producer then looks like at the
 /// gateway, which re-scrubs it.
 #[test]
 fn session_output_url_passwords_are_scrubbed_by_the_producer() {
@@ -834,12 +961,13 @@ fn session_output_url_passwords_are_scrubbed_by_the_producer() {
     }
 }
 
-/// Issue #17521, the half that needs a real Collector: a **raw** synthetic
-/// `session.output` body — one no producer has scrubbed — must leave the
-/// gateway's `transform/session_output_redaction` stage with the URL password
+/// Issue #17521 and #17544, the half that needs a real Collector: a **raw**
+/// synthetic `session.output` body — one no producer has scrubbed — must leave
+/// the gateway's `transform/session_output_redaction` stage with the URL password
 /// replaced by its `[REDACTED:url-userinfo]` marker and the scheme, host,
 /// port, path and surrounding text intact, on a single-label host and on a
-/// dotted one. A body the producer already scrubbed must arrive byte-identical
+/// dotted one, with a password holding a literal `@` included. A body the
+/// producer already scrubbed must arrive byte-identical
 /// at **both** sinks: the gateway re-scrubs, it never rewrites a second time.
 ///
 /// The parity test above compares class names and order only. This is what
@@ -892,6 +1020,14 @@ fn session_output_url_passwords_are_scrubbed_at_the_gateway() {
         assert!(
             !data.contains("pw123456"),
             "{sink}: a URL password survived the gateway: {data}"
+        );
+        assert!(
+            !data.contains("FA@KE"),
+            "{sink}: the part of a URL password after its `@` survived the gateway: {data}"
+        );
+        assert!(
+            !data.contains("FAKE"),
+            "{sink}: the password of a quoted URL survived the gateway: {data}"
         );
         for (index, (_, expected)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
             for source in ["raw", "producer"] {

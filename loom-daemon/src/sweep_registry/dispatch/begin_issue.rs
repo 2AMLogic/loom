@@ -290,10 +290,9 @@ impl SweepRegistry {
         //     checks below, so a memo MISS can never be mistaken for a
         //     verified refusal. The refusal also arms this issue's #4485
         //     backoff ladder (`record_open_pr_guard_backoff`) so a
-        //     work-finder-driven re-dispatch is filtered out via
-        //     `WorkDispatcher::backed_off` before `dispatch()` (and this
-        //     REST call) is even attempted again — see that method's doc
-        //     comment for the full rationale.
+        //     work-finder-driven re-dispatch is filtered out by the
+        //     registry's backoff read before `dispatch()` (and this REST
+        //     call) is even attempted again.
         //
         //     W9: a resume never consults the memo (`dispatch_open_pr_memo`,
         //     see `guards/refusal_memo.rs`), and the probe below is a
@@ -386,8 +385,9 @@ impl SweepRegistry {
         // #11429: a `landed` outcome on this host's journal refuses as
         //     `already_landed`. It runs after 2.6, so an issue whose PR is
         //     still open gets `OpenPrDispatchError` first, which the
-        //     review-stall watchdog converts to a PrSet dispatch (#7649). A
-        //     crash resume of the issue's own sweep is exempt.
+        //     review-stall watchdog reads as "leave the PR to the step
+        //     engine" (#11911). A crash resume of the issue's own sweep is
+        //     exempt.
         if resume_bypass_pr.is_none() {
             // Lock-free (#9573): `journal_repo_slug` may resolve the repo over `gh`.
             let refusal = acc.unlocked(|r| r.recent_landing_refusal(issue_number, Utc::now()));
@@ -476,8 +476,8 @@ impl SweepRegistry {
         //      actionable delta this pass" arm a cooldown so the work finder
         //      does not immediately re-offer the same candidate. The
         //      tick-based work-finder loop already consults this state
-        //      before re-selecting a candidate (`work_finder.rs`,
-        //      `WorkDispatcher::noop_cooldown`) — but every OTHER dispatch
+        //      before re-selecting a candidate (`step_dispatch/tick.rs`)
+        //      — but every OTHER dispatch
         //      route funnels through THIS method (the IPC/CLI
         //      `{"Issue": <N>}` RPC behind `loom-daemon dispatch <N>` /
         //      `--claim-owned <N>`, the epic supervisor, and all three

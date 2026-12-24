@@ -15,13 +15,13 @@
 //! |---|---|
 //! | `verdict`, reason `closed` (landed), on an issue | [`Effect::Landed`]: reclassify; never a Builder step again |
 //! | any other `verdict` | [`Effect::Advance`]: the next step comes from the labels |
-//! | `noop`, reason `ci_pending` or `broker_unavailable` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
+//! | `noop`, reason `ci_pending`, `broker_unavailable` or `host_checkout_required` ([`EXTERNAL_WAIT_NOOPS`]) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`]: a wait outside the item, or a Champion session misplaced where its status broker is unreachable (#16588) — never a repeat-cap run |
 //! | any other `noop` | [`Effect::Cooldown`] for [`LedgerConfig::noop_cooldown`], per `(item, step)` |
 //! | `refused`, reason `pool_gate` or `claimed` | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
-//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
+//! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` or `host_checkout_required` (a Champion merge step's spawn refused for want of a host-checkout session, #16588, #16710) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
-//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit |
+//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit; the pair then cools down until the refused key is selectable again, for its relaunch ([`super::rate_limit_retry`], #16601) |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
 //! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
 //! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
@@ -154,6 +154,7 @@ use chrono::{DateTime, Utc};
 
 use crate::step_dispatch::glm_escalation::{self, Escalation, Inputs, Streak};
 use crate::step_role::StepRole;
+use crate::work_finder::step_item::Step;
 
 /// Ceiling on any window the ledger arms locally or broadcasts: the landed
 /// cooldown's 24 h (`sweep_registry::dispatch::landed_cooldown`), so a short
@@ -249,8 +250,10 @@ pub const MEMORY_CEILING: &str = "memory_ceiling";
 /// hold); this is the backstop for a pending read the hold missed or that
 /// started after it. `broker_unavailable` (#16588) is a Champion merge step
 /// whose session could not reach the status broker its target requires: the
-/// step's placement was wrong, not the item.
-pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
+/// step's placement was wrong, not the item. `host_checkout_required`
+/// (#16710) is the same miss for a protected merge's revert watch.
+pub const EXTERNAL_WAIT_NOOPS: [&str; 3] =
+    ["ci_pending", BROKER_UNAVAILABLE, HOST_CHECKOUT_REQUIRED];
 
 /// The reason of a Champion merge step whose execution context could not
 /// resolve or probe the status broker its target requires (#16588): the
@@ -259,6 +262,16 @@ pub const EXTERNAL_WAIT_NOOPS: [&str; 2] = ["ci_pending", BROKER_UNAVAILABLE];
 /// for it and the repeat cap does not count it.
 pub const BROKER_UNAVAILABLE: &str =
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+
+/// The reason of a Champion merge step that met a protected merge in a
+/// private seat, which cannot register the revert watch (#16710), or that no
+/// host-checkout runtime could take. Handled exactly as [`BROKER_UNAVAILABLE`].
+pub const HOST_CHECKOUT_REQUIRED: &str =
+    crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON;
+
+/// The typed placement misses a Champion stop names with `reason=`: the
+/// session was wrong for the step, so the item is charged nothing.
+pub const PLACEMENT_MISSES: [&str; 2] = [BROKER_UNAVAILABLE, HOST_CHECKOUT_REQUIRED];
 
 /// Base of a PR step's fast-fail window, doubled per consecutive fast
 /// failure (the #4485 ladder's default base).
@@ -969,9 +982,12 @@ pub(crate) fn parse_champion_reply(
     if step.acts_on_pr() && outcome.reason == "held" {
         outcome.evaluated_head = status.head;
     }
-    // #16588: preserve the typed placement miss for the ledger and captain.
-    if is_no_write_stop(&outcome) && status.reason.as_deref() == Some(BROKER_UNAVAILABLE) {
-        outcome = StepOutcome::new(OutcomeClass::Noop, BROKER_UNAVAILABLE);
+    // #16588, #16710: preserve a typed placement miss for the ledger and captain.
+    if is_no_write_stop(&outcome) {
+        let named = status.reason.as_deref();
+        if let Some(miss) = PLACEMENT_MISSES.into_iter().find(|m| named == Some(m)) {
+            outcome = StepOutcome::new(OutcomeClass::Noop, miss);
+        }
     }
     Some((outcome, status.reason))
 }
@@ -1090,10 +1106,13 @@ fn is_no_write_refusal(line: &StepOutcome) -> bool {
 
 /// Whether `line` is a Champion stop that, by contract, wrote nothing and is
 /// neither a failure nor a verdict: `requeued` or `skipped` (#12715), or the
-/// typed broker-unavailable stop they name with `reason=` (#16588).
+/// typed placement miss they name with `reason=` (#16588, #16710).
 fn is_no_write_stop(line: &StepOutcome) -> bool {
     line.class == OutcomeClass::Noop
-        && matches!(line.reason.as_str(), "requeued" | "skipped" | BROKER_UNAVAILABLE)
+        && matches!(
+            line.reason.as_str(),
+            "requeued" | "skipped" | BROKER_UNAVAILABLE | HOST_CHECKOUT_REQUIRED
+        )
 }
 
 /// What the engine does with an `(item, step)` after its step ended.
@@ -1191,7 +1210,8 @@ pub fn effect_of(
             // #16588: a Champion merge step refused at spawn because no
             // host-checkout session could take it — the same short wait, so
             // the PR is asked once per cooldown and placed elsewhere.
-            BROKER_UNAVAILABLE => Effect::Cooldown(cfg.refusal_cooldown),
+            // #16710: likewise a protected merge that needs a host checkout.
+            BROKER_UNAVAILABLE | HOST_CHECKOUT_REQUIRED => Effect::Cooldown(cfg.refusal_cooldown),
             "claim_lost" => Effect::Redraw,
             PROVIDER_EXHAUSTED | RATE_LIMITED => Effect::Uncharged,
             _ => Effect::Reclassify,
@@ -1222,7 +1242,9 @@ pub enum CooldownCause {
     FastFail,
     Landed,
     RepeatCap,
-    /// The local mirror of a forge ladder marker that was written.
+    /// The Champion re-evaluation ladder: a rung read from the item's body,
+    /// or this host's mirror of the marker it wrote there. One gate, so one
+    /// name for both (#17408).
     ForgeLadder,
     /// A forge ladder marker that could not be written (#12516): the rung's
     /// window, held here instead. Unlike [`Self::ForgeLadder`] it is restored
@@ -1231,11 +1253,22 @@ pub enum CooldownCause {
     /// A captain's `cooldown` refusal (#12704): its hold, so the next tick
     /// does not ask again before it ends.
     CaptainHold,
+    /// The wait a rate-limited step's relaunch is held for (#16601): until
+    /// the refused key's own deadline, so the pair is not relaunched on
+    /// another key or runtime, and the relaunch that follows runs in the
+    /// worktree the refused launch left.
+    RateLimitRetry,
+    /// Nothing recorded why the window was armed (#17408): a persisted
+    /// window with no cause. Never written to the ledger file, where an
+    /// absent cause already says it.
+    #[serde(skip)]
+    Unknown,
 }
 
 impl CooldownCause {
     /// The snake_case wire name (identical to the serde form), for the log
-    /// line that names why a step was not drawn (#16798).
+    /// line that names why a step was not drawn (#16798) and the
+    /// `gate_source` of its `eta.dispatch_state` row (#17408).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -1247,6 +1280,32 @@ impl CooldownCause {
             Self::ForgeLadder => "forge_ladder",
             Self::ForgeLadderFallback => "forge_ladder_fallback",
             Self::CaptainHold => "captain_hold",
+            Self::RateLimitRetry => "rate_limit_retry",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The window in force on an `(item, step)`: when it ends, and what armed it
+/// (#17408). The three travel together, so the source named is always the
+/// source of the end shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gate {
+    pub until: DateTime<Utc>,
+    pub source: CooldownCause,
+    /// The step whose run armed a [`CooldownCause::CaptainHold`], when the
+    /// captain said: Champion's merge and hold re-evaluation share one
+    /// [`StepRole`], so the pair's key cannot tell them apart. `None` for
+    /// every other source.
+    pub arming_step: Option<Step>,
+}
+
+impl Gate {
+    pub(super) fn new(until: DateTime<Utc>, source: CooldownCause) -> Self {
+        Self {
+            until,
+            source,
+            arming_step: None,
         }
     }
 }
@@ -1267,6 +1326,22 @@ pub struct LedgerCounters {
 pub struct CaptainHold {
     until: DateTime<Utc>,
     revision: Option<u64>,
+    /// The step whose release armed the hold, when the captain named one
+    /// (#17408).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_step"
+    )]
+    arming_step: Option<Step>,
+}
+
+/// A step this build does not know reads as none, so a file written by a
+/// newer daemon keeps its hold.
+fn known_step<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Step>, D::Error> {
+    use serde::Deserialize;
+    let step = Option::<serde_json::Value>::deserialize(de)?;
+    Ok(step.and_then(|step| serde_json::from_value(step).ok()))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1286,10 +1361,13 @@ struct Entry {
     /// doc, "Repeated state refusals"). Any other outcome on the pair resets
     /// it.
     refusals: Option<(String, u32, DateTime<Utc>)>,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for
+    /// (`super::rate_limit_retry`), while one is pending.
+    relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 impl Entry {
-    fn window(&self, head: Option<&str>) -> Option<(DateTime<Utc>, CooldownCause)> {
+    fn window(&self, head: Option<&str>) -> Option<Gate> {
         self.window_for_draw(head, None, None)
     }
 
@@ -1298,21 +1376,25 @@ impl Entry {
         head: Option<&str>,
         observation: Option<super::reeval_ladder::HoldObservation>,
         revision: Option<u64>,
-    ) -> Option<(DateTime<Utc>, CooldownCause)> {
+    ) -> Option<Gate> {
         let mirror = self
             .mirror
             .as_ref()
             .filter(|r| r.binds_for_draw(head, observation))
-            .map(|r| (r.next, CooldownCause::ForgeLadder));
+            .map(|r| Gate::new(r.next, CooldownCause::ForgeLadder));
         let captain = self
             .captain
             .filter(|c| revision.is_none() || revision == c.revision)
-            .map(|c| (c.until, CooldownCause::CaptainHold));
+            .map(|c| Gate {
+                arming_step: c.arming_step,
+                ..Gate::new(c.until, CooldownCause::CaptainHold)
+            });
         self.until
+            .map(|(until, cause)| Gate::new(until, cause))
             .into_iter()
             .chain(mirror)
             .chain(captain)
-            .max_by_key(|(until, _)| *until)
+            .max_by_key(|gate| gate.until)
     }
 }
 
@@ -1356,6 +1438,15 @@ pub struct PersistedPair {
     /// field and restores an empty pair. Absent once the streak is reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glm_streak: Option<Streak>,
+    /// A normal spawn refusal can set the window while a retry is pending.
+    /// Older snapshots only stored a pending retry alongside its own window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spawn_refusal_window: bool,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for,
+    /// with the window it waits in. A daemon older than #16601 ignores the
+    /// field and restores the window as a plain refusal's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 /// What [`OutcomeLedger::record`] did.
@@ -1493,7 +1584,7 @@ impl OutcomeLedger {
                     .collect();
                 for key in keys {
                     if let Some(e) = self.entries.remove(&key) {
-                        if e.window(None).is_some_and(|(u, _)| u > now) {
+                        if e.window(None).is_some_and(|g| g.until > now) {
                             lifted.push(key.1);
                         }
                     }
@@ -1649,12 +1740,14 @@ impl OutcomeLedger {
 
     /// Replace a refusal for a different observation, and only extend one
     /// for the same observation. Other local cooldowns keep their deadlines.
+    /// `arming_step` is the step the captain says armed its hold, if it did.
     pub fn arm_captain(
         &mut self,
         item: u32,
         step: StepRole,
         until: DateTime<Utc>,
         revision: Option<u64>,
+        arming_step: Option<Step>,
         now: DateTime<Utc>,
     ) {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
@@ -1663,7 +1756,11 @@ impl OutcomeLedger {
             .captain
             .is_none_or(|c| c.revision != revision || c.until < until)
         {
-            entry.captain = Some(CaptainHold { until, revision });
+            entry.captain = Some(CaptainHold {
+                until,
+                revision,
+                arming_step,
+            });
         }
     }
 
@@ -1680,7 +1777,7 @@ impl OutcomeLedger {
     ) -> DateTime<Utc> {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
         if cause == CooldownCause::CaptainHold {
-            self.arm_captain(item, step, until, None, now);
+            self.arm_captain(item, step, until, None, None, now);
             return self.cooling_until(item, step, now).unwrap_or(until);
         }
         let entry = self.entries.entry((item, step)).or_default();
@@ -1697,7 +1794,59 @@ impl OutcomeLedger {
         } else if entry.until.is_none_or(|(prev, _)| until > prev) {
             entry.until = Some((until, cause));
         }
-        entry.window(None).map_or(until, |(end, _)| end)
+        entry.window(None).map_or(until, |gate| gate.until)
+    }
+
+    /// #16601: arm the relaunch a rate-limited end leaves on `(item, step)`.
+    /// The runtime the refused launch ran on is pinned for
+    /// [`rate_limit_retry::SAME_RUNTIME_RELAUNCHES`] relaunches, a further
+    /// rate limit on the pair moves the relaunch on (`Relaunch::refused_again`),
+    /// and the pair cools down until the refused key is selectable again
+    /// ([`CooldownCause::RateLimitRetry`]), so no draw relaunches it before.
+    /// Returns the window in force.
+    pub fn arm_rate_limit_retry(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        runtime: Option<&str>,
+        cooldown: &crate::sweep_registry::step_spawn::ended::RateLimitCooldown,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        use super::rate_limit_retry::Relaunch;
+        let entry = self.entries.entry((item, step)).or_default();
+        let relaunch = match &entry.relaunch {
+            Some(prior) if !prior.expired(now) => prior.refused_again(runtime, cooldown),
+            _ => Relaunch::first(runtime, cooldown, now),
+        };
+        let until = relaunch.until(now);
+        entry.relaunch = Some(relaunch);
+        self.arm(item, step, until, CooldownCause::RateLimitRetry, now)
+    }
+
+    /// #16601: the relaunch `(item, step)` waits for at `now`, when a
+    /// rate-limited end left one that is still pending.
+    #[must_use]
+    pub fn relaunch(
+        &self,
+        item: u32,
+        step: StepRole,
+        now: DateTime<Utc>,
+    ) -> Option<super::rate_limit_retry::Relaunch> {
+        self.entries
+            .get(&(item, step))?
+            .relaunch
+            .clone()
+            .filter(|relaunch| !relaunch.expired(now))
+    }
+
+    /// #16601: end `(item, step)`'s pending relaunch without running it: the
+    /// retry was abandoned, or another outcome ended the pair's wait. Whether
+    /// one was pending. The window already in force stands.
+    pub fn clear_relaunch(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.relaunch.take())
+            .is_some()
     }
 
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
@@ -1711,7 +1860,7 @@ impl OutcomeLedger {
         self.entries
             .get(&(item, step))
             .and_then(|e| e.window(None))
-            .map(|(u, _)| u)
+            .map(|gate| gate.until)
             .filter(|u| *u > at)
     }
 
@@ -1726,8 +1875,8 @@ impl OutcomeLedger {
         self.entries
             .get(&(item, step))
             .and_then(|e| e.window(None))
-            .filter(|(u, _)| *u > at)
-            .map(|(_, c)| c)
+            .filter(|gate| gate.until > at)
+            .map(|gate| gate.source)
     }
 
     /// Drop entries with no live cooldown and no run inside the window.
@@ -1740,12 +1889,15 @@ impl OutcomeLedger {
             // window, so dropping it at `at + window` would restart the
             // doubling at 10 min just before the next draw.
             let streak_until = e.refusals.as_ref().map(|(_, _, at)| {
-                let after = e.window(None).map_or(*at, |(u, _)| u.max(*at));
+                let after = e.window(None).map_or(*at, |g| g.until.max(*at));
                 add(after, window)
             });
+            // #16601: a retry outlived by its lifetime ends here.
+            e.relaunch = e.relaunch.take().filter(|r| !r.expired(now));
             !e.runs.is_empty()
-                || e.window(None).is_some_and(|(u, _)| u > now)
+                || e.window(None).is_some_and(|g| g.until > now)
                 || streak_until.is_some_and(|keep| keep > now)
+                || e.relaunch.is_some()
         });
     }
 
@@ -1775,19 +1927,32 @@ impl OutcomeLedger {
                             .filter(|c| c.until > now)
                             .map(|c| (c.until, CooldownCause::CaptainHold))
                     })
-                    .or_else(|| e.window(None).filter(|(u, _)| *u > now));
-                (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
+                    .or_else(|| {
+                        e.window(None)
+                            .filter(|g| g.until > now)
+                            .map(|g| (g.until, g.source))
+                    });
+                // #16601: a pending relaunch is durable with its window, and
+                // the window is written as a plain refusal's so a daemon
+                // older than #16601 keeps the pair's other entries readable.
+                let relaunch = e.relaunch.clone().filter(|r| !r.expired(now));
+                (!runs.is_empty() || live.is_some() || relaunch.is_some()).then(|| PersistedPair {
                     item,
                     step,
                     runs,
                     until: live.map(|(u, _)| u),
-                    cause: live.map(|(_, c)| match c {
-                        CooldownCause::ForgeLadderFallback => CooldownCause::ForgeLadder,
-                        c => c,
+                    cause: live.and_then(|(_, c)| match c {
+                        CooldownCause::ForgeLadderFallback => Some(CooldownCause::ForgeLadder),
+                        CooldownCause::RateLimitRetry => Some(CooldownCause::Refused),
+                        CooldownCause::Unknown => None,
+                        c => Some(c),
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
                     captain: e.captain.filter(|c| c.until > now),
                     glm_streak: None,
+                    spawn_refusal_window: relaunch.is_some()
+                        && live.is_some_and(|(_, cause)| cause == CooldownCause::Refused),
+                    relaunch,
                 })
             })
             .collect();
@@ -1806,6 +1971,8 @@ impl OutcomeLedger {
                     fallback: false,
                     captain: None,
                     glm_streak: Some(streak.clone()),
+                    spawn_refusal_window: false,
+                    relaunch: None,
                 }),
             }
         }
@@ -1816,7 +1983,9 @@ impl OutcomeLedger {
     /// Load `pairs` from [`Self::persisted`] after a restart (#12251): their
     /// runs inside the window join the pair's history, and their window in
     /// force is armed (extend-only, capped at [`MAX_SHORT_COOLDOWN`] from
-    /// `now` like every window). Lapsed runs and windows are dropped.
+    /// `now` like every window). Lapsed runs and windows are dropped. A
+    /// window with no recorded cause holds like any other, and is reported as
+    /// [`CooldownCause::Unknown`] (#17408).
     ///
     /// A [`CooldownCause::ForgeLadder`] window is not re-armed: it only
     /// mirrors the forge marker until the listing shows the new body, and
@@ -1844,11 +2013,22 @@ impl OutcomeLedger {
                 entry.runs.dedup();
             }
             if let Some(c) = p.captain.filter(|c| c.until > now) {
-                self.arm_captain(p.item, p.step, c.until, c.revision, now);
+                self.arm_captain(p.item, p.step, c.until, c.revision, c.arming_step, now);
+            }
+            // #16601: a relaunch still pending is restored with its window,
+            // whose written cause was the plain refusal's (the note on
+            // `PersistedPair::relaunch`).
+            let relaunch = p.relaunch.filter(|r| !r.expired(now));
+            let relaunch_pending = relaunch.is_some();
+            if let Some(relaunch) = relaunch {
+                self.entries.entry((p.item, p.step)).or_default().relaunch = Some(relaunch);
             }
             if let Some(until) = p.until.filter(|u| *u > now) {
-                let cause = match p.cause.unwrap_or(CooldownCause::RepeatCap) {
+                let cause = match p.cause.unwrap_or(CooldownCause::Unknown) {
                     CooldownCause::ForgeLadder if p.fallback => CooldownCause::ForgeLadderFallback,
+                    CooldownCause::Refused if relaunch_pending && !p.spawn_refusal_window => {
+                        CooldownCause::RateLimitRetry
+                    }
                     c => c,
                 };
                 if cause == CooldownCause::ForgeLadder
@@ -1870,7 +2050,7 @@ impl OutcomeLedger {
         head: Option<&str>,
         observation: Option<super::reeval_ladder::HoldObservation>,
         revision: Option<u64>,
-    ) -> Option<(DateTime<Utc>, CooldownCause)> {
+    ) -> Option<Gate> {
         self.entries
             .get(&(item, step))?
             .window_for_draw(head, observation, revision)
@@ -1892,11 +2072,11 @@ impl OutcomeLedger {
     ) -> StepCooldowns {
         let mut out = StepCooldowns::default();
         for (&(item, step), e) in &self.entries {
-            if let Some((until, cause)) = e
+            if let Some(gate) = e
                 .window(heads.get(&item).map(String::as_str))
-                .filter(|(u, _)| *u > at)
+                .filter(|gate| gate.until > at)
             {
-                out.insert_caused(item, step, until, Some(cause));
+                out.insert_gate(item, step, gate);
             }
         }
         out
@@ -1908,40 +2088,24 @@ impl OutcomeLedger {
 /// forge ladder; merged extend-only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepCooldowns {
-    until: BTreeMap<(u32, StepRole), DateTime<Utc>>,
-    /// Why the window in force was armed, when this host's ledger armed it
-    /// (#16798). The forge ladder's entries carry none: a later window of
-    /// unknown cause replaces the cause of the one it extends.
-    cause: BTreeMap<(u32, StepRole), CooldownCause>,
+    /// Each pair's longest window, with what armed it (#16798, #17408).
+    gates: BTreeMap<(u32, StepRole), Gate>,
 }
 
 impl StepCooldowns {
-    /// Add a window; a longer one already present is kept.
+    /// Add a window of unknown cause; a longer one already present is kept.
     pub fn insert(&mut self, item: u32, step: StepRole, until: DateTime<Utc>) {
-        self.insert_caused(item, step, until, None);
+        self.insert_gate(item, step, Gate::new(until, CooldownCause::Unknown));
     }
 
-    /// [`Self::insert`] with the cause the ledger recorded for the window,
-    /// `None` for a window it did not arm.
-    pub(super) fn insert_caused(
-        &mut self,
-        item: u32,
-        step: StepRole,
-        until: DateTime<Utc>,
-        cause: Option<CooldownCause>,
-    ) {
-        let e = self.until.entry((item, step)).or_insert(until);
-        if until >= *e {
-            match cause {
-                Some(c) => {
-                    self.cause.insert((item, step), c);
-                }
-                None => {
-                    self.cause.remove(&(item, step));
-                }
-            }
+    /// [`Self::insert`] with what armed the window. Of two with the same end
+    /// the later one added stands, whole: the source and arming step reported
+    /// are never those of a gate other than the one whose end is.
+    pub(super) fn insert_gate(&mut self, item: u32, step: StepRole, gate: Gate) {
+        let e = self.gates.entry((item, step)).or_insert(gate);
+        if gate.until >= e.until {
+            *e = gate;
         }
-        *e = (*e).max(until);
     }
 
     /// Whether `(item, step)` is cooling down at `at`.
@@ -1950,28 +2114,35 @@ impl StepCooldowns {
         self.until(item, step).is_some_and(|u| u > at)
     }
 
+    /// The window in force on `(item, step)`, with its source (#17408).
+    #[must_use]
+    pub fn gate(&self, item: u32, step: StepRole) -> Option<Gate> {
+        self.gates.get(&(item, step)).copied()
+    }
+
     /// The window's end for `(item, step)`, if one is recorded.
     #[must_use]
     pub fn until(&self, item: u32, step: StepRole) -> Option<DateTime<Utc>> {
-        self.until.get(&(item, step)).copied()
+        self.gate(item, step).map(|gate| gate.until)
     }
 
-    /// Why `(item, step)` is cooling down, when this host's ledger armed the
-    /// window in force (#16798); `None` for a window with no recorded cause
-    /// (the forge ladder's) or none in force.
+    /// Why `(item, step)` is cooling down (#16798); `None` for a window of
+    /// unknown cause or none in force.
     #[must_use]
     pub fn cause(&self, item: u32, step: StepRole) -> Option<CooldownCause> {
-        self.cause.get(&(item, step)).copied()
+        self.gate(item, step)
+            .map(|gate| gate.source)
+            .filter(|cause| *cause != CooldownCause::Unknown)
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.until.len()
+        self.gates.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.until.is_empty()
+        self.gates.is_empty()
     }
 }
 

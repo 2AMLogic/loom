@@ -4,7 +4,6 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::*;
 use crate::telemetry::ops::{MetricKind, MetricValue};
-use crate::work_finder::WorkItem;
 
 fn t(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -292,21 +291,27 @@ fn starvation_threshold_parsing() {
 #[test]
 fn rows_from_report_carry_repo_and_parsed_updated_at() {
     let mut report = crate::work_finder::TickReport::default();
-    let item = WorkItem::with_created_at(7, vec![], Some("2026-09-01T00:00:00Z".into()))
-        .with_updated_at(Some("2026-09-25T10:00:00Z".into()));
-    let key = ready_queue::key_of(0, 100, &item, false);
-    ready_queue::record_skip(
-        &mut report.queue,
-        key.clone(),
-        &item,
-        QueueDisposition::DispatchBackoff,
-        None,
-    );
-    ready_queue::record_candidate(
-        &mut report.queue,
-        &key,
-        &item.clone().with_updated_at(Some("garbage".into())),
-    );
+    let row = |updated_at: &str, disposition: Option<QueueDisposition>| {
+        crate::work_finder::ready_queue::TickQueueRow {
+            key: crate::work_finder::PriorityCandidate {
+                workspace_idx: 0,
+                workspace_weight: 100,
+                number: 7,
+                created_at: Some("2026-09-01T00:00:00Z".into()),
+                ..crate::work_finder::PriorityCandidate::default()
+            },
+            disposition,
+            detail: None,
+            updated_at: Some(updated_at.to_string()),
+            held_until: None,
+            story_points: None,
+            step: None,
+        }
+    };
+    report.queue = vec![
+        row("2026-09-25T10:00:00Z", Some(QueueDisposition::DispatchBackoff)),
+        row("garbage", None),
+    ];
     let rows = rows_from_report(&report, &[PathBuf::from("/repo")]);
     assert_eq!(rows[0].repo, "/repo");
     assert_eq!(rows[0].issue, 7);

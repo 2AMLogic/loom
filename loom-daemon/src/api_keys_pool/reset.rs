@@ -165,6 +165,35 @@ pub fn resolve_cooldown(
     }
 }
 
+/// Nominal hold of the first transient refusal on a key, seconds (#16600).
+pub const LOCAL_BACKOFF_BASE_SECS: u64 = 30;
+
+/// Jitter either side of a nominal local backoff hold, percent (#16600).
+pub const LOCAL_BACKOFF_JITTER_PERCENT: i32 = 20;
+
+/// Longest hold the local backoff ever asks for, however long the streak:
+/// the issue's hard 15-minute maximum (#16600).
+pub const LOCAL_BACKOFF_CAP_SECS: u64 = 15 * 60;
+
+/// Refusals a key's streak keeps counted. Six reach the cap and stay there,
+/// so an older one is never needed to size the next hold.
+pub const LOCAL_BACKOFF_LADDER_LEN: usize = 6;
+
+/// The hold, in seconds, for the `preceding`-th-plus-one transient refusal
+/// on one key (#16600): the nominal ladder 30, 60, 120, 240, … seconds, with
+/// `jitter_percent` either side of it, and never more than
+/// [`LOCAL_BACKOFF_CAP_SECS`].
+///
+/// The cap is applied after the jitter, so the stored delay never exceeds it
+/// however long the streak: the sixth refusal's 960 s nominal reads 768–900 s
+/// and every later one is the cap itself.
+#[must_use]
+pub fn local_backoff_secs(preceding: usize, jitter_percent: i32) -> u64 {
+    let nominal = LOCAL_BACKOFF_BASE_SECS.saturating_mul(1_u64 << preceding.min(16));
+    let percent = u64::try_from(100 + i64::from(jitter_percent)).unwrap_or(0);
+    (nominal.saturating_mul(percent) / 100).min(LOCAL_BACKOFF_CAP_SECS)
+}
+
 /// The first day of the next UTC month, at 00:00:00, strictly after `now`
 /// (#14933): when `now` is itself a month start, the month after. `None` only
 /// when `now` cannot be read as a calendar instant (not reachable for a real

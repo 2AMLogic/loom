@@ -61,19 +61,23 @@ impl SweepRegistry {
         reason: &'static str,
     ) -> bool {
         use crate::forge_check_claim::{
-            issue_lease_comments_jq, live_leases_by_freshness, parse_lease_rows,
+            issue_lease_comments_jq, lease_comments_query_suffix, live_leases_by_freshness,
+            parse_lease_rows,
         };
 
         let Some((owner, repo)) = self.resolve_owner_repo() else {
             log::warn!("Builder step {sweep_id} on #{item}: lease-yield repository unresolved; retaining lease protection");
             return false;
         };
+        let now = Utc::now();
+        let ttl_minutes = crate::claim_reconciliation::resolve_lease_ttl_minutes();
+        let query = lease_comments_query_suffix(now, ttl_minutes);
         let gh = self.resolved_gh();
         let read = self
             .gh_inv("guard.finished_builder_lease", AccessIntent::Read, &gh)
             .args([
                 "api",
-                &format!("repos/{owner}/{repo}/issues/{item}/comments"),
+                &format!("repos/{owner}/{repo}/issues/{item}/comments{query}"),
                 "--paginate",
                 "--jq",
                 &issue_lease_comments_jq(),
@@ -91,13 +95,7 @@ impl SweepRegistry {
         let rows =
             parse_lease_rows(&String::from_utf8_lossy(&policy.trusted_ndjson(&output.stdout)));
         let own = (self.published_host_id(), sweep_id.to_string());
-        if !live_leases_by_freshness(
-            &rows,
-            Utc::now(),
-            crate::claim_reconciliation::resolve_lease_ttl_minutes(),
-        )
-        .contains(&own)
-        {
+        if !live_leases_by_freshness(&rows, Utc::now(), ttl_minutes).contains(&own) {
             return true;
         }
         self.post_builder_lease_yield(

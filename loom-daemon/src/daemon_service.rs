@@ -568,6 +568,10 @@ pub(crate) async fn run_daemon() -> Result<()> {
         daemon_startup_reconciliation::spawn_startup_passes(sweep_workspace.clone());
     let _claim_reconciliation_handle =
         claim_reconciliation::spawn_periodic_reconciliation_task(sweep_workspace.clone());
+    // #17666: live merge groups are authorized on their own interval, so a long
+    // claim-reconciliation interval does not hold a green group in the queue.
+    let _group_authorization_handle =
+        loom_daemon::forge_merge_queue::group_schedule::spawn(sweep_workspace.clone());
 
     let sweep_registry_startup::SweepRegistryStartup {
         sweep_registry,
@@ -738,6 +742,16 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // `0` rather than "unknown" — and so it is registered exactly once, at the
     // single construction site, rather than from whichever loop happens to spawn.
     role_runner::register_global_in_progress(role_in_progress.clone());
+    // #17548: one host budget. The guard above *is* that budget; registering
+    // the pool's registries on it makes every role admission count the steps
+    // they run (the same occupancy reading the step tick takes, adopted runs
+    // included), and the step tick count the role runs. The ceiling is
+    // published below, from the primary workspace.
+    if !role_in_progress
+        .register_steps(loom_daemon::step_dispatch::driver::step_sampler(workspace_pool.clone()))
+    {
+        log::warn!("host_budget: the step sampler was already registered; keeping the first");
+    }
     // #10832: hold dispatch and run H5 (health probation, then resume the
     // paused agents) before any dispatch producer below is spawned.
     h5.spawn(&drain_state, &workspace_pool, &sweep_workspace, &event_bus, &role_in_progress);
@@ -816,6 +830,12 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // config > default). An absent `autonomous` block is byte-for-byte the
     // env-only behavior shipped in Phases A/B.
     let work_finder_config = loom_daemon::work_finder_guard::read_and_check(&sweep_workspace);
+    // #17548: the host budget's ceiling, published once at startup
+    // (`host_budget: one host budget = N`) whether or not the work finder
+    // runs: the role runner draws from the same budget. The step tick and
+    // the role loops re-publish it as the config changes.
+    let configured_max = work_finder::ConfiguredMax::resolve(&work_finder_config);
+    role_in_progress.set_ceiling(configured_max.value);
 
     let _work_finder_handle = if work_finder::resolve_enabled(&work_finder_config) {
         let interval = work_finder::resolve_interval_with_config(&work_finder_config);
@@ -825,7 +845,9 @@ pub(crate) async fn run_daemon() -> Result<()> {
         // is only the loop's starting value: since #9060 the loop re-reads it
         // every tick, so a config edit hot-applies (an env override does not
         // — the process environment is fixed at launch).
-        let configured_max = work_finder::ConfiguredMax::resolve(&work_finder_config);
+        //
+        // (`configured_max` itself is resolved above the branch, for the host
+        // budget.)
         // Retired CPU-headroom knobs (#4512): `cpuUtilizationTarget` /
         // `estCoresPerSweep` (and their env twins) are accepted-but-ignored, so
         // a fleet's committed config keeps parsing across the upgrade. Warn

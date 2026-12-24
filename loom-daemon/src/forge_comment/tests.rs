@@ -756,3 +756,42 @@ fn basic_auth_credential_forms_are_redacted_from_error_text() {
     request.join().unwrap();
     clear_gitea_env();
 }
+
+// ---------------------------------------------------------------------------
+// #17578: the comment POST asks the captain for its permit first.
+// ---------------------------------------------------------------------------
+
+/// Held or queued: `post_comment` — the one POST every daemon comment and
+/// `forge comment` takes — sends nothing to GitHub and returns the
+/// deferral, which the CLI turns into exit 75.
+#[test]
+#[serial_test::serial]
+fn a_held_comment_is_not_sent_and_says_so() {
+    use crate::fleet_dispatch::proto;
+    use crate::fleet_dispatch::test_server::TestServer;
+    use crate::fleet_dispatch::write_permit::Settled;
+    let _env = DefaultDashboardEnv::hold();
+    crate::fleet_dispatch::worker::reset_for_test();
+    crate::fleet_dispatch::write_permit::enable_for_test();
+    let stub = temp_stub_gh();
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(move |path, _| match path {
+        proto::WRITE_PERMIT_PATH => (
+            200,
+            serde_json::json!({"server_epoch":"e1","granted":false,"reason":"write_queued","retry_after_s":3600}),
+        ),
+        _ => (200, serde_json::json!({"server_epoch":"e1","known":false})),
+    });
+    crate::sweep_registry::test_support::write_config(
+        dir.path(),
+        &serde_json::json!({"fleetDispatch": {"enabled": true, "url": server.url()}}).to_string(),
+    );
+    let error =
+        post_comment(stub.path().join("gh"), Some(dir.path()), "o/r", 42, true, "the verdict")
+            .expect_err("nothing is posted while the captain says to wait");
+    assert!(Settled::is_deferral(&error), "{error}");
+    assert!(error.contains("write_queued") && error.contains("retry after 3600s"), "{error}");
+    assert!(!stub.path().join("gh.args").exists(), "no gh was spawned: no GitHub write");
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 1);
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH)[0]["class"], "verdict");
+}

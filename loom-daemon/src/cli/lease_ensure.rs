@@ -67,6 +67,16 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::lease_publish;
+
+/// The installed script every publish ends in: the bounded renewal loop. The
+/// publish script is not required — this binary serves the publisher itself
+/// (`lease publish`, #17628) — so only its absence skips the issue.
+fn renewal_script_missing(root: &Path) -> Option<Outcome> {
+    (!root.join(".loom/scripts/sweep-lease-renew.sh").is_file())
+        .then(|| Outcome::ScriptsMissing(root.to_path_buf()))
+}
+
 /// Absolute cap on the renewal loop's lifetime, in seconds (4h).
 ///
 /// The watched pid is the *session's* own harness process, which for an
@@ -116,6 +126,21 @@ pub(crate) enum LeaseCommand {
     /// may block or fail a builder's actual work.
     Ensure(LeaseEnsureArgs),
 
+    /// Publish a lease record for `<issue>` and exit: the verb
+    /// `sweep-lease-publish.sh publish` execs (#17628). Exit `0` with
+    /// `<host> <sweep-id>` on stdout when the lease is this caller's, `1` on
+    /// a usage error, `2` when publication failed or is unconfirmed, `4` when
+    /// a live peer holds the issue. See `cli::lease_publish`.
+    Publish(super::lease_publish::LeasePublishArgs),
+
+    /// The Builder's pre-push / PR-open fence: the verb
+    /// `sweep-lease-fence.sh check` execs (#17630). Exit `0` to proceed,
+    /// `1` on a usage error, `3` on an expired lease of this sweep's own,
+    /// `4` when a fresh lease is another's, `5` on a branch collision (or a
+    /// failed branch probe), `6` when the branch probe cannot run. See
+    /// `cli::lease_fence`.
+    Fence(super::lease_fence::LeaseFenceArgs),
+
     /// Exit `1` when `<issue>` carries 2+ simultaneously fresh sweep leases —
     /// the signature of two live sweeps sharing one issue worktree
     /// (rjwalters/kicad-tools#5783). Fails open (exit `0`) on any read error.
@@ -148,6 +173,8 @@ impl LeaseCommand {
     pub(crate) fn run(self) -> Result<()> {
         match self {
             LeaseCommand::Ensure(args) => args.run(),
+            LeaseCommand::Publish(args) => args.run(),
+            LeaseCommand::Fence(args) => args.run(),
             LeaseCommand::CoOccupancy(args) => args.run(),
             LeaseCommand::Release(args) => args.run(),
             LeaseCommand::Read(args) => args.run(),
@@ -439,7 +466,8 @@ pub(crate) enum Outcome {
     NoAgentSession,
     /// `--workspace` is not inside a Loom checkout.
     NoRepoRoot(String),
-    /// The publish/renew scripts are not present under the resolved root.
+    /// The renewal script is not present under the resolved root (publish
+    /// falls back to this binary's own publisher, #17628).
     ScriptsMissing(PathBuf),
     /// `sweep-lease-publish.sh` could not be run at all.
     PublishUnavailable(String),
@@ -525,8 +553,8 @@ impl Outcome {
                 format!("could not resolve a Loom repo root: {why} — skipping issue #{issue}")
             }
             Self::ScriptsMissing(root) => format!(
-                "sweep-lease-publish.sh / sweep-lease-renew.sh not found under {} — skipping \
-                 issue #{issue} (best-effort, mirrors #6179's fail-open contract)",
+                "sweep-lease-renew.sh not found under {} — skipping issue #{issue} (best-effort, \
+                 mirrors #6179's fail-open contract)",
                 root.display()
             ),
             Self::PublishUnavailable(why) => format!(
@@ -609,12 +637,19 @@ impl LeaseEnsureArgs {
         // #10570: a declined publish used to be final, so a claim made while a
         // released sweep's lease was still inside its TTL never got a lease of
         // its own and was reclaimed once that leftover aged out.
-        if outcome.is_retryable() {
+        if self.defers_retry(&outcome) {
             let line = deferred::spawn(&self);
             eprintln!("lease ensure: {line}");
             deferred::record(&self.workspace, self.issue, &line);
         }
         Ok(())
+    }
+
+    /// Whether `outcome` starts the deferred publisher (#10570): a retryable
+    /// decline, and never under `--require-ownership`, where the verdict this
+    /// caller just read is final for it (#14376).
+    pub(crate) fn defers_retry(&self, outcome: &Outcome) -> bool {
+        !self.require_ownership && outcome.is_retryable()
     }
 
     fn names_dispatched(&self, env: &SessionEnv) -> bool {
@@ -688,6 +723,18 @@ impl LeaseEnsureArgs {
         env: &SessionEnv,
         proc_lookup: impl FnMut(u32) -> Option<session::ProcInfo>,
     ) -> Outcome {
+        self.ensure_with(env, proc_lookup, &mut lease_publish::CheckoutForges)
+    }
+
+    /// [`Self::ensure`] with the native publisher's forge injected as well
+    /// (`LeaseForgeFactory`), so a checkout without the publish script is
+    /// testable against an in-memory forge (#17628).
+    pub(crate) fn ensure_with(
+        &self,
+        env: &SessionEnv,
+        proc_lookup: impl FnMut(u32) -> Option<session::ProcInfo>,
+        forges: &mut dyn lease_publish::LeaseForgeFactory,
+    ) -> Outcome {
         if let Some(outcome) = self.settled_early(env) {
             return outcome;
         }
@@ -698,8 +745,8 @@ impl LeaseEnsureArgs {
         };
         let publish_script = root.join(".loom/scripts/sweep-lease-publish.sh");
         let renew_script = root.join(".loom/scripts/sweep-lease-renew.sh");
-        if !publish_script.is_file() || !renew_script.is_file() {
-            return Outcome::ScriptsMissing(root);
+        if let Some(outcome) = renewal_script_missing(&root) {
+            return outcome;
         }
 
         let watch_pid = self.effective_watch_pid(env, proc_lookup);
@@ -722,11 +769,51 @@ impl LeaseEnsureArgs {
             }
         }
 
-        match self.publish(&publish_script, &root, env, watch_pid) {
+        // The installed script keeps the contract's name; an install that
+        // carries none of it reaches this binary's own publisher (#17628).
+        let published = if publish_script.is_file() {
+            self.publish(&publish_script, &root, env, watch_pid)
+        } else {
+            self.publish_natively(&root, env, watch_pid, forges)
+        };
+        match published {
             Ok((host, sweep_id)) => {
                 self.start_renewal(&renew_script, &root, &host, &sweep_id, watch_pid)
             }
             Err(outcome) => outcome,
+        }
+    }
+
+    /// Publish through this binary's own `lease publish` decision (#17628),
+    /// for an install without `sweep-lease-publish.sh`. The outcome is folded
+    /// into an `Outcome` exactly as the script's exit status is.
+    fn publish_natively(
+        &self,
+        root: &Path,
+        env: &SessionEnv,
+        watch_pid: u32,
+        forges: &mut dyn lease_publish::LeaseForgeFactory,
+    ) -> Result<(String, String), Outcome> {
+        let sweep_id = (!env.run_id_set)
+            .then(|| session_sweep_id_with_conversation(watch_pid, env.conversation_id.as_deref()))
+            .flatten();
+        let request = lease_publish::Request {
+            issue: self.issue,
+            host: None,
+            sweep_id,
+            ttl_minutes: None,
+            require_ownership: self.require_ownership,
+        };
+        let mut forge = forges.forge(root, self.issue, self.require_ownership);
+        let attempt =
+            lease_publish::attempt(&request, &|key| std::env::var(key).ok(), forge.as_mut());
+        for note in &attempt.run.notes {
+            eprintln!("sweep-lease-publish: {note}");
+        }
+        match (attempt.run.result, attempt.resolved) {
+            (Ok(_), Some(resolved)) => Ok((resolved.host, resolved.sweep_id)),
+            (Err(stop), _) => Err(Outcome::PublishDeclined(Some(stop.code()))),
+            (Ok(_), None) => Err(Outcome::PublishUnparseable(String::new())),
         }
     }
 

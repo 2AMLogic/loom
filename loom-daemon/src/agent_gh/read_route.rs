@@ -10,22 +10,24 @@
 //!
 //! **Unclassified means direct.** A call is a read only when its shape says
 //! so: `issue|pr view|list`, `pr checks|diff`, `repo view`,
-//! `run|workflow view|list`, `label list`, and `gh api <path>` with no
+//! `run|workflow view|list`, `label list`, `search issues|prs` confined to
+//! one `--repo` ([`one_repo_search`]), and `gh api <path>` with no
 //! method, field or input flag and a path that is not `graphql` — and only
 //! when every flag is one that shape is known to take. `issue|pr status`,
 //! and any call whose `--json`/`--jq`/`--template` names a `viewer*` value,
 //! are answered for the caller and stay on it (#9872). Everything
 //! else — every mutation, `gh api -X …`, `gh release`, `gh auth` (the git
-//! credential helper), search, extensions, aliases and anything unknown —
-//! keeps the session's credential, as before.
+//! credential helper), any other search, extensions, aliases and anything
+//! unknown — keeps the session's credential, as before.
 //!
 //! **The owner must be certain.** A gateway key answers for one owner's
 //! installation, so naming the wrong owner would turn a read into a 404.
 //! The owner comes from the last `-R owner/repo` (attached `-Rowner/repo`
-//! too), a `gh api repos/<o>/<r>/…` path, a positional `github.com` URL,
-//! `GH_REPO`, or the checkout's one `origin` remote
-//! ([`super::implicit_repo`]'s rule). Flag values are never read as URLs,
-//! and when the sources disagree or cannot be read the call stays direct.
+//! and gh's `github.com/owner/repo` too), a `gh api repos/<o>/<r>/…` path,
+//! a positional `github.com` URL, `GH_REPO`, or the checkout's one `origin`
+//! remote ([`super::implicit_repo`]'s rule). Flag values are never read as
+//! URLs, and when the sources disagree or cannot be read the call stays
+//! direct.
 
 use std::path::PathBuf;
 
@@ -84,6 +86,10 @@ const API_WRITE_FLAGS: &[&str] = &[
     "--input",
     "--hostname",
 ];
+
+/// Search qualifiers that widen or move a search's scope beyond `--repo`,
+/// or answer it for the caller.
+const SEARCH_SCOPE: &[&str] = &["repo:", "org:", "user:", "owner:", "@me"];
 
 /// The flags of a classified read shape, or `None` for any other call.
 fn spec(cmd: &str, verb: &str) -> Option<Spec> {
@@ -161,6 +167,23 @@ fn spec(cmd: &str, verb: &str) -> Option<Spec> {
         ("workflow", "list") => (&["-L", "--limit"], &["-a", "--all"]),
         ("workflow", "view") => (&["-r", "--ref"], &["-y", "--yaml"]),
         ("label", "list") => (&["-L", "--limit", "-S", "--search", "--order", "--sort"], &[]),
+        ("search", "issues" | "prs") => (
+            &[
+                "-L",
+                "--limit",
+                "--match",
+                "--state",
+                "--label",
+                "--author",
+                "--assignee",
+                "--created",
+                "--updated",
+                "--closed",
+                "--sort",
+                "--order",
+            ],
+            &[],
+        ),
         ("api", _) => (
             &["-H", "--header", "--cache", "-p", "--preview"],
             &[
@@ -271,12 +294,20 @@ pub fn is_read(args: &[String]) -> bool {
     let Some((cmd, toks)) = parse(args) else {
         return false;
     };
-    let viewer = toks.iter().any(|t| {
-        matches!(t, Tok::Flag("--json" | "-q" | "--jq" | "-t" | "--template", Some(v))
-            if v.to_ascii_lowercase().contains(VIEWER))
+    let viewer = toks.iter().any(|t| match t {
+        Tok::Flag("--json" | "-q" | "--jq" | "-t" | "--template", Some(v)) => {
+            v.to_ascii_lowercase().contains(VIEWER)
+        }
+        Tok::Flag(_, Some(v)) if matches!(cmd, "issue" | "pr" | "search") => {
+            *v == "@me" || v.contains(":@me")
+        }
+        _ => false,
     });
     if viewer {
         return false;
+    }
+    if cmd == "search" {
+        return one_repo_search(&toks);
     }
     if cmd == "api" {
         let paths: Vec<&str> = toks
@@ -286,6 +317,34 @@ pub fn is_read(args: &[String]) -> bool {
         return matches!(paths.as_slice(), [p] if p.trim_start_matches('/') != "graphql");
     }
     true
+}
+
+/// Whether a search is confined to one repo it names itself. `gh search`
+/// never falls back to the checkout, and it answers with whatever the
+/// credential can see: a wider search on a gateway or a reader could come
+/// back short with no error, so only this one leaves the session. The value
+/// goes into the query as it is, so it has to be a plain slug.
+fn one_repo_search(toks: &[Tok<'_>]) -> bool {
+    let repos = toks.iter().filter_map(|t| match t {
+        Tok::Flag("-R" | "--repo", v) => *v,
+        _ => None,
+    });
+    let scoped = toks.iter().any(|t| {
+        matches!(t, Tok::Arg(a) if {
+            let a = a.to_ascii_lowercase();
+            SEARCH_SCOPE.iter().any(|q| a.contains(q))
+        })
+    });
+    !scoped && matches!(repos.collect::<Vec<_>>().as_slice(), [r] if valid_slug(r))
+}
+
+/// The `owner/repo` of a `-R`/`--repo`/`GH_REPO` value in gh's
+/// `[HOST/]OWNER/REPO` form, when the host is github.com. `None` for
+/// another host, a URL or anything that is not a slug.
+#[must_use]
+pub fn github_slug(value: &str) -> Option<&str> {
+    let slug = value.strip_prefix("github.com/").unwrap_or(value);
+    valid_slug(slug).then_some(slug)
 }
 
 /// `https://github.com/<o>/<r>/…` → `o/r`; any other URL is `Err`.
@@ -313,14 +372,12 @@ fn argv_repo(args: &[String]) -> Result<Option<String>, ()> {
         Tok::Flag("-R" | "--repo", v) => *v,
         _ => None,
     }) {
-        if !valid_slug(v) {
-            return Err(());
-        }
-        named.push(v.to_string());
+        named.push(github_slug(v).ok_or(())?.to_string());
     }
     let positionals = toks.iter().filter_map(|t| match t {
-        Tok::Arg(a) => Some(*a),
-        Tok::Flag(..) => None,
+        // A search's words are query text, not a target.
+        Tok::Arg(a) if cmd != "search" => Some(*a),
+        _ => None,
     });
     for p in positionals {
         if p.contains("://") {
@@ -371,7 +428,7 @@ pub fn target_repo(
         Err(()) => None,
         Ok(Some(r)) => Some(r),
         Ok(None) => match gh_repo.filter(|r| !r.is_empty()) {
-            Some(r) => valid_slug(r).then(|| r.to_string()),
+            Some(r) => github_slug(r).map(str::to_string),
             None => remote(),
         },
     }

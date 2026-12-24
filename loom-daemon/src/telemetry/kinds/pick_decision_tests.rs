@@ -426,7 +426,14 @@ fn every_exclusion_maps_to_a_skip_reason() {
     for r in [P::CiPending, P::HeldAtHead, P::AuthorGateHeld] {
         assert_eq!(map(Exclusion::Pass(r)), PickSkipReason::Backoff);
     }
-    for r in [P::Epic, P::Proposal, P::NoStage, P::Draft] {
+    for r in [
+        P::Epic,
+        P::Tracker,
+        P::Digest,
+        P::Proposal,
+        P::NoStage,
+        P::Draft,
+    ] {
         assert_eq!(map(Exclusion::Pass(r)), PickSkipReason::NoStep);
     }
     // Pass-reason wire names match their serde form.
@@ -437,6 +444,7 @@ fn every_exclusion_maps_to_a_skip_reason() {
         P::Draft,
         P::CapabilityMissing,
         P::AuthorGateHeld,
+        P::Digest,
     ] {
         assert_eq!(serde_json::to_value(r).unwrap(), serde_json::json!(r.as_str()));
     }

@@ -17,8 +17,217 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #17607**: feat(guard): sample completed shadow evaluations and record deadline exits
+- **PR #17767**: build-tree: accept what the pinned cargo writes into a target root (#17655)
+- **PR #17727**: recover: report a broken worktree entry instead of aborting with exit 128
+- **PR #17705**: fix(guard): close the guards.genericGuard edge cases from the #17674 review
+- **PR #17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator
+- **PR #17658**: fix: keep merged seat worktrees that hold a nested Git repository
+- **PR #17701**: fix(private-workspace): clear inherited GIT_* before workspace Git calls
+- **Issue #17568** (closed): Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
+- **Issue #17655** (closed): prove_build_tree rejects trees from current cargo because of .cargo-build-lock
+- **Issue #17224** (closed): session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry
+- **Issue #17680** (closed): guards.genericGuard: remaining edge cases from the second review of #17674
+- **Issue #17651** (closed): seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **Issue #17694** (closed): Seat Git calls inherit GIT_* settings that can point them at another repository
+- **PR #17790**: fix(step-dispatch): run the retired loom:issue tick's behaviors on the step tick
+- **PR #17788**: One shared host budget for step dispatch and the role runner
+- **PR #17787**: bench(scaffolding-ablation): full set recorded with its December report; 97 Codex trials void at the weekly limit
+- **Issue #17750** (closed): Step tick does not run behaviors the retired loom:issue tick owned (intake reconcile, recheck interval, tracking parents, overlap gate, landed-cooldown lift)
+- **Issue #17548** (closed): One shared host budget for step dispatch and the role runner
+- **Issue #17719** (closed): Turn the role-prompt ablation into a repeatable benchmark
+- **PR #17783**: fix(api-keys-pool): a migrated Z.ai backoff bound is forgotten only past its end
+- **PR #17780**: resync-installed.sh: report a pin on a never-shipped repo-owned file as repo-owned, not dead
+- **Issue #17772** (closed): api-keys-pool: a migrated backoff streak forgets its bound on a backdated admission
+- **Issue #17777** (closed): resync-installed.sh: false 'pin had no effect' for a resync-ignore pin on a path upstream never ships
+- **PR #17776**: fix(tests): skip repo-root launcher checks when test-strict-mode-entry-points.sh runs from an installed copy
+- **PR #17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant
+- **PR #17773**: lease fence: native pre-push fence behind sweep-lease-fence.sh (#17630)
+- **Issue #17775** (closed): test-strict-mode-entry-points.sh is CI-wired into consumer installs but requires repo-only scripts/dev-daemon.sh, so it aborts rc=2 there
+- **Issue #17616** (closed): Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
+- **Issue #17630** (closed): Port sweep-lease-fence.sh check to a loom-daemon lease verb behind a thin exec stub
+- **PR #17771**: fix(api-keys-pool): a Z.ai backoff admission releases only its own class's hold
+- **PR #17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
+- **PR #17766**: refactor(role_runner): remove demandWidth and per-repo lanes; re-source the build back-off and merge limit
+- **Issue #17764** (closed): test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4)
+- **Issue #17748** (closed): Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
+- **PR #17761**: feat(lease): port sweep-lease-publish.sh publish behind a thin exec stub (#17628)
+- **Issue #17628** (closed): Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub
+- **PR #17755**: fix(daemon): raise REQUIRES_DAEMON to 0.20.176 for main-ci-watch register (#17754)
+- **PR #17756**: fix(benchmarks): launch step_outcome Claude trials again; record the small-set rerun
+- **PR #17759**: refactor(work_finder): remove the dead loom:issue finder tick
+- **PR #17760**: build-tree: keep the files Cargo's records do not account for (#17652)
+- **Issue #17652** (closed): prove_build_tree accepts cargo folders that hold handwritten files
+- **Issue #17747** (closed): Remove the dead loom:issue finder tick
+- **Issue #17754** (closed): main is red: install-compat floor 0.20.174 lacks `main-ci-watch register`
+- **PR #17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points
+- **PR #16776**: feat(daemon): watch required main CI for protected merges and revert on red
+- **Issue #17626** (closed): Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
+- **Issue #16710** (closed): Watch required main CI for protected merges and automatically revert a confirmed failure
+
+### 2026-12-23
+
+- **PR #17743**: feat(prompt-profile): default to auto for role launches with a minimal contract (#17713)
+- **Issue #17713** (closed): Decide whether promptProfile "auto" becomes the default for new installs
+- **PR #17741**: fix(notify): verify a split tracker's children before calling it finished
+- **Issue #17729** (closed): notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
+- **PR #17738**: fix: retire a pending unpark notice once the issue moves past its stage (#17728)
+- **PR #17734**: feat(telemetry): split the capacity dispatch reason into its waits and export eligible and held gauges
+- **Issue #17728** (closed): notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on
+- **Issue #17721** (closed): Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
+- **PR #17736**: feat(observability): record each seat's session image and every image-roll outcome
+- **PR #17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
+- **Issue #17720** (closed): Telemetry gap: a seat's session image version and image-roll outcome are not recorded
+- **Issue #17732** (closed): Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
+- **PR #17731**: fix(replay): read namespace ids from the procfs link text
+- **PR #17726**: perf(seat-reclaim): give the routine seat walk a 6 h cadence
+- **Issue #17724** (closed): Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
+- **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
+- **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
+- **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
+- **Issue #17441** (closed): notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
+- **Issue #11911** (closed): Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
+- **Issue #16989** (closed): guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
+- **PR #17722**: test(guard): pin a tracked pushd/popd behind a prefix word
+- **Issue #17058** (closed): guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement)
+- **PR #17075**: fix(guard): judge each mv source as a write target in confinement
+- **PR #17723**: feat(benchmarks): make the role-prompt ablation repeatable
+- **PR #17676**: fix(guard): never leave a repository silently without a generic guard
+- **PR #17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
+- **Issue #17668** (closed): guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
+- **Issue #15486** (closed): Live-verify the private seat image roll on a fleet host (#14112)
+- **PR #17712**: fix(merge-queue): do not route a stale removal over a newer approval
+- **PR #17711**: fix(step-dispatch): tell two hold releases at the same head apart
+- **PR #17710**: fix(champion): use the dispatching host's standing authorizations in Codex seats
+- **PR #17703**: fix(reaper): keep a build folder that another repository owns
+- **Issue #17303** (closed): guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
+- **Issue #17038** (closed): guard-destructive-generic.sh: a pushd inside a subshell group stays on the tracked directory stack past its `)`, so a later popd restores the wrong directory (pushd /tmp/x; ( cd /tmp/x; pushd /tmp/x ); popd; echo hi > f allows from the main checkout) (worktree confinement)
+- **Issue #17709** (closed): A late merge-queue removal revokes a newer approval of the fixed head
+- **Issue #17697** (closed): A second operator release at the same head is refused until the captain's hold timer ends
+- **Issue #17695** (closed): Champion on a Codex seat ignores fleet standing authorizations: PRs merge under replaced classes and held PRs are re-run
+- **Issue #17688** (closed): Worktree reaper can delete tracked files in a submodule's build folder: it asks the outer repository
+- **Issue #16339** (closed): ci: verify the rust/backend path-group split live (defaults-only PR skips lint, macOS and OTLP)
+- **PR #17704**: feat(step-dispatch): name the gate behind every cooling_down row
+- **PR #17702**: fix(ratification): give a review with no verdict its own outcome
+- **PR #17698**: fix(telemetry): name why a Judge step or runtime run failed
+- **PR #17699**: fix(harness): retry a refused daemon socket connect in every test path (#17690)
+- **PR #17696**: fix(private-workspace): stop a seat walk when no seat can read the repository
+- **PR #17681**: fix(merge-queue): authorize live merge groups on their own interval
+- **PR #17689**: fix(forge): route repo-scoped searches and host-qualified reads off the writer
+- **PR #17677**: fix(reaper): preserve untracked files in artifact directories
+- **PR #17685**: fix(work-finder): stop a slow step spawn from holding the tick
+- **PR #17661**: fix(seat-reclaim): recheck the budget before a clone removal starts
+- **PR #17679**: fix(worktree): include a tracked .repo/ in the sparse cone
+- **PR #17674**: fix(guard): read guards.genericGuard as JSON and never run an empty guard
+- **PR #17669**: chore(harness): track latest CLIs — codex 0.179.0→0.180.0
+- **PR #17633**: chore: switch Repo Skills to linked mode (committed symlinks)
+- **Issue #17408** (closed): Trace Champion cooldown provenance when an explicit same-head release changes the step
+- **Issue #17686** (closed): Judge steps that exit 0 without an outcome line (and runtime exit-1s) leave no verdict or error in telemetry
+- **Issue #17690** (closed): test flake: test_reject_malicious_json fails on Rust Integration Tests (3/3)
+- **Issue #17684** (closed): Codex seat walk repeats a repository-level Git fetch failure on every eligible seat (~5 min per draw)
+- **Issue #17666** (closed): Merge queue: green groups wait up to an hour-long reconcile interval for loom/merge-authorization
+- **Issue #17671** (closed): Worktree reaper can delete untracked files under coverage/ or target/ in a worktree it keeps as dirty
+- **Issue #16719** (closed): Captain: skip PR steps whose inputs have not changed (back off instead of spawning); ~19% of est. spend is same-head repeats
+- **Issue #17653** (closed): seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone
+- **Issue #17675** (closed): Sparse worktrees omit .repo/, so the Repo Skills minimum-version check is skipped
+- **Issue #13538** (closed): observability: OTLP queue overflow: bulk per-tick records (eta.*, pick.decision, invoke github) evict role outcome/usage spans
+- **Issue #17083** (closed): Telemetry: Codex session containers drop 100% of judge_v1 pass.verdict records (LOOM_PICK_JOURNAL unreachable inside container)
+- **Issue #15893** (closed): Live check: ratification.* per-PR reads show as charged/304/failed in telemetry-query github-spend (deferred from #15877)
+- **Issue #16410** (closed): Confirm #16307's fix on the fleet: Champion loom.runtime.usage rows with runtime=opencode + glm-* should be 0 over 7 days
+- **Issue #8525** (closed): tracing: instrument sweep phases and role attempts, including Pi/OpenCode and repair cycles
+- **Issue #16722** (closed): Back off fleet PR steps when the last no-progress run saw the same inputs
+- **Issue #17488** (closed): Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463)
+- **Issue #17492** (closed): Ratification lane dispatches no key for a head the gate reports as waiting on both keys
+- **Issue #17555** (closed): Doctor step: some fixed rows move the head without recording head_sha
+- **PR #17659**: worktree-reaper: keep a fixed-name build folder that holds a Git repository
+- **PR #17665**: fix: protect local blockers and Champion's digest from Hermit pruning
+- **PR #17663**: fix(dispatch): leave Champion's hold digest out of Curator dispatch and intake
+- **Issue #17654** (closed): worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it
+- **Issue #17664** (closed): hermit-backlog-candidates.sh offers unprunable issues: misses OWNER/REPO#N references and Champion's hold digest
+- **Issue #17660** (closed): Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877)
+
+### 2026-12-22
+
+- **PR #17649**: chore(deps): Bump hono from 4.13.18 to 4.13.28 in /mcp-loom
+- **PR #17647**: test(seat-reclaim): assert the admission turn's budget without a wall-clock tolerance
+- **Issue #17640** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **PR #17645**: fix(tests): match freshness-suite captures on a here-string, not a pipe
+- **PR #17643**: test(resync): compare stamp and user-scope suites against the physical source path
+- **PR #17636**: Record runs of the four no-caller operator scripts (#17622)
+- **Issue #17642** (closed): Intermittent test-check-main-freshness.sh failures in the hermetic shell shard
+- **Issue #17641** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #17622** (closed): Record invocations of no-caller operator scripts from the daemon so retirement is decided on usage
+- **PR #17634**: fix(scripts): resolve six entry points' root through lib/repo-root.sh
+- **PR #17631**: docs(scripts): record why four exec stubs stay hand-rolled; drop stale shepherd comments
+- **Issue #17625** (closed): Replace six private find_repo_root copies with lib/repo-root.sh
+- **Issue #17624** (closed): Convert hand-rolled exec stubs to the shared helper and drop stale bash-4 and shepherd comments
+- **PR #17619**: step dispatch: retry a rate-limited step in its worktree (#16601)
+- **PR #17621**: chore: remove unreferenced logo.svg and restart-daemon.sh
+- **Issue #16562** (closed): Z.ai 1302 rate limit mid-run ends as exit-1: classify as rate-limited, back off exponentially, retry the step
+- **Issue #16601** (closed): Retry a rate-limited role step in its existing worktree with bounded runtime fallback
+- **PR #17618**: docs: fix stale README paths and index ADR-0023
+- **PR #17613**: docs(fleet-dispatch): call 1,209 the replay input and leave the App's limit unspecified
+- **Issue #17611** (closed): Write-budget docs infer an App rate limit from an upper estimate of demand
+- **PR #17615**: docs: clarify fleet hold signals when write pacing is off
+- **Issue #17614** (closed): Clarify which fleet hold signals still appear when write pacing is off
+- **PR #17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
+- **Issue #16963** (closed): Pool marks file changes shape when backoff state exists, so an older daemon reads the whole pool as ineligible
+- **Issue #16600** (closed): Increase the local Z.ai key cooldown after consecutive transient refusals
+- **PR #17604**: fleet-dispatch: size the write budget above measured demand and let the store turn it off (#17602)
+- **PR #17535**: fix(api-keys-pool): back off transient Z.ai refusals per key at the egress proxy
+- **Issue #17602** (closed): Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
+- **PR #17600**: feat(burst): captain controls through MCP; crew burst state in status, ticks and run spans
+- **PR #17599**: fleet-dispatch: pace the remaining direct writes with the captain's budget (#17578)
+- **PR #17595**: feat(forge): route ordinary role comments and proposal issues through the github-write Worker
+- **PR #17597**: fix(resync): restrict Git source walks to tracked files
+- **PR #17594**: feat(fleet-dispatch): captain-side content-creation budget per writer identity
+- **PR #17582**: feat(observability): classify invoke github spans as content_creating, other_write or read
+- **Issue #17560** (closed): Expose captain controls through MCP and report burst state at launch
+- **Issue #17578** (closed): Captain-side content-creation budget per writer identity for remaining direct writes
+- **Issue #17593** (closed): Route fleet roles' ordinary comments and proposal issues through the github-write Worker
+- **Issue #17592** (closed): resync-installed.sh: resync_tree() still ships untracked/ignored files from a Git-backed source (hooks, scripts, docs, commands)
+- **Issue #17574** (closed): Classify invoke github spans as content-creating vs other writes
+- **PR #17591**: feat(burst): apply the captain's overlay on crew daemons and expire it locally (#17558)
+- **Issue #17558** (closed): Apply the active fleet overlay to new crew launches and expire it locally
+- **PR #17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source
+- **Issue #17583** (closed): resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer
+
 ### 2026-12-21
 
+- **PR #17589**: feat(burst): run the store's burst calendar on the captain, with an optional quota gate
+- **PR #17584**: feat(observability): add the saved guard-soak query for the #17242 gates
+- **Issue #17559** (closed): Run recurring burst windows with manual override and an optional quota gate
+- **Issue #17569** (closed): Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans
+- **PR #17586**: feat(fleet-dispatch): hold the fleet on a GitHub content-creation block
+- **PR #17581**: fix(forge): route role listings through the read pool
+- **PR #17585**: test(guard): feed the install-matrix probe by redirection, not pipeline
+- **PR #17580**: fix(observability): an ordinary role tick owes its usage before its root closes
+- **PR #17570**: fix(telemetry): record the head a failed doctor hand-back confirmed
+- **PR #17571**: feat(burst): captain-managed burst intervals with a durable history (loom-daemon burst)
+- **PR #17541**: build(deps): Bump loom-guard from v0.1.0 to v0.1.1
+- **PR #17563**: test: avoid SIGPIPE in uninstall output assertions
+- **PR #17561**: fix(champion): key the tracking-umbrella note on a checkbox-normalised hash
+- **Issue #17575** (closed): Fleet-wide hold on a GitHub secondary-limit content-creation refusal
+- **Issue #17579** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 8)
+- **Issue #17552** (closed): Ordinary role ticks can still export a run with no usage record when the daemon stops before their close pass
+- **Issue #17557** (closed): Manage bounded burst intervals and their history on the fleet captain
+- **Issue #17562** (closed): test flake: test-uninstall-clean-preserves-unmanaged-hooks.sh fails on Shell Test Suites (hermetic, 1/2)
+- **Issue #17553** (closed): Champion tracking-umbrella stand-down re-posts its note whenever a task-list child closes or reopens
+- **PR #17566**: feat(architect): define where an autonomous pass reads direction
+- **PR #17547**: fix(observability): redact a session.output URL password through its last unencoded @
+- **PR #17565**: fix(daemon): bound REST lease-comment reads with ?since=...&per_page=100
+- **PR #17542**: build(deps): Bump serde-saphyr from 2.2.0 to 3.0.0
+- **Issue #17550** (closed): Architect has no defined source for a repository's goals
+- **Issue #17544** (closed): url-userinfo redaction leaks the part of a URL password after an unencoded @
+- **PR #16954**: fix: ratification lane sessions and recovered runs record usage or why it is missing
+- **PR #17551**: docs: refresh the roadmap to 2026-12-21
+- **PR #16771**: feat: record failure category, model, artifacts, cost and stderr
+- **PR #17292**: fix(wait-checks): supersede a jobless failed run by any completed twin
+- **Issue #16734** (closed): Builder failure spans: record exit code, model, failure category, artifact state and cost
+- **Issue #17518** (closed): Investigate Claude prompt-cache affinity and first-turn reuse after the 5m rollout
+- **Issue #17279** (closed): wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession)
 - **PR #17543**: build(deps): Bump actions/setup-node from 7.1.0 to 7.2.0 in the github-actions group across 1 directory
 - **PR #17540**: build(deps): Bump the cargo-minor-patch group across 1 directory with 2 updates
 - **PR #17530**: fix(gateway): shed reads behind a withdrawn gateway on a gateway-only host
@@ -4154,142 +4363,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #12419** (closed): fleet-sync: a restart-only fleet config change arms the pause-and-roll restart
 - **Issue #12082** (closed): Worktree-isolation guard blocks Bash writes to paths outside the repo when the cwd is the main checkout
 - **Issue #12863** (closed): Review dated guard-confinement evidence and owner-specific cases from gf180-opamp #214
-
-### 2026-10-24
-
-- **PR #13161**: fix: run chunk store puts outside the ChunkTap mutex
-- **PR #13157**: feat(session-output): chunk post-scrub records to logs/ with pointer events
-- **PR #13153**: fix: refresh installation snapshot on a miss and short-cache NOT_IN_INSTALLATION
-- **PR #13145**: fix: hold author-gated curated issues out of champion_promote draws
-- **PR #13138**: fix: short cool-down for gate-refused Judge passes in the no-verdict backstop
-- **PR #13133**: fix: lease pr release names the claimant and exits 8 on an identity mismatch
-- **PR #13131**: fix: drop removed native column from MergeLaneWait and ChampionRun telemetry entries
-- **PR #13129**: fix: compare PR head, not queue entry head, in merge-queue enqueue
-- **PR #13127**: test: share assert helpers across tests/install suites
-- **PR #13125**: fix: compare merge-queue grant to the PR head, not the entry's group commit
-- **PR #13121**: fix(wait-checks): ignore a failed merge-authorization status in the CI verdict
-- **PR #13107**: feat: add additive-migrations verb and opt-in Champion class for additive SQL
-- **PR #13086**: refactor(tests): share one hermetic git helper across worktree differential tests
-- **PR #13034**: feat: export merge-lane waits and Champion run outcomes to OTLP
-- **PR #13028**: feat: make Champion merges per repo a runtime tunable
-- **PR #13013**: fix: ignore heartbeat steps for ended assignments in the fleet captain
-- **PR #13012**: feat: carry queue level, workspace_weight and seen over OTLP
-- **PR #13011**: fix: keep holds with no recorded auth digest at their head; export tick exclusions
-- **PR #12466**: feat: reap idle worktrees of open issues and PRs
-- **PR #11803**: fix(daemon-stop): record operator stops instead of deleting intent; leave the watchdog armed
-- **PR #11800**: fix(guard): scan subagent transcripts for background Bash (#9081)
-- **PR #11791**: fix: route every loom:curated write through curation-complete (#11787)
-- **Issue #13158** (closed): session.output chunk tap: don't hold chunker mutex across ChunkStore::put
-- **Issue #13152** (closed): write-scope: a repo created after the installation snapshot is refused 'not-in-installation' for up to ~2h, and the miss is cached
-- **Issue #13142** (closed): Champion re-draws issues held by the promotion author gate: 144 no-op champion_promote sessions on 12 issues in 4 days
-- **Issue #13135** (closed): Judge no-verdict backstop holds re-review for hours after a gate-artifact refusal, not a real no-verdict
-- **Issue #13132** (closed): lease pr release without --watch-pid silently releases nothing and leaves the lease live
-- **Issue #13130** (closed): main fails to compile: MergeLaneWait still uses removed 'native:' telemetry column
-- **Issue #13128** (closed): merge queue: enqueue still compares the queue entry's headCommit (merge-group commit) to the approved head (ops.rs, sibling of #13124)
-- **Issue #13126** (closed): Consolidate duplicated assert_eq helpers across 17 tests/install suites
-- **Issue #13124** (closed): merge queue: same-head grant revoked as revoked-grant-for-other-head; PR never enqueued (loom-ui#5446, #12579 regression?)
-- **Issue #13120** (closed): Judge's red-CI gate treats loom/merge-authorization "revoked" as CI, deadlocking a fixed PR into loom:operator
-- **Issue #13102** (closed): Champion: opt-in additive-migrations exception to the migrations kept-set (CREATE IF NOT EXISTS / ADD COLUMN / INSERT OR IGNORE backfill)
-- **Issue #13029** (closed): Telemetry: merge-lane waits, Champion re-read outcomes, fleet_dispatch call outcomes, held-PR gauge (gaps found 2026-10-20/21)
-- **Issue #13009** (closed): Captain champion_merge slot stays held ~20 min after a successful /v1/release (holder outlives its release until lease expiry)
-- **Issue #13008** (closed): Merge-risk holds are redrawn at their held head again: #12933 draws holds with no auth= digest, and only critical-file holds record one
-- **Issue #13007** (closed): Carry the remaining queue-plan fields (urgent, operator_priority, tier, workspace_weight, shard, listing_failed, seen) over OTLP for the dashboard's SigNoz Live board
-- **Issue #12458** (closed): Reap idle clean worktrees of open issues/PRs (configurable idle period)
-- **Issue #12453** (closed): Worktree reaper keeps every open item's worktree forever: ~400 idle worktrees per host; reap idle clean worktrees, reclaim Python caches, bound tool caches, export reaper telemetry
-- **Issue #12311** (closed): Discovery interface: mirror backend (one worklist read per tick, in-memory 304 cache), the config-chosen tier chain, and the step gather reading one snapshot
-- **Issue #11787** (closed): issue.estimate coverage gap: operator-session curation sets loom:curated by hand and bypasses curation-complete (loom-ui: 58 of 62 curations since the gate have no estimate)
-- **Issue #9957** (closed): daemon: deliberate stops (SIGTERM) are silent autonomy losses — the watchdog goes down with it, the intent marker is deleted, and bootstrap cannot recover
-- **Issue #9081** (closed): guard-background-subagents misses a background Bash started by a foreground subagent: headless sweep exits, Builder's make verify reaped
-
-### 2026-10-23
-
-- **PR #13123**: chore(deps): Bump body-parser from 2.3.0 to 2.4.0 in /mcp-loom
-- **PR #13122**: chore(deps): Bump fast-uri from 3.1.8 to 3.1.9 in /mcp-loom
-- **PR #13119**: feat(telemetry): export Doctor claim lower bound and escalation facts on eta.dispatch_state
-- **PR #13117**: fix(champion): retry unreadable compares and carry a release across the requested change
-- **PR #13116**: docs(champion): close confirmed-superseded PRs during triage
-- **PR #13112**: chore(deps): Bump zod from 4.3.6 to 4.6.7 in /mcp-loom
-- **PR #13111**: refactor: rename lib/loom-tools.sh to lib/repo-root.sh with compat alias
-- **PR #13110**: refactor: drop shadowing assert_* copies from 15 test suites
-- **PR #13108**: fix: record quality metrics against the correlated input id
-- **PR #13106**: feat(merge-pr): port the post-merge stacked-child reconcile to one Rust orchestrator (#8191 slice)
-- **PR #13105**: feat: add epic revisit pass for starved epics
-- **PR #13103**: refactor: route five remaining atomic-write copies through fs_util::write_atomic
-- **PR #13097**: feat(champion): pass the kept-set hold for byte-matching resync PRs
-- **PR #13090**: fix: refuse to commit under a hostname-fallback git identity
-- **PR #13063**: feat: report and reset stale local branches reused by worktree.sh
-- **PR #13043**: fix: compose criticalFilesOnly standing authorizations per critical-file hit
-- **PR #13015**: feat(merge-pr): port the post-merge issue bookkeeping to one Rust orchestrator (#8191 slice)
-- **PR #13014**: feat: publish loom-tools release assets and add a daemon-free tools-only installer
-- **PR #11802**: ci: run Rust tests on label-file and defaults/forge-only PRs
-- **Issue #13115** (closed): Champion: close superseded PRs instead of parking them open under loom:blocked
-- **Issue #13114** (closed): Champion: carry an operator hold release across Doctor rebases when the PR's own diff is unchanged (or only the requested change)
-- **Issue #13109** (closed): Remove 26 shadowing assert_* copies (same arg order) in 15 test suites that already source lib/assert.sh
-- **Issue #13100** (closed): Quality-metrics capture writes input_id=0 so stats joins never match
-- **Issue #13099** (closed): Epic revisit: a periodic role pass that expands starved epics (or escalates them) so the fleet doesn't run dry with open epics
-- **Issue #13096** (closed): Champion: let a Loom resync pass the kept-set hold when every kept-set file byte-matches the upstream tag
-- **Issue #13088** (closed): Workers with no git identity commit as user@hostname; DCO repos then cycle Judge/Doctor before reaching the operator
-- **Issue #13065** (closed): Consolidate ~10 hand-rolled atomic-write helpers into fs_util::write_atomic
-- **Issue #13056** (closed): worktree.sh reuses a weeks-old local branch/worktree for an issue instead of starting from origin/main
-- **Issue #13042** (closed): Champion: let criticalFilesOnly standing authorizations compose per critical file
-- **Issue #12994** (closed): Champion: let the union of eligible criticalFilesOnly classes cover a PR's critical files
-- **Issue #12941** (closed): loom-tools Phase 2e: retire the historical lib/loom-tools.sh name — epic #12708
-- **Issue #12940** (closed): loom-tools Phase 2d: release loom-tools assets and a tools-only installer — epic #12708
-- **Issue #10181** (closed): ci: backend paths filter omits defaults/forge/**, so forge_inventory tests skip on manifest/baseline-only PRs
-- **Issue #10083** (closed): CI path filter skips label_registry Rust tests on label-file-only PRs (how #10072 turned main red)
-- **PR #13067**: refactor: add fs_util::write_atomic and migrate five duplicate helpers
-- **Issue #13094** (closed): [ci-daily] Docker Image Smokes (unfiltered)
-- **PR #13092**: chore(harness): track latest CLIs — codex 0.163.0→0.164.0
-- **PR #13033**: docs: name Champion merge criteria and kept-set entries by meaning, not number
-- **Issue #13030** (closed): Name Champion's criteria and kept-set entries by meaning, not number (criterion #3 → critical-files)
-- **PR #12990**: refactor: share git/ANSI helpers across worktree_cli verb modules
-- **PR #13000**: feat: add Champion ratification hard hold for specs that ratify on merge
-- **PR #13058**: fix: refuse post-verdict approvals when the caller holds no live Judge lease
-- **PR #13002**: feat: hold criterion #3 only on suspect manifest lines
-- **PR #13018**: fix: classify champion blast-eval workflows by capability, not basename
-- **Issue #12985** (closed): Dedupe git/ANSI helpers copied across worktree_cli verb modules
-- **Issue #12992** (closed): Champion: hard-hold PRs whose merge ratifies a spec/decision record (operator-only; never waived)
-- **Issue #13055** (closed): post-verdict.sh accepts a Judge verdict after the Judge's lease reclaim was refused
-- **Issue #12999** (closed): Champion criterion #3: hold critical files on suspect edits (dependencies, sources, build/install hooks), not on any edit
-- **Issue #12988** (closed): Champion blast eval: classify workflows by capability, not basename (align #12677 with #12958)
-- **PR #12996**: fix: anchor labels kept-set globs and ignore comments/GITHUB_TOKEN in forbiddenDiffPatterns
-- **Issue #12995** (closed): Champion: fix pattern over-matches (labels.json kept-set, comment lines, GITHUB_TOKEN) in forbiddenDiffPatterns
-- **PR #13032**: fix: record criterion #3 standing-authorization waivers in pre-merge comment
-- **Issue #13031** (closed): Champion champion_merge merged two PRs touching .github/workflows/ci.yml with no critical-file hold or self-release record
-- **PR #13083**: refactor(mcp-loom): remove empty log-tools stub module
-- **Issue #13079** (closed): Remove empty mcp-loom log-tools stub module (logs.ts)
-- **PR #13080**: fix(safehouse): send dispatch digests without a task_id
-- **Issue #13077** (closed): Narration: dispatch_digest_<seq> task ids collide across hosts and restarts
-- **PR #13084**: refactor(daemon): remove dead classify_input and stale dead_code allows
-- **Issue #13081** (closed): Remove dead InFlightAgent::classify_input and stale allow(dead_code) in activity db
-
-### 2026-10-22
-
-- **PR #13082**: test: pin stage-entry sources at tick level for mirror vs direct snapshots
-- **Issue #12312** (closed): Direct backend: standalone Loom discovery (GitHub or Gitea, `gh` only, the default), forge-neutral, one snapshot per tick, ETag cache and gatherConcurrency; CI parity tests for both forges
-- **PR #13075**: feat: keep one in-place status reaction per issue thread root in the fleet room
-- **Issue #13069** (closed): Narration: one status line per issue in the fleet room (react/edit in place, never touch the completion)
-- **PR #13072**: feat: route handoff envelopes to optional alerts room
-- **Issue #13070** (closed): Narration: optional alerts room for handoff/fleet-degraded envelopes (LOOM_SAFEHOUSE_ROOM_ALERTS)
-- **PR #13076**: fix(safehouse): stop claim ads threading, one heartbeat per host, qualify child task ids
-- **PR #13073**: chore(deps): Bump ip-address from 10.7.2 to 10.7.4 in /mcp-loom
-- **PR #13060**: feat: post a daemon-side reason comment when a Builder step ends noop or failed
-- **Issue #13054** (closed): Already-satisfied or verification-only issues loop: a no-op Builder result returns them to loom:issue and they are re-offered indefinitely
-- **PR #13066**: fix(security): refresh certificate validation and image runtimes
-- **PR #13064**: chore(harness): track latest CLIs — opencode 1.19.3→1.19.4
-- **PR #13061**: fix: clear check-claim MERGED_PR leg when issue was re-promoted after merge
-- **PR #13059**: fix: name MERGED_PR and TRIAGE as Builder refusal tokens
-- **Issue #13057** (closed): Dispatch keeps re-offering an issue whose claim guard deterministically hard-aborts
-- **Issue #13053** (closed): check-claim "work shipped" leg traps an issue the Champion re-promoted with remaining scope in a redispatch loop
-- **Issue #13024** (closed): [ci-daily] Supply Chain
-- **Issue #13006** (closed): Emit the daemon's captain status as a native OTLP carrier (is_captain) for the dashboard's SigNoz Live board
-- **PR #13010**: feat: emit loom.host.is_captain gauge over OTLP
-- **Issue #13047** (closed): Dedupe multi-line pass()/fail() helpers in 31 test suites via lib/assert.sh
-- **Issue #13045** (closed): Remove stale references to the retired shell-budget gate (#12106 leftovers)
-- **PR #13048**: refactor: source lib/assert.sh in 31 test suites with multi-line pass()/fail()
-- **PR #13046**: docs: remove stale references to the retired shell-budget gate
-- **Issue #12862** (closed): Design review: preserve worktree confinement while supporting orchestration checkpoint writes
-- **Issue #12808** (closed): The daemon stops calling the loom-ui dashboard: remove the /ingest exporter and the native-only queue.snapshot
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 

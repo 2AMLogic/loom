@@ -132,10 +132,22 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 ),
             ],
         )],
+        // #17687: a review written without a verdict is its own column.
+        vec![(
+            733,
+            vec![(
+                Key::Ee,
+                KeyPost::Withheld(WithheldClass::NoVerdict, "fixture private why".into()),
+            )],
+        )],
     ];
     let root = std::path::Path::new("/fixture/private-prompt-path");
     let now = Utc::now();
-    let times = [now, now + chrono::TimeDelta::seconds(1)];
+    let times = [
+        now,
+        now + chrono::TimeDelta::seconds(1),
+        now + chrono::TimeDelta::seconds(2),
+    ];
     let envelopes: Vec<_> = results
         .iter()
         .zip(times)
@@ -152,7 +164,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
     let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
         .as_array()
         .unwrap();
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 3);
     let mut nonzero = BTreeMap::new();
     for span in spans {
         assert_eq!(span["name"], "ratification_lane.tick");
@@ -176,6 +188,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_placeholder",
                 "post_failed",
                 "verdict_too_long",
+                "no_verdict",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {
@@ -206,15 +219,33 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
             (("ee", "posted"), 1),
             (("market", "post_failed"), 1),
             (("market", "posted"), 1),
+            (("ee", "no_verdict"), 1),
         ])
     );
     let wire = json.to_string();
     for private in [
         "fixture private review",
         "fixture raw error",
+        "fixture private why",
         "/fixture/private-prompt-path",
     ] {
         assert!(!wire.contains(private));
+    }
+    // #17687: the tick's `no_verdict` columns are in the gateway collector's
+    // span allowlist too, or the store never sees them.
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for key in [
+        "loom.ratification.ee.no_verdict",
+        "loom.ratification.market.no_verdict",
+    ] {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
     }
 }
 
@@ -834,4 +865,85 @@ exit 78
     }
     assert!(!payload.to_string().contains("inert-fixture-key"));
     assert!(!payload.to_string().contains("provider mentions"));
+}
+
+/// The collector's span-context `keep_keys` line: the one `transform/privacy`
+/// statement that follows `context: span`.
+fn gateway_span_keep_keys() -> &'static str {
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap()
+}
+
+/// #16734: a failed Builder's close is exported with the exit code its class
+/// was derived from — an observed exit 1 reads `1` beside `exit-1` — and
+/// every span attribute is a **string**, so a backend reads
+/// `attributes_string['loom.exit_code']`. An exit whose status was not
+/// observed exports no code at all: absent is unknown, never `0`.
+#[test]
+fn an_observed_exit_1_is_exported_as_1_beside_its_class_and_an_unobserved_one_has_no_code() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::sweep_registry::step_spawn::capture::StepEnd;
+    use crate::sweep_registry::step_spawn::span::step_failure;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
+    let close = |end| {
+        let mut record = span(TraceContext::root(true));
+        record.status = SpanStatus::Error;
+        record.attributes = step_failure(end, None, None, false, None).attributes();
+        record
+    };
+    let observed = close(StepEnd::Exited(Some(1)));
+    let unobserved = close(StepEnd::Exited(None));
+    assert_eq!(observed.attributes[FAILURE_CLASS], "exit-1");
+    assert_eq!(
+        observed.attributes[EXIT_CODE], "1",
+        "the code is the status the class was derived from"
+    );
+    assert!(!unobserved.attributes.contains_key(EXIT_CODE));
+
+    let request = build_traces_request(&[
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(observed)),
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(unobserved)),
+    ])
+    .unwrap();
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    let exported = |i: usize, key: &str| {
+        spans[i]
+            .attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|value| value.value.as_ref())
+            .cloned()
+    };
+    let string = |s: &str| Some(Any::StringValue(s.to_owned()));
+    assert_eq!(exported(0, EXIT_CODE), string("1"));
+    assert_eq!(exported(0, FAILURE_CLASS), string("exit-1"));
+    assert_eq!(exported(1, EXIT_CODE), None);
+    assert_eq!(exported(1, FAILURE_CLASS), string("exit-unobserved"));
+}
+
+/// #16734: every attribute a failure close adds survives the daemon's export
+/// allowlist and is named on the collector's span `keep_keys`, so the class,
+/// the code, the category and the artifact facts reach the backend together.
+#[test]
+fn the_gateway_keeps_every_failure_close_attribute() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::telemetry::trace::journal::role_model::{EFFORT, MODEL};
+    let keep = gateway_span_keep_keys();
+    for key in crate::sweep_registry::step_spawn::failure_facts::KEYS
+        .iter()
+        .chain(crate::sweep_registry::step_spawn::failure_facts::USAGE_CLOSE_KEYS.iter())
+        .chain([FAILURE_CLASS, EXIT_CODE, MODEL, EFFORT].iter())
+    {
+        let mut record = span(TraceContext::root(true));
+        record.attributes.insert((*key).to_owned(), "1".to_owned());
+        assert_eq!(record.bounded().attributes.len(), 1, "daemon export allowlist drops {key}");
+        assert!(keep.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
 }

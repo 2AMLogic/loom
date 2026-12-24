@@ -214,6 +214,7 @@ pub mod fetch_headroom;
 pub mod filing_lock;
 pub mod fleet;
 pub mod fleet_alert;
+pub mod fleet_burst;
 pub mod fleet_captain;
 pub mod fleet_curation_broker;
 pub mod fleet_dispatch;
@@ -263,6 +264,7 @@ pub mod forge_suspect_critical_diff;
 pub mod forge_tree_unchanged;
 pub mod forge_version_only_diff;
 pub mod forge_wait_checks;
+pub mod forge_write_worker;
 pub mod fs_util;
 /// Generated content a quarantine must never stash: name-based artifacts and
 /// content-verified cargo build trees (#5690, #11075).
@@ -285,6 +287,7 @@ pub mod hard_exclusion;
 pub mod health;
 pub mod hooks_home;
 pub mod host_affinity;
+pub mod host_budget;
 pub mod host_identity;
 pub mod host_loss;
 pub mod host_optout;
@@ -344,6 +347,8 @@ mod live_gh_guard;
 /// Test-only gate for the `loom_config_env` outer-lock invariant (#14404).
 #[cfg(test)]
 mod lock_order_tests;
+/// The main-branch CI watch behind Champion's protected-merge path (#16710).
+pub mod main_ci_watch;
 pub mod main_health_gate;
 pub mod mcp_tool_guard;
 pub mod merge_group_ci;
@@ -436,6 +441,7 @@ pub mod safehouse;
 pub mod scratch_reclaim;
 pub mod scratch_root_reaper;
 pub mod script_helpers;
+pub mod script_invocation;
 /// Content scan for credential-shaped values before commit/push (#9133).
 pub mod secret_scan;
 pub mod self_spawn_log;

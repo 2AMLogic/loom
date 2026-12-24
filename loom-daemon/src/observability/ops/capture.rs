@@ -20,6 +20,10 @@ pub struct Captured {
     pub spans: Vec<SpanRecord>,
     /// Log records given to [`super::emit_record`] (Issue #10414).
     pub records: Vec<crate::telemetry::TelemetryRecord>,
+    /// Log records paired with the trace context given to
+    /// [`super::emit_record_in`] (#16734).
+    pub records_with_context:
+        Vec<(crate::telemetry::TelemetryRecord, Option<crate::telemetry::trace::TraceContext>)>,
 }
 
 thread_local! {
@@ -85,9 +89,19 @@ pub(super) fn span(span: SpanRecord) -> Option<SpanRecord> {
 pub(super) fn record(
     record: crate::telemetry::TelemetryRecord,
 ) -> Option<crate::telemetry::TelemetryRecord> {
+    record_in(record, None)
+}
+
+/// Record `(record, context)` when capturing (returning `None`), else hand
+/// `record` back so [`super::emit_record_in`] offers it to the global sink.
+pub(super) fn record_in(
+    record: crate::telemetry::TelemetryRecord,
+    context: Option<crate::telemetry::trace::TraceContext>,
+) -> Option<crate::telemetry::TelemetryRecord> {
     CAPTURE.with(|slot| match slot.borrow_mut().as_mut() {
         Some(captured) => {
-            captured.records.push(record);
+            captured.records.push(record.clone());
+            captured.records_with_context.push((record, context));
             None
         }
         None => Some(record),

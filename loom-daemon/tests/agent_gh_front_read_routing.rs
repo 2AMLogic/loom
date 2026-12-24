@@ -25,6 +25,10 @@ if [ -n "$STUB_FAIL_DIR" ] && [ "$GH_CONFIG_DIR" = "$STUB_FAIL_DIR" ]; then
   exit 1
 fi
 case "$*" in
+  'api repos/acme/widget --jq .permissions // {}')
+    echo '{"push":true}'
+    exit 0
+    ;;
   'api --include repos/acme/widget/issues/42')
     printf 'HTTP/2.0 200 OK\r\nEtag: W/"v1"\r\n\r\n'
     printf '{"number": 42, "node_id": "I_1", "state": "open", "labels": []}\n'
@@ -54,6 +58,31 @@ const COMMENT: &[&str] = &[
     "hi",
 ];
 const DIFF: &[&str] = &["pr", "diff", "42", "-R", "acme/widget"];
+/// Champion's rollout-check listing (`defaults/docs/rollout-check.md`).
+const SEARCH: &[&str] = &[
+    "search",
+    "issues",
+    "--repo",
+    "acme/widget",
+    "--match",
+    "comments",
+    "\"rollout-check-pending\"",
+    "--limit",
+    "20",
+    "--json",
+    "number",
+];
+/// Doctor's PR read, with the host `gh repo view --json url` gives it
+/// (`defaults/.claude/commands/loom/doctor-worktree.md`).
+const HOST_VIEW: &[&str] = &[
+    "pr",
+    "view",
+    "42",
+    "--repo",
+    "github.com/acme/widget",
+    "--json",
+    "state,body,comments",
+];
 
 fn private_dir(p: &Path) {
     std::fs::create_dir_all(p).unwrap();
@@ -279,6 +308,46 @@ fn with_no_gateway_a_passthrough_read_goes_to_a_reader_and_a_write_to_the_writer
     assert_eq!(sb.dirs_for("issue comment"), [sb.p("writer")]);
 }
 
+/// #17577: the two role reads the live ledger still showed on the writer.
+#[test]
+fn a_repo_search_and_a_host_qualified_read_never_use_the_writer() {
+    for (args, logged) in [
+        (SEARCH, "search issues"),
+        (HOST_VIEW, "pr view 42 --repo github.com/acme/widget"),
+    ] {
+        let sb = Sandbox::new();
+        let (base, gateway) = sb.publish_gateway("acme");
+        let mut env = vec![("LOOM_GH_GATEWAY_DIR", base.as_path())];
+        ok(&sb.gh(args, &env));
+        assert_eq!(sb.dirs_for(logged), std::slice::from_ref(&gateway));
+
+        // The gateway refuses and no reader is published: shed.
+        env.extend([
+            ("STUB_FAIL_DIR", gateway.as_path()),
+            ("STUB_FAIL_MSG", Path::new("gh: Bad credentials (HTTP 401)")),
+        ]);
+        shed(&sb.gh(args, &env));
+        assert_eq!(sb.dirs_for(logged), [gateway.clone(), gateway.clone()]);
+
+        // With a reader, it answers.
+        let reader = sb.publish_reader("acme");
+        let ws = sb.p("ws");
+        env.push(("LOOM_GH_READER_ROOT", &ws));
+        ok(&sb.gh(args, &env));
+        assert_eq!(sb.dirs_for(logged), [gateway.clone(), gateway.clone(), gateway, reader]);
+    }
+
+    // Doctor runs `worktree.sh` under the same value in `GH_REPO`.
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let env = [
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("GH_REPO", Path::new("github.com/acme/widget")),
+    ];
+    ok(&sb.gh(&["api", "repos/{owner}/{repo}/pulls/42"], &env));
+    assert_eq!(sb.dirs_for("api repos/{owner}/{repo}/pulls/42"), [gateway]);
+}
+
 #[test]
 fn a_gateway_for_another_owner_leaves_a_passthrough_read_to_the_reader() {
     let sb = Sandbox::new();
@@ -412,6 +481,88 @@ fn without_either_variable_reads_stay_on_the_writer() {
 #[allow(dead_code)]
 #[path = "../src/live_gh_guard.rs"]
 mod live_gh_guard;
+
+/// The duplicate checker invokes the forge CLI, including on hosts where
+/// the executable selected by LOOM_GH_BIN is gh itself, without a front.
+#[test]
+fn forge_listings_use_the_read_pool_and_shed_when_it_cannot_answer() {
+    for (entity, state) in [("issue", "open"), ("pr", "merged")] {
+        let sb = Sandbox::new();
+        let (base, profile) = sb.publish_gateway("acme");
+        let repo = Path::new("acme/widget");
+        let args = [
+            "forge",
+            entity,
+            "list",
+            "--state",
+            state,
+            "--json",
+            "number,title,body",
+        ];
+        let prefix = format!("{entity} list");
+        let env = [("LOOM_GH_GATEWAY_DIR", base.as_path()), ("GH_REPO", repo)];
+        let out = sb.cli(&args, &env);
+        ok(&out);
+        assert_eq!(out.stdout, b"ok\n");
+        assert_eq!(sb.dirs_for(&prefix), std::slice::from_ref(&profile));
+
+        let mut failing = env.to_vec();
+        failing.push(("STUB_FAIL_DIR", &profile));
+        failing.push(("STUB_FAIL_MSG", Path::new("gh: Bad credentials (HTTP 401)")));
+        assert_eq!(sb.cli(&args, &failing).status.code(), Some(75));
+        assert_eq!(sb.dirs_for(&prefix), [profile.clone(), profile.clone()]);
+
+        let reader = sb.publish_reader("acme");
+        let ws = sb.p("ws");
+        failing.push(("LOOM_GH_READER_ROOT", &ws));
+        ok(&sb.cli(&args, &failing));
+        assert_eq!(sb.dirs_for(&prefix).last(), Some(&reader));
+        assert!(!sb.dirs_for(&prefix).contains(&sb.p("writer")));
+    }
+}
+
+#[test]
+fn forge_mutations_and_credential_specific_checks_keep_the_session_identity() {
+    let sb = Sandbox::new();
+    // The real write-scope preflight checks the managed origin and asks
+    // for this credential's permissions before the mock comment may run.
+    ok(&Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(sb.p("work"))
+        .output()
+        .unwrap());
+    ok(&Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ])
+        .current_dir(sb.p("work"))
+        .output()
+        .unwrap());
+    std::fs::create_dir(sb.p("work/.loom")).unwrap();
+    let cache = sb.p("tmp/write-scope");
+    let (base, _) = sb.publish_gateway("acme");
+    let env = [
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("LOOM_WRITE_SCOPE_CACHE_DIR", cache.as_path()),
+        ("GH_REPO", Path::new("acme/widget")),
+    ];
+    for args in [
+        &["issue", "comment", "42", "--body", "fixture"][..],
+        &["auth", "status"],
+        &["issue", "list", "--assignee", "@me"],
+        &["pr", "list", "--json", "viewerCanUpdate"],
+    ] {
+        ok(&sb.cli(&[&["forge"], args].concat(), &env));
+        assert_eq!(sb.dirs_for(&args.join(" ")), [sb.p("writer")]);
+    }
+    ok(&sb.gh(&["issue", "list", "--assignee", "@me"], &env));
+    assert_eq!(sb.dirs_for("issue list --assignee @me"), [sb.p("writer"), sb.p("writer")]);
+    ok(&sb.gh(&["api", "rate_limit"], &env));
+    assert_eq!(sb.dirs_for("api rate_limit"), [sb.p("writer")]);
+}
 
 /// #12389: a `loom-daemon` subcommand an agent session runs (here `forge
 /// wait-checks`, the Judge's and Doctor's CI wait) reads through the gateway,

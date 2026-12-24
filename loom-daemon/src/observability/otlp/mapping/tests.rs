@@ -20,7 +20,7 @@ use crate::telemetry::{
     SweepStartedRecord, TokenAccountState, TokenSnapshotRecord,
 };
 
-pub(in crate::observability::otlp) fn build_logs_request(
+pub(crate) fn build_logs_request(
     envelopes: &[TelemetryEnvelope],
 ) -> Option<ExportLogsServiceRequest> {
     build_logs_request_indexed(envelopes, &mut Vec::new())
