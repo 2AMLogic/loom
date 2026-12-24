@@ -1566,6 +1566,8 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
     let (service_tier, role_service_tiers) = model_resolution::parse_service_tier_config(block);
     // `championMode` (#11859) has no modes left (#11911): parsed only to warn.
     champion_mode::warn_retired_champion_mode(block);
+    // The #9392 demand-width block is retired (#17748): parsed only to warn.
+    demand::warn_retired_demand_width(block);
 
     RoleRunnerConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
@@ -2406,9 +2408,7 @@ pub fn resolve_role_prompt(spec: &RoleSpec, config: &RoleRunnerConfig) -> String
 // ============================================================================
 
 /// Shared "a role invocation is currently running" set, keyed by
-/// `(workspace_root, role_name, lane)`. Lane `0` is the one classic run per
-/// `(root, role)`; only doctor's per-repository width opens lanes above it
-/// (#10632, [`concurrent_dispatch::lanes`]).
+/// `(workspace_root, role_name)`.
 ///
 /// Shared (one instance, cloned) between the interval role loops
 /// ([`spawn_multi_role_task`]) and the idle-edge-triggered path
@@ -2417,7 +2417,7 @@ pub fn resolve_role_prompt(spec: &RoleSpec, config: &RoleRunnerConfig) -> String
 /// idle path refuses to fire while the entry is present (and vice versa). This
 /// is **in-process shared state only** — deliberately not an event-bus topic
 /// (the taxonomy is frozen, #4364).
-pub type InProgressGuard = Arc<Mutex<HashSet<(PathBuf, &'static str, usize)>>>;
+pub type InProgressGuard = Arc<Mutex<HashSet<(PathBuf, &'static str)>>>;
 
 static ROLE_RUN_START_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -2454,7 +2454,7 @@ pub fn role_run_start_generation() -> u64 {
 #[derive(Debug)]
 pub struct RoleRunGuard {
     set: InProgressGuard,
-    key: (PathBuf, &'static str, usize),
+    key: (PathBuf, &'static str),
 }
 
 /// The outcome of one role-agent admission attempt ([`RoleRunGuard::admit`]).
@@ -2490,20 +2490,6 @@ pub enum RoleAdmission {
         /// The per-role budget this tick was resolved against.
         budget: usize,
     },
-    /// Refused: the host ceiling has room, but not once the slots held for
-    /// higher-priority PR roles are left free — the Champion-first
-    /// reservation of `autonomous.roleRunner.demandWidth` (#9392). Only
-    /// [`RoleRunGuard::admit_with_demand`] returns it.
-    ReservationHeld {
-        /// Role invocations already in flight across every managed workspace.
-        active: usize,
-        /// The ceiling this tick was resolved against.
-        ceiling: usize,
-        /// Ceiling slots held for the PR roles in `held_for`.
-        reserved: usize,
-        /// The PR roles the slots are held for.
-        held_for: demand::HeldFor,
-    },
 }
 
 impl RoleAdmission {
@@ -2513,10 +2499,7 @@ impl RoleAdmission {
     pub fn into_guard(self) -> Option<RoleRunGuard> {
         match self {
             Self::Admitted(g) => Some(g),
-            Self::InProgress
-            | Self::CeilingReached { .. }
-            | Self::RoleBudgetReached { .. }
-            | Self::ReservationHeld { .. } => None,
+            Self::InProgress | Self::CeilingReached { .. } | Self::RoleBudgetReached { .. } => None,
         }
     }
 }
@@ -2571,7 +2554,7 @@ impl RoleRunGuard {
         ceiling: usize,
         role_budget: usize,
     ) -> RoleAdmission {
-        let key = (root, role, 0);
+        let key = (root, role);
         {
             let mut guard = set.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.contains(&key) {
@@ -2581,7 +2564,7 @@ impl RoleRunGuard {
             if active >= ceiling {
                 return RoleAdmission::CeilingReached { active, ceiling };
             }
-            let role_active = guard.iter().filter(|(_, r, _)| *r == role).count();
+            let role_active = guard.iter().filter(|(_, r)| *r == role).count();
             if role_active >= role_budget {
                 return RoleAdmission::RoleBudgetReached {
                     role,
@@ -2841,17 +2824,6 @@ pub fn plan_idle_runs(
                      already in flight at its budget of {budget} \
                      (autonomous.roleRunner.roleMaxConcurrent, #9391)",
                     root.display()
-                );
-                continue;
-            }
-            // Unreachable: idle-edge runs keep the Phase 1 budget and take no
-            // demand reservation (#9392).
-            RoleAdmission::ReservationHeld { .. } => {
-                log::debug!(
-                    "role_runner: idle edge for {} — {} not admitted: ceiling reservation \
-                     held (#9392)",
-                    root.display(),
-                    spec.name
                 );
                 continue;
             }
@@ -4022,7 +3994,8 @@ fn log_outcome_for_root_deduped(
 // gating (#9391) — see `role_runner/concurrent_dispatch.rs`.
 pub mod concurrent_dispatch;
 
-// Demand-weighted width and Champion-first reservation (#9392) — see
+// PR queue debt per axis: the queue-gate rule and the build back-off's
+// counting, plus the retired role-runner demand-width key's warning — see
 // `role_runner/demand.rs`.
 pub mod demand;
 

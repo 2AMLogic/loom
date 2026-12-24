@@ -10,9 +10,7 @@
 //!   into a [`JoinSet`] and holds its [`RoleRunGuard`] until it finishes. The
 //!   tick does not wait for it; a run still going at the next tick is refused
 //!   by the existing `RoleAdmission::InProgress` check (#4364), which is what
-//!   keeps a repository to one instance of a role. The one exception is
-//!   doctor on a repository deep in its own changes debt, which may hold a
-//!   few *lanes*, each on a different assigned PR ([`lanes`], #10632).
+//!   keeps a repository to one instance of a role.
 //! - **Different roles in one repository run at once.** The guard key is
 //!   `(root, role)`, and the label state machine (`loom:reviewing`,
 //!   `loom:treating`, ...) arbitrates between roles, as it already does
@@ -44,11 +42,6 @@
 //!   ([`RoleDispatcher::resume_after_queue_empty`]). Each root is decided at
 //!   most once per tick, and a run that did real work does not trigger a
 //!   resume, so the budget still bounds agent runs per interval.
-//! - **Demand (#9392).** Admission reads the [`super::demand`] ledger: judge
-//!   and doctor run at a width that follows their queue depth, and the PR
-//!   roles get a Champion-first share of the ceiling held for them. The
-//!   ledger is fed by the queue-gate listing below and one `loom:pr` count
-//!   per admitted champion run, never by a query in this walk.
 //!
 //! Finished runs are reaped on the loop's own task ([`RoleDispatcher::handle_joined`]),
 //! so the #4349 fail/recover dedup maps and the #7607 pool-exhausted feed stay
@@ -61,7 +54,6 @@ use tokio::task::{Id, JoinError, JoinSet};
 pub const QUEUE_GATE_CALLER: &str = "role_queue_gate";
 
 /// Label-backed work for the scheduled Champion `--non-item` pass (#16651).
-/// The first listing also supplies the separate merge-debt count for item runs.
 ///
 /// - `loom:pr`: the held-PR census, digest and base-staleness check.
 /// - `loom:architect`, `loom:hermit`, `loom:auditor`: Priority 3 proposals
@@ -178,7 +170,7 @@ fn has_any_hold(row: &crate::forge_listing::RestIssue) -> bool {
 /// - `loom:review-requested`, `loom:changes-requested`: delegated to
 ///   [`demand::listing_has_work`].
 /// - `loom:pr`: open, unfrozen PRs with a blocked or operator hold, as in
-///   the non-item census. The demand ledger counts mergeable work separately.
+///   the non-item census. A mergeable PR is the step tick's `champion_merge`.
 /// - `loom:architect` / `loom:hermit` / `loom:auditor` (Champion Priority 3):
 ///   open issue without a hold, active claim, tracker marker, or a curated,
 ///   triaged, ready or building label (`champion.md`, #11922, #13906).
@@ -339,28 +331,6 @@ pub enum LimitRefusal {
         /// The budget compared against.
         budget: usize,
     },
-    /// Judge's or doctor's demand width (#9392), below its Phase 1 budget.
-    DemandWidth {
-        /// Runs of this role in flight across every workspace.
-        active: usize,
-        /// The width compared against.
-        width: usize,
-        /// The Phase 1 budget the width is capped by.
-        budget: usize,
-        /// The queue depth the width was computed from.
-        debt: usize,
-    },
-    /// The Champion-first ceiling reservation (#9392).
-    Reservation {
-        /// Role runs in flight across every workspace.
-        active: usize,
-        /// The host ceiling.
-        ceiling: usize,
-        /// Slots held for higher-priority PR roles.
-        reserved: usize,
-        /// The PR roles they are held for.
-        held_for: demand::HeldFor,
-    },
 }
 
 impl LimitRefusal {
@@ -371,8 +341,6 @@ impl LimitRefusal {
         match self {
             Self::Ceiling { .. } => "ceiling",
             Self::RoleBudget { .. } => "role_budget",
-            Self::DemandWidth { .. } => "demand_width",
-            Self::Reservation { .. } => "reservation",
         }
     }
 }
@@ -384,14 +352,8 @@ pub enum RootTickDecision {
     Admit {
         /// The `claude -p` prompt.
         prompt: String,
-        /// The `(root, role, lane)` in-progress entry.
+        /// The `(root, role)` in-progress entry.
         guard: RoleRunGuard,
-        /// The run takes an assigned PR rather than the queue head: the
-        /// repository's doctor width was above 1 at admission ([`lanes`]).
-        assign: bool,
-        /// Every observed repository's lanes and debt for this role (#10630),
-        /// recorded on the run's `pick.decision`. Empty for other roles.
-        lane_plan: Vec<lane_rule::RepoLane>,
     },
     /// Nothing to do for this root (disabled, sharded away, not configured,
     /// ...); the decision already logged why.
@@ -407,7 +369,7 @@ impl RootTickDecision {
     #[must_use]
     pub fn into_admitted(self) -> Option<(String, RoleRunGuard)> {
         match self {
-            Self::Admit { prompt, guard, .. } => Some((prompt, guard)),
+            Self::Admit { prompt, guard } => Some((prompt, guard)),
             Self::Skip | Self::InProgress | Self::Refused(_) => None,
         }
     }
@@ -424,80 +386,17 @@ pub fn admit_root_tick(
     in_progress: &InProgressGuard,
     config: &RoleRunnerConfig,
 ) -> RootTickDecision {
-    admit_root_tick_with(root, role, prompt, in_progress, config, demand::global())
-}
-
-/// [`admit_root_tick`] against an explicit demand `ledger` (tests inject
-/// their own). With `demandWidth.enabled` the effective budget and the
-/// Champion-first reservation come from the ledger (#9392); without it this
-/// is exactly the Phase 1 admission and the ledger is not read.
-#[must_use]
-pub fn admit_root_tick_with(
-    root: &Path,
-    role: &'static str,
-    prompt: String,
-    in_progress: &InProgressGuard,
-    config: &RoleRunnerConfig,
-    ledger: &demand::DemandLedger,
-) -> RootTickDecision {
     let ceiling = resolve_max_concurrent(config);
-    let block = role_runner_block(root);
-    let budgets = parse_role_max_concurrent(&block);
+    let budgets = parse_role_max_concurrent(&role_runner_block(root));
     let budget = resolve_role_max_concurrent(&budgets, role, ceiling);
-    let demand_cfg = demand::parse_demand_config(&block);
-    let mut lanes = 1;
-    let mut lane_plan = Vec::new();
-    let (admission, debt) = if demand_cfg.enabled {
-        let host = ledger.host_debt(demand_cfg.stale());
-        let decision = demand::decide(role, &budgets, ceiling, &host, &demand_cfg);
-        demand::log_if_changed(ledger, &decision, &demand_cfg);
-        if matches!(role, "doctor" | "judge") {
-            // Per-repository width from this root's own debt on the role's axis
-            // (#10632, #10630), trimmed lowest-debt-first to the host capacity.
-            let repo = ledger.repo_debt(root, demand_cfg.stale());
-            let wanted = demand::repo_lanes(role, &repo, &demand_cfg);
-            lane_plan =
-                lane_rule::plan_for(role, ledger, &demand_cfg, ceiling.min(decision.budget));
-            lanes = lane_rule::lanes_for(&lane_plan, root, wanted);
-        }
-        let admission = RoleRunGuard::admit_lane_with_demand(
-            in_progress.clone(),
-            root.to_path_buf(),
-            role,
-            lanes,
-            ceiling,
-            decision.budget,
-            &decision.plan,
-        );
-        (admission, decision.debt)
-    } else {
-        let admission = RoleRunGuard::admit_with_role_budget(
-            in_progress.clone(),
-            root.to_path_buf(),
-            role,
-            ceiling,
-            budget,
-        );
-        (admission, None)
-    };
-    match admission {
-        RoleAdmission::Admitted(guard) => {
-            if lanes > 1 {
-                log::info!(
-                    "role_runner: {role} lane {} of {lanes} admitted for {} — its own debt \
-                     sizes a per-repository width above 1; the run takes an assigned PR \
-                     (autonomous.roleRunner.demandWidth.laneK/perRepoCap, #10630)",
-                    guard.lane(),
-                    root.display()
-                );
-            }
-            RootTickDecision::Admit {
-                prompt,
-                guard,
-                assign: lanes > 1,
-                lane_plan,
-            }
-        }
+    match RoleRunGuard::admit_with_role_budget(
+        in_progress.clone(),
+        root.to_path_buf(),
+        role,
+        ceiling,
+        budget,
+    ) {
+        RoleAdmission::Admitted(guard) => RootTickDecision::Admit { prompt, guard },
         RoleAdmission::InProgress => {
             log::debug!(
                 "role_runner: {role} tick for {} skipped — a run is already in progress (#4364)",
@@ -508,30 +407,9 @@ pub fn admit_root_tick_with(
         RoleAdmission::CeilingReached { active, ceiling } => {
             RootTickDecision::Refused(LimitRefusal::Ceiling { active, ceiling })
         }
-        RoleAdmission::RoleBudgetReached {
-            active,
-            budget: width,
-            ..
-        } if width < budget => RootTickDecision::Refused(LimitRefusal::DemandWidth {
-            active,
-            width,
-            budget,
-            debt: debt.unwrap_or(0),
-        }),
         RoleAdmission::RoleBudgetReached { active, budget, .. } => {
             RootTickDecision::Refused(LimitRefusal::RoleBudget { active, budget })
         }
-        RoleAdmission::ReservationHeld {
-            active,
-            ceiling,
-            reserved,
-            held_for,
-        } => RootTickDecision::Refused(LimitRefusal::Reservation {
-            active,
-            ceiling,
-            reserved,
-            held_for,
-        }),
     }
 }
 
@@ -549,28 +427,6 @@ pub fn refusal_summary_line(role: &str, refusal: LimitRefusal, deferred: usize) 
             "role_runner: {role} tick stopped admitting — {active} {role} run(s) already in \
              flight at its budget of {budget} (autonomous.roleRunner.roleMaxConcurrent, #9391); \
              {deferred} root(s) deferred to the next tick"
-        ),
-        LimitRefusal::DemandWidth {
-            active,
-            width,
-            budget,
-            debt,
-        } => format!(
-            "role_runner: {role} tick stopped admitting — {active} {role} run(s) already in \
-             flight at its demand width of {width} for {debt} queued PR(s) (Phase 1 budget \
-             {budget}; autonomous.roleRunner.demandWidth, #9392); {deferred} root(s) deferred to \
-             the next tick"
-        ),
-        LimitRefusal::Reservation {
-            active,
-            ceiling,
-            reserved,
-            held_for,
-        } => format!(
-            "role_runner: {role} tick stopped admitting — {active} role agent(s) in flight and \
-             {reserved} of the host ceiling of {ceiling} reserved for {held_for} (Champion-first \
-             reservation, autonomous.roleRunner.demandWidth, #9392); {deferred} root(s) deferred \
-             to the next tick"
         ),
     }
 }
@@ -621,11 +477,7 @@ pub fn script_runner_factory() -> RunnerFactory {
 /// queue costs a free `304`. REST issue listings include pull requests, which
 /// is what judge and doctor queues hold — the gate therefore decides emptiness
 /// on rows of the queue's own kind ([`queue_rows_have_work`], #9929), never on the
-/// raw row count. The PR rows it saw are recorded in
-/// the demand ledger (#9392) — the same listing, no second call. Changes debt
-/// leaves out PRs Doctor will not drain (the PR-lane parks, e.g.
-/// `loom:blocked`, #9421); review debt is unfiltered
-/// ([`demand::count_axis_rows`]). The gate opens on
+/// raw row count. The gate opens on
 /// [`demand::listing_has_work`], so an all-parked Doctor queue stays shut
 /// (#9435).
 #[must_use]
@@ -656,8 +508,6 @@ pub fn forge_queue_probe() -> QueueProbe {
                     return Err(e);
                 }
             };
-            // The ledger wants the whole listing (it counts PR rows itself).
-            demand::record_listing(demand::global(), root, label, &rows);
             crate::observability::pick_decision::record_gate_listing(root, label, &rows);
             // The GATE, though, must only be satisfied by a row of this
             // queue's own kind (#9929) — a REST issues listing returns PRs
@@ -753,7 +603,6 @@ fn run_gated<R: RoleInvocationRunner + ?Sized>(
     role: &'static str,
     prompt: &str,
     interval: Duration,
-    lane: Option<(&lanes::LaneProbe, usize)>,
 ) -> Option<super::invocation::InvocationOutcome> {
     if let Some(probe) = probe.filter(|_| work_queue_labels(role).is_some()) {
         match probe(root, role) {
@@ -766,14 +615,7 @@ fn run_gated<R: RoleInvocationRunner + ?Sized>(
             ),
         }
     }
-    // Held for the whole invocation, so no other lane takes the same PR.
-    let target = lane.map(|(lane_probe, lane)| lanes::assign(lane_probe, role, root, lane));
-    let prompt = match &target {
-        Some(lanes::LaneTarget::Nothing) => return None,
-        Some(lanes::LaneTarget::Pr(hold)) => format!("{prompt} {}", hold.pr()),
-        Some(lanes::LaneTarget::Unassigned) | None => prompt.to_string(),
-    };
-    Some(invoke_with_collision_probe(runner, root, role, &prompt, interval))
+    Some(invoke_with_collision_probe(runner, root, role, prompt, interval))
 }
 
 /// One finished run, as returned by its task.
@@ -809,13 +651,6 @@ pub struct RoleDispatcher {
     observer: Option<Arc<dyn PoolExhaustedObserver>>,
     decide: DecideFn,
     decide_state: DecideState,
-    /// The demand ledger admitted champion runs record `loom:pr` into
-    /// (#9392), and the probe that counts it.
-    ledger: &'static demand::DemandLedger,
-    merge_probe: demand::DemandProbe,
-    /// The Doctor-queue read and stale-verdict guard an assigned lane uses
-    /// (#10632).
-    lane_probe: lanes::LaneProbe,
     /// The auditor/guide event-trigger probe and ledger (#10816).
     trigger_probe: triggers::TriggerProbe,
     trigger_ledger: &'static triggers::TriggerLedger,
@@ -884,8 +719,6 @@ impl RoleDispatcher {
             observer,
             production_decide(spec),
         )
-        .with_demand(demand::global(), demand::forge_merge_probe())
-        .with_lane_probe(lanes::LaneProbe::forge())
         .with_triggers(triggers::forge_trigger_probe(), triggers::global())
         .with_cursor_dir(crate::auto_update::state_dir().as_deref())
     }
@@ -930,28 +763,6 @@ impl RoleDispatcher {
         self
     }
 
-    /// Use `lane_probe` for assigned doctor lanes (#10632). [`Self::with_decide`]
-    /// defaults to [`lanes::LaneProbe::none`], which never reads the forge.
-    #[must_use]
-    pub fn with_lane_probe(mut self, lane_probe: lanes::LaneProbe) -> Self {
-        self.lane_probe = lane_probe;
-        self
-    }
-
-    /// Use `ledger` and `merge_probe` for champion's merge-debt count (#9392).
-    /// [`Self::with_decide`] defaults to the global ledger and a probe that
-    /// never lists, so a test dispatcher never touches the forge.
-    #[must_use]
-    pub fn with_demand(
-        mut self,
-        ledger: &'static demand::DemandLedger,
-        merge_probe: demand::DemandProbe,
-    ) -> Self {
-        self.ledger = ledger;
-        self.merge_probe = merge_probe;
-        self
-    }
-
     /// A dispatcher with an injected per-root decision (tests).
     #[must_use]
     pub fn with_decide(
@@ -970,9 +781,6 @@ impl RoleDispatcher {
             observer,
             decide,
             decide_state: DecideState::default(),
-            ledger: demand::global(),
-            merge_probe: demand::no_merge_probe(),
-            lane_probe: lanes::LaneProbe::none(),
             trigger_probe: triggers::no_trigger_probe(),
             trigger_ledger: triggers::global(),
             in_flight: JoinSet::new(),
@@ -1016,8 +824,6 @@ impl RoleDispatcher {
         roots: Vec<PathBuf>,
         in_progress: &InProgressGuard,
     ) -> TickReport {
-        // A root that left the registry stops holding reserved slots (#9392).
-        self.ledger.retain_roots(&roots);
         let start = self.rotation_start(&roots);
         let mut order: VecDeque<(usize, PathBuf)> = roots.into_iter().enumerate().collect();
         order.rotate_left(start);
@@ -1119,13 +925,8 @@ impl RoleDispatcher {
                 }
             };
             match decision {
-                RootTickDecision::Admit {
-                    prompt,
-                    guard,
-                    assign,
-                    lane_plan,
-                } => {
-                    self.spawn(root.clone(), prompt, guard, assign, lane_plan);
+                RootTickDecision::Admit { prompt, guard } => {
+                    self.spawn(root.clone(), prompt, guard);
                     if self.last_admitted.as_deref() != Some(root.as_path()) {
                         self.save_cursor(&root);
                     }
@@ -1150,20 +951,11 @@ impl RoleDispatcher {
         report
     }
 
-    fn spawn(
-        &mut self,
-        root: PathBuf,
-        prompt: String,
-        guard: RoleRunGuard,
-        assign: bool,
-        lane_plan: Vec<lane_rule::RepoLane>,
-    ) {
+    fn spawn(&mut self, root: PathBuf, prompt: String, guard: RoleRunGuard) {
         let name = self.spec.name;
-        let lane = assign.then(|| (self.lane_probe.clone(), guard.lane()));
         let interval = self.interval;
         let factory = Arc::clone(&self.runner_factory);
         let probe = Arc::clone(&self.queue_probe);
-        let (ledger, merge_probe) = (self.ledger, Arc::clone(&self.merge_probe));
         let (trigger_probe, trigger_ledger) =
             (Arc::clone(&self.trigger_probe), self.trigger_ledger);
         let task_root = root.clone();
@@ -1174,9 +966,7 @@ impl RoleDispatcher {
             let tick_start = Instant::now();
             let started_at = chrono::Utc::now();
             crate::observability::pick_decision::clear_gate_listings();
-            crate::observability::pick_decision::stash_lane_plan(&task_root, lane_plan);
             let mut runner = factory(task_root.clone());
-            let lane = lane.as_ref().map(|(p, l)| (p, *l));
             // Both roles have duties that an empty open-label listing cannot see.
             let periodic = matches!(name, "champion" | "guide");
             let triggers_cfg = if periodic || triggers::is_triggered_role(name) {
@@ -1210,7 +1000,6 @@ impl RoleDispatcher {
                         name,
                         &prompt,
                         interval,
-                        lane,
                     );
                     invocation
                         .as_ref()
@@ -1220,17 +1009,12 @@ impl RoleDispatcher {
             if periodic && !event_gated && outcome.is_success() {
                 trigger_ledger.record_success(&task_root, name, None, Instant::now());
             }
-            let launched = invocation.is_some();
             let (resolved, trace, unlaunched) = invocation
                 .map(|run| (run.resolved, run.trace, run.unlaunched))
                 .unwrap_or_default();
             if name == "champion" {
                 // Ratification discovery has its own work and runs on every admitted tick.
                 ratification_lane::tick_for_root(&task_root, &mut *runner);
-                if launched {
-                    // An empty queue probe already recorded merge debt from its PR listing.
-                    demand::record_merge_debt(&merge_probe, ledger, &task_root);
-                }
             }
             // Durable `role_tick.outcome` record (#8056), best-effort.
             crate::role_tick_telemetry::emit_for_tick_correlated(
@@ -1299,21 +1083,7 @@ impl RoleDispatcher {
     }
 }
 
-// Per-repository doctor lanes, each on its own assigned PR (#10632) — see
-// `role_runner/lanes.rs`.
-#[path = "lanes.rs"]
-pub mod lanes;
-
-// The per-repository lane formula's host plan and trim order (#10630).
-#[path = "lane_rule.rs"]
-pub mod lane_rule;
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "tests/concurrent_dispatch.rs"]
 mod tests;
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-#[path = "tests/demand_dispatch.rs"]
-mod demand_tests;

@@ -2534,6 +2534,94 @@ esac
     assert_eq!(reads(), 4, "direct mode must skip queue discovery");
 }
 
+/// #17748: the build back-off's debt comes from the step tick's own listing.
+/// Review and changes PRs reach the work finder's ledger through the gather,
+/// with no role-runner tick anywhere, and the parked and held PRs their roles
+/// will not drain are left out.
+#[test]
+#[serial_test::serial]
+fn the_step_gather_records_review_and_changes_debt_for_the_build_backoff() {
+    use crate::discovery::{Chain, Discovery};
+    use crate::step_dispatch::{gather, stage_entry::StageEntryProvider};
+    use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
+    use crate::work_finder::build_backoff::{self, BuildBackoffs, DebtReading};
+    use serde_json::json;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let slug = format!("acme/debt-{}", root.file_name().unwrap().to_string_lossy());
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_REPO", &slug)
+        .and_set("LOOM_GH_BIN", None)
+        .and_set("LOOM_MERGE_MODE", None);
+    write_config(
+        root,
+        r#"{"champion":{"mergeMode":"direct"},"autonomous":{"workFinder":{"buildBackoff":{
+            "high":30,"low":20}}}}"#,
+    );
+    let pr = |n: u64, labels: &[&str]| {
+        json!({
+            "number": n, "state": "open", "pull_request": {},
+            "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+            "body": format!("Closes #{}", n + 100),
+            "head": {"ref":"feature", "sha":"abc"}, "base": {"ref":"main"}
+        })
+    };
+    let mut rows: Vec<_> = (1..=20)
+        .map(|n| pr(n, &["loom:review-requested"]))
+        .collect();
+    rows.extend((21..=35).map(|n| pr(n, &["loom:changes-requested"])));
+    // Left out: what Judge and Doctor will not drain, and a held merge.
+    rows.extend((36..=40).map(|n| pr(n, &["loom:changes-requested", "loom:blocked"])));
+    rows.extend((41..=45).map(|n| pr(n, &["loom:review-requested", "loom:operator"])));
+    rows.extend((46..=48).map(|n| pr(n, &["loom:pr", "loom:operator"])));
+    fs::write(root.join("issues"), json!(rows).to_string()).unwrap();
+    fs::write(root.join("pulls"), "[]").unwrap();
+    let registry = Arc::new(Mutex::new(forge_probing_registry(
+        root,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat issues ;;
+  *'/pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat pulls ;;
+  *) exit 1 ;;
+esac
+"#,
+    )));
+    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+    gather::gather(
+        root,
+        &registry,
+        &snapshot,
+        |_| false,
+        &BTreeSet::new(),
+        &mut StageEntryProvider::load(None, 0),
+        now(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected = DebtReading {
+        review: 20,
+        changes: 15,
+        merge: 0,
+    };
+    assert_eq!(
+        build_backoff::ledger().repo_debt_at(root, Instant::now()),
+        Some(expected),
+        "the gather's listing is the back-off's debt, parks and holds left out"
+    );
+
+    // The work finder's next tick: engaged on review + changes alone.
+    let mut backoffs = BuildBackoffs::default();
+    let roots = [root.to_path_buf()];
+    let holds = backoffs.step(root, &roots, build_backoff::ledger());
+    assert_eq!(holds.per_workspace, vec![true], "35 = 20 + 15 + 0 > high=30");
+    assert!(backoffs.repo_held(root));
+}
+
 // ---- #17721: the capacity waits -------------------------------------------
 
 /// Every capacity wait the tick counted, as the `loom.dispatch.decisions`

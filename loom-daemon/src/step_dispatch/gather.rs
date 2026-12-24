@@ -13,7 +13,11 @@
 //!   and the ETag-cached open-PR listing), the Mirror backend reads one
 //!   worklist for every repo. The last good copy of either stands in on a
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
-//!   guard. When the PRs cannot be read, a PR row links by its body alone;
+//!   guard. When the PRs cannot be read, a PR row links by its body alone.
+//!   The rows also give the build back-off its debt (#17748,
+//!   `work_finder::build_backoff`): `review + changes + merge` open PRs,
+//!   counted here and recorded for the work finder's next tick — no read of
+//!   its own, and none from a stale listing;
 //! - **hold and replacement markers** on blocked PRs and stacked conflict
 //!   repairs: their trusted comments, cached
 //!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
@@ -1551,6 +1555,16 @@ pub fn list(
                 .map_err(|e| anyhow::anyhow!("{e:#}")),
         )?,
     };
+    // #17748: the build back-off's debt, from this same listing — the step
+    // tick's, since no role-runner role lists these queues any more. A stale
+    // listing records nothing, so a repo whose listing keeps failing fails
+    // open once its last reading ages out.
+    if !stale_listing {
+        crate::work_finder::build_backoff::record_debt(
+            root,
+            crate::role_runner::demand::listing_debt(&rows),
+        );
+    }
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     // #12317: a worklist repo's per-PR check summaries.
     let summaries = repo_snapshot

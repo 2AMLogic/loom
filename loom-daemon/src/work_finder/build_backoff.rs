@@ -1,5 +1,6 @@
-//! Work-finder **build back-off** (WIP limit) on review + merge debt, with
-//! hysteresis (issue #9410, Phase 2b of #9391), **per repo** since #10624.
+//! Work-finder **build back-off** (WIP limit) on review + changes + merge
+//! debt, with hysteresis (issue #9410, Phase 2b of #9391), **per repo** since
+//! #10624.
 //!
 //! When a repo's PR debt is high, its finished work is piling up faster than
 //! Judge / Doctor / Champion drain it, so admitting another issue build in that
@@ -10,24 +11,25 @@
 //!
 //! - **Per repo (#10624).** Each registered root has its own hysteresis state
 //!   ([`BuildBackoffs`]), fed by that root's own debt
-//!   ([`DemandLedger::repo_debt`]). One repo's backlog never holds another's
+//!   ([`DebtLedger::repo_debt_at`]). One repo's backlog never holds another's
 //!   builds — the #9410 host-wide total did, starving zero-debt repos.
 //! - **Optional host ceiling.** `hostHigh` / `hostLow` (absent = off) apply
 //!   the pre-#10624 host-total rule on top: while engaged, every repo's
 //!   builds are held. For an operator who wants the fleet to spend
 //!   more effort reviewing than building.
-//! - **Input.** The #9392 demand ledger
-//!   ([`crate::role_runner::demand::global`]), read once per root per tick
-//!   with `autonomous.roleRunner.demandWidth.staleSecs`. `debt = review +
-//!   changes + merge` over the axes that have a fresh entry. **No forge call**
-//!   is made here: the ledger is filled only by listings the role runner
-//!   already does.
+//! - **Input (#17748).** The step tick's all-open listing of each repo: its
+//!   gather counts `debt = review + changes + merge` open PRs
+//!   ([`crate::role_runner::demand::listing_debt`]) and records the reading
+//!   in the process-wide [`DebtLedger`] ([`record_debt`]), and the work finder
+//!   reads that ledger once per root per tick. **No forge call** is made here
+//!   and no role-runner role is involved, so the sum is the documented one
+//!   on every host. Each axis leaves out the PRs its role will not drain.
 //! - **Hysteresis.** Engage when `debt > high`; release when `debt < low`;
 //!   between the two the previous state holds ([`BuildBackoff::observe`]).
-//! - **Fail open.** An unobserved repo (or host, for the ceiling) — role
-//!   runner off, demand width disabled, every entry older than `staleSecs` —
-//!   never engages, and releases an engaged back-off. A partly observed one
-//!   sums what it has, which can only err toward not engaging.
+//! - **Fail open.** An unobserved repo (or host, for the ceiling) — no
+//!   listing younger than [`DEBT_STALE`] — never engages, and releases an
+//!   engaged back-off. A partly observed host sums the repos it has, which
+//!   can only err toward not engaging.
 //! - **No priority bypass.** Priority changes order, never admission
 //!   (#11508): a `loom:important` / `loom:very-important` candidate is held
 //!   like any other. The one bypass is a verified red-main fix (#9244): while
@@ -40,18 +42,27 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::ready_queue::{self, TickQueueRow};
 use super::PriorityCandidate;
-use crate::role_runner::demand::{self, DemandLedger, HostDebt};
 use crate::types::QueueDisposition;
 
 /// Default `high` (`W`): engage when the debt is strictly above it.
 pub const DEFAULT_HIGH: usize = 40;
 /// Default `low` (`W_low`): release when the debt is strictly below it.
 pub const DEFAULT_LOW: usize = 25;
+
+/// How long after its listing a repo's debt reading stays fresh (#17748). The
+/// step tick re-lists every repo each interval, so a reading this old means
+/// the repo's listing kept failing or was starved, the repo is halted, or the
+/// tick was skipped under the rate-limit breaker: **unobserved**, and the
+/// back-off fails open.
+pub const DEBT_STALE: Duration = Duration::from_secs(30 * 60);
 
 /// `autonomous.workFinder.buildBackoff`, resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,46 +237,122 @@ fn apply_hyperparams(effective: &Value, parsed: ParsedConfig) -> ParsedConfig {
     }
 }
 
-/// The debt one tick saw: the total over the observed axes plus the split.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The debt one listing saw: open PRs per queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DebtReading {
-    /// `review + changes + merge` over the axes that are `Some`.
-    pub total: usize,
-    /// `loom:review-requested` (`None`: unobserved).
-    pub review: Option<usize>,
-    /// `loom:changes-requested` (`None`: unobserved).
-    pub changes: Option<usize>,
-    /// `loom:pr`, excluding operator-held PRs (`None`: unobserved).
-    pub merge: Option<usize>,
+    /// `loom:review-requested`.
+    pub review: usize,
+    /// `loom:changes-requested`.
+    pub changes: usize,
+    /// `loom:pr`, excluding held PRs.
+    pub merge: usize,
 }
 
 impl DebtReading {
-    /// `review=28 changes=0 merge=59`, `?` for an unobserved axis.
+    /// `review + changes + merge`.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.review + self.changes + self.merge
+    }
+
+    /// `review=28 changes=0 merge=59`.
     #[must_use]
     pub fn split(&self) -> String {
-        let f = |v: Option<usize>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
-        format!("review={} changes={} merge={}", f(self.review), f(self.changes), f(self.merge))
+        format!("review={} changes={} merge={}", self.review, self.changes, self.merge)
     }
 }
 
-/// The debt a host (or, since #10624, one repo's) aggregate carries, or `None`
-/// when every axis is unobserved.
-#[must_use]
-pub fn debt_from(host: &HostDebt) -> Option<DebtReading> {
-    let (review, changes, merge) = (
-        host.review.map(|a| a.total),
-        host.changes.map(|a| a.total),
-        host.merge.map(|a| a.total),
-    );
-    if review.is_none() && changes.is_none() && merge.is_none() {
-        return None;
+/// What each repo's last listing saw as its PR debt, and when: the build
+/// back-off's input (#17748). The step tick's gather records one reading per
+/// listed repo ([`record_debt`]); the work finder reads it once per root per
+/// tick. In memory only: no forge call is made here.
+#[derive(Debug, Default)]
+pub struct DebtLedger {
+    entries: Mutex<HashMap<PathBuf, (DebtReading, Instant)>>,
+    /// Debt reads, so a test can assert a disabled back-off reads none.
+    reads: AtomicUsize,
+}
+
+impl DebtLedger {
+    /// Record `root`'s debt, observed now.
+    pub fn record(&self, root: &Path, debt: DebtReading) {
+        self.record_at(root, debt, Instant::now());
     }
-    Some(DebtReading {
-        total: review.unwrap_or(0) + changes.unwrap_or(0) + merge.unwrap_or(0),
-        review,
-        changes,
-        merge,
-    })
+
+    /// [`Self::record`] with an explicit observation time.
+    pub fn record_at(&self, root: &Path, debt: DebtReading, at: Instant) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root.to_path_buf(), (debt, at));
+    }
+
+    fn entry(&self, root: &Path, now: Instant) -> Option<DebtReading> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .get(root)
+            .filter(|(_, at)| now.saturating_duration_since(*at) <= DEBT_STALE)
+            .map(|(debt, _)| *debt)
+    }
+
+    /// `root`'s own debt (#10624), or `None` when it has no listing younger
+    /// than [`DEBT_STALE`]: unobserved, so the back-off fails open.
+    #[must_use]
+    pub fn repo_debt_at(&self, root: &Path, now: Instant) -> Option<DebtReading> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.entry(root, now)
+    }
+
+    /// The host total as of `now`: every repo's fresh reading summed, or
+    /// `None` when no repo has one. A repo without a fresh reading adds
+    /// nothing, which can only err toward not engaging.
+    #[must_use]
+    pub fn host_debt_at(&self, now: Instant) -> Option<DebtReading> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total = DebtReading::default();
+        let mut observed = false;
+        for (debt, at) in entries.values() {
+            if now.saturating_duration_since(*at) > DEBT_STALE {
+                continue;
+            }
+            total.review += debt.review;
+            total.changes += debt.changes;
+            total.merge += debt.merge;
+            observed = true;
+        }
+        observed.then_some(total)
+    }
+
+    /// Drop the readings of roots no longer registered, so a departed repo
+    /// stops counting toward the host total before it would go stale.
+    pub fn retain_roots(&self, roots: &[PathBuf]) {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|root, _| roots.contains(root));
+    }
+
+    /// How many debt reads were made.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
+/// The ledger production reads and the step tick fills. Tests build their
+/// own with [`DebtLedger::default`] so they never share state.
+#[must_use]
+pub fn ledger() -> &'static DebtLedger {
+    static LEDGER: OnceLock<DebtLedger> = OnceLock::new();
+    LEDGER.get_or_init(DebtLedger::default)
+}
+
+/// Record `root`'s debt as the step tick's all-open listing saw it
+/// ([`crate::role_runner::demand::listing_debt`]), observed now. A listing
+/// that failed records nothing, so the repo's last reading ages out.
+pub fn record_debt(root: &Path, debt: DebtReading) {
+    ledger().record(root, debt);
 }
 
 /// Why an engaged back-off released.
@@ -273,7 +360,7 @@ pub fn debt_from(host: &HostDebt) -> Option<DebtReading> {
 pub enum ReleaseReason {
     /// The debt fell below `low`.
     BelowLow,
-    /// The ledger went unobserved (fail open).
+    /// The debt went unobserved: no fresh listing (fail open).
     Unobserved,
     /// `enabled: false` (or, for the host ceiling, `hostHigh`/`hostLow` unset).
     Disabled,
@@ -330,13 +417,13 @@ impl Edge {
             Self::Engaged(d) => format!(
                 "{head} ENGAGED — {wide}review+changes+merge debt {} ({}) > {high}; new issue \
                  builds {whose} held until < {low} (#9410, #10624)",
-                d.total,
+                d.total(),
                 d.split()
             ),
             Self::Released(ReleaseReason::BelowLow, Some(d)) => format!(
                 "{head} RELEASED — {wide}review+changes+merge debt {} ({}) < {low} ({high}); \
                  new issue builds {whose} admitted again (#9410, #10624)",
-                d.total,
+                d.total(),
                 d.split()
             ),
             Self::Released(ReleaseReason::Disabled, _) => format!(
@@ -389,8 +476,8 @@ impl BuildBackoff {
         let was = self.engaged;
         let next = match (enabled, debt) {
             (false, _) | (true, None) => false,
-            (true, Some(d)) if was => d.total >= low,
-            (true, Some(d)) => d.total > high,
+            (true, Some(d)) if was => d.total() >= low,
+            (true, Some(d)) => d.total() > high,
         };
         self.engaged = next;
         match (was, next) {
@@ -464,13 +551,15 @@ impl BuildBackoffs {
     /// One production tick: read the config from `primary` (warning once per
     /// distinct bad pair), drop the state of roots no longer registered, read
     /// each root's own debt — and the host total, when the ceiling is set —
-    /// from `ledger` with the demand ledger's own `staleSecs`, advance, log any
-    /// edge at INFO, and return the verdict parallel to `roots`.
-    pub fn step(&mut self, primary: &Path, roots: &[PathBuf], ledger: &DemandLedger) -> Holds {
+    /// from `ledger`, a reading older than [`DEBT_STALE`] being unobserved;
+    /// advance, log any edge at INFO, and return the verdict parallel to
+    /// `roots`.
+    pub fn step(&mut self, primary: &Path, roots: &[PathBuf], ledger: &DebtLedger) -> Holds {
         let parsed = BuildBackoffConfig::read(primary);
         self.warn(&parsed);
         let cfg = parsed.config;
-        // A root that left the registry stops holding anything.
+        // A root that left the registry stops holding or counting anything.
+        ledger.retain_roots(roots);
         self.repos.retain(|root, b| {
             let keep = roots.contains(root);
             if !keep && b.held() {
@@ -483,12 +572,11 @@ impl BuildBackoffs {
             keep
         });
         // Disabled: no ledger read at all, exactly the pre-#9410 admission.
-        let stale = cfg
-            .enabled
-            .then(|| demand::read_demand_config(primary).stale());
+        let now = Instant::now();
+        let read = cfg.enabled.then_some((ledger, now));
         let mut per_workspace = Vec::with_capacity(roots.len());
         for root in roots {
-            let debt = stale.and_then(|s| debt_from(&ledger.repo_debt(root, s)));
+            let debt = read.and_then(|(ledger, now)| ledger.repo_debt_at(root, now));
             let state = self.repos.entry(root.clone()).or_default();
             if let Some(edge) = state.observe(debt, &cfg) {
                 log::info!("{}", edge.log_line(&Scope::Repo(root, &cfg)));
@@ -497,8 +585,8 @@ impl BuildBackoffs {
         }
         let repos_engaged = per_workspace.iter().filter(|&&h| h).count();
         let ceiling = cfg.host.filter(|_| cfg.enabled);
-        let host_debt = stale.filter(|_| ceiling.is_some());
-        let host_debt = host_debt.and_then(|s| debt_from(&ledger.host_debt(s)));
+        let host_debt =
+            ceiling.and_then(|_| read.and_then(|(ledger, now)| ledger.host_debt_at(now)));
         // An unset ceiling still names its last thresholds when it releases.
         self.last_host = ceiling.or(self.last_host);
         let band = self.last_host.unwrap_or(HostCeiling { high: 0, low: 0 });
