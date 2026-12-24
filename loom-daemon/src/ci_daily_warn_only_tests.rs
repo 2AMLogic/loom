@@ -6,9 +6,10 @@
 //! job-level `continue-on-error` does not see to that: the job still concludes
 //! `failure`. The contract is structural instead — the measurement step is
 //! tolerated at step level, and a following `always()` step turns its outcome
-//! into a warning — and every test here runs the exact scripts the workflow
-//! ships (read from its `run:` blocks, never a copy) the way Actions runs them
-//! (`bash -e`), with `cargo` and `rustc` stubbed.
+//! into a warning — and is checked twice: against the parsed workflow, and by
+//! running the exact scripts it ships (read from its `run:` blocks, never a
+//! copy) the way Actions runs them (`bash -e`), with `cargo` and `rustc`
+//! stubbed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
