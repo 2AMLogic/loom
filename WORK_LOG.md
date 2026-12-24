@@ -19,6 +19,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **Issue #17802** (closed): [ci-daily] Full Suite (clean, unpartitioned)
 - **PR #17758**: feat(session): private seats follow the configured image pin once marked (#17632)
 - **PR #17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain
 - **PR #17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746)
