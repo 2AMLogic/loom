@@ -163,7 +163,9 @@ pub(crate) struct Resolved {
 }
 
 /// Whether a typed TTL is a non-negative number (`^[0-9]+([.][0-9]+)?$`).
-fn ttl_is_well_formed(ttl: &str) -> bool {
+/// Shared with the native fence (`cli::lease_fence`), which takes the same
+/// `--ttl-minutes` as the publisher's script.
+pub(crate) fn ttl_is_well_formed(ttl: &str) -> bool {
     let mut parts = ttl.split('.');
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let integral = parts.next().is_some_and(digits);

@@ -582,6 +582,19 @@ pub struct CheckBranchArgs {
 /// [`EX_PROBE_FAILED`] — never an `Err` the caller's generic error exit could
 /// turn into a `1` that reads as a verified absence.
 pub fn handle(args: CheckBranchArgs) -> Result<()> {
+    let v = run(args);
+    if !v.stdout.is_empty() {
+        println!("{}", v.stdout);
+    }
+    eprintln!("{}", v.stderr);
+    std::process::exit(v.code);
+}
+
+/// [`handle`]'s probe and verdict without the process exit, for the one
+/// caller that runs this question in-process and maps the code itself: the
+/// pre-push fence (`cli::lease_fence`, #17630), which used to shell out to
+/// `forge check-branch --closed-pr-head` for exactly this answer.
+pub(crate) fn run(args: CheckBranchArgs) -> Verdict {
     let CheckBranchArgs {
         issue,
         branch,
@@ -589,21 +602,27 @@ pub fn handle(args: CheckBranchArgs) -> Result<()> {
     } = args;
     let branch = branch.unwrap_or_else(|| default_branch(issue));
     if let Err(e) = crate::refname::check_refname(&branch) {
-        eprintln!("loom-daemon forge check-branch: --branch {e}");
-        std::process::exit(EX_USAGE);
+        return Verdict {
+            code: EX_USAGE,
+            stdout: String::new(),
+            stderr: format!("loom-daemon forge check-branch: --branch {e}"),
+        };
     }
     let Ok(root) = std::env::current_dir() else {
-        eprintln!(
-            "loom-daemon forge check-branch: could not resolve the current directory; run it \
-             from inside the repository whose {branch} branch you are about to push. This is \
-             NOT a verified absence."
-        );
-        std::process::exit(EX_PROBE_FAILED);
+        return Verdict {
+            code: EX_PROBE_FAILED,
+            stdout: String::new(),
+            stderr: format!(
+                "loom-daemon forge check-branch: could not resolve the current directory; run it \
+                 from inside the repository whose {branch} branch you are about to push. This is \
+                 NOT a verified absence."
+            ),
+        };
     };
     let git_bin = PathBuf::from(std::env::var("LOOM_GIT_BIN").unwrap_or_else(|_| "git".into()));
 
     let probe = probe_remote_branch(&git_bin, &root, &branch);
-    let v = match &probe {
+    match &probe {
         BranchProbe::Exists { sha, .. } if closed_pr_head_check => {
             let prs = closed_pr_branch::forge_probe(&root, &branch);
             // The ancestry read is spent only on a proven merged head, and the
@@ -622,12 +641,7 @@ pub fn handle(args: CheckBranchArgs) -> Result<()> {
             existing_branch_verdict(issue, &branch, probe.clone(), head, linked)
         }
         _ => verdict_for(&branch, probe.clone()),
-    };
-    if !v.stdout.is_empty() {
-        println!("{}", v.stdout);
     }
-    eprintln!("{}", v.stderr);
-    std::process::exit(v.code);
 }
 
 #[cfg(test)]

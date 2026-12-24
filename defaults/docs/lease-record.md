@@ -557,7 +557,12 @@ its `host=` field still names this sweep's own host (an optional
 `--sweep-id ID` — which the Builder recipe passes as `$LOOM_SWEEP_ID` when
 set, #15043 — additionally requires the lease's `sweep=` to equal `ID`, so
 same-host peer dispatches on a shared worker are told apart; callers
-omitting the flag keep host-only matching). It is wired into the
+omitting the flag keep host-only matching). Since #17630 that shell is the
+compatibility path: when the binary `loom_select_lease_bin` selected serves
+`lease fence`, the script `exec`s it and `loom-daemon`'s Rust
+(`cli/lease_fence.rs`) runs this same recipe — the same trusted read every
+other lease verb makes, the same parsers, the same exit codes and
+diagnostics. It is wired into the
 Builder phase immediately before `git push` + opening the PR
 (`defaults/roles/builder-pr.md` § "Lease Fencing: Confirm You Still Own the
 Claim") — on either failure (expired AND owned by this sweep's own host,

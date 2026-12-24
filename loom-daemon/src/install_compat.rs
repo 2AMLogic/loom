@@ -568,6 +568,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "operator-decision resolve",
     "lease ensure",
     "lease publish",
+    "lease fence",
     "lease co-occupancy",
     "lease release",
     "lease read",
