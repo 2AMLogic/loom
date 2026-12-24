@@ -932,10 +932,11 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             // regardless of gate state, and a gate in flight holds its own root
             // regardless of drain state.
             let draining = drain.load(std::sync::atomic::Ordering::Relaxed);
-            // #9410/#10624: in-memory reads of the role runner's demand ledger,
-            // one per root — no forge call; fails open when unobserved.
-            let ledger = crate::role_runner::demand::global();
-            let build_backoff_held = build_backoff.step(&fallback_root, &roots, ledger);
+            // #9410/#10624/#17748: in-memory reads of the debt the step tick's
+            // listings recorded, one per root — no forge call; fails open when
+            // unobserved.
+            let build_backoff_held =
+                build_backoff.step(&fallback_root, &roots, build_backoff::ledger());
             // Per-root claude-wrapper pre-flight-advisory hold (#5030): consult
             // each root's own SweepRegistry breaker. A workspace that has
             // accumulated `threshold` consecutive pre-flight deaths (broken

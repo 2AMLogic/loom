@@ -544,7 +544,6 @@ fn gate_outcome(role: &'static str, probe: QueueProbe) -> (RoleTickOutcome, usiz
         role,
         "/loom:x",
         Duration::from_secs(300),
-        None,
     )
     .map_or(RoleTickOutcome::QueueEmpty, |run| run.outcome);
     (outcome, calls.load(Ordering::SeqCst))
@@ -1767,41 +1766,6 @@ fn forge_queue_probe_finds_eligible_work_after_a_frozen_page() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-#[serial(loom_config_env)]
-fn post_run_merge_probe_counts_unheld_prs_on_later_pages() {
-    use serde_json::json;
-
-    let tmp = workspace(ENABLED);
-    let root = tmp.path();
-    let _env = install_queue_forge(root);
-    let held: Vec<_> = (1..=100)
-        .map(|number| {
-            json!({
-                "number": number, "state": "open", "pull_request": {},
-                "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}]
-            })
-        })
-        .collect();
-    std::fs::write(root.join("loom:pr.json"), json!(held).to_string()).unwrap();
-    std::fs::write(
-        root.join("loom:pr.page2.json"),
-        r#"[{"number":101,"state":"open","pull_request":{},"labels":[{"name":"loom:pr"}]}]"#,
-    )
-    .unwrap();
-    let ledger = demand::DemandLedger::default();
-    demand::record_merge_debt(&demand::forge_merge_probe(), &ledger, root);
-    assert_eq!(
-        ledger
-            .repo_debt(root, Duration::from_secs(60))
-            .merge
-            .unwrap()
-            .total,
-        1
-    );
-}
-
 // -- #17552: an interval tick owes its usage before its root closes ------------
 
 /// The interval caller's cases, on the fixtures the idle caller's use
@@ -1827,7 +1791,6 @@ mod usage_owed {
                     "doctor",
                     "/loom:doctor",
                     Duration::from_secs(300),
-                    None,
                 )
             },
         );

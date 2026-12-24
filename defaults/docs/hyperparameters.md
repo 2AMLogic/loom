@@ -282,14 +282,12 @@ semantics, is in [`daemon-reference.md`](daemon-reference.md) (search for
 | `roleMaxConcurrent` | `max(1, maxConcurrent / 2)` per role | Per-role budget under the ceiling (#9391) |
 | `eventTriggers.enabled` | `false` | Event-driven auditor/guide launches instead of every interval (#10816). Curator is not gated: it runs as a step (#11911) |
 | `eventTriggers.maxQuietSecs` | 86400 | A gated role that has not launched in this long launches anyway |
-| `demandWidth.enabled` | `true` | Demand-weighted role admission (#9392); `false` restores Phase 1 admission |
-| `demandWidth.perRun` | 3 | Queued PRs per role run in the PR-role width |
-| `demandWidth.max` | 4 | Upper clamp on judge, doctor and champion width (still capped by the role budget) |
-| `demandWidth.reserve` / `nonPrFloor` | `true` / 1 | Champion-first ceiling reservation, and the slots it always leaves for non-PR roles |
-| `demandWidth.laneK` / `perRepoCap` / `doctorMaxPerRepo` | 10 / 3 / `perRepoCap` | Per-repository judge and doctor lanes (#10630, #10632) |
-| `demandWidth.staleSecs` | 1800 | Demand-ledger entries older than this are stale (unobserved axis) |
 
-`eventTriggers` and `demandWidth` change how many role records are written; see
+`demandWidth` (demand-weighted width, the Champion-first reservation and the
+per-repository judge / doctor lanes) is retired (#17748): a config that still
+sets it is warned about once per key and otherwise ignored.
+
+`eventTriggers` changes how many role records are written; see
 [`telemetry-kind-pick-decision.md`](telemetry-kind-pick-decision.md).
 
 ## Precedence
