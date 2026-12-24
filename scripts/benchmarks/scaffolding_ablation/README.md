@@ -29,8 +29,8 @@ the operator before a full run.
 ## Choosing what runs
 
 `--suites`, `--items`, `--roles`, `--runtimes`, `--models` and `--arms` narrow either set.
-`--repeats`, `--workers` (parallel trial limit, default 6) and `--timeout` size the run.
-A filter value that matches no cell is an error, not an empty plan.
+`--repeats`, `--workers` (parallel trial limit, default 6), `--timeout` and `--budget-secs`
+size the run. A filter value that matches no cell is an error, not an empty plan.
 
 ```sh
 bench.py plan --set full --roles judge --runtimes codex --arms stock,auto --repeats 1
@@ -53,7 +53,8 @@ explicitly: its default is a sibling of the checkout root, which `.loom/worktree
   One failing grader does not stop the batch.
 - `attempts`: the Codex profiles that exited before a first turn (a spent or rate-limited
   subscription). The trial is run again on the next profile, up to five times, and is a
-  void only if they all refuse.
+  void only if they all refuse. A multi-stage (`pipeline`) trial is refused when any one of
+  its stages is; the attempt keeps what the stages before it spent.
 
 Codex `exec --json` does not report the served model snapshot, so a Codex trial carries the
 requested model and the CLI version only.
@@ -80,8 +81,26 @@ the knobs above. `run` drops a dispatching session's `LOOM_ROLE`, `LOOM_STEP_*` 
 workspace handles, but nothing else from its environment.
 
 The full set takes longer than one agent step (~3.2 h at 6 parallel from the December wall
-times) and `run` has no resume, so it needs a host that outlives the step. Run the small
-set first and continue only if its trials complete.
+times). Run the small set first and continue only if its trials complete.
+
+A batch that cannot finish in one run spans several:
+
+```sh
+bench.py run --set full --out results/full-<date>.json --budget-secs 5400
+bench.py run --resume results/full-<date>.json --budget-secs 5400
+bench.py run --resume results/full-<date>.json
+```
+
+`--budget-secs` starts no trial that could not finish within that many seconds, so a run
+stops before its host's deadline with every started trial recorded. An incomplete batch
+exits `130` with `complete: false` and prints its resume command. `--resume` reuses the
+plan in the file and keeps every measured trial. A void is not a measurement, so it runs
+once more per resume and its earlier records stay on the new record under `prior_voids`.
+Each resume is logged in the file under `resumed`, and `compare` shows how many a batch had.
+
+`--resume` refuses when a prompt file changed since the batch started, because one batch
+must hold one prompt state; `--allow-prompt-drift` continues and records the change. One
+run writes a result file at a time.
 
 ## Tests (no model calls)
 

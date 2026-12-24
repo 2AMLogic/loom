@@ -488,6 +488,9 @@ def handle_gh(st: dict, argv: list[str]) -> int:
         save_state(st)
         return _emit_json({"nameWithOwner": "2AMLogic/mock", "defaultBranchRef": {"name": "main"}}, argv[1:])
     if top == "api":
+        if argv[1:2] == ["graphql"] and any("rateLimit" in a for a in argv[2:]):
+            save_state(st)
+            return _emit_json({"data": {"rateLimit": {"limit": 5000, "remaining": 4900, "cost": 1, "resetAt": "2026-12-08T02:00:00Z"}}}, argv[1:])
         if any("rate_limit" in a for a in argv[1:]):
             save_state(st)
             return _emit_json({"resources": {"core": {"remaining": 4900}, "graphql": {"remaining": 4900}}}, argv[1:])
