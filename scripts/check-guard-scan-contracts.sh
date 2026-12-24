@@ -180,17 +180,17 @@ extract_decision_lines() { # <file>
 # Mechanically derive a decision line's emitted tier from the line itself.
 decision_tier() { # <line-text> -> ask|deny|catastrophic|BOTH|NEITHER
     local rest="$1" t="NEITHER"
-    if printf '%s' "$rest" | grep -qE '(^|[;&|`(]|[[:space:]])deny[[:space:]]+"'; then
+    if grep -qE '(^|[;&|`(]|[[:space:]])deny[[:space:]]+"' <<< "$rest"; then
         # The ungated ALWAYS_BLOCK denial floor tags itself with a
         # "catastrophic:<pattern>" reason code — the one tier the guard's own
         # prose keeps strictly stricter than every other.
-        if printf '%s' "$rest" | grep -q '"catastrophic:'; then
+        if grep -q '"catastrophic:' <<< "$rest"; then
             t="catastrophic"
         else
             t="deny"
         fi
     fi
-    if printf '%s' "$rest" | grep -qE '(^|[;&|`(]|[[:space:]])ask[[:space:]]+"'; then
+    if grep -qE '(^|[;&|`(]|[[:space:]])ask[[:space:]]+"' <<< "$rest"; then
         if [[ "$t" != "NEITHER" ]]; then t="BOTH"; else t="ask"; fi
     fi
     printf '%s' "$t"
@@ -283,7 +283,7 @@ ${var} ${tier} ${parent}"
     # self-assignment of an already-declared variable is fine.
     while IFS= read -r var; do
         [[ -z "$var" ]] && continue
-        if ! printf '%s\n' "$contracts" | grep -qE "^${var} "; then
+        if ! grep -qE "^${var} " <<< "$contracts"; then
             echo "ERROR: $file: derived variable '$var' is assigned but never classified — add '# scan-contract: ${var}=<ask-only|deny-safe|catastrophic-safe> from=<PARENT>'" >&2
             fail=1
         fi
@@ -295,7 +295,7 @@ ${var} ${tier} ${parent}"
         [[ -z "$hit" ]] && continue
         lineno="${hit%%:*}"
         rest="${hit#*:}"
-        if ! printf '%s' "$rest" | grep -q 'scan-reads:'; then
+        if ! grep -q 'scan-reads:' <<< "$rest"; then
             echo "ERROR: $file:$lineno: deny()/ask() call has no '# scan-reads:' annotation — add '# scan-reads: <VAR>[,<VAR>...]', or '# scan-reads: none' if it matches only the raw, unmasked \$COMMAND" >&2
             fail=1
         fi
@@ -387,7 +387,7 @@ _st_expect_fail() { # <label> <file> <expected-substring>
         echo "SELF-TEST FAIL: $1 — fixture was NOT rejected (discriminating power regressed):" >&2
         printf '%s\n' "$out" >&2
         _st_fail=1
-    elif ! printf '%s\n' "$out" | grep -q "$3"; then
+    elif ! grep -q "$3" <<< "$out"; then
         echo "SELF-TEST FAIL: $1 — rejected for the wrong reason (expected to see: $3):" >&2
         printf '%s\n' "$out" >&2
         _st_fail=1
@@ -402,7 +402,7 @@ _st_expect_pass_with() { # <label> <file> <expected-substring>
         echo "SELF-TEST FAIL: $1 — fixture was rejected:" >&2
         printf '%s\n' "$out" >&2
         _st_fail=1
-    elif ! printf '%s\n' "$out" | grep -q "$3"; then
+    elif ! grep -q "$3" <<< "$out"; then
         echo "SELF-TEST FAIL: $1 — passed, but silently (expected to see: $3)" >&2
         printf '%s\n' "$out" >&2
         _st_fail=1

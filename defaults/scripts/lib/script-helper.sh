@@ -207,10 +207,15 @@ loom_exec_script_helper() {
 # renamed copy or a symlink would otherwise put an arbitrary string, or a path,
 # into the record.
 loom_record_script_invocation() {
-    local name="${1:-}" bin=""
+    local name="${1:-}" bin="" locator
     [[ -n "$name" ]] || return 0
+    # Readable first, then sourced: a caller under `set -e` on bash 3.2 exits on
+    # a `source` of a missing file even with `|| return 0` after it, so a
+    # partial install without the locator must never reach the `source`.
+    locator="$(dirname "${BASH_SOURCE[0]}")/locate-daemon-bin.sh"
+    [[ -r "$locator" ]] || return 0
     # shellcheck source=/dev/null
-    source "$(dirname "${BASH_SOURCE[0]}")/locate-daemon-bin.sh" 2>/dev/null || return 0
+    source "$locator" 2>/dev/null || return 0
     bin="$({ loom_daemon_self_bin_override || loom_locate_installed_daemon_bin; } 2>/dev/null)" || bin=""
     [[ -n "$bin" ]] || return 0
     "$bin" script-invocation record --script "$name" >/dev/null 2>&1 </dev/null || true

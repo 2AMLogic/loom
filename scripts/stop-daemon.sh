@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stop the daemon
 
-set -e
+set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 
