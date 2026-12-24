@@ -48,6 +48,7 @@ RUNNERS = {
 DEFAULT_REFERENCE = HERE / "results" / "december-2026-08.json"
 DEFAULT_REPEATS = 3
 DEFAULT_WORKERS = 6
+CODEX_PROFILE_RETRIES = 5
 
 _RUNNER_CACHE: dict[str, Any] = {}
 
@@ -85,15 +86,31 @@ def runner_for(suite: str) -> Any:
     return _RUNNER_CACHE[suite]
 
 
+def refused_codex_profile(trial: Trial, raw: Any) -> dict[str, Any] | None:
+    """The Codex profile that exited before its first turn (a spent or rate-limited
+    subscription), else None. The next runner call takes the next profile."""
+    if trial.cell.runtime != "codex" or not isinstance(raw, dict):
+        return None
+    tel = raw.get("telemetry") if isinstance(raw.get("telemetry"), dict) else {}
+    if tel.get("status") == "runner_error" and tel.get("account"):
+        return {k: tel.get(k) for k in ("account", "exit_code", "wall_s", "stderr_tail")}
+    return None
+
+
 def run_trial(trial: Trial) -> dict[str, Any]:
     started = now_utc()
-    try:
-        raw = runner_for(trial.cell.suite)(trial.cell.spec(), trial.cell.timeout_s)
-    except KeyboardInterrupt:
-        raise
-    except Exception as exc:
-        return normalize_trial(trial, {}, started, void_reason="harness_exception", error=f"{type(exc).__name__}: {exc}"[-600:])
-    return normalize_trial(trial, raw, started)
+    attempts: list[dict[str, Any]] = []
+    while True:
+        try:
+            raw = runner_for(trial.cell.suite)(trial.cell.spec(), trial.cell.timeout_s)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            return normalize_trial(trial, {}, started, void_reason="harness_exception", error=f"{type(exc).__name__}: {exc}"[-600:], attempts=attempts)
+        refused = refused_codex_profile(trial, raw) if len(attempts) < CODEX_PROFILE_RETRIES else None
+        if refused is None:
+            return normalize_trial(trial, raw, started, attempts=attempts)
+        attempts.append(refused)
 
 
 def run_batch(batch: dict[str, Any], trials: list[Trial], workers: int, out_path: pathlib.Path, log=print) -> dict[str, Any]:
@@ -115,6 +132,7 @@ def run_batch(batch: dict[str, Any], trials: list[Trial], workers: int, out_path
             batch["trials"].append(rec)
             write_batch(out_path, batch)
             detail = f" ({rec['void_reason']})" if rec["void"] else f" passed={rec['passed']} score={rec['score']}"
+            detail += f" retries={len(rec['attempts'])}" if rec["attempts"] else ""
             log(f"[{done}/{len(trials)}] {rec['trial_id']} -> {rec['status']}{detail} ctx_in={rec['tokens_in']:,} wall={rec['wall_s']}s")
     batch["trials"].sort(key=lambda t: t["trial_id"])
     return batch
