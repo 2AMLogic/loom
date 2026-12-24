@@ -173,20 +173,20 @@ def run_batch(
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         stop = False
         while True:
-            while not stop and len(running) < workers:
-                trial = next(queue, None)
-                if trial is None:
-                    stop = True
-                    break
-                if budget_secs is not None and clock() - started + trial.cell.timeout_s > budget_secs:
-                    batch["stopped"] = "budget"
-                    log(f"budget of {budget_secs}s spent: not starting {trial.trial_id} (timeout {trial.cell.timeout_s}s would overrun)")
-                    stop = True
-                    break
-                running[pool.submit(run_trial, trial)] = trial
-            if not running:
-                break
             try:
+                while not stop and len(running) < workers:
+                    trial = next(queue, None)
+                    if trial is None:
+                        stop = True
+                        break
+                    if budget_secs is not None and clock() - started + trial.cell.timeout_s > budget_secs:
+                        batch["stopped"] = "budget"
+                        log(f"budget of {budget_secs}s spent: not starting {trial.trial_id} (timeout {trial.cell.timeout_s}s would overrun)")
+                        stop = True
+                        break
+                    running[pool.submit(run_trial, trial)] = trial
+                if not running:
+                    break
                 done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
                 for fut in done:
                     trial = running.pop(fut)
@@ -353,6 +353,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             batch, trials, prior, drifted = _resume(args, out_path)
             if not trials:
                 print(f"{out_path} has a record for every planned trial ({len(batch['trials'])} of {batch['planned_trials']}); nothing to run.")
+                if not batch.get("complete"):
+                    batch.update(complete=True, finished_utc=now_utc())
+                    batch.pop("interrupted", None)
+                    batch.pop("stopped", None)
+                    write_batch(out_path, batch)
                 return 0
             rerun = sum(1 for t in trials if t.trial_id in prior)
             print(f"Resuming {out_path}: {len(batch['trials'])} recorded trials kept, {len(trials)} to run ({rerun} of them earlier voids) with workers={args.workers}", flush=True)

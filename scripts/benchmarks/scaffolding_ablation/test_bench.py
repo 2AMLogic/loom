@@ -474,6 +474,26 @@ class ResumeAndBudgetTests(unittest.TestCase):
             final = load_batch(path)
             self.assertEqual((final["complete"], len(final["trials"]), "interrupted" in final), (True, 6, False))
 
+    def test_resume_completes_a_batch_cut_off_after_its_last_record(self):
+        calls: list[str] = []
+
+        def fake(spec, timeout_s):
+            calls.append(spec["scenario"])
+            return raw_record("ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            self.assertEqual(self._run(self._selection(path, repeats=1), fake)[0], 0)
+            cut = load_batch(path)
+            cut.pop("finished_utc")
+            cut.update(complete=False, interrupted=True)
+            write_batch(path, cut)
+            code, out, _ = self._run(["run", "--resume", str(path)], fake)
+            self.assertEqual((code, len(calls)), (0, 3))
+            self.assertIn("nothing to run", out)
+            done = load_batch(path)
+            self.assertEqual((done["complete"], "interrupted" in done, "finished_utc" in done), (True, False, True))
+
     def test_one_run_writes_a_result_file_at_a_time(self):
         def fake(spec, timeout_s):
             return raw_record("ok")
