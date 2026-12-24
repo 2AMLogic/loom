@@ -792,6 +792,8 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
             runtime: None,
+            lease_deferred: false,
+            write_deferred: false,
         },
         me,
         gh: Gh {

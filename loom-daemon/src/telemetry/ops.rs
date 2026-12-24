@@ -107,6 +107,9 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     "volume",
     "profile",
     "credential",
+    // #17632: `loom.codex_session.image`'s `follows` (`pin|none`): whether
+    // the seat is recorded as following the configured session image.
+    "follows",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,
@@ -449,6 +452,12 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.guard.bash_rule",
     "loom.guard.agree",
     "loom.guard.eval_us",
+    // #17568: whether the evaluation is a member of the fixed-probability
+    // sample and the probability in force (a decimal in [0, 1]), and, on
+    // the record of an evaluation the deadline ended, that it is one.
+    "loom.guard.sampled",
+    "loom.guard.sample_p",
+    "loom.guard.deadline",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",

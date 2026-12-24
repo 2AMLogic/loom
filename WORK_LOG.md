@@ -19,6 +19,28 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17758**: feat(session): private seats follow the configured image pin once marked (#17632)
+- **PR #17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain
+- **PR #17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746)
+- **PR #17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold
+- **Issue #17632** (closed): Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image
+- **Issue #17549** (closed): Remove the dead loom:issue finder tick, demandWidth and the per-repo lanes
+- **Issue #12094** (closed): Retire the telemetry replay subsystem and the kinds left without a producer by #11301
+- **Issue #17746** (closed): Requeue legacy issue sweeps from pre-change pause manifests for one release
+- **Issue #17576** (closed): Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
+- **PR #17607**: feat(guard): sample completed shadow evaluations and record deadline exits
+- **PR #17767**: build-tree: accept what the pinned cargo writes into a target root (#17655)
+- **PR #17727**: recover: report a broken worktree entry instead of aborting with exit 128
+- **PR #17705**: fix(guard): close the guards.genericGuard edge cases from the #17674 review
+- **PR #17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator
+- **PR #17658**: fix: keep merged seat worktrees that hold a nested Git repository
+- **PR #17701**: fix(private-workspace): clear inherited GIT_* before workspace Git calls
+- **Issue #17568** (closed): Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
+- **Issue #17655** (closed): prove_build_tree rejects trees from current cargo because of .cargo-build-lock
+- **Issue #17224** (closed): session recover aborts with 'workspace Git branch failed (exit status: 128)' on a broken worktree entry
+- **Issue #17680** (closed): guards.genericGuard: remaining edge cases from the second review of #17674
+- **Issue #17651** (closed): seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **Issue #17694** (closed): Seat Git calls inherit GIT_* settings that can point them at another repository
 - **PR #17790**: fix(step-dispatch): run the retired loom:issue tick's behaviors on the step tick
 - **PR #17788**: One shared host budget for step dispatch and the role runner
 - **PR #17787**: bench(scaffolding-ablation): full set recorded with its December report; 97 Codex trials void at the weekly limit

@@ -414,6 +414,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         let job = lease::Job {
             owner: "sweep-7".into(),
@@ -486,6 +487,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         let job = lease::Job {
             owner: "step-builder-20-1".into(),
@@ -743,6 +745,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         let id = identify("https://example.invalid/o/second").unwrap();
         config.repositories.push(Registered {
@@ -788,6 +791,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         }
     }
 
@@ -934,6 +938,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         let job = lease::Job {
             owner: "o".into(),

@@ -35,7 +35,6 @@ leaves the issue uncurated. The rubric is in `.loom/docs/story-points.md`.
 - [Fact-based de-escalation of a Champion `proposal-escalated` hold (#7650, retired by #11861)](#fact-based-de-escalation-of-a-champion-proposal-escalated-hold-7650-retired-by-11861)
 - [PR verdict-label mutual exclusion: three independent layers (#8112)](#pr-verdict-label-mutual-exclusion-three-independent-layers-8112)
 - [CI-gate recovery (#10178)](#ci-gate-recovery-10178)
-- [Follow-up work](#follow-up-work)
 - [Label registry: the source of truth (#10013)](#label-registry-the-source-of-truth-10013)
 - [No-op hold (#10156)](#no-op-hold-10156)
 - [Partial-increment remainder hold (#9264)](#partial-increment-remainder-hold-9264)
@@ -82,10 +81,7 @@ moves open items (closed items keep their labels):
 | `loom:operator-blocked` | `loom:operator`; the named blocker stays in the body as a `Blocked by #N` line |
 | `loom:needs-capability` | `loom:blocked` + a capability marker |
 
-Three queue labels sit next to the holds and are not holds:
-`loom:blocked-unnamed` (the Curator's queue of `loom:blocked` issues naming no
-blocker, [`unnamed-block-review.md`](unnamed-block-review.md); no longer
-applied since #11301, drained where it remains),
+Two queue labels sit next to the holds and are not holds:
 `loom:decision-malformed` (the Curator's repair queue for a bad decision
 block, below) and `loom:sequenced` (PR merge ordering, #11708).
 
@@ -1085,12 +1081,6 @@ doctor-handback` read the re-anchored same-head marker as a *fresh* rejection an
 withdrew its own `loom:review-requested`, and the PR sat on
 `loom:changes-requested` alone with green CI and no Judge ever queued (PR #13593).
 A verdict carrying a real review still re-anchors.
-
-## Follow-up work
-
-- Derive `loom:blocked-unnamed` from "blocked without a park record" instead
-  of labelling it; that needs a new demand trigger for the Curator queue, so
-  #11795 kept the label.
 
 ## Label registry: the source of truth (#10013)
 

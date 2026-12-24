@@ -75,6 +75,11 @@ const READ_ON_WRITER: &[(&str, &str)] = &[
     // which a reader App would answer for itself. It stayed on the writer when
     // the raw `run_gh` helper was migrated (#13744); it is the family's one
     // identity-dependent read, built on the facade's audited pin.
+    // #8191: `merge-pr review-signal-guards`' `gh api user` names the
+    // operator in the `--release-hold` audit comment. It must be the login of
+    // the credential that will release the hold and merge — the writer —
+    // never a reader App answering for itself.
+    ("cli/merge_pr_review_signal_guards.rs", ASKER),
     ("cli/merge_pr_workflow_scope.rs", ASKER),
     ("credential_preflight/pool.rs", ASKER),
     ("fleet_store/gh.rs", NOPOOL),

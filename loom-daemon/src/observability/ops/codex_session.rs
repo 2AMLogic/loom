@@ -82,16 +82,18 @@
 //! a closed set: no token, path, account payload or free-form text is kept.
 //!
 //! **The image (#17720).** Each pass also exports, per seat with a container,
-//! `loom.codex_session.image{account,container,state,kind,version,expected}`:
-//! the session image the seat runs (`version`: its tag or digest, never its
-//! repository), the image expected of it (`expected`) and whether they match
-//! (`state`: `current`, `mismatch`, `unknown`). Expected follows the
-//! reconciler's own rule (`session_image::expected_image`): the override
-//! recorded for the seat, else the daemon's release image for a stock image,
-//! else the image it runs. A seat whose expected image cannot be determined
-//! (a private seat whose registration cannot be read, so an override cannot
-//! be ruled out) reads `unknown`, never `current`. Like the state gauge, an
-//! unqueryable docker emits nothing.
+//! `loom.codex_session.image{account,container,state,kind,version,expected,
+//! follows}`: the session image the seat runs (`version`: its tag or digest,
+//! never its repository), the image expected of it (`expected`), whether they
+//! match (`state`: `current`, `mismatch`, `unknown`) and whether the seat is
+//! recorded as following the configured `accounts.session.image` (`follows`:
+//! `pin` or `none`, #17632). Expected follows the reconciler's own rule: the
+//! configured pin for a seat that follows it, else the override recorded for
+//! the seat (`session_image::expected_image`), else the daemon's release
+//! image for a stock image, else the image it runs. A seat whose expected
+//! image cannot be determined (a private seat whose registration cannot be
+//! read, so an override cannot be ruled out) reads `unknown`, never
+//! `current`. Like the state gauge, an unqueryable docker emits nothing.
 
 use crate::script_helpers::now_epoch_secs;
 use chrono::{DateTime, Utc};
@@ -334,6 +336,9 @@ pub struct SeatImage {
     pub expected: Option<String>,
     /// Whether the running image is the expected one; `None` with `expected`.
     pub matches: Option<bool>,
+    /// Whether the seat is recorded as following the configured
+    /// `accounts.session.image` (#17632).
+    pub follows_pin: bool,
 }
 
 impl SeatImage {
@@ -348,30 +353,39 @@ impl SeatImage {
     }
 }
 
-/// The private seat's recorded override: the first readable registration
-/// across its profiles ([`private_workspace::registrations`], a tolerant
-/// read), `Unknown` when none can be read. A host-mounted seat's is the
-/// configured `accounts.session.image`.
+/// The private seat's registration: the first readable one across its
+/// profiles ([`private_workspace::registrations`], a tolerant read). `None`
+/// for a host-mounted seat, which has none, and when none can be read.
+fn registration(seat: &Seat, inspect: &serde_json::Value) -> Option<private_workspace::Config> {
+    is_private_clone(inspect)
+        .then(|| {
+            seat.profiles
+                .iter()
+                .filter_map(|profile| private_workspace::registrations(profile))
+                .next()
+        })
+        .flatten()
+}
+
+/// The private seat's recorded override, read from its [`registration`]:
+/// `Unknown` when none can be read. A host-mounted seat's is the configured
+/// `accounts.session.image`.
 fn recorded(
-    seat: &Seat,
     inspect: &serde_json::Value,
     config: Option<&SessionImageConfig>,
+    registration: Option<&private_workspace::Config>,
 ) -> Recorded {
     if !is_private_clone(inspect) {
         return config
             .and_then(|config| config.image.clone())
             .map_or(Recorded::None, Recorded::Image);
     }
-    seat.profiles
-        .iter()
-        .filter_map(|profile| private_workspace::registrations(profile))
-        .next()
-        .map_or(Recorded::Unknown, |registration| {
-            registration
-                .session_image
-                .clone()
-                .map_or(Recorded::None, Recorded::Image)
-        })
+    registration.map_or(Recorded::Unknown, |registration| {
+        registration
+            .session_image
+            .clone()
+            .map_or(Recorded::None, Recorded::Image)
+    })
 }
 
 /// Each seat's image from one available snapshot. A seat without a container
@@ -392,11 +406,21 @@ pub fn seat_images(
         .filter_map(|seat| {
             let inspect = &map.get(&seat.container)?.inspect;
             let running = inspect["Config"]["Image"].as_str()?;
-            let recorded = recorded(seat, inspect, config);
-            let expected = match &recorded {
-                Recorded::Unknown => None,
-                Recorded::None => session_image::expected_image(None, Some(running), &release),
-                Recorded::Image(image) => {
+            let registration = registration(seat, inspect);
+            let recorded = recorded(inspect, config, registration.as_ref());
+            // A seat recorded as following the configured pin is expected on
+            // that pin, whatever it runs (#17632): the reconciler's own rule.
+            let pin = registration
+                .as_ref()
+                .filter(|registration| registration.follows_pin())
+                .and_then(|_| config.and_then(|config| config.image.clone()));
+            let expected = match (&recorded, pin) {
+                (_, Some(pin)) => Some(pin),
+                (Recorded::Unknown, None) => None,
+                (Recorded::None, None) => {
+                    session_image::expected_image(None, Some(running), &release)
+                }
+                (Recorded::Image(image), None) => {
                     session_image::expected_image(Some(image), Some(running), &release)
                 }
             };
@@ -418,6 +442,9 @@ pub fn seat_images(
                     .as_deref()
                     .map(session_image::image_version)
                     .map(str::to_owned),
+                follows_pin: registration
+                    .as_ref()
+                    .is_some_and(private_workspace::Config::follows_pin),
             })
         })
         .collect()
@@ -442,6 +469,7 @@ pub fn image_points(images: &[SeatImage]) -> Vec<MetricPoint> {
                         .clone()
                         .unwrap_or_else(|| "unknown".to_owned()),
                 )
+                .label("follows", if image.follows_pin { "pin" } else { "none" })
         })
         .collect()
 }
@@ -2167,7 +2195,8 @@ mod tests {
         assert_eq!(latest.labels["kind"], "latest");
         assert_eq!(latest.labels["expected"], DAEMON_RELEASE_TAG);
         assert_eq!(latest.labels["state"], "mismatch");
-        assert_eq!(latest.labels.len(), 6);
+        assert_eq!(latest.labels["follows"], "none");
+        assert_eq!(latest.labels.len(), 7);
         assert!(latest
             .labels
             .keys()
@@ -2300,6 +2329,93 @@ mod tests {
         let point = image_point(&images, "bob");
         assert_eq!(point.labels["kind"], "override");
         assert_eq!(point.labels["state"], "current");
+    }
+
+    /// #17632: a seat recorded as following the configured pin is expected on
+    /// it, whatever it runs, and says so; two digests of one repository are
+    /// two images. A record without provenance, or one chosen with `--image`,
+    /// keeps its recorded image and does not follow.
+    #[test]
+    fn a_seat_that_follows_the_pin_is_expected_on_it_whatever_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = format!("ghcr.io/example/derived@{DIGEST}");
+        let second_digest = format!("sha256:{}", "b".repeat(64));
+        let second = format!("ghcr.io/example/derived@{second_digest}");
+        let profile = dir.path().join("alice");
+        std::fs::create_dir_all(&profile).unwrap();
+        let registration = profile.parent().unwrap().join(".private-sessions/alice");
+        std::fs::create_dir_all(&registration).unwrap();
+        let record = |choice: Option<&str>, image: Option<&str>| {
+            let mut json = serde_json::json!({
+                "schema_version": 1,
+                "account": "alice",
+                "container": "loom-codex-session-alice",
+                "engine": "engine-a",
+                "repository": "https://forge.example/a/b",
+                "base": "main",
+                "volume": "loom-codex-workspace-alice",
+                "profile": profile,
+            });
+            if let Some(choice) = choice {
+                json["image_choice"] = serde_json::json!(choice);
+            }
+            if let Some(image) = image {
+                json["session_image"] = serde_json::json!(image);
+            }
+            std::fs::write(registration.join("workspace.json"), serde_json::to_vec(&json).unwrap())
+                .unwrap();
+        };
+        let mut private = seat("alice");
+        private.profiles = vec![profile.clone()];
+        let config = SessionImageConfig {
+            image: Some(second.clone()),
+            ..SessionImageConfig::default()
+        };
+        let point = |running: &str, config: Option<&SessionImageConfig>| {
+            let snapshot = snapshot_of(&[(&private, running, true)]);
+            let images = seat_images(std::slice::from_ref(&private), &snapshot, config);
+            image_point(&images, "alice")
+        };
+
+        // Following the pin, still on the previous digest: a mismatch, never `current`.
+        record(Some("pin"), Some(&first));
+        let stale = point(&first, Some(&config));
+        assert_eq!(stale.labels["follows"], "pin");
+        assert_eq!(stale.labels["expected"], second_digest);
+        assert_eq!(stale.labels["kind"], "override");
+        assert_eq!(stale.labels["state"], "mismatch");
+        // On the pin, as the roll leaves the record (#17632).
+        record(Some("pin"), Some(&second));
+        let current = point(&second, Some(&config));
+        assert_eq!(current.labels["follows"], "pin");
+        assert_eq!(current.labels["expected"], second_digest);
+        assert_eq!(current.labels["kind"], "override");
+        assert_eq!(current.labels["state"], "current");
+        // Following, on a stock image: still expected on the pin.
+        record(Some("pin"), None);
+        let stock = point("ghcr.io/2amlogic/loom-worker-session:latest", Some(&config));
+        assert_eq!(stock.labels["follows"], "pin");
+        assert_eq!(stock.labels["kind"], "latest");
+        assert_eq!(stock.labels["expected"], second_digest);
+        assert_eq!(stock.labels["state"], "mismatch");
+        // Following, while no pin is configured: its recorded image, as today.
+        record(Some("pin"), Some(&first));
+        let unpinned = point(&first, None);
+        assert_eq!(unpinned.labels["follows"], "pin");
+        assert_eq!(unpinned.labels["expected"], DIGEST);
+        assert_eq!(unpinned.labels["state"], "current");
+        // A record without provenance keeps its recorded image and does not follow.
+        record(None, Some(&first));
+        let legacy = point(&first, Some(&config));
+        assert_eq!(legacy.labels["follows"], "none");
+        assert_eq!(legacy.labels["expected"], DIGEST);
+        assert_eq!(legacy.labels["state"], "current");
+        // Chosen with `--image`, even on the pin's own digest: never following.
+        record(Some("explicit"), Some(&first));
+        let explicit = point(&first, Some(&config));
+        assert_eq!(explicit.labels["follows"], "none");
+        assert_eq!(explicit.labels["expected"], DIGEST);
+        assert_eq!(explicit.labels["state"], "current");
     }
 
     #[test]
