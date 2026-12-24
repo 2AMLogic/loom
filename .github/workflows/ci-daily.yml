@@ -62,8 +62,8 @@ jobs:
   full-suite:
     name: Full Suite (clean, unpartitioned)
     runs-on: ubuntu-latest
-    # Generous on purpose: no cache, full debuginfo, every test in one process
-    # per test, plus sixteen Docker-backed --ignored suites.
+    # Generous on purpose: no cache, one cold build of every test binary, every
+    # test in one process per test, plus sixteen Docker-backed --ignored suites.
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +78,8 @@ jobs:
       #
       # ci.yml also sets CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only at the
       # workflow level to shrink target/ and speed relinking. Not set here:
-      # this run uses the profile defaults a developer gets locally.
+      # this run uses the profile defaults a developer gets locally, which
+      # Cargo.toml has set to `line-tables-only` since #11094.
       - name: Assert the build really is from scratch
         run: |
           set -euo pipefail
@@ -93,21 +94,57 @@ jobs:
       # Every step runs even when an earlier one failed, so one red suite never
       # hides another -- the same `!cancelled()` discipline ci.yml's grouped
       # jobs use (ci-principles.md rule 8).
-      - name: nextest, whole workspace, UNPARTITIONED
+      - name: nextest, whole workspace, UNPARTITIONED, --all-features
         if: ${{ !cancelled() }}
         # The one place the full cross-test interaction surface exists. Under
         # ci.yml's `--partition count:k/N` two tests that collide can never
         # land in the same process tree, so the collision is unobservable.
-        # Since #10700 the OTLP exporter is compiled unconditionally, so this
-        # run already covers what a separate `--features otlp` run did.
-        run: cargo nextest run --workspace --profile ci
-      - name: nextest, whole workspace, --all-features
+        #
+        # ONE build, with every feature on (#17816). `otlp` is the workspace's
+        # only feature and enables no dependency, but it is not a no-op: it
+        # gates `mod role_tick` and
+        # `the_daemon_backfill_drains_and_retires_an_egress_journal`. No
+        # non-test code is gated on it, so the feature-off test set is a
+        # subset of this one. This step replaces the former pair (feature-off,
+        # then `--all-features`), which built every loom-daemon test binary
+        # twice into one `target/`. On 2026-12-24 the runner was shut down
+        # about 9.5 minutes into that second build, twice (#17802, #17816),
+        # and the log recorded neither disk nor memory, so the cause is not
+        # established. The headroom lines are what the next such shutdown
+        # leaves behind: one before the build, one every 30 seconds during
+        # the step, and one after it.
+        run: |
+          set -euo pipefail
+          headroom() {
+            local disk mem
+            disk="$(df -P -h "$PWD" | awk 'NR==2 { print $4 " free of " $2 " on " $6 " (" $5 " used)" }' || true)"
+            mem="$(awk '/^MemAvailable:/ { printf "%.1f GB", $2 / 1048576 }' /proc/meminfo || true)"
+            echo "headroom ($1): disk ${disk:-unavailable}, memory available ${mem:-unavailable}"
+          }
+          headroom "before the build"
+          # The sampler's sleep writes nothing to the log, so a sleep left
+          # behind by the kill below never holds the step's output open.
+          (while sleep 30 >/dev/null 2>&1; do headroom "during"; done) &
+          sampler="$!"
+          trap 'kill "$sampler" 2>/dev/null || true; headroom "after"' EXIT
+          cargo nextest run --workspace --all-features --profile ci
+      - name: Feature-gated tests, by name
         if: ${{ !cancelled() }}
-        run: cargo nextest run --workspace --all-features --profile ci
+        # The step above logs a passing test only inside a count, so the
+        # `otlp`-gated tests are invisible in it. Run just those again with
+        # PASS lines, so the log shows them executing. The binaries are already
+        # built, and nextest exits non-zero when a filter matches nothing ("no
+        # tests to run"), so this step cannot stay green once the build
+        # configuration stops compiling them (#17816).
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --all-features --profile ci --status-level pass \
+            -E 'test(/::role_tick::/) | test(the_daemon_backfill_drains_and_retires_an_egress_journal)'
       - name: Doctests
         if: ${{ !cancelled() }}
         # nextest does not run doctests; libtest still owns them (#4385).
-        run: cargo test --workspace --doc
+        # `--all-features` is the configuration built above, so the lib is reused.
+        run: cargo test --workspace --all-features --doc
       # --- the #[ignore]d suites nothing else in CI runs unpartitioned -------
       - name: "Ignored: OTLP against a real pinned Collector"
         if: ${{ !cancelled() }}
