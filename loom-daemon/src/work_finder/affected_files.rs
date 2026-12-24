@@ -1,27 +1,21 @@
-//! Same-tick file-overlap gate for daemon dispatch (issue #9781).
+//! The Affected-Files surface of an issue body (issue #9781): the backtick
+//! paths a Curator lists under `## Affected Files`, and the path-shape rules
+//! that decide what counts as a path. Shared by [`check`], Curator's
+//! Affected-Files preflight (#9400), which reads the same section against the
+//! build base.
 //!
-//! Two same-repo issues that edit the same files and are built in parallel
-//! cost a Doctor rebase cycle as soon as the first PR merges (#4161). This
-//! mirrors `/loom:sweep`'s overlap-aware wave partitioning: a candidate whose
-//! Curator `## Affected Files` set intersects the surface already occupied in
-//! its repo this tick is deferred to a later tick.
-//!
-//! * **Surface**: backtick-quoted paths under an `Affected Files` heading (a
-//!   span with a `/`, or a root file with a known extension).
-//! * **Unknown surface** (no section, "To be determined", no paths) is
-//!   excluded entirely: it neither blocks nor occupies.
-//! * **Scheduling signal only**: no label, hold, or stacking edge (#3729).
-//! * **Occupied surface** of a repo = candidates admitted earlier this tick,
-//!   plus `loom:building` / in-flight items the existing listing already
-//!   carries a body for. Nothing is fetched: an in-flight issue absent from
-//!   the listing is NOT covered (v1); the reactive Doctor rebase backstops it.
-//! * No priority exempts a candidate (#11508): priority changes order only.
-//!   A verified red-main fix (#9244) is never deferred, but still occupies:
-//!   the in-flight work it would wait behind cannot merge while `main` is red.
+//! The same-tick file-overlap gate (#9781) runs on the step tick
+//! (`step_dispatch::tick`, #17750): a Builder step whose surface intersects
+//! work its repo already has this tick — an in-flight or `loom:building`
+//! item, or a Builder the tick started — is deferred, not spawned, so two
+//! same-repo issues that edit the same files are never built in parallel and
+//! cost a Doctor rebase cycle as soon as the first PR merges (#4161). A
+//! scheduling signal only: no label, hold, or stacking edge (#3729), and no
+//! priority exempts a candidate (#11508). A verified red-main fix (#9244) is
+//! never deferred: it is what lets the repo merge again. An unknown surface
+//! (no section, "To be determined", no paths) neither blocks nor occupies.
 
-use std::collections::{BTreeSet, HashMap};
-
-use super::PriorityCandidate;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod check;
 
@@ -110,85 +104,71 @@ pub fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> {
     a.intersection(b).cloned().collect()
 }
 
-/// Per-tick overlap state: each listed candidate's surface and, per
-/// workspace, the surface already occupied. The multi-workspace tick holds
-/// one per tick.
+/// One workspace's same-tick overlap state (#9781): every drawable item's
+/// `## Affected Files` surface, and the surface the repo's in-flight and
+/// `loom:building` items occupy already.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Surfaces {
+    /// Each drawable item's paths, by issue number. An item with an unknown
+    /// surface is absent.
+    pub surfaces: BTreeMap<u32, BTreeSet<String>>,
+    /// The paths the repo's in-flight and `loom:building` items occupy.
+    pub occupied: BTreeSet<String>,
+}
+
+/// The same-tick overlap gate's state across a tick's rounds (#9781): the
+/// surface the Builders the tick has started occupy, by workspace. A spawn
+/// that started — it runs, or is still starting — occupies; a refused one
+/// does not.
 #[derive(Debug, Clone, Default)]
 pub struct OverlapGate {
-    surfaces: HashMap<(usize, u32), BTreeSet<String>>,
     occupied: HashMap<usize, BTreeSet<String>>,
 }
 
 impl OverlapGate {
-    /// Record the surface of a listed item of workspace `idx`. An item that is
-    /// already in flight / `loom:building` occupies its surface right away;
-    /// any other is remembered for [`Self::overlapping`].
-    pub fn note(&mut self, idx: usize, number: u32, body: Option<&str>, occupying: bool) {
-        let Some(surface) = body.and_then(affected_surface) else {
-            return;
-        };
-        if occupying {
-            self.occupied.entry(idx).or_default().extend(surface);
-        } else {
-            self.surfaces.insert((idx, number), surface);
-        }
-    }
-
-    /// The paths `cand` shares with its repo's occupied surface; empty when
-    /// its surface is unknown, it is a verified red-main fix (#9244), or
-    /// nothing intersects. No priority exempts a candidate (#11508).
+    /// The paths `item` of workspace `idx` shares with its repo's occupied
+    /// surface: in-flight and `loom:building` items, plus the Builders this
+    /// tick already started there. Empty when the step may be spawned: the
+    /// item's surface is unknown, or nothing intersects.
     #[must_use]
-    pub fn overlapping(&self, cand: &PriorityCandidate) -> Vec<String> {
-        if cand.main_red_fix {
+    pub fn defer(&self, idx: usize, surfaces: &Surfaces, item: u32) -> Vec<String> {
+        let Some(own) = surfaces.surfaces.get(&item) else {
             return Vec::new();
-        }
-        match (
-            self.surfaces.get(&(cand.workspace_idx, cand.number)),
-            self.occupied.get(&cand.workspace_idx),
-        ) {
-            (Some(own), Some(taken)) => overlap(own, taken),
-            _ => Vec::new(),
+        };
+        match self.occupied.get(&idx) {
+            Some(started) if !started.is_empty() => {
+                let mut taken = surfaces.occupied.clone();
+                taken.extend(started.iter().cloned());
+                overlap(own, &taken)
+            }
+            _ => overlap(own, &surfaces.occupied),
         }
     }
 
-    /// Record a listed item's `## Affected Files` surface; `in_flight` marks
-    /// an item this dispatcher already holds, and a listed `loom:building`
-    /// item occupies its surface regardless. Reads only the listing's own
-    /// body and labels.
-    pub fn note_surface(&mut self, idx: usize, item: &super::WorkItem, in_flight: bool) {
-        let occupying = in_flight || item.labels.iter().any(|l| l == super::BUILDING_LABEL);
-        self.note(idx, item.number, item.body.as_deref(), occupying);
-    }
-
-    /// Defer `cand` when it shares files with its repo's occupied surface,
-    /// resolving its queue row as `deferred_file_overlap`. `true` means
-    /// the caller skips it. A scheduling signal only: no label, hold, or
-    /// stacking edge.
-    pub fn defer(&self, cand: &PriorityCandidate, report: &mut super::TickReport) -> bool {
-        let shared = self.overlapping(cand);
-        if shared.is_empty() {
-            return false;
-        }
-        let detail =
-            super::ready_queue::short_detail(&format!("file overlap: {}", shared.join(", ")));
-        super::ready_queue::resolve(
-            &mut report.queue,
-            cand,
-            crate::types::QueueDisposition::DeferredFileOverlap,
-            Some(detail),
-        );
-        true
-    }
-
-    /// `cand` was admitted: its surface now occupies its repo.
-    pub fn occupy(&mut self, cand: &PriorityCandidate) {
-        if let Some(surface) = self.surfaces.get(&(cand.workspace_idx, cand.number)) {
+    /// `item`'s Builder step started in workspace `idx`: its surface occupies
+    /// the repo for the rest of the tick.
+    pub fn occupy(&mut self, idx: usize, surfaces: &Surfaces, item: u32) {
+        if let Some(own) = surfaces.surfaces.get(&item) {
             self.occupied
-                .entry(cand.workspace_idx)
+                .entry(idx)
                 .or_default()
-                .extend(surface.iter().cloned());
+                .extend(own.iter().cloned());
         }
     }
+}
+
+/// A `deferred_file_overlap` row's detail (#9781): `file overlap: a, b`, one
+/// line, at most 160 characters.
+#[must_use]
+pub fn defer_detail(shared: &[String]) -> String {
+    const MAX: usize = 160;
+    let detail = format!("file overlap: {}", shared.join(", "));
+    if detail.chars().count() <= MAX {
+        return detail;
+    }
+    let mut cut: String = detail.chars().take(MAX - 1).collect();
+    cut.push('…');
+    cut
 }
 
 #[cfg(test)]

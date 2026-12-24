@@ -89,6 +89,9 @@ const READ_ON_WRITER: &[(&str, &str)] = &[
     ("gh_invocation/accounting.rs", PLUMBING),
     ("gh_invocation/reader_route.rs", PLUMBING),
     ("gh_invocation/reader_route_v2.rs", NOPOOL),
+    // #16710: the post-merge watch resolves the revert PR's merge method as
+    // `forge merge-method` does; the writer that lands the revert reads it.
+    ("main_ci_watch/forge.rs", MERGE),
     ("merge_group_ci/eligibility.rs", ASKER),
     ("merge_pr/stale_checks/fetch.rs", PROTECTION),
     ("observability/ops/ratelimit.rs", ASKER),

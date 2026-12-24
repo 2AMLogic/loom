@@ -355,6 +355,21 @@ out to `defaults/scripts/spawn-claude.sh` for token rotation and detaches
 the child. Returns the `sweep_id`, child PID, token-account name, and
 per-sweep log path.
 
+**Every `/loom:sweep` the daemon runs began with this request (#11911).**
+Its callers are attended: `/loom:sweep`'s Stage -1 backend detection (which
+keeps routing here when a daemon and a multi-account pool are reachable),
+`/loom:loom`'s batch dispatch and `loom-daemon dispatch`.
+The daemon's own dispatchers never send it: the work finder spawns steps
+(#11909), the epic supervisor dispatches roles only, and the review-stall
+watchdog no longer converts a refused recovery into a PR-set sweep: the work
+finder draws the open PR as a Judge, Doctor or Champion step. On a host with
+the work finder off there is no such step, so the watchdog instead publishes
+the recovery (run `/loom:judge <PR>` attended, or enable the work finder) on
+`sweep.issue.{N}.blocker` with an empty `label_added`, and logs it. Once an
+attended caller has started a sweep, the daemon still supervises it (startup,
+mid-build and review-stall watchdogs, the reaper's crash resume, and a resume
+across a daemon roll).
+
 Inputs:
 - `kind` (required) — `{"Issue": <N>}` (spawns `/loom:sweep <N> --claim-owned
   <N>`, the full Curator/Builder/Judge/Doctor/Merge lifecycle for one issue)
@@ -2120,11 +2135,11 @@ cannot work with this daemon. The checkout copy is
 
   | Path | Refused by |
   |---|---|
-  | Sweeps: the work finder, IPC/MCP `DispatchSweep`, epic child sweeps, watchdog re-dispatch, crash resume | the sweep registry, for issue and PR-set dispatch, with a typed `WorkspaceHeldDispatchError` before any lock, label flip or forge call |
+  | Sweeps: the work finder, IPC/MCP `DispatchSweep`, watchdog re-dispatch, crash resume | the sweep registry, for issue and PR-set dispatch, with a typed `WorkspaceHeldDispatchError` before any lock, label flip or forge call |
   | Work-finder selection, the pre-flight recovery probe, the red-main fix lane | the per-root pre-filter: the held workspace's batch is skipped once per tick with `workspace_halted` rows whose cause is `install_incompatible`, `daemon_too_old`, `maintain_only` or `link_root_missing` |
   | Role runner, interval ticks | the tick's root filter; the hold is logged once when it starts and once when it ends |
   | Role runner, idle-edge (`onIdle`) runs | the idle-edge planner. A hold stops new sweeps, so the workspace drains and goes idle; the hold therefore causes the idle edge, and the planner refuses it. The edge is spent: the role fires on the next idle edge after the hold clears |
-  | Epic supervisor (`LOOM_EPIC_SUPERVISOR=1`): singleton roles (Architect, Champion) and epic child sweeps | the supervisor skips the held workspace's whole tick, logged each tick. Its role dispatch runs the checkout's spawn script outside the registry, so it also refuses on its own with the same typed `WorkspaceHeldDispatchError` before that script runs |
+  | Epic supervisor (`LOOM_EPIC_SUPERVISOR=1`): singleton roles (Architect, Champion); it dispatches no sweeps (#11911) | the supervisor skips the held workspace's whole tick, logged each tick. Its role dispatch runs the checkout's spawn script outside the registry, so it also refuses on its own with the same typed `WorkspaceHeldDispatchError` before that script runs |
 
   Three things are not refused, on purpose. The pause-and-roll resume
   relaunches sweeps and role runs that were already in flight when the host
@@ -3089,6 +3104,79 @@ the **one remaining host-side full-suite runner**, and only where an operator
 enables it. With it off, the red-main-fix lane reads CI on `main` instead.
 Each run emits a `build_gate.run` span (`stage=main_health`). See
 [`build-gate.md` → Where the gate runs](build-gate.md#where-the-gate-runs-11690).
+
+### Main-branch CI watch for protected merges (#16710)
+
+The gate above reacts to any red `main`. A merge Champion landed through the
+protected path (#16708) gets one more thing: a **watch** that reverts it
+automatically when the commit it landed as fails a *required* check.
+
+- `loom-daemon main-ci-watch register --pr N --head <sha>` is Champion's one
+  call before the merge. The worker sends its repository, PR and head to the
+  running daemon over its owner-controlled socket. Exit 0 confirms the daemon
+  persisted the watch in the matching reconciled workspace. An unreachable
+  daemon or ambiguous workspace keeps the merge on hold. A retry for the same
+  head returns the existing registration.
+- A private-clone seat has no daemon socket, so it merges ordinary PRs and
+  never a protected one. There `register` exits 3 and prints
+  `LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`.
+  While the PR's `champion:protected-merge state=waiting` marker names its live
+  head, the dispatcher bars private seats from that PR's Champion merge step,
+  so it runs on a host checkout. A worker with no such runtime refuses the
+  step `host_checkout_required` and another worker may take it. Where every
+  Champion runtime is a private seat, protected PRs stay held. The daemon
+  binds its socket owner-only (`0600`) because `register` refuses one that a
+  group can write.
+- The claim-reconciliation tick steps every open watch. It ties the merge to
+  the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
+  merge-queue group commit) only when the PR merged at exactly the registered
+  head on the default branch. A registration stays open while the PR is open at
+  that head, however long it waits to land; it ends when the PR moves, closes
+  or merges. The watch verifies the required publisher and
+  the destination push. Actions results must belong to that push's workflow
+  suite. Other Apps must supply matching push evidence in their check suite.
+  A legacy commit status alone cannot establish the destination branch.
+  The watch follows the verified results until they conclude:
+  `green`, or `reverting` on a completed failure. A cancelled, missing or
+  still-running check is not a verdict; past a bounded window the watch ends
+  `unresolved` and says why — on the PR, in the log and in telemetry.
+- A revert is the reverse of the PR's **own contribution** — the three-way
+  merge of the PR head into the destination it landed on, diffed against that
+  destination — applied on top of the current default branch. Content the
+  destination already had, later commits and other PRs in the same
+  merge-queue group are preserved; a three-way apply that Git completes
+  cleanly is committed, and only paths Git leaves in conflict are a conflict.
+  A contribution that cannot be separated from the destination is surfaced
+  (`revert_contribution_unclear`). It is opened as a PR on
+  `loom/revert/pr-<N>-<sha>`. In a direct-merge repository it lands once the
+  revert head's required checks are green, through the same `forge_merge_pr`
+  call `merge-pr.sh` makes, pinned to that head. Before that call the watch
+  decides `forge grant-widening` on the revert itself (a widening is left for a
+  human, `revert_widens_grant`; unreadable evidence waits) and re-reads the PR:
+  a `loom:frozen` or `loom:operator*` label, or labels it cannot read, keep the
+  watch pending, and a changed head or destination stops it. GitHub's merge
+  call pins the head but not the base, so a retarget between that last read and
+  the merge is still possible. This window is accepted (operator ruling,
+  2026-12-23): the completion receipt below detects it, and the watch ends
+  `unresolved` for a human. In a merge-queue repository
+  the PR is offered to review (`loom:review-requested`) instead, because the
+  queue's own authorization check requires a Judge. A conflicting or refused
+  revert is never forced. The completion receipt must identify the expected
+  base, the built head and a full landed commit SHA. The watch retries an
+  incomplete receipt and surfaces a mismatched receipt as unresolved.
+- `loom-daemon main-ci-watch list` prints every watch of the checkout;
+  `loom-daemon main-ci-watch tick` runs one pass by hand.
+  `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
+  unsettled CI or an unlanded revert is waited on. Past the window the watch
+  still reads the evidence first: a CI result or a revert receipt that
+  concluded while the daemon was down is acted on, and no new write is made.
+- Telemetry: one `main_ci_watch.event` record per landing, revert or
+  unresolved watch. The daemon retries pending notices and telemetry after
+  restart. Event replays share a stable `loom.fact_id`
+  ([`telemetry-schema.md`](telemetry-schema.md#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch)).
+
+A red `main` that no registered merge explains is still the gate's to
+surface: this watch reverts registered protected merges only.
 
 ## Gate verdicts: VERIFIED_RED vs UNEVALUATED (#3974)
 
@@ -4983,7 +5071,7 @@ epic lane (#3841):
 |---------------|-----------|--------------------|
 | `epic:needs_decomp` | body has `< 2` `### Phase` sections | **decompose** — Architect enriches the body in place (no PR) |
 | `epic:designed` | `≥ 2` phases, no `epic-phase` children yet | **expand** — Champion materializes phase-1 children (under the #3707 mutex) |
-| `epic:active` | a current-phase child is open | per-child `/loom:sweep` dispatch (`BuildChildren`) |
+| `epic:active` | a current-phase child is open | none — the supervisor waits. Each open child is an ordinary `loom:issue` item the work finder draws as a Builder step (#11909); the per-child `/loom:sweep` dispatch (`BuildChildren`) is removed (#11911) |
 | `epic:phase_join` | current phase's children all closed, more phases remain | **join** — Champion materializes phase N+1 children (mutex + barrier-gated) |
 | `epic:done` | all phases' children closed, no phases remain | **close** — Champion closes the epic (terminal) |
 
@@ -5072,9 +5160,9 @@ a record with `epic_held: true` and no label or comment write. The revisit
 never files issues and never applies `loom:issue`. A pending `pool_drained`
 stop while open epics report `drawable: 0` is now visible in these records.
 
-The `BuildChildren` transition (per-child `/loom:sweep` dispatch) has **no**
-epic-action topic — those dispatches already surface on the frozen
-`sweep.global.dispatch` topic. Subscribe to `epic.issue` to receive every
+An `active` epic has **no** epic-action topic: the supervisor dispatches
+nothing for it (#11911), and its children's Builder steps surface as steps.
+Subscribe to `epic.issue` to receive every
 epic-supervisor action across all epics, or `epic.issue.{N}` for one epic
 (segment-aligned prefix match, same routing rule as the sweep topics).
 
@@ -5105,8 +5193,10 @@ supervisor cannot cross.
 
 ## Curator intake reconcile (#10041)
 
-Each work-finder listing of a workspace also runs a cadence-gated intake pass
-(`loom-daemon/src/intake_reconcile.rs`): every open **issue** (never a PR) with
+Each step tick runs, for every registered workspace and before it gathers them,
+a cadence-gated intake pass (`loom-daemon/src/intake_reconcile.rs`, called from
+`step_dispatch/driver.rs`, #17750), so the same tick's listing sees the labels it
+applied: every open **issue** (never a PR) with
 no `loom:*` label gets `loom:triage`, so Curator has one queue. Non-`loom:`
 labels such as `bug` do not count. Issues younger than 2 minutes are skipped (a
 filer may still be labeling), the pass is REST-only, idempotent, and batch-capped.
@@ -5238,14 +5328,14 @@ the fleet state store can retune a live daemon without a restart:
 `loom-daemon fleet-config render` classifies a changed path from the same
 table in code (`fleet_store::reload`).
 
-> **This cap bounds SWEEP dispatch only (#6102).** Role-runner agents
-> (Curator / Judge / Doctor / Champion / Guide / …) are spawned by the role
-> runner's own interval and idle-edge loops and **never pass through this
-> admission path**, so `maxConcurrent` has never bounded them. Since #6102
-> they have their own ceiling, `autonomous.roleRunner.maxConcurrent`
-> (default: the number of interval-cadence default roles); this host's
-> worst-case agent count is `maxConcurrent + roleRunner.maxConcurrent`. See
-> [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102).
+> **This cap is the host's one agent budget (#17548).** Step dispatch and
+> the role runner (Guide / Auditor / Hermit / Architect / Champion and the
+> idle-edge roles) share every slot of it: a step, a step spawn still waiting
+> on its claim and a role run each hold one slot, counted together under one
+> lock, and no slot is reserved for either dispatcher. Until #17548 the role
+> runner admitted against its own ceiling and `maxConcurrent` bounded the
+> steps only. See
+> [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548).
 
 **Token health does not size the cap** (#5270): "we should only ever limit
 parallelism based on the machine." `.ranking` health still drives spawn-time
@@ -5272,16 +5362,20 @@ that is a separate, script-side reader.
 #### Same-repo file-overlap deferral (#9781)
 
 Two same-repo issues that edit the same files and build in parallel cost a
-Doctor rebase cycle as soon as the first PR merges. Pass 2 therefore defers a
-candidate whose Curator `## Affected Files` paths intersect the surface already
-**occupied** in its repo: candidates admitted earlier this tick, plus in-flight
-items the tick's own `loom:issue` listing still carries a body for. It runs
-after the capacity gate, so it is work-conserving
-— the slot goes to the next candidate in order. Always on; no config.
+Doctor rebase cycle as soon as the first PR merges. The step tick (#17750) therefore
+defers a **Builder step** whose Curator `## Affected Files` paths intersect the
+surface already **occupied** in its repo: Builders the tick started earlier, plus
+items already in flight — `loom:building` issues and this host's and the peers'
+live claims — whose listing row carries a body. It is checked once the step is
+drawn, before its spawn, so a deferral only ever names a candidate the tick would
+have started, and it is work-conserving: it is no pass and none of the slot's
+draws, so the slot draws the next candidate. A Builder that started (it runs, or
+is still starting) occupies its surface; a refused one does not. Always on; no
+config.
 
-- **Disposition** `deferred_file_overlap` (state `ready`, plan gate
-  `file_overlap`); the row's `detail` is `file overlap: <paths>`, and the
-  `pick.decision` skip (`overlap_chain`) carries the same `detail`.
+- **Disposition** `deferred_file_overlap`; the row's `detail` is
+  `file overlap: <paths>`, and the `pick.decision` exclusion
+  `deferred_file_overlap` (skip `overlap_chain`) counts the deferrals per repo.
 - **Surface** = backtick-quoted paths under an `Affected Files` heading (a span
   with a `/`, or a root file with a known extension such as `CLAUDE.md`). No
   section, "To be determined", or no paths ⇒ *unknown*: never deferred and
@@ -5326,10 +5420,9 @@ actually is**:
    it reserved every in-flight sweep's worst observed build peak at once and
    capped idle hosts near 1. The disk term went in #12406. Disk and RAM are
    watched from outside instead (the `loom.host.*` metrics), by adjusting
-   `maxConcurrent`. **It is not the whole *host*
-   policy**: role-runner agents are admitted outside this formula entirely and
-   carry their own ceiling since #6102 — see
-   [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102).
+   `maxConcurrent`. **It is the whole *host* policy since #17548**:
+   role-runner agents take their slots from the same budget — see
+   [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548).
 2. **The genuinely heavy stages serialize where they occur**, via the
    [machine-wide build slot](#machine-wide-build-slot-4512). N sweeps run
    concurrently; at most `LOOM_BUILD_SLOTS` of them hold the slot while running
@@ -5397,11 +5490,11 @@ instead of deferring. This mirrors `capacity::token_axis_limit`'s policy of fall
 back to the optimistic basis when no ranking data exists: the absence of a
 signal is not evidence of unhealthiness.
 
-#### The other half of the agent budget: role-runner agents (#6102)
+#### One host budget: steps and role-runner agents (#6102, #17548)
 
 `autonomous.workFinder.maxConcurrent` is the knob an operator reaches for after
 a load-induced crash — and until #6102 it delivered materially less protection
-than its own documentation implied, because **it bounds sweep dispatch only**.
+than its own documentation implied, because **it bounded the steps only**.
 
 On `studio-host` (Mac Studio M3 Ultra, 28 logical cores) an overnight hard halt
 under 1m load averages of **126–136** was remediated by lowering
@@ -5420,40 +5513,60 @@ other ten agents were role-runner ticks (25 registered workspaces × 7
 interval roles = up to 175 potentially concurrent), admitted entirely outside
 the sweep cap.
 
-**The fix is a distinct ceiling for the distinct population.**
+**Until #17548 the fix was a distinct ceiling for the distinct population.**
+#6102 gave the role runner its own `autonomous.roleRunner.maxConcurrent` /
+`LOOM_ROLE_RUNNER_MAX_CONCURRENT` (default: the count of interval-cadence
+default roles), reported beside the step cap so the two summed to the host's
+worst-case agent count. The two dispatchers still admitted independently, so
+together they could exceed the work-finder cap, and neither could see the
+other's count.
+
+**Since #17548 there is one budget: the `default-3-shared` decision.** Both
+dispatchers take every slot from `autonomous.workFinder.maxConcurrent`, with
+its existing precedence (env `LOOM_WORK_FINDER_MAX_CONCURRENT` >
+`hyperparameters.dispatch.maxConcurrent` > `autonomous.workFinder.maxConcurrent`
+> the compiled fallback of **3**), resolved from the daemon's **primary
+workspace**. There is no new config key, no role-runner ceiling, and no slot
+reserved for roles. If telemetry later shows roles starved under sustained
+step demand, a role reservation is a separate follow-up.
 
 | | Value |
 |---|---|
-| Config | `autonomous.roleRunner.maxConcurrent` |
-| Env | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` |
-| Default | the count of interval-cadence default roles (`role_runner::default_max_concurrent`) — **7** today |
-| Precedence | env > config > default, re-read every tick (a config edit hot-applies, as `workFinder.maxConcurrent` does since #9060) |
-| Scope | **process-wide across every managed workspace**, because the resource it protects (host CPU/RAM) is shared by all of them |
+| Ceiling | `autonomous.workFinder.maxConcurrent` — the same knob, tiers and fallback as the steps; hot-applies to both dispatchers |
+| What holds a slot | A step, counted live from its registry (a run adopted from the journal at startup included, before the first step tick); a step spawn, from its admission until its claim lands or fails; a role run, for the run's lifetime (a roll-resumed run rejoins unbounded and still counts) |
+| Scope | **One budget per daemon across every managed workspace**, because the resource it protects (host CPU/RAM) is shared by all of them |
+| Log line | `host_budget: one host budget = N` once at startup and once per change of `N`; a tick that reads the same value prints nothing |
+| Retired | `autonomous.roleRunner.maxConcurrent` and `LOOM_ROLE_RUNNER_MAX_CONCURRENT`: accepted and ignored, with one warning per knob per process |
 
 Design notes:
 
-- **Counted across roots, resolved per root.** The count compared against the
-  ceiling spans every managed workspace — a per-root ceiling would have bounded
-  nothing on a 25-workspace host. The *value* comes from whichever root's tick
-  is asking, exactly like `architectMaxProposals`; where roots disagree, the
-  tighter root simply refuses sooner.
-- **A derived default, not a magic number.** Defaulting to the number of
-  interval-cadence default roles bounds role-agent load at roughly *one wave of
-  distinct roles* instead of letting it scale with workspace count, and adding a
-  role raises the ceiling by exactly one rather than silently squeezing the
-  others.
+- **One lock, both orders.** Every admission compares `steps + pending spawns
+  + role runs` with the ceiling under the budget's one lock, with the steps
+  sampled inside it. A step and a role racing for the last slot admit at most
+  one of them, whichever asks first, on whichever root, and whatever a tick's
+  earlier count said: the step tick's count only sizes its draw, and each
+  spawn reserves its slot again at the claim.
+- **Steps keep every slot.** Under a sustained step backlog the steps may fill
+  the budget, at a ceiling of one included; a role is refused while it is full
+  and is admitted once a slot frees. The tick's fleet work capacity and its
+  local draw both deduct the role runs in flight.
+- **A lower cap never kills.** It leaves running agents alone and refuses new
+  admissions until occupancy falls below it, for steps and roles alike.
+- **Counted across roots, resolved once.** The count spans every managed
+  workspace. The value comes from the primary workspace only (before #17548 the
+  role ceiling was resolved from whichever root's tick was asking, so roots
+  could disagree).
 - **Refusals are `WARN`, and distinct from cadence overlap.** Once an interval
-  tick hits the ceiling it stops admitting for that tick and logs **one** line
-  per role: `role_runner: <role> tick stopped admitting — N role agent(s)
-  already in flight at the host ceiling of M …; K root(s) deferred to the next
-  tick` (#9391; before, every refused root logged its own line). An idle-edge
-  refusal still logs per root. The per-`(root, role)` overlap skip (#4364) stays
-  at `debug!` — it is routine cadence overlap, not a resource limit, and
-  conflating the two is what made role-agent load invisible.
-- **Not folded into the sweep cap.** Sweeps and role agents are admitted by
-  different subsystems against different queues; one cap over both would
-  misreport which is actually binding. They are reported as two ceilings whose
-  sum is the host's worst-case agent count.
+  tick hits the budget it stops admitting for that tick and logs **one** line
+  per role: `role_runner: <role> tick stopped admitting — N agent(s) already
+  in flight (steps and roles) at the host budget of M …; K root(s) deferred to
+  the next tick` (#9391). An idle-edge refusal still logs per root, and a step
+  spawn refused at its claim waits as `host_budget` (`DeferredCapacity`), never
+  an error. The per-`(root, role)` overlap skip (#4364) stays at `debug!` — it
+  is routine cadence overlap, not a resource limit.
+- **The per-role budget stays.** `autonomous.roleRunner.roleMaxConcurrent`
+  (#9391) still bounds runs of one role, under the shared budget; see
+  [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391).
 
 #### Concurrent across repositories, one instance per `(repository, role)` (#9391)
 
@@ -5466,8 +5579,7 @@ repository is now the parallelism boundary:
   `(root, role)` run starts on its own blocking task and holds its in-progress
   entry until it finishes; the tick does not wait for it. A run still going at
   the next tick is refused by the per-`(root, role)` overlap check (#4364), so a
-  repository never has two instances of one role — except doctor on a
-  repository deep in its own changes debt (per-repository doctor lanes, below). Finished runs are reaped as
+  repository never has two instances of one role. Finished runs are reaped as
   they complete, where the fail/recover log dedup (#4349) and the empty-pool
   brake feed (#7607) run as before.
 - **Different roles run in the same repository at once.** The in-progress key
@@ -5477,16 +5589,16 @@ repository is now the parallelism boundary:
   the label state machine arbitrates between them as it already does between
   hosts. **No role declares repository exclusivity**; a mechanism for that will
   be added only when a concrete conflict is observed.
-- **Two limits, checked under one lock.** The host ceiling above still counts
-  every role together. Under it, **`autonomous.roleRunner.roleMaxConcurrent`**
-  (`{"<role>": N}`) bounds each role, so a burst of one role cannot take every
-  slot. The default is `max(1, ceiling / 2)` — **3** at the default ceiling of
-  7 — clamped to the ceiling. Idle-edge runs count against the same budget. A
-  budget refusal is reported the same way as a ceiling refusal: one line per
-  tick naming `roleMaxConcurrent`. Like `maxConcurrent`, `roleMaxConcurrent`
-  is read from the config of the root being admitted but counts that role's
-  runs host-wide, so if roots configure different values, each root's own
-  value governs its own admission.
+- **Two limits, checked under one lock.** The host budget above counts every
+  agent, steps and role runs together. Under it,
+  **`autonomous.roleRunner.roleMaxConcurrent`** (`{"<role>": N}`) bounds each
+  role, so a burst of one role cannot take every slot. The default is
+  `max(1, budget / 2)` — **1** at the fallback budget of 3 — clamped to the
+  budget. Idle-edge runs count against the same budget. A budget refusal is
+  reported the same way as a budget refusal: one line per tick naming
+  `roleMaxConcurrent`. `roleMaxConcurrent` is read from the config of the root
+  being admitted but counts that role's runs host-wide, so if roots configure
+  different values, each root's own value governs its own admission.
 - **Round-robin across repositories.** A tick stops at the first refusal, and
   no run can finish while the tick is walking the roots. So a walk that always
   began at the head of the registry would serve only the first `budget` roots
@@ -5513,8 +5625,8 @@ repository is now the parallelism boundary:
   full passes. Champion evaluates unheld epics, while Guide also tracks blocked
   epics. When ratification is enabled, every admitted Champion tick scans for
   PRs needing key reviews, including ticks that skip the Champion session.
-  A held approved PR wakes Champion's census and digest. An
-  ordinary approved PR contributes merge debt for item-targeted runs. A
+  A held approved PR wakes Champion's census and digest; an ordinary approved
+  PR is the step tick's `champion_merge`, not the gate's. A
   freshly curated issue goes to a targeted Champion run. The scheduled
   Champion checks for stale claims and approved promotions that failed to
   land during its full passes, using the issue's label and comment history.
@@ -5526,118 +5638,29 @@ repository is now the parallelism boundary:
   With event triggers enabled, Guide's existing backlog-change trigger and
   quiet ceiling decide its full passes. Hermit and Architect keep their idle
   trigger.
-- **Demand-weighted width and Champion-first reservation (#9392).** Admission
-  also reads a per-host **demand ledger** of open PRs per repository on three
-  axes: `loom:review-requested` (judge), `loom:changes-requested` (doctor) and
-  `loom:pr` (champion). The ledger is fed only by listings the role runner
-  already makes — the queue-gate listing above, plus one ETag-cached `loom:pr`
-  count (`forge_call_stats` caller `role_demand`) after each **invoked**
-  champion run — so it adds no forge query per tick per repository. Only PR
-  rows count, and the `loom:pr` count leaves out PRs held for a human —
-  those also carrying `loom:blocked`, `loom:operator` or `loom:frozen`
-  (the set `champion-pr-merge.md` names as not merge-eligible; Champion's
-  merge-risk and critical-file holds are among them, via `loom:blocked`,
-  #11861) — because Champion cannot drain them (#9410). Likewise the
-  `loom:changes-requested` and `loom:review-requested` counts leave out PRs
-  Doctor or Judge will not drain — every park, `loom:blocked`,
-  `loom:operator` (#11861: no role acts on it) and `loom:frozen` (this
-  includes the Doctor-cycle-cap park) — but still count `loom:treating` (a
-  live Doctor claim) (#9421). The labels come from the same listing rows. A failed listing records nothing, and an entry older than
-  `demandWidth.staleSecs` is ignored, so an axis nobody has observed recently is
-  **unobserved** and changes nothing. An axis has **two** readings (#9414): the
-  **fresh** sum (only entries younger than `staleSecs`), which the reservation
-  below and the #9410 build back-off use; and the **width** sum, which adds in
-  every stale entry's *last-known* count and is unobserved only when the axis
-  has no fresh entry at all **or** its total is zero. A judge/doctor entry
-  refreshes only when that role *runs* in that repository, and width is what
-  decides how often it does, so a fresh-only sum made width its own input:
-  a few stale repositories read as `0`, width dropped, fewer repositories were
-  visited, more entries went stale — which could hold judge at width 1 while
-  the real host review debt justified the whole Phase 1 budget. Over-counting
-  is safe on the width side only: width is clamped at
-  `min(max, roleMaxConcurrent budget)`, so its worst case is exactly the Phase
-  1 budget, and judge/doctor are queue-gated, so a wider budget cannot start a
-  run on a repository whose queue is actually empty (an empty queue returns
-  without spawning and does not use up the tick's budget). For a PR role,
-  `width = clamp(ceil(debt / perRun), 1, min(max, roleMaxConcurrent budget))`
-  (the Phase 1 budget when unobserved). Judge and doctor use that width as their
-  effective budget, and a refusal at it is logged naming the width and the
-  queue depth. Champion's budget is never lowered — it also promotes issues —
-  so its width only sizes the reservation: each PR role wants
-  `min(width, repositories with debt)` slots, and admitting a role holds back
-  the unfilled wants of every PR role ranked above it (champion > judge >
-  doctor > every other role), capped at `ceiling − nonPrFloor`. Champion is
-  never refused by a reservation, and non-PR roles always keep `nonPrFloor`
-  slots. A reservation refusal is one summary line per tick naming the reserved
-  count and the roles it is held for, and the round-robin cursor still moves
-  only on an admission, so every repository with debt is still reached within a
-  bounded number of ticks. One `INFO` line is logged when a role's width or
-  reservation changes, naming the debt, `perRun`, `max` and the Phase 1 budget.
-  It reports **both** readings as `debt <last-known> (fresh <fresh>)`, so a
-  drained host (`debt unobserved (fresh 0)`) is distinguishable from an
-  unvisited one (`debt unobserved (fresh unobserved)`) and the gap between the
-  two sums — how far behind the fresh sum has fallen — is visible (#9414).
-  Idle-edge runs keep the Phase 1 budget. `demandWidth.enabled: false` restores
-  exactly the Phase 1 admission (no ledger reads, no reservation, no `loom:pr`
-  count).
-- **Per-repository judge and doctor lanes (#10632, #10630).** The rule is
-  `lanes(repo, role) = clamp(ceil(debt / laneK), 1, cap)` when `debt > 0`: judge
-  reads the repository's review debt (cap `perRepoCap`), doctor its
-  changes-requested debt (cap `doctorMaxPerRepo`, default `perRepoCap`); defaults
-  `laneK = 10`, `perRepoCap = 3`, so 60 PRs gets 3 lanes and 2 PRs gets 1. When
-  the repositories' lanes sum past `min(host ceiling, role budget)`, extra lanes
-  are trimmed lowest-debt repository first (ties by workspace path), then whole
-  repositories only if still over; a repository's first lane is never trimmed
-  by this rule (the usual walk and host limits arbitrate it). Each judge/doctor
-  `pick.decision` carries a `lanes` list (`repo`, `debt`, `wanted`, `lanes` per
-  observed repository), so "why only one Doctor?" is one query. Judge lanes
-  take distinct PRs exactly as described below, without the stale-verdict
-  guard (dispatched as `/loom:judge <PR>`). The rest of this entry describes
-  the mechanism (written for doctor; it applies to judge). One doctor per repository, fixing
-  one PR per run, cannot drain a repository with dozens of
-  `loom:changes-requested` PRs, however much host budget is idle. So a
-  repository's doctor may hold up to
-  `lanes = clamp(ceil(repo changes debt / perRun), 1, doctorMaxPerRepo)` runs at
-  once, sized from **that repository's own** ledger entry (not the host total;
-  an unobserved or stale entry is `1`). Each run occupies a lane of the
-  in-progress key `(root, role, lane)` and counts against the host ceiling,
-  doctor's (demand-width) budget and the Champion-first reservation like any
-  other run, so lanes only let one hot repository use doctor slots the host
-  already allows. A walk still decides each repository once per tick, so a hot
-  repository gains at most one lane per tick and other repositories keep their
-  round-robin turn. When `lanes > 1`, every doctor run for that repository is
-  **assigned a different PR** instead of taking the queue head: before any
-  agent starts, the run reads the shared Doctor queue (the same ordering as
-  `loom-daemon pr-queue --role doctor`, which already skips `loom:treating`,
-  `loom:blocked` and `loom:frozen`), reserves the first row no other lane
-  on this host holds, runs `verdict-staleness-guard.sh <PR> --clear` on it
-  (exit `0`/`11` take it; `10`/`12`/error skip it; at most 3 rows per run), and
-  dispatches `/loom:doctor <PR>` — PR Fix Mode, which still runs the stale
-  `loom:treating` claim check. A lane with nothing assignable ends `QueueEmpty`
-  without spawning an agent. If the queue cannot be read, lane `0` falls back to
-  the classic `/loom:doctor` (fail open) and extra lanes stand down. Each
-  multi-lane admission logs one `INFO` line naming the lane and
-  `doctorMaxPerRepo`. Every other role, and idle-edge runs, keep one instance
-  per `(repository, role)`; `doctorMaxPerRepo: 1` restores that for doctor too.
 
 **Observability.** `loom-daemon status` prints the live count and its ceiling
 immediately under the in-flight sweep table, plus the total:
 
 ```
-Role-runner agents in flight: 3 (ceiling 7)
-  (a SEPARATE ceiling from the sweep cap below — autonomous.workFinder.maxConcurrent
-   bounds sweep dispatch only; tune these agents with
-   autonomous.roleRunner.maxConcurrent / LOOM_ROLE_RUNNER_MAX_CONCURRENT, #6102)
+Role-runner agents in flight: 3 (host budget 7, shared with the steps)
+  (ONE budget for both: autonomous.workFinder.maxConcurrent bounds every agent on this
+   host, steps and role runs alike, and neither keeps a reserved slot — tune it with
+   autonomous.workFinder.maxConcurrent / LOOM_WORK_FINDER_MAX_CONCURRENT, #17548)
   total agents on this host = 1 sweep(s) + 3 role agent(s) = 4
 ```
 
 `--json` carries the same under a `role_agents` object (`active`,
-`max_concurrent`, `total_with_sweeps`,
-`bounded_by_work_finder_max_concurrent: false`); a pre-#6102 daemon sends
-neither field, which parses as `0` active and a `null` ceiling — read `null` as
-**unknown**, not as "unbounded". `loom-daemon calibrate` reports the ceiling
-next to `maxConcurrent` in its "Currently configured" block, and its one-line
-reading appends the worst-case agent sum whenever the role runner is enabled.
+`max_concurrent`, `total_with_sweeps`, `bounded_by_work_finder_max_concurrent:
+true` — the ceiling is the shared budget, the same number as the sweep cap); a
+pre-#6102 daemon sends neither field, which parses as `0` active and a `null`
+ceiling — read `null` as **unknown**, not as "unbounded". `loom-daemon
+calibrate` states in its "Currently configured" block that the role runner's
+agents take their slots from the cap above, and its one-line reading repeats
+that `maxConcurrent` bounds every agent whenever the role runner is enabled.
+The metrics side is `loom.dispatch.busy_slots{role="sweep"}` for the steps,
+one `busy_slots{role}` series per role-runner role, and
+`loom.dispatch.idle_slots` = `max_concurrent − (steps + role runs)`.
 
 #### Build back-off on review and merge debt (#9410)
 
@@ -5648,9 +5671,8 @@ are not draining. The **build back-off** is a WIP limit on that debt (Phase 2b
 of #9391), **per repository** since #10624. While a repo's back-off is
 **engaged**, the work finder admits no new unstarred issue build **in that
 repo**; other repos keep building, sweeps already in flight are untouched, and
-the freed slots go to whatever else is ready, including the role runner's
-judge / doctor / champion runs, which #9392 already sizes to the same debt. It
-adds no PR dispatch path of its own.
+the freed slots go to whatever else is ready. It adds no PR dispatch path of
+its own.
 
 - **Per repo (#10624).** Each registered repo has its own hysteresis state,
   fed by that repo's own debt, and `high` / `low` apply to each repo
@@ -5666,30 +5688,29 @@ adds no PR dispatch path of its own.
   fleet should spend more effort reviewing than building. A crossed or
   half-set pair leaves the ceiling off with one `WARN` per distinct bad pair.
 
-- **Input.** Once per repo per multi-workspace tick (plus once for the host
-  total when the ceiling is set), the work finder reads the role
-  runner's in-memory demand ledger (see [Concurrent across
-  repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391))
-  with `autonomous.roleRunner.demandWidth.staleSecs`:
-  `debt = review + changes + merge` over the axes with a fresh entry — the
-  **fresh** sum only, never the width reading that counts stale entries at
-  their last-known value (#9414), because an over-count here would keep new
-  builds held off. **No forge call** is added. Each axis leaves out the PRs its role will not
-  drain: merge excludes operator-held PRs (`loom:blocked` / `loom:operator` /
-  `loom:frozen`), changes excludes parked PRs (`loom:blocked` /
-  `loom:frozen` — not `loom:operator`, which Doctor still drains;
-  #9421), and review is unfiltered. An axis whose every PR is excluded reads
-  as observed zero, not unobserved. The ledger covers
-  only the repositories whose roles this host runs, so two hosts can
-  disagree about the same repo.
-- **The ledger comes from the role runner. With the role runner off (or
-  `demandWidth.enabled: false`), the ledger stays empty and the back-off is
-  inert.**
-- **Fail open.** A repo (or, for the ceiling, a host) with no fresh entry on
-  any axis never engages, and
-  releases an engaged back-off (logged as `debt unobserved — failing open`). A
-  partly observed ledger sums the axes it has, which can only err toward not
-  engaging.
+- **Input (#17748).** The step tick's own listing: each repo the tick gathers
+  is listed once for all open items, and the gather counts
+  `debt = review + changes + merge` open PRs off those rows and records the
+  reading in an in-memory ledger, which the work finder reads once per repo
+  per multi-workspace tick (plus once for the host total when the ceiling is
+  set). **No forge call is added**, and no role-runner role is involved, so
+  the sum is this documented one on every host. (Until #17748 the role
+  runner's queue-gate listings fed the ledger, and once Judge and Doctor
+  became steps — which never tick on the role runner — only merge debt was
+  still observed: the back-off saw a third of what it reads now, so hosts
+  with review or changes backlog engage it where they did not before.) Each
+  axis leaves out the PRs its role will not drain: merge excludes held PRs
+  (`loom:blocked` / `loom:operator` / `loom:frozen`), and changes and review
+  exclude every park (`loom:blocked` / `loom:operator` / `loom:frozen`;
+  #9421, #11861) but keep `loom:treating`, a live Doctor claim. A Champion
+  hold on its round trip is the one exception (#11861): the body's park
+  record marks it as Doctor's or Judge's work. An axis whose every PR is
+  excluded reads as observed zero, not unobserved.
+- **Freshness.** A reading is fresh for 30 minutes after its listing. A repo
+  the step tick did not list in that time — its listing kept failing or was
+  starved by the tick deadline, it is halted, or the tick was skipped under
+  the rate-limit breaker — is **unobserved**. The ledger covers only the
+  repos this host gathers, so two hosts can disagree about the same repo.
 - **Hysteresis.** Starting released:
 
   | Current | Input | Next |
@@ -5731,9 +5752,10 @@ adds no PR dispatch path of its own.
   The tick result is `build_backoff_held` when nothing was dispatched, no
   dispatch failed (`error` ranks first) and the back-off deferred at least one
   candidate (#10624).
-- **Sharded fleets.** The ledger holds debt only for repos whose role runner
-  runs on this host, so the per-repo limit binds on the repo's owner host. On
-  a non-owner host the repo has no fresh entry and fails open (#10654).
+- **Sharded fleets.** The ledger holds debt only for the repos this host's
+  step tick gathers, so the per-repo limit binds on a host that lists the
+  repo. A host that does not gather it (the repo is registered elsewhere)
+  has no fresh reading and fails open (#10654).
 
 | Config (under `autonomous.workFinder.buildBackoff`) | Default | Validation |
 |---|---|---|
@@ -5752,7 +5774,7 @@ on its first tick after upgrade and stops admitting unstarred builds until its
 debt falls below `low`; that is the intended WIP limit. The escape hatches are
 `buildBackoff.enabled: false` and starring an issue.
 
-#### Event-driven curator, auditor and guide triggers (#10816)
+#### Event-driven auditor and guide triggers (#10816)
 
 Opt-in (`autonomous.roleRunner.eventTriggers.enabled`, default `false`; env
 `LOOM_ROLE_EVENT_TRIGGERS` overrides, env > config > default; resolved per root,
@@ -5763,22 +5785,25 @@ is re-checked, and the trigger decides whether an agent launches:
 | Role | Launches when | Input (no new forge write) |
 |---|---|---|
 | `auditor` | `origin/main` differs from the SHA its last **successful** run for this root saw | `git rev-parse refs/remotes/origin/main` on the already-fetched ref; no fetch |
-| `curator` | at least one open `loom:triage` issue (trigger `debt:untriaged`) | one ETag-cached `loom:triage` listing page |
 | `guide` | the open `loom:issue` + `loom:curated` issue-number set differs from the set its last successful run saw | the two ETag-cached label listings, every page |
+
+Curator had a third trigger (open `loom:triage` issues, trigger
+`debt:untriaged`) and a per-root untriaged count that ordered its visits
+(#9000). Both are removed (#11911): Curator runs only as a work-finder step
+(#11909), so the role runner has no Curator launch to gate.
 
 - **Fail open.** An input that cannot be read (git error, listing failure)
   launches with trigger `floor`; the gate never skips on missing information.
 - **Quiet ceiling.** A role that has not launched successfully for a root in
   `eventTriggers.maxQuietSecs` (default `86400`) launches with trigger `floor`,
-  so curator's approved-but-uncurated and blocked re-check passes, and a
-  primary clone nobody fetches, still get a daily pass.
+  so a primary clone nobody fetches still gets a daily pass.
 - **A failed run advances nothing.** The SHA / set is recorded only after a
   run ends in success, so a failed audit retries on the next tick.
 - **Skips are not failures.** A skipped tick ends `QueueEmpty` (no agent spent,
   `skipped_queue_empty` telemetry), never feeds the failure sentinel, and lets
   the dispatcher hand its slot to a deferred root, like the judge/doctor queue
   gate. Each gated tick logs one line with `role=`, `root=`, `trigger=`
-  (`event` / `debt:<axis>` / `idle` / `floor`) and `reason=`: launches at INFO,
+  (`event` / `idle` / `floor`) and `reason=`: launches at INFO,
   skips at DEBUG. Idle-edge runs are never held back and log `trigger=idle`.
 - The last-seen state is in memory per `(root, role)`: a daemon restart forgets
   it, so the first tick after a restart launches.
@@ -5817,10 +5842,10 @@ Consequences worth internalizing:
 - **Nothing else holds the host back (#12406).** No brake or breaker sits
   behind this knob. Watch the exported `loom.host.*` disk, RAM and load
   metrics; sustained pressure is the signal to lower the knob for this
-  machine's workload — **unless few sweeps are in flight**, in which case the
-  load is not coming from the population this knob bounds. Check
-  `loom-daemon status`'s role-agent line before touching `maxConcurrent`:
-  lowering it cannot reach role-driven load (#6102).
+  machine's workload. Since #17548 this one knob bounds every agent on the
+  host, so lowering it reaches role-driven load too: running agents are left
+  alone and new admissions, steps and role runs alike, wait until occupancy
+  falls below the new cap.
 
 #### Machine-wide build slot (#4512)
 
@@ -5932,22 +5957,22 @@ loom-daemon calibrate --write         # DEPRECATED, ignored (prints a notice)
 - **What it prints**: host measurements (logical cpus, observed idle fraction +
   1m loadavg, healthy/total accounts — informational only, build slots), the
   currently resolved knobs, the cap (`cap` in the JSON; it is the configured
-  `maxConcurrent`, #12406), the **role-agent ceiling** and this host's
-  worst-case agent count (#6102), and one line of advice. It no longer reports
-  disk headroom, per-worktree GB, a binding term, an admission axis or the CPU
-  brake.
+  `maxConcurrent`, #12406), whether the role runner is enabled (its agents
+  draw from that same cap since #17548), and one line of advice. It no longer
+  reports disk headroom, per-worktree GB, a binding term, an admission axis or
+  the CPU brake.
 - **How to read it** (this is the tuning loop that replaces the old
   recommendation):
   - the cap is full **while the host sits idle** ⇒ raise `maxConcurrent`;
   - the cap is full **while the host is saturated** (low idle fraction) ⇒ the
     knob is already at/above what this machine sustains — leave it or lower it.
-- **`maxConcurrent` is only half the budget (#6102).** Every reading above
-  concerns **sweep** dispatch. When the role runner is enabled, the advice line
-  appends the role-agent ceiling and the worst-case sum
-  (`maxConcurrent + roleRunner.maxConcurrent`) — because a host that is
-  saturated with *few sweeps in flight* is not telling you to lower
-  `maxConcurrent`; lowering it cannot reach role-driven load. Use
-  `loom-daemon status`'s live role-agent count to tell the two apart.
+- **`maxConcurrent` is the whole budget (#17548).** The reading covers every
+  agent on the host: when the role runner is enabled, the advice line says its
+  agents share the cap, so a host that is saturated is telling you to lower
+  `maxConcurrent` whatever mix of steps and role runs fills it. Until #17548
+  the role runner held a separate ceiling (#6102) and lowering
+  `maxConcurrent` could not reach role-driven load; `loom-daemon status`'s
+  role-agent line tells the mix.
 - **Deprecation surface**: `calibrate` also prints the retired-knob notice to
   **stderr** — an operator running it to size a host is exactly who needs to hear
   that a stale `estCoresPerSweep` is doing nothing (see the previous
@@ -6525,8 +6550,8 @@ knobs not yet audited here.
 | `autonomous.modelFallback.chain` | *(config only)* | `["fable", "opus", "sonnet"]` | The fallback ladder, strongest first (#13873); walked strictly **below** the configured model (never climbs; a configured model not in the chain never falls back). Blank/unrecognized entries are skipped, not fatal |
 | `autonomous.workFinder.enabled` | `LOOM_WORK_FINDER` | `false` | Master on/off for the finder loop. **Restart required** — read once, before the loop is spawned; flipping it in config alone does not start/stop an already-running daemon's loop (#5963) |
 | `autonomous.workFinder.intervalSecs` | `LOOM_WORK_FINDER_INTERVAL_SECS` | `60` | Zero/invalid → default. **Restart required** — the ticker is built once at startup with this period (#12090 follow-up) |
-| `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` | `3` | The per-machine **sweep-dispatch** admission knob since #4512, and the only sweep cap since #12406 — **it bounds sweeps only; role-runner agents are admitted outside it and carry their own `autonomous.roleRunner.maxConcurrent` ceiling (#6102)** — an operator ceiling, not a fixed target, tuned empirically from `loom-daemon calibrate` / `status`. Per-machine **and workload-dependent** (#4903): ~10+ on an 8-core API-bound (software) worker, but **2–3** on the same 8 cores running analog/simulation sweeps. **Hot-applies (#9060)** — re-read every multi-workspace tick, so a config edit takes effect on the next tick without a restart; the transition is logged once (`work_finder: configured_max A -> B (source=config)`). The **env override is restart-only** (process environment is fixed at launch) and, while set, shadows config — the daemon logs `maxConcurrent=N is IGNORED` when that happens. The startup log line names the resolved value and its layer, `source=env`/`config`/`default` (#6203). See [Sizing `maxConcurrent`](#sizing-maxconcurrent-per-machine-and-per-workload-4512-4903) below |
-| `autonomous.workFinder.buildBackoff.enabled` | *(config only)* | `true` | Build back-off on review + merge debt (#9410), per repo (#10624). While a repo's is engaged, no new issue build is admitted in that repo whatever its priority; only a verified red-main fix bypasses it. Reads the role runner's demand ledger, so it is inert with the role runner off. `false` → pre-#9410 admission. Non-bool → default. **Live**. See [Build back-off on review and merge debt](#build-back-off-on-review-and-merge-debt-9410) |
+| `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` | `3` | The host's **one agent budget** since #17548: the per-machine admission knob since #4512 and the only cap since #12406, shared by step dispatch **and** the role runner — every step, pending step spawn and role run holds one slot, none is reserved for either dispatcher, and the retired `autonomous.roleRunner.maxConcurrent` is ignored — an operator ceiling, not a fixed target, tuned empirically from `loom-daemon calibrate` / `status`. Per-machine **and workload-dependent** (#4903): ~10+ on an 8-core API-bound (software) worker, but **2–3** on the same 8 cores running analog/simulation sweeps. **Hot-applies (#9060)** — re-read every multi-workspace tick, so a config edit takes effect on the next tick without a restart; the transition is logged once (`work_finder: configured_max A -> B (source=config)`). The **env override is restart-only** (process environment is fixed at launch) and, while set, shadows config — the daemon logs `maxConcurrent=N is IGNORED` when that happens. The startup log line names the resolved value and its layer, `source=env`/`config`/`default` (#6203). See [Sizing `maxConcurrent`](#sizing-maxconcurrent-per-machine-and-per-workload-4512-4903) below |
+| `autonomous.workFinder.buildBackoff.enabled` | *(config only)* | `true` | Build back-off on review + changes + merge debt (#9410), per repo (#10624). While a repo's is engaged, no new issue build is admitted in that repo whatever its priority; only a verified red-main fix bypasses it. Reads the debt the step tick's own listing records (#17748), so it works with the role runner on or off. `false` → pre-#9410 admission. Non-bool → default. **Live**. See [Build back-off on review and merge debt](#build-back-off-on-review-and-merge-debt-9410) |
 | `autonomous.workFinder.buildBackoff.high` | *(config only)* | `40` | Engage a repo's back-off when **its own** `review + changes + merge` debt is **strictly above** this (#10624). Zero, negative or non-integer → default. **Live** |
 | `autonomous.workFinder.buildBackoff.low` | *(config only)* | `25` | Release a repo's back-off when its debt is **strictly below** this. Zero, negative or non-integer → default; `low >= high` rejects the pair (both fall back to `40`/`25`, one `WARN`). **Live** |
 | `autonomous.workFinder.buildBackoff.hostHigh` | *(config only)* | absent (off) | Optional host-wide ceiling (#10624): engage when the **host total** debt is strictly above this; while engaged, every repo's unstarred builds are held. Needs `hostLow` too. **Live** |
@@ -6556,7 +6581,7 @@ knobs not yet audited here.
 | `autonomous.workFinder.tickDeadlineSecs` | — | `90` | The wall-clock deadline of one work-finder tick body (#12074). Every forge read from the pre-dispatch holds through the step gather gets only the time left (its own timeout is clamped), a read past the deadline is not sent (a shed: the gather uses its last good listing, a fact keeps the value that passes the item), and once it passes no further repo is gathered: the tick draws from what it gathered, reports `loom.dispatch.gather_truncated`, and the next tick starts at the first repo skipped. The deadline clock starts after the tick's local pre-dispatch work (eager reclaim, CPU sample). At least one repo is gathered every tick, and its reads get at least 20 s even past the deadline. Inside the tick, a read whose readers are out of budget (a rate-limit back-off) is shed rather than moved to the writer App, whatever its class; any other cause (a failing gateway, a coverage miss) still reaches the writer. A repo whose gather was starved (failed, last-good only, or no open-PR listing) for 3 ticks in a row gets one tick on the writer: every budget shed is lifted for that tick, deferrable listings included. Three consecutive gateway attempts that time out or fail with an unmarked 5xx withdraw the gateway for the default window; any gateway answer, on any read path, resets the count. The step tick's open-PR listing stays a Gate read, with its last good copy standing in when it fails. The draw's own claim reads run outside the deadline. Positive integer seconds; anything else uses the default. **Hot-applies** (read at the start of each tick) |
 | `autonomous.workFinder.gatherConcurrency` | — | `8` | How many repos the step gather lists at once (#12256). The forge half of each repo's gather (the item and open-PR listings, hold markers, blocker states, the landed pre-filter, CI at a Judge head) runs on up to this many threads; each keeps the tick's read deadline (`tickDeadlineSecs`) and its starvation rules, and repos are taken in walk order, so a deadline still skips from the end. Stage-entry lookups, weighing and the draw stay serial and run in walk order, so the draw does not depend on which listing answered first. `1` restores the serial gather. Positive integer, at most 32; anything else uses the default. **Direct backend only (#12307, #12312):** the direct backend is the default (a daemon with no `forge.mirror` block always uses it); with `forge.mirror.discovery = "worklist"` the gather reads the tick's one in-memory snapshot, so the key is ignored (the gather is serial) and a one-time warning says so. **Hot-applies** (read at each tick) |
 | `autonomous.workFinder.spawnConcurrency` | — | `4` | How many step spawns the work finder's draw runs at once, each in a different repo (#12298). The draw fills its slots in rounds: each round draws one candidate for up to this many open slots, never two in one repo, runs the one-merge-per-repo gate for them in draw order, then spawns them together, so their resolvers, pre-claims and account-selection polls overlap. The child launches themselves stay serialised host-wide, at least `dispatchStaggerMs` apart across all repos (the #3887 startup-race gap, which is otherwise kept per repo), so a round never starts several children within milliseconds. Results are applied in draw order, and a refused slot draws again in the next round. Within one repo, claims and step-ledger writes stay one at a time and in order; `workFinder.maxConcurrent` and the free slots bound the tick. Before each round the shared GitHub rate-limit breaker is checked: when it has tripped since the tick started, the round is not spawned, its drawn candidates wait for a later tick (`deferred_capacity`, detail `rate_limit_breaker`), and the tick span records `loom.dispatch.spawn_hold`. The tick waits a bounded time on its spawns (#14560): no round starts once the draw has run 120 s (`spawn_hold` = `spawn_wait`), and a round that did start is waited on until then or for 30 s, whichever ends later. An attempt still running keeps going on its own and settles as usual (its `loom.dispatch.step` record carries the outcome). Until it does, it keeps its slot, its repo is left out of later draws (`deferred_capacity`, detail `spawn_pending`), and every tick logs a WARN with its age. `1` restores the serial spawns, which the tick waits for however long they take. Positive integer, at most 16; anything else uses the default. **Hot-applies** (read at each tick) |
-| `champion.mergeConcurrencyPerRepo` | `LOOM_CHAMPION_MERGE_CONCURRENCY` | `1` | How many Champion merge steps (`champion_merge` and `champion_hold_reevaluate`, which spawn the same role) may run at once in one repo (#13026). `1` is the serial lane of design §6: a second merge step in the repo leaves the draw pool as `merge_in_flight`. With N > 1 the repo defers its merge steps only once this host and the peers together have N merges in flight, and one tick spawns at most the free slots. `merge-pr.sh`'s head/base re-check and required-check freshness guard remain the only merge gate: a merge whose base moved re-validates or refuses. Set it in fleet `config.defaults` or per repo. Positive integer; zero, negative, fractional or non-numeric values use the default. Peers' merges count through the peer claim view, so the limit is fleet-wide only while peers are reachable (best effort, as before). The tick span records `loom.champion.merge_concurrency` (the largest value among the tick's repos) and `loom.champion.merges_in_flight`. **Queue-mode repos scale it with demand (#13367):** with `champion.mergeMode: queue` the effective limit is `clamp(ceil(eligible / laneK), configured value, 5)`, where `eligible` is the repo's `champion_merge` pool this tick, `laneK` is `autonomous.roleRunner.demandWidth.laneK` (default 10) and `5` is GitHub's default `max_entries_to_build` (the ruleset is not read per tick); the configured value is the floor, and a direct-mode repo keeps it unchanged. An approved PR flagged `loom:merge-conflict` is excluded before spawn as `PassReason::Conflicting` (Doctor's conflict queue owns it) and shows in `pick.decision` `excluded` with reason `conflicting`; the span's `loom.champion.merge_concurrency` is the effective limit. `loom.champion.merge_eligible` is the eligible `champion_merge` count summed across the tick's repos (`0`, not absent, when none). **Why is the merge queue half empty?** Group the tick spans (`loom.dispatch.draws` present) by `loom.champion.merge_eligible`, `loom.champion.merge_concurrency` and `loom.champion.merges_in_flight`: eligible high with in-flight below concurrency means the draw is the bottleneck (see `loom.dispatch.passes`); in-flight at concurrency means the limit is; eligible near zero means the debt is not approved yet. **Hot-applies** (read at each tick) |
+| `champion.mergeConcurrencyPerRepo` | `LOOM_CHAMPION_MERGE_CONCURRENCY` | `1` | How many Champion merge steps (`champion_merge` and `champion_hold_reevaluate`, which spawn the same role) may run at once in one repo (#13026). `1` is the serial lane of design §6: a second merge step in the repo leaves the draw pool as `merge_in_flight`. With N > 1 the repo defers its merge steps only once this host and the peers together have N merges in flight, and one tick spawns at most the free slots. `merge-pr.sh`'s head/base re-check and required-check freshness guard remain the only merge gate: a merge whose base moved re-validates or refuses. Set it in fleet `config.defaults` or per repo. Positive integer; zero, negative, fractional or non-numeric values use the default. Peers' merges count through the peer claim view, so the limit is fleet-wide only while peers are reachable (best effort, as before). The tick span records `loom.champion.merge_concurrency` (the largest value among the tick's repos) and `loom.champion.merges_in_flight`. **Queue-mode repos scale it with demand (#13367):** with `champion.mergeMode: queue` the effective limit is `clamp(ceil(eligible / K), configured value, 5)`, where `eligible` is the repo's `champion_merge` pool this tick, `K` is 10 (a constant since #17748, the retired role-runner lane rule's default) and `5` is GitHub's default `max_entries_to_build` (the ruleset is not read per tick); the configured value is the floor, and a direct-mode repo keeps it unchanged. An approved PR flagged `loom:merge-conflict` is excluded before spawn as `PassReason::Conflicting` (Doctor's conflict queue owns it) and shows in `pick.decision` `excluded` with reason `conflicting`; the span's `loom.champion.merge_concurrency` is the effective limit. `loom.champion.merge_eligible` is the eligible `champion_merge` count summed across the tick's repos (`0`, not absent, when none). **Why is the merge queue half empty?** Group the tick spans (`loom.dispatch.draws` present) by `loom.champion.merge_eligible`, `loom.champion.merge_concurrency` and `loom.champion.merges_in_flight`: eligible high with in-flight below concurrency means the draw is the bottleneck (see `loom.dispatch.passes`); in-flight at concurrency means the limit is; eligible near zero means the debt is not approved yet. **Hot-applies** (read at each tick) |
 | `forge.mirror.discovery` | — | `"direct"` | The discovery chain a daemon walks each step tick (#12311). Without `forge.mirror`, the worker lists per repo. A configured `forge.gateway` can still route listings for owners with a live gateway profile. With both blocks unset, the worker uses its own `gh` credential. With a `forge.mirror` block, `"direct"` (the default, including the retired `"per_call"` spelling, #12307) lists per repo. `"worklist"` uses one `GET /v1/mirror/worklist` per tick, conditional on the last `ETag` (a `304` reuses the one in-memory `(etag, body)`, which is replaced every tick, dropped on restart and never persisted or merged with change events). Select `"direct"` to bypass the worklist while keeping the change stream. On `"worklist"`, a failed request sends every requested repo to the fallback listing. If the response omits a repo, its status is not `ok`, or its watermark cannot vouch for it, only that repo falls back. The fallback tiers are outage modes and **capped**: a repo is listed at most once per work-finder interval (the backstop pace; between listings the tick draws from that repo's last listing, held in memory only), and a gateway reserve `429` ends the tick's discovery with `loom.discovery.fallback_reason = reserve`, draws from the last listing and leaves `rate_limit_breaker` alone. A repo no tier answers for is tier `none`: nothing is drawn from it that tick, and running sessions are unaffected. There is never a writer tier. The `loom.dispatch.tick` span records `loom.discovery.tier`. The `gateway` tier identifies the configured listing tier. Use `route` on `loom.forge.calls` to see the path each request took (see `telemetry-schema.md`). On a worklist host the step gather's per-item reads follow the snapshot too (#12317): CI at a Judge head comes from the PR's check summary (pending, started inside the 6-hour window, holds the step), and stage-entry time from the row's `labels_at`; `pr_planning` and `stage_entry.events` reads happen only for a head with no summary (counted in `loom.discovery.live_reads.ci`) or a row with no `labels_at`. Examples of calls that can still reach GitHub in worklist mode include the landed pre-filter's closes-graph (`loom.discovery.live_reads.landed`) and the hold markers of `loom:blocked` PRs (`loom.discovery.live_reads.markers`), both tagged `purpose = discovery`. The direct backend is unchanged. Claim, lease, label-transition and merge reads never read the snapshot. Replaces #12306's `autonomous.workFinder.discovery`, still read as an alias when this key is unset (`"mirror"` is `"worklist"`). **Hot-applies** (read at each tick) |
 | `forge.writeWorker.enabled` | `LOOM_FORGE_WRITE_WORKER` (`1`/`0`, overrides either way) | `false` | Send fleet roles' ordinary issue and PR comments and eligible priority-only filings through the `github-write` Worker instead of direct to GitHub on the dispatch credential (#17593). Off by default, and with it off nothing reads the caller key or opens a connection. Routed writes, direct writes with their reasons, and what a throttle or a policy refusal does: [`github-authentication.md` § Content-creating writes through the write Worker](github-authentication.md#content-creating-writes-through-the-write-worker-17593). Read by each command when it runs, from the workspace of its working directory |
 | `forge.writeWorker.createLabels` | — | `["loom:important", "loom:very-important"]` | The `loom:` labels the Worker's policy sets at create for this fleet's caller (#17593). A filing that asks for any other `loom:` label is filed direct without asking the Worker. The list replaces the default. Proposal and intake stage labels always keep a filing direct until the Worker can provide provenance accepted by the promotion gate |
@@ -6590,24 +6615,16 @@ knobs not yet audited here.
 | `autonomous.roleRunner.roles` | *(config only)* | the 7 **interval-default** roles (`architect` excluded, #5656) | Subset of `champion`/`curator`/`judge`/`doctor`/`auditor`/`guide`/`hermit`/`architect` to dispatch on the interval cadence; explicit empty array runs none. **The absent-key default is the interval-default subset, not the whole table**: `architect` is idle-addressable-only (see `onIdle` below) and is never swept in by the "unset ⇒ all defaults" fallback — naming it here explicitly is the deliberate opt-in to a timer-driven architect (1h cadence). **Allowlist, not an addition** — must be updated by hand when a new interval-default role ships, or it silently never dispatches (#5339); a non-empty pinned list missing an interval-default entry warns, once per resolved-config change, in one workspace-named aggregated line (#6163) (omitting `architect` never warns — that is correct, not stale; neither does omitting a role named in `onIdle`, which dispatches on the idle edge instead). Also resolved from each root's own config |
 | `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier. Below `roleIntervalSecs` for a role it names (#17558) |
 | `autonomous.roleRunner.roleIntervalSecs` | *(config only)* | *(unset)* | **Per-role cadence**, `{"<role>": N}` (#17558), between the env var and the uniform `intervalSecs`: **env > `roleIntervalSecs.<role>` > `intervalSecs` > the role's built-in**. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry; an absent or non-object map changes nothing. This is the key a [burst](#burst--loom-daemon-burst-17557) overlay names to quicken some roles and leave the rest alone — a burst's rows sit above the fleet tier and below `.loom-local/local.json`, so a host that wants a role to keep its own cadence through a burst sets that role here (or `roleIntervalSecs: null` to opt the whole map out). **Live**: the role loops re-resolve their interval whenever the burst overlay changes, so a quickened role's next tick moves up at once and returns to baseline at the burst's end, with no restart; a run already in flight is untouched |
-| `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | the 7 interval-default roles | **The ceiling on concurrently-running role agents (#6102)** — the role-runner counterpart of `workFinder.maxConcurrent`, which bounds sweep dispatch **only**. Counted **process-wide across every managed workspace and every role** (the host is shared; a per-root ceiling would bound nothing on a 25-workspace box) but resolved from each root's own config, like `architectMaxProposals`. Since #9391 role loops dispatch repositories **concurrently** (one instance per `(repository, role)`), bounded by this ceiling plus the per-role `roleMaxConcurrent` budgets. A tick that reaches it stops admitting and logs one `WARN` summary line per role; the deferred roots retry next tick — distinct from the `debug!`-level per-`(root, role)` overlap skip (#4364). Zero/non-integer at either tier drops to the next (a `0` ceiling is `enabled: false` spelled confusingly). **Live** — re-read every tick. See [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102) |
-| `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **3** at the default ceiling | **Per-role budget under the host ceiling (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the ceiling is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
-| `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven curator/auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main`, curator only with open `loom:triage` issues, guide only on a changed ready/backlog set; unobserved inputs fail open. A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven curator, auditor and guide triggers](#event-driven-curator-auditor-and-guide-triggers-10816) |
+| `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | — (**retired**) | **Retired and ignored (#17548).** It was the ceiling on concurrently-running role agents (#6102); role runs now take their slots from the host's one budget, `autonomous.workFinder.maxConcurrent`, so neither this key nor its env var changes admission, whatever its value. Both are still accepted: the daemon starts and logs one `WARN` per knob per process (`… is retired and ignored: step dispatch and the role runner share one host budget …`) — remove them to silence it. A host that set them to bound role load should set `autonomous.workFinder.maxConcurrent` to the total it wants instead. The per-role `roleMaxConcurrent` below still applies. See [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548) |
+| `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **1** at the fallback budget of 3 | **Per-role budget under the host budget (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the shared budget is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
+| `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main` and guide only on a changed ready/backlog set; unobserved inputs fail open. Curator is not gated here: it runs as a step (#11911). A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven auditor and guide triggers](#event-driven-auditor-and-guide-triggers-10816) |
 | `autonomous.roleRunner.eventTriggers.maxQuietSecs` | *(config only)* | `86400` | Quiet ceiling: a gated role that has not launched successfully for a root in this long launches anyway (trigger `floor`). Zero, negative or non-integer drops to the default. **Live** |
-| `autonomous.roleRunner.demandWidth.enabled` | *(config only)* | `true` | **Demand-weighted role admission (#9392).** `false` restores exactly the Phase 1 (#9391) admission: no demand-ledger reads, no reservation, no champion `loom:pr` count. A non-bool value drops to the default. Resolved per root, **live**. See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
-| `autonomous.roleRunner.demandWidth.perRun` | *(config only)* | `3` | `k` in the PR-role width `clamp(ceil(debt / k), 1, min(max, roleMaxConcurrent budget))`: queued PRs per role run. Zero, negative or non-integer drops to the default. **Live** |
-| `autonomous.roleRunner.demandWidth.max` | *(config only)* | `4` | Upper clamp on judge, doctor and champion width. Still capped by the role's `roleMaxConcurrent` budget, so at the default ceiling of 7 (budget 3) it binds only where the budget is 4 or more — demand never raises a role above its budget. Zero, negative or non-integer drops to the default. **Live** |
-| `autonomous.roleRunner.demandWidth.reserve` | *(config only)* | `true` | Champion-first ceiling reservation: admitting a role leaves free the unfilled `min(width, repositories with debt)` of each higher-priority PR role (champion > judge > doctor > others). `false` keeps the width but reserves nothing. **Live** |
-| `autonomous.roleRunner.demandWidth.nonPrFloor` | *(config only)* | `1` | Ceiling slots the reservation always leaves for non-PR roles: the reservation never exceeds `maxConcurrent − nonPrFloor`. Zero, negative or non-integer drops to the default. **Live** |
-| `autonomous.roleRunner.demandWidth.laneK` | *(config only)* | `10` | **Per-repository lane rule (#10630).** Debt items per lane: `lanes = clamp(ceil(repo debt / laneK), 1, cap)` for judge (review debt) and doctor (changes debt). Zero or non-integer drops to the default. Live. |
-| `autonomous.roleRunner.demandWidth.perRepoCap` | *(config only)* | `3` | **Per-repository lane cap (#10630).** Most judge runs (and doctor runs, unless `doctorMaxPerRepo` is set) one repository may hold at once; clamped to `8`. Live. |
-| `autonomous.roleRunner.demandWidth.doctorMaxPerRepo` | *(config only)* | `perRepoCap` | **Doctor-only cap override (#10632).** The most doctor runs one repository may hold at once: `clamp(ceil(repo changes debt / laneK), 1, doctorMaxPerRepo)`, from that repository's own ledger entry. Each lane is dispatched as `/loom:doctor <PR>` on a different assigned PR and counts against the host ceiling, doctor's budget and the reservation. `1` is the classic one doctor per repository. Zero, negative or non-integer drops to the default; values above `8` are clamped to `8`. Resolved per root, **live**. See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
-| `autonomous.roleRunner.demandWidth.staleSecs` | *(config only)* | `1800` | Demand-ledger entries older than this many seconds are stale; an axis with no fresh entry is unobserved and falls back to Phase 1 behaviour. The reservation and the #9410 build back-off sum only fresh entries; the PR-role **width** adds in every stale entry's last-known count (#9414), so it is unobserved only when the axis has no fresh entry or a zero total. Zero, negative or non-integer drops to the default. **Live** |
+| `autonomous.roleRunner.demandWidth.*` | *(config only)* | — | **RETIRED — removed (#17748).** The demand-weighted role width, the Champion-first ceiling reservation and the per-repository judge / doctor lanes it configured (`enabled`, `perRun`, `max`, `reserve`, `nonPrFloor`, `staleSecs`, `laneK`, `perRepoCap`, `doctorMaxPerRepo`) went with the role-runner dispatch of the item roles, which the step tick replaced. Every key under the block is ignored with one warning per key per process and never rejected, so a host that sets one keeps starting. `laneK` and `staleSecs` overrides no longer apply: the queue-mode merge limit's `K` is the constant 10, and the build back-off's reading is fresh for 30 min. Delete the block to silence the warning |
 | `autonomous.roleRunner.model` | *(config only)* | `sonnet` | Model every role child is pinned to via `--model` (#4501). Resolved through the same `resolve_dispatch_model` chain as sweep dispatch: this key > `autonomous.model` > shipped default; blanks treated as unset. A role child never inherits the account's interactive CLI default |
 | `autonomous.roleRunner.onIdle` | *(config only)* | `[]` (none) | Subset of all **8** shipped roles — the 7 above **plus `architect`**, which is reachable here and nowhere else by default (#5656) — to fire on the work-finder **idle edge** (#4364) — the non-idle → idle transition (0 in-flight sweeps AND nothing dispatched this tick), in addition to the interval cadence. Absent → none (opposite default from `roles`); unknown names ignored with a warning. Debounced to min 60s per (root, role) and skipped while that role's interval/idle run is in progress. **Requires the work finder enabled** to observe idleness (a startup warning fires if set with the work finder off). **Also gated by that same root's own `enabled`** (#4377) — see below |
 | `autonomous.roleRunner.onIdleMaxWait` | *(config only)* | *(unset — no promotion, today's idle-edge-only firing)* | **Per-role starvation guard for an `onIdle` role (#7511).** A `{"<role>": "<duration>"}` object (e.g. `{"hermit": "24h", "auditor": "72h"}`, duration strings `<n>s`/`<n>m`/`<n>h`/`<n>d`) naming the longest a role may go without a completed tick before it is **promoted** into the next interval-cadence pass — see [`onIdleMaxWait` — promoting a starved `onIdle` role](#onidlemaxwait--promoting-a-starved-onidle-role-7511) below |
 | `autonomous.roleRunner.architectMaxProposals` | `LOOM_ARCHITECT_MAX_PROPOSALS` | `5` | **Per-invocation** cap on how many proposal issues one `architect` dispatch may file (#5656) — the actuator-saturation limit of the idle-edge control loop. Passed to the session as `/loom:architect --max-proposals <n>`, which `architect.md` enforces as a hard ceiling. Per-repo on purpose (the workable cap grows with a repo's maturity — ~5 while work is narrow, 7+ once it fans out), so it is read from each root's own config. Zero/negative/non-integer at either tier drops to the next one (a cap of `0` would spend a whole session forbidden from producing anything). Ignored for every other role |
-| `autonomous.roleRunner.championMode` | *(config only)* | *(retired)* | **Retired by #11909.** Every role-runner Champion launch is `/loom:champion --non-item`: proposals (architect/hermit/auditor), epics, Doctor-cap parked PRs, rollout checks and the batch-wide Pass 0 / held-PR census. Curated-issue promotion and `loom:pr` merges are work-finder steps (`/loom:champion --issue N` / `--pr N`, `champion-targeted.md`). Any value is ignored with a warning |
+| `autonomous.roleRunner.championMode` | *(config only)* | *(retired)* | **Retired by #11909.** Every role-runner Champion launch is `/loom:champion --non-item`: proposals (architect/hermit/auditor), epics, Doctor-cap parked PRs, rollout checks and the batch-wide Pass 0 / held-PR census. Curated-issue promotion and `loom:pr` merges are work-finder steps (`/loom:champion --issue N` / `--pr N`, `champion-targeted.md`). The key has no modes left (#11911): it is still parsed, never rejected, and any value but `"non-item"` is ignored with one warning per value |
 | **`curator.backlogTarget`** *(retired, #12077)* | *(config only)* | *(ignored)* | **Retired; set it and the daemon logs one `WARN` per process, then ignores it.** It drove backlog-pressure admission (#11819) on role-runner Curator ticks only; Curator now runs as step-dispatch steps, which never read it. The `backlog.level` OTLP log and the `--backlog-level/--backlog-open/--backlog-target` Curator flags are gone with it. Remove the key from every config tier. |
 | **`autonomous.balance.idleGate`** *(retired, #13273)* | *(`LOOM_BALANCE_IDLE_GATE` ignored)* | *(ignored)* | **Retired; set it and the daemon logs one `WARN` per process, then ignores it.** It gated `hermit`/`architect` idle generation on an empty pipeline (#10817); it was default-off and never granted, so an `onIdle` edge now means a free host slot, as before it existed. The env var is ignored silently. Per-repo |
 | `autonomous.roleRunner.collisionDetection` | `LOOM_ROLE_RUNNER_DETECT_COLLISIONS` | inherits `autonomous.collisionDetection.enabled`, else `false` | Cross-host role-tick collision baseline (#4623). Detection only — a pre-tick probe of that role's own label queue, logged/counted, never acted on. Absent → falls through to #4085's shared toggle; see [Cross-host role-tick collision detection](#cross-host-role-tick-collision-detection-4623) |
@@ -7136,6 +7153,14 @@ topic (no new event topics). Gated to sweeps past startup so it never
 double-acts with the startup watchdog on the same tick. Defaults **on**; disable
 with `LOOM_SWEEP_REVIEW_STALL=0` or `autonomous.watchdog.reviewStall = false`.
 
+If the stalled sweep's issue already has an open linked PR, the re-dispatch is
+refused by the open-PR guard (#4123) and the watchdog stops there: it logs the
+refusal and starts nothing. The PR is an item the work finder draws as the
+Judge, Doctor or Champion step its labels call for, so it is not stranded.
+Until #11911 the watchdog converted that refusal into a daemon-spawned
+`/loom:sweep --prs <pr>` (#7649); the daemon no longer starts a PR-set sweep
+of its own.
+
 > **Root cause & scope (#3910).** The stall is a *harness-side* artifact — a
 > role subagent (`loom-judge`/`loom-doctor`) dispatched via the Claude Code
 > `Task` tool that hangs on an opaque long-running / wedged tool call, producing
@@ -7625,15 +7650,17 @@ re-check interval directly in its body:
 
 The value is a bare duration — an integer optionally followed by `s`
 (seconds, the default), `m` (minutes), `h` (hours), or `d` (days). The
-work-finder skips a candidate carrying this marker whenever its own forge
-`updatedAt` timestamp (already returned by the ETag-cached issue listing at
-zero extra cost) is still within the declared interval — every dispatch and
-every sweep-appended comment advances `updatedAt`, so it doubles as a
-"last checked" clock without the work finder maintaining a separate one.
-Reported as `recheck-interval-skip` on the per-tick summary line. Checked
-independently of and without reading `noop_cooldown` state — an issue can be
-in neither, either, or both cooldowns simultaneously, and clearing/setting
-one never touches the other. No config knob: this is a per-issue, not
+step tick (#17750) leaves a **Builder step** out of its draw whenever the
+issue's own forge `updatedAt` timestamp (already returned by the ETag-cached
+issue listing at zero extra cost) is still within the declared interval — every
+dispatch and every sweep-appended comment advances `updatedAt`, so it doubles as
+a "last checked" clock without the daemon maintaining a separate one. It is the
+weight-0 exclusion `recheck_interval` (skip reason `backoff`), counted on the
+tick's `recheck_interval` decision count, and drawn again once the window
+elapses. The marker binds the Builder step only: a Curator or Champion step on
+a carrying issue is drawn as before. Checked independently of and without
+reading the outcome ledger's cooldowns — an issue can be in neither, either, or
+both at once, and clearing/setting one never touches the other. No config knob: this is a per-issue, not
 per-workspace, declaration, and lives entirely in the issue body.
 
 **Host-affinity constraint (#7456).** Every mechanism above bounds *when* the
@@ -10658,6 +10685,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
         "cloneMaxAgeHours": 168,
         "cloneRemoveAfterHours": 720,
         "minIntervalSecs": 1800,
+        "seatWalkIntervalSecs": 21600,
         "dryRun": true
       }
     }
@@ -10675,6 +10703,39 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
+| `LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.seatWalkIntervalSecs` | env > config > default; floored at `minIntervalSecs`, capped at `604800` (7 days) | `21600` (6 h) |
+
+**Seat-walk cadence (#17497).** The private-workspace seat walk — the
+in-volume pass below that the eager pass and the scheduled reaper's tick both
+start — is not a cheap walk: for every seat volume on the host it runs Git's
+status over each linked checkout, seat after seat. On a 14-seat crew host a
+walk kept the disk busy for 351–1,178 s, and at `minIntervalSecs` (30 min)
+that was 38% of the day, most of what remained of the #17497
+`disk_io_busy` saturation once the seat volume sampler had slowed. So the two
+triggers wait for different intervals, in seconds:
+
+- the **eager pass** (free space below the floor) waits for `minIntervalSecs`
+  — 30 minutes, unchanged: pressure does not wait;
+- the **reaper's tick** (the routine walk above the floor, #15968) waits for
+  `seatWalkIntervalSecs` — 6 hours by default.
+
+Both share one host-wide clock: at most one walk is in flight, and a walk
+either path started resets both intervals. The seat-walk interval resolves
+**env > config > default**, is never shorter than `minIntervalSecs` (a
+configured or env value below it is raised to it) and never longer than
+604,800 s (7 days; a larger value is held there, so a typo cannot stop the
+routine walk). A zero, negative, fractional or unparseable value falls
+through to the next tier, as the other keys in this block do. It is read at
+each trigger, so a change takes effect at the next reaper tick or eager pass
+— no daemon restart. What the slower routine cadence costs: an eligible
+item waits at most one interval past its floor. That is small against
+scratch's `maxAgeHours` (24 h) and the clone windows (7 d, 30 d), and larger
+against a merged worktree's grace period (10 min by default), which an idle
+seat now settles within hours rather than within the half hour — a job
+admission on that seat still force-reaps a finished PR's worktrees at
+preparation (#14483), and a disk under pressure still gets the eager walk.
+Job admissions keep taking their own bounded maintenance turn
+(`maintenanceWindowSecs`) whatever this interval is.
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its
@@ -11910,7 +11971,7 @@ yields `not-running`.
 
 ### Autonomous periodic support-role runner (#4015)
 
-> **Step dispatch (#11894, live since #11909).** The item roles (Curator, Champion promote and merge, Judge, Doctor) are dispatched as steps by the work finder, never on these intervals: Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning, and `demandWidth` doesn't apply to them. Champion runs here as `/loom:champion --non-item` only; `championMode` is retired and ignored with a warning. The two concurrency budgets merge in #11911. See [`docs/design/work-finder-step-dispatch.md`](https://github.com/2AMLogic/loom/blob/main/docs/design/work-finder-step-dispatch.md) §12. The Judge CI gate (#12003) lives on the step path too (#12042): a Judge step whose PR head has CI running is a `ci_pending` pass until CI concludes, and a `ci_pending` no-op cools down for 10 min, not the 1 h no-op window ([`pr-planning.md`](pr-planning.md)).
+> **Step dispatch (#11894, live since #11909).** The item roles (Curator, Champion promote and merge, Judge, Doctor) are dispatched as steps by the work finder, never on these intervals: Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning, and the retired `demandWidth` block is ignored with a warning too (#17748). Champion runs here as `/loom:champion --non-item` only; `championMode` is retired and a value other than `"non-item"` is ignored with a warning. No daemon path spawns `/loom:sweep` on its own (#11911): the epic supervisor's per-child dispatch, the review-stall watchdog's PR-set conversion and Curator's event trigger are removed, and the daemon runs a sweep only when an attended caller asks for one (`DispatchSweep`). The two concurrency budgets are still separate; merging them is #17548. See [`docs/design/work-finder-step-dispatch.md`](https://github.com/2AMLogic/loom/blob/main/docs/design/work-finder-step-dispatch.md) §12. The Judge CI gate (#12003) lives on the step path too (#12042): a Judge step whose PR head has CI running is a `ci_pending` pass until CI concludes, and a `ci_pending` no-op cools down for 10 min, not the 1 h no-op window ([`pr-planning.md`](pr-planning.md)).
 
 Before this loop, the periodic **standalone** support roles — Champion,
 Curator, Judge, Auditor, Guide — ran ONLY via GitHub Actions cron
@@ -11991,16 +12052,10 @@ leaves the daemon's behavior byte-for-byte unchanged:
 |---------|-----------|------------|---------|
 | `LOOM_ROLE_RUNNER` | `autonomous.roleRunner.enabled` | env > config > default | `false` (off) |
 | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | `autonomous.roleRunner.intervalSecs` | env > config > default | per-role built-in (see above) |
-| `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | `autonomous.roleRunner.maxConcurrent` | env > config > default | the 7 interval-default roles (concurrent role-agent ceiling, #6102 — bounds the agents `workFinder.maxConcurrent` does not) |
+| `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | `autonomous.roleRunner.maxConcurrent` | — (**retired**) | ignored (#17548): role runs share the `LOOM_WORK_FINDER_MAX_CONCURRENT` / `autonomous.workFinder.maxConcurrent` budget; warned once per process while set |
 | — | `autonomous.roleRunner.roles` | config only | the 7 interval-default roles (`architect` excluded, #5656) |
-| — | `autonomous.roleRunner.roleMaxConcurrent` | config only | `max(1, maxConcurrent / 2)` per role (per-role budget under the host ceiling, #9391) |
-| — | `autonomous.roleRunner.demandWidth.enabled` | config only | `true` (demand-weighted width + Champion-first reservation, #9392; `false` = Phase 1 admission) |
-| — | `autonomous.roleRunner.demandWidth.perRun` | config only | `3` (queued PRs per role run in the width formula) |
-| — | `autonomous.roleRunner.demandWidth.max` | config only | `4` (width clamp, still capped by the role budget) |
-| — | `autonomous.roleRunner.demandWidth.reserve` | config only | `true` (Champion-first ceiling reservation) |
-| — | `autonomous.roleRunner.demandWidth.nonPrFloor` | config only | `1` (slots always left for non-PR roles) |
-| — | `autonomous.roleRunner.demandWidth.doctorMaxPerRepo` | config only | `3` (most doctor runs one repository may hold at once, each on its own assigned PR, #10632; `1` = one per repository) |
-| — | `autonomous.roleRunner.demandWidth.staleSecs` | config only | `1800` (ledger entries older than this are stale: unobserved for the reservation and the #9410 back-off, counted at their last-known value for PR-role width, #9414) |
+| — | `autonomous.roleRunner.roleMaxConcurrent` | config only | `max(1, maxConcurrent / 2)` per role (per-role budget under the shared host budget, #9391) |
+| — | `autonomous.roleRunner.demandWidth.*` | config only | — (**retired, #17748**: the block is ignored with one warning per key; role admission is Phase 1 only and the build back-off reads the step tick's own listing) |
 | — | `autonomous.roleRunner.onIdle` | config only | `[]` (none; may name any of the 8 shipped roles, `architect` included) |
 | — | `autonomous.roleRunner.model` | config only (`roleRunner.model` > `autonomous.model` > default) | `sonnet` (`DEFAULT_DISPATCH_MODEL`) |
 | — | `autonomous.roleRunner.effort` | config only (`roleEfforts.<role>@<runtime>` > `roleEfforts.<role>` > `roleRunner.effort` > Codex default `medium` > unset, #14017) | *(unset ⇒ **no** `--effort` argument on Claude and other runtimes; the runtime CLI's own session default, #8054. Codex launches with `medium`, never `none`, #14017)* |
@@ -12422,8 +12477,8 @@ per-invocation cap through as `/loom:architect --max-proposals <n>`; see
 **Champion runs non-item only (#11859, #11909).** Curated issues and `loom:pr`
 PRs are worked as per-item steps the work finder draws (`/loom:champion
 --issue N` / `--pr N`), so every interval and idle-edge Champion launch is
-`/loom:champion --non-item`. `championMode` is retired; see the config table
-above and `champion-targeted.md`.
+`/loom:champion --non-item`. `championMode` is retired and has no modes left
+(#11911); see the config table above and `champion-targeted.md`.
 
 
 `onIdle` (#4364) lists the subset of the shipped roles to *also* fire on the

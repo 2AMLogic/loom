@@ -3783,18 +3783,21 @@ deny	write-confinement	X=( "$(echo a b)" ) tee "{{REPO}}/evil.sh" < /dev/null		w
 ask	force-scope	X=(a b) git -C "{{REPO}}" push --for{{}}ce origin HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	array prefix before force push	
 allow	write-confinement	X=(a $X b) cd /tmp/x && echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	array element $X is not the command word; cd tracked	
 deny	write-confinement	X=(a b) $X && echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16986	unresolvable command word after array prefix -> unknown cwd	
-deny	write-confinement	! pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind ! is tracked	
-deny	write-confinement	time pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind time	
-deny	write-confinement	time -p pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind time -p	
-deny	write-confinement	if true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind then	
-deny	write-confinement	while true; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind do (while)	
-deny	write-confinement	for x in 1; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; done		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16989	pushd behind do (for)	
-deny	write-confinement	pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt		main-checkout		open-bug	#16989	popd behind ! restores main cwd	
-deny	write-confinement	pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt		main-checkout		open-bug	#16989	popd behind time restores main cwd	
+deny	write-confinement	! pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind ! is tracked	
+deny	write-confinement	time pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind time	
+deny	write-confinement	time -p pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind time -p	
+deny	write-confinement	if true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind then	
+deny	write-confinement	if false; then :; else pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind else	
+deny	write-confinement	if false; then :; elif true; then pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind elif	
+deny	write-confinement	while true; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (while)	
+deny	write-confinement	until false; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; break; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (until)	
+deny	write-confinement	for x in 1; do pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; done		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	pushd behind do (for)	
+deny	write-confinement	pushd /tmp >/dev/null; ! popd >/dev/null; echo hi > rel.txt		main-checkout			#16989	popd behind ! restores main cwd	
+deny	write-confinement	pushd /tmp >/dev/null; time popd >/dev/null; echo hi > rel.txt		main-checkout			#16989	popd behind time restores main cwd	
 deny	write-confinement	{ pushd "{{REPO}}" >/dev/null; echo hi > evil.sh; }		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	control: pushd in brace group	
 deny	write-confinement	! cd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16989	control: cd behind ! fails closed	
 deny	write-confinement	if true; then pushd {{WT}}/src; echo hi > f.sh; fi		worktree	LOOM_WORKTREE_PATH={{WT}}	pending-verdict	#16989	pushd behind keyword fails closed though bash writes in worktree	
-deny	write-confinement	pushd "/tmp/a" >/dev/null; if ( pushd "/tmp/b" >/dev/null ); then popd >/dev/null; fi; echo hi > f		main-checkout		open-bug	#16989	popd behind then returns to main checkout	
+deny	write-confinement	pushd "/tmp/a" >/dev/null; if ( pushd "/tmp/b" >/dev/null ); then popd >/dev/null; fi; echo hi > f		main-checkout			#16989	popd behind then returns to main checkout	
 deny	write-confinement	cd && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd goes to $HOME = main checkout; relative write lands there	
 deny	write-confinement	cd 2>/dev/null && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd with redirection goes to $HOME	
 deny	write-confinement	cd > /dev/null && echo hi > defaults/evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}} HOME={{REPO}}	open-bug	#16990	bare cd with spaced stdout redirect goes to $HOME	
@@ -3832,11 +3835,11 @@ ask	stash-scope	sudo cd "{{WT}}" >/dev/null; git stash clear		main-checkout			#1
 allow	stash-scope	cd "{{WT}}" >/dev/null; git stash drop		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17008	control: real cd into worktree	
 ask	stash-scope	cd "{{REPO}}" >/dev/null; sudo cd /tmp; git stash drop		worktree	LOOM_WORKTREE_PATH={{WT}}		#17008	control: still asks (now citing main checkout)	
 ask	stash-scope	git stash drop		main-checkout			#17008	control: bare stash drop in main checkout	
-deny	write-confinement	pushd /tmp/x | cat; echo hi > rel.txt		main-checkout		open-bug	#17011	pushd in pipeline element changes no parent cwd	
-deny	write-confinement	pushd /tmp/x >/dev/null | cat; echo hi > rel.txt		main-checkout		open-bug	#17011	redirected pushd in pipeline element	
-deny	write-confinement	pushd /tmp/x >/dev/null & echo hi > rel.txt		main-checkout		open-bug	#17011	backgrounded pushd changes no parent cwd	
-deny	write-confinement	cd /tmp/x | cat; echo hi > rel.txt		main-checkout		open-bug	#17011	cd in pipeline element	
-deny	write-confinement	git -C /tmp/x status | cat; cd /tmp/x | cat; echo hi > rel.txt		main-checkout		open-bug	#17011	cd as middle pipeline element	
+deny	write-confinement	pushd /tmp/x | cat; echo hi > rel.txt		main-checkout			#17011	pushd in pipeline element changes no parent cwd	
+deny	write-confinement	pushd /tmp/x >/dev/null | cat; echo hi > rel.txt		main-checkout			#17011	redirected pushd in pipeline element	
+deny	write-confinement	pushd /tmp/x >/dev/null & echo hi > rel.txt		main-checkout			#17011	backgrounded pushd changes no parent cwd	
+deny	write-confinement	cd /tmp/x | cat; echo hi > rel.txt		main-checkout			#17011	cd in pipeline element	
+deny	write-confinement	git -C /tmp/x status | cat; cd /tmp/x | cat; echo hi > rel.txt		main-checkout			#17011	cd as middle pipeline element	
 deny	write-confinement	(cd /tmp/x | cat); echo hi > rel.txt		main-checkout			#17011	control: subshell group restores cwd	
 allow	write-confinement	cd /tmp/x && echo hi > rel.txt		main-checkout			#17011	control: real cd to /tmp/x	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; p${X}ushd /tmp/x >/dev/null; popd >/dev/null; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17012	popd after unknown command word must not restore stale stack	
@@ -3894,7 +3897,7 @@ deny	write-confinement	pushd "{{WT}}/src" >/dev/null; (cd "{{REPO}}" >/dev/null;
 deny	write-confinement	(cd "{{REPO}}" >/dev/null; echo hi > rel.txt)		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	control: plain subshell cd to main	
 allow	write-confinement	( cd "{{REPO}}" >/dev/null; echo hi > /tmp/loom-case-a.txt ); echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17027	real subshell close restores worktree cwd	
 deny	write-confinement	( case $x in y) ;; esac; cd "/tmp/x" ); echo hi > f		main-checkout		open-bug	#17027	case ) closing subshell early must not leak inner cd	
-deny	write-confinement	pushd "/tmp/x" >/dev/null; ( cd "/tmp/x"; pushd "/tmp/x" >/dev/null ); popd >/dev/null; echo hi > probe.txt		main-checkout		open-bug	#17038	pushd inside subshell must not outlive its )	
+deny	write-confinement	pushd "/tmp/x" >/dev/null; ( cd "/tmp/x"; pushd "/tmp/x" >/dev/null ); popd >/dev/null; echo hi > probe.txt		main-checkout			#17038	pushd inside subshell must not outlive its )	
 deny	write-confinement	pushd "/tmp/x" >/dev/null; popd >/dev/null; echo hi > probe.txt		main-checkout			#17038	control: pushd/popd back to main checkout	
 deny	write-confinement	echo hi > probe.txt		main-checkout			#17038	control: relative write in main checkout	
 allow	write-confinement	popd; echo hi > f		worktree	LOOM_WORKTREE_PATH={{WT}}		#17040	bare popd with no pushd in command stays a no-op	
@@ -3911,14 +3914,14 @@ deny	primary-checkout	cd -P {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_
 deny	primary-checkout	cd -- {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	cd -- before primary checkout dir	
 deny	primary-checkout	cd -L -P -- {{REPO}} && git checkout -b x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	several cd options then checkout -b	
 deny	primary-checkout	cd -P {{REPO}} && gh pr checkout 7		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17056	cd -P then gh pr checkout in primary	
-deny	write-confinement	mv {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv removes a main-checkout source	
-deny	write-confinement	mv {{REPO}}/f {{OUT}}/		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv main-checkout source into dir	
+deny	write-confinement	mv {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv removes a main-checkout source	
+deny	write-confinement	mv {{REPO}}/f {{OUT}}/		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv main-checkout source into dir	
 allow	write-confinement	cp {{REPO}}/defaults/hooks/g {{OUT}}/f		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	cp only reads its main-checkout source	
 deny	write-confinement	mv -t {{OUT}} {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv -t with main-checkout source	
 allow	write-confinement	cp -t {{OUT}} {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	cp -t only reads main-checkout source	
 deny	write-confinement	mv a b {{REPO}}/dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	destination in main checkout	
 allow	write-confinement	mv a b {{OUT}}/dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	worktree sources moved outside repo	
-deny	write-confinement	mv {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17058	mv main-checkout source into worktree	
+deny	write-confinement	mv {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	mv main-checkout source into worktree	
 allow	write-confinement	cp {{REPO}}/defaults/hooks/g .		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	cp main-checkout file into worktree	
 allow	write-confinement	mv a b dir		worktree	LOOM_WORKTREE_PATH={{WT}}		#17058	all-relative mv inside worktree	
 deny	masking	echo hi ;# don't{{NL}}cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17060	;# starts a comment; its apostrophe must not hide next line	
@@ -3949,15 +3952,15 @@ allow	rm-scope	X=a cd /tmp && r{{}}m -rf local-note		outside			#17063	prefixed c
 ask	other	env X="$(echo a b)" systemctl stop loom-daemon		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17063	env assignment with spaced substitution value hides systemctl	
 deny	rm-scope	env r{{}}m -rf /opt/x		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17063	rm behind env wrapper outside repo	
 deny	rm-scope	command r{{}}m -rf /opt/x		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17063	rm behind command wrapper outside repo	
-deny	write-confinement	echo a\; cd /tmp/x; echo pwned > README.md		main-checkout		open-bug	#17064	cd behind escaped ; is an echo argument	
-deny	write-confinement	echo a\& cd /tmp/x; echo pwned > README.md		main-checkout		open-bug	#17064	cd behind escaped &	
-deny	write-confinement	echo a\| cd /tmp/x; echo pwned > README.md		main-checkout		open-bug	#17064	cd behind escaped pipe	
-deny	write-confinement	echo a\; cd /tmp/x; echo pwned > .loom/config.json		main-checkout		open-bug	#17064	phantom cd then write to .loom/config.json	
+deny	write-confinement	echo a\; cd /tmp/x; echo pwned > README.md		main-checkout			#17064	cd behind escaped ; is an echo argument	
+deny	write-confinement	echo a\& cd /tmp/x; echo pwned > README.md		main-checkout			#17064	cd behind escaped &	
+deny	write-confinement	echo a\| cd /tmp/x; echo pwned > README.md		main-checkout			#17064	cd behind escaped pipe	
+deny	write-confinement	echo a\; cd /tmp/x; echo pwned > .loom/config.json		main-checkout			#17064	phantom cd then write to .loom/config.json	
 deny	write-confinement	echo "a; cd /tmp/x"; echo pwned > README.md		main-checkout			#17064	control: quoted separator is data	
 ask	force-scope	echo a\; cd {{WT}}; git reset --hard origin/feature/issue-1		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17064	phantom cd; reset runs in main checkout	
 ask	force-scope	echo a\; cd {{WT}}; git push --for{{}}ce		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17064	phantom cd; force push runs in main checkout	
 ask	stash-scope	echo a\; cd {{WT}}; git stash pop		main-checkout			#17064	phantom cd; stash pop runs in main checkout	
-allow	write-confinement	cd {{REPO}}; echo a\; cd src; echo pwned > ../README.md		main-checkout		open-bug	#17064	phantom cd untracked; write lands in checkout's parent	
+allow	write-confinement	cd {{REPO}}; echo a\; cd src; echo pwned > ../README.md		main-checkout			#17064	phantom cd untracked; write lands in checkout's parent	
 deny	write-confinement	cat | cd /tmp/x; echo hi > rel.txt		main-checkout		open-bug	#17066	cd as last pipeline element runs in a child	
 allow	write-confinement	cd "{{REPO}}" | cat; echo hi > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17066	from worktree: piped cd to main is no cd, write stays in worktree	
 allow	write-confinement	pushd /tmp/x >/dev/null; popd | cat; echo hi > rel.txt		main-checkout		open-bug	#17066	piped popd does not return to main checkout	
@@ -4265,3 +4268,35 @@ deny	heredoc	width=1{{NL}}value=$(( 1 << width )){{NL}}printf '%s\n' "first line
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}{{TAB}}EOF{{NL}}# $( halt )		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	tab-indented EOF does not close plain <<EOF; #-led span stays live	
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}{{TAB}}EOF{{NL}}# $( halt ){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	same with a real EOF after the #-led line	
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}# $( halt ){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	control: no tab indent	
+#
+# --- saved from PRs closed under #17177, 2026-12-23 (source = #NNNN) ---
+# Cases those PRs tested that no row above covered: #17303 from PR #17308, #17011 from PR #17066,
+# #17064 from PR #17082. status=open-bug: the bash guard at this commit gets the row wrong.
+deny	write-confinement	case a in a) pushd {{REPO}} >/dev/null; echo x > rel.txt;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17303	pushd in a case arm into the main checkout	
+deny	write-confinement	case a in a) pushd {{REPO}} >/dev/null; echo x | tee rel.txt;; esac		worktree	LOOM_WORKTREE_PATH={{WT}}		#17303	same, written by tee	
+deny	write-confinement	case a in a) pushd {{REPO}} >/dev/null; echo x > rel.txt;; esac &		worktree	LOOM_WORKTREE_PATH={{WT}}		#17303	same, case in the background	
+deny	write-confinement	pushd /tmp >/dev/null; case a in a) popd >/dev/null; echo x > rel.txt;; esac		main-checkout			#17303	popd in a case arm returns to the main checkout	
+deny	write-confinement	pushd {{REPO}} >/dev/null; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17303	control: pushd at top level	
+allow	write-confinement	pushd {{REPO}} >/dev/null; popd >/dev/null; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17303	control: popd at top level returns to the worktree	
+deny	write-confinement	cat | { cd /tmp/x; echo x > rel.txt; }		main-checkout		open-bug	#17011	cd in a piped group is unresolved, not followed	
+deny	write-confinement	pushd {{REPO}}; shopt -u lastpipe; true | popd; popd; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17011	popd that may run in a child shell leaves the stack unknown	
+deny	write-confinement	pushd {{REPO}}; shopt -u lastpipe; true | pushd {{WT}}/src; popd; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17011	pushd that may run in a child shell leaves the stack unknown	
+deny	write-confinement	pushd {{WT}}/src; shopt -u lastpipe; true | popd -n; popd; echo x > rel.txt		main-checkout			#17011	popd -n that may run in a child shell leaves the stack unknown	
+deny	write-confinement	shopt -so monitor; true | cd {{WT}}/src; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17011	shopt -o changes job control, so where cd runs is unknown	
+deny	write-confinement	set -o "$option"; true | cd {{WT}}/src; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17011	an expanded option name can select monitor	
+deny	write-confinement	if true; then 'command' -p builtin -- shopt -ou 2>&1 monitor; fi; true | cd {{WT}}/src; echo x > rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17011	wrapped shopt whose option name follows a redirection	
+ask	force-scope	cd {{WT}} | cat; git reset --hard origin/feature/issue-1		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17011	piped cd; reset runs in the main checkout	
+ask	force-scope	cd {{WT}} >/dev/null & git reset --hard origin/feature/issue-1		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17011	backgrounded cd; reset runs in the main checkout	
+allow	force-scope	cd {{REPO}} | cat; git reset --hard HEAD~1		worktree	LOOM_FORCE_SCOPE=protected	open-bug	#17011	piped cd to the main checkout; reset runs in the worktree	
+ask	force-scope	if shopt -s lastpipe; then :; fi; true | cd {{REPO}}; git reset --hard HEAD~1		worktree	LOOM_FORCE_SCOPE=protected		#17011	conditional lastpipe leaves the checkout unknown	
+ask	stash-scope	cd {{WT}} | cat; git stash pop		main-checkout			#17011	piped cd; stash pop runs in the main checkout	
+ask	stash-scope	cd {{WT}} >/dev/null & git stash pop		main-checkout			#17011	backgrounded cd; stash pop runs in the main checkout	
+allow	stash-scope	cd {{REPO}} | cat; git stash pop		worktree		open-bug	#17011	piped cd to the main checkout; stash pop runs in the worktree	
+ask	stash-scope	shopt -so monitor; true | cd {{REPO}}; git stash pop		worktree			#17011	job control change leaves the checkout unknown	
+ask	force-scope	echo a\& cd {{WT}}; git reset --hard origin/feature/issue-1		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17064	phantom cd behind escaped &; reset runs in the main checkout	
+ask	force-scope	echo a\| cd {{WT}}; git push --for{{}}ce		main-checkout	LOOM_FORCE_SCOPE=protected	open-bug	#17064	phantom cd behind escaped pipe; force push runs in the main checkout	
+ask	stash-scope	echo a\& cd {{WT}}; git stash pop		main-checkout			#17064	phantom cd behind escaped &; stash pop	
+ask	stash-scope	echo a\| cd {{WT}}; git stash pop		main-checkout			#17064	phantom cd behind escaped pipe; stash pop	
+ask	stash-scope	echo a\; cd {{WT}}; git stash drop		main-checkout			#17064	phantom cd; stash drop	
+ask	stash-scope	echo a\; cd {{WT}}; git stash clear		main-checkout			#17064	phantom cd; stash clear	
+allow	stash-scope	echo a\; cd {{REPO}}; git stash pop		worktree		open-bug	#17064	phantom cd to the main checkout; stash pop runs in the worktree	

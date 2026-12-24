@@ -1417,6 +1417,70 @@ mod held_at_head {
         }
     }
 
+    /// #16710: a protected merge waiting at its live head needs a host
+    /// checkout. An ordinary merge, a hold of another class, a moved head and
+    /// an unknown one do not, so private seats keep taking those.
+    #[test]
+    fn only_a_protected_merge_at_its_live_head_needs_a_host_checkout() {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        use step_item::TrustedComments;
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            vec![],
+        );
+        let marked = |state: &str, sha: &str| {
+            let body = format!(
+                "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={sha} -->\n\
+                 <!-- champion:protected-merge state={state} head={sha} -->"
+            );
+            let record = serde_json::json!({"id": 1, "body": body, "created_at": RECORD_TIME,
+                "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+                "author_association": "MEMBER"});
+            TrustedComments::filtered(&policy, vec![record])
+        };
+        let placed = |labels: &[&str], markers: PullMarkers, live: &HashMap<u32, String>| {
+            let rows = vec![row(5, labels, "", true)];
+            let pulls = vec![pull_from_row(&rows[0], markers.clone())];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            items[0].second_review = None;
+            let by_pr = HashMap::from([(5, markers)]);
+            protected_merges_at_head(&mut items, &by_pr, live);
+            (items[0].step().map(StepRole::from), items[0].host_checkout)
+        };
+        let from = |state: &str| {
+            let mut m = PullMarkers::from_trusted(&marked(state, HEAD), "o/r", 5);
+            m.second_review = None;
+            m
+        };
+        let held = ["loom:pr", "loom:blocked"];
+        let merge = Some(StepRole::ChampionMerge);
+        assert_eq!(from("waiting").protected_waiting_head.as_deref(), Some(HEAD));
+        assert_eq!(placed(&held, from("waiting"), &map(HEAD)), (merge, true));
+        let moved = "f".repeat(40);
+        assert_eq!(placed(&held, from("waiting"), &map(&moved)), (merge, false));
+        assert_eq!(placed(&held, from("waiting"), &HashMap::new()), (merge, false));
+        for other in ["operator", "independent"] {
+            assert!(from(other).protected_waiting_head.is_none(), "{other}");
+            assert!(!placed(&held, from(other), &map(HEAD)).1, "{other}");
+        }
+        assert_eq!(placed(&["loom:pr"], PullMarkers::default(), &map(HEAD)), (merge, false));
+        // The Judge step of the same PR keeps every seat.
+        let mut review = from("waiting");
+        review.second_review = Some(step_item::SecondReview {
+            head: HEAD.to_string(),
+            exclude_runtimes: vec!["claude".to_string()],
+        });
+        assert_eq!(placed(&held, review, &map(HEAD)), (Some(StepRole::Judge), false));
+    }
+
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {
@@ -4871,6 +4935,8 @@ esac"#,
                 merges_in_flight: 0,
                 writer_hold: None,
                 spawn_pending: false,
+                halt_cause: None,
+                surfaces: Default::default(),
             };
             let reevals = HashMap::from([(0, gathered.reevals)]);
             let mut rows = state_rows(&[workspace], &reevals, &PoolKnobs::default());
@@ -6300,4 +6366,55 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     assert!(fetched, "the review listing is re-read under the new policy");
     assert_ne!(seen, unseen);
     assert_eq!(read(&wide), (seen, false));
+}
+
+/// #17750: the rows carry what the draw's gates read — the issue's own
+/// re-check window (#6685), its `## Affected Files` surface (#9781) and its
+/// open native sub-issues (#11483) — with no forge call beyond the listing.
+#[test]
+fn rows_carry_the_recheck_window_the_surface_and_the_sub_issue_count() {
+    use crate::work_finder::step_item::{PassReason, Step};
+    use std::collections::BTreeSet;
+
+    let marker = "<!-- loom:recheck-interval=6h -->";
+    let surface = "## Affected Files\n- `src/a.rs`\n- `docs/b.md`\n";
+    let mut within = row(1, &["loom:issue"], &format!("{surface}\n{marker}"), false);
+    within.updated_at = Some("2026-10-02T00:00:00Z".to_string());
+    let mut parent = row(2, &["loom:issue"], "", false);
+    parent.open_sub_issues = Some(3);
+    let mut over = row(3, &["loom:issue"], marker, false);
+    // A marker without a well-formed value declares nothing.
+    over.body = Some("<!-- loom:recheck-interval=5w -->".to_string());
+    let rows = vec![within, parent, over];
+
+    let pulls = Vec::new();
+    let inputs = build_inputs(
+        &rows,
+        pulls,
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    assert_eq!(inputs.issues[0].open_sub_issues, None);
+    assert_eq!(inputs.issues[1].open_sub_issues_blocking(), Some(3));
+    assert_eq!(inputs.issues[2].open_sub_issues, None);
+
+    let items = step_item::classify(&inputs);
+    assert_eq!(items[1].verdict, Verdict::Pass(PassReason::TrackingParent));
+    assert_eq!(items[0].verdict, Verdict::Step(Step::Builder));
+
+    let draw = draw_inputs(items, &rows, |_, _| None);
+    let t = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    assert_eq!(draw[0].recheck_until, Some(t("2026-10-02T06:00:00Z")));
+    assert_eq!(
+        draw[0].surface,
+        Some(BTreeSet::from(["docs/b.md".to_string(), "src/a.rs".to_string()]))
+    );
+    assert_eq!(draw[1].recheck_until, None, "no marker");
+    assert_eq!(draw[1].surface, None, "no section");
+    assert_eq!(draw[2].recheck_until, None, "an unknown unit declares nothing");
 }

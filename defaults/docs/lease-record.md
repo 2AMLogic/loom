@@ -166,8 +166,8 @@ cannot tell them apart, and must not try to.
 | Writer | When | Code |
 |---|---|---|
 | **Daemon dispatch** (#6179) | Immediately after a confirmed `flip_label_to_building` | `SweepRegistry::write_lease_comment` (`loom-daemon/src/sweep_registry/guards.rs`) |
-| **In-session sweep** (#6320) | Per-issue pre-flight Step 1b, for every candidate the daemon did *not* claim (operator `/loom:sweep`, `--no-daemon`, GH Actions cron) | `defaults/scripts/sweep-lease-publish.sh publish` |
-| **In-session builder** (#8193) | Inside `worktree.sh`, which every builder runs immediately after claiming — so it covers a `/loom:builder` run with no sweep orchestrator above it | `loom-daemon lease ensure <N>` (`loom-daemon/src/cli/lease_ensure.rs`), which calls the same `sweep-lease-publish.sh` |
+| **In-session sweep** (#6320) | Per-issue pre-flight Step 1b, for every candidate the daemon did *not* claim (operator `/loom:sweep`, `--no-daemon`, GH Actions cron) | `defaults/scripts/sweep-lease-publish.sh publish` — an `exec` stub over `loom-daemon lease publish` wherever the selected binary serves it, the shell publisher elsewhere (#17628) |
+| **In-session builder** (#8193) | Inside `worktree.sh`, which every builder runs immediately after claiming — so it covers a `/loom:builder` run with no sweep orchestrator above it | `loom-daemon lease ensure <N>` (`loom-daemon/src/cli/lease_ensure.rs`), which calls the same `sweep-lease-publish.sh`, or the native `lease publish` itself where that script is not installed (#17628) |
 | **Direct hand-claim** (#9453) | A manual claim lane that does NOT go through `worktree.sh` (e.g. Superset-managed worktrees + pi subagents claiming via `gh issue edit` per CLAUDE.md manual mode) — it MUST call the same `lease ensure <N> --watch-pid …` itself, right after the label flip (CLAUDE.md Builder step 2) | the same `loom-daemon lease ensure <N>` |
 
 **Why the third writer exists.** The second one closes the hole for a sweep,
@@ -557,7 +557,12 @@ its `host=` field still names this sweep's own host (an optional
 `--sweep-id ID` — which the Builder recipe passes as `$LOOM_SWEEP_ID` when
 set, #15043 — additionally requires the lease's `sweep=` to equal `ID`, so
 same-host peer dispatches on a shared worker are told apart; callers
-omitting the flag keep host-only matching). It is wired into the
+omitting the flag keep host-only matching). Since #17630 that shell is the
+compatibility path: when the binary `loom_select_lease_bin` selected serves
+`lease fence`, the script `exec`s it and `loom-daemon`'s Rust
+(`cli/lease_fence.rs`) runs this same recipe — the same trusted read every
+other lease verb makes, the same parsers, the same exit codes and
+diagnostics. It is wired into the
 Builder phase immediately before `git push` + opening the PR
 (`defaults/roles/builder-pr.md` § "Lease Fencing: Confirm You Still Own the
 Claim") — on either failure (expired AND owned by this sweep's own host,

@@ -222,7 +222,8 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 /// can leave the observed rollup green, so that wait stays time-only. A
 /// generic exit 7 may be an unavailable merge queue and also stays timed. Every
 /// other gate is a read that failed (`facts_unread`), a placement or guard
-/// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
+/// miss (`broker_unavailable`, `host_checkout_required`, `pin_missing`,
+/// `guard_refused`), a wait that
 /// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
 /// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
 /// failure does not establish an unchanged PR, so none of them sends inputs.

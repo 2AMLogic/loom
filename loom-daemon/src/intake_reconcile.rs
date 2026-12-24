@@ -9,8 +9,9 @@
 //! digest ([`crate::stale_blocked::digest`], #17660): an informational issue
 //! that stays out of the queue with or without a label.
 //!
-//! Called from the work finder's per-root listing, i.e. only after the
-//! rate-limit breaker has passed. Idempotent: a labeled issue drops out of the
+//! Called by the step driver once per root, before it gathers them
+//! (`step_dispatch::driver::StepDriver::tick`, #17750), so the same tick's
+//! listing sees the labels it applied. Idempotent: a labeled issue drops out of the
 //! next listing, and an already-lifecycle-labeled issue is never selected. Uses
 //! REST (`gh api`) only, batch-capped per pass, and never fails the tick. The
 //! listing is [`crate::forge_listing::list_open_issues_cached_all_as`], the
@@ -163,8 +164,9 @@ fn inline_pass_due(
 /// Run the pass for `root` if enabled and due. Returns issues labeled or
 /// demoted.
 pub fn maybe_run(gh_bin: &Path, root: &Path) -> usize {
-    // Unit tests of other modules drive GhWorkSource with real/fake `gh`; the
-    // pass is exercised directly via `run_once` instead.
+    // The step driver's unit tests drive the gather with real/fake `gh`; the
+    // pass is exercised directly via `run_once` instead, and the driver
+    // through its `intake` seam.
     // W7: with the singleton configured and a captain declared, the captain's
     // own task runs intake; no host runs it inline. Checked before `due` so a
     // host that takes intake back runs its first pass at once.

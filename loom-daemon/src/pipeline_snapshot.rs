@@ -23,8 +23,8 @@
 //! one unreachable repo (network outage, `gh` not authenticated for that
 //! remote, a Gitea-only repo `gh` cannot talk to at all) degrades to `?` for
 //! *that* field only and never sinks the rest of the snapshot. This mirrors
-//! the work-finder's per-workspace error-handling rule (`tick_multi` in
-//! [`crate::work_finder`]): a forge failure aborts only the one workspace's
+//! the work-finder's per-workspace error-handling rule (the step tick's
+//! per-repo listing, [`crate::step_dispatch`]): a forge failure aborts only the one workspace's
 //! read for that tick, never the whole multi-repo pass.
 //!
 //! # Parallelism

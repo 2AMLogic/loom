@@ -32,6 +32,13 @@ pub enum Request {
     /// it asks here instead of requiring an exported variable. Answered
     /// with [`Response::PrimaryWorkspaceRoot`]; carries only the path.
     GetPrimaryWorkspaceRoot,
+    /// Persist the admitted head in the workspace this daemon reconciles.
+    RegisterMainCiWatch {
+        repo: String,
+        pr: u64,
+        head: String,
+        by: String,
+    },
     /// Run one `loom-daemon burst` verb on this host (#17560): the captain's
     /// switch, for an attended MCP session. Answered in `handle_client` (it
     /// needs `fallback_root`, the daemon's own workspace) with
@@ -524,6 +531,13 @@ pub enum Response {
     /// absolute primary workspace root, and nothing else.
     PrimaryWorkspaceRoot {
         path: String,
+    },
+    MainCiWatchRegistered {
+        repo: String,
+        pr: u64,
+        head: String,
+        state: String,
+        root: PathBuf,
     },
     /// Result of [`Request::Burst`] (#17560).
     Burst(BurstReply),
@@ -1249,7 +1263,9 @@ pub struct DaemonStatusReport {
     #[serde(default)]
     pub cpu_idle_fraction: Option<f64>,
     /// Whether in-flight occupancy has actually reached the dynamic cap
-    /// (`in_flight.len() >= dynamic_cap`) — i.e. the cap is *currently binding*,
+    /// (`in_flight.len() + active_role_agents >= dynamic_cap` since #17548:
+    /// steps and role runs hold slots of the one budget; before it,
+    /// `in_flight.len() >= dynamic_cap`) — i.e. the cap is *currently binding*,
     /// not merely the smallest ceiling (#4031). When `false`, no resource term
     /// (tokens/disk/ceiling) is the limiter — the limiter is **work availability**,
     /// and the status renderer suppresses the "token-bound" diagnosis rather than
@@ -1704,16 +1720,15 @@ pub struct DaemonStatusReport {
     /// compatible (an absent field parses as `0`).
     #[serde(default)]
     pub active_role_agents: usize,
-    /// The concurrent role-agent ceiling this daemon resolved for its primary
-    /// workspace (#6102) — env > `autonomous.roleRunner.maxConcurrent` >
-    /// [`crate::role_runner::default_max_concurrent`], via
-    /// [`crate::role_runner::resolve_max_concurrent`].
+    /// The host budget's ceiling this daemon last published (#17548): the
+    /// `autonomous.workFinder.maxConcurrent` that step dispatch and the role
+    /// runner share, resolved from the primary workspace (env > `hyperparameters`
+    /// > `autonomous.workFinder.maxConcurrent` > the fallback of 3).
     ///
-    /// This is a **separate** ceiling from the sweep dynamic cap
-    /// ([`Self::dynamic_cap`]): `autonomous.workFinder.maxConcurrent` bounds
-    /// sweep dispatch only, and role agents are never routed through
-    /// work-finder admission. Both numbers are reported so `status` can state
-    /// the total agent budget instead of implying one knob covers it.
+    /// The same number as the sweep cap ([`Self::dynamic_cap`]): since
+    /// #17548 role agents take their slots from the one budget and no slot is
+    /// reserved for either dispatcher. Before, this was the role runner's own
+    /// `autonomous.roleRunner.maxConcurrent` ceiling, since retired.
     ///
     /// `None` for a pre-#6102 wire payload / an older daemon that does not
     /// report one — never conflate that with "unbounded".
@@ -3494,9 +3509,9 @@ impl Event {
 /// | [`Join`](Self::Join)           | `epic:phase_join`   | Champion advances: materializes phase N+1's children (barrier-gated) |
 /// | [`Close`](Self::Close)         | `epic:done`         | Champion closes the completed epic |
 ///
-/// The `BuildChildren` transition (per-child `/loom:sweep` dispatch) is **not**
-/// an action class here — those dispatches already surface on the frozen
-/// `sweep.global.dispatch` topic.
+/// `epic:active` has no action class: the supervisor dispatches nothing for
+/// it (its children are Builder steps the work finder draws, #11909; the
+/// per-child `/loom:sweep` dispatch, `BuildChildren`, was removed by #11911).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EpicActionClass {

@@ -20,7 +20,8 @@
 # resync-installed.sh. The Repo Skills installer is simulated by the stub.
 #
 # Each observation counts decisions. After Quick Install omits its fallback,
-# changing or removing the compatible stub can leave zero until resync.
+# changing or removing the compatible stub can leave no engine until resync; the
+# dispatcher then denies on its own ("blocked", #17668).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -121,7 +122,8 @@ resync_project_hooks() {
 PROBE='{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}'
 
 # engine_of_cmd <repo> <command...>: run an entry point in the repo and name the
-# engine that decided: canonical | vendored | none | MULTI. Also prints the
+# engine that decided: canonical | vendored | none | MULTI, or blocked when the
+# dispatcher denied because no engine can run (#17668). Also prints the
 # number of decision objects as the second word.
 engine_of_cmd() {
     local repo="$1"; shift
@@ -140,6 +142,7 @@ engine_of_cmd() {
     if [[ "$n" -eq 0 && "$runs" -eq 0 ]]; then echo "none 0"; return; fi
     if [[ "$n" -gt 1 || "$runs" -gt 1 ]]; then echo "MULTI $n"; return; fi
     if printf '%s' "$out" | grep -q STUB-CANONICAL; then echo "canonical 1"; return; fi
+    if [[ "$out" == *"No generic command guard can run"* ]]; then echo "blocked 1"; return; fi
     if printf '%s' "$out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
         echo "vendored 1"; return
     fi
@@ -229,7 +232,7 @@ mv "$R2/.loom/hooks/guard-destructive-generic.sh" "$WORK/generic.saved"
 ZERO_ENGINE="$(engine_project "$R2")"
 CHECK2_ZERO="$(check_installed "$R2")"
 mv "$WORK/generic.saved" "$R2/.loom/hooks/guard-destructive-generic.sh"
-expect "zero-engine case: dispatcher fails open (no decision, no crash)" "$ZERO_ENGINE" "none 0"
+expect "zero-engine case: dispatcher denies on its own (one decision, no crash)" "$ZERO_ENGINE" "blocked 1"
 expect "zero-engine case: check-guards-installed reports the missing engine (exit 2, #8570)" "$CHECK2_ZERO" "2"
 echo "  RECEIPT: check-guards-installed exit with the vendored engine file non-executable (0 expected: the dispatcher only needs it readable) = $CHECK2_NONEXEC_ENGINE"
 mv "$R2/.loom/hooks/guard-destructive.sh" "$WORK/dispatcher.saved"
@@ -282,7 +285,8 @@ else
 fi
 
 write_stub_repo_skills "$R4" '--comment|--search' '--arg|--argjson'
-expect "update: incompatible Repo Skills leaves no engine before resync" "$(engine_project "$R4")" "none 0"
+expect "update: incompatible Repo Skills leaves no engine before resync, so commands are denied" "$(engine_project "$R4")" "blocked 1"
+expect "update: check-guards-installed reports the rejected Repo Skills guard" "$(check_installed "$R4")" "2"
 # Limit the source to the release hooks so the consumer needs no forge remote.
 mkdir -p "$WORK/hook-release/defaults"
 ln -s "$HOOKS_SRC" "$WORK/hook-release/defaults/hooks" || exit 1
@@ -296,7 +300,7 @@ expect "update: compatible build again: canonical, one engine" "$(engine_project
 resync_project_hooks "$R4" || exit 1
 expect "resync removed the redundant fallback" "$(hook_state "$vendored")" "absent"
 remove_stub_repo_skills "$R4"
-expect "uninstall /repo: no engine before resync" "$(engine_project "$R4")" "none 0"
+expect "uninstall /repo: no engine before resync, so commands are denied" "$(engine_project "$R4")" "blocked 1"
 expect "uninstall /repo: check-guards-installed reports the missing engine" "$(check_installed "$R4")" "2"
 resync_project_hooks "$R4" || exit 1
 expect "after resync: vendored coverage restored" "$(engine_project "$R4")" "vendored 1"
@@ -317,7 +321,7 @@ install_project_hooks "$R5" || exit 1
 expect "Quick Install update removed the existing fallback" "$(hook_state "$R5/.loom/hooks/guard-destructive-generic.sh")" "absent"
 expect "update /loom with /repo present: one engine" "$(engine_project "$R5")" "canonical 1"
 remove_stub_repo_skills "$R5"
-expect "uninstall /repo after Quick Install removed the fallback: no engine" "$(engine_project "$R5")" "none 0"
+expect "uninstall /repo after Quick Install removed the fallback: no engine, so commands are denied" "$(engine_project "$R5")" "blocked 1"
 
 echo "=== Cell 6: transition (per-repo copy AND user-scope wiring present, #4200 dedup) ==="
 R6="$(new_repo cell6)"

@@ -143,9 +143,11 @@ pub(super) fn machine_caps(
         // `configured_max` is resolved here. The cap is that value alone
         // (#12406).
         caps.dynamic_cap = caps.configured_max;
-        // The cap only *binds* once in-flight occupancy reaches it (#4031);
-        // below it the limiter is work availability.
-        caps.capacity_bound = in_flight >= caps.dynamic_cap;
+        // The cap only *binds* once occupancy reaches it (#4031); below it
+        // the limiter is work availability. Steps and role runs hold slots of
+        // the one budget (#17548), so both are the occupancy.
+        caps.capacity_bound =
+            in_flight + crate::role_runner::global_active_run_count() >= caps.dynamic_cap;
     }
     if sections.needs_cpu_sample() {
         // Host CPU **observations** (#3978, measured-idle signal #4031). Since

@@ -163,10 +163,12 @@ run_dispatcher_json() {
 }
 
 # engine_of_out <dispatcher stdout> -> the engine that decided for DANGER:
-# canonical (the stub's sentinel), vendored (a deny), none (fail-open, no
-# decision) or MULTI (more than one engine ran). Never none, never MULTI.
+# canonical (the stub's sentinel), vendored (a deny), blocked (the dispatcher's
+# own deny because no engine can run, #17668), none (no decision at all) or
+# MULTI (more than one engine ran). Never none, never MULTI.
 engine_of_out() {
   local out="$1" canonical vendored
+  if grep -q 'No generic command guard can run' <<<"$out"; then echo blocked; return; fi
   canonical="$(grep -o 'CANON-RAN' <<<"$out" | grep -c . || true)"
   vendored="$(grep -oE '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" | grep -c . || true)"
   if (( canonical + vendored > 1 )); then echo MULTI
@@ -328,16 +330,38 @@ check "Bash-tool write to main checkout still denied (worktree-write-confinement
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
 rm -rf "$REPO"
 
-# --- Case 4: neither guard available → fail-open allow (exit 0, no output) ---
-echo "Case 4: no guard available → fail-open allow"
+# check_no_engine <label> <stdout> <expected problem>: the dispatcher denies with
+# ONE valid PreToolUse document naming the problem, the repair and the way out.
+check_no_engine() {
+  local label="$1" out="$2" problem="$3" reason
+  check "$label: one valid PreToolUse deny on stdout" "PreToolUse deny" \
+    "$(jq -rs 'if length == 1 then .[0].hookSpecificOutput | "\(.hookEventName) \(.permissionDecision)" else "\(length) documents" end' <<<"$out" 2>/dev/null)"
+  reason="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out" 2>/dev/null)"
+  local want
+  for want in "$problem" ".loom/scripts/resync-installed.sh" "LOOM_GUARD_WIRING_FAILOPEN=1"; do
+    check "$label: the reason names '$want'" "yes" "$([[ "$reason" == *"$want"* ]] && echo yes || echo no)"
+  done
+}
+
+# --- Case 4: neither guard available → deny, never a silent allow (#17668) ---
+echo "Case 4: no guard available → deny that names the problem and the repair (#17668)"
 REPO="$(mktemp -d)"
 mkdir -p "$REPO/.loom/hooks"
 cp "$DISPATCHER_SRC" "$REPO/.loom/hooks/guard-destructive.sh"
 chmod +x "$REPO/.loom/hooks/guard-destructive.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "no guard → empty output" "" "$OUT"
+check_no_engine "no guard" "$OUT" "there is no Repo Skills guard"
 check "no guard → exit 0" "0" "$RC"
+OUT="$(LOOM_GUARD_WIRING_FAILOPEN=1 run_dispatcher "$REPO" "$DANGER")"
+check "LOOM_GUARD_WIRING_FAILOPEN=1: allowed, with a warning on stdout" "null yes" \
+  "$(jq -r '"\(.hookSpecificOutput.permissionDecision) \(if (.systemMessage | contains("No generic command guard can run")) then "yes" else "no" end)"' <<<"$OUT" 2>/dev/null)"
+# An empty script exits 0 with no decision, so it is not an engine either.
+: > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "empty vendored guard" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+mkdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "a directory in its place" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
 rm -rf "$REPO"
 
 
@@ -382,11 +406,32 @@ rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
 write_canonical "$REPO" 'gh-comment-body-literal-at'
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "first upgrade: the incompatible canonical guard never runs" "" "$OUT"
+check "first upgrade: the incompatible canonical guard never runs" "blocked" "$(engine_of_out "$OUT")"
+check_no_engine "first upgrade" "$OUT" "lacks a check Loom requires"
 check "first upgrade: existing no-engine exit status" "0" "$RC"
 cp "$GENERIC_SRC" "$REPO/.loom/hooks/guard-destructive-generic.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "restored fallback: the vendored guard decides" "vendored" "$(engine_of_out "$OUT")"
+rm -rf "$REPO"
+
+# Linked Repo Skills (#17668): `.claude/skills/repo` is a committed symlink, so
+# the guard behind it changes, or disappears, without any change to the repo.
+echo "Case 13c: a linked canonical guard without the vendored engine (#17668)"
+REPO="$(make_repo)"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+CHANNEL="$(mktemp -d)"
+mv "$REPO/.claude/skills/repo" "$CHANNEL/repo"
+ln -s "$CHANNEL/repo" "$REPO/.claude/skills/repo"
+write_canonical "$REPO"
+check "compatible version behind the link: it decides" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+write_canonical "$REPO" 'gh-comment-body-literal-at'
+check_no_engine "version behind the link lacks a marker" "$(run_dispatcher "$REPO" "$DANGER")" "lacks a check Loom requires"
+rm -rf "$CHANNEL"
+check_no_engine "dangling link" "$(run_dispatcher "$REPO" "$DANGER")" "leads to no guard on this machine"
+cp "$GENERIC_SRC" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check "dangling link with the vendored engine: it decides" "vendored" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 rm -rf "$REPO"
 
 # Control: the list is satisfiable, and by the vendored engine itself. Placed

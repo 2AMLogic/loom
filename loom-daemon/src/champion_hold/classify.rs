@@ -59,7 +59,7 @@
 
 use serde_json::Value;
 
-use super::{capped_hold_routed, standing_hold, HoldKind};
+use super::{capped_routing::routing_stands, standing_hold, Comment, HoldKind};
 use crate::work_finder::OPERATOR_HOLD_LABEL;
 
 /// The first token of every `champion-hold classify` stdout line.
@@ -186,12 +186,14 @@ pub const CAPPED_CLOSE_RECOMMENDED_MARKER: &str = "<!-- champion:capped-pr-close
 
 /// Whether a stray `loom:operator` is possible here, so the label events are
 /// worth reading: `loom:operator` beside a standing trusted Champion hold
-/// (`loom:blocked` + marker) with no capped-hold recommendation after the
-/// marker. That recommendation's `loom:operator` is the operator-inbox route
-/// (#11905), never stray; a close recommendation after the hold is treated the
-/// same way.
+/// (`loom:blocked` + marker) that no capped-hold routing answers
+/// ([`routing_stands`]: a recommendation or the grant close's restoration,
+/// with Doctor not admitted again since, #17616). That routing's
+/// `loom:operator` is the operator-inbox route (#11905), never stray; a close
+/// recommendation after the hold is treated the same way. Pass the forge
+/// records ([`super::Record`]) so a restoration is placed by its edit time.
 #[must_use]
-pub fn stray_operator_candidate<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C]) -> bool {
+pub fn stray_operator_candidate<L: AsRef<str>, C: Comment>(labels: &[L], trusted: &[C]) -> bool {
     let hold = trusted.iter().rposition(|c| {
         let c = c.as_ref();
         c.starts_with(super::MERGE_RISK_HOLD_MARKER)
@@ -203,7 +205,7 @@ pub fn stray_operator_candidate<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trus
     labels.iter().any(|l| l.as_ref() == OPERATOR_HOLD_LABEL)
         && crate::work_finder::is_blocked_hold(labels)
         && standing_hold(trusted).is_some()
-        && !capped_hold_routed(trusted)
+        && !routing_stands(trusted)
         && !closing
 }
 
@@ -257,7 +259,7 @@ pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Opti
 /// [`PrClass::StrayOperator`]. `adder` is `None` when the events were not read
 /// or named no actor: the hold is left as it is.
 #[must_use]
-pub fn classify_operator<L: AsRef<str>, C: AsRef<str>>(
+pub fn classify_operator<L: AsRef<str>, C: Comment>(
     labels: &[L],
     trusted: &[C],
     adder: Option<OperatorAdder>,
@@ -388,6 +390,33 @@ mod tests {
         // Nor is a close recommendation's loom:operator stray.
         let close = format!("{CAPPED_CLOSE_RECOMMENDED_MARKER}\nrecommend closing");
         assert!(!stray_operator_candidate(&STRANDED, &[hold(), close]));
+    }
+
+    #[test]
+    fn a_held_pr_routed_again_after_a_new_cap_is_not_stray() {
+        // #17475 (#17616): a fresh hold notice follows the first
+        // recommendation, so that one answers for no label now. The
+        // recommendation the pass posts for the new cap episode does.
+        let rec = format!("{CAPPED_HOLD_RECOMMENDATION_MARKER}\nreview, close or release");
+        let cap = format!("{}\nParked", crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER);
+        let receipt = "<!-- loom:doctor-cycle-grant consumed head=abc1234 routing=kept grant=5 -->";
+        let capped_again = vec![
+            hold(),
+            cap.clone(),
+            rec.clone(),
+            receipt.to_string(),
+            hold(),
+            cap.clone(),
+            cap,
+        ];
+        let doctor = ["loom:changes-requested", "loom:blocked", "loom:operator"];
+        assert!(stray_operator_candidate(&doctor, &capped_again), "no routing in this episode");
+        let routed = [capped_again, vec![rec]].concat();
+        assert!(!stray_operator_candidate(&doctor, &routed));
+        assert_eq!(
+            classify_operator(&doctor, &routed, Some(OperatorAdder::Fleet)).line(17475),
+            "LOOM-CHAMPION-HOLD state=champion-hold pr=17475 detail=merge-risk"
+        );
     }
 
     #[test]

@@ -33,6 +33,7 @@
 //! The marker strings are a wire format: they live in comments on open PRs.
 
 pub mod calibration;
+pub mod capped_routing;
 pub mod classify;
 pub mod doctor_grant;
 pub mod ratification;
@@ -613,11 +614,17 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
             || c.starts_with(CRITICAL_FILE_HOLD_MARKER)
             || c.starts_with(ratification::HOLD_MARKER)
     });
-    trusted.iter().enumerate().any(|(i, c)| {
-        let c = c.as_ref();
-        hold.is_none_or(|h| i > h)
-            && (c.starts_with(DOCTOR_CYCLE_CAP_MARKER) || c.lines().any(legacy_doctor_cap_line))
-    })
+    trusted
+        .iter()
+        .enumerate()
+        .any(|(i, c)| hold.is_none_or(|h| i > h) && is_doctor_cap_record(c.as_ref()))
+}
+
+/// Whether one trusted comment is a cap record: it opens with
+/// [`DOCTOR_CYCLE_CAP_MARKER`], or carries a legacy terminal cap line
+/// ([`legacy_doctor_cap_line`]).
+pub(crate) fn is_doctor_cap_record(body: &str) -> bool {
+    body.starts_with(DOCTOR_CYCLE_CAP_MARKER) || body.lines().any(legacy_doctor_cap_line)
 }
 
 /// Whether Doctor must stop working a PR (#11861, #17167): the Doctor-cycle
@@ -638,10 +645,12 @@ pub fn doctor_stopped<C: AsRef<str>>(trusted: &[C], thrash_heads: usize) -> bool
 /// `loom:operator`, which routes the PR to the operator inbox (#11905).
 pub const CAPPED_HOLD_RECOMMENDATION_MARKER: &str = "<!-- champion:capped-hold-recommendation -->";
 
-/// Whether the capped-hold recommendation stands on a held PR (#11905): a
+/// Whether a capped-hold recommendation stands on a held PR (#11905): a
 /// trusted comment opening with [`CAPPED_HOLD_RECOMMENDATION_MARKER`] after
-/// the newest hold marker. Its `loom:operator` is a routing to a human, not
-/// the pre-#11861 hold label, so `labels migrate --holds` leaves it on.
+/// the newest hold marker. This is the step gather's body-only reading, which
+/// adds the grant close's restoration from the record times itself
+/// (`StepMarkers::with_cycle_grant`). Whether `loom:operator` is a routing or
+/// stray is [`capped_routing::routing_stands`], the rule the pass routes by.
 #[must_use]
 pub fn capped_hold_routed<C: AsRef<str>>(trusted: &[C]) -> bool {
     let hold = trusted.iter().rposition(|c| {
@@ -653,6 +662,45 @@ pub fn capped_hold_routed<C: AsRef<str>>(trusted: &[C]) -> bool {
     trusted.iter().enumerate().any(|(i, c)| {
         hold.is_none_or(|h| i > h) && c.as_ref().starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER)
     })
+}
+
+/// A trusted comment as the capped-routing rule reads it
+/// ([`capped_routing::routing_stands`]): its body and, when the caller holds
+/// the forge record ([`Record`]), when it was posted and last edited. A bare
+/// body has no times, so a restored grant receipt is placed where it was
+/// posted, before the cycle it closed.
+pub trait Comment: AsRef<str> {
+    /// When the comment was posted.
+    fn created(&self) -> Option<DateTime<Utc>> {
+        None
+    }
+    /// When the comment was last edited.
+    fn edited(&self) -> Option<DateTime<Utc>> {
+        None
+    }
+}
+
+impl Comment for String {}
+impl Comment for &str {}
+
+/// A trusted comment's forge record, with the times a restoration is placed by.
+#[derive(Debug, Clone, Copy)]
+pub struct Record<'a>(pub &'a serde_json::Value);
+
+impl AsRef<str> for Record<'_> {
+    fn as_ref(&self) -> &str {
+        self.0["body"].as_str().unwrap_or_default()
+    }
+}
+
+impl Comment for Record<'_> {
+    fn created(&self) -> Option<DateTime<Utc>> {
+        crate::comment_trust::records::created_at(self.0)
+    }
+
+    fn edited(&self) -> Option<DateTime<Utc>> {
+        self.0["updated_at"].as_str().and_then(|s| s.parse().ok())
+    }
 }
 
 /// The park record reasons the sweep's Doctor-cycle cap writes

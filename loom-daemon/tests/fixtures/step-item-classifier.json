@@ -723,6 +723,70 @@
       ]
     },
     {
+      "name": "a parent with an open native sub-issue gets no Builder step (#11483)",
+      "inputs": {
+        "issues": [
+          {
+            "number": 31,
+            "labels": [
+              "loom:issue"
+            ],
+            "open_sub_issues": 2
+          }
+        ],
+        "pulls": []
+      },
+      "expected": [
+        {
+          "issue": 31,
+          "pr": null,
+          "state": "tracking_parent",
+          "verdict": {
+            "pass": "tracking_parent"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a parent whose children are all closed, or with no sub-issue summary, is a Builder",
+      "inputs": {
+        "issues": [
+          {
+            "number": 32,
+            "labels": [
+              "loom:issue"
+            ],
+            "open_sub_issues": 0
+          },
+          {
+            "number": 33,
+            "labels": [
+              "loom:issue"
+            ]
+          }
+        ],
+        "pulls": []
+      },
+      "expected": [
+        {
+          "issue": 32,
+          "pr": null,
+          "state": "ready",
+          "verdict": {
+            "step": "builder"
+          }
+        },
+        {
+          "issue": 33,
+          "pr": null,
+          "state": "ready",
+          "verdict": {
+            "step": "builder"
+          }
+        }
+      ]
+    },
+    {
       "name": "loom:building without a PR is a claim: pass",
       "inputs": {
         "issues": [

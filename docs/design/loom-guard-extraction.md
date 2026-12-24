@@ -306,6 +306,9 @@ identifiable decision. Each update varies which capability markers it carries.
 | 5. both, `/loom` then `/repo` | The vendored guard decides until the compatible stub appears. Loom's settings stay intact. | Rerunning Quick Install keeps the canonical guard and removes the fallback | Removing `/repo` after that update leaves zero decisions | Recovery exercised in cell 4 | One until removal | 0 with the compatible stub |
 | 6. transition (copy + user-scope wiring) | measured: user-scope wrapper emits no decision while the per-repo copy exists, project entry decides alone | n/a | measured: stripping the copy hands over to the user-scope wrapper, one engine | measured: with and without the stub | yes (0 or 1 decision each time, never 2) | 0 |
 
+Since #17668 every "zero decisions" state above is a deny from the dispatcher
+itself, still with no engine run.
+
 Findings that change the earlier text:
 
 1. **A missing vendored engine was not reported (fixed here).** With
@@ -342,7 +345,8 @@ Constraints carried over, not changed:
 - User opt-outs and `guards.*` configuration live in `.loom/config.json` and
   env, not in the engine file, so replacing the engine preserves them.
 - If no compatible artifact is available: the bundled fallback runs; if that is
-  also unreadable the dispatcher exits 0 (existing fail-open). Measured:
+  also unreadable the dispatcher denies the command (#17668). When this was
+  measured it exited 0 with no decision. Measured:
   `check-guards-installed.sh` now reports that state as `NO ENGINE` (exit 2)
   when no Repo Skills guard covers it (finding 1 above); the shared component's
   manifest check should subsume it.
