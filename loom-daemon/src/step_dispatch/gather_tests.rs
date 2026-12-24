@@ -4935,6 +4935,8 @@ esac"#,
                 merges_in_flight: 0,
                 writer_hold: None,
                 spawn_pending: false,
+                halt_cause: None,
+                surfaces: Default::default(),
             };
             let reevals = HashMap::from([(0, gathered.reevals)]);
             let mut rows = state_rows(&[workspace], &reevals, &PoolKnobs::default());
@@ -6364,4 +6366,55 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     assert!(fetched, "the review listing is re-read under the new policy");
     assert_ne!(seen, unseen);
     assert_eq!(read(&wide), (seen, false));
+}
+
+/// #17750: the rows carry what the draw's gates read — the issue's own
+/// re-check window (#6685), its `## Affected Files` surface (#9781) and its
+/// open native sub-issues (#11483) — with no forge call beyond the listing.
+#[test]
+fn rows_carry_the_recheck_window_the_surface_and_the_sub_issue_count() {
+    use crate::work_finder::step_item::{PassReason, Step};
+    use std::collections::BTreeSet;
+
+    let marker = "<!-- loom:recheck-interval=6h -->";
+    let surface = "## Affected Files\n- `src/a.rs`\n- `docs/b.md`\n";
+    let mut within = row(1, &["loom:issue"], &format!("{surface}\n{marker}"), false);
+    within.updated_at = Some("2026-10-02T00:00:00Z".to_string());
+    let mut parent = row(2, &["loom:issue"], "", false);
+    parent.open_sub_issues = Some(3);
+    let mut over = row(3, &["loom:issue"], marker, false);
+    // A marker without a well-formed value declares nothing.
+    over.body = Some("<!-- loom:recheck-interval=5w -->".to_string());
+    let rows = vec![within, parent, over];
+
+    let pulls = Vec::new();
+    let inputs = build_inputs(
+        &rows,
+        pulls,
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    assert_eq!(inputs.issues[0].open_sub_issues, None);
+    assert_eq!(inputs.issues[1].open_sub_issues_blocking(), Some(3));
+    assert_eq!(inputs.issues[2].open_sub_issues, None);
+
+    let items = step_item::classify(&inputs);
+    assert_eq!(items[1].verdict, Verdict::Pass(PassReason::TrackingParent));
+    assert_eq!(items[0].verdict, Verdict::Step(Step::Builder));
+
+    let draw = draw_inputs(items, &rows, |_, _| None);
+    let t = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    assert_eq!(draw[0].recheck_until, Some(t("2026-10-02T06:00:00Z")));
+    assert_eq!(
+        draw[0].surface,
+        Some(BTreeSet::from(["docs/b.md".to_string(), "src/a.rs".to_string()]))
+    );
+    assert_eq!(draw[1].recheck_until, None, "no marker");
+    assert_eq!(draw[1].surface, None, "no section");
+    assert_eq!(draw[2].recheck_until, None, "an unknown unit declares nothing");
 }

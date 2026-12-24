@@ -5193,8 +5193,10 @@ supervisor cannot cross.
 
 ## Curator intake reconcile (#10041)
 
-Each work-finder listing of a workspace also runs a cadence-gated intake pass
-(`loom-daemon/src/intake_reconcile.rs`): every open **issue** (never a PR) with
+Each step tick runs, for every registered workspace and before it gathers them,
+a cadence-gated intake pass (`loom-daemon/src/intake_reconcile.rs`, called from
+`step_dispatch/driver.rs`, #17750), so the same tick's listing sees the labels it
+applied: every open **issue** (never a PR) with
 no `loom:*` label gets `loom:triage`, so Curator has one queue. Non-`loom:`
 labels such as `bug` do not count. Issues younger than 2 minutes are skipped (a
 filer may still be labeling), the pass is REST-only, idempotent, and batch-capped.
@@ -5360,16 +5362,20 @@ that is a separate, script-side reader.
 #### Same-repo file-overlap deferral (#9781)
 
 Two same-repo issues that edit the same files and build in parallel cost a
-Doctor rebase cycle as soon as the first PR merges. Pass 2 therefore defers a
-candidate whose Curator `## Affected Files` paths intersect the surface already
-**occupied** in its repo: candidates admitted earlier this tick, plus in-flight
-items the tick's own `loom:issue` listing still carries a body for. It runs
-after the capacity gate, so it is work-conserving
-— the slot goes to the next candidate in order. Always on; no config.
+Doctor rebase cycle as soon as the first PR merges. The step tick (#17750) therefore
+defers a **Builder step** whose Curator `## Affected Files` paths intersect the
+surface already **occupied** in its repo: Builders the tick started earlier, plus
+items already in flight — `loom:building` issues and this host's and the peers'
+live claims — whose listing row carries a body. It is checked once the step is
+drawn, before its spawn, so a deferral only ever names a candidate the tick would
+have started, and it is work-conserving: it is no pass and none of the slot's
+draws, so the slot draws the next candidate. A Builder that started (it runs, or
+is still starting) occupies its surface; a refused one does not. Always on; no
+config.
 
-- **Disposition** `deferred_file_overlap` (state `ready`, plan gate
-  `file_overlap`); the row's `detail` is `file overlap: <paths>`, and the
-  `pick.decision` skip (`overlap_chain`) carries the same `detail`.
+- **Disposition** `deferred_file_overlap`; the row's `detail` is
+  `file overlap: <paths>`, and the `pick.decision` exclusion
+  `deferred_file_overlap` (skip `overlap_chain`) counts the deferrals per repo.
 - **Surface** = backtick-quoted paths under an `Affected Files` heading (a span
   with a `/`, or a root file with a known extension such as `CLAUDE.md`). No
   section, "To be determined", or no paths ⇒ *unknown*: never deferred and
@@ -7644,15 +7650,17 @@ re-check interval directly in its body:
 
 The value is a bare duration — an integer optionally followed by `s`
 (seconds, the default), `m` (minutes), `h` (hours), or `d` (days). The
-work-finder skips a candidate carrying this marker whenever its own forge
-`updatedAt` timestamp (already returned by the ETag-cached issue listing at
-zero extra cost) is still within the declared interval — every dispatch and
-every sweep-appended comment advances `updatedAt`, so it doubles as a
-"last checked" clock without the work finder maintaining a separate one.
-Reported as `recheck-interval-skip` on the per-tick summary line. Checked
-independently of and without reading `noop_cooldown` state — an issue can be
-in neither, either, or both cooldowns simultaneously, and clearing/setting
-one never touches the other. No config knob: this is a per-issue, not
+step tick (#17750) leaves a **Builder step** out of its draw whenever the
+issue's own forge `updatedAt` timestamp (already returned by the ETag-cached
+issue listing at zero extra cost) is still within the declared interval — every
+dispatch and every sweep-appended comment advances `updatedAt`, so it doubles as
+a "last checked" clock without the daemon maintaining a separate one. It is the
+weight-0 exclusion `recheck_interval` (skip reason `backoff`), counted on the
+tick's `recheck_interval` decision count, and drawn again once the window
+elapses. The marker binds the Builder step only: a Curator or Champion step on
+a carrying issue is drawn as before. Checked independently of and without
+reading the outcome ledger's cooldowns — an issue can be in neither, either, or
+both at once, and clearing/setting one never touches the other. No config knob: this is a per-issue, not
 per-workspace, declaration, and lives entirely in the issue body.
 
 **Host-affinity constraint (#7456).** Every mechanism above bounds *when* the

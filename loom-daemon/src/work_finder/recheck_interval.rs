@@ -1,78 +1,39 @@
 //! The issue-declared re-check interval marker (Issue #6685):
 //! `<!-- loom:recheck-interval=<value> -->` in an issue body.
 //!
-//! Moved out of `work_finder.rs` unchanged (#9244).
+//! Read by the step engine's gather ([`crate::step_dispatch::gather`]) from
+//! the body and `updatedAt` the listing already carries: a Builder step whose
+//! issue is still inside its declared interval is left out of the draw
+//! (`Exclusion::RecheckInterval`), as the retired `loom:issue` scheduling tick
+//! left the issue out of its candidate queue (#17747, #17750). No forge call.
 
+use chrono::{DateTime, Utc};
 use std::time::Duration;
 
-use super::WorkItem;
-
-impl WorkItem {
-    /// The issue's self-declared minimum re-check interval (Issue #6685),
-    /// extracted from a `<!-- loom:recheck-interval=<value> -->` marker in
-    /// [`Self::body`], declaring a standing polling
-    /// policy.
-    ///
-    /// `<value>` is a bare duration: an integer optionally followed by a
-    /// single unit suffix — `s` (seconds, the default when no suffix is
-    /// given), `m` (minutes), `h` (hours), or `d` (days). E.g.
-    /// `<!-- loom:recheck-interval=6h -->`. `None` when no body was fetched,
-    /// no marker is present, or the value is empty/zero/malformed.
-    #[must_use]
-    pub fn recheck_interval(&self) -> Option<Duration> {
-        self.body
-            .as_deref()
-            .and_then(extract_recheck_interval_marker)
-            .and_then(parse_recheck_interval_value)
-    }
-
-    /// True when this item declares a [`Self::recheck_interval`] AND its
-    /// [`Self::updated_at`] is still within that interval of `now` — i.e. the
-    /// issue told the work-finder up front it does not need re-checking yet
-    /// (Issue #6685).
-    ///
-    /// Deliberately independent of and orthogonal to the registry's no-op
-    /// re-dispatch cooldown (Issue #6670): that mechanism is
-    /// dispatcher-armed, only after an explicit self-report from a completed
-    /// sweep pass ("no actionable delta THIS time"); this one is
-    /// issue-declared, in effect from the moment the marker is added,
-    /// independent of any sweep having run at all. An issue can be in neither,
-    /// either, or both cooldowns at once — this check never reads
-    /// `noop_cooldown` state and vice versa.
-    ///
-    /// `false` whenever either half is missing (no marker, or `updated_at`
-    /// absent/unparseable) — a byte-for-byte no-op for every issue that does
-    /// not carry the marker, which is every issue today.
-    #[must_use]
-    pub fn is_within_recheck_interval(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
-        let Some(interval) = self.recheck_interval() else {
-            return false;
-        };
-        let Some(updated_at) = self.updated_at.as_deref() else {
-            return false;
-        };
-        let Ok(updated_at) = chrono::DateTime::parse_from_rfc3339(updated_at) else {
-            return false;
-        };
-        let Ok(interval) = chrono::Duration::from_std(interval) else {
-            return false;
-        };
-        now.signed_duration_since(updated_at.with_timezone(&chrono::Utc)) < interval
-    }
-
-    /// The instant [`Self::is_within_recheck_interval`] stops holding (Issue
-    /// #9311): [`Self::updated_at`] + [`Self::recheck_interval`]. `None` when
-    /// either half is missing or unparseable, mirroring
-    /// [`Self::is_within_recheck_interval`]'s own fall-through — computed
-    /// directly from fields already on `WorkItem`, no registry state needed.
-    #[must_use]
-    pub fn recheck_interval_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        let interval = self.recheck_interval()?;
-        let updated_at = self.updated_at.as_deref()?;
-        let updated_at = chrono::DateTime::parse_from_rfc3339(updated_at).ok()?;
-        let interval = chrono::Duration::from_std(interval).ok()?;
-        Some(updated_at.with_timezone(&chrono::Utc) + interval)
-    }
+/// The instant the issue's self-declared minimum re-check interval stops
+/// holding it (Issue #6685, #9311): `updated_at` + the `<value>` of the last
+/// well-formed `<!-- loom:recheck-interval=<value> -->` marker in `body`.
+///
+/// `<value>` is a bare duration: an integer optionally followed by a single
+/// unit suffix — `s` (seconds, the default when no suffix is given), `m`
+/// (minutes), `h` (hours), or `d` (days). E.g. `<!-- loom:recheck-interval=6h -->`.
+///
+/// `None` when the issue declares no interval: no body, no marker, or an
+/// empty/zero/malformed value; or when `updated_at` is missing or unparseable
+/// — a missing half always degrades to "due", never to a silent hold. An
+/// elapsed window still reports its (past) end: this names when the hold
+/// cleared, not whether it still holds.
+#[must_use]
+pub fn recheck_interval_until(
+    body: Option<&str>,
+    updated_at: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    let interval = body
+        .and_then(extract_recheck_interval_marker)
+        .and_then(parse_recheck_interval_value)?;
+    let updated_at = DateTime::parse_from_rfc3339(updated_at?).ok()?;
+    let interval = chrono::Duration::from_std(interval).ok()?;
+    Some(updated_at.with_timezone(&Utc) + interval)
 }
 
 /// The marker key inside the `<!-- ... -->` comment declaring a tracker
@@ -132,4 +93,68 @@ fn parse_recheck_interval_value(value: &str) -> Option<Duration> {
         _ => return None,
     };
     num.checked_mul(multiplier).map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(value: &str) -> String {
+        format!("## Context\n\nSome body text.\n\n<!-- loom:recheck-interval={value} -->\n")
+    }
+
+    fn until(value: &str, updated_at: &str) -> Option<DateTime<Utc>> {
+        recheck_interval_until(Some(&body(value)), Some(updated_at))
+    }
+
+    fn at(updated_at: &str, secs: i64) -> Option<DateTime<Utc>> {
+        Some(
+            DateTime::parse_from_rfc3339(updated_at)
+                .unwrap()
+                .with_timezone(&Utc)
+                + chrono::Duration::seconds(secs),
+        )
+    }
+
+    #[test]
+    fn marker_parsing() {
+        assert_eq!(until("6h", "2026-01-01T00:00:00Z"), at("2026-01-01T00:00:00Z", 6 * 3600));
+        assert_eq!(until("45m", "2026-01-01T00:00:00Z"), at("2026-01-01T00:00:00Z", 45 * 60));
+        assert_eq!(until("2d", "2026-01-01T00:00:00Z"), at("2026-01-01T00:00:00Z", 2 * 86_400));
+        assert_eq!(
+            until("3600", "2026-01-01T00:00:00Z"),
+            at("2026-01-01T00:00:00Z", 3600),
+            "a bare integer defaults to seconds"
+        );
+        // No marker at all.
+        assert_eq!(recheck_interval_until(Some("a body"), Some("2026-01-01T00:00:00Z")), None);
+        // Malformed / zero / unrecognized unit — all degrade to None, never
+        // an error.
+        for bad in ["0h", "abc", "5w", ""] {
+            assert_eq!(until(bad, "2026-01-01T00:00:00Z"), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_half_is_due_never_a_hold() {
+        assert_eq!(until("1h", "not a timestamp"), None);
+        assert_eq!(
+            recheck_interval_until(Some(&body("6h")), None),
+            None,
+            "marker but no updated_at"
+        );
+        assert_eq!(recheck_interval_until(None, Some("2026-01-01T00:00:00Z")), None, "no body");
+    }
+
+    /// An elapsed window still reports its (past) end: the instant names when
+    /// the hold cleared, not whether it still holds.
+    #[test]
+    fn an_elapsed_window_reports_its_past_end() {
+        let now = Utc::now();
+        let two_hours_ago = now - chrono::Duration::hours(2);
+        assert_eq!(
+            until("1h", &two_hours_ago.to_rfc3339()),
+            Some(two_hours_ago + chrono::Duration::hours(1))
+        );
+    }
 }

@@ -429,6 +429,7 @@ pub fn build_inputs(
                 red_fix: facts.red_fix.contains(&r.number),
                 tracker: has_tracker_marker(r.body.as_deref()),
                 digest: facts.digests.contains(&r.number),
+                open_sub_issues: r.open_sub_issues,
             }
         })
         .collect();
@@ -484,6 +485,18 @@ pub fn draw_inputs(
                     crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
                 }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
+                // #6685: the issue's own `loom:recheck-interval` window, from
+                // the body and `updatedAt` the listing already carries.
+                recheck_until: own.and_then(|r| {
+                    crate::work_finder::recheck_interval::recheck_interval_until(
+                        r.body.as_deref(),
+                        r.updated_at.as_deref(),
+                    )
+                }),
+                // #9781: the issue's `## Affected Files` paths.
+                surface: own
+                    .and_then(|r| r.body.as_deref())
+                    .and_then(crate::work_finder::affected_files::affected_surface),
                 stage_entry,
                 item,
             }
@@ -1637,6 +1650,13 @@ pub fn list(
         .filter(|r| !r.is_pull_request && has(&r.labels, ISSUE))
         .map(|r| r.number)
         .collect();
+    // #11901: a listed `loom:issue` under this host's landed cooldown whose
+    // landing no longer holds (reopened, or kept by Curator) has the cooldown
+    // lifted here, before the draw. Asked before the detection pass below:
+    // that one refreshes every stale verdict, and a fresh one is not asked
+    // about again. Costs a forge read only when a ready issue is under one; a
+    // failure-ladder window is never touched.
+    let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, &ready);
     let (landed, landed_reads) =
         crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
     let facts = IssueFacts {
@@ -1917,7 +1937,7 @@ pub fn list(
     );
     snapshot.note_step_inputs(&counts);
     snapshot.note_live_reads(
-        landed_reads,
+        landed_reads + lift_reads,
         marker_reads
             + (MAX_MARKER_READS - backstop_budget.get()) as u64
             + u64::try_from(hold_reads).unwrap_or(u64::MAX)

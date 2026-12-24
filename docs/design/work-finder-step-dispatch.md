@@ -141,6 +141,13 @@ The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in ord
 Cooling down is not a row: the outcome ledger's cooldowns are draw state, applied as `actionable` = 0 (§4.2).
 
 Notes on the table:
+- Either Builder row whose issue has an open native sub-issue is `none`
+  (`tracking_parent`, #11483), and drawn again once every child is closed; the
+  listing's `sub_issues_summary` is the only read (#17750).
+- A Builder step inside the issue's own `loom:recheck-interval` window (#6685)
+  is weight 0 (`recheck_interval`), and one whose `## Affected Files` share a
+  path with same-repo work started this tick or already in flight is deferred
+  once drawn (#9781); both moved onto this path by #17750.
 - Fast-fail and quarantine parks, and hold records, are not dependency parks.
 - Revise and verdict markers are read through `comment_trust`.
 - Red-main fixes keep their lane (`work_finder/main_red_fix.rs`).

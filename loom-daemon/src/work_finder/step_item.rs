@@ -77,6 +77,10 @@
 //! | `loom:triage`, whatever other stage label it carries (#12713) | Curator |
 //! | `loom:issue` | Builder |
 //! | `loom:curated` | Champion promote |
+//!
+//! Applied after the table: either Builder row above whose issue has an open
+//! native sub-issue passes `tracking_parent` (#11483), and is drawn again, with
+//! no label change, once every child is closed.
 //! | no stage label | Curator |
 //!
 //! The design's "cooling down" row is not here: cooldowns are local draw
@@ -228,6 +232,21 @@ pub struct IssueInput {
     /// work, with or without the `loom:blocked` it was created with.
     #[serde(default)]
     pub digest: bool,
+    /// Open native sub-issues, when the listing carries the summary (#11483,
+    /// #17750): a parent with at least one open child gets no Builder step
+    /// ([`PassReason::TrackingParent`]). `None` (Gitea, an older payload) or
+    /// `0` keeps the issue drawable.
+    #[serde(default)]
+    pub open_sub_issues: Option<u32>,
+}
+
+impl IssueInput {
+    /// The open native sub-issues that make this a tracking parent no Builder
+    /// step is drawn for this tick, or `None` when it may be built (#11483).
+    #[must_use]
+    pub fn open_sub_issues_blocking(&self) -> Option<u32> {
+        self.open_sub_issues.filter(|&open| open > 0)
+    }
 }
 
 /// A merged PR that references an issue.
@@ -557,6 +576,9 @@ pub enum ItemState {
     Blocked,
     Epic,
     Tracker,
+    /// A parent whose native sub-issues are still open (#11483): its
+    /// children are the work.
+    TrackingParent,
     Digest,
     Proposal,
     ReviewRequested,
@@ -669,6 +691,9 @@ pub enum PassReason {
     CapabilityMissing,
     Epic,
     Tracker,
+    /// A parent with at least one open native sub-issue (#11483, #17750):
+    /// no Builder step until every child is closed.
+    TrackingParent,
     /// Champion's merge-risk hold digest (#17660): informational, not work.
     Digest,
     Proposal,
@@ -730,6 +755,7 @@ impl PassReason {
             Self::CapabilityMissing => "capability_missing",
             Self::Epic => "epic",
             Self::Tracker => "tracker",
+            Self::TrackingParent => "tracking_parent",
             Self::Digest => "digest",
             Self::Proposal => "proposal",
             Self::NoStage => "no_stage",
@@ -1114,7 +1140,15 @@ fn decide(
     let Some(issue) = issue else {
         return pass(ItemState::NoStage, P::NoStage);
     };
-    decide_issue(issue, issue_labels, &inputs.host)
+    let (state, verdict) = decide_issue(issue, issue_labels, &inputs.host);
+    // #11483: a parent decomposed into native sub-issues keeps `loom:issue`
+    // while its slices land as `Part of #N`, so a Builder dispatched on it
+    // declines. With a child still open it gets no Builder step, whatever
+    // row above gave it one; closed or absent children leave it be.
+    if verdict == Verdict::Step(Step::Builder) && issue.open_sub_issues_blocking().is_some() {
+        return pass(ItemState::TrackingParent, P::TrackingParent);
+    }
+    (state, verdict)
 }
 
 /// Doctor candidates with a stackable or unknown base need a trusted thread

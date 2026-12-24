@@ -20,15 +20,17 @@ use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
 };
-use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
+use super::item_draw::{weigh, DrawInput, Exclusion, ItemWeights, PoolKnobs, WeighContext};
 use super::spawn_wait::{SpawnWait, SpawnsInFlight, HOLD_SPAWN_WAIT};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
 use crate::step_role::StepRole;
+use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
+use crate::work_finder::affected_files::Surfaces;
 use crate::work_finder::halt_cause::HaltCause;
 use crate::work_finder::step_item::{Lane, Step};
 use crate::work_finder::{RedMainLane, RegistryDispatcher, TickReport};
@@ -106,6 +108,31 @@ pub fn shape_pool(
         });
     }
     held
+}
+
+/// The same-tick file-overlap gate's view of a listed workspace (#9781,
+/// #17750): every item's `## Affected Files` paths, and the surface the
+/// repo's in-flight and `loom:building` items occupy. Pure.
+pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
+    let mut surfaces = Surfaces::default();
+    for input in inputs {
+        let Some(surface) = &input.surface else {
+            continue;
+        };
+        let Some(number) = input.item.issue.or(input.item.pr) else {
+            continue;
+        };
+        surfaces.surfaces.insert(number, surface.clone());
+        let occupying = claims.items.contains(&number)
+            || input
+                .labels
+                .iter()
+                .any(|l| l == crate::work_finder::BUILDING_LABEL);
+        if occupying {
+            surfaces.occupied.extend(surface.iter().cloned());
+        }
+    }
+    surfaces
 }
 
 /// Probe the installed helper once for this workspace's remaining Builders.
@@ -192,6 +219,9 @@ pub struct StepDriver {
     /// the tick that started them (#14560).
     spawn_wait: SpawnWait,
     spawns: SpawnsInFlight,
+    /// The Curator intake reconcile pass (#10041), run once per root before
+    /// the tick's gather (#17750): `intake_reconcile::maybe_run`.
+    intake: fn(&Path, &Path) -> usize,
 }
 
 impl StepDriver {
@@ -223,6 +253,7 @@ impl StepDriver {
             champion_gates: HashMap::new(),
             spawn_wait: SpawnWait::default(),
             spawns: SpawnsInFlight::default(),
+            intake: crate::intake_reconcile::maybe_run,
         }
     }
 }
@@ -838,6 +869,8 @@ impl StepDriver {
                     merges_in_flight: 0,
                     writer_hold: None,
                     spawn_pending: false,
+                    halt_cause: input.halt_causes.get(idx).copied().flatten(),
+                    surfaces: Surfaces::default(),
                 });
                 continue;
             }
@@ -872,6 +905,17 @@ impl StepDriver {
         // parent and the runtime context; a repo past the deadline is
         // skipped as before. Results come back in walk order.
         let listing_started = Instant::now();
+        // Curator intake reconcile (#10041): gives every unlabeled issue
+        // `loom:triage` so Curator has one queue. The retired `loom:issue`
+        // tick ran it from its per-root listing (#17747); the step tick is
+        // that listing now (#17750). Cadence-gated, fail-soft, and gated by
+        // the write scope and the W7 singleton inside `maybe_run`. A label
+        // write, so it runs here — before the gather installs its read
+        // deadline — and the same tick's listing sees the labels it applied.
+        let gh_bin = crate::gh_invocation::gh_bin();
+        for root in input.roots {
+            (self.intake)(Path::new(&gh_bin), root);
+        }
         // One snapshot per tick (#12306): the Mirror backend makes its one
         // worklist request here; Direct lists each repo as the gather asks.
         let snapshot = self.discovery.begin_tick(input.discovery, now);
@@ -1053,6 +1097,8 @@ impl StepDriver {
                     .and_then(|key| writer_holds_before_draw.get(&key).copied())
                     .and_then(|until| tick::WriterHold::from_reset(until, now_ts)),
                 spawn_pending: spawning.iter().any(|run| run.root == *root),
+                halt_cause: None,
+                surfaces: surfaces_of(&gathered.inputs, &claims),
             });
         }
         let filter_ms = millis(filter_started.elapsed());

@@ -121,8 +121,10 @@ use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
 use crate::sweep_registry::step_spawn::{StepDrawTerms, StepSpawnRequest};
 use crate::telemetry::kinds::pick_decision::{PickItemExclusion, PickSkipReason};
 use crate::types::QueueDisposition as Qd;
+use crate::work_finder::affected_files::{defer_detail, OverlapGate};
+use crate::work_finder::halt_cause::HaltCause;
 use crate::work_finder::ready_queue::TickQueueRow;
-use crate::work_finder::step_item::{Lane, PassReason};
+use crate::work_finder::step_item::{Lane, PassReason, Step};
 use crate::work_finder::RepoDepth;
 use crate::work_finder::{CapacityWait, PriorityCandidate, TickReport};
 
@@ -448,9 +450,28 @@ pub struct StepWorkspace {
     /// A spawn an earlier tick stopped waiting for still runs here (#14560):
     /// the workspace waits, so it never has two at once.
     pub spawn_pending: bool,
+    /// Why the workspace is held (#9017, #17750): the token a halted
+    /// workspace's rows carry in their `detail`. `None` when nothing holds it.
+    pub halt_cause: Option<HaltCause>,
+    /// The same-tick file-overlap gate's view of the repo (#9781, #17750):
+    /// each drawable item's `## Affected Files` paths, and the surface its
+    /// in-flight and `loom:building` items occupy.
+    pub surfaces: crate::work_finder::affected_files::Surfaces,
 }
 
 impl StepWorkspace {
+    /// The paths a Builder step on `item` would share with work its repo
+    /// already has this tick (#9781): in-flight and `loom:building` items,
+    /// and the Builders the tick started here. Empty when it may be spawned:
+    /// not a Builder, a verified red-main fix (#9244), an unknown surface, or
+    /// nothing in common.
+    fn overlap(&self, gate: &OverlapGate, step: Step, item: u32, lane: Lane) -> Vec<String> {
+        if step != Step::Builder || lane == Lane::RedMain {
+            return Vec::new();
+        }
+        gate.defer(self.idx, &self.surfaces, item)
+    }
+
     /// Why the workspace's candidates wait before the draw, and until when
     /// if that is known: its queue rows' `detail` and `held_until`, with the
     /// [`CapacityWait`] each is counted as (#17721).
@@ -591,7 +612,8 @@ pub struct StepTick {
     /// running before it plus those it spawned (#13026).
     pub merges_in_flight: usize,
     /// Draws that never reached the spawner: a merge step drawn in a repo
-    /// before the round that spawned the repo's merge applied it.
+    /// before the round that spawned the repo's merge applied it, or a
+    /// Builder the same-tick file-overlap gate deferred (#9781).
     pub draws_unspawned: usize,
 }
 
@@ -787,6 +809,8 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::OperatorLinkUnverified
                 | PassReason::QueueMembershipUnknown,
             ) => &mut report.skipped_noop_cooldown,
+            // #6685: the issue's own `loom:recheck-interval` window.
+            E::RecheckInterval => &mut report.skipped_recheck_interval,
             E::Pass(PassReason::HardExclusion) => &mut report.skipped_declined,
             // #15971: a parked review lane is an operator hold, like `Pass(Operator)`.
             E::ReviewLaneParked => &mut report.skipped_labeled,
@@ -797,6 +821,7 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 | PassReason::Blocked
                 | PassReason::Epic
                 | PassReason::Tracker
+                | PassReason::TrackingParent
                 | PassReason::Digest
                 | PassReason::Proposal
                 | PassReason::NoStage
@@ -971,7 +996,11 @@ pub(crate) fn run_with_role_holds(
             report.queue.push(TickQueueRow {
                 key: key_of(ws, c),
                 disposition: ws.halted.then_some(Qd::WorkspaceHalted),
-                detail: None,
+                // #9017: a held workspace's row names which hold tripped.
+                detail: ws
+                    .halt_cause
+                    .filter(|_| ws.halted)
+                    .map(|cause| cause.as_str().to_string()),
                 updated_at: None,
                 held_until: None,
                 story_points: c.item.story_points,
@@ -1031,6 +1060,10 @@ pub(crate) fn run_with_role_holds(
     let mut merging: BTreeMap<usize, usize> = BTreeMap::new();
     // Draws the spawn or the merge rule refused, by repo and reason.
     let mut refused: BTreeMap<usize, BTreeMap<String, usize>> = BTreeMap::new();
+    // The same-tick file-overlap gate (#9781): the surface the Builders this
+    // tick started occupy, and how many draws it deferred, by repo.
+    let mut overlap = OverlapGate::default();
+    let mut overlaps: BTreeMap<usize, usize> = BTreeMap::new();
     let mut overflow = false;
 
     let mut passes = 0u32;
@@ -1053,6 +1086,12 @@ pub(crate) fn run_with_role_holds(
         if merge && merging.get(&idx).copied().unwrap_or(0) >= ws.merge_slots {
             merge_deferred += 1;
             resolve(&mut report.queue, &key, Qd::LeaseHeld, Some(PASS_MERGE.to_string()));
+            continue;
+        }
+        let shared = ws.overlap(&overlap, c.step, key.number, c.item.lane);
+        if !shared.is_empty() {
+            resolve(&mut report.queue, &key, Qd::DeferredFileOverlap, Some(defer_detail(&shared)));
+            *overlaps.entry(idx).or_default() += 1;
             continue;
         }
         if let Some(hold) = spawner.held() {
@@ -1102,11 +1141,13 @@ pub(crate) fn run_with_role_holds(
                         *deferred.entry(idx).or_default() += 1;
                     }
                 }
+                overlap.occupy(idx, &ws.surfaces, key.number);
                 resolve(&mut report.queue, &key, Qd::Dispatched, None);
                 report.dispatched += 1;
                 offered_spawned += 1;
             }
             SpawnResult::Pending => {
+                overlap.occupy(idx, &ws.surfaces, key.number);
                 note_pending(&mut report, &key);
                 offered_spawned += 1;
                 pending += 1;
@@ -1253,6 +1294,21 @@ pub(crate) fn run_with_role_holds(
                     *deferred.entry(idx).or_default() += 1;
                     continue;
                 }
+                // #9781: checked once drawn, so a deferral only ever names a
+                // candidate the tick would have spawned. Not a pass, and
+                // none of the slot's draws: the slot draws again.
+                let shared = ws.overlap(&overlap, picked.step, key.number, picked.item.lane);
+                if !shared.is_empty() {
+                    draws_unspawned += 1;
+                    resolve(
+                        &mut report.queue,
+                        &key,
+                        Qd::DeferredFileOverlap,
+                        Some(defer_detail(&shared)),
+                    );
+                    *overlaps.entry(idx).or_default() += 1;
+                    continue;
+                }
                 *attempts += 1;
                 batch.push(Pending {
                     slot,
@@ -1334,6 +1390,9 @@ pub(crate) fn run_with_role_holds(
             let idx = p.ws_idx;
             match result {
                 SpawnResult::Spawned => {
+                    if let Some(ws) = by_idx.get(&idx) {
+                        overlap.occupy(idx, &ws.surfaces, key.number);
+                    }
                     if p.merge {
                         let spawned = merging.entry(idx).or_default();
                         *spawned += 1;
@@ -1365,6 +1424,9 @@ pub(crate) fn run_with_role_holds(
                 }
                 // The slot is taken: the attempt may yet spawn into it.
                 SpawnResult::Pending => {
+                    if let Some(ws) = by_idx.get(&idx) {
+                        overlap.occupy(idx, &ws.surfaces, key.number);
+                    }
                     note_pending(&mut report, &key);
                     done.insert(p.slot);
                     pending += 1;
@@ -1572,6 +1634,17 @@ pub(crate) fn run_with_role_holds(
                 repo: repo.to_string(),
                 reason: format!("deferred_{PASS_MERGE}"),
                 skip_reason: PickSkipReason::InFlight,
+                count,
+            });
+        }
+        for (idx, &count) in &overlaps {
+            let repo = by_idx
+                .get(idx)
+                .map_or("repo_unresolved", |w| w.repo.as_str());
+            record.excluded.push(PickItemExclusion {
+                repo: repo.to_string(),
+                reason: "deferred_file_overlap".to_string(),
+                skip_reason: PickSkipReason::OverlapChain,
                 count,
             });
         }
