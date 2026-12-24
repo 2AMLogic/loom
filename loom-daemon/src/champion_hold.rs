@@ -846,15 +846,96 @@ pub(crate) fn superseding_park_since(body: &str, released_at: Option<DateTime<Ut
     })
 }
 
+/// When the trusted thread last ended each kind of Champion hold (#17778):
+/// the creation time of the newest release or clear marker of that kind, the
+/// markers [`standing_hold`] reads. A release leaves the hold's park record in
+/// the PR body, and the body is author-editable, so whether such a record is
+/// a leftover is read here, never off the body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HoldReleases {
+    /// A comment carrying the merge-risk reversal block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_risk: Option<DateTime<Utc>>,
+    /// A `critical-file-hold-cleared` or `-release-respected` notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_file: Option<DateTime<Utc>>,
+    /// A `ratification-hold-cleared` or `-release-respected` notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratification: Option<DateTime<Utc>>,
+}
+
+impl HoldReleases {
+    /// No release or clear marker stands on the thread.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.merge_risk.is_none() && self.critical_file.is_none() && self.ratification.is_none()
+    }
+
+    /// Whether the thread ended, after `record` was written, the hold its
+    /// reason names. An undated record, or a record postdating every such
+    /// marker, is not shown to be a leftover.
+    fn retires(&self, record: &crate::park_record::ParkRecord) -> bool {
+        let Some(written) = dated(record) else {
+            return false;
+        };
+        let ended = match record.reason.as_deref() {
+            Some(MERGE_RISK_HOLD_REASON) => self.merge_risk,
+            Some(CRITICAL_FILE_HOLD_REASON) => self.critical_file,
+            Some(ratification::HOLD_REASON) => self.ratification,
+            _ => None,
+        };
+        ended.is_some_and(|ended| written < ended)
+    }
+}
+
+/// [`HoldReleases`] off a PR's trusted comment records, oldest first.
+pub(crate) fn hold_releases(trusted: &[serde_json::Value]) -> HoldReleases {
+    let newest = |ended: &dyn Fn(&str) -> bool| {
+        trusted
+            .iter()
+            .rev()
+            .find(|c| c["body"].as_str().is_some_and(|b| ended(b)))
+            .and_then(|c| crate::comment_trust::records::created_at(c))
+    };
+    HoldReleases {
+        merge_risk: newest(&|b| b.contains(MERGE_RISK_CLEARED_MARKER)),
+        critical_file: newest(&|b| {
+            b.starts_with(CRITICAL_FILE_CLEARED_MARKER)
+                || b.starts_with(CRITICAL_FILE_RELEASED_MARKER)
+        }),
+        ratification: newest(&|b| {
+            b.starts_with(ratification::CLEARED_MARKER)
+                || b.starts_with(ratification::RELEASED_MARKER)
+        }),
+    }
+}
+
+/// Why the PR body's park records keep a cycle grant from a PR (#17778):
+/// `None` when they do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParkRefusal {
+    /// A park the grant does not lift: a person's own park, one naming a
+    /// blocker, or a transient one.
+    IndependentPark,
+    /// A Champion hold's record that no release of its kind on the trusted
+    /// thread postdates.
+    UnreleasedHold,
+    /// No Champion hold stands and nothing in the body is the sweep's own.
+    NoSweepPark,
+}
+
 /// A cycle grant can lift the sweep's own park. Independent active parks
 /// still bind, including an undated human park on a PR with no Champion record.
-pub(crate) fn grantable_park(
+/// A released hold's leftover record is the sweep's own too, once a trusted
+/// release of its kind postdates it ([`HoldReleases::retires`]).
+pub(crate) fn park_refusal(
     body: &str,
     champion_hold: bool,
     released_at: Option<DateTime<Utc>>,
-) -> bool {
+    releases: &HoldReleases,
+) -> Option<ParkRefusal> {
     let records = crate::park_record::parse(body);
-    let mut sweep_cap = false;
+    let mut own = false;
     let last_hold = records
         .iter()
         .rposition(is_hold_record)
@@ -866,32 +947,57 @@ pub(crate) fn grantable_park(
         .max();
     for (i, park) in records.iter().enumerate() {
         let when = dated(park);
-        if when
-            .zip(released_at)
-            .is_some_and(|(at, released)| at < released)
+        let retired = !champion_hold && is_hold_record(park) && releases.retires(park);
+        if !retired
+            && when
+                .zip(released_at)
+                .is_some_and(|(at, released)| at < released)
         {
             continue;
         }
         if park.blocker.is_some() || park.transient.is_some() {
-            return false;
+            return Some(ParkRefusal::IndependentPark);
         }
         if champion_hold && is_hold_record(park) {
+            continue;
+        }
+        if retired {
+            own = true;
             continue;
         }
         if last_hold.is_some_and(|pos| when.zip(hold_at).map_or(i < pos, |(at, hold)| at < hold)) {
             continue;
         }
-        if park.by.as_deref() != Some("sweep")
-            || !park
+        if park.by.as_deref() == Some("sweep")
+            && park
                 .reason
                 .as_deref()
                 .is_some_and(|r| DOCTOR_CAP_REASONS.contains(&r))
         {
-            return false;
+            own = true;
+            continue;
         }
-        sweep_cap = true;
+        return Some(if is_hold_record(park) {
+            ParkRefusal::UnreleasedHold
+        } else {
+            ParkRefusal::IndependentPark
+        });
     }
-    sweep_cap || champion_hold
+    if own || champion_hold {
+        None
+    } else {
+        Some(ParkRefusal::NoSweepPark)
+    }
+}
+
+/// [`park_refusal`] as the draw's yes or no.
+pub(crate) fn grantable_park(
+    body: &str,
+    champion_hold: bool,
+    released_at: Option<DateTime<Utc>>,
+    releases: &HoldReleases,
+) -> bool {
+    park_refusal(body, champion_hold, released_at, releases).is_none()
 }
 
 /// Whether Judge may review a PR (#11861): [`judge_shape`] labels and a
@@ -1084,6 +1190,121 @@ mod tests {
         // No hold record at all, or no record: nothing to supersede.
         assert!(!superseding_park(&human));
         assert!(!superseding_park("no record"));
+    }
+
+    /// #17778: a release leaves the hold's park record in the PR body. A
+    /// cycle grant lifts that record only when the trusted thread shows a
+    /// release of its kind after the record was written; the body alone never
+    /// retires it, and an independent park beside it still binds.
+    #[test]
+    fn a_released_hold_s_leftover_record_is_the_sweep_s_own_park_only_on_trusted_evidence() {
+        use crate::champion_hold::ratification::{DOCTOR_LINE, RELEASED_MARKER};
+        use crate::park_record::{render, render_park, BlockerRef, ParkRecord, Transient};
+        use serde_json::json;
+        let rec =
+            |by: &str, at: &str, reason: &str| render_park(&[], Some(by), Some(at), Some(reason));
+        let at = |id: u64, body: &str, created: &str| json!({"id": id, "body": body, "created_at": created});
+        let time = |s: &str| Some(s.parse::<DateTime<Utc>>().unwrap());
+        let leftover = rec(HOLD_BY, "2026-12-22T15:11:22Z", ratification::HOLD_REASON);
+        let body = format!("A change.\n\n{leftover}\n");
+        let parsed = crate::park_record::parse(&leftover);
+        let record = &parsed[0];
+        let routed = at(
+            7,
+            &format!("{RELEASED_MARKER}\n{DOCTOR_LINE} head=abc -->"),
+            "2026-12-22T15:21:18Z",
+        );
+        let releases = hold_releases(std::slice::from_ref(&routed));
+        assert_eq!(releases.ratification, time("2026-12-22T15:21:18Z"));
+        assert!(releases.critical_file.is_none() && releases.merge_risk.is_none());
+        assert!(releases.retires(record));
+        // No hold stands and no sweep park: the record alone refused before.
+        let none = HoldReleases::default();
+        assert!(none.is_empty());
+        assert_eq!(park_refusal(&body, false, None, &none), Some(ParkRefusal::UnreleasedHold));
+        assert!(!grantable_park(&body, false, None, &none));
+        assert_eq!(park_refusal(&body, false, None, &releases), None);
+        assert!(grantable_park(&body, false, None, &releases));
+        // A standing hold never needed the evidence.
+        assert!(grantable_park(&body, true, None, &none));
+        // The evidence must be of the record's kind, and after the record.
+        let other = hold_releases(&[at(8, CRITICAL_FILE_CLEARED_MARKER, "2026-12-23T00:00:00Z")]);
+        assert_eq!(park_refusal(&body, false, None, &other), Some(ParkRefusal::UnreleasedHold));
+        let earlier = hold_releases(&[at(7, RELEASED_MARKER, "2026-12-22T15:00:00Z")]);
+        assert_eq!(
+            park_refusal(&body, false, None, &earlier),
+            Some(ParkRefusal::UnreleasedHold),
+            "a release that predates the record covers an earlier episode"
+        );
+        // A record with no date, or a marker with no time, shows nothing.
+        let undated = format!(
+            "A change.\n\n{}\n",
+            r#"<!-- loom:park Blocked by: (unstated) by=champion reason="champion ratification hold" -->"#
+        );
+        assert_eq!(
+            park_refusal(&undated, false, None, &releases),
+            Some(ParkRefusal::UnreleasedHold)
+        );
+        let unstamped = hold_releases(&[json!({"id": 7, "body": routed["body"]})]);
+        assert!(unstamped.is_empty());
+        assert_eq!(park_refusal(&body, false, None, &unstamped), Some(ParkRefusal::UnreleasedHold));
+        // Each kind reads the markers that end it.
+        for (reason, rendered, ends) in [
+            (
+                MERGE_RISK_HOLD_REASON,
+                rec(HOLD_BY, "2026-11-01T00:00:00Z", MERGE_RISK_HOLD_REASON),
+                vec![format!("{MERGE_RISK_CLEARED_MARKER}\nconf 0.93")],
+            ),
+            (
+                CRITICAL_FILE_HOLD_REASON,
+                rec(HOLD_BY, "2026-11-01T00:00:00Z", CRITICAL_FILE_HOLD_REASON),
+                vec![
+                    format!("{CRITICAL_FILE_CLEARED_MARKER}\n"),
+                    format!("{CRITICAL_FILE_RELEASED_MARKER}\n"),
+                ],
+            ),
+        ] {
+            let parsed = crate::park_record::parse(&rendered);
+            let own = &parsed[0];
+            assert!(!none.retires(own), "{reason}");
+            for end in ends {
+                let releases = hold_releases(&[at(9, &end, "2026-11-02T00:00:00Z")]);
+                assert!(releases.retires(own), "{reason}: {end}");
+            }
+        }
+        // An independent park beside the leftover still binds.
+        let transient = render(&ParkRecord {
+            blocker: None,
+            by: Some("builder".into()),
+            at: Some("2026-12-23T04:27:21Z".into()),
+            reason: None,
+            transient: Some(Transient {
+                cause: "capacity:batch".into(),
+                attempt: 1,
+                until: Some("2026-12-24T00:00:00Z".into()),
+            }),
+        });
+        for independent in [
+            rec("human", "2026-12-23T04:27:21Z", "parked until after the tapeout"),
+            render_park(
+                &[BlockerRef::local(81)],
+                Some("human"),
+                Some("2026-12-23T04:27:21Z"),
+                Some("waiting for data"),
+            ),
+            transient,
+        ] {
+            assert_eq!(
+                park_refusal(&format!("{body}{independent}\n"), false, None, &releases),
+                Some(ParkRefusal::IndependentPark),
+                "{independent}"
+            );
+        }
+        // With no hold and no record there is nothing of the sweep's to lift.
+        assert_eq!(
+            park_refusal("no record", false, None, &releases),
+            Some(ParkRefusal::NoSweepPark)
+        );
     }
 
     #[test]
