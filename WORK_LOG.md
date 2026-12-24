@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17783**: fix(api-keys-pool): a migrated Z.ai backoff bound is forgotten only past its end
+- **PR #17780**: resync-installed.sh: report a pin on a never-shipped repo-owned file as repo-owned, not dead
+- **Issue #17772** (closed): api-keys-pool: a migrated backoff streak forgets its bound on a backdated admission
+- **Issue #17777** (closed): resync-installed.sh: false 'pin had no effect' for a resync-ignore pin on a path upstream never ships
 - **PR #17776**: fix(tests): skip repo-root launcher checks when test-strict-mode-entry-points.sh runs from an installed copy
 - **PR #17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant
 - **PR #17773**: lease fence: native pre-push fence behind sweep-lease-fence.sh (#17630)
