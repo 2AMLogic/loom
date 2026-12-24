@@ -19,6 +19,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17790**: fix(step-dispatch): run the retired loom:issue tick's behaviors on the step tick
+- **PR #17788**: One shared host budget for step dispatch and the role runner
+- **PR #17787**: bench(scaffolding-ablation): full set recorded with its December report; 97 Codex trials void at the weekly limit
+- **Issue #17750** (closed): Step tick does not run behaviors the retired loom:issue tick owned (intake reconcile, recheck interval, tracking parents, overlap gate, landed-cooldown lift)
+- **Issue #17548** (closed): One shared host budget for step dispatch and the role runner
+- **Issue #17719** (closed): Turn the role-prompt ablation into a repeatable benchmark
 - **PR #17783**: fix(api-keys-pool): a migrated Z.ai backoff bound is forgotten only past its end
 - **PR #17780**: resync-installed.sh: report a pin on a never-shipped repo-owned file as repo-owned, not dead
 - **Issue #17772** (closed): api-keys-pool: a migrated backoff streak forgets its bound on a backdated admission
