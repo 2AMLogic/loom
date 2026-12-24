@@ -19,6 +19,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17758**: feat(session): private seats follow the configured image pin once marked (#17632)
+- **PR #17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain
+- **PR #17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746)
+- **PR #17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold
+- **Issue #17632** (closed): Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image
+- **Issue #17549** (closed): Remove the dead loom:issue finder tick, demandWidth and the per-repo lanes
+- **Issue #12094** (closed): Retire the telemetry replay subsystem and the kinds left without a producer by #11301
+- **Issue #17746** (closed): Requeue legacy issue sweeps from pre-change pause manifests for one release
+- **Issue #17576** (closed): Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
 - **PR #17607**: feat(guard): sample completed shadow evaluations and record deadline exits
 - **PR #17767**: build-tree: accept what the pinned cargo writes into a target root (#17655)
 - **PR #17727**: recover: report a broken worktree entry instead of aborting with exit 128
