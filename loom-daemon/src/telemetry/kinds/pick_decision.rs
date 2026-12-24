@@ -206,7 +206,9 @@ impl PickSkipReason {
             // #15971: a parked review lane is held for the operator — the
             // repo-level item the breaker files is what clears it by hand.
             Exclusion::ReviewLaneParked => Self::OperatorHold,
-            Exclusion::BuildBackoff | Exclusion::CoolingDown => Self::Backoff,
+            Exclusion::BuildBackoff | Exclusion::CoolingDown | Exclusion::RecheckInterval => {
+                Self::Backoff
+            }
             Exclusion::Pass(reason) => match reason {
                 P::Frozen | P::Operator | P::HardExclusion => Self::OperatorHold,
                 P::Claimed | P::Queued => Self::InFlight,
@@ -214,9 +216,13 @@ impl PickSkipReason {
                 P::Sequenced => Self::OverlapChain,
                 P::Blocked => Self::Blocked,
                 P::CapabilityMissing | P::HostSkipLabel => Self::HostConstraint,
-                P::Epic | P::Tracker | P::Digest | P::Proposal | P::NoStage | P::Draft => {
-                    Self::NoStep
-                }
+                P::Epic
+                | P::Tracker
+                | P::TrackingParent
+                | P::Digest
+                | P::Proposal
+                | P::NoStage
+                | P::Draft => Self::NoStep,
                 P::CiPending
                 | P::BackstopHeld
                 | P::HeldAtHead

@@ -133,6 +133,8 @@ fn workspace_weighed(
         merges_in_flight: 0,
         writer_hold: None,
         spawn_pending: false,
+        halt_cause: None,
+        surfaces: Default::default(),
     }
 }
 
@@ -2259,6 +2261,8 @@ fn doctor_workspace(
         merges_in_flight: 0,
         writer_hold: None,
         spawn_pending: false,
+        halt_cause: None,
+        surfaces: Default::default(),
     }
 }
 
@@ -2636,6 +2640,105 @@ esac
     let holds = backoffs.step(root, &roots, build_backoff::ledger());
     assert_eq!(holds.per_workspace, vec![true], "35 = 20 + 15 + 0 > high=30");
     assert!(backoffs.repo_held(root));
+}
+
+/// #11901: the step gather lifts a landed cooldown whose landing no longer
+/// holds — the issue was reopened after the merge — on the tick that lists
+/// it, and leaves a landing that still holds and a failure-ladder window
+/// alone (#17750).
+#[test]
+#[serial_test::serial]
+fn the_step_gather_lifts_a_landed_cooldown_on_a_reopened_issue() {
+    use crate::discovery::{Chain, Discovery};
+    use crate::step_dispatch::{gather, stage_entry::StageEntryProvider};
+    use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
+    use crate::sweep_registry::LANDED_COOLDOWN;
+    use serde_json::json;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let slug = format!("acme/relift-{}", root.file_name().unwrap().to_string_lossy());
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_REPO", &slug)
+        .and_set("LOOM_GH_BIN", None)
+        .and_set("LOOM_MERGE_MODE", None);
+    write_config(
+        root,
+        r#"{"champion":{"mergeMode":"direct"},"autonomous":{"workFinder":{"landedPrefilter":true}}}"#,
+    );
+    let issue = |n: u64| json!({"number": n, "state": "open", "labels": [{"name": "loom:issue"}]});
+    fs::write(root.join("issues"), json!([issue(5), issue(6), issue(7)]).to_string()).unwrap();
+    fs::write(root.join("pulls"), "[]").unwrap();
+    // The closes-graph answers: #5's merge predates its reopen (not landed),
+    // #6's is its landing, #7 never landed.
+    let repo = slug.as_str();
+    fs::write(
+        root.join("graph"),
+        json!({"data":{"repository":{"defaultBranchRef":{"name":"main"},
+            "i5":{"state":"OPEN","timelineItems":{"nodes":[{"createdAt":"2026-10-10T10:00:00Z"}]},
+                  "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":50,"state":"MERGED",
+                  "mergedAt":"2026-10-01T10:00:00Z","repository":{"nameWithOwner":repo}}]}},
+            "b5":{"nodes":[]},
+            "i6":{"state":"OPEN","timelineItems":{"nodes":[]},
+                 "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":60,"state":"MERGED",
+                 "mergedAt":"2026-10-11T10:00:00Z","repository":{"nameWithOwner":repo}}]}},
+            "b6":{"nodes":[]},
+            "i7":{"state":"OPEN","timelineItems":{"nodes":[]},"closedByPullRequestsReferences":{"totalCount":0,"nodes":[]}},
+            "b7":{"nodes":[]}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut registry = forge_probing_registry(
+        root,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat issues ;;
+  *'/pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat pulls ;;
+  *'api graphql'*) cat graph ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    registry.arm_landed_cooldown(5, LANDED_COOLDOWN);
+    registry.arm_landed_cooldown(6, LANDED_COOLDOWN);
+    registry.record_dispatch_failure(7);
+    let registry = Arc::new(Mutex::new(registry));
+
+    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+    let gathered = gather::gather(
+        root,
+        &registry,
+        &snapshot,
+        |_| false,
+        &BTreeSet::new(),
+        &mut StageEntryProvider::load(None, 0),
+        now(),
+    )
+    .unwrap()
+    .unwrap();
+    let verdict = |n: u32| {
+        gathered
+            .inputs
+            .iter()
+            .find(|i| i.item.issue == Some(n))
+            .map(|i| i.item.verdict)
+    };
+    assert_eq!(verdict(5), Some(step_item::Verdict::Step(Step::Builder)), "reopened: buildable");
+    assert_eq!(verdict(6), Some(step_item::Verdict::Step(Step::CuratorKeepOrClose)));
+
+    let registry = registry.lock().unwrap();
+    assert!(!registry.landed_cooldown_active(5), "the reopened issue's window is lifted");
+    assert!(
+        registry.landed_cooldown_active(6),
+        "a landing that still holds keeps its window"
+    );
+    assert!(
+        registry.dispatch_backoff_remaining(7, Utc::now()).is_some(),
+        "a failure-ladder window is never lifted"
+    );
 }
 
 // ---- #17721: the capacity waits -------------------------------------------
@@ -3058,4 +3161,255 @@ fn a_red_main_fix_bypasses_the_back_off_but_a_plain_issue_waits() {
     assert_eq!(asked, [(0, 9, StepRole::Builder)]);
     assert_eq!((tick.report.dispatched, tick.report.deferred_build_backoff), (1, 1));
     assert_eq!(kept_out(&tick, "acme/one"), Some(1));
+}
+
+// ---- #17750: the behaviors the retired loom:issue tick owned ----------------
+
+/// #6685: a Builder step whose issue is inside its own `loom:recheck-interval`
+/// window is not drawn, and is counted `recheck_interval`; once the window
+/// elapses it is. The marker binds the Builder step only: a Curator step on a
+/// carrying issue draws as before.
+#[test]
+fn a_builder_inside_its_recheck_interval_is_not_drawn_until_it_elapses() {
+    use crate::step_dispatch::item_draw::Exclusion;
+
+    let marker = "<!-- loom:recheck-interval=1h -->";
+    let within = "2026-10-14T11:30:00Z"; // + 1h is still ahead of `now()`
+    let elapsed = "2026-10-14T10:00:00Z"; // + 1h is past `now()`
+    let mut held = row(1, &["loom:issue"], marker, false);
+    held.updated_at = Some(within.to_string());
+    let mut due = row(2, &["loom:issue"], marker, false);
+    due.updated_at = Some(elapsed.to_string());
+    let mut curator = row(3, &["loom:triage"], marker, false);
+    curator.updated_at = Some(within.to_string());
+    let plain = row(4, &["loom:issue"], "", false);
+    let ws = workspace(0, "acme/one", &[held, due, curator, plain]);
+    assert_eq!(ws.weighing.excluded[&Exclusion::RecheckInterval], 1);
+    assert!(
+        ws.weighing
+            .excluded_items
+            .iter()
+            .any(|e| e.item.issue == Some(1) && e.exclusion == Exclusion::RecheckInterval),
+        "the held step is #1's"
+    );
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![ws], limits(4), &mut spawner);
+    let asked: BTreeSet<(u32, StepRole)> = spawner.asked.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(
+        asked,
+        BTreeSet::from([
+            (2, StepRole::Builder),
+            (3, StepRole::Curator),
+            (4, StepRole::Builder)
+        ])
+    );
+    assert_eq!(tick.report.skipped_recheck_interval, 1);
+    assert!(tick.report.queue.iter().all(|r| r.key.number != 1), "no row for a held step");
+    let skipped = crate::observability::ops::dispatch::decision_counts(&tick.report)
+        .into_iter()
+        .find(|(reason, _)| *reason == "recheck_interval");
+    assert_eq!(skipped, Some(("recheck_interval", 1)));
+
+    // The window elapses: the same issue draws.
+    let mut lapsed = row(1, &["loom:issue"], marker, false);
+    lapsed.updated_at = Some(elapsed.to_string());
+    let ws = workspace(0, "acme/one", &[lapsed]);
+    assert!(ws.weighing.pool.iter().any(|c| c.item.issue == Some(1)));
+}
+
+/// #11483: a `loom:issue` parent with an open native sub-issue gets no Builder
+/// step (`tracking_parent`); with every child closed, or no summary, it does.
+#[test]
+fn a_parent_with_open_sub_issues_gets_no_builder_step() {
+    use crate::work_finder::step_item::{ItemState, PassReason};
+
+    let mut parent = row(1, &["loom:issue"], "", false);
+    parent.open_sub_issues = Some(2);
+    let mut closed = row(2, &["loom:issue"], "", false);
+    closed.open_sub_issues = Some(0);
+    let unsummarized = row(3, &["loom:issue"], "", false);
+    let rows = vec![parent, closed, unsummarized];
+
+    // The gather's builder carries the listing's summary to the classifier.
+    let pulls = Vec::new();
+    let inputs = build_inputs(
+        &rows,
+        pulls,
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    let items = step_item::classify(&inputs);
+    assert_eq!(
+        (items[0].state, &items[0].verdict),
+        (ItemState::TrackingParent, &step_item::Verdict::Pass(PassReason::TrackingParent),)
+    );
+    assert_eq!(items[1].verdict, step_item::Verdict::Step(Step::Builder));
+    assert_eq!(items[2].verdict, step_item::Verdict::Step(Step::Builder));
+    assert_eq!(items[0].lane, step_item::Lane::Normal);
+
+    let ws = workspace(0, "acme/one", &rows);
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![ws], limits(4), &mut spawner);
+    let asked: BTreeSet<u32> = spawner.asked.iter().map(|a| a.1).collect();
+    assert_eq!(asked, BTreeSet::from([2, 3]), "only the buildable parents reach the spawner");
+    assert!(spawner.asked.iter().all(|a| a.2 == StepRole::Builder));
+    assert!(tick.report.skipped_labeled >= 1);
+    let record = tick.report.item_draw.as_ref().unwrap();
+    let tracking = record
+        .excluded
+        .iter()
+        .find(|e| e.reason == "tracking_parent")
+        .expect("the record names the pass");
+    assert_eq!(tracking.count, 1);
+    assert_eq!(tracking.skip_reason, PickSkipReason::NoStep);
+}
+
+/// #9781: two same-repo Builder candidates that edit the same files are not
+/// both started in one tick, and neither is a Builder that shares files with
+/// an issue already `loom:building`: the second is `deferred_file_overlap`
+/// with the shared paths in its detail, and the slot draws another item.
+#[test]
+fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
+    use crate::step_dispatch::driver::surfaces_of;
+    use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
+
+    let shared = "## Affected Files\n- `src/x.rs`\n- `src/only-a.rs`\n";
+    let also = "## Affected Files\n- `src/x.rs`\n- `src/only-b.rs`\n";
+    let building = "## Affected Files\n- `lib/y.rs`\n";
+    let against = "## Affected Files\n- `lib/y.rs`\n";
+    let free = "## Affected Files\n- `docs/z.md`\n";
+    let unknown = "## Affected Files\n\nTo be determined\n";
+    let rows = vec![
+        row(1, &["loom:issue"], shared, false),
+        row(2, &["loom:issue"], also, false),
+        row(3, &["loom:building"], building, false),
+        row(4, &["loom:issue"], against, false),
+        row(5, &["loom:issue"], free, false),
+        row(6, &["loom:issue"], unknown, false),
+    ];
+    let pulls = Vec::new();
+    let inputs = draw_inputs(
+        step_item::classify(&build_inputs(
+            &rows,
+            pulls,
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        )),
+        &rows,
+        |_, _| None,
+    );
+    let surfaces = surfaces_of(&inputs, &DrawClaims::default());
+    assert_eq!(surfaces.occupied, BTreeSet::from(["lib/y.rs".to_string()]));
+    let mut ws = workspace(0, "acme/one", &rows);
+    ws.surfaces = surfaces;
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![ws], limits(6), &mut spawner);
+    let started: Vec<u32> = spawner.asked.iter().map(|a| a.1).collect();
+    assert_eq!(started.len(), 3, "two of the five candidates wait: {started:?}");
+    assert_eq!(
+        started.iter().filter(|n| **n == 1 || **n == 2).count(),
+        1,
+        "never both of the pair: {started:?}"
+    );
+    for free in [5, 6] {
+        assert!(started.contains(&free), "#{free} does not overlap: {started:?}");
+    }
+    assert!(!started.contains(&4), "#4 shares lib/y.rs with the building #3: {started:?}");
+    let mut deferred: Vec<(u32, Option<&str>)> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.disposition == Some(Qd::DeferredFileOverlap))
+        .map(|r| (r.key.number, r.detail.as_deref()))
+        .collect();
+    deferred.sort();
+    let waited = deferred[0].0;
+    assert!(waited == 1 || waited == 2, "the drawn-later of the pair waits: {deferred:?}");
+    assert_eq!(
+        deferred,
+        [
+            (waited, Some("file overlap: src/x.rs")),
+            (4, Some("file overlap: lib/y.rs"))
+        ],
+        "each names the path it shares"
+    );
+    assert_eq!(tick.report.dispatched, 3);
+    assert_eq!(tick.draws, 5, "a deferral is a draw that spawned nothing");
+    assert_eq!(tick.draws_unspawned, 2);
+    assert!(tick.passes.is_empty(), "a deferral is no pass");
+    let record = tick.report.item_draw.as_ref().unwrap();
+    let overlap = record
+        .excluded
+        .iter()
+        .find(|e| e.reason == "deferred_file_overlap")
+        .unwrap();
+    assert_eq!((overlap.count, overlap.skip_reason), (2, PickSkipReason::OverlapChain));
+    assert_eq!(
+        replay_record(record).unwrap().len(),
+        5,
+        "the draws replay: a deferral changes no pool"
+    );
+
+    // A red-main fix is never deferred: it is what lets the repo merge again.
+    let rows = vec![
+        row(1, &["loom:issue"], shared, false),
+        row(2, &["loom:issue"], also, false),
+    ];
+    let inputs = draw_inputs(
+        step_item::classify(&build_inputs(
+            &rows,
+            Vec::new(),
+            &IssueFacts::default(),
+            RepoInput::default(),
+            HostInput::default(),
+        )),
+        &rows,
+        |_, _| None,
+    );
+    let mut red = inputs;
+    for input in &mut red {
+        input.item.lane = step_item::Lane::RedMain;
+    }
+    let mut ws = workspace(0, "acme/one", &rows);
+    ws.surfaces = surfaces_of(&red, &DrawClaims::default());
+    for c in &mut ws.weighing.pool {
+        c.item.lane = step_item::Lane::RedMain;
+    }
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![ws], limits(2), &mut spawner);
+    assert_eq!(tick.report.dispatched, 2);
+}
+
+/// #9017: a held workspace's row names which hold tripped, as the closed
+/// `HaltCause` token; an unheld workspace's rows carry none.
+#[test]
+fn a_halted_workspace_row_names_its_halt_cause() {
+    use crate::work_finder::halt_cause::HaltCause;
+
+    let mut spawner = FakeSpawner::default();
+    let mut ws = workspace(0, "acme/one", &forge());
+    ws.halted = true;
+    ws.halt_cause = Some(HaltCause::TokenPool);
+    let open = workspace(1, "acme/two", &forge());
+    let halted_rows = ws.weighing.pool.len();
+    let tick = run_with(vec![ws, open], limits(4), &mut spawner);
+    let rows = |idx: usize| {
+        tick.report
+            .queue
+            .iter()
+            .filter(|r| r.key.workspace_idx == idx)
+            .map(|r| (r.disposition, r.detail.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(0).len(), halted_rows);
+    assert!(rows(0)
+        .iter()
+        .all(|(d, detail)| *d == Some(Qd::WorkspaceHalted)
+            && detail.as_deref() == Some("token_pool")));
+    assert!(spawner.asked.iter().all(|a| a.0 == 1));
+    assert!(rows(1).iter().all(|(_, detail)| detail.is_none()));
 }

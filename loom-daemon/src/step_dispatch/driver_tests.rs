@@ -318,6 +318,8 @@ fn the_gate_line_and_the_row_name_the_same_gate() {
                 labels: Vec::new(),
                 host_constraint: Default::default(),
                 created_at: None,
+                recheck_until: None,
+                surface: None,
                 stage_entry: None,
             }],
             ..Gathered::default()
@@ -614,6 +616,7 @@ impl CapacityFixture {
             champion_gates: HashMap::new(),
             spawn_wait: SpawnWait::default(),
             spawns: SpawnsInFlight::default(),
+            intake: crate::intake_reconcile::maybe_run,
         };
         Self {
             captain,
@@ -1246,4 +1249,105 @@ fn a_deadline_skipped_repo_reports_an_incomplete_listing() {
 
     let (whole, _, _) = fleet_capacity_tick(FleetCapacityCase::default());
     assert!(whole.listing_not_whole().is_empty(), "a whole tick holds every backlog");
+}
+
+/// #17750: the step tick runs the Curator intake reconcile (#10041) once per
+/// root, before it gathers, where the retired `loom:issue` tick ran it; a
+/// held root is no exception, since the pass labels issues whatever holds
+/// the root's dispatch.
+#[test]
+#[serial_test::serial]
+fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
+    use crate::work_finder::affected_files::Surfaces;
+
+    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let seen = &SEEN;
+    seen.lock().unwrap().clear();
+    let mut case = FleetCapacityCase {
+        halted: [true, false],
+        causes: [Some(HaltCause::MaintainOnly), None],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    fixture.driver.intake = |_, root| {
+        SEEN.lock().unwrap().push(root.to_path_buf());
+        0
+    };
+    let report = fixture.tick(&case, 1, None);
+    // The held workspace carries its cause, and lists no rows of its own.
+    assert!(CapacityFixture::rows(&report, 0).is_empty());
+    assert_eq!(report.halt_causes, [HaltCause::MaintainOnly]);
+    case.halted = [false, false];
+    case.causes = [None, None];
+    let _ = fixture.tick(&case, 1, None);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            fixture.roots[0].clone(),
+            fixture.roots[1].clone(),
+            fixture.roots[0].clone(),
+            fixture.roots[1].clone()
+        ]
+    );
+
+    // The overlap gate's view of a workspace (#9781): each item's surface, and
+    // the surface the in-flight and `loom:building` items occupy.
+    let surface = |paths: &[&str]| {
+        Some(
+            paths
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<BTreeSet<String>>(),
+        )
+    };
+    let input = |issue: u32, label: &str, surface| DrawInput {
+        item: crate::work_finder::step_item::Item {
+            issue: Some(issue),
+            pr: None,
+            state: crate::work_finder::step_item::ItemState::Ready,
+            verdict: crate::work_finder::step_item::Verdict::Step(Step::Builder),
+            lane: Lane::Normal,
+            send_back: false,
+            story_points: None,
+            hold_auth: None,
+            hold_observation: None,
+            pr_review: false,
+            operator_hold_issue: None,
+            inputs: None,
+            second_review: None,
+            host_checkout: false,
+            cycle_grant: None,
+        },
+        labels: vec![label.to_string()],
+        host_constraint: Default::default(),
+        created_at: None,
+        recheck_until: None,
+        surface,
+        stage_entry: None,
+    };
+    let mut claims = DrawClaims::default();
+    claims.items.insert(3);
+    let surfaces = surfaces_of(
+        &[
+            input(1, "loom:issue", None),
+            input(2, "loom:building", surface(&["b.rs", "shared.rs"])),
+            input(3, "loom:issue", surface(&["c.rs"])),
+        ],
+        &claims,
+    );
+    assert_eq!(
+        surfaces.surfaces.keys().copied().collect::<Vec<_>>(),
+        [2, 3],
+        "an unknown surface is absent"
+    );
+    assert_eq!(
+        surfaces.occupied,
+        ["b.rs", "c.rs", "shared.rs"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>(),
+        "a `loom:building` item and a live claim occupy"
+    );
+    assert_eq!(surfaces_of(&[], &claims), Surfaces::default());
 }

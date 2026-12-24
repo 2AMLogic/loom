@@ -131,7 +131,7 @@ pub mod open_pr_prefilter;
 pub mod operator_priority;
 mod ordering;
 pub mod ready_queue;
-mod recheck_interval;
+pub mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
@@ -140,7 +140,6 @@ mod supervisor;
 mod tick_report;
 mod tick_summary;
 mod tick_watchdog;
-mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
 pub use labels::*;
@@ -181,29 +180,14 @@ pub struct WorkItem {
     pub created_at: Option<String>,
     /// The issue's markdown body, when the listing supplied it (#4827).
     ///
-    /// The ETag-cached REST listing already returns it at zero extra cost, and
-    /// the self-declared re-check interval marker is read out of it (see
-    /// [`Self::recheck_interval`]). `None` (a synthetic item, or a listing
-    /// without bodies) simply carries no marker.
+    /// The ETag-cached REST listing already returns it at zero extra cost;
+    /// the red-main-fix lane reads its marker out of it. `None` (a synthetic
+    /// item, or a listing without bodies) carries none.
     pub body: Option<String>,
-    /// The issue's RFC-3339 `updatedAt` timestamp, when the listing supplied
-    /// it (Issue #6685) — the ETag-cached REST listing already returns it at
-    /// zero extra cost (see [`crate::forge_listing::RestIssue::updated_at`]).
-    ///
-    /// Used as the "last checked" proxy for [`Self::is_within_recheck_interval`]:
-    /// every dispatch (the `loom:issue → loom:building` label flip) and every
-    /// sweep pass that appends so much as a comment advances an issue's own
-    /// `updatedAt`, so it is a reasonable stand-in for "when was this last
-    /// looked at" without the work-finder maintaining its own per-issue
-    /// last-dispatch clock. `None` (a synthetic item, or a listing without
-    /// timestamps) simply disables the recheck-interval check for that item.
-    pub updated_at: Option<String>,
     /// Who filed the issue, when the listing supplied it (#10118). Only a
     /// trusted author's red-main-fix marker admits an unpromoted row (#9548);
     /// `None` (a synthetic item) is never trusted. See [`main_red_fix`].
     pub author: Option<crate::comment_trust::Author>,
-    /// Open native sub-issues (#11483); see [`tracking_parent`].
-    pub open_sub_issues: Option<u32>,
 }
 
 impl WorkItem {
@@ -222,9 +206,7 @@ impl WorkItem {
             labels,
             created_at,
             body: None,
-            updated_at: None,
             author: None,
-            open_sub_issues: None,
         }
     }
 
@@ -232,13 +214,6 @@ impl WorkItem {
     #[must_use]
     pub fn with_body(mut self, body: Option<String>) -> Self {
         self.body = body;
-        self
-    }
-
-    /// Builder-style setter for the issue's `updatedAt` timestamp (#6685).
-    #[must_use]
-    pub fn with_updated_at(mut self, updated_at: Option<String>) -> Self {
-        self.updated_at = updated_at;
         self
     }
 

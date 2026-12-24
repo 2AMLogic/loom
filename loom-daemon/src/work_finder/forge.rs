@@ -22,9 +22,10 @@ use std::sync::{Arc, Mutex};
 /// `gh`. Mirrors [`crate::epic_supervisor::forge::GhEpicSource`].
 ///
 /// Nothing constructs one in production since #17567: the step engine
-/// ([`crate::step_dispatch`]) lists its own rows. It is kept, with
-/// [`WorkSource`], because its [`WorkSource::list_ready_issues`] is the only
-/// place the Curator intake reconcile (#10041) is invoked; see #17750.
+/// ([`crate::step_dispatch`]) lists its own rows, and the step driver runs the
+/// Curator intake reconcile (#10041) itself (`StepDriver::tick`, #17750). The
+/// adapter is kept, with [`WorkSource`], for the tests that pin its listing
+/// merge (#10118).
 pub struct GhWorkSource {
     gh_bin: PathBuf,
     repo: Option<String>,
@@ -84,12 +85,6 @@ impl Default for GhWorkSource {
 
 impl WorkSource for GhWorkSource {
     fn list_ready_issues(&mut self) -> Result<Vec<WorkItem>> {
-        // Curator intake reconcile (#10041): cadence-gated, fail-soft, REST-only;
-        // gives every unlabeled issue `loom:triage` so Curator has one queue.
-        // A label-transition write, so it runs on every tick, outside the gate.
-        if let Some(root) = self.cwd.as_deref() {
-            crate::intake_reconcile::maybe_run(&self.gh_bin, root);
-        }
         self.list_ready_issues_uncached()
     }
 
@@ -197,13 +192,10 @@ impl GhWorkSource {
             .into_iter()
             .filter(|r| !r.is_pull_request)
             // The REST listing already returns `body` (#4827) — carrying it
-            // onto the item costs no extra request and lets the re-check
-            // interval marker be read without a per-issue `gh issue view`.
+            // onto the item costs no extra request.
             .map(|r| {
                 WorkItem::with_created_at(r.number, r.labels, r.created_at)
                     .with_body(r.body)
-                    .with_updated_at(r.updated_at)
-                    .with_open_sub_issues(r.open_sub_issues)
                     .with_author(r.author.as_deref().map(|login| {
                         crate::comment_trust::Author::new(
                             Some(login),

@@ -4,12 +4,18 @@
 //! Affected-Files preflight (#9400), which reads the same section against the
 //! build base.
 //!
-//! The same-tick file-overlap gate this module was written for — deferring a
-//! candidate whose surface intersected work its repo already had this tick —
-//! went with the `loom:issue` scheduling tick (#17747); the step engine
-//! orders steps by its own draw.
+//! The same-tick file-overlap gate (#9781) runs on the step tick
+//! (`step_dispatch::tick`, #17750): a Builder step whose surface intersects
+//! work its repo already has this tick — an in-flight or `loom:building`
+//! item, or a Builder the tick started — is deferred, not spawned, so two
+//! same-repo issues that edit the same files are never built in parallel and
+//! cost a Doctor rebase cycle as soon as the first PR merges (#4161). A
+//! scheduling signal only: no label, hold, or stacking edge (#3729), and no
+//! priority exempts a candidate (#11508). A verified red-main fix (#9244) is
+//! never deferred: it is what lets the repo merge again. An unknown surface
+//! (no section, "To be determined", no paths) neither blocks nor occupies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod check;
 
@@ -90,6 +96,79 @@ fn as_path(span: &str) -> Option<String> {
         !stem.is_empty() && ROOT_FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
     });
     (base.contains('/') || has_ext || ROOT_FILE_NAMES.contains(&base)).then(|| base.to_string())
+}
+
+/// The paths present in both surfaces, sorted.
+#[must_use]
+pub fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> {
+    a.intersection(b).cloned().collect()
+}
+
+/// One workspace's same-tick overlap state (#9781): every drawable item's
+/// `## Affected Files` surface, and the surface the repo's in-flight and
+/// `loom:building` items occupy already.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Surfaces {
+    /// Each drawable item's paths, by issue number. An item with an unknown
+    /// surface is absent.
+    pub surfaces: BTreeMap<u32, BTreeSet<String>>,
+    /// The paths the repo's in-flight and `loom:building` items occupy.
+    pub occupied: BTreeSet<String>,
+}
+
+/// The same-tick overlap gate's state across a tick's rounds (#9781): the
+/// surface the Builders the tick has started occupy, by workspace. A spawn
+/// that started — it runs, or is still starting — occupies; a refused one
+/// does not.
+#[derive(Debug, Clone, Default)]
+pub struct OverlapGate {
+    occupied: HashMap<usize, BTreeSet<String>>,
+}
+
+impl OverlapGate {
+    /// The paths `item` of workspace `idx` shares with its repo's occupied
+    /// surface: in-flight and `loom:building` items, plus the Builders this
+    /// tick already started there. Empty when the step may be spawned: the
+    /// item's surface is unknown, or nothing intersects.
+    #[must_use]
+    pub fn defer(&self, idx: usize, surfaces: &Surfaces, item: u32) -> Vec<String> {
+        let Some(own) = surfaces.surfaces.get(&item) else {
+            return Vec::new();
+        };
+        match self.occupied.get(&idx) {
+            Some(started) if !started.is_empty() => {
+                let mut taken = surfaces.occupied.clone();
+                taken.extend(started.iter().cloned());
+                overlap(own, &taken)
+            }
+            _ => overlap(own, &surfaces.occupied),
+        }
+    }
+
+    /// `item`'s Builder step started in workspace `idx`: its surface occupies
+    /// the repo for the rest of the tick.
+    pub fn occupy(&mut self, idx: usize, surfaces: &Surfaces, item: u32) {
+        if let Some(own) = surfaces.surfaces.get(&item) {
+            self.occupied
+                .entry(idx)
+                .or_default()
+                .extend(own.iter().cloned());
+        }
+    }
+}
+
+/// A `deferred_file_overlap` row's detail (#9781): `file overlap: a, b`, one
+/// line, at most 160 characters.
+#[must_use]
+pub fn defer_detail(shared: &[String]) -> String {
+    const MAX: usize = 160;
+    let detail = format!("file overlap: {}", shared.join(", "));
+    if detail.chars().count() <= MAX {
+        return detail;
+    }
+    let mut cut: String = detail.chars().take(MAX - 1).collect();
+    cut.push('…');
+    cut
 }
 
 #[cfg(test)]
