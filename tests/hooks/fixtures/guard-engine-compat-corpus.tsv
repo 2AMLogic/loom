@@ -3672,14 +3672,26 @@ deny	write-confinement	cd -P "{{REPO}}" && echo hi > evil.sh		worktree	LOOM_WORK
 deny	write-confinement	cd -- "{{REPO}}" && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16940	cd -- operand is tracked	
 deny	write-confinement	cd -L -P -- "{{REPO}}" && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16940	multiple cd options before operand	
 ask	force-scope	git -C "{{REPO}}" reset --hard HEAD		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	control under protected scope: reset on main	{"guards":{"forceScope":"protected"}}
-ask	force-scope	X=$(git -C "{{REPO}}" reset --hard HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16941	force op as first command of assignment substitution	{"guards":{"forceScope":"protected"}}
-ask	force-scope	X="$(git -C "{{REPO}}" reset --hard HEAD)"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16941	double-quoted capture of force op	{"guards":{"forceScope":"protected"}}
-ask	force-scope	echo "$(git -C "{{REPO}}" reset --hard HEAD)"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16941	force op in dq substitution argument	{"guards":{"forceScope":"protected"}}
+ask	force-scope	X=$(git -C "{{REPO}}" reset --hard HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	force op as first command of assignment substitution	{"guards":{"forceScope":"protected"}}
+ask	force-scope	X="$(git -C "{{REPO}}" reset --hard HEAD)"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	double-quoted capture of force op	{"guards":{"forceScope":"protected"}}
+ask	force-scope	echo "$(git -C "{{REPO}}" reset --hard HEAD)"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	force op in dq substitution argument	{"guards":{"forceScope":"protected"}}
 ask	force-scope	X=$(cd "{{REPO}}" && git reset --hard HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	cd main inside substitution then reset	{"guards":{"forceScope":"protected"}}
 ask	force-scope	X=`cd "{{REPO}}" && git reset --hard HEAD`		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	backtick spelling of cd+reset	{"guards":{"forceScope":"protected"}}
-ask	force-scope	X=$(git -C "{{REPO}}" push --for{{}}ce origin HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16941	force push on main inside substitution	{"guards":{"forceScope":"protected"}}
-allow	force-scope	X=$(git -C "{{WT}}" reset --hard origin/feature/issue-1)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	own-branch reset in substitution stays allowed	{"guards":{"forceScope":"protected"}}
+ask	force-scope	X=$(git -C "{{REPO}}" push --for{{}}ce origin HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	force push on main inside substitution	{"guards":{"forceScope":"protected"}}
+# #16941: this fixture writes the row config to the primary checkout only, so a
+# worktree cwd runs under the default force scope; an own-branch allow is
+# reachable from the main checkout (the bare twin asks from the worktree too).
+allow	force-scope	X=$(git -C "{{WT}}" reset --hard origin/feature/issue-1)		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	own-branch reset in substitution stays allowed	{"guards":{"forceScope":"protected"}}
 allow	force-scope	X=$(cd "{{WT}}" && pwd) && git reset --hard origin/feature/issue-1		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16941	cd/pwd capture carve-out then own-branch reset	{"guards":{"forceScope":"protected"}}
+ask	force-scope	X="$(cd "{{REPO}}" && git reset --hard HEAD)"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	double-quoted cd main inside substitution then reset	{"guards":{"forceScope":"protected"}}
+ask	force-scope	X=$(cd "{{REPO}}" && git push --for{{}}ce origin HEAD)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16941	cd main inside substitution then force push	{"guards":{"forceScope":"protected"}}
+allow	force-scope	P="{{WT}}" >/dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	assignment followed only by a redirection (>/dev/null) keeps its binding	{"guards":{"forceScope":"protected"}}
+allow	force-scope	P="{{WT}}" 2>/dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	assignment followed only by a redirection (2>/dev/null) keeps its binding	{"guards":{"forceScope":"protected"}}
+allow	force-scope	P="{{WT}}" </dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	assignment followed only by a redirection (</dev/null) keeps its binding	{"guards":{"forceScope":"protected"}}
+allow	force-scope	P=$(realpath "{{WT}}") >/dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	realpath capture followed only by a redirection keeps its binding	{"guards":{"forceScope":"protected"}}
+ask	force-scope	P="{{REPO}}"; P="{{WT}}" true >/dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	an assignment before a command word stays temporary	{"guards":{"forceScope":"protected"}}
+ask	force-scope	P="{{WT}}"; P="{{REPO}}" >/dev/null; git -C "$P" reset --hard origin/feature/issue-1		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	a redirected assignment replaces an earlier binding	{"guards":{"forceScope":"protected"}}
+ask	force-scope	P="{{WT}}" >/dev/null; git -C "{{REPO}}" reset --hard HEAD		main-checkout	LOOM_WORKTREE_PATH={{WT}}		#16941	a kept binding does not vouch for an op at another path	{"guards":{"forceScope":"protected"}}
 deny	write-confinement	> /dev/null pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16942	pushd behind leading redirect is tracked	
 deny	write-confinement	> /dev/null pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		main-checkout			#16942	same from main cwd	
 deny	write-confinement	> /dev/null pushd "{{REPO}}" >/dev/null && cp /tmp/a.sh rel.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16942	relative cp after redirected pushd	

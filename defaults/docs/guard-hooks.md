@@ -2424,6 +2424,43 @@ LOOM_FORCE_SCOPE=protected git push --force origin feature/x   # allowed
 LOOM_FORCE_SCOPE=all git reset --hard HEAD~1   # ASK
 ```
 
+**A force op inside a command substitution is command text of its own (#16941).**
+`X=$(…)` runs its body in a subshell that has the cwd in effect where the
+substitution appears, but `parse_force_ops()` read a force op only where `git`
+was the command word of a segment, and no segment ever started with that
+`git`: from a `.loom-managed` worktree, `X=$(git -C <main> reset --hard HEAD)`,
+`X="$(…)"`, `echo "$(…)"` and `X=$(cd <main> && git reset --hard HEAD)` were
+all **allowed** while the bare forms asked — in `"protected"` mode, one
+`X=$(…)` away from a reset or a force-push against the main checkout. The live
+substitution bodies of the command are now found on the raw text with the lexer
+the primary-checkout guard already used (`pcm_bodies`, shared since #16941),
+and every body that mentions `git` and carries a force flag is taken out of the
+segments and scanned as command text of its own — recursively, in the cwd and
+with the same-command assignments in effect where it appears. The verdict is
+the one the bare form gets: `X=$(cd <worktree> && git reset --hard <own
+branch>)` allows like `cd <worktree> && git reset --hard <own branch>` does,
+and nothing a body does (a `cd`, an assignment) comes back out to the command
+around it. The scanner checks the original spelling of path captures such as
+`$(cat <file>)` and `$(realpath <path>)` even when the path contains flag-like
+text. A substitution on an assignment’s right-hand side can read the previous
+value of its destination. Later assignment words see earlier bindings in that
+command, while ordinary command arguments expand before temporary assignments
+take effect. An assignment followed only by redirections to `/dev/null`
+(`P=<path> >/dev/null`, `2>/dev/null`, `</dev/null`) has no command word, so it
+persists like a bare assignment. A redirection to any other target can fail,
+and a failed one leaves the old value in zsh (bash keeps the new one) and stops
+an `export`/`declare` from running, so the name becomes ambiguous and an op
+through it asks. Any command word after the assignment (`P=<path> cmd`) keeps
+it temporary, and a substitution
+in such a redirection target is judged under both the old and the new binding
+(bash and zsh expand it in opposite orders). Inside a body, a `git` reset
+`--hard` or force push behind other words is never dropped: bare command-prefix
+words (`command`, `env`, `nohup`, `if`, `{` …) are skipped and the op is judged
+as the unprefixed `git` would be, and anything else before the `git` (launcher
+options, `eval`, an unknown wrapper) asks. The bare prefixed forms at the top
+level are #16970, deferred to the Rust guard. The scanner tracks each body by
+its source position and follows up to eight nested bodies.
+
 ### Primary-Checkout Mutation Guard (`guards.primaryCheckoutMutation` / `LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION`)
 
 **An agent step never commits or switches branches in its workspace's primary
