@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17806**: test(session-exec): detect a full stdout pipe by its free slots
+- **Issue #17799** (closed): [ci-daily] Flake Detection (Rust)
 - **PR #17805**: fix(doctor): read the resync drift gate's dry-run lines with POSIX sed, and run its suite under a strict sed
 - **Issue #17800** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **Issue #17802** (closed): [ci-daily] Full Suite (clean, unpartitioned)
