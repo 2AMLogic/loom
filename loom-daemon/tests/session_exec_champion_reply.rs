@@ -3,7 +3,7 @@
 
 mod exec_support;
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -174,7 +174,7 @@ fn native_capture_forwards_termination_and_never_completes_the_fence() {
 fn direct_claude_cancels_while_the_stdout_pipe_stays_full() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    write_blocked_writer(&dir.join("claude"));
+    write_blocked_writer(&dir.join("claude"), 0);
     let log = dir.join("stderr");
     let mut child = fixture_command(script("spawn-claude.sh"), dir)
         .args(["-p", "/loom:champion --pr 7"])
@@ -191,10 +191,11 @@ fn direct_claude_cancels_while_the_stdout_pipe_stays_full() {
 }
 
 #[cfg(target_os = "linux")]
-fn write_blocked_writer(path: &Path) {
+fn write_blocked_writer(path: &Path, lead: usize) {
     exec_support::write_executable(
         path,
-        r#"#!/usr/bin/env python3
+        format!(
+            r#"#!/usr/bin/env python3
 import os, signal, sys
 if "--help" in sys.argv:
     sys.exit(0)
@@ -202,36 +203,90 @@ def terminated(signum, frame):
     open("terminated", "w").close()
     os._exit(0)
 signal.signal(signal.SIGTERM, terminated)
+os.write(1, b"x" * {lead})
 while True:
     os.write(1, b"x" * 65536)
-"#,
+"#
+        ),
     );
 }
 
 #[cfg(target_os = "linux")]
-fn cancel_with_full_stdout(child: &mut Child) {
+fn stdout_fill(fd: std::os::fd::RawFd) -> (libc::c_int, libc::c_int) {
+    let mut used: libc::c_int = 0;
+    assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut used) }, 0);
+    let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0);
+    (used, capacity)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_full_stdout(child: &mut Child) -> (libc::c_int, libc::c_int) {
     use std::os::fd::AsRawFd;
 
     // Leave the reader open and unread, including through child shutdown.
-    let fd = child.stdout.as_ref().unwrap().as_raw_fd();
-    let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
-    assert!(capacity > 0);
+    let reader = child.stdout.as_ref().unwrap().as_raw_fd();
+    // A pipe refuses data once every page-sized slot is in use, and a partly
+    // filled slot keeps FIONREAD below the capacity. Only the writer's end
+    // reports that state.
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{}/fd/1", child.id()))
+        .unwrap_or_else(|error| {
+            panic!(
+                "cannot poll the CLI's stdout for writability: {error}; exit so far: {:?}",
+                child.try_wait().unwrap()
+            )
+        });
+    let mut writable = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut used: libc::c_int = 0;
-        assert_eq!(unsafe { libc::ioctl(fd, libc::FIONREAD, &mut used) }, 0);
-        if used == capacity {
+        let ready = unsafe { libc::poll(&mut writable, 1, 0) };
+        assert!(ready >= 0, "{}", std::io::Error::last_os_error());
+        if ready == 0 {
             break;
         }
+        assert_eq!(writable.revents, libc::POLLOUT);
         if Instant::now() >= deadline {
+            let (used, capacity) = stdout_fill(reader);
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             child.wait().unwrap();
-            panic!("CLI fixture never filled stdout");
+            panic!("CLI fixture never filled stdout: {used} of {capacity} bytes");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    stdout_fill(reader)
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_with_full_stdout(child: &mut Child) {
+    wait_for_full_stdout(child);
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(wait_for_exit(child).code(), Some(143));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_stdout_is_detected_with_a_partly_filled_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    // The page-aligned 64 KiB chunks never top up the slot this 12000-byte
+    // lead leaves partly filled, so the writer blocks below the capacity.
+    write_blocked_writer(&dir.join("claude"), 12_000);
+    let mut child = fixture_command(dir.join("claude"), dir)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (used, capacity) = wait_for_full_stdout(&mut child);
+    assert!(used < capacity, "{used} of {capacity} bytes");
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert!(wait_for_exit(&mut child).success());
+    assert!(dir.join("terminated").is_file());
 }
 
 #[cfg(target_os = "linux")]
@@ -389,7 +444,7 @@ fn supervised_codex_cancels_while_the_stdout_pipe_stays_full() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     write_session_transport(dir);
-    write_blocked_writer(&dir.join("codex"));
+    write_blocked_writer(&dir.join("codex"), 0);
     fs::write(dir.join("transport-backlog"), vec![b'x'; 256 * 1024]).unwrap();
     let profile = dir.join("fixture");
     fs::create_dir(&profile).unwrap();
