@@ -172,7 +172,9 @@ unset _lease_lib
 # verb's exit status final, so a refused or failed publish never falls back
 # to a second POST. The Rust verb owns marker parsing, host resolution, forge
 # access and the publish decision (loom-daemon/src/cli/lease_publish.rs);
-# no shell publish logic runs after the exec.
+# no shell publish logic runs after the exec. The binary is `$LOOM_DAEMON_BIN`
+# as exported by loom_select_lease_bin above; a tree without the locator
+# probes `loom-daemon` on PATH.
 #
 # RETIREMENT CONDITION for the shell publisher below (also recorded in
 # docs/design/loom-tools-cli-boundary.md §15.1.1): it may be deleted, leaving
