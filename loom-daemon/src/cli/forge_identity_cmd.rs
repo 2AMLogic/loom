@@ -14,8 +14,13 @@ use serde_json::{json, Value};
 /// (so a linked worktree still sees the workspace's local config tier and its
 /// published reader tokens), else the cwd.
 pub(super) fn workspace() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let common = crate::git_utils::git_common_dir(&cwd);
+    workspace_of(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// [`workspace`] for a checkout already resolved: the one whose config tier
+/// a trust or identity decision reads when it runs from `start`.
+pub(super) fn workspace_of(start: &Path) -> PathBuf {
+    let common = crate::git_utils::git_common_dir(start);
     if let Some(parent) = common
         .as_deref()
         .filter(|c| c.ends_with(".git"))
@@ -25,13 +30,13 @@ pub(super) fn workspace() -> PathBuf {
     }
     std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
-        .current_dir(&cwd)
+        .current_dir(start)
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or(cwd)
+        .unwrap_or_else(|| start.to_path_buf())
 }
 
 fn mint_as(ws: &Path, identity: &Identity, repo: &str, force: bool) -> GithubAppOutcome {

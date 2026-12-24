@@ -1213,6 +1213,11 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/lease_release.rs", Gated),
+        // #17628: both writes of the native publisher. The POST asks
+        // `may_write_from_with_connection`; the DELETE of a losing publisher's
+        // own comment runs only once that answered Allow, against the same
+        // repository.
+        ("cli/lease_publish.rs", Gated),
         (
             "fleet/drain_reset.rs",
             OperatorOnly("`fleet drain`: the operator's own worker, by name (the claim resetter, split out of fleet/drain.rs by #10089)"),

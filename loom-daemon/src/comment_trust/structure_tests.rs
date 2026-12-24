@@ -172,7 +172,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "parse_label_events",
         "policy.trusts_json(",
     ),
-    ("cli/lease_co_occupancy.rs", "read_rows", "policy.filter("),
+    ("cli/lease_co_occupancy.rs", "read_records", "policy.filter("),
+    // #17628: projects `read_records`, so it inherits the trust call.
+    ("cli/lease_co_occupancy.rs", "read_rows", "read_records("),
     ("forge_check_claim.rs", "read_freshest_live_lease_for", "policy.trusted_ndjson("),
     ("sweep_registry/guards.rs", "issue_body_via_rest", "records::trusted_body("),
     (

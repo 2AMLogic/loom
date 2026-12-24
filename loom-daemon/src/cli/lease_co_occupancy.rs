@@ -156,6 +156,35 @@ pub(crate) fn read_rows(
     timeout: Duration,
     policy: &TrustPolicy,
 ) -> Option<Vec<LeaseRow>> {
+    Some(
+        read_records(gh_bin, repo, issue, timeout, policy)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect(),
+    )
+}
+
+/// One lease or lease-yield comment as read off the forge: the row every
+/// lease reader shares ([`LeaseRow`]) with the forge-assigned comment `id`,
+/// which the publisher's claim-order check orders by (#14376). `None` when
+/// the listing carries no id for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeaseRecord {
+    pub(crate) id: Option<u64>,
+    pub(crate) row: LeaseRow,
+}
+
+/// [`read_rows`] keeping each record's comment `id` ([`LeaseRecord`]), for
+/// the one reader that orders records: the native lease publisher's strict
+/// confirmation (#17628). Same walk, the same trust filter and the same
+/// `None`-on-any-failure contract.
+pub(crate) fn read_records(
+    gh_bin: &Path,
+    repo: &Path,
+    issue: u64,
+    timeout: Duration,
+    policy: &TrustPolicy,
+) -> Option<Vec<LeaseRecord>> {
     use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
     let started = Instant::now();
@@ -189,7 +218,12 @@ pub(crate) fn read_rows(
         rows.extend(policy.filter(batch).into_iter().filter_map(|row| {
             let body = row.get("body")?.as_str()?;
             is_lease_record(body)
-                .then(|| LeaseRow::from_json(&row))
+                .then(|| {
+                    Some(LeaseRecord {
+                        id: row.get("id").and_then(serde_json::Value::as_u64),
+                        row: LeaseRow::from_json(&row)?,
+                    })
+                })
                 .flatten()
         }));
         if !full {
