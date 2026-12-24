@@ -3142,18 +3142,45 @@ It never carries the command, a path from it, or the reason text. Outside a trac
 
 The Rust guard ([`2AMLogic/loom-guard`](https://github.com/2AMLogic/loom-guard), linked into `loom-daemon`, ADR 0028) runs in **shadow** beside `guard-destructive-generic.sh`: it judges the same Bash call and records what it found, and the bash guard stays the only enforcer. Inside a traced execution the bash guard installs an `EXIT` trap that, after its own decision is written, pipes the original hook JSON on stdin to `loom-daemon guard bash --shadow --bash-verdict <allow|ask|deny> --bash-rule <tag>`. That subcommand is dispatched in `main` before the tokio runtime starts, prints nothing, stops itself at its own deadline (`--deadline-ms`, 50 ms by default; no `timeout(1)` needed), and always exits 0. A missing, failing or slow binary never changes the bash verdict, its output or its exit status.
 
-It writes one `guard.shadow` instant span to the execution's trace journal **only when** the Rust decision is not allow, a log-mode rule fired (`would` set), the parse status is not `understood`, or the Rust decision differs from bash's. A clean allow both engines agree on (nearly every call) writes nothing. The span carries:
+It writes one `guard.shadow` instant span to the execution's trace journal **only when** the Rust decision is not allow, a log-mode rule fired (`would` set), the parse status is not `understood`, the Rust decision differs from bash's (together an *unusual* call), **or** the evaluation was selected by the sample described next. A clean allow both engines agree on (nearly every call) is written only when selected. The span carries:
 
 - the Rust side on `guard.verdict`'s keys: `loom.guard.verdict` (`allow`, `ask`, `deny`), `loom.guard.rule` and `loom.guard.category` when a rule fired, and `loom.guard.command_sha` (the same hash as the bash guard's `guard.verdict` span, so the two join);
 - `loom.guard.would` (what a `log`-mode rule would have done), `loom.guard.parse` (`understood`, `unresolved`, `failed`), `loom.guard.unresolved` (the crate's construct classes, comma-separated), `loom.guard.eval_us`;
 - `loom.guard.bash_verdict`, `loom.guard.bash_rule` (the bash tag through the same rule-id mapping), and `loom.guard.agree`: whether bash's verdict equals what the Rust guard would enforce if its firing rule were promoted (its decision when not allow, else `would`, else allow);
+- `loom.guard.sampled` (`true` when the evaluation is a member of the sample, `false` when only the four conditions above recorded it) and `loom.guard.sample_p` (the inclusion probability in force, a decimal such as `0.01`; `0` when none is configured);
 - `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id`.
 
 Never the command, a path or a reason text. Outside a traced execution the hook spawns nothing.
 
 Turn it off with `guards.rustShadow: false` (`.loom-project/project.json`, else `.loom/config.json`; read by the binary) or `LOOM_GUARD_RUST_SHADOW=0` (`0|false|no|off`; checked by the hook, which then spawns nothing). Default **on**. Without `--shadow`, `loom-daemon guard bash` is the enforcing hook contract (nothing on allow, the decision JSON on ask/deny, exit 0); nothing wires it as a hook yet.
 
-To read the two records — the four switch-over gates of [#17242](https://github.com/2AMLogic/loom/issues/17242) and the per-rule weekly review — use the saved query `defaults/observability/signoz/guard-soak.sql` in the Loom repository, documented in [the SigNoz README](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/README.md). Its header states what a hand-written query gets wrong: the false-deny gate is on the decision Rust **enforces** (`loom.guard.verdict`), while agreement and the missed-catastrophic gate are on the **effective** decision (enforced, else `loom.guard.would`), and the two spans join on the execution and the command hash, never on rule.
+#### Sample of completed evaluations (`guards.rustShadowSample`, #17568)
+
+Sampling makes clean allows and unusual calls equally likely to contribute to the completed-evaluation estimate. It is off by default.
+
+Set the inclusion probability `p` in `[0, 1]` with `LOOM_GUARD_RUST_SHADOW_SAMPLE`, or set `guards.rustShadowSample` to a number or numeric string in the repository configuration. A present environment override takes precedence. If it is absent, the binary reads the project setting in `.loom-project/project.json` and falls back to `.loom/config.json` when the project key is missing or null. A zero, malformed or out-of-range value at the selected tier disables sampling. The range is checked on the number as written, so `1.0000000000000001` is out of range although it rounds to `1`. A number that JSON allows but no float holds, such as `1e400`, also disables sampling; in `.loom/config.json` it additionally makes the file undecodable to the guard's config loader, so the evaluation runs on the default `guards` settings. The four conditions for recording unusual calls still apply.
+
+The cohort consists of completed Bash evaluations in traced, shadow-enabled executions while a given `p` was in force. Each evaluation gets an independent draw, including repeated invocations of the same command. An unusual call selected by the draw emits one record with `sampled = true`. For each positive `p`, `sampled / p` estimates the number of completed evaluations. The sample's parse-status shares and evaluator latency quantiles describe those completions.
+
+#### Deadline record
+
+When the deadline (`--deadline-ms`, 50 ms by default, at most 500 ms) ends an evaluation that is under way — the hook payload was read, the shadow is on and the evaluation has not completed — the process leaves one `guard.shadow` record marked `loom.guard.deadline = true`. It carries the command hash, the `p` in force and the identity (`loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id`), and no verdict, rule, parse status or timing, because none was reached; the stdout stays empty and the exit is 0, as ever. One invocation writes a completed record or a deadline record, never both, whichever side of the deadline the completion lands on. Once the worker claims a completion, it has the existing 100 ms grace after the deadline to select, prepare and append its record. A deadline record gets the same bounded grace. A deadline before evaluation starts, such as while reading stdin, produces no record.
+
+Section 11 of `guard-soak.sql` counts deadline records beside estimated completions. A deadline can expire during configuration loading, before the evaluator timer starts. Its record supplies no `eval_us` value. Even a small deadline share can change the all-call p99. Section 6 measures evaluator latency conditional on completion. The #17242 gate requires a separate end-to-end measurement including process start.
+
+To read the records — the four switch-over gates of [#17242](https://github.com/2AMLogic/loom/issues/17242), the per-rule weekly review and the sample's figures — use the saved query `defaults/observability/signoz/guard-soak.sql` in the Loom repository, documented in [the SigNoz README](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/README.md). Its header states what a hand-written query gets wrong: the false-deny gate is on the decision Rust **enforces** (`loom.guard.verdict`), while agreement and the missed-catastrophic gate are on the **effective** decision (enforced, else `loom.guard.would`), the two spans join on the execution and the command hash, never on rule, and a shadow row is one of three kinds — unusual, a sample member (`loom.guard.sampled = true`), or a deadline record — of which the review sections read only the first, the latency and parse sections only the second, and the coverage section counts the second and the third.
+
+#### Rollout sizing (#17242)
+
+What is sized is the cohort, the fields and the deadline semantics of the three subsections above. The probability is a rollout setting, not a default: the build that added the sample sets no fleet value. Whoever runs the soak sizes it, from a session that holds the telemetry-reader credential (`loom-daemon telemetry-query`), before the 48-hour soak starts:
+
+- Take `V`, the expected Bash calls in the 48-hour cohort, from deduplicated `loom.tool_calls`. It approximates completed evaluations; it does not measure them.
+- Set `p = min(1, 4200 / V)`. About 4,200 sampled completions puts a 95 % Wilson interval of roughly 0.74 %–1.35 % around a 1 % parse-failure share (about ±0.3 points).
+- Check the added export load against current headroom, given the queue pressure in [#13538](https://github.com/2AMLogic/loom/issues/13538). The sample adds at most about 4,200 spans over 48 hours (roughly 90 an hour fleet-wide) when `V` is estimated well, plus the deadline records.
+- If that overruns the budget, the decision's fallback is bounded aggregate telemetry: reopen [#17568](https://github.com/2AMLogic/loom/issues/17568), or file a successor linking it.
+- After the soak, use the realized sample size (`guard-soak.sql` section 11's `sampled_completions`), not the number of rows in the store, and the deadline records beside it. An interval that crosses 1 % is inconclusive and needs a longer soak.
+
+If `p` changes during a soak, the store keeps both cohorts: sections 6, 7 and 11 report one row per `p`, so a figure is read per cohort and a pooled one is never quoted.
 
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 
