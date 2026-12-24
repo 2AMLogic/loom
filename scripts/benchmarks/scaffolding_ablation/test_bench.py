@@ -441,15 +441,18 @@ class ResumeAndBudgetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = pathlib.Path(td) / "batch.json"
             self._run(self._selection(path, repeats=1) + ["--budget-secs", "1"], fake)
-            for extra in (["--roles", "judge"], ["--set", "full"], ["--repeats", "4"], ["--timeout", "60"], ["--out", str(pathlib.Path(td) / "other.json")]):
+            for extra in (["--roles", "judge"], ["--repeats", "4"], ["--timeout", "60"], ["--out", str(pathlib.Path(td) / "other.json")]):
                 with self.subTest(extra=extra):
                     code, _, err = self._run(["run", "--resume", str(path), *extra], fake)
                     self.assertEqual(code, 2)
                     self.assertIn(f"--resume takes the plan from {path}", err)
                     self.assertIn(extra[0], err)
             code, _, _ = self._run(["run", "--resume", str(path), "--set", "small", "--repeats", "1", "--workers", "3"], fake)
-            self.assertEqual(code, 0)
-            self.assertEqual(len(load_batch(path)["trials"]), 3)
+            self.assertEqual((code, len(load_batch(path)["trials"])), (0, 3))
+            full = pathlib.Path(td) / "full.json"
+            self.assertEqual(self._run(["run", "--set", "full", "--repeats", "1", "--items", "wal_lease_recovery", "--out", str(full), "--budget-secs", "1"], fake)[0], 130)
+            self.assertEqual(self._run(["run", "--resume", str(full)], fake)[0], 0)
+            self.assertEqual(len(load_batch(full)["trials"]), 12)
 
     def test_an_interrupted_run_keeps_what_finished_and_resumes(self):
         calls: list[str] = []

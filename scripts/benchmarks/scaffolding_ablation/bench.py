@@ -54,6 +54,7 @@ RUNNERS = {
     "step_outcome": ("step_outcome_bench", "execute_one"),
 }
 DEFAULT_REFERENCE = HERE / "results" / "december-2026-08.json"
+DEFAULT_SET = "small"
 DEFAULT_REPEATS = 3
 DEFAULT_WORKERS = 6
 CODEX_PROFILE_RETRIES = 5
@@ -299,7 +300,7 @@ def _resume(args: argparse.Namespace, out_path: pathlib.Path) -> tuple[dict[str,
         flag
         for flag, differs in (
             ("--repeats", args.repeats not in (DEFAULT_REPEATS, repeats)),
-            ("--set", args.set != batch["set"]),
+            ("--set", args.set not in (DEFAULT_SET, batch["set"])),
             ("--timeout", args.timeout),
             ("--out", args.out),
             ("--overwrite", args.overwrite),
@@ -394,7 +395,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def _add_selection(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--set", choices=("small", "full"), default="small", help="cell set (default: small)")
+    ap.add_argument("--set", choices=("small", "full"), default=DEFAULT_SET, help=f"cell set (default: {DEFAULT_SET})")
     ap.add_argument("--suites", help="comma list of suites")
     ap.add_argument("--items", help="comma list of tasks/scenarios")
     ap.add_argument("--roles", help="comma list of roles to keep")
