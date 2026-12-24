@@ -3,22 +3,30 @@
 
     bench.py plan   --set small|full [filters]   dry run: cells, trial count, expected quota
     bench.py run    --set small|full [filters]   run the plan and write one result file
+    bench.py run    --resume RESULT.json         continue an incomplete batch where it stopped
     bench.py compare A.json B.json               side-by-side report; "not enough runs" below threshold
 
 `plan` imports no suite runner and calls no model. `run` reuses the existing tasks, graders
 and trial runners unchanged; a failing grader or crashed runner becomes a void record with
-a reason instead of stopping the batch.
+a reason instead of stopping the batch. `--budget-secs` stops a run before its deadline and
+`--resume` finishes it later without repeating a trial that was measured.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import dataclasses
 import datetime as dt
+import fcntl
+import hashlib
 import importlib
 import os
 import pathlib
 import sys
+import tempfile
+import time
+from collections.abc import Callable
 from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -49,6 +57,7 @@ DEFAULT_REFERENCE = HERE / "results" / "december-2026-08.json"
 DEFAULT_REPEATS = 3
 DEFAULT_WORKERS = 6
 CODEX_PROFILE_RETRIES = 5
+SELECTION_FLAGS = ("suites", "items", "roles", "runtimes", "models", "arms")
 
 _RUNNER_CACHE: dict[str, Any] = {}
 
@@ -113,27 +122,83 @@ def run_trial(trial: Trial) -> dict[str, Any]:
         attempts.append(refused)
 
 
-def run_batch(batch: dict[str, Any], trials: list[Trial], workers: int, out_path: pathlib.Path, log=print) -> dict[str, Any]:
-    """Run every trial, rewriting the result file after each one. Never raises per trial."""
+@contextlib.contextmanager
+def run_lock(out_path: pathlib.Path):
+    """One writer per result file. The lock is held by the OS for an open descriptor, so a
+    run that is killed releases it and leaves no stale lock behind."""
+    key = hashlib.sha256(str(out_path.resolve()).encode("utf-8")).hexdigest()[:16]
+    with open(pathlib.Path(tempfile.gettempdir()) / f"loom-bench-{key}.lock", "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError(f"{out_path} is being written by another run") from None
+        yield
+
+
+def run_batch(
+    batch: dict[str, Any],
+    trials: list[Trial],
+    workers: int,
+    out_path: pathlib.Path,
+    log=print,
+    budget_secs: int | None = None,
+    clock: Callable[[], float] | None = None,
+    prior_voids: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Run every trial given, rewriting the result file after each one. Never raises per trial.
+
+    At most `workers` trials run at once. Under `budget_secs` a trial starts only while
+    `elapsed + timeout_s` still fits, so every started trial also finishes and the batch
+    stops with `stopped: "budget"`, ready for `--resume`. Ctrl-C stops new trials too and
+    records the ones already running. `prior_voids` maps a trial to the void records an
+    earlier run of this batch left for it; they are kept on the new record.
+    """
+    clock = clock or time.monotonic
+    total = len(batch["trials"]) + len(trials)
+
+    def finish(trial: Trial, rec: dict[str, Any]) -> None:
+        if prior_voids and trial.trial_id in prior_voids:
+            rec["prior_voids"] = prior_voids[trial.trial_id]
+        batch["trials"].append(rec)
+        write_batch(out_path, batch)
+        detail = f" ({rec['void_reason']})" if rec["void"] else f" passed={rec['passed']} score={rec['score']}"
+        detail += f" retries={len(rec['attempts'])}" if rec["attempts"] else ""
+        log(f"[{len(batch['trials'])}/{total}] {rec['trial_id']} -> {rec['status']}{detail} ctx_in={rec['tokens_in']:,} wall={rec['wall_s']}s")
+
     write_batch(out_path, batch)
+    started = clock()
+    queue = iter(trials)
+    running: dict[concurrent.futures.Future, Trial] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(run_trial, trial): trial for trial in trials}
-        for done, fut in enumerate(concurrent.futures.as_completed(futures), start=1):
-            trial = futures[fut]
+        stop = False
+        while True:
+            while not stop and len(running) < workers:
+                trial = next(queue, None)
+                if trial is None:
+                    stop = True
+                    break
+                if budget_secs is not None and clock() - started + trial.cell.timeout_s > budget_secs:
+                    batch["stopped"] = "budget"
+                    log(f"budget of {budget_secs}s spent: not starting {trial.trial_id} (timeout {trial.cell.timeout_s}s would overrun)")
+                    stop = True
+                    break
+                running[pool.submit(run_trial, trial)] = trial
+            if not running:
+                break
             try:
-                rec = fut.result()
+                done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
+                for fut in done:
+                    trial = running.pop(fut)
+                    try:
+                        rec = fut.result()
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        rec = normalize_trial(trial, {}, now_utc(), void_reason="harness_exception", error=repr(exc))
+                    finish(trial, rec)
             except KeyboardInterrupt:
                 batch["interrupted"] = True
-                for pending in futures:
-                    pending.cancel()
-                break
-            except Exception as exc:
-                rec = normalize_trial(trial, {}, now_utc(), void_reason="harness_exception", error=repr(exc))
-            batch["trials"].append(rec)
-            write_batch(out_path, batch)
-            detail = f" ({rec['void_reason']})" if rec["void"] else f" passed={rec['passed']} score={rec['score']}"
-            detail += f" retries={len(rec['attempts'])}" if rec["attempts"] else ""
-            log(f"[{done}/{len(trials)}] {rec['trial_id']} -> {rec['status']}{detail} ctx_in={rec['tokens_in']:,} wall={rec['wall_s']}s")
+                stop = True
     batch["trials"].sort(key=lambda t: t["trial_id"])
     return batch
 
@@ -209,28 +274,117 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    cells, filters = selected(args)
-    trials = plan_trials(cells, args.repeats)
-    out_path = pathlib.Path(args.out) if args.out else HERE / "results" / f"{args.set}-{dt.datetime.now(dt.timezone.utc):%Y-%m-%d}.json"
-    if out_path.exists() and not args.overwrite:
-        print(f"error: {out_path} exists; pass --overwrite or --out <path>", file=sys.stderr)
-        return 2
+def _cells_of(batch: dict[str, Any]) -> list[Cell]:
+    return [Cell(c["suite"], c["item"], c["runtime"], c["model"], c["tier"], c["arm"], c["timeout_s"], tuple(c["roles"])) for c in batch["cells"]]
+
+
+def _prompt_drift(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """Prompt files whose digest differs between the batch header and this checkout."""
+    return sorted(n for n in set(before) | set(after) if (before.get(n) or {}).get("sha256") != (after.get(n) or {}).get("sha256"))
+
+
+def _without_details(record: dict[str, Any]) -> dict[str, Any]:
+    """A void record without its telemetry and grade, small enough to keep as history."""
+    return {k: v for k, v in record.items() if k not in ("telemetry", "grade", "prior_voids")}
+
+
+def _resume(args: argparse.Namespace, out_path: pathlib.Path) -> tuple[dict[str, Any], list[Trial], dict[str, list[dict[str, Any]]], list[str]]:
+    """The batch in `out_path` with the trials still to run: every planned trial that has no
+    measured record. A void is not a measurement, so it runs once more per resume and its
+    earlier records are kept on the new one."""
+    batch = load_batch(out_path)
+    repeats = batch["config"]["repeats"]
+    foreign = [f"--{flag}" for flag in SELECTION_FLAGS if getattr(args, flag)]
+    foreign += [
+        flag
+        for flag, differs in (
+            ("--repeats", args.repeats not in (DEFAULT_REPEATS, repeats)),
+            ("--set", args.set != batch["set"]),
+            ("--timeout", args.timeout),
+            ("--out", args.out),
+            ("--overwrite", args.overwrite),
+        )
+        if differs
+    ]
+    if foreign:
+        raise ValueError(f"--resume takes the plan from {out_path} (set {batch['set']}, repeats {repeats}); drop {', '.join(foreign)}")
     metadata = collect_metadata()
-    batch = new_batch(out_path.stem, args.set, args.repeats, args.workers, filters, cells, metadata)
-    batch["scrubbed_env"] = scrub_parent_session_env()
-    print(f"Running {len(trials)} trials over {len(cells)} cells with workers={args.workers} -> {out_path}", flush=True)
-    run_batch(batch, trials, args.workers, out_path)
-    batch["complete"] = "interrupted" not in batch
-    batch["finished_utc"] = now_utc()
-    write_batch(out_path, batch)
-    measured = [t for t in batch["trials"] if not t["void"]]
-    print(
-        f"Recorded {len(batch['trials'])} of {len(trials)} trials "
-        f"({len(measured)} measured, {sum(1 for t in measured if t['passed'])} passed, "
-        f"{len(batch['trials']) - len(measured)} void) -> {out_path}"
+    drifted = _prompt_drift(batch.get("prompt_files") or {}, metadata["prompt_files"])
+    if drifted and not args.allow_prompt_drift:
+        raise ValueError(
+            f"{len(drifted)} prompt file(s) changed since {out_path.name} was started ({', '.join(drifted[:5])}); "
+            "one batch would hold two prompt states. Start a new batch, or pass --allow-prompt-drift to continue and record the change"
+        )
+    planned = plan_trials(_cells_of(batch), repeats)
+    ids = {t.trial_id for t in planned}
+    measured = {t["trial_id"]: t for t in batch["trials"] if not t.get("void")}
+    prior = {t["trial_id"]: [_without_details(t), *t.get("prior_voids", [])] for t in batch["trials"] if t.get("void")}
+    batch["trials"] = [measured[t.trial_id] for t in planned if t.trial_id in measured] + [t for t in batch["trials"] if t["trial_id"] not in ids]
+    todo = [t for t in planned if t.trial_id not in measured]
+    batch.setdefault("resumed", []).append(
+        {
+            "utc": now_utc(),
+            "loom_commit": metadata["loom_commit"],
+            "loom_commit_dirty": metadata["loom_commit_dirty"],
+            "tooling": metadata["tooling"],
+            "workers": args.workers,
+            "budget_secs": args.budget_secs,
+            "prompt_files_changed": drifted,
+            "kept": len(measured),
+            "rerun_voids": sum(1 for t in todo if t.trial_id in prior),
+            "to_run": len(todo),
+        }
     )
-    return 0 if batch["complete"] else 130
+    return batch, todo, prior, drifted
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.budget_secs is not None and args.budget_secs < 1:
+        print("error: --budget-secs must be >= 1", file=sys.stderr)
+        return 2
+    out_path = (
+        pathlib.Path(args.resume or args.out)
+        if (args.resume or args.out)
+        else HERE / "results" / f"{args.set}-{dt.datetime.now(dt.timezone.utc):%Y-%m-%d}.json"
+    )
+    with run_lock(out_path):
+        if args.resume:
+            batch, trials, prior, drifted = _resume(args, out_path)
+            if not trials:
+                print(f"{out_path} has a record for every planned trial ({len(batch['trials'])} of {batch['planned_trials']}); nothing to run.")
+                return 0
+            rerun = sum(1 for t in trials if t.trial_id in prior)
+            print(f"Resuming {out_path}: {len(batch['trials'])} recorded trials kept, {len(trials)} to run ({rerun} of them earlier voids) with workers={args.workers}", flush=True)
+            if drifted:
+                print(f"Prompt files changed since the batch started; recorded under \"resumed\": {', '.join(drifted)}", flush=True)
+            batch["scrubbed_env"] = sorted(set(batch.get("scrubbed_env") or []) | set(scrub_parent_session_env()))
+        else:
+            cells, filters = selected(args)
+            trials = plan_trials(cells, args.repeats)
+            if out_path.exists() and not args.overwrite:
+                print(f"error: {out_path} exists; pass --overwrite, --out <path> or --resume {out_path}", file=sys.stderr)
+                return 2
+            batch = new_batch(out_path.stem, args.set, args.repeats, args.workers, filters, cells, collect_metadata())
+            prior = {}
+            batch["scrubbed_env"] = scrub_parent_session_env()
+            print(f"Running {len(trials)} trials over {len(cells)} cells with workers={args.workers} -> {out_path}", flush=True)
+        for key in ("interrupted", "stopped"):
+            batch.pop(key, None)
+        run_batch(batch, trials, args.workers, out_path, budget_secs=args.budget_secs, prior_voids=prior)
+        batch["complete"] = not batch.get("interrupted") and "stopped" not in batch
+        if batch["complete"]:
+            batch["finished_utc"] = now_utc()
+        write_batch(out_path, batch)
+        measured = [t for t in batch["trials"] if not t["void"]]
+        print(
+            f"Recorded {len(batch['trials'])} of {batch['planned_trials']} trials "
+            f"({len(measured)} measured, {sum(1 for t in measured if t['passed'])} passed, "
+            f"{len(batch['trials']) - len(measured)} void) -> {out_path}"
+        )
+        if not batch["complete"]:
+            why = "budget spent" if "stopped" in batch else "interrupted"
+            print(f"Incomplete ({why}): {batch['planned_trials'] - len(batch['trials'])} trials remain. Resume with: python3 {pathlib.Path(__file__).name} run --resume {out_path.resolve()} [--budget-secs N]")
+        return 0 if batch["complete"] else 130
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
@@ -265,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
     _add_selection(r)
     r.add_argument("--out", help=f"result file (default: results/<set>-<date>.json under {HERE.name}/)")
     r.add_argument("--overwrite", action="store_true")
+    r.add_argument("--resume", metavar="RESULT.json", help="continue this incomplete batch in place: its plan is reused and every measured trial is kept")
+    r.add_argument("--budget-secs", type=int, default=None, help="start no trial that could not finish within this many seconds (default: no limit)")
+    r.add_argument("--allow-prompt-drift", action="store_true", help="with --resume: continue although prompt files changed since the batch started; the change is recorded")
     r.set_defaults(func=cmd_run)
 
     c = sub.add_parser("compare", help="compare two result files")

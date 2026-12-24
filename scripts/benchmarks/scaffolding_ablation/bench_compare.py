@@ -59,6 +59,7 @@ def _describe(batch: dict[str, Any]) -> dict[str, Any]:
         "trials": len(trials),
         "cells": len(group_by_cell(trials)),
         "complete": batch.get("complete"),
+        "resumes": len(batch.get("resumed") or []),
         "repeats": (batch.get("config") or {}).get("repeats"),
         "loom_commit": (batch.get("loom_commit") or "")[:12] or None,
         "minimal_prompt_bytes": batch.get("minimal_prompt_bytes"),
@@ -133,6 +134,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         out.append(
             f"- **{label}**: `{d['batch']}`: {d['cells']} cells, {d['trials']} trials, "
             f"repeats={d['repeats']}, Loom commit `{d['loom_commit']}`, complete={d['complete']}"
+            + (f", resumed {d['resumes']} time{'' if d['resumes'] == 1 else 's'}" if d["resumes"] else "")
         )
     out += [
         "",

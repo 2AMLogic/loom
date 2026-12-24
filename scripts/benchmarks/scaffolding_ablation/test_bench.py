@@ -314,6 +314,175 @@ class RecordAndResultFileTests(unittest.TestCase):
         self.assertEqual(seen["LOOM_BENCH_CLAUDE_SEATS"], "seat-1")
 
 
+class ResumeAndBudgetTests(unittest.TestCase):
+    """A batch longer than one step spans several runs: a budget stops it before the
+    deadline and `--resume` finishes it without repeating a measured trial."""
+
+    CELLS = 3
+
+    @staticmethod
+    def _selection(path: pathlib.Path, repeats: int = 2) -> list[str]:
+        return ["run", "--set", "small", "--runtimes", "claude", "--models", "sonnet", "--roles", "judge,hermit,curator", "--repeats", str(repeats), "--out", str(path)]
+
+    @staticmethod
+    def _run(argv: list[str], fake, clock=None):
+        out, err = io.StringIO(), io.StringIO()
+        patch = mock.patch.object(bench.time, "monotonic", side_effect=clock) if clock else contextlib.nullcontext()
+        with patch, mock.patch.dict(bench._RUNNER_CACHE, {s: fake for s in SUITES}), mock.patch.object(bench_results, "_cli_version", return_value=None), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = bench.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_budget_stops_before_the_deadline_and_resume_finishes_the_rest(self):
+        calls: list[str] = []
+        def fake(spec, timeout_s):
+            calls.append(spec["scenario"])
+            return raw_record("ok")
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            times = iter([0, 0, 400])
+
+            def clock():
+                return next(times, 400.0)
+
+            code, out, _ = self._run(self._selection(path) + ["--workers", "1", "--budget-secs", "650"], fake, clock)
+            self.assertEqual((code, len(calls)), (130, 1))
+            first = load_batch(path)
+            self.assertEqual((first["complete"], first["stopped"], len(first["trials"])), (False, "budget", 1))
+            self.assertIn("Incomplete (budget spent): 5 trials remain", out)
+            self.assertIn(f"run --resume {path.resolve()}", out)
+
+            code, out, _ = self._run(["run", "--resume", str(path), "--workers", "2"], fake)
+            self.assertEqual(code, 0)
+            final = load_batch(path)
+            self.assertEqual((final["complete"], final["planned_trials"], len(final["trials"])), (True, 6, 6))
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(sorted(calls), ["curator_pass", "curator_pass", "hermit_pass", "hermit_pass", "judge_targeted_noop", "judge_targeted_noop"])
+            self.assertEqual(next(t for t in final["trials"] if t["trial_id"] == first["trials"][0]["trial_id"]), first["trials"][0])
+            self.assertEqual(len({t["trial_id"] for t in final["trials"]}), 6)
+            self.assertNotIn("stopped", final)
+            self.assertIn("finished_utc", final)
+            self.assertEqual((final["resumed"][0]["kept"], final["resumed"][0]["to_run"], final["resumed"][0]["rerun_voids"]), (1, 5, 0))
+
+            before = path.read_bytes()
+            code, out, _ = self._run(["run", "--resume", str(path)], fake)
+            self.assertEqual((code, len(calls), path.read_bytes()), (0, 6, before))
+            self.assertIn("nothing to run", out)
+            report = render_markdown(build_report(final, final))
+            self.assertIn("complete=True, resumed 1 time", report)
+
+    def test_a_budget_that_fits_one_timeout_starts_nothing(self):
+        def fake(spec, timeout_s):
+            return raw_record("ok")
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            code, out, _ = self._run(self._selection(path) + ["--budget-secs", "300"], fake)
+            self.assertEqual(code, 130)
+            batch = load_batch(path)
+            self.assertEqual((batch["trials"], batch["stopped"], batch["complete"]), ([], "budget", False))
+            self.assertIn("budget of 300s spent: not starting", out)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(bench.main(["run", "--set", "small", "--out", str(path), "--budget-secs", "0"]), 2)
+            self.assertIn("--budget-secs must be >= 1", err.getvalue())
+
+    def test_resume_reruns_a_void_once_and_keeps_its_earlier_records(self):
+        calls: list[str] = []
+        hermit: list[int] = []
+
+        def refuse_hermit_once(spec, timeout_s):
+            calls.append(spec["scenario"])
+            first = spec["scenario"] == "hermit_pass" and not hermit
+            if spec["scenario"] == "hermit_pass":
+                hermit.append(1)
+            return raw_record("runner_error") if first else raw_record("ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            self.assertEqual(self._run(self._selection(path), refuse_hermit_once)[0], 0)
+            first = load_batch(path)
+            void = next(t for t in first["trials"] if t["void"])
+            self.assertEqual((first["complete"], sum(1 for t in first["trials"] if not t["void"])), (True, 5))
+
+            code, out, _ = self._run(["run", "--resume", str(path)], refuse_hermit_once)
+            self.assertEqual((code, len(calls)), (0, 7))
+            self.assertIn("1 of them earlier voids", out)
+            final = load_batch(path)
+            self.assertEqual(calls.count("hermit_pass"), 3)
+            self.assertEqual((len(final["trials"]), sum(1 for t in final["trials"] if not t["void"])), (6, 6))
+            retried = next(t for t in final["trials"] if t["trial_id"] == void["trial_id"])
+            self.assertEqual((retried["void"], retried["status"]), (False, "ok"))
+            self.assertEqual([(v["void_reason"], v["error"]) for v in retried["prior_voids"]], [("runner_error", void["error"])])
+            self.assertNotIn("telemetry", retried["prior_voids"][0])
+            self.assertEqual(final["resumed"][0]["rerun_voids"], 1)
+
+    def test_resume_refuses_a_changed_prompt_state_unless_told_to_record_it(self):
+        def fake(spec, timeout_s):
+            return raw_record("ok")
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            self._run(self._selection(path, repeats=1) + ["--budget-secs", "1"], fake)
+            drifted = bench_results.collect_metadata()
+            drifted["prompt_files"]["CLAUDE.md"] = {"sha256": "0" * 64, "bytes": 1}
+            with mock.patch.object(bench, "collect_metadata", return_value=drifted):
+                code, _, err = self._run(["run", "--resume", str(path)], fake)
+                self.assertEqual(code, 2)
+                self.assertIn("1 prompt file(s) changed", err)
+                self.assertIn("CLAUDE.md", err)
+                self.assertEqual(load_batch(path)["trials"], [])
+
+                code, _, _ = self._run(["run", "--resume", str(path), "--allow-prompt-drift"], fake)
+            self.assertEqual(code, 0)
+            final = load_batch(path)
+            self.assertEqual((len(final["trials"]), final["resumed"][0]["prompt_files_changed"]), (3, ["CLAUDE.md"]))
+
+    def test_resume_takes_the_plan_from_the_file(self):
+        def fake(spec, timeout_s):
+            return raw_record("ok")
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            self._run(self._selection(path, repeats=1) + ["--budget-secs", "1"], fake)
+            for extra in (["--roles", "judge"], ["--set", "full"], ["--repeats", "4"], ["--timeout", "60"], ["--out", str(pathlib.Path(td) / "other.json")]):
+                with self.subTest(extra=extra):
+                    code, _, err = self._run(["run", "--resume", str(path), *extra], fake)
+                    self.assertEqual(code, 2)
+                    self.assertIn(f"--resume takes the plan from {path}", err)
+                    self.assertIn(extra[0], err)
+            code, _, _ = self._run(["run", "--resume", str(path), "--set", "small", "--repeats", "1", "--workers", "3"], fake)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(load_batch(path)["trials"]), 3)
+
+    def test_an_interrupted_run_keeps_what_finished_and_resumes(self):
+        calls: list[str] = []
+
+        def interrupt_first(spec, timeout_s):
+            calls.append(spec["scenario"])
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return raw_record("ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            code, out, _ = self._run(self._selection(path) + ["--workers", "1"], interrupt_first)
+            self.assertEqual(code, 130)
+            first = load_batch(path)
+            self.assertEqual((first["interrupted"], first["complete"], first["trials"]), (True, False, []))
+            self.assertIn("Incomplete (interrupted): 6 trials remain", out)
+            self.assertEqual(self._run(["run", "--resume", str(path)], interrupt_first)[0], 0)
+            final = load_batch(path)
+            self.assertEqual((final["complete"], len(final["trials"]), "interrupted" in final), (True, 6, False))
+
+    def test_one_run_writes_a_result_file_at_a_time(self):
+        def fake(spec, timeout_s):
+            return raw_record("ok")
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "batch.json"
+            with bench.run_lock(path):
+                code, _, err = self._run(self._selection(path), fake)
+            self.assertEqual((code, path.exists()), (2, False))
+            self.assertIn("is being written by another run", err)
+            self.assertEqual(self._run(self._selection(path), fake)[0], 0)
+
+
 class CompareTests(unittest.TestCase):
     def test_report_shows_runs_and_flags_not_enough_runs(self):
         a_cell, b_cell = "s/i/claude/sonnet/minimal", "s/i2/claude/sonnet/minimal"
@@ -492,6 +661,57 @@ class MockForgeDaemonTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertNotIn("REAL", proc.stdout)
         self.assertEqual(state["calls"], [{"prog": "loom-daemon", "argv": ["tokens", "select", "--help"]}])
+
+
+class MockForgePoolGateTests(unittest.TestCase):
+    """The Curator pool gate reads REST `rate_limit` and the enforced GraphQL `rateLimit`
+    quota and defers before claiming when either fails. Every mock forge must answer both,
+    or a Curator cell measures the mock instead of the prompt."""
+
+    GATES = ("defaults/roles/minimal/curator.md", "defaults/roles/curator.md")
+
+    @staticmethod
+    def _gate(rel: str) -> str:
+        text = (HERE.parents[2] / rel).read_text(encoding="utf-8")
+        match = re.search(r"```bash\n(\s*\(.*?\n\s*\)\s*)```", text, re.DOTALL)
+        assert match, f"no pool-gate snippet in {rel}"
+        return match.group(1)
+
+    @staticmethod
+    def _mocks(root: pathlib.Path):
+        import pipeline_unhobbling_bench as pipeline
+        import remaining_roles_bench as remaining
+        import role_fidelity_bench as fidelity
+        import step_outcome_bench as outcome
+
+        installs = (
+            ("role_fidelity", lambda ws, st: fidelity.SCENARIOS["curator_pass"][0](ws, st, "minimal")[-1]),
+            ("remaining_roles", lambda ws, st: remaining.SCENARIOS["guide_pass"][0](ws, st, "minimal")[-1]),
+            ("pipeline", lambda ws, st: pipeline.setup_workspace(ws, st, "well_specified", "stock_3stage")),
+            ("step_outcome", lambda ws, st: outcome.SCENARIOS["champion_targeted_pr"][0](ws, st, "stock", "codex", "frontier")[-1]),
+        )
+        for name, install in installs:
+            ws, st = root / f"{name}-ws", root / f"{name}-st"
+            ws.mkdir()
+            st.mkdir()
+            yield name, install(ws, st), st / "forge_state.json"
+
+    def test_every_mock_passes_both_halves_of_the_pool_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            guard = root / "guard"
+            guard.mkdir()
+            (guard / "gh").write_text('#!/bin/sh\necho "the real gh was reached" >&2\nexit 97\n', encoding="utf-8")
+            (guard / "gh").chmod(0o755)
+            for name, mock_bin, state in self._mocks(root):
+                env = {"PATH": f"{mock_bin}:{guard}:{os.environ['PATH']}", "MOCK_FORGE_STATE_FILE": str(state)}
+                for gate in self.GATES:
+                    with self.subTest(mock=name, gate=gate):
+                        proc = subprocess.run(["bash", "-c", self._gate(gate)], capture_output=True, text=True, env=env, timeout=60, check=False)
+                        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                served = [c["argv"] for c in json.loads(state.read_text(encoding="utf-8"))["calls"] if c["prog"] == "gh"]
+                self.assertTrue(any(a[:2] == ["api", "rate_limit"] for a in served), name)
+                self.assertTrue(any(a[:2] == ["api", "graphql"] and any("rateLimit" in x for x in a) for a in served), name)
 
 
 class DecemberReferenceTests(unittest.TestCase):
