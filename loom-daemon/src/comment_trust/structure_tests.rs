@@ -267,7 +267,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     // #17629: the native renewal's listings are filtered before a lease or
     // yield marker is parsed (GitHub and Gitea); the two PATCHes are writes,
     // vetted by `write_target` (`may_write_from_with_connection`).
-    ("cli/lease_renew/forge.rs", "comments", "self.policy.filter(batch)"),
+    ("cli/lease_renew/forge.rs", "comments", "self.policy().filter(batch)"),
     ("cli/lease_renew/forge.rs", "gitea_comments", ".filter(rows)"),
     ("cli/lease_renew/forge.rs", "patch", ""),
     ("cli/lease_renew/forge.rs", "gitea_patch", ""),

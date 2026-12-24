@@ -160,7 +160,9 @@ path = "loom-daemon/src/claim_reconciliation/pass_loop/merge_observation.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/merge_pr/post_merge_bookkeeping.rs"
-
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/lease_renew/forge.rs"
 [[operation]]
 id = "issue.search"
 group = "issue-creation-discovery"
@@ -549,7 +551,9 @@ path = "loom-daemon/src/forge_pull_listing.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/merge_sequence_aged.rs"
-
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/lease_renew/forge.rs"
 [[operation]]
 id = "comment.edit-delete"
 group = "issue-pr-conversation"
@@ -583,6 +587,9 @@ unknowns = [
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/lib/forge-helpers.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/lease_renew/forge.rs"
 
 # --- timeline-event-history --------------------------------------------------
 
