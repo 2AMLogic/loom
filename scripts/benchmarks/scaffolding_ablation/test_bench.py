@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -183,6 +184,40 @@ class RecordAndResultFileTests(unittest.TestCase):
         runner = normalize_trial(trial, raw_record("runner_error"), "t0")
         self.assertEqual((runner["status"], runner["void"], runner["void_reason"]), ("void", True, "runner_error"))
         self.assertIn("usage limit", runner["error"])
+        self.assertEqual(runner["attempts"], [])
+
+    def test_a_refused_codex_profile_is_retried_on_the_next_one(self):
+        codex = next(c for c in set_cells("small") if c.runtime == "codex")
+        calls: list[str] = []
+
+        def refuse_twice(spec, timeout_s):
+            calls.append(spec["runtime"])
+            if calls.count("codex") <= 2:
+                return {"telemetry": {"status": "runner_error", "account": f"agent-{calls.count('codex')}", "exit_code": 1, "wall_s": 1.4, "stderr_tail": "usage limit reached"}}
+            return raw_record("ok")
+
+        with mock.patch.dict(bench._RUNNER_CACHE, {s: refuse_twice for s in SUITES}):
+            rec = bench.run_trial(Trial(codex, 0))
+        self.assertEqual((rec["void"], rec["status"], len(calls)), (False, "ok", 3))
+        self.assertEqual([a["account"] for a in rec["attempts"]], ["agent-1", "agent-2"])
+
+    def test_a_trial_whose_codex_profiles_all_refuse_is_still_a_void(self):
+        codex = next(c for c in set_cells("small") if c.runtime == "codex")
+        claude = next(c for c in set_cells("small") if c.runtime == "claude")
+        calls: list[str] = []
+
+        def refuse(spec, timeout_s):
+            calls.append(spec["runtime"])
+            return {"telemetry": {"status": "runner_error", "account": "agent-9", "exit_code": 1, "wall_s": 1.0, "stderr_tail": "usage limit reached"}}
+
+        with mock.patch.dict(bench._RUNNER_CACHE, {s: refuse for s in SUITES}):
+            rec = bench.run_trial(Trial(codex, 0))
+            codex_calls = len(calls)
+            calls.clear()
+            plain = bench.run_trial(Trial(claude, 0))
+        self.assertEqual((rec["void"], rec["void_reason"], codex_calls), (True, "runner_error", 1 + bench.CODEX_PROFILE_RETRIES))
+        self.assertEqual(len(rec["attempts"]), bench.CODEX_PROFILE_RETRIES)
+        self.assertEqual((plain["void_reason"], len(calls), plain["attempts"]), ("runner_error", 1, []))
 
     def test_a_grader_that_raises_is_a_void_not_a_zero(self):
         trial = plan_trials(set_cells("small")[:1], 1)[0]
@@ -406,6 +441,57 @@ class GraderIsolationTests(unittest.TestCase):
                 self._setup(setup, ws, st, "minimal")
                 hits = [(name, line) for name, raw in self._files(ws).items() for line in needles if line.encode("utf-8") in raw]
                 self.assertEqual(hits, [], f"grader-only lines found in the workspace")
+
+
+class MockForgeDaemonTests(unittest.TestCase):
+    """The step_outcome fixture links its mock onto PATH first as `loom-daemon`. Real-daemon
+    subcommands must reach the real binary, not re-exec the mock until the trial times out."""
+
+    @staticmethod
+    def _mock(args: list[str], *, on_path: bool = False, override: bool = False) -> tuple[subprocess.CompletedProcess, dict]:
+        import step_outcome_bench as outcome
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            mock_bin, real_bin = root / "mock_bin", root / "real_bin"
+            mock_bin.mkdir()
+            driver = root / "driver.py"
+            driver.write_text(outcome._MOCK_FORGE_W4, encoding="utf-8")
+            driver.chmod(0o755)
+            (mock_bin / "loom-daemon").symlink_to(driver)
+            state = root / "state.json"
+            state.write_text("{}", encoding="utf-8")
+            path = [mock_bin, pathlib.Path(sys.executable).parent]
+            env = {"MOCK_FORGE_STATE_FILE": str(state)}
+            if on_path or override:
+                real_bin.mkdir()
+                (real_bin / "loom-daemon").write_text('#!/bin/sh\necho "REAL $*"\n', encoding="utf-8")
+                (real_bin / "loom-daemon").chmod(0o755)
+                if on_path:
+                    path.insert(1, real_bin)
+                if override:
+                    env["REAL_LOOM_DAEMON_BIN"] = str(real_bin / "loom-daemon")
+            env["PATH"] = ":".join(map(str, path))
+            proc = subprocess.run([sys.executable, str(mock_bin / "loom-daemon"), *args], capture_output=True, text=True, timeout=20, env=env, check=False)
+            return proc, json.loads(state.read_text(encoding="utf-8"))
+
+    def test_pass_through_reaches_the_real_daemon_listed_after_the_mock(self):
+        for args in (["tokens", "select", "--help"], ["expand-prompt", "--help"], ["accounts", "list"]):
+            with self.subTest(args=args):
+                proc, state = self._mock(args, on_path=True)
+                self.assertEqual((proc.returncode, proc.stdout), (0, "REAL " + " ".join(args) + "\n"))
+                self.assertEqual(state, {})
+
+    def test_override_still_names_the_real_daemon(self):
+        proc, state = self._mock(["tokens", "select", "--help"], override=True)
+        self.assertEqual((proc.returncode, proc.stdout), (0, "REAL tokens select --help\n"))
+        self.assertEqual(state, {})
+
+    def test_without_a_real_daemon_the_mock_answers_instead_of_looping(self):
+        proc, state = self._mock(["tokens", "select", "--help"])
+        self.assertEqual(proc.returncode, 0)
+        self.assertNotIn("REAL", proc.stdout)
+        self.assertEqual(state["calls"], [{"prog": "loom-daemon", "argv": ["tokens", "select", "--help"]}])
 
 
 class DecemberReferenceTests(unittest.TestCase):
