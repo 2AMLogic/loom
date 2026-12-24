@@ -98,13 +98,20 @@ def runner_for(suite: str) -> Any:
 
 def refused_codex_profile(trial: Trial, raw: Any) -> dict[str, Any] | None:
     """The Codex profile that exited before its first turn (a spent or rate-limited
-    subscription), else None. The next runner call takes the next profile."""
+    subscription), else None. The next runner call takes the next profile. A multi-stage
+    trial is refused when any one of its stages is, and the attempt keeps what the stages
+    before it spent."""
     if trial.cell.runtime != "codex" or not isinstance(raw, dict):
         return None
     tel = raw.get("telemetry") if isinstance(raw.get("telemetry"), dict) else {}
-    if tel.get("status") == "runner_error" and tel.get("account"):
-        return {k: tel.get(k) for k in ("account", "exit_code", "wall_s", "stderr_tail")}
-    return None
+    stages = tel.get("stages") if isinstance(tel.get("stages"), list) else [tel]
+    refused = next((s for s in stages if isinstance(s, dict) and s.get("status") == "runner_error" and s.get("account")), None)
+    if refused is None:
+        return None
+    attempt = {k: refused.get(k) for k in ("account", "exit_code", "wall_s", "stderr_tail")}
+    if refused is not tel:
+        attempt.update(role=refused.get("role"), wall_s=tel.get("wall_s"), tokens_in=int(tel.get("total_context_input_tokens") or 0), list_cost_usd=float(tel.get("list_cost_usd") or 0.0))
+    return attempt
 
 
 def run_trial(trial: Trial) -> dict[str, Any]:

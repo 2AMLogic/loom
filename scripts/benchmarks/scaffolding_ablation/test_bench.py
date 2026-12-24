@@ -201,6 +201,35 @@ class RecordAndResultFileTests(unittest.TestCase):
         self.assertEqual((rec["void"], rec["status"], len(calls)), (False, "ok", 3))
         self.assertEqual([a["account"] for a in rec["attempts"]], ["agent-1", "agent-2"])
 
+    def test_a_refused_profile_in_one_stage_retries_the_whole_pipeline_trial(self):
+        codex = next(c for c in full_cells() if c.suite == "pipeline" and c.runtime == "codex")
+        calls: list[int] = []
+
+        def refuse_once(spec, timeout_s):
+            calls.append(1)
+            if len(calls) > 1:
+                return raw_record("ok")
+            stages = [
+                {"role": "curator", "status": "ok", "total_context_input_tokens": 300_000, "wall_s": 80.0, "list_cost_usd": 0.5},
+                {"role": "champion", "status": "ok", "total_context_input_tokens": 100_000, "wall_s": 20.0, "list_cost_usd": 0.1},
+                {"role": "builder", "status": "runner_error", "account": "agent-8", "exit_code": 1, "wall_s": 1.4, "stderr_tail": "usage limit reached"},
+            ]
+            return {"telemetry": {"statuses": [s["status"] for s in stages], "stages": stages, "wall_s": 101.4, "total_context_input_tokens": 400_000, "list_cost_usd": 0.6}}
+
+        with mock.patch.dict(bench._RUNNER_CACHE, {s: refuse_once for s in SUITES}):
+            rec = bench.run_trial(Trial(codex, 0))
+        self.assertEqual((rec["void"], rec["status"], len(calls)), (False, "ok", 2))
+        self.assertEqual(
+            rec["attempts"],
+            [{"account": "agent-8", "exit_code": 1, "wall_s": 101.4, "stderr_tail": "usage limit reached", "role": "builder", "tokens_in": 400_000, "list_cost_usd": 0.6}],
+        )
+
+        broken = [{"role": "curator", "status": "ok"}, {"role": "builder", "status": "runner_error", "exit_code": 2, "stderr_tail": "panic"}]
+        calls.clear()
+        with mock.patch.dict(bench._RUNNER_CACHE, {s: (lambda spec, timeout_s: (calls.append(1), {"telemetry": {"statuses": [s["status"] for s in broken], "stages": broken}})[1]) for s in SUITES}):
+            rec = bench.run_trial(Trial(codex, 0))
+        self.assertEqual((rec["void"], rec["void_reason"], len(calls), rec["attempts"]), (True, "runner_error", 1, []))
+
     def test_a_trial_whose_codex_profiles_all_refuse_is_still_a_void(self):
         codex = next(c for c in set_cells("small") if c.runtime == "codex")
         claude = next(c for c in set_cells("small") if c.runtime == "claude")
