@@ -5227,7 +5227,10 @@ they were the largest GitHub read cost a host made on its own initiative.
   daemon task removes `loom:blocked` any more. A blocked issue or PR stays
   blocked until a role (Guide's unblock sweep, Champion's post-merge
   dependent check or targeted step) or a human clears it. The
-  `release-stale-blocked` verb is gone. `LOOM_RELEASE_STALE_BLOCKED`,
+  `release-stale-blocked` verb is gone. The queue label
+  `loom:blocked-unnamed` is retired with it (#12094): nothing applies or
+  drains it, the registry lists it under `retired` with no replacement, and
+  `labels migrate` deletes it. `LOOM_RELEASE_STALE_BLOCKED`,
   `LOOM_RELEASE_STALE_BLOCKED_INTERVAL_SECS` and
   `LOOM_RELEASE_STALE_BLOCKED_MAX_WRITES` are no longer read.
   `host.health.managed_repos[].stale_blocked_release` is no longer sent.

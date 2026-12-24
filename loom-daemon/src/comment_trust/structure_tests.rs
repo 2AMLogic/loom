@@ -28,7 +28,6 @@ const MARKERS: &[&str] = &[
     "UNESCALATE_MARKER_PREFIX",
     "ROSTER_MARKER_PREFIX",
     "loom:premise-check",
-    "loom:unnamed-block-review",
     "closedByPullRequestsReferences",
     "loom:landed-route",
 ];
