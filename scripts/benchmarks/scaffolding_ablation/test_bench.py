@@ -771,6 +771,15 @@ class CodexProfileHealthTests(unittest.TestCase):
     dispatches and a refusal is a limit that lifts, so one refusal burst must not retire every
     profile for the rest of the process and send later trials to an unlogged-in home."""
 
+    def _home(self) -> pathlib.Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return pathlib.Path(td.name).resolve()
+
+    @staticmethod
+    def _state(outcome) -> mock._patch:
+        return mock.patch.multiple(outcome, _HEALTHY_CODEX_HOMES=None, _DEAD_CODEX_HOMES=set(), _HEALTHY_CODEX_IDX=0)
+
     @staticmethod
     def _profiles(home: pathlib.Path) -> None:
         for name in ("agent-1", "agent-2"):
@@ -781,24 +790,24 @@ class CodexProfileHealthTests(unittest.TestCase):
     def test_profiles_count_again_once_every_one_has_refused(self):
         import step_outcome_bench as outcome
 
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(pathlib.Path, "home", return_value=pathlib.Path(td)):
-            self._profiles(pathlib.Path(td))
-            with mock.patch.multiple(outcome, _HEALTHY_CODEX_HOMES=None, _DEAD_CODEX_HOMES=set(), _HEALTHY_CODEX_IDX=0):
-                for _ in range(2):
-                    name, _home = outcome._next_healthy_codex_home()
-                    outcome._mark_dead_codex_home(name)
-                name, home = outcome._next_healthy_codex_home()
-                again = {outcome._next_healthy_codex_home()[0] for _ in range(2)}
+        home = self._home()
+        self._profiles(home)
+        with self._state(outcome), mock.patch.object(pathlib.Path, "home", return_value=home):
+            for _ in range(2):
+                name, _home = outcome._next_healthy_codex_home()
+                outcome._mark_dead_codex_home(name)
+            name, chosen = outcome._next_healthy_codex_home()
+            again = {outcome._next_healthy_codex_home()[0] for _ in range(2)}
         self.assertIn(name, {"agent-1", "agent-2"})
-        self.assertEqual(home, str(pathlib.Path(td) / ".loom" / "codex-profiles" / name))
+        self.assertEqual(chosen, str(home / ".loom" / "codex-profiles" / name))
         self.assertEqual(again, {"agent-1", "agent-2"})
 
     def test_no_profiles_at_all_still_falls_back_to_the_default_home(self):
         import step_outcome_bench as outcome
 
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(pathlib.Path, "home", return_value=pathlib.Path(td)):
-            with mock.patch.multiple(outcome, _HEALTHY_CODEX_HOMES=None, _DEAD_CODEX_HOMES=set(), _HEALTHY_CODEX_IDX=0):
-                self.assertEqual(outcome._next_healthy_codex_home(), ("default", str(pathlib.Path(td) / ".codex")))
+        home = self._home()
+        with self._state(outcome), mock.patch.object(pathlib.Path, "home", return_value=home):
+            self.assertEqual(outcome._next_healthy_codex_home(), ("default", str(home / ".codex")))
 
 
 class DecemberReferenceTests(unittest.TestCase):
