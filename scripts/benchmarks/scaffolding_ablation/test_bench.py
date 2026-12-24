@@ -766,6 +766,50 @@ class MockForgePoolGateTests(unittest.TestCase):
                 self.assertTrue(any(a[:2] == ["api", "graphql"] and any("rateLimit" in x for x in a) for a in served), name)
 
 
+class CodexProfileHealthTests(unittest.TestCase):
+    """`step_outcome` skips a Codex profile that refused. The seats are shared with live
+    dispatches and a refusal is a limit that lifts, so one refusal burst must not retire every
+    profile for the rest of the process and send later trials to an unlogged-in home."""
+
+    def _home(self) -> pathlib.Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return pathlib.Path(td.name).resolve()
+
+    @staticmethod
+    def _state(outcome) -> mock._patch:
+        return mock.patch.multiple(outcome, _HEALTHY_CODEX_HOMES=None, _DEAD_CODEX_HOMES=set(), _HEALTHY_CODEX_IDX=0)
+
+    @staticmethod
+    def _profiles(home: pathlib.Path) -> None:
+        for name in ("agent-1", "agent-2"):
+            profile = home / ".loom" / "codex-profiles" / name
+            profile.mkdir(parents=True)
+            (profile / "auth.json").write_text("{}", encoding="utf-8")
+
+    def test_profiles_count_again_once_every_one_has_refused(self):
+        import step_outcome_bench as outcome
+
+        home = self._home()
+        self._profiles(home)
+        with self._state(outcome), mock.patch.object(pathlib.Path, "home", return_value=home):
+            for _ in range(2):
+                name, _home = outcome._next_healthy_codex_home()
+                outcome._mark_dead_codex_home(name)
+            name, chosen = outcome._next_healthy_codex_home()
+            again = {outcome._next_healthy_codex_home()[0] for _ in range(2)}
+        self.assertIn(name, {"agent-1", "agent-2"})
+        self.assertEqual(chosen, str(home / ".loom" / "codex-profiles" / name))
+        self.assertEqual(again, {"agent-1", "agent-2"})
+
+    def test_no_profiles_at_all_still_falls_back_to_the_default_home(self):
+        import step_outcome_bench as outcome
+
+        home = self._home()
+        with self._state(outcome), mock.patch.object(pathlib.Path, "home", return_value=home):
+            self.assertEqual(outcome._next_healthy_codex_home(), ("default", str(home / ".codex")))
+
+
 class DecemberReferenceTests(unittest.TestCase):
     def test_reference_is_reproducible_from_the_report(self):
         doc = HERE.parents[2] / "docs" / "research" / "scaffolding-ablation-2026-12.md"
