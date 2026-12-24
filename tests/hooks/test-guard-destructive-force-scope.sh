@@ -270,6 +270,18 @@ assert_allow "#17809: +mainline is another branch: allowed (protected)" \
 assert_allow "#17809: +mainline is another branch: allowed (off)" \
     "git push origin +${_PROT}line" "$PLUS_OFF_REPO"
 
+# A ref name need not start with a letter; neither may the '+' refspec.
+for _plus_src in 123-bug 2026-rel _wip '"$SRC"' @; do
+    assert_ask "#17809: +$_plus_src:main asks (all)" \
+        "git push origin +$_plus_src:$_PROT" "$PLUS_ALL_REPO"
+    assert_ask "#17809: +$_plus_src:main asks (protected)" \
+        "git push origin +$_plus_src:$_PROT" "$PLUS_PROT_REPO"
+done
+assert_ask "#17809: digit-leading +9x asks as the flagged form does (all)" \
+    "git push origin +9x" "$PLUS_ALL_REPO"
+assert_allow "#17809: digit-leading +9x allowed as the flagged form is (protected)" \
+    "git push origin +9x" "$PLUS_PROT_REPO"
+
 # refs/heads/<protected> is the protected branch, for both forms.
 assert_ask "#17809: --force origin refs/heads/main asks (protected)" \
     "git push --force origin refs/heads/$_PROT" "$FORCE_PROT_DEFAULT"

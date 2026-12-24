@@ -18509,7 +18509,8 @@ fi
 # deny instead of an ask — a refspec that names main/master itself
 # (`git push origin +main`, in any refspec position) — and that is an
 # ALWAYS_BLOCK pattern above, so it denies in every mode including "off".
-# `--mirror` never resolves to a single own branch, so "protected" always asks.
+# `--mirror` never resolves to a single own branch, so "protected" always asks;
+# git takes no refspecs with it, so parse_force_ops() reads none.
 #
 # Stated decisions that stay unchanged (#17809): a delete refspec
 # (`git push origin :main`, `-d`, `--delete`) removes a ref without a
@@ -18518,10 +18519,12 @@ fi
 # main/master hard denies.
 #
 # A cheap pre-check keeps the config read + segment parser off the hot path for
-# the ~99% of commands with no force flag at all. It also admits the three
+# commands with no forced form at all. It also admits the three
 # flag-less forced forms (#17809): `--mirror`, a short-option cluster carrying
 # `f`, and a `+` refspec — a `+` after whitespace or an opening quote, on the
-# same line as and after a `push` word.
+# same line as and after a `push` word. Any first character may follow the `+`
+# (ref names can start with a digit or `_`): parse_force_ops() alone decides
+# what is a refspec, so the pre-check must not be narrower than it is.
 #
 # SCANS COMMAND_ASK_SCAN, NOT COMMAND_NO_COMMENT (#5216). parse_force_ops() is
 # another per-physical-line segment parser, so a heredoc BODY line that BEGINS
@@ -18532,7 +18535,7 @@ fi
 # op — bare, chained after `&&`, or inside `bash -c '…'` — is untouched.
 # =============================================================================
 if [[ "$COMMAND_ASK_SCAN" == *git* ]] && \
-   echo "$COMMAND_ASK_SCAN" | grep -qE '(--force|--force-with-lease|--hard|--mirror|(^|[[:space:]])-[A-Za-z0-9]*f[A-Za-z0-9]*([[:space:]]|$)|push[^;&|]*[[:space:]"'"'"'\\]\+[A-Za-z])'; then
+   echo "$COMMAND_ASK_SCAN" | grep -qE '(--force|--force-with-lease|--hard|--mirror|(^|[[:space:]])-[A-Za-z0-9]*f[A-Za-z0-9]*([[:space:]]|$)|push[^;&|]*[[:space:]"'"'"'\\]\+[^[:space:];&|])'; then
     _FORCE_MODE=$(force_scope_mode)
     if [[ "$_FORCE_MODE" != "off" ]]; then
         _FORCE_OPS=$(parse_force_ops "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed parse_force_ops "$?" _FORCE_OPS
