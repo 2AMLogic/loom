@@ -34,6 +34,10 @@ ln -s "$SCRIPTS_DIR" "$WS/.loom/scripts"
 
 source "$SCRIPTS_DIR/tests/lib/require-daemon-bin.sh"
 loom_test_require_daemon_bin --self-only "$SCRIPTS_DIR" ram-scope-limit runtime-launch-env spawn-worker
+# agent-deadline supervises through /proc and prctl, so it is Linux-only.
+if [[ "$(uname -s)" == Linux ]]; then
+    loom_test_require_daemon_bin --self-only "$SCRIPTS_DIR" agent-deadline
+fi
 
 SYSTEMD_RUN_LOG="$T/systemd-run.log"
 DAEMON_LOG="$T/daemon.log"
@@ -127,6 +131,10 @@ echo "\$*" >>"$DAEMON_LOG"
 case "\$1" in
     agent-resume|codex-sandbox-noop) echo "\$1 scope=\${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG" ;;
 esac
+if [[ "\$1" == agent-deadline ]]; then
+    echo "\$*" >>"\${DEADLINE_LOG:-/dev/null}"
+    exit "\${STUB_DEADLINE_RC:-0}"
+fi
 if [[ "\$1" == tasks-scope-limit ]]; then
     [[ -n "\${STUB_TASKS_OUT:-}" ]] && echo "\$STUB_TASKS_OUT"
     exit 0
@@ -394,23 +402,9 @@ done
 # A Claude child inside it must still get its CPU and task limits, applied to
 # that scope, with the parent's MemoryMax left in place. A running scope
 # refuses RuntimeMaxSec (the systemctl stub refuses it as systemd does), so
-# the wall-clock ceiling becomes a timeout(1) prefix around Claude's own tree.
+# the wall-clock ceiling becomes an agent-deadline prefix around Claude's tree.
 printf '0::/app.slice/loom-agent-1-2.scope\n' >"$T/cgroups/generic-parent.cgroup"
-mkdir -p "$T/tbin"
-TIMEOUT_LOG="$T/timeout.log"
-# Recording timeout(1): logs its argv, refuses like a timeout without the GNU
-# options when STUB_TIMEOUT_REJECT=1, otherwise runs the command unbounded.
-cat >"$T/tbin/timeout" <<'STUB'
-#!/usr/bin/env bash
-echo "$*" >>"${TIMEOUT_LOG:-/dev/null}"
-[[ "${STUB_TIMEOUT_REJECT:-0}" == 1 ]] && { echo "timeout: unrecognized option" >&2; exit 125; }
-while [[ $# -gt 0 ]]; do
-    case "$1" in -k|-s) shift 2 ;; --) shift; break ;; -*) shift ;; *) break ;; esac
-done
-shift
-exec "$@"
-STUB
-chmod +x "$T/tbin/timeout"
+DEADLINE_LOG="$T/deadline.log"
 # nested_claude_wrap <parent CPU quota> [ENV=VALUE ...] -- <-p props...>
 # -> rc, outcome and the wrap on stdout, the helper's log lines after them.
 nested_claude_wrap() {
@@ -418,22 +412,22 @@ nested_claude_wrap() {
     local envs=()
     while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
     shift
-    : >"$T/set-property.log"; : >"$TIMEOUT_LOG"
+    : >"$T/set-property.log"; : >"$DEADLINE_LOG"
     ( cd "$WS" && export LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=192 STUB_MEM_RC=0 SET_PROPERTY_LOG="$T/set-property.log" \
         STUB_PARENT_CPU_QUOTA="$quota" LOOM_AGENT_SCOPE_CGROUP_FILE="$T/cgroups/generic-parent.cgroup" \
-        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" STUB_TASKS_OUT=4096 TIMEOUT_LOG="$TIMEOUT_LOG" \
-        PATH="${NESTED_PATH:-$T/tbin:$T/bin:$PATH}" ${envs[@]+"${envs[@]}"}
+        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" STUB_TASKS_OUT=4096 DEADLINE_LOG="$DEADLINE_LOG" \
+        PATH="$T/bin:$PATH" ${envs[@]+"${envs[@]}"}
       log_info() { echo "INFO: $*" >&2; }; log_warn() { echo "WARN: $*" >&2; }; log_error() { echo "ERROR: $*" >&2; }
       source "$SCRIPTS_DIR/lib/agent-scope.sh"
       rc=0; loom_agent_scope_wrap spawn-claude "" "$WS" --claude-limits "$@" || rc=$?
       echo "rc=$rc outcome=$LOOM_AGENT_SCOPE_OUTCOME wrap=${LOOM_AGENT_SCOPE_WRAP[*]:-}" ) 2>&1
 }
-DEADLINE_WRAP="$T/tbin/timeout --preserve-status --kill-after=90 --verbose -- 120"
+DEADLINE_WRAP="$T/bin/loom-daemon agent-deadline --secs 120 --grace-secs 90 --"
 OUT="$(nested_claude_wrap infinity -- -p CPUQuota=100% -p RuntimeMaxSec=120)"
 if [[ "$OUT" == *"rc=0 outcome=nested wrap=$DEADLINE_WRAP"* && "$OUT" != *"NOT bounded"* \
     && "$(cat "$T/set-property.log")" == *"loom-agent-1-2.scope CPUQuota=100% TasksMax=4096" ]] \
     && ! grep -q RuntimeMaxSec "$T/set-property.log"; then
-    ok "Claude inside a memory-only parent applies its CPU and task limits to it and gets a 120s timeout with 90s kill-after"
+    ok "Claude inside a memory-only parent applies its CPU and task limits to it and gets a 120s whole-tree deadline with 90s grace"
 else bad "non-Claude parent with a ceiling: $OUT / $(cat "$T/set-property.log")"; fi
 OUT="$(nested_claude_wrap 100% -- -p CPUQuota=100% -p RuntimeMaxSec=120)"
 if [[ "$OUT" == *"rc=0 outcome=nested wrap=$DEADLINE_WRAP"* && ! -s "$T/set-property.log" ]]; then
@@ -442,17 +436,17 @@ else bad "claude parent: $OUT / $(cat "$T/set-property.log")"; fi
 OUT="$(nested_claude_wrap infinity -- -p CPUQuota=100%)"
 if [[ "$OUT" == *"rc=0 outcome=nested wrap=" \
     && "$(cat "$T/set-property.log")" == *"CPUQuota=100% TasksMax=4096" ]] \
-    && ! grep -q -- --preserve-status "$TIMEOUT_LOG"; then
-    ok "with no wall-clock ceiling a nested Claude gets no timeout wrapper"
-else bad "no ceiling: $OUT / $(cat "$TIMEOUT_LOG")"; fi
+    && [[ ! -s "$DEADLINE_LOG" ]]; then
+    ok "with no wall-clock ceiling a nested Claude gets no deadline wrapper"
+else bad "no ceiling: $OUT / $(cat "$DEADLINE_LOG")"; fi
 OUT="$(nested_claude_wrap infinity LOOM_AGENT_SCOPE_DEADLINE_GRACE_SECS=5 -- -p CPUQuota=100% -p RuntimeMaxSec=0120)"
-if [[ "$OUT" == *"wrap=$T/tbin/timeout --preserve-status --kill-after=5 --verbose -- 120"* ]]; then
-    ok "the deadline's grace period and a zero-padded ceiling are passed to timeout as numbers"
+if [[ "$OUT" == *"wrap=$T/bin/loom-daemon agent-deadline --secs 120 --grace-secs 5 --"* ]]; then
+    ok "the deadline's grace period and a zero-padded ceiling are passed to agent-deadline as numbers"
 else bad "grace override: $OUT"; fi
-OUT="$(nested_claude_wrap infinity STUB_TIMEOUT_REJECT=1 -- -p CPUQuota=100% -p RuntimeMaxSec=120)"
+OUT="$(nested_claude_wrap infinity STUB_DEADLINE_RC=2 -- -p CPUQuota=100% -p RuntimeMaxSec=120)"
 if [[ "$OUT" == *"rc=1 outcome=nested wrap="* && "$OUT" != *"wrap=$T"* && "$OUT" == *"ERROR: spawn-claude: refusing to launch"* ]]; then
-    ok "a timeout without --preserve-status/--kill-after/--verbose refuses the nested launch"
-else bad "timeout unusable: $OUT"; fi
+    ok "a loom-daemon without a working agent-deadline refuses the nested launch"
+else bad "agent-deadline unusable: $OUT"; fi
 OUT="$(nested_claude_wrap infinity -- -p CPUQuota=100% -p RuntimeMaxSec=2h)"
 if [[ "$OUT" == *"rc=1 outcome=nested"* && "$OUT" == *"ERROR: spawn-claude: refusing to launch"* ]]; then
     ok "an invalid ceiling refuses the nested launch"
@@ -462,93 +456,97 @@ if [[ "$OUT" == *"WARN: spawn-claude: could not read the CPU quota"* && "$OUT" =
     ok "an unreadable parent CPU quota is logged, and the deadline still applies"
 else bad "quota read failure: $OUT"; fi
 
-# The real launcher, nested in a memory-only parent: the deadline wraps the
-# exec'd CLI, and an unusable timeout refuses the launch before Claude runs.
-mkdir -p "$T/cbin"
-printf '%s\n' '#!/usr/bin/env bash' '[[ "$1" != --help && "$1" != --version ]] || exit 0' 'echo "claude ran"' >"$T/cbin/claude"
-chmod +x "$T/cbin/claude"
-nested_spawn_claude() { # <ceiling> [ENV=VALUE ...]
-    local ceiling="$1"; shift
-    : >"$TIMEOUT_LOG"
-    (cd "$WS" && env -i HOME="$T/caller-home" PATH="$T/tbin:$T/cbin:$T/bin:$PATH" \
-        LOOM_WORKSPACE="$WS" LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
-        LOOM_AGENT_SCOPE_CGROUP_FILE="$T/cgroups/generic-parent.cgroup" STUB_PARENT_CPU_QUOTA=infinity \
-        LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 LOOM_SWEEP_RESERVED_CORES=99999 LOOM_SWEEP_SHARED_CPU_BUDGET=0 \
-        LOOM_SWEEP_WALLCLOCK_CEILING_SECS="$ceiling" LOOM_SPAWN_NO_EXPORT=1 CLAUDE_CODE_OAUTH_TOKEN=fake-caller-token \
-        LOOM_NATIVE_CONTAINERIZED=0 LOOM_SHARED_API_KEYS_DIR= SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" TIMEOUT_LOG="$TIMEOUT_LOG" \
-        "$@" "$SCRIPTS_DIR/spawn-claude.sh" -p hi 2>&1)
-}
-rc=0; OUT="$(nested_spawn_claude 120)" || rc=$?
-if [[ "$rc" == 0 && "$OUT" == *"claude ran"* ]] \
-    && grep -qx -- "--preserve-status --kill-after=90 --verbose -- 120 claude -p hi.*" "$TIMEOUT_LOG"; then
-    ok "spawn-claude nested with a ceiling execs Claude under its own timeout deadline"
-else bad "spawn-claude nested deadline: rc=$rc / $(cat "$TIMEOUT_LOG") / $OUT"; fi
-rc=0; OUT="$(nested_spawn_claude 120 STUB_TIMEOUT_REJECT=1)" || rc=$?
-if [[ "$rc" == 78 && "$OUT" != *"claude ran"* && "$OUT" == *"refusing to launch"* ]]; then
-    ok "spawn-claude refuses (78) a nested launch whose ceiling cannot be enforced"
-else bad "spawn-claude fail closed: rc=$rc / $OUT"; fi
-rc=0; OUT="$(nested_spawn_claude 0)" || rc=$?
-if [[ "$rc" == 0 && "$OUT" == *"claude ran"* ]] && ! grep -q -- --preserve-status "$TIMEOUT_LOG"; then
-    ok "spawn-claude nested with no ceiling runs Claude without a timeout wrapper"
-else bad "spawn-claude nested without ceiling: rc=$rc / $(cat "$TIMEOUT_LOG") / $OUT"; fi
+# The real launcher and the real subcommand. The stub daemon keeps answering
+# the scope-limit probes; its agent-deadline is replaced by the built one.
+# Linux only, like the subcommand and the nested path itself.
+if [[ "$(uname -s)" != Linux ]]; then
+    echo "  skip: agent-deadline is Linux-only; launcher and process-tree runs not exercised on $(uname -s)"
+else
+    mkdir -p "$T/cbin"
+    # The fake claude reports which process supervises it.
+    printf '%s\n' '#!/usr/bin/env bash' '[[ "$1" != --help && "$1" != --version ]] || exit 0' \
+        'echo "claude ran under: $(tr "\0" " " </proc/$PPID/cmdline)"' >"$T/cbin/claude"
+    chmod +x "$T/cbin/claude"
+    nested_spawn_claude() { # <ceiling> <daemon bin>
+        (cd "$WS" && env -i HOME="$T/caller-home" PATH="$T/cbin:$T/bin:$PATH" \
+            LOOM_WORKSPACE="$WS" LOOM_DAEMON_SELF_BIN="$2" LOOM_DAEMON_BIN="$2" \
+            LOOM_AGENT_SCOPE_CGROUP_FILE="$T/cgroups/generic-parent.cgroup" STUB_PARENT_CPU_QUOTA=infinity \
+            LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 LOOM_SWEEP_RESERVED_CORES=99999 LOOM_SWEEP_SHARED_CPU_BUDGET=0 \
+            LOOM_SWEEP_WALLCLOCK_CEILING_SECS="$1" LOOM_SPAWN_NO_EXPORT=1 CLAUDE_CODE_OAUTH_TOKEN=fake-caller-token \
+            LOOM_NATIVE_CONTAINERIZED=0 LOOM_SHARED_API_KEYS_DIR= SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" \
+            "$SCRIPTS_DIR/spawn-claude.sh" -p hi 2>&1)
+    }
+    rc=0; OUT="$(nested_spawn_claude 120 "$LOOM_DAEMON_SELF_BIN")" || rc=$?
+    if [[ "$rc" == 0 && "$OUT" == *"claude ran under: "*"agent-deadline --secs 120 --grace-secs 90 -- "* ]]; then
+        ok "spawn-claude nested with a ceiling runs Claude under agent-deadline"
+    else bad "spawn-claude nested deadline: rc=$rc / $OUT"; fi
+    printf '%s\n' '#!/usr/bin/env bash' '[[ "$1" != agent-deadline ]] || exit 2' \
+        "exec \"$T/bin/loom-daemon\" \"\$@\"" >"$T/old-daemon"
+    chmod +x "$T/old-daemon"
+    rc=0; OUT="$(nested_spawn_claude 120 "$T/old-daemon")" || rc=$?
+    if [[ "$rc" == 78 && "$OUT" != *"claude ran"* && "$OUT" == *"refusing to launch"* ]]; then
+        ok "spawn-claude refuses (78) a nested launch whose ceiling cannot be enforced"
+    else bad "spawn-claude fail closed: rc=$rc / $OUT"; fi
+    rc=0; OUT="$(nested_spawn_claude 0 "$LOOM_DAEMON_SELF_BIN")" || rc=$?
+    if [[ "$rc" == 0 && "$OUT" == *"claude ran"* && "$OUT" != *"claude ran under: "*agent-deadline* ]]; then
+        ok "spawn-claude nested with no ceiling runs Claude without a deadline wrapper"
+    else bad "spawn-claude nested without ceiling: rc=$rc / $OUT"; fi
 
-# A real deadline with the host's GNU timeout: the fixture's child and
-# grandchild are killed, the process running the wrap and its sibling are
-# not, expiry reports 143 (TERM) or a SIGKILL death (TERM ignored), and an
-# exit or signal before the deadline passes through unchanged.
-cat >"$T/tree.sh" <<'TREE'
+    # Real process trees. The command starts what a tool call does: a child in
+    # a process group of its own, one in a session of its own, and one whose
+    # parent has already exited. None may survive; a sibling must.
+    cat >"$T/tree.sh" <<'TREE'
 #!/usr/bin/env bash
 d="$1"
+[[ "$2" != ignore ]] || trap '' TERM
+set -m
+sleep 300 &
+echo $! >"$d/pgroup"
+set +m
+setsid sleep 300 &
+echo $! >"$d/session"
+( setsid sleep 300 & echo $! >"$d/orphan" )
+: >"$d/ready"
 case "$2" in
     exit7) exit 7 ;;
-    usr1) kill -USR1 $$; exit 0 ;;
-    ignore) trap '' TERM ;;
+    usr1) kill -USR1 $$ ;;
 esac
-sleep 300 &
-echo $! >"$d/grandchild"
-echo $$ >"$d/child"
 wait
 TREE
-chmod +x "$T/tree.sh"
-REAL_PATH="$(sed "s|$T/[a-z]*bin:||g" <<<"$PATH")"
-gone() { local n=0; while ((n++ < 10)); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done; return 1; }
-if ! PATH="$REAL_PATH" timeout --preserve-status --kill-after=1 --verbose -- 5 true >/dev/null 2>&1; then
-    if [[ "$(uname -s)" == Linux ]]; then bad "no GNU timeout on this Linux host for the real deadline run"
-    else echo "  skip: no GNU timeout on PATH; real deadline run not exercised on $(uname -s)"; fi
-else
-    OUT="$(NESTED_PATH="$T/bin:$REAL_PATH" nested_claude_wrap 100% LOOM_AGENT_SCOPE_DEADLINE_GRACE_SECS=1 -- -p CPUQuota=100% -p RuntimeMaxSec=1)"
-    read -r -a REAL_WRAP <<<"$(sed -n 's/^rc=0 outcome=nested wrap=//p' <<<"$OUT")"
-    if [[ "${REAL_WRAP[0]:-}" != /* ]]; then bad "real deadline: no wrap: $OUT"
-    else
-        for mode in term ignore exit7 usr1; do
-            d="$T/real-$mode"; mkdir -p "$d"
-            sleep 300 & sibling=$!
-            # The outer braces keep the shell's own "Killed" job notice out of the log.
-            rc=0; { ( "${REAL_WRAP[@]}" "$T/tree.sh" "$d" "$mode" ) 2>"$d/err"; } 2>/dev/null || rc=$?
-            child="$(cat "$d/child" 2>/dev/null)"; grandchild="$(cat "$d/grandchild" 2>/dev/null)"
-            sibling_alive=0; kill -0 "$sibling" 2>/dev/null && sibling_alive=1
-            kill "$sibling" 2>/dev/null; wait "$sibling" 2>/dev/null
-            case "$mode" in
-                term|ignore)
-                    want=143 signal=TERM
-                    [[ "$mode" == ignore ]] && want=137 signal=KILL
-                    if [[ "$rc" == "$want" && "$sibling_alive" == 1 && -n "$child" && -n "$grandchild" ]] \
-                        && grep -q "sending signal $signal" "$d/err" && gone "$child" && gone "$grandchild"; then
-                        ok "real deadline ($mode): child and grandchild gone, caller and sibling alive, exit $want"
-                    else bad "real deadline ($mode): rc=$rc sibling=$sibling_alive child=$child gc=$grandchild / $(cat "$d/err")"
-                        [[ -n "$grandchild" ]] && kill -KILL "$grandchild" "$child" 2>/dev/null
-                    fi ;;
-                exit7)
-                    if [[ "$rc" == 7 && ! -s "$d/err" ]]; then ok "real deadline: an exit before the deadline passes through (7)"
-                    else bad "real deadline exit pass-through: rc=$rc / $(cat "$d/err")"; fi ;;
-                usr1)
-                    want=$((128 + $(kill -l USR1)))
-                    if [[ "$rc" == "$want" ]] && ! grep -q "sending signal" "$d/err"; then
-                        ok "real deadline: a signal death before the deadline passes through ($want)"
-                    else bad "real deadline signal pass-through: rc=$rc want=$want / $(cat "$d/err")"; fi ;;
-            esac
+    chmod +x "$T/tree.sh"
+    gone() { local n=0; while ((n++ < 25)); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.2; done; return 1; }
+    for mode in term ignore exit7 usr1 signalled; do
+        d="$T/real-$mode"; mkdir -p "$d"
+        secs=2; [[ "$mode" == term || "$mode" == ignore ]] || secs=60
+        sleep 300 & sibling=$!
+        rc=0
+        { "$LOOM_DAEMON_SELF_BIN" agent-deadline --secs "$secs" --grace-secs 1 -- "$T/tree.sh" "$d" "$mode" 2>"$d/err" &
+          wrapper=$!
+          if [[ "$mode" == signalled ]]; then
+              n=0; while [[ ! -e "$d/ready" ]] && ((n++ < 100)); do sleep 0.1; done
+              kill -TERM "$wrapper"
+          fi
+          wait "$wrapper" || rc=$?; } 2>/dev/null
+        case "$mode" in
+            term | ignore) want=124 ;;
+            exit7) want=7 ;;
+            usr1) want=$((128 + $(kill -l USR1))) ;;
+            signalled) want=143 ;;
+        esac
+        left=""
+        for f in pgroup session orphan; do
+            pid="$(cat "$d/$f" 2>/dev/null)"
+            if [[ -z "$pid" ]]; then left+=" $f(never started)"
+            elif ! gone "$pid"; then left+=" $f"; kill -KILL "$pid" 2>/dev/null; fi
         done
-    fi
+        sibling_alive=0; kill -0 "$sibling" 2>/dev/null && sibling_alive=1
+        kill "$sibling" 2>/dev/null; wait "$sibling" 2>/dev/null
+        killed=0; grep -q "sending signal KILL" "$d/err" && killed=1
+        want_killed=0; [[ "$mode" != ignore ]] || want_killed=1
+        if [[ "$rc" == "$want" && -z "$left" && "$sibling_alive" == 1 && "$killed" == "$want_killed" ]]; then
+            ok "agent-deadline ($mode): whole tree gone, sibling alive, exit $want"
+        else bad "agent-deadline ($mode): rc=$rc want=$want left=$left sibling=$sibling_alive / $(cat "$d/err")"; fi
+    done
 fi
 
 # A scope with an unrelated description must not be mistaken for a Loom scope.

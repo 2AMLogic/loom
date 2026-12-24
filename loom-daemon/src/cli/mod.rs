@@ -24,6 +24,7 @@ pub(crate) mod accounts_args;
 pub(crate) mod accounts_session;
 pub(crate) mod accounts_session_seat;
 mod affected_files_check;
+mod agent_deadline;
 mod agent_skills;
 pub(crate) mod allocator_probe;
 pub(crate) mod allocator_report;

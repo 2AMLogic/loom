@@ -509,6 +509,10 @@ pub(crate) enum ScriptPortCommand {
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
 
+    /// Run a command under a wall-clock ceiling that ends its whole process
+    /// tree (#16272). Exit 124 = the ceiling was reached.
+    AgentDeadline(super::agent_deadline::AgentDeadlineArgs),
+
     /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
     TasksScopeLimit {
         /// Check that the user manager accepts TasksMax before returning it.
@@ -710,6 +714,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::AgentDeadline(args) => args.run(),
             ScriptPortCommand::TasksScopeLimit { probe } => {
                 super::ram_scope_limit::run_tasks(probe)
             }

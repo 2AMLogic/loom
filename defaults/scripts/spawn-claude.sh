@@ -148,7 +148,7 @@
 #                          the ENTIRE spawned session (not each leaf process)
 #                          — enforced via the systemd scope's
 #                          `RuntimeMaxSec=` when a quota wrap applies; nested
-#                          in a running Loom scope, by timeout(1) around this
+#                          in a running Loom scope, by `loom-daemon agent-deadline` around this
 #                          launch's own process tree, and the launch is
 #                          refused (78) when that cannot be set up (#16272).
 #                          Precedence: this env var ->
@@ -501,7 +501,7 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
             [[ "$_cpu_wallclock" != "0" ]] && _cpu_quota_msg+=", RuntimeMaxSec=${_cpu_wallclock}s"
             log_warn "$_cpu_quota_msg" ;;
         nested)
-            # Empty, or the timeout(1) deadline prefix when a ceiling is set.
+            # Empty, or the agent-deadline prefix when a ceiling is set.
             CPU_QUOTA_WRAP=(${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"})
             loom_agent_scope_report spawn-claude ;;
         probe-failed)

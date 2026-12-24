@@ -33,7 +33,7 @@
 #       `--claude-limits` retains Claude's OOM group and task limit (#17367).
 #       Claude passes its CPUQuota and optional RuntimeMaxSec as additional
 #       `-p PROP=VALUE` arguments. Nested, that RuntimeMaxSec becomes a
-#       timeout(1) prefix (loom_agent_scope_nested_deadline); returns 1, after
+#       `loom-daemon agent-deadline` prefix (loom_agent_scope_nested_deadline); returns 1, after
 #       a log_error, when it cannot be enforced, and the caller must refuse.
 #
 #       Sets:
@@ -146,27 +146,29 @@ loom_agent_scope_inside_scope() {
 
 # A nested launch's RuntimeMaxSec=<secs> (Claude's wall-clock ceiling). The
 # enclosing scope is already running, and systemd accepts RuntimeMaxSec only at
-# scope creation, so the deadline is GNU timeout(1) around this launch's own
-# process tree, counted from its own start: on expiry TERM to timeout's process
-# group (the CLI and every descendant that stays in that group), then KILL
-# after the grace period (systemd's default 90s stop timeout, which is what
-# the own-scope path waits). --preserve-status keeps the exit what the
-# own-scope expiry gives a shell caller (143 for TERM, a SIGKILL death for
-# KILL); --verbose logs the signal on stderr. Sets LOOM_AGENT_SCOPE_WRAP.
-# Returns 1 (fail closed, with an error) when the ceiling cannot be enforced.
+# scope creation, so this launch runs under `loom-daemon agent-deadline`,
+# counted from its own start. That ends every descendant, including the tool
+# commands Claude starts in process groups of their own: TERM, then KILL after
+# the grace period (systemd's default 90s stop timeout). Expiry exits 124.
+# Sets LOOM_AGENT_SCOPE_WRAP. Returns 1 (fail closed, with an error) when the
+# ceiling cannot be enforced.
+# requires-daemon: agent-deadline optional   #16272 — only a nested launch with a ceiling needs it; a binary without it refuses that launch.
 loom_agent_scope_nested_deadline() {
-    local tag="$1" _a _secs="" _timeout _grace="${LOOM_AGENT_SCOPE_DEADLINE_GRACE_SECS:-90}"
-    shift
+    local tag="$1" workspace="$2" _a _secs="" _bin _grace="${LOOM_AGENT_SCOPE_DEADLINE_GRACE_SECS:-90}"
+    shift 2
     for _a in "$@"; do [[ "$_a" == RuntimeMaxSec=* ]] && _secs="${_a#RuntimeMaxSec=}"; done
     [[ -n "$_secs" ]] || return 0
+    # shellcheck source=./locate-daemon-bin.sh
+    source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
+    _bin="$(loom_daemon_self_bin_override 2>/dev/null || loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
     if [[ "$_secs" =~ ^[0-9]+$ && "$_grace" =~ ^[0-9]+$ ]] && ((10#$_secs > 0 && 10#$_grace > 0)) \
-        && _timeout="$(type -P timeout)" \
-        && "$_timeout" --preserve-status --kill-after=1 --verbose -- 5 true >/dev/null 2>&1; then
-        LOOM_AGENT_SCOPE_WRAP=("$_timeout" --preserve-status "--kill-after=$((10#$_grace))" --verbose -- "$((10#$_secs))")
-        log_info "$tag: nested in $LOOM_AGENT_SCOPE_PARENT_UNIT, which cannot take RuntimeMaxSec while running; this launch's own process tree gets a $((10#$_secs))s wall-clock deadline from its start (timeout: TERM, then KILL after $((10#$_grace))s; issue #16272)"
+        && [[ -n "$_bin" ]] \
+        && "$_bin" agent-deadline --secs 5 --grace-secs 1 -- true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("$_bin" agent-deadline --secs "$((10#$_secs))" --grace-secs "$((10#$_grace))" --)
+        log_info "$tag: nested in $LOOM_AGENT_SCOPE_PARENT_UNIT, which cannot take RuntimeMaxSec while running; this launch's whole process tree gets a $((10#$_secs))s wall-clock deadline from its start (TERM, then KILL after $((10#$_grace))s; exit 124; issue #16272)"
         return 0
     fi
-    log_error "$tag: refusing to launch: the wall-clock ceiling RuntimeMaxSec=$_secs (grace ${_grace}s) cannot be enforced on this nested launch, because the value is invalid or no GNU timeout(1) supporting --preserve-status/--kill-after/--verbose is on PATH (issue #16272)"
+    log_error "$tag: refusing to launch: the wall-clock ceiling RuntimeMaxSec=$_secs (grace ${_grace}s) cannot be enforced on this nested launch, because the value is invalid or no loom-daemon with a working agent-deadline subcommand (Linux only) was found (issue #16272)"
     return 1
 }
 
@@ -241,7 +243,7 @@ loom_agent_scope_wrap() {
         # Claude scope and is left alone. Claude's wall-clock ceiling is
         # enforced on its own process tree under every parent kind.
         if [[ "$claude_limits" == 1 && -n "$LOOM_AGENT_SCOPE_PARENT_UNIT" ]]; then
-            loom_agent_scope_nested_deadline "$tag" "$@" || return 1
+            loom_agent_scope_nested_deadline "$tag" "$workspace" "$@" || return 1
             loom_agent_scope_tighten_parent "$tag" "$workspace" "$@"
         fi
         return 0
