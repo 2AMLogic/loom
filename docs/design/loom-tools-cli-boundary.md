@@ -1303,12 +1303,53 @@ the wrapper switch-over, #14398); (3) otherwise a `loom-tools` that answers
 binary the scripts keep their existing fail-open (publish, renew) and
 fail-closed (fence, exit 6) answers.
 
+#### 15.1.1 The native publisher behind `sweep-lease-publish.sh` (#17628)
+
+`sweep-lease-publish.sh publish` is now a thin `exec` stub over
+`lease publish` (`cli/lease_publish.rs`), served by `loom-daemon lease` and
+`loom-tools lease` alike. The script probes the binary `loom_select_lease_bin`
+selected with `lease publish --help`; when it answers, the invocation is
+handed over unchanged (`exec "$LOOM_DAEMON_BIN" lease publish "$@"` after
+`shift`) and the verb's exit status is final: a refused, failed or unconfirmed
+publish never falls back to a second POST. The Rust verb owns marker parsing
+(the parsers every other lease verb shares: `parse_lease_marker_line`,
+`parse_yield_marker_line`), host resolution, forge access (GitHub through `gh`,
+Gitea through its API with the credential's own login as the trust identity,
+#14941), the write through the shared comment writer (#14940), and the publish
+decision: the earlier-peer and yielded-identity refusals, claim-then-verify-
+order (#14376) and the one-line `<host> <sweep-id>` stdout.
+
+**Retirement condition for the shell publisher.** The shell publisher that
+follows the `exec` in `sweep-lease-publish.sh` is the compatibility path for a
+checkout with no compatible binary (operator ruling `keep-fallback`, #17628:
+an installed publisher may still post with `gh` alone). It may be deleted,
+leaving a plain `exec` stub, only when **both** hold:
+
+1. `REQUIRES_DAEMON` (`loom-daemon/src/install_compat.rs`) is at least the
+   first release that ships `lease publish`, and a `loom-tools` older than
+   that release is likewise unsupported, so an install cannot pair the new
+   script with an older binary; and
+2. every supported install mode that receives `sweep-lease-publish.sh` also
+   provisions a publish-capable `loom-daemon` or `loom-tools` (a version floor
+   alone does not cover a host with neither).
+
+Until both are shown true the fallback stays, and the behaviour it still
+implements is tested in shell against the fallback
+(`test-sweep-lease-publish.sh`, including its no-binary cases); the behaviour
+the native path owns is tested in Rust (`cli/lease_publish/tests.rs`,
+`cli/lease_ensure/tests.rs`) and through the `.sh` itself
+(`test-sweep-lease-publish-native.sh`, run by
+`loom-daemon/tests/lease_publish_cli.rs`). `lease ensure` and its deferred
+retry reach the native publisher in-process when the installed checkout
+carries no publish script at all.
+
 ### 15.2 Per-verb outcome by mode
 
 | Verb | `fleet` | `local-daemon` / `session` | Mode gate | A mode error |
 | --- | --- | --- | --- | --- |
 | `ensure` | reads on the exported gateway / reader pool and publishes on the scoped writer | reads and posts on the person's own credential; inherited fleet variables are dropped before any child sees them | yes, unless the environment settles it (no agent session, or already dispatched: the message prints and nothing starts) | printed, exit **0** (it "always exits 0"; a lease is evidence, never a precondition) |
 | `co-occupancy` | reads the lease comments | same, own credential | yes | printed, exit **0** (its exit 1 means "refuse the shared worktree" to `worktree.sh`, so a mode error must not alias it) |
+| `publish` (#17628) | reads the lease comments and posts the lease on the scoped writer | same operations on the person's own credential | yes | printed, exit **2**, empty stdout: nothing was posted, and exit 0 would report an identity the caller would start renewal on |
 | `release` | reads on the gateway / reader pool, stops this host's renewers, posts the yield on the scoped writer (#9548) | same operations on the person's own credential | yes | exit **1** (it already exits 1 when the comments are unreadable) |
 | `renewer claim\|check\|release\|stop\|sanitize-exec` | local files and the process table only | same | no | n/a |
 
@@ -1325,13 +1366,15 @@ pre-push fence reads comments through the same route.
 | --- | --- | --- |
 | `worktree.sh` (Builder claim) | `lease ensure`, `lease co-occupancy` through `_WT_DAEMON_BIN` | unchanged: whichever `worktree.sh` resolved (#14397 owns its resolution) |
 | Builder pre-push / PR-open | `sweep-lease-fence.sh check` | `loom_select_lease_bin` |
-| `/loom:sweep` | `sweep-lease-publish.sh`, `sweep-lease-renew.sh start\|stop\|release`, `sweep-lease-fence.sh` | `loom_select_lease_bin`; unchanged on a host with a `loom-daemon` |
+| `/loom:sweep` | `sweep-lease-publish.sh` (an `exec` stub over `lease publish`, §15.1.1), `sweep-lease-renew.sh start\|stop\|release`, `sweep-lease-fence.sh` | `loom_select_lease_bin`; unchanged on a host with a `loom-daemon` |
 
 ### 15.4 Served commands and tests
 
-`install_compat::TOOLS_COMMANDS` gains `lease ensure`, `lease co-occupancy`,
-`lease release`, the script delegate `lease read`, and `lease renewer`; the unit test in `bin/loom_tools.rs` fails
-if the list and the clap tree disagree. `loom_tools_slice.rs` checks the
+`install_compat::TOOLS_COMMANDS` gains `lease ensure`, `lease publish`,
+`lease co-occupancy`, `lease release`, the script delegate `lease read`, and
+`lease renewer`; the unit test in `bin/loom_tools.rs` fails if the list and
+the clap tree disagree, and `lease_keeps_the_daemon_argv_and_classifies_by_effect`
+gates `publish` by effect. `loom_tools_slice.rs` checks the
 issue-lease capability entries and exercises both lease families.
 
 `defaults/scripts/tests/test-loom-tools-lease.sh` (run by
@@ -1350,7 +1393,13 @@ that valid data alone cannot pass the route assertions. A read-only
 credential is refused by `forge may-write` (no lease posted or yielded). The existing
 `test-sweep-lease-{publish,renew,renew-lifecycle,renew-fd-hygiene,fence,
 fence-race,convergence}.sh` and `test-worktree-lease-co-occupancy.sh` suites
-run unchanged.
+run unchanged; since #17628 the publish legs of this suite and of
+`test-sweep-lease-gitea.sh` run through the native publisher (the stub forge
+answers the shared comment writer's `--input` POST and the loser's DELETE).
+`test-sweep-lease-publish.sh` keeps the shell fallback under test through a
+trust stub that models an older binary, plus its explicit no-binary cases
+(ordinary write accepted: 0, identity, 1 POST; strict: 2, empty, 0 POSTs;
+write rejected: 2, empty, 0 POSTs).
 
 ## 16. Phase 3b: the remaining merge-queue actions (#14520)
 
