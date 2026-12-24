@@ -107,6 +107,9 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     "volume",
     "profile",
     "credential",
+    // #17632: `loom.codex_session.image`'s `follows` (`pin|none`): whether
+    // the seat is recorded as following the configured session image.
+    "follows",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,

@@ -2299,6 +2299,7 @@ mod tests {
                 session_image: None,
                 extra_mounts: Vec::new(),
                 mirror_binds: Vec::new(),
+                image_choice: None,
             })
             .unwrap(),
         )

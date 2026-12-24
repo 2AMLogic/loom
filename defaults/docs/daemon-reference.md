@@ -11463,7 +11463,7 @@ through `.loom-local/local.json`):
 
 | Config key | Tier | Value |
 |---|---|---|
-| — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. |
+| — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. A private-clone seat created from it without `--image` **follows the pin**: an idle seat is moved onto the pin whenever it changes (#17632). A seat whose record predates that is marked once with `accounts session follow-pin`. |
 | — | `accounts.session.extraMounts` | A list of `{ "host": …, "container": … }` bind mounts, **always read-only**. An entry carrying any other key (`rw`/`mode`/…) is refused at parse. A container target must lie outside the mounted workspace (the `--mount-workspace` path, not only the registered repositories beneath it); one inside it is refused at `create`. |
 | — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session — unless the host still holds a store that repository was proved for once: a seat created at that moment binds that store read-only as it stands (#17218), so a clone that already borrows keeps preparing instead of being refused. Objects are immutable and a refresh only adds, so the retained store serves every object such a clone already shed into it; newer ones come from the seat's own fetch until a refresh succeeds. When a seat has no bind and the clone's sole alternate names its own canonical mirror path, worker preparation can make the clone self-owned under the account lease (#17459). It stages objects advertised by origin over the verified direct or Git relay route, including pull request refs. It checks local refs, saved stashes, each worktree's HEAD and index, and Git state such as pending merge parents. Restore any offline registered worktrees and finish any rebase, bisect, or multi-step cherry-pick or revert before retrying. The proof uses origin's current branch tips in place of obsolete tracking tips. After validation, preparation stages and applies the tracking ref transaction under Git-compatible locks, installs the proven objects before updating the live refs, and removes the alternate last. A retry can discard an interrupted recovery's scratch transaction and reclaim only its own locks. Other reflog entries stay in place, and a plain `git fsck --full` can report objects reachable only through those entries. **When a required object is unavailable**, preparation refuses and keeps the clone borrowing. Restore the bind if the host mirror still holds the missing objects. When that store is unavailable, use `loom-daemon accounts session attach <account>` to inspect the affected local branches, tags, worktrees, and stashes before dropping references or replacing the clone. A wrong-repository alternate, multiple entries, or another object path still triggers the existing refusal. |
 
@@ -11488,12 +11488,14 @@ The refusal names the offending asset or field.
 **A daemon roll has a defined behaviour: refuse.** The enforced constants
 are the running daemon's, so a roll that bumps the control boundary fails a
 not-yet-rebuilt override image closed at the next create; and the
-version-skew reconciler never recreates an override seat at all — not from
-its own digest pin (it would reproduce the same skew) and never from the
-stock tag. The seat stays on its running container with a WARN that says
-to rebuild the derived image on the new base, update the digest pin, then
-stop and start the seat. It never silently runs a stale bundle and never
-silently falls back to the stock image.
+version-skew reconciler never recreates a host-mounted override seat at all
+— not from its own digest pin (it would reproduce the same skew) and never
+from the stock tag. The seat stays on its running container with a WARN that
+says to rebuild the derived image on the new base, update the digest pin,
+then stop and start the seat. It never silently runs a stale bundle and never
+silently falls back to the stock image. (A private-clone seat recorded as
+following the pin moves onto the rebuilt pin instead — see *A seat follows
+the configured pin* below.)
 
 **Denials for the extra mounts** extend the one session mount denylist
 (`session_mount_gate`), enforced at every create:
@@ -11521,8 +11523,12 @@ order explicit `--image` > `accounts.session.image` > the daemon's release
 image (`ghcr.io/2amlogic/loom-worker-session:<daemon version>`, #14112 —
 never the mutable `:latest`), and records the
 configured image and the mounts in the seat's `workspace.json`
-(`session_image`, `extra_mounts`; absent state reads as unset). The **host
-tier** decides for a seat that serves several repositories: the keys are read
+(`session_image`, `extra_mounts`; absent state reads as unset), and — since
+#17632 — how the image was chosen (`image_choice`): `pin` for one inherited
+from `accounts.session.image`, `explicit` for one named with `--image`, even
+when that equalled the pin, and nothing for a stock seat or for state written
+before the record existed. The **host tier** decides for a seat that serves
+several repositories: the keys are read
 from the daemon's primary workspace root, never per repository, because a
 seat is one container. A configured image gets the same digest pin and sealed
 bundle verification as host mode, before the throwaway profile container or
@@ -11537,8 +11543,8 @@ never the config as edited since and never the stock image, re-running the
 bundle verification: a daemon roll that leaves the derived image not yet
 rebuilt refuses with a WARN. A configuration edit applies to a seat after
 `accounts session stop` and a new `start`. `accounts session status` reports
-the image and the extra mounts of a private-clone seat, and `expected_image`
-beside `image` when the two differ.
+the image, the extra mounts and whether it follows the pin
+(`follows_pin`) of a private-clone seat, and `expected_image` beside `image`.
 
 **A private seat's image follows the daemon's release (#14112).** The
 reconcile pass compares each running private-clone seat's image with the
@@ -11561,8 +11567,49 @@ A replacement that reached the stop is attempted once per image pair.
 
 An explicit `--image` selects the starting image. Tags and digests in the
 current or legacy stock repository follow the daemon's release even when
-selected explicitly. The reconciler keeps newer releases, images from other
-repositories, and any recorded `accounts.session.image` digest pin.
+selected explicitly. The reconciler keeps newer releases and images from
+other repositories.
+
+**A seat follows the configured pin once its record says so (#17632).** A new
+seat's record says how its image was chosen: a seat created without
+`--image` while `accounts.session.image` is set **follows the pin**; one
+created with `--image` is **explicitly chosen**, even when the flag named the
+pin's own digest. A following seat is expected on the configured pin whatever
+it runs, and the pass moves it there — from the previous digest of the same
+repository, or from a stock image — by the same roll as above, with one more
+check: the pin is pulled **and its sealed control bundle is proven against
+this daemon before the old container is stopped**. A failed pull backs off; a
+pin that is refused leaves the seat running on its image and is not retried
+until the pin changes (rebuild it `FROM` this release's session image); a
+failed replacement restores the previous container, and the record keeps
+naming the previous image. After a roll the record names the pin, so `status`
+reports running and expected as the pin and a later loss of the container is
+recovered on it. A busy seat defers, never interrupted. Rolls onto the pin
+are bounded per host: at most **two** seats move per pass
+(`PIN_ROLLS_PER_PASS`), and the seats past the limit keep serving until a
+later pass takes their turn.
+
+A seat whose record was written before this provenance existed — every seat
+created before #17632 — cannot say whether its recorded pin was inherited or
+named with `--image`, so it is never moved onto the pin: it keeps the rules
+above (a recorded pin is kept, a stock seat follows the release). To make
+those seats follow the pin, run once:
+
+```
+loom-daemon accounts session follow-pin [--json]
+```
+
+It marks every private seat on the host whose record has no provenance, and
+reports each seat: `marked`, `already_followed`, `explicit` (started with
+`--image`; never converted), `busy` (a job or command holds the account
+lease; nothing written, rerun once idle) or `unreadable` (its record could
+not be read; nothing written). The command fails when any seat was left
+unmarked, so a script notices to rerun. Each record is rewritten under the
+seat's account lease — the lease every other writer of `workspace.json`
+holds — so a concurrent write loses neither the mark nor its own change. It
+stops, starts and asks nothing of any container; the reconcile pass does the
+roll once the seat is idle. `accounts session status` reports `follows_pin`
+with `image` and `expected_image`.
 
 The pass makes no extra Docker call for an unset config, and a malformed
 `accounts.session` block refuses an operator `start` outright (the
@@ -11595,6 +11642,7 @@ across the registered roots:
 | held (operator stop) | none, and no `docker` call |
 | running | none |
 | running, private-clone, on a stock image other than the daemon's release image | recreated from the release image against its own volume and profile once idle (#14112); deferred while a job uses the seat. The pass keeps recorded overrides, images outside the stock repositories and newer releases |
+| running, private-clone, recorded as following `accounts.session.image` and not on it | recreated from the configured pin against its own volume and profile once idle, after the pin's sealed bundle is proven against this daemon, at most two seats per pass host-wide (#17632); deferred while a job uses the seat. A seat recorded as started with `--image`, or one written before #17632 and not marked with `accounts session follow-pin`, is kept |
 | restarting, first pass | none (Docker's `unless-stopped` policy is retrying) |
 | restarting, 2+ consecutive passes | one WARN `crash loop`; never reused or stopped |
 | stopped, host-mounted | `docker start`, via the `accounts session start` path |

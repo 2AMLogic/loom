@@ -2693,8 +2693,8 @@ of starts that no longer touch the registry.
 | `loom.codex_session.reset_credits` | `{reset}` | `account`, `container` | unused limit resets (`rateLimitResetCredits.availableCount`) from the live reading; absent for an older Codex CLI or when no live reading was possible. Credit details are never read into a label |
 | `loom.codex_session.reset_credit_expires_at` | `s` | `account`, `container` | Unix time at which the seat's earliest `available` limit reset expires, from the same live reading as `reset_credits` (#16308); absent when no credit is `available`, none reports a usable `expiresAt`, or no live reading was possible. Only the `status` and `expiresAt` of a credit are read; `id`, `title` and `description` never leave the reply |
 | `loom.codex_session.reset_credit_consumes` | `{attempt}` | `account`, `outcome` | a delta counter: one point per `loom-daemon accounts reset-credit consume` invocation (#16348), so a spent credit is attributable from telemetry. `outcome` is the backend's answer (`reset`, `nothing_to_reset`, `no_credit`, `already_redeemed`), `unknown` (the consume went out and no answer established the result), `unsupported` (an older CLI), `refused` (the pre-read showed no credit or a weekly window below its limit), or the probe's own detail for an attempt that sent nothing (`session_unavailable`, `not_logged_in`, ...). No credit id, key, token or email is ever a label |
-| `loom.codex_session.image` | `1` | `account`, `container`, `state` ∈ `current`, `mismatch`, `unknown`, `kind` ∈ `release`, `latest`, `digest`, `override`, `explicit`, `version`, `expected` | per session-managed Codex seat with a container, one point (#17720): the session image it runs. `version` is the running image's version — its tag, else its digest (`sha256:…`), `latest` for an untagged name — never its repository. `kind`: `release` (a stock-repository image at a version tag), `latest` (the stock repository's `:latest`), `digest` (a stock image pinned by digest), `override` (the image recorded for the seat: `accounts.session.image`, or a private seat's recorded override), `explicit` (anything else, including a stock tag that names no version). `expected` is the expected image's version by the reconciler's own rule — the recorded override, else the daemon's release image for a stock image, else the running image — or `unknown`. `state`: `current` when the running image is the expected one (two stock images compare by version, anything else by reference), `mismatch` when the seat is left on `latest`, an older tag or a digest pin, and `unknown` when the expected image cannot be determined (a private seat whose registration cannot be read, so an override cannot be ruled out). A digest-pinned or derived image is never reported as the daemon's release. Omitted for a seat without a container and for a pass where docker could not be queried, exactly like `loom.codex_session.state` |
-| `loom.codex_session.image_rolls` | `{roll}` | `account`, `container`, `outcome` ∈ `rolled`, `deferred`, `failed`, `kept`, `reason`, `version`, `expected`, `volume`, `profile`, `credential` ∈ `present`, `absent`, `unknown` | a delta counter: one point per session image roll attempt (#17720) — a private seat's move onto the release image (#14112), a host-mounted seat's recreate for an older in-container daemon (#11727), the replacement, its rollback and the recovery of an interrupted roll. `version` is the image the seat ran and `expected` the image the roll targeted (`unknown` when not read), as versions like `loom.codex_session.image`. `volume`, `profile` and `credential` say what the seat kept: its private volume and profile as the container it ends on mounts them, and whether its profile still holds `auth.json` (by existence only). A host-mounted seat has no private volume, so `volume` reads `unknown`; a check that could not run reads `unknown`, never `present`. A deferral, backoff or refusal that stands across reconcile passes is one record, not one per pass |
+| `loom.codex_session.image` | `1` | `account`, `container`, `state` ∈ `current`, `mismatch`, `unknown`, `kind` ∈ `release`, `latest`, `digest`, `override`, `explicit`, `version`, `expected`, `follows` ∈ `pin`, `none` | per session-managed Codex seat with a container, one point (#17720): the session image it runs. `version` is the running image's version — its tag, else its digest (`sha256:…`), `latest` for an untagged name — never its repository. `kind`: `release` (a stock-repository image at a version tag), `latest` (the stock repository's `:latest`), `digest` (a stock image pinned by digest), `override` (the image recorded for the seat: `accounts.session.image`, or a private seat's recorded override), `explicit` (anything else, including a stock tag that names no version). `expected` is the expected image's version by the reconciler's own rule — the configured `accounts.session.image` for a seat that follows it, else the recorded override, else the daemon's release image for a stock image, else the running image — or `unknown`. `follows` is `pin` when the seat's record says it follows the configured `accounts.session.image` (#17632: inherited from the pin at its last create, or marked with `loom-daemon accounts session follow-pin`), else `none`; two digests of one repository are two images, so such a seat on the previous digest reads `mismatch`. `state`: `current` when the running image is the expected one (two stock images compare by version, anything else by reference), `mismatch` when the seat is left on `latest`, an older tag or a digest pin, and `unknown` when the expected image cannot be determined (a private seat whose registration cannot be read, so an override cannot be ruled out). A digest-pinned or derived image is never reported as the daemon's release. Omitted for a seat without a container and for a pass where docker could not be queried, exactly like `loom.codex_session.state` |
+| `loom.codex_session.image_rolls` | `{roll}` | `account`, `container`, `outcome` ∈ `rolled`, `deferred`, `failed`, `kept`, `reason`, `version`, `expected`, `volume`, `profile`, `credential` ∈ `present`, `absent`, `unknown` | a delta counter: one point per session image roll attempt (#17720) — a private seat's move onto the release image (#14112) or onto the configured `accounts.session.image` (#17632), a host-mounted seat's recreate for an older in-container daemon (#11727), the replacement, its rollback and the recovery of an interrupted roll. `version` is the image the seat ran and `expected` the image the roll targeted (`unknown` when not read), as versions like `loom.codex_session.image`. `volume`, `profile` and `credential` say what the seat kept: its private volume and profile as the container it ends on mounts them, and whether its profile still holds `auth.json` (by existence only). A host-mounted seat has no private volume, so `volume` reads `unknown`; a check that could not run reads `unknown`, never `present`. A deferral, backoff or refusal that stands across reconcile passes is one record, not one per pass |
 
 Session image and image rolls (Issue #17720). `loom.codex_session.image` is
 exported with `loom.codex_session.state`, by the same 60 s watch pass, from the
@@ -2710,8 +2710,9 @@ the release.
 reconciler, so it is the roll's own account of itself rather than a proxy:
 `reason` is a closed set per `outcome`.
 
-- **rolled**: `image_roll` (a private seat recreated from the release image
-  against its existing volume and profile), `daemon_skew` (a host-mounted seat
+- **rolled**: `image_roll` (a private seat recreated from the release image, or
+  from the configured `accounts.session.image` for a seat recorded as following
+  it (#17632), against its existing volume and profile), `daemon_skew` (a host-mounted seat
   recreated from the image pinned to the host version),
   `interrupted_finished` (the verified replacement of an interrupted roll
   committed).
@@ -2719,7 +2720,9 @@ reconciler, so it is the roll's own account of itself rather than a proxy:
   seat), `changed` (it changed, or stopped being provably idle, between two
   looks), `lock_unknown` (the dispatch lock is unusable), `image_unavailable`
   (the expected image is neither local nor pullable; the pull is retried on a
-  doubling backoff).
+  doubling backoff), `host_limit` (the pass's per-host limit of rolls onto the
+  configured image was spent; the seat keeps serving until a later pass,
+  #17632).
 - **failed**: `replacement_restored` (the replacement failed and the original
   was restored and verified running — the two endings of a failed replacement
   are told apart), `rollback_failed` (the restore failed too: the seat is not
@@ -2727,9 +2730,12 @@ reconciler, so it is the roll's own account of itself rather than a proxy:
   interrupted roll was undone), `interrupted_restore_failed`, `recreate_failed`
   (a host-mounted seat was removed for the roll and its recreate failed; the
   next pass recreates it), `preflight_failed` (an error before the seat was
-  touched).
+  touched — including a configured pin whose sealed control bundle this daemon
+  refused, which is not retried until the pin changes, #17632).
 - **kept**: `override_image` and `explicit_image` (an image the roll never
-  replaces), `newer_release` (never downgraded), `recreate_refused` (a
+  replaces: one chosen with `--image`, a recorded pin of a seat not marked as
+  following it, or an image from outside the stock repositories),
+  `newer_release` (never downgraded), `recreate_refused` (a
   recreate against the seat's workspace would be refused),
   `downgrade_refused`.
 
@@ -2737,7 +2743,8 @@ An operator hold records nothing: it is not a roll outcome. No credential
 value, filesystem path, registry repository or provider login is ever a label;
 the seat is its pool `account` name and `container`, as every
 `loom.codex_session.*` gauge already names it. Both names add the label keys
-`version`, `expected`, `volume`, `profile` and `credential` to
+`version`, `expected`, `volume`, `profile` and `credential` — and
+`loom.codex_session.image` the key `follows` (#17632) — to
 `OPS_METRIC_LABEL_KEYS` and the gateway collector's datapoint `keep_keys`.
 
 The dwell names (#8856) are `loom.queue.oldest_wait`, `loom.queue.starved`,
