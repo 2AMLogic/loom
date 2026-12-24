@@ -19,6 +19,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17776**: fix(tests): skip repo-root launcher checks when test-strict-mode-entry-points.sh runs from an installed copy
+- **PR #17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant
+- **PR #17773**: lease fence: native pre-push fence behind sweep-lease-fence.sh (#17630)
+- **Issue #17775** (closed): test-strict-mode-entry-points.sh is CI-wired into consumer installs but requires repo-only scripts/dev-daemon.sh, so it aborts rc=2 there
+- **Issue #17616** (closed): Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
+- **Issue #17630** (closed): Port sweep-lease-fence.sh check to a loom-daemon lease verb behind a thin exec stub
 - **PR #17771**: fix(api-keys-pool): a Z.ai backoff admission releases only its own class's hold
 - **PR #17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
 - **PR #17766**: refactor(role_runner): remove demandWidth and per-repo lanes; re-source the build back-off and merge limit
