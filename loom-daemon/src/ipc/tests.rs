@@ -2636,8 +2636,7 @@ fn test_record_noop_release_routes_to_explicit_non_default_workspace() {
     // The CORRECT registry (repo B's own) sees the cooldown armed — this
     // is exactly `SweepRegistry::noop_cooldown_issues`, the read path
     // both the epic supervisor's per-repo dispatch guard
-    // (`SweepRegistry::dispatch`, step 2.75) and the tick-based work
-    // finder (`WorkDispatcher::noop_cooldown`) call against a repo's own
+    // (`SweepRegistry::dispatch`, step 2.75) calls against a repo's own
     // registry.
     let now = Utc::now();
     assert!(

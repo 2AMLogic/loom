@@ -1,9 +1,8 @@
 //! Concrete [`WorkSource`] / [`WorkDispatcher`] implementations that wire the
 //! finder to the live forge (`gh`) and the daemon's [`SweepRegistry`].
 //!
-//! The pure [`super::tick`] logic is exercised in tests via mocks; these
-//! adapters are the runtime glue and shell out to `gh` / spawn children, so
-//! they are not unit-tested directly (mirroring
+//! These adapters are the runtime glue and shell out to `gh` / spawn
+//! children, so they are not unit-tested directly (mirroring
 //! [`crate::epic_supervisor::forge`]).
 //!
 //! Extracted from the inline `pub mod forge { … }` block in `work_finder.rs`
@@ -11,19 +10,21 @@
 //! module's position in the module tree, and therefore every `super::` path
 //! inside it, is unchanged.
 
-use super::{
-    read_work_finder_config, resolve_extra_skip_labels_with_config, WorkDispatcher, WorkItem,
-    WorkSource,
-};
+use super::{WorkDispatcher, WorkItem, WorkSource};
 use crate::sweep_registry::SweepRegistry;
-use crate::types::{SweepKind, SweepState};
+use crate::types::SweepState;
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// A forge-backed [`WorkSource`] that lists open `loom:issue` items via
 /// `gh`. Mirrors [`crate::epic_supervisor::forge::GhEpicSource`].
+///
+/// Nothing constructs one in production since #17567: the step engine
+/// ([`crate::step_dispatch`]) lists its own rows. It is kept, with
+/// [`WorkSource`], because its [`WorkSource::list_ready_issues`] is the only
+/// place the Curator intake reconcile (#10041) is invoked; see #17750.
 pub struct GhWorkSource {
     gh_bin: PathBuf,
     repo: Option<String>,
@@ -94,53 +95,6 @@ impl WorkSource for GhWorkSource {
 
     fn listing_complete(&self) -> bool {
         self.complete
-    }
-
-    /// The open `loom:very-important` issues, any state (#11509): one more
-    /// ETag-cached listing, read only on a tick whose ready listing holds a
-    /// very-important issue (a 304 costs no rate limit). A failure is logged
-    /// and returns `None` (an incomplete walk returns the rows read, which
-    /// the cap unions with the ready listing); it never marks the ready queue incomplete, because
-    /// the ready rows themselves were read whole.
-    fn list_open_very_important(&mut self) -> Option<Vec<WorkItem>> {
-        // #12310: the work finder's listings are discovery.
-        let _discovery = crate::gh_invocation::purpose::discovery();
-        let (gh, cwd, repo) = (&self.gh_bin, self.cwd.as_deref(), self.repo.as_deref());
-        let label = crate::priority_pick::VERY_IMPORTANT_LABEL;
-        match crate::forge_listing::list_issues_cached_paged_as(
-            "work_finder",
-            gh,
-            cwd,
-            repo,
-            label,
-            "open",
-        ) {
-            Ok(listing) => {
-                if let Some(e) = &listing.incomplete {
-                    log::warn!(
-                        "work_finder: the {label} listing is incomplete ({e:#}); the flood cap \
-                         counts the {} rows read plus the ready listing",
-                        listing.rows.len()
-                    );
-                }
-                Some(
-                    listing
-                        .rows
-                        .into_iter()
-                        .filter(|r| !r.is_pull_request)
-                        .map(|r| WorkItem::with_created_at(r.number, r.labels, r.created_at))
-                        .collect(),
-                )
-            }
-            Err(e) => {
-                log::warn!(
-                    "work_finder: listing {label} issues failed ({e}); the flood cap counts the \
-                     ready listing only this tick"
-                );
-                crate::rate_limit_breaker::global_observe_failure(&e.to_string(), "work_finder");
-                None
-            }
-        }
     }
 }
 
@@ -263,10 +217,11 @@ impl GhWorkSource {
 
 /// A concrete [`WorkDispatcher`] backed by the daemon [`SweepRegistry`].
 ///
-/// `dispatch()` calls the registry's own `dispatch()` — reusing its
-/// idempotency key, `mkdir`-atomic claim lock, and `loom:issue →
-/// loom:building` label flip — so the finder never reimplements the race
-/// guard. `in_flight()` reads the registry's `Running` entries.
+/// Since #17567 the step engine ([`crate::step_dispatch`]) dispatches every
+/// item itself; the registry's step spawn takes the claim lock and flips the
+/// claim label. What this adapter still answers is the red-main-fix lane's
+/// view of one workspace ([`super::main_red_fix::evaluate`]): `in_flight()`
+/// reads the registry's `Running` entries.
 pub struct RegistryDispatcher {
     registry: Arc<Mutex<SweepRegistry>>,
 }
@@ -278,19 +233,8 @@ impl RegistryDispatcher {
         Self { registry }
     }
 
-    /// The shared registry behind this dispatcher. Test-only seam so a
-    /// restart-survivorship test (#6262) can seed the registry the way the
-    /// daemon's own startup pass does — through the real registry, not by
-    /// injecting an in-flight set the way the `RecordingDispatcher` fake
-    /// allows.
-    #[cfg(test)]
-    #[must_use]
-    pub fn registry_for_test(&self) -> Arc<Mutex<SweepRegistry>> {
-        self.registry.clone()
-    }
-
     /// Run `f` under the registry lock. A poisoned mutex is logged once, here,
-    /// and yields `T::default()` (empty set/map, `0`, `false`) so the finder
+    /// and yields `T::default()` (empty set/map, `0`, `false`) so the lane
     /// treats an unreadable registry as "nothing to report".
     fn with_registry<T: Default>(&self, f: impl FnOnce(&mut SweepRegistry) -> T) -> T {
         match self.registry.lock() {
@@ -306,9 +250,8 @@ impl RegistryDispatcher {
 impl WorkDispatcher for RegistryDispatcher {
     fn in_flight(&self) -> HashSet<u32> {
         self.with_registry(|reg| {
-            // Reap-on-read (Issue #3893): reconcile liveness before seeding
-            // occupancy so a sweep whose child has exited does not over-count
-            // against the concurrency budget and defer legitimate new dispatch.
+            // Reap-on-read (Issue #3893): reconcile liveness before reporting
+            // so a sweep whose child has exited is not still "in flight".
             reg.reap_liveness();
             let mut set = HashSet::new();
             for info in reg.list(Some(&SweepState::Running)) {
@@ -319,213 +262,6 @@ impl WorkDispatcher for RegistryDispatcher {
             }
             set
         })
-    }
-
-    fn quarantined(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.quarantined_issues())
-    }
-
-    /// Issues inside a live per-issue dispatch-backoff window (Issue #4485).
-    /// Pure in-memory read of the registry state the reaper maintains — no
-    /// forge round trip, mirroring `quarantined()`.
-    fn backed_off(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.dispatch_backoff_issues(chrono::Utc::now()))
-    }
-
-    /// [`WorkDispatcher::dispatch_backoff_expiry`] (Issue #9311): every
-    /// window [`Self::backed_off`] skips on: the later of this host's own end
-    /// and a peer-armed window's broadcast end (#11564).
-    fn dispatch_backoff_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        self.with_registry(|reg| {
-            let now = chrono::Utc::now();
-            reg.dispatch_backoff_issues(now)
-                .into_iter()
-                .filter_map(|issue| reg.dispatch_backoff_until(issue, now).map(|u| (issue, u)))
-                .collect()
-        })
-    }
-
-    /// The subset of `backed_off()` whose window was armed by the
-    /// open-PR guard rather than a real dispatch failure (Issue #7606).
-    /// Pure in-memory read, mirroring `backed_off()`.
-    fn pr_open_backed_off(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.open_pr_backoff_issues(chrono::Utc::now()))
-    }
-
-    /// Issues inside a live no-op re-dispatch cooldown window (Issue
-    /// #6670). Pure in-memory read of the registry state a
-    /// `RecordNoopRelease` call maintains — no forge round trip,
-    /// mirroring `backed_off()`.
-    fn noop_cooldown(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.noop_cooldown_issues(chrono::Utc::now()))
-    }
-
-    /// [`WorkDispatcher::noop_cooldown_expiry`] (Issue #9311): like
-    /// [`Self::dispatch_backoff_expiry`], the later of the local and the
-    /// peer-armed window's end (#11564).
-    fn noop_cooldown_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        self.with_registry(|reg| {
-            let now = chrono::Utc::now();
-            reg.noop_cooldown_issues(now)
-                .into_iter()
-                .filter_map(|issue| reg.noop_cooldown_until(issue, now).map(|u| (issue, u)))
-                .collect()
-        })
-    }
-
-    /// Issues inside a live hard-exclusion decline cooldown window (Issue
-    /// #7528). Pure in-memory read of the registry state the reaper's
-    /// checkpoint-less clean-exit path maintains — no forge round trip,
-    /// mirroring `noop_cooldown()`.
-    fn declined(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.decline_cooldown_issues(chrono::Utc::now()))
-    }
-
-    /// [`WorkDispatcher::declined_expiry`] (Issue #9311), mirroring
-    /// [`Self::dispatch_backoff_expiry`]'s shape — `decline_cooldown_issues`
-    /// is not fleet-unioned (see its own doc comment), so this is a complete
-    /// per-issue expiry map, not a this-host-only subset.
-    fn declined_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        self.with_registry(|reg| {
-            let now = chrono::Utc::now();
-            reg.decline_cooldown_issues(now)
-                .into_iter()
-                .filter_map(|issue| reg.decline_cooldown_until(issue, now).map(|u| (issue, u)))
-                .collect()
-        })
-    }
-
-    /// Issues inside a live PR-less retry window (Issue #7972). Pure
-    /// in-memory read of the registry state `reap_once`'s terminal-outcome
-    /// classification maintains — no forge round trip, mirroring
-    /// `noop_cooldown()`.
-    fn prless_retry(&self) -> HashSet<u32> {
-        self.with_registry(|reg| reg.prless_retry_issues(chrono::Utc::now()))
-    }
-
-    /// [`WorkDispatcher::prless_retry_expiry`] (Issue #9311), mirroring
-    /// [`Self::declined_expiry`]'s shape — `prless_retry_issues` is not
-    /// fleet-unioned either, so this is a complete per-issue expiry map.
-    fn prless_retry_expiry(&self) -> HashMap<u32, chrono::DateTime<chrono::Utc>> {
-        self.with_registry(|reg| {
-            let now = chrono::Utc::now();
-            reg.prless_retry_issues(now)
-                .into_iter()
-                .filter_map(|issue| reg.prless_retry_until(issue, now).map(|u| (issue, u)))
-                .collect()
-        })
-    }
-
-    /// Whether this workspace is missing `.claude/commands/loom/sweep.md`
-    /// (Issue #4027 guard 2.4, quarantined at the work-finder level by
-    /// #6440). A cheap `stat` via `SweepRegistryConfig::has_sweep_command`
-    /// — no forge round trip, no lock contention beyond the same mutex
-    /// every other dispatcher method already takes.
-    ///
-    /// Mirrors `dispatch_inner`'s own `!self.config.skip_label_flip &&
-    /// !self.config.has_sweep_command()` gate exactly: `skip_label_flip`
-    /// marks a hermetic unit-test fixture that never installs
-    /// `.claude/commands/loom/` on disk, so without this term every such
-    /// fixture would read as workspace-commands-missing and this
-    /// pre-filter would silently zero out their candidate batches —
-    /// unlike the guard in `dispatch()` itself, which they never actually
-    /// reach (label flips, and thus this guard, are the thing they're
-    /// opting out of).
-    fn workspace_commands_missing(&self) -> bool {
-        self.with_registry(|reg| !reg.config().skip_label_flip && !reg.config().has_sweep_command())
-    }
-
-    /// Discounted occupancy count (Issue #4003): a sweep dispatched longer
-    /// than the registry's configured startup-proof grace window with zero
-    /// observed startup signal does not count toward the budget — see
-    /// `SweepRegistry::occupied_issues`. Reap-on-read first, mirroring
-    /// `in_flight()`, so a child whose process already exited never
-    /// over-counts either.
-    fn occupancy(&self) -> usize {
-        self.with_registry(|reg| {
-            reg.reap_liveness();
-            reg.occupied_issues().len()
-        })
-    }
-
-    fn collisions(&self) -> u64 {
-        self.with_registry(|reg| reg.collision_count())
-    }
-
-    /// Additional skip-label list for this workspace (Issue #6685),
-    /// resolved fresh each call from `<workspace_root>/.loom/config.json`
-    /// via [`read_work_finder_config`] / [`resolve_extra_skip_labels_with_config`]
-    /// — a cheap JSON read (mirrors `workspace_commands_missing()`'s own
-    /// per-call `stat`), so an operator's `autonomous.workFinder.extraSkipLabels`
-    /// edit takes effect on the very next tick with no registry-side
-    /// config plumbing or daemon restart required.
-    fn extra_skip_labels(&self) -> Vec<String> {
-        self.with_registry(|reg| {
-            resolve_extra_skip_labels_with_config(&read_work_finder_config(
-                &reg.config().workspace_root,
-            ))
-        })
-    }
-
-    /// Capabilities this **host** declares it holds (#6893), read fresh each
-    /// call from `LOOM_WORKER_CAPABILITIES`.
-    ///
-    /// Deliberately NOT resolved from `.loom/config.json` the way
-    /// [`extra_skip_labels`](Self::extra_skip_labels) above is: a skip-label
-    /// list is a repo policy, but "this machine has root / an admin token /
-    /// a production cloud profile" is a property of the host and its
-    /// credentials, and a file committed to git must not be able to assert
-    /// it. See [`crate::capability`].
-    fn declared_capabilities(&self) -> std::collections::BTreeSet<String> {
-        crate::capability::held_capabilities()
-    }
-
-    fn dispatch(&mut self, issue: u32) -> Result<bool> {
-        log::info!("work_finder: attempting issue #{issue}");
-        // Resolve the model only after runtime admission. A Claude default must not become a native pin.
-        // Idempotency key + the registry's claim lock make a re-dispatch of
-        // an already-running issue a no-op (`was_new = false`) or a loud
-        // lock-collision error.
-        let key = format!("workfinder-{issue}");
-        // Issue #6688: extends the #6592 begin/poll/finish split (proven
-        // for the IPC `DispatchSweep` handler) to this call site, so the
-        // account-selection poll no longer holds the registry mutex a
-        // concurrent `DaemonStatus`/`health` IPC call's per-root
-        // `registry.lock()` (`ipc.rs::build_daemon_status`) needs.
-        let outcome = crate::sweep_registry::dispatch_model_releasing_poll_lock(
-            &self.registry,
-            &SweepKind::Issue(issue),
-            Some(key),
-            crate::sweep_registry::DispatchModel::Autonomous,
-            None,
-            None,
-            crate::sweep_registry::DispatchOrigin::WorkFinder,
-        )?;
-        Ok(outcome.was_new)
-    }
-
-    /// One read of this workspace's ETag-cached open-PR listing, classified
-    /// for every candidate (#8865); see [`super::open_pr_prefilter::blocked_in`].
-    fn open_pr_blocked(&self, candidates: &[u32]) -> std::collections::HashMap<u32, u32> {
-        super::open_pr_prefilter::blocked_in(&self.registry, candidates)
-    }
-
-    /// The same read with its outcome (#12025); see
-    /// [`super::open_pr_prefilter::answer_in`].
-    fn open_pr_answer(&self, candidates: &[u32]) -> super::open_pr_prefilter::OpenPrAnswer {
-        super::open_pr_prefilter::answer_in(&self.registry, candidates)
-    }
-
-    /// Open candidates whose closing PR merged (#11853); see
-    /// [`super::landed_prefilter::landed_in`].
-    fn landed_closing_prs(&self, candidates: &[u32], open_pr: &[u32]) -> HashMap<u32, u32> {
-        super::landed_prefilter::landed_in(&self.registry, candidates, open_pr)
-    }
-
-    /// Landed cooldowns to lift early (#11901); see
-    /// [`super::landed_prefilter::lift_in`].
-    fn lift_landed_cooldowns(&self, held: &[u32]) -> HashSet<u32> {
-        super::landed_prefilter::lift_in(&self.registry, held)
     }
 
     /// The red-main-fix lane's CI fallback (#9244) for this workspace's repo.
@@ -564,7 +300,11 @@ impl WorkDispatcher for RegistryDispatcher {
         let Some((root, target)) = target else {
             return;
         };
-        let open_prs = |issues: &[u32]| self.open_pr_blocked(issues).into_keys().collect();
+        let open_prs = |issues: &[u32]| {
+            super::open_pr_prefilter::blocked_in(&self.registry, issues)
+                .into_keys()
+                .collect()
+        };
         super::main_red_autofile::tick(&root, lane, Some(target), &open_prs);
     }
 }
