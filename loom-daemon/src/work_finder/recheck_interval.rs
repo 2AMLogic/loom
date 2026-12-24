@@ -31,8 +31,8 @@ impl WorkItem {
     /// issue told the work-finder up front it does not need re-checking yet
     /// (Issue #6685).
     ///
-    /// Deliberately independent of and orthogonal to
-    /// [`WorkDispatcher::noop_cooldown`] (Issue #6670): that mechanism is
+    /// Deliberately independent of and orthogonal to the registry's no-op
+    /// re-dispatch cooldown (Issue #6670): that mechanism is
     /// dispatcher-armed, only after an explicit self-report from a completed
     /// sweep pass ("no actionable delta THIS time"); this one is
     /// issue-declared, in effect from the moment the marker is added,

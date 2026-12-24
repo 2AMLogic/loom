@@ -1004,8 +1004,8 @@ fn resolve_inflight_ttl() -> Duration {
 /// Run one **multi-workspace** supervisor tick across N supervisors — one per
 /// registered workspace (#3928) — isolating per-workspace errors.
 ///
-/// Mirrors [`crate::work_finder::tick_multi`]: a failure to *list* epics for one
-/// workspace (bad auth, deleted remote, forge outage) is logged and counted in
+/// Mirrors the work finder's per-workspace listing rule: a failure to *list*
+/// epics for one workspace (bad auth, deleted remote, forge outage) is logged and counted in
 /// the aggregate [`TickReport::errors`], then the loop **continues** to the next
 /// workspace — one repo's failure never blocks the others. Each supervisor's own
 /// per-epic dispatch-error isolation (already in [`EpicSupervisor::tick`]) is

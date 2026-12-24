@@ -1,4 +1,4 @@
-//! #12230: a slow startup claim pass running alongside work-finder ticks
+//! #12230: a slow startup claim pass running alongside work-finder dispatch
 //! yields exactly one dispatch per item.
 //!
 //! Since #12222 the work finder may tick while the startup pass still runs.
@@ -6,17 +6,22 @@
 //! claim the work finder just made (no journal entry yet) as an orphan, flip
 //! it back to `loom:issue`, and the next tick would dispatch it again. This
 //! drives the real startup pass (`forge::reconcile_workspace`, through a fake
-//! `gh`) and the real [`crate::work_finder::tick`] over one shared fake forge,
-//! with the pass's listing held until the work finder's first tick has
-//! claimed: the slow pass, interleaved.
+//! `gh`) against a claimant over one shared fake forge, with the pass's
+//! listing held until the claimant's first pass has claimed: the slow pass,
+//! interleaved.
 //!
-//! The dispatcher reports nothing in flight, as a peer host would (it cannot
+//! The claimant is [`Claimant::claim_ready`]: what a work-finder tick does to
+//! the forge when it dispatches an item — flip `loom:issue` to `loom:building`
+//! and count it. It models only that label flip, the one thing the race reads;
+//! the dispatch itself is the step engine's (#11909).
+//!
+//! The claimant reports nothing in flight, as a peer host would (it cannot
 //! see this host's registry): a claim flipped back to `loom:issue` is
 //! dispatchable again by any host, which is the double dispatch at stake.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +32,7 @@ use tempfile::tempdir;
 use super::forge;
 use crate::daemon_startup_reconciliation::set_claim_cutoff;
 use crate::sweep_journal;
-use crate::work_finder::{tick, WorkDispatcher, WorkItem, WorkSource};
+use crate::work_finder::{WorkItem, WorkSource};
 
 /// GitHub's `updatedAt`: whole seconds.
 fn github_time(at: DateTime<Utc>) -> String {
@@ -78,20 +83,25 @@ impl WorkSource for ForgeSource<'_> {
 /// Claims (flips to `loom:building`, bumping `updatedAt`) and counts. Writes
 /// no journal entry: the window before the post-spawn journal write, held
 /// open for the whole test.
-struct ForgeDispatcher<'a> {
+struct Claimant<'a> {
     forge: &'a Forge,
     dispatches: BTreeMap<u32, usize>,
 }
 
-impl WorkDispatcher for ForgeDispatcher<'_> {
-    fn in_flight(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-
-    fn dispatch(&mut self, issue: u32) -> anyhow::Result<bool> {
-        self.forge.set(issue, "building", Utc::now());
-        *self.dispatches.entry(issue).or_default() += 1;
-        Ok(true)
+impl Claimant<'_> {
+    /// One work-finder pass over the forge's `loom:issue` rows: claim each,
+    /// as a dispatch does.
+    fn claim_ready(&mut self) {
+        let ready = ForgeSource(self.forge)
+            .list_ready_issues()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.number)
+            .collect::<Vec<_>>();
+        for issue in ready {
+            self.forge.set(issue, "building", Utc::now());
+            *self.dispatches.entry(issue).or_default() += 1;
+        }
     }
 }
 
@@ -161,19 +171,19 @@ fn run(cutoff: Option<DateTime<Utc>>) -> (BTreeMap<u32, usize>, (usize, usize)) 
         let (gh, root) = (gh.clone(), root.clone());
         std::thread::spawn(move || forge::reconcile_workspace(&gh, &root, true))
     };
-    let mut dispatcher = ForgeDispatcher {
+    let mut claimant = Claimant {
         forge: &forge,
         dispatches: BTreeMap::new(),
     };
-    tick(&mut ForgeSource(&forge), &mut dispatcher, 10, false).unwrap();
+    claimant.claim_ready();
     std::fs::write(&gate, "").unwrap();
     let pass_result = pass.join().unwrap();
     for _ in 0..2 {
-        tick(&mut ForgeSource(&forge), &mut dispatcher, 10, false).unwrap();
+        claimant.claim_ready();
     }
     set_claim_cutoff(None);
     std::env::remove_var(sweep_journal::JOURNAL_PATH_ENV);
-    (dispatcher.dispatches, pass_result)
+    (claimant.dispatches, pass_result)
 }
 
 #[test]
