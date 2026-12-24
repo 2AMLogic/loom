@@ -215,9 +215,11 @@ leaves it off silently skips both. Until #17816 the nightly paid for that with
 two nextest steps, feature off then `--all-features`, which built every
 `loom-daemon` test binary twice into one `target/`. After the runner was shut
 down during that second build twice in one day, the nightly builds once, with
-the feature on (the feature-off test set is a subset); it re-runs the gated
-tests by name so the log shows them, and prints free disk and available memory
-before, during and after the build. The former PR-gate step for
+the feature on (the feature-off test set is a subset). It prints free disk and
+available memory before, during and after the build, runs the gated tests by
+name with PASS lines so the log shows them, and keeps the full unpartitioned
+run last among the steps that call cargo, because the first cargo invocation
+after it recompiles `loom-daemon`. The former PR-gate step for
 `#[cfg(not(feature = "otlp"))]` tests is gone with the tests themselves.
 
 **A red daily run nobody reads is worse than none**, because it trains people
