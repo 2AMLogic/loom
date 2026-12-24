@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T19:21:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T21:04:05Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -94,20 +94,21 @@ Issues currently being built (`loom:building`).
 - **#17672**: Protected-file PRs merge with one approval: the kept-set check only runs after a PR is judged risky
 - **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
-- **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
 - **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
-- **#17801**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
 - **#17809**: Destructive-command guard misses a forced push written as a + refspec
 - **#17812**: ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval
+- **#17817**: ci-daily: a branch dispatch opens and closes the main-branch tracking issues
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17810**: fix(private-workspace): give the Docker fixture its Git trust through config, not the environment
+- **#17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812)
+- **#17822**: fix(run-job): lease the timeout watchdog to the executor so a drain cannot strand it
 
 ## Approved (Awaiting Merge)
 
@@ -243,15 +244,14 @@ Issues carrying `loom:curated`.
 - **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/ *(curated)*
 - **#17687**: Ratification lane: 65% of sessions end verdict_invalid and post nothing (from #16859) *(curated)* *(held)*
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict *(curated)*
-- **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it *(curated)*
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere *(curated)*
 - **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout *(curated)*
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0 *(curated)*
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains *(curated)*
 - **#17786**: Role-prompt benchmark: after the Codex weekly reset, resume the full batch once to measure its 97 void trials *(curated)* *(held)*
-- **#17801**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered) *(curated)*
 - **#17809**: Destructive-command guard misses a forced push written as a + refspec *(curated)*
 - **#17812**: ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval *(curated)*
+- **#17817**: ci-daily: a branch dispatch opens and closes the main-branch tracking issues *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -275,11 +275,11 @@ _None._
 | Very important | 3 |
 | Important | 25 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 17 |
+| In Progress (`loom:building`) | 16 |
 | Held, no other bucket | 26 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 15 |
-| Curated | 119 |
+| Curated | 118 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

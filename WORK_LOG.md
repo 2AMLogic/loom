@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17821**: fix(step-dispatch): keep a held PR's rung through a base move (#17692)
+- **Issue #17814** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 1)
+- **Issue #17816** (closed): [ci-daily] Full Suite (clean, unpartitioned)
+- **Issue #17692** (closed): A merge to the base branch restarts Champion on held PRs whose hold does not depend on it
 - **Issue #17815** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 - **Issue #17801** (closed): [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
 - **PR #17806**: test(session-exec): detect a full stdout pipe by its free slots
