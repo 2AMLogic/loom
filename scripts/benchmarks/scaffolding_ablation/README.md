@@ -83,6 +83,12 @@ workspace handles, but nothing else from its environment.
 The full set takes longer than one agent step (~3.2 h at 6 parallel from the December wall
 times). Run the small set first and continue only if its trials complete.
 
+It also needs Codex quota: 240 of its 582 trials run on Codex over the pooled profiles in
+`~/.loom/codex-profiles`, and one full run can meet a weekly limit part-way (the December
+rerun did, with 146 trials left). `loom-daemon accounts check` shows each profile's headroom
+and reset time before a run. A spent profile refuses before its first turn, so the trial is a
+void that costs nothing, and a `--resume` after the reset runs it again.
+
 A batch that cannot finish in one run spans several:
 
 ```sh
