@@ -92,7 +92,9 @@ impl LeaseCli {
     /// reads the issue's lease comments, `release` reads them and posts the
     /// yield, and `publish` (#17628) reads them and posts the lease — unless
     /// its argv is a usage error, which reaches nothing and must keep the
-    /// script's exit 1. Every `renewer` action touches only the renewer
+    /// script's exit 1. `fence` (#17630) reads them and, on the same
+    /// condition, needs the route for that read alone: its branch leg is
+    /// `git`. Every `renewer` action touches only the renewer
     /// ownership files and process table or local diagnostics. `check`
     /// receives the issue state from its caller.
     #[must_use]
@@ -105,6 +107,13 @@ impl LeaseCli {
                         .usage_error(&|key| std::env::var(key).ok())
                         .is_none()
                 }),
+            LeaseCommand::Fence(args) => {
+                super::lease_fence::Request::parse(&args.args).is_ok_and(|request| {
+                    request
+                        .usage_error(&|key| std::env::var(key).ok())
+                        .is_none()
+                })
+            }
             LeaseCommand::CoOccupancy(_) | LeaseCommand::Release(_) | LeaseCommand::Read(_) => true,
             // The renewal verbs (#17629) reach the forge; a usage error of
             // `start`/`renew-once` reaches nothing and keeps the script's exit 1.
@@ -135,11 +144,14 @@ impl LeaseCli {
     /// the one signal `worktree.sh` treats as "two live sweeps share this
     /// worktree" and refuses on. A mode error must not alias either. `release`
     /// already exits 1 when it cannot read the lease comments, so it reports
-    /// the mode error the usual way.
+    /// the mode error the usual way. `fence`'s lease leg fails open on an
+    /// unreadable listing too, but its exit is never the generic message's:
+    /// `handle_issue_mode_error` runs the fence itself so its branch leg still
+    /// decides.
     fn fails_open_on_mode_error(&self) -> bool {
         match &self.command {
             LeaseCommand::Ensure(args) => !args.require_ownership,
-            LeaseCommand::CoOccupancy(_) => true,
+            LeaseCommand::CoOccupancy(_) | LeaseCommand::Fence(_) => true,
             // `publish` reports a lease it holds with exit 0, and its stdout
             // is that lease's identity: with the route unresolved nothing was
             // posted, so it answers "publication failed" (exit 2), never a
@@ -166,6 +178,16 @@ impl LeaseCli {
                 "lease publish: {error:#} -- nothing published, no identity reported (exit 2)"
             );
             std::process::exit(super::lease_publish::EX_FAILED);
+        }
+        // #17630: the lease leg fails open, as on any unreadable listing; the
+        // branch leg needs no forge route and still decides. Neither a bare
+        // "failing open" exit 0 (the branch was never asked) nor the generic
+        // error exit may stand in for the fence's own code.
+        if let LeaseCommand::Fence(args) = &self.command {
+            let args = super::lease_fence::LeaseFenceArgs {
+                args: args.args.clone(),
+            };
+            args.run_lease_unavailable(format!("{error:#}"));
         }
         // A renewal that cannot resolve `mode` renews nothing. `start` must
         // not report a loop that would die on its first cycle (#7876), and the
@@ -208,6 +230,7 @@ impl LeaseCli {
             LeaseCommand::Release(_) => "release",
             LeaseCommand::Read(_) => "read",
             LeaseCommand::Publish(_) => "publish",
+            LeaseCommand::Fence(_) => "fence",
             LeaseCommand::Renewer(_) => "renewer",
             LeaseCommand::Pr(_) => "pr",
         }
@@ -223,6 +246,7 @@ pub fn handle_lease_command(cli: LeaseCli) -> Result<()> {
         LeaseCommand::Pr(action) => action.run_tools(),
         command @ (LeaseCommand::Ensure(_)
         | LeaseCommand::Publish(_)
+        | LeaseCommand::Fence(_)
         | LeaseCommand::CoOccupancy(_)
         | LeaseCommand::Release(_)
         | LeaseCommand::Read(_)
@@ -326,6 +350,12 @@ mod tests {
                 ),
                 // A forced ensure always reaches the publish script.
                 (&["ensure", "7", "--watch-pid", "1", "--force"], true, true),
+                // #17630: the fence reads the lease comments on the route; a
+                // usage error reaches nothing.
+                (&["fence", "7"], true, true),
+                (&["fence", "7", "--branch", "b"], true, true),
+                (&["fence", "bogus"], false, true),
+                (&["fence", "7", "--ttl-minutes", "abc"], false, true),
                 (
                     &[
                         "ensure",

@@ -26,7 +26,7 @@
 //! Once a verb has started its exit status is final: the script `exec`s it,
 //! so no caller falls back to a second PATCH. The shell path stays wherever
 //! no compatible binary is available; when it may be deleted is recorded in
-//! the script and in `docs/design/loom-tools-cli-boundary.md` §15.1.2.
+//! the script and in `docs/design/loom-tools-cli-boundary.md` §15.1.3.
 
 pub(crate) mod forge;
 mod heartbeat;
@@ -433,6 +433,16 @@ impl Comment {
     }
 }
 
+/// One comment listing, as the forge answered it.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    /// The trusted comments that carry a body.
+    pub(crate) comments: Vec<Comment>,
+    /// The rows the forge listed, before any was filtered out: what says a
+    /// windowed page was full, and so possibly truncated (#10021).
+    pub(crate) listed: usize,
+}
+
 /// The forge I/O of a cycle, behind a trait so the decision is testable
 /// against an in-memory forge while the real one is exercised end to end.
 /// Every diagnostic goes to `notes`, in order, as the script wrote it to
@@ -445,7 +455,7 @@ pub(crate) trait RenewForge {
         issue: u64,
         window: Option<&str>,
         notes: &mut Vec<String>,
-    ) -> Result<Vec<Comment>, ()>;
+    ) -> Result<Listing, ()>;
     /// The issue's state word; `None` when unreadable.
     fn issue_state(&mut self, issue: u64, notes: &mut Vec<String>) -> Option<String>;
     /// Replace a comment's body. `Err(NotFound)`: the comment is gone.
@@ -560,11 +570,12 @@ pub(crate) fn renew_once(
     loop {
         let (cached_id, since) = cache_parts(cached.as_deref().unwrap_or(""));
 
-        let Ok(comments) = forge.comments(issue, (!since.is_empty()).then_some(since), notes)
+        let Ok(Listing { comments, listed }) =
+            forge.comments(issue, (!since.is_empty()).then_some(since), notes)
         else {
             return Outcome::Failed;
         };
-        if cached.is_some() && comments.len() >= WINDOW_PAGE {
+        if cached.is_some() && listed >= WINDOW_PAGE {
             notes.push(format!(
                 "cached lease comment window for issue #{issue} is a full page; re-listing all \
                  comments (#10021) lease-fallback=full-window"

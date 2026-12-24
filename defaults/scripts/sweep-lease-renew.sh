@@ -348,7 +348,7 @@ fi
 # probes `loom-daemon` on PATH.
 #
 # RETIREMENT CONDITION for the shell renewal path below (also recorded in
-# docs/design/loom-tools-cli-boundary.md §15.1.2): it may be deleted, leaving
+# docs/design/loom-tools-cli-boundary.md §15.1.3): it may be deleted, leaving
 # the exec above as a plain stub, only when BOTH hold --
 #   1. REQUIRES_DAEMON (loom-daemon/src/install_compat.rs) is at least the
 #      first release that ships `lease renewer start|renew-once|loop`, so an

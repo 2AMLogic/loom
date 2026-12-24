@@ -1,13 +1,16 @@
-//! #16600 review of `fd8e354`: a key's backoff — its streak, each refusal's
-//! step, and the hold the marks carry — is a function of the set of
-//! timestamped events seen for the key, never of the order they arrive in.
+//! #16600 review of `fd8e354`, and #17764: a key's backoff — its streak,
+//! each refusal's step, and the hold the marks carry — is a function of the
+//! set of timestamped events seen for the key, never of the order they
+//! arrive in.
 //!
 //! Two layers, both checked against [`reference`], a direct transcription of
 //! the rule:
 //!
-//! * the latest admission resets the streak; a refusal in the same
-//!   millisecond as it is *after* it (the conservative tie-break);
-//! * the refusals after it, in event-time order, take steps 0, 1, 2, …;
+//! * an admission proves over the refusals of the classes its success speaks
+//!   for (the store's `recovery_covers`) that came before it, and of no
+//!   other; a refusal in the same millisecond as one is *after* it (the
+//!   conservative tie-break);
+//! * the refusals still counted, in event-time order, take steps 0, 1, 2, …;
 //! * each holds until its second plus its step's backoff, with its own
 //!   jitter; a class is held until the latest of its refusals' holds.
 //!
@@ -27,7 +30,8 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::api_keys_pool::bad_marks::{
-    active_mark_for_class, escalate_bad_until_for_class, release_for_class, test_clock,
+    active_mark_for_class, escalate_bad_until_for_class, recovery_covers, release_for_class,
+    test_clock,
 };
 use crate::api_keys_pool::registry;
 
@@ -47,8 +51,12 @@ enum Event {
         class: Option<&'static str>,
         jitter: i32,
     },
-    /// The proxy saw the provider admit a request at `at_ms`.
-    Admission { at_ms: u64 },
+    /// The proxy saw the provider admit a request at `at_ms`, running
+    /// `class`.
+    Admission {
+        at_ms: u64,
+        class: Option<&'static str>,
+    },
     /// The exit-time pass replays the refusal the launch log names by
     /// `second` — a duplicate of a proxy refusal, never a new one.
     Replay { second: u64 },
@@ -62,8 +70,8 @@ fn refusal(at_ms: u64, class: Option<&'static str>, jitter: i32) -> Event {
     }
 }
 
-fn admission(at_ms: u64) -> Event {
-    Event::Admission { at_ms }
+fn admission(at_ms: u64, class: Option<&'static str>) -> Event {
+    Event::Admission { at_ms, class }
 }
 
 fn replayed(second: u64) -> Event {
@@ -101,10 +109,10 @@ fn apply(root: &Path, event: Event) {
         } => {
             refuse_jittered(root, "alpha", class, at_ms, PROXY, || jitter).unwrap();
         }
-        Event::Admission { at_ms } => {
+        Event::Admission { at_ms, class } => {
             // What `recover_at_proxy` does: the release, then the streak.
-            release_for_class(root, PROVIDER, "alpha", CLASS, at_ms / 1000).unwrap();
-            recover(root, "alpha", at_ms).unwrap();
+            release_for_class(root, PROVIDER, "alpha", class, at_ms / 1000).unwrap();
+            recover(root, "alpha", class, at_ms).unwrap();
         }
         Event::Replay { second } => {
             replay(root, "alpha", second, EXIT).unwrap();
@@ -150,13 +158,15 @@ fn holds(root: &Path, now: u64) -> BTreeMap<Option<String>, u64> {
 /// The rule, transcribed: each class's hold and the instants of the
 /// refusals the streak counts, from the set of events alone.
 fn reference(events: &[Event], now: u64) -> (BTreeMap<Option<String>, u64>, Vec<u64>) {
-    let latest = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Admission { at_ms } => Some(*at_ms),
-            _ => None,
+    let proved_over = |class: Option<&'static str>, at_ms: u64| {
+        events.iter().any(|event| match *event {
+            Event::Admission {
+                at_ms: admitted,
+                class: scope,
+            } => at_ms < admitted && recovery_covers(scope, class),
+            _ => false,
         })
-        .max();
+    };
     let mut counted: Vec<(u64, Option<String>, i32)> = events
         .iter()
         .filter_map(|event| match *event {
@@ -164,9 +174,7 @@ fn reference(events: &[Event], now: u64) -> (BTreeMap<Option<String>, u64>, Vec<
                 at_ms,
                 class,
                 jitter,
-            } if latest.is_none_or(|admitted| at_ms >= admitted) => {
-                Some((at_ms, class.map(str::to_string), jitter))
-            }
+            } if !proved_over(class, at_ms) => Some((at_ms, class.map(str::to_string), jitter)),
             _ => None,
         })
         .collect();
@@ -249,7 +257,7 @@ fn in_memory(
                 class,
                 jitter,
             } => {
-                if !streak.proves_over(at_ms) {
+                if !streak.proves_over(class, at_ms) {
                     streak.insert(Counted {
                         at_ms,
                         until: 0,
@@ -258,8 +266,11 @@ fn in_memory(
                     });
                 }
             }
-            Event::Admission { at_ms } => {
-                streak.recover(at_ms);
+            Event::Admission { at_ms, class } => {
+                streak.recover(Admission {
+                    class: class.map(str::to_string),
+                    at_ms,
+                });
             }
             Event::Replay { .. } => {}
         }
@@ -346,7 +357,7 @@ fn scenario_a_the_first_refusal_after_an_admission_holds_30s_in_every_order() {
         refusal(s(T), CLASS, 0),
         refusal(s(T + 1), CLASS, 0),
         refusal(s(T + 2), CLASS, 0),
-        admission(s(T + 10)),
+        admission(s(T + 10), CLASS),
         refusal(s(T + 11), CLASS, 0),
     ];
     let held = one_final_state("A", &base, T + 12);
@@ -363,12 +374,12 @@ fn scenario_a_the_first_refusal_after_an_admission_holds_30s_in_every_order() {
 fn scenario_d_a_same_second_mix_has_one_final_state() {
     let events = [
         refusal(s(T) + 100, CLASS, 10),
-        admission(s(T) + 500),
+        admission(s(T) + 500, CLASS),
         refusal(s(T) + 900, CLASS, -15),
         refusal(s(T + 1), CLASS, 20),
         replayed(T),
         replayed(T + 1),
-        admission(s(T) + 500),
+        admission(s(T) + 500, CLASS),
     ];
     let held = one_final_state("D", &events, T + 2);
     // Steps 0 and 1 after the admission: the T+1 refusal's 60 s, +20 %.
@@ -380,7 +391,7 @@ fn scenario_d_a_same_second_mix_has_one_final_state() {
 /// arrives.
 #[test]
 fn scenario_e_five_refusals_after_an_admission_end_at_step_four() {
-    let mut events = vec![refusal(s(T), CLASS, 0), admission(s(T + 1))];
+    let mut events = vec![refusal(s(T), CLASS, 0), admission(s(T + 1), CLASS)];
     events.extend((2..7).map(|n| refusal(s(T + n), CLASS, 0)));
     let held = one_final_state("E", &events, T + 7);
     assert_eq!(held, BTreeMap::from([(CLASS.map(str::to_string), T + 6 + 480)]));
@@ -394,33 +405,35 @@ fn scenario_e_five_refusals_after_an_admission_end_at_step_four() {
 fn a_refusal_in_the_admissions_millisecond_is_after_it_in_every_order() {
     let events = [
         refusal(s(T) + 500, CLASS, 0),
-        admission(s(T) + 500),
+        admission(s(T) + 500, CLASS),
         refusal(s(T + 1), CLASS, 0),
-        admission(s(T) + 499),
+        admission(s(T) + 499, CLASS),
         replayed(T),
     ];
     let held = one_final_state("tie", &events, T + 2);
     assert_eq!(held, BTreeMap::from([(CLASS.map(str::to_string), T + 1 + 60)]));
 }
 
-/// Eight events — two admissions, two classes, jitter, a same-millisecond
-/// tie of refusals and one of a refusal with an admission — in all 40,320
-/// orders through the streak, and sampled through the pool.
+/// Eight events — two admissions, each on its own class, two classes of
+/// refusals, jitter, a same-millisecond tie of refusals and one of a refusal
+/// with an admission — in all 40,320 orders through the streak, and sampled
+/// through the pool.
 #[test]
 fn an_eight_event_mix_has_one_final_state() {
     let events = [
         refusal(s(T), CLASS, 5),
         refusal(s(T + 1), OTHER, -10),
-        admission(s(T + 2)),
+        admission(s(T + 2), CLASS),
         refusal(s(T + 2), CLASS, 15),
         refusal(s(T + 3), OTHER, 0),
         refusal(s(T + 3), OTHER, -20),
-        admission(s(T + 1) + 500),
+        admission(s(T + 1) + 500, OTHER),
         refusal(s(T + 4), CLASS, -5),
     ];
     let held = one_final_state("mix", &events, T + 5);
-    // After the T+2 admission: CLASS T+2 (step 0), OTHER T+3 at -20 % then
-    // 0 % (steps 1, 2), CLASS T+4 (step 3).
+    // After the admissions — CLASS at T+2, OTHER at T+1.5, each proving
+    // over its own class's earlier refusal: CLASS T+2 (step 0), OTHER T+3 at
+    // -20 % then 0 % (steps 1, 2), CLASS T+4 (step 3).
     assert_eq!(
         held,
         BTreeMap::from([
@@ -430,23 +443,36 @@ fn an_eight_event_mix_has_one_final_state() {
     );
 }
 
-/// Two classes share one streak: an admission between them drops the older
-/// refusals of both, and later ones re-rank across the classes — two in one
-/// millisecond included.
+/// Two classes share one streak, and an admission speaks for its own class
+/// (#17764): one between the refusals drops that class's older ones, leaves
+/// the other class's counted and held, and the refusals that remain re-rank
+/// across the classes — two in one millisecond included. An admission on the
+/// other class as well drops its older refusal too, and the rest re-rank.
 #[test]
-fn refusals_on_two_classes_re_rank_together_in_every_order() {
+fn an_admission_drops_its_own_classs_older_refusals_and_the_rest_re_rank_together() {
     let events = [
         refusal(s(T), CLASS, 0),
         refusal(s(T + 1), OTHER, 0),
-        admission(s(T + 3)),
+        admission(s(T + 3), OTHER),
         refusal(s(T + 4), OTHER, -20),
         refusal(s(T + 5), CLASS, 20),
         refusal(s(T + 5), CLASS, -20),
         replayed(T + 5),
     ];
-    let held = one_final_state("two classes", &events, T + 6);
+    // Kept, in order: CLASS T, OTHER T+4, CLASS T+5 at -20 % then +20 % —
+    // steps 0 to 3. CLASS's first refusal is still counted, at the first step.
     assert_eq!(
-        held,
+        one_final_state("two classes", &events, T + 6),
+        BTreeMap::from([
+            (OTHER.map(str::to_string), T + 4 + 48),
+            (CLASS.map(str::to_string), T + 5 + 288),
+        ])
+    );
+    let mut both = events.to_vec();
+    both.push(admission(s(T + 3), CLASS));
+    // Kept: OTHER T+4 (step 0), CLASS T+5 at -20 % then +20 % (steps 1, 2).
+    assert_eq!(
+        one_final_state("two classes, two admissions", &both, T + 6),
         BTreeMap::from([
             (OTHER.map(str::to_string), T + 4 + 24),
             (CLASS.map(str::to_string), T + 5 + 144),
@@ -465,12 +491,45 @@ fn a_late_admission_shortens_the_backoff_hold_to_the_later_refusals_step() {
         refuse_jittered(&root, "alpha", CLASS, s(at), PROXY, || 0).unwrap();
     }
     assert_eq!(holds(&root, T + 12)[&CLASS.map(str::to_string)], T + 11 + 240);
-    apply(&root, admission(s(T + 10)));
+    apply(&root, admission(s(T + 10), CLASS));
     let mark = active_mark_for_class(&root, PROVIDER, "alpha", CLASS, T + 12)
         .unwrap()
         .expect("the refusal after the admission still holds the key");
     assert_eq!((mark.resets_at, mark.observed_at), (Some(T + 41), Some(T + 11)));
     // The next refusal is the second step after the admission.
+    let next = refuse_jittered(&root, "alpha", CLASS, s(T + 12), PROXY, || 0).unwrap();
+    assert!(matches!(next.outcome, Outcome::Held { cooldown: 60, .. }), "{next:?}");
+}
+
+/// #17764: a late admission on another class is no recovery of this one. The
+/// hold this class's refusals wrote stands as it was and they keep their
+/// steps; the same admission on this class brings the hold down to the later
+/// refusal's own step and starts the ladder again.
+#[test]
+fn a_late_admission_on_another_class_leaves_this_classs_hold_and_steps_alone() {
+    let refused = |root: &Path| {
+        for at in [T, T + 1, T + 2, T + 11] {
+            refuse_jittered(root, "alpha", CLASS, s(at), PROXY, || 0).unwrap();
+        }
+    };
+    let (_tmp, root) = pool();
+    let _clock = test_clock::pin(T + 12);
+    refused(&root);
+    apply(&root, admission(s(T + 10), OTHER));
+    let held = holds(&root, T + 12);
+    assert_eq!(
+        held,
+        BTreeMap::from([(CLASS.map(str::to_string), T + 11 + 240)]),
+        "another class's admission released and shortened nothing"
+    );
+    let next = refuse_jittered(&root, "alpha", CLASS, s(T + 12), PROXY, || 0).unwrap();
+    assert!(matches!(next.outcome, Outcome::Held { cooldown: 480, .. }), "{next:?}");
+
+    let (_tmp, root) = pool();
+    let _clock = test_clock::pin(T + 12);
+    refused(&root);
+    apply(&root, admission(s(T + 10), CLASS));
+    assert_eq!(holds(&root, T + 12)[&CLASS.map(str::to_string)], T + 41);
     let next = refuse_jittered(&root, "alpha", CLASS, s(T + 12), PROXY, || 0).unwrap();
     assert!(matches!(next.outcome, Outcome::Held { cooldown: 60, .. }), "{next:?}");
 }
@@ -498,7 +557,7 @@ fn a_late_admission_never_shortens_a_provider_deadline() {
         )
         .unwrap();
         refuse_jittered(&root, "alpha", CLASS, s(T + 12), PROXY, || 0).unwrap();
-        apply(&root, admission(s(T + 10)));
+        apply(&root, admission(s(T + 10), CLASS));
         assert_eq!(
             holds(&root, T + 13),
             BTreeMap::from([(CLASS.map(str::to_string), expected)]),
@@ -520,7 +579,7 @@ fn the_exit_pass_replaying_a_subset_cannot_shorten_or_erase_a_hold() {
     // Replayed before the admission arrives: the hold then recorded.
     let early = replay(&root, "alpha", T + 11, EXIT).unwrap().outcome;
     assert!(matches!(early, Outcome::Held { cooldown: 240, .. }), "{early:?}");
-    apply(&root, admission(s(T + 10)));
+    apply(&root, admission(s(T + 10), CLASS));
     let settled = final_state(&root);
     assert_eq!(holds(&root, T + 12)[&CLASS.map(str::to_string)], T + 41);
     for second in [T, T + 2, T + 11, T + 11, T + 1] {
@@ -539,10 +598,10 @@ fn the_exit_pass_replaying_a_subset_cannot_shorten_or_erase_a_hold() {
 /// The streak is bounded, and the result does not depend on which
 /// refusals the bound let go first: seventy refusals in a sample of orders
 /// leave one streak, at the cap. An admission after every refusal let go is
-/// exact in every order — the refusals after it ranked from the first step
-/// — through the streak and through the pool. One that falls among them
-/// cannot rank them again, and never holds a class shorter than the exact
-/// answer.
+/// exact for the classes it speaks for — their refusals after it ranked from
+/// the first step — through the streak and through the pool, and leaves the
+/// other class at the cap. One that falls among them cannot rank them
+/// again, and never holds a class shorter than the exact answer.
 #[test]
 fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
     let now = T + 200;
@@ -564,9 +623,10 @@ fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
         }
     }
 
-    // Past every refusal let go: exact, in every sampled order.
+    // Past every refusal let go of both classes: exact, in every sampled order.
     let mut exact = refusals.clone();
-    exact.push(admission(s(T) + 65 * 1500 + 1));
+    exact.push(admission(s(T) + 65 * 1500 + 1, CLASS));
+    exact.push(admission(s(T) + 65 * 1500 + 1, OTHER));
     let want = reference(&exact, now).0;
     for order in orders(exact.len()) {
         assert_eq!(in_memory(&exact, &order, now).1, want, "order {order:?}");
@@ -588,9 +648,27 @@ fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
     }
     assert_eq!(states[0], states[1]);
 
+    // Past every refusal, on one class only (#17764): exact for that class,
+    // and the other stays at the cap — never shorter than the exact answer.
+    let mut own = refusals.clone();
+    own.push(admission(s(T) + 65 * 1500 + 1, CLASS));
+    let own_want = reference(&own, now).0;
+    for order in orders(own.len()) {
+        let held = in_memory(&own, &order, now).1;
+        assert_eq!(
+            held[&CLASS.map(str::to_string)],
+            own_want[&CLASS.map(str::to_string)],
+            "order {order:?}"
+        );
+        assert!(
+            held[&OTHER.map(str::to_string)] >= own_want[&OTHER.map(str::to_string)],
+            "order {order:?}"
+        );
+    }
+
     // Among the refusals let go (just after the seventh): never shorter.
     let mut among = refusals;
-    among.push(admission(s(T) + 7 * 1500 + 1));
+    among.push(admission(s(T) + 7 * 1500 + 1, CLASS));
     let exact_holds = reference(&among, now).0;
     for order in orders(among.len()) {
         let held = in_memory(&among, &order, now).1;
@@ -601,9 +679,11 @@ fn the_bounded_streak_is_order_independent_and_an_admission_past_it_re_ranks() {
 }
 
 /// A streak file written before this change — each refusal with its own
-/// `until`, the bound's `evicted_through_ms` — is read without error: its
-/// marks stand until they expire, and the streak carries on conservatively
-/// (a key whose old streak let refusals go stays at the cap).
+/// `until`, the bound's `evicted_through_ms`, one `last_success_ms` — is
+/// read without error: its marks stand until they expire, and the streak
+/// carries on conservatively (a key whose old streak let refusals go stays
+/// at the cap; its one admission, of no known class, speaks for the account
+/// alone).
 #[test]
 fn an_old_format_streak_file_is_read_and_migrated() {
     let (_tmp, root) = pool();
@@ -645,6 +725,13 @@ fn an_old_format_streak_file_is_read_and_migrated() {
         "rewritten in the current shape: {}",
         state.streak
     );
+    assert_eq!(
+        state.streak["admitted"],
+        serde_json::json!([{ "at_ms": s(T) }]),
+        "the old admission is kept, of no known class: {}",
+        state.streak
+    );
+    assert!(state.streak.get("last_success_ms").is_none());
     // An empty file from `main` (no streaks at all) reads as no streak.
     std::fs::write(path(&root, PROVIDER), "{}").unwrap();
     let first = refuse_jittered(&root, "alpha", OTHER, s(T + 100), PROXY, || 0).unwrap();

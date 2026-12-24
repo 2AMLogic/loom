@@ -55,7 +55,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::champion_hold::{capped_hold_routed, standing_hold, HoldKind, HOLD_BY};
+use crate::champion_hold::capped_routing::routing_stands;
+use crate::champion_hold::classify::{operator_adder, OperatorAdder};
+use crate::champion_hold::{standing_hold, HoldKind, HOLD_BY};
 use crate::dep_classify::cli::EscalationMigration;
 use crate::sweep_registry::park_hold::{DAEMON_HOLD_BY, NOOP_HOLD_REASON};
 use crate::sweep_registry::standing_noop_hold_fingerprint;
@@ -89,6 +91,17 @@ pub(crate) trait HoldsForge {
     fn open_page(&self, label: &str, page: u32) -> Result<Vec<HoldItem>, ForgeError>;
     /// The bodies of an item's comments from trusted authors, oldest first.
     fn trusted_comments(&self, number: u64) -> Result<Vec<String>, ForgeError>;
+    /// Whether a capped-hold routing answers the PR's thread as it stands
+    /// ([`routing_stands`], #17616). `bodies` are its trusted comments; the
+    /// live forge reads the records instead, so the grant close's restoration
+    /// is placed by its edit time.
+    fn capped_routed(&self, _number: u64, bodies: &[String]) -> Result<bool, ForgeError> {
+        Ok(routing_stands(bodies))
+    }
+    /// Who last applied the `loom:operator` the PR carries, from its label
+    /// events (#17616). `Ok(None)` when no event names an actor: unknown is
+    /// never the fleet.
+    fn operator_adder(&self, number: u64) -> Result<Option<OperatorAdder>, ForgeError>;
     /// Write the hold's reason-only park record, then add `loom:blocked`.
     fn park_hold(&self, number: u64, kind: HoldKind) -> Result<(), ForgeError>;
     /// Write the daemon's `no-op hold` park record, then add `loom:blocked`
@@ -420,9 +433,48 @@ fn pr_hold(
     // The capped-hold recommendation's `loom:operator` (#11905) routes the PR
     // to a human; it is not the pre-#11861 hold label, and only a human
     // removes it. `loom:blocked` is already on (the pass reads that pair).
-    if capped_hold_routed(&comments) {
+    let routed = match forge.capped_routed(n, &comments) {
+        Ok(routed) => routed,
+        Err(e) => {
+            stop_on_limit(r, &e)?;
+            r.events.push(Event::Failed {
+                item: n,
+                why: format!("comments unreadable: {e}"),
+            });
+            r.summary.remaining += 1;
+            return Ok(());
+        }
+    };
+    if routed {
         r.summary.untouched += 1;
         return Ok(());
+    }
+    // With no routing standing, `loom:operator` is Champion's pre-#11861 hold
+    // label only when the fleet App applied it (#17616). A routing expires
+    // when Doctor is admitted again, and a person may label the PR after
+    // that: their label, or one whose events name no actor, parks the PR as
+    // it is. An unread history removes nothing either, and is reported.
+    if item
+        .labels
+        .iter()
+        .any(|l| l == crate::work_finder::OPERATOR_HOLD_LABEL)
+    {
+        match forge.operator_adder(n) {
+            Ok(Some(OperatorAdder::Fleet)) => {}
+            Ok(Some(OperatorAdder::Other) | None) => {
+                r.summary.untouched += 1;
+                return Ok(());
+            }
+            Err(e) => {
+                stop_on_limit(r, &e)?;
+                r.events.push(Event::Failed {
+                    item: n,
+                    why: format!("label events unreadable, loom:operator left in place: {e}"),
+                });
+                r.summary.remaining += 1;
+                return Ok(());
+            }
+        }
     }
     let hold = match kind {
         HoldKind::MergeRisk => "merge-risk",
@@ -517,6 +569,26 @@ impl HoldsForge for GhHoldsForge {
         crate::comment_trust::TrustPolicy::for_root(&self.root)
             .trusted_bodies(&out)
             .ok_or_else(|| ForgeError::Other("comment listing did not parse".to_string()))
+    }
+
+    fn capped_routed(&self, number: u64, _: &[String]) -> Result<bool, ForgeError> {
+        let path = format!("repos/{}/issues/{number}/comments?per_page=100", self.repo);
+        let out = gh_read(&self.repo, OP, &["api", "--paginate", &path])?;
+        let records = crate::comment_trust::TrustPolicy::for_root(&self.root)
+            .trusted_listing(&out)
+            .ok_or_else(|| ForgeError::Other("comment listing did not parse".to_string()))?;
+        let thread: Vec<crate::champion_hold::Record> =
+            records.iter().map(crate::champion_hold::Record).collect();
+        Ok(routing_stands(&thread))
+    }
+
+    fn operator_adder(&self, number: u64) -> Result<Option<OperatorAdder>, ForgeError> {
+        let path = format!("repos/{}/issues/{number}/events?per_page=100", self.repo);
+        let out = gh_read(&self.repo, OP, &["api", "--paginate", &path])?;
+        let events = crate::comment_trust::parse_listing(&out)
+            .ok_or_else(|| ForgeError::Other("label event listing did not parse".to_string()))?;
+        let fleet = crate::forge_identity::FleetLogins::for_root(&self.root);
+        Ok(operator_adder(&events, |login| fleet.contains(login)))
     }
 
     fn park_hold(&self, number: u64, kind: HoldKind) -> Result<(), ForgeError> {

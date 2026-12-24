@@ -382,6 +382,15 @@ the operator inbox with `loom:operator`.
   restores the inbox once. Another pass needs a fresh grant. Champion checks
   this cycle before applying its forward-progress exception, including on a
   sweep-capped PR that never carried a Champion hold or an inbox label.
+- **Capped again with the routing kept.** A consumption that found
+  `loom:operator` already off (`routing=kept`: the person cleared the inbox
+  item, then granted) took nothing off, so the close restores nothing. The
+  cap record that ends such a cycle opens a new cap episode, and the
+  Capped-PR Recovery Pass routes it: `loom:operator` and a new
+  recommendation, once per cap episode (#17616, below). While the close
+  still owes a label it took off, the pass waits for it
+  (`champion-hold capped-routing` answers `restoring`), so an episode never
+  gets both.
 
 Each lifecycle transition is one span (`telemetry-schema.md`:
 `doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`).
@@ -427,6 +436,39 @@ close it or remove the hold, and adds `loom:operator` (the inbox, #11905). Only
 a human removes that label (`labels migrate --holds` leaves it); removing it
 releases nothing. Find such PRs with
 `gh pr list --label loom:blocked --label loom:changes-requested`.
+
+The routing is once per cap episode (#17616), not once per PR.
+`loom-daemon champion-hold capped-routing --pr <N>` reads the trusted thread
+and answers `route` for a first cap, and again when a cap record follows the
+newest routing **and** Doctor was admitted in between: by an operator's
+cycle grant (its receipt) or by a fresh hold notice. Three things are never a
+new episode: a second cap record for the same park (they can land seconds
+apart), a human's removal of `loom:operator`, and a cap record an
+operator has since answered with a grant (`granted`). A routing is the
+recommendation comment or a grant receipt the close marked
+`routing=restored`, so the pass and the grant close route each episode once
+between them. A restoration answers only the episode its cycle closed: the
+next admission after the cycle's end (a grant receipt or a fresh hold notice)
+bounds it, so a later edit of the old receipt answers no newer cap.
+`champion-hold classify` and
+`labels migrate --holds` read `loom:operator` by the same boundary: it is the
+inbox routing while Doctor has not been admitted again since the newest
+routing, and stray once it has. So the restored label is never stray, and an
+earlier episode's routing never covers a later cap or a label applied since.
+The migration takes such a label off only when the fleet App applied it: a
+person's `loom:operator`, or one whose events name no actor, stays on.
+A routing whose comment fails or is deferred asks `classify` before it takes
+its label back, and only `stray-operator` removes it: a recommendation saved
+behind a lost response, another pass's routing and a person's own label all
+keep it. The verb re-reads the live PR before it answers: one that is
+closed, frozen, released, already under an operator label, or no longer a
+Champion hold at the cap answers `ineligible`, whatever the discovery query
+saw. The pass adds the label first and takes it back off when the
+recommendation fails or is deferred, so a half-written routing is retried
+whole on the next pass. Overlapping passes are serialized by the PR's Champion
+lease (`lease pr claim --role champion`): the pass claims it after a `route`
+answer, reads the answer again under it, and releases it after its last write,
+so a second pass finds the episode routed and writes nothing.
 
 ### The out-of-band AC hold on an issue (#6883)
 

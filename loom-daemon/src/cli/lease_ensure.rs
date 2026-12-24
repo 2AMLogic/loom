@@ -125,6 +125,14 @@ pub(crate) enum LeaseCommand {
     /// a live peer holds the issue. See `cli::lease_publish`.
     Publish(super::lease_publish::LeasePublishArgs),
 
+    /// The Builder's pre-push / PR-open fence: the verb
+    /// `sweep-lease-fence.sh check` execs (#17630). Exit `0` to proceed,
+    /// `1` on a usage error, `3` on an expired lease of this sweep's own,
+    /// `4` when a fresh lease is another's, `5` on a branch collision (or a
+    /// failed branch probe), `6` when the branch probe cannot run. See
+    /// `cli::lease_fence`.
+    Fence(super::lease_fence::LeaseFenceArgs),
+
     /// Exit `1` when `<issue>` carries 2+ simultaneously fresh sweep leases —
     /// the signature of two live sweeps sharing one issue worktree
     /// (rjwalters/kicad-tools#5783). Fails open (exit `0`) on any read error.
@@ -158,6 +166,7 @@ impl LeaseCommand {
         match self {
             LeaseCommand::Ensure(args) => args.run(),
             LeaseCommand::Publish(args) => args.run(),
+            LeaseCommand::Fence(args) => args.run(),
             LeaseCommand::CoOccupancy(args) => args.run(),
             LeaseCommand::Release(args) => args.run(),
             LeaseCommand::Read(args) => args.run(),

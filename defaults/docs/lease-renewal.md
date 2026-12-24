@@ -97,7 +97,7 @@ selects serves those verbs, `start` and `renew-once` `exec` them and the
 verb's exit status is final; with no binary, or one predating the verbs, the
 script's own shell loop and cycle run exactly as before (the condition for
 retiring that path is recorded in the script and in
-`docs/design/loom-tools-cli-boundary.md` §15.1.2). The script's name, flags,
+`docs/design/loom-tools-cli-boundary.md` §15.1.3). The script's name, flags,
 stdout and exit codes are the same on either path. It provides:
 
 - **`start <issue> [--interval SECS] [--watch-pid PID] [--watch-ident TOKEN]

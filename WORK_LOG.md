@@ -19,6 +19,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17776**: fix(tests): skip repo-root launcher checks when test-strict-mode-entry-points.sh runs from an installed copy
+- **PR #17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant
+- **PR #17773**: lease fence: native pre-push fence behind sweep-lease-fence.sh (#17630)
+- **Issue #17775** (closed): test-strict-mode-entry-points.sh is CI-wired into consumer installs but requires repo-only scripts/dev-daemon.sh, so it aborts rc=2 there
+- **Issue #17616** (closed): Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
+- **Issue #17630** (closed): Port sweep-lease-fence.sh check to a loom-daemon lease verb behind a thin exec stub
+- **PR #17771**: fix(api-keys-pool): a Z.ai backoff admission releases only its own class's hold
+- **PR #17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
+- **PR #17766**: refactor(role_runner): remove demandWidth and per-repo lanes; re-source the build back-off and merge limit
+- **Issue #17764** (closed): test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4)
+- **Issue #17748** (closed): Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
+- **PR #17761**: feat(lease): port sweep-lease-publish.sh publish behind a thin exec stub (#17628)
+- **Issue #17628** (closed): Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub
 - **PR #17755**: fix(daemon): raise REQUIRES_DAEMON to 0.20.176 for main-ci-watch register (#17754)
 - **PR #17756**: fix(benchmarks): launch step_outcome Claude trials again; record the small-set rerun
 - **PR #17759**: refactor(work_finder): remove the dead loom:issue finder tick

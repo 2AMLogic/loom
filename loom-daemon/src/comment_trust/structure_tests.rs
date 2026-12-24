@@ -66,6 +66,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "lease + lease-yield reader in read_rows (FETCH_SITES, #9631)",
     ),
     (
+        "cli/lease_fence.rs",
+        "lease + lease-yield reader over `read_records` (the filtered fetch in \
+         cli/lease_co_occupancy.rs, FETCH_SITES, #17630); names the lease prefix only to split \
+         lease rows from yield rows",
+    ),
+    (
         "cli/lease_renew.rs",
         "lease + lease-yield reader over the rows its RenewForge already \
          filtered (cli/lease_renew/forge.rs, FETCH_SITES, #17629); pure parsers \

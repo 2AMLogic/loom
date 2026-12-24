@@ -360,6 +360,9 @@ def handle_gh(st: dict, argv: list[str]) -> int:
         return 0
 
     if top == "api":
+        if argv[1:2] == ["graphql"] and any("rateLimit" in a for a in argv[2:]):
+            save_state(st)
+            return _emit_json_with_optional_jq({"data": {"rateLimit": {"limit": 5000, "remaining": 4900, "cost": 1, "resetAt": "2026-12-08T02:00:00Z"}}}, argv[1:])
         if any(a.strip("/") == "rate_limit" for a in argv[1:] if not a.startswith("-")):
             save_state(st)
             rl = {

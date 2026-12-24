@@ -17,13 +17,14 @@
 //! credential. Every rung is attributed per attempt, and the escalation is
 //! visible on stderr exactly as the shell's was.
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{Comment, PatchFailure, RenewForge};
+use super::{Comment, Listing, PatchFailure, RenewForge};
 use crate::cli::forge_identity_cmd;
 use crate::comment_trust::{self, TrustPolicy};
 use crate::forge_call_stats::ops;
@@ -180,7 +181,10 @@ pub(crate) struct CheckoutForge {
     repo: Option<String>,
     /// The `owner/repo` an installation token is asked for.
     nwo: String,
-    policy: TrustPolicy,
+    /// Resolved on the first listing that has rows to filter: resolving it
+    /// reads the fleet admin roster, which a cycle that lists nothing (and a
+    /// loop still in its first sleep) must not pay.
+    policy: OnceCell<TrustPolicy>,
     /// The Gitea connection and `owner/repo` of a Gitea checkout.
     gitea: Option<(crate::forge_cmd::GiteaConfig, String)>,
     self_login: GiteaLogin,
@@ -207,9 +211,8 @@ impl CheckoutForge {
                 crate::write_scope::target::origin_nwo(&remotes)
             })
             .unwrap_or_default();
-        let policy = TrustPolicy::for_root(&forge_identity_cmd::workspace_of(&root));
         Self {
-            policy,
+            policy: OnceCell::new(),
             root,
             gh_bin: PathBuf::from(std::env::var(GH_BIN_ENV).unwrap_or_else(|_| "gh".into())),
             repo,
@@ -217,6 +220,11 @@ impl CheckoutForge {
             gitea,
             self_login: GiteaLogin::Unasked,
         }
+    }
+
+    fn policy(&self) -> &TrustPolicy {
+        self.policy
+            .get_or_init(|| TrustPolicy::for_root(&forge_identity_cmd::workspace_of(&self.root)))
     }
 
     fn invocation(
@@ -335,7 +343,7 @@ impl CheckoutForge {
         slug: &str,
         issue: u64,
         notes: &mut Vec<String>,
-    ) -> Result<Vec<Comment>, ()> {
+    ) -> Result<Listing, ()> {
         if self.self_login == GiteaLogin::Unasked {
             self.self_login = crate::cli::lease_publish::gitea_self_login(connection)
                 .map_or(GiteaLogin::Unauthenticated, GiteaLogin::Login);
@@ -362,8 +370,12 @@ impl CheckoutForge {
             GiteaLogin::Login(login) => Some(login.clone()),
             _ => None,
         };
-        let trusted = self.policy.clone().with_self_login(login).filter(rows);
-        Ok(trusted.iter().filter_map(Comment::of).collect())
+        let listed = rows.len();
+        let trusted = self.policy().clone().with_self_login(login).filter(rows);
+        Ok(Listing {
+            comments: trusted.iter().filter_map(Comment::of).collect(),
+            listed,
+        })
     }
 }
 
@@ -464,7 +476,7 @@ impl RenewForge for CheckoutForge {
         issue: u64,
         window: Option<&str>,
         notes: &mut Vec<String>,
-    ) -> Result<Vec<Comment>, ()> {
+    ) -> Result<Listing, ()> {
         if let Some((connection, slug)) = self.gitea.clone() {
             return self.gitea_comments(&connection, &slug, issue, notes);
         }
@@ -504,8 +516,12 @@ impl RenewForge for CheckoutForge {
             ));
             return Err(());
         };
-        let trusted = self.policy.filter(batch);
-        Ok(trusted.iter().filter_map(Comment::of).collect())
+        let listed = batch.len();
+        let trusted = self.policy().filter(batch);
+        Ok(Listing {
+            comments: trusted.iter().filter_map(Comment::of).collect(),
+            listed,
+        })
     }
 
     fn issue_state(&mut self, issue: u64, notes: &mut Vec<String>) -> Option<String> {

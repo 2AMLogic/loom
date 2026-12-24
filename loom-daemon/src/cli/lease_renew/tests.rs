@@ -18,6 +18,8 @@ fn comment(id: u64, body: &str) -> Comment {
 struct MemoryForge {
     comments: Vec<Comment>,
     windows: Vec<Option<String>>,
+    /// Rows each listing held that the trust filter dropped.
+    filtered_out: usize,
     patches: Vec<(u64, String)>,
     /// Fail the next PATCH with this failure.
     patch_result: Option<PatchFailure>,
@@ -37,16 +39,16 @@ impl RenewForge for MemoryForge {
         _issue: u64,
         window: Option<&str>,
         _notes: &mut Vec<String>,
-    ) -> Result<Vec<Comment>, ()> {
+    ) -> Result<Listing, ()> {
         self.windows.push(window.map(str::to_string));
         if self.listing_fails {
             return Err(());
         }
         if self.miss_first > 0 {
             self.miss_first -= 1;
-            return Ok(Vec::new());
+            return Ok(Listing::default());
         }
-        Ok(window
+        let comments = window
             .map(|since| since.to_string())
             .and_then(|since| {
                 self.comments
@@ -57,7 +59,9 @@ impl RenewForge for MemoryForge {
             .filter(|(since, at)| since == at)
             .or(Some((String::new(), String::new())))
             .map(|_| self.comments.clone())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let listed = comments.len() + self.filtered_out;
+        Ok(Listing { comments, listed })
     }
 
     fn issue_state(&mut self, _issue: u64, notes: &mut Vec<String>) -> Option<String> {
@@ -377,6 +381,35 @@ fn the_cached_window_relists_on_a_missing_comment_and_a_patch_404() {
     assert_eq!(forge.patches.len(), 1, "the re-listed cycle PATCHed once");
 }
 
+#[test]
+fn a_full_window_relists_even_when_the_filter_drops_rows_from_it() {
+    let request = OnceRequest {
+        issue: 10021,
+        host: None,
+        sweep_id: None,
+        cached: Some("42@2026-10-01T05:00:00Z".into()),
+    };
+    for (filtered_out, listings) in [(WINDOW_PAGE - 2, 1), (WINDOW_PAGE - 1, 2)] {
+        let mut forge = MemoryForge {
+            comments: vec![Comment {
+                updated_at: Some("2026-10-01T05:00:00Z".into()),
+                ..comment(42, MARKER)
+            }],
+            filtered_out,
+            ..MemoryForge::default()
+        };
+        let mut notes = Vec::new();
+        renew_once(&request, &mut forge, Utc::now(), &mut notes);
+        assert_eq!(forge.windows.len(), listings, "{filtered_out}: {notes:?}");
+        assert_eq!(
+            notes[0].contains("lease-fallback=full-window"),
+            listings == 2,
+            "{filtered_out}: {notes:?}"
+        );
+        assert_eq!(forge.patches.len(), 1);
+    }
+}
+
 fn plan() -> LoopPlan {
     LoopPlan {
         issue: 6180,
@@ -467,7 +500,7 @@ impl RenewForge for SharedForge {
         issue: u64,
         window: Option<&str>,
         notes: &mut Vec<String>,
-    ) -> Result<Vec<Comment>, ()> {
+    ) -> Result<Listing, ()> {
         self.0.borrow_mut().comments(issue, window, notes)
     }
 
