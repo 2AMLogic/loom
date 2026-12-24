@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T16:48:48Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T18:07:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -26,6 +26,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository *(held: champion merge-risk hold)*
 - **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
+- **#17798**: build-tree: read the target layout of cargo 1.100 (#17762) *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -96,12 +97,13 @@ Issues currently being built (`loom:building`).
 - **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
+- **#17801**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17798**: build-tree: read the target layout of cargo 1.100 (#17762)
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -121,6 +123,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) — closes #17778 *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository — closes #17657 *(held: champion merge-risk hold)*
 - **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
+- **#17798**: build-tree: read the target layout of cargo 1.100 (#17762) — closes #17762 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -242,6 +245,7 @@ Issues carrying `loom:curated`.
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0 *(curated)*
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains *(curated)*
 - **#17786**: Role-prompt benchmark: after the Codex weekly reset, resume the full batch once to measure its 97 void trials *(curated)* *(held)*
+- **#17801**: [ci-daily] Session and Private-Workspace Docker Fixtures (unfiltered) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -261,15 +265,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 14 |
+| Operator merge-risk holds | 15 |
 | Very important | 3 |
 | Important | 24 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 13 |
+| In Progress (`loom:building`) | 14 |
 | Held, no other bucket | 26 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 14 |
-| Curated | 116 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 15 |
+| Curated | 117 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
