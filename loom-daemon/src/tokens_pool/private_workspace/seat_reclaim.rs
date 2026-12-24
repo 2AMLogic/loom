@@ -34,7 +34,13 @@
 //!   may hold a commit that neither the checkout's own HEAD nor the clone's
 //!   live origin reaches — the operator's ruling keeps an amended or
 //!   reset-away draft while anything still names it — and an entry the pass
-//!   cannot classify or read keeps the checkout too.
+//!   cannot classify or read keeps the checkout too. Last, the checkout must
+//!   hold no Git repository of its own (#17651): `git status` lists nothing
+//!   under an ignored directory and never a `.git` entry, so a repository
+//!   initialized under an ignored `target/` leaves its parent clean while
+//!   `git worktree remove` deletes it. A `.git` entry or a bare repository
+//!   anywhere below the checkout keeps it, and so does a directory the
+//!   search cannot read.
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
 //!   stranded detached commit or stash, and unused past
@@ -1311,6 +1317,23 @@ fn inspect_entry(
             let (past, _) = check_grace_period(merged.with_timezone(&Utc), args.grace_secs, now);
             if !past {
                 preserve(outcome, id, "merged PR grace period not passed");
+                return Ok(false);
+            }
+            // What status cannot see (#17651): a repository under an ignored
+            // directory is deleted with the checkout and exists nowhere
+            // else. The search reads every directory of the checkout, so it
+            // runs last, for a checkout the size walk below reads anyway.
+            let nested = match repository::nested_repository(canonical) {
+                None => None,
+                Some(repository::NestedRepository::Found(path)) => {
+                    Some(format!("contains a nested Git repository ({path})"))
+                }
+                Some(repository::NestedRepository::Unreadable { path, error }) => {
+                    Some(format!("nested Git repository check incomplete ({path}: {error})"))
+                }
+            };
+            if let Some(reason) = nested {
+                preserve(outcome, id, &reason);
                 return Ok(false);
             }
             let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
@@ -3088,7 +3111,7 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_git_helpers::{configure, git_out, run as raw_git};
+    use crate::test_git_helpers::{configure, git_command, git_out, run as raw_git};
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
     use chrono::Duration;
     use std::process::Command;
@@ -3609,6 +3632,576 @@ mod tests {
             .unwrap()
             .iter()
             .any(|w| w.path == child && w.locked));
+    }
+
+    // ===================================================================
+    // Repositories no seat inventory registers (#17651)
+    // ===================================================================
+
+    /// The forge answer of a checkout whose PR merged long past any grace.
+    fn merged_long_ago(_: &Path, _: &str, _: &str, _: &str) -> PrAtHead {
+        PrAtHead::Merged(merged_days_ago(30))
+    }
+
+    fn clean_to_git(checkout: &Path) -> bool {
+        raw_git(checkout, &["status", "--porcelain=v1", "--untracked-files=all"]).is_empty()
+    }
+
+    fn kept_reason(outcome: &SeatReclaimOutcome, path: &str) -> String {
+        let note = outcome
+            .checkouts
+            .iter()
+            .find(|note| note.path == path)
+            .unwrap_or_else(|| panic!("no note for {path}: {outcome:?}"));
+        assert_eq!(note.disposition, PRESERVED, "{path}");
+        note.reason.clone()
+    }
+
+    /// #17651: a repository under an ignored directory is invisible to its
+    /// parent's status, and `git worktree remove` deleted it with the
+    /// parent. Every parent here is published, at a merged PR past grace
+    /// and clean to Git, so only the nested repository can keep it — and the
+    /// control, holding ordinary ignored build output under the same
+    /// conditions, still goes.
+    #[test]
+    fn a_repository_nested_in_an_ignored_directory_keeps_an_otherwise_eligible_checkout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let remote_tip = raw_git(&volume.remote, &["rev-parse", "refs/heads/main"]);
+        let external = volume._temp.path().join("external.git");
+
+        let forms = ["git-directory", "git-file", "bare"];
+        let mut parents = Vec::new();
+        for form in forms {
+            let parent = volume.worktree(form, true);
+            std::fs::create_dir(parent.join("target")).unwrap();
+            let probe = parent.join("target/probe");
+            let target = parent.join("target");
+            match form {
+                "git-directory" => raw_git(&target, &["init", "-b", "main", "probe"]),
+                "git-file" => raw_git(
+                    &target,
+                    &[
+                        "init",
+                        "-b",
+                        "main",
+                        "--separate-git-dir",
+                        external.to_str().unwrap(),
+                        "probe",
+                    ],
+                ),
+                _ => {
+                    raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"])
+                }
+            };
+            if form != "bare" {
+                // A commit and a later edit that exist nowhere else.
+                configure(&probe);
+                std::fs::write(probe.join("note.md"), "committed\n").unwrap();
+                raw_git(&probe, &["add", "."]);
+                raw_git(&probe, &["commit", "-m", "inner"]);
+                std::fs::write(probe.join("note.md"), "edited\n").unwrap();
+                assert_eq!(raw_git(&probe, &["status", "--porcelain"]), "M note.md");
+            }
+            assert!(clean_to_git(&parent), "{form}: the parent's status sees nothing");
+            parents.push((form, parent, probe));
+        }
+        assert!(parents[0].2.join(".git").is_dir() && parents[1].2.join(".git").is_file());
+        let control = volume.worktree("build-output", true);
+        std::fs::create_dir_all(control.join("target/debug")).unwrap();
+        std::fs::write(control.join("target/debug/app.o"), "ordinary build output").unwrap();
+        // Plain files that only share the names of Git's directories.
+        for name in ["objects", "refs"] {
+            std::fs::write(control.join("target/debug").join(name), "").unwrap();
+        }
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert!(!control.exists(), "ordinary ignored build output keeps nothing");
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.worktrees_scanned, 4);
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        assert_eq!(outcome.removed[0].kind, "worktree");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+
+        let reason = "contains a nested Git repository (target/probe)";
+        assert_eq!(outcome.preserved, [reason; 3]);
+        let registered = repository::worktree_entries(&repo).unwrap();
+        let reported = outcome.kept_checkouts();
+        for (form, parent, probe) in &parents {
+            let id = format!("repo/.loom/worktrees/{form}");
+            assert!(registered.iter().any(|entry| &entry.path == parent), "{form}");
+            assert_eq!(kept_reason(&outcome, &id), reason, "{form}");
+            assert!(reported.contains(&format!("{id}: {reason} (preserved)")), "{reported:?}");
+            if *form == "bare" {
+                assert_eq!(raw_git(probe, &["rev-parse", "refs/heads/main"]), remote_tip);
+            } else {
+                assert_eq!(std::fs::read_to_string(probe.join("note.md")).unwrap(), "edited\n");
+                assert_eq!(raw_git(probe, &["status", "--porcelain"]), "M note.md");
+                assert_eq!(raw_git(probe, &["log", "--format=%s"]), "inner");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_at_a_gitlink_keeps_its_unpublished_ref() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let parent = volume.worktree("gitlink", false);
+        let target = "target/probe";
+        let tip = raw_git(&volume.remote, &["rev-parse", "main"]);
+        raw_git(
+            &parent,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &tip,
+                target,
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "Record the submodule commit"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+
+        let probe = parent.join(target);
+        raw_git(&parent, &["clone", "--bare", volume.remote.to_str().unwrap(), target]);
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/gitlink"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&volume.repo())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
+        );
+    }
+
+    /// #17651: a bare repository may keep its objects outside its own
+    /// directory (`GIT_OBJECT_DIRECTORY`), so `HEAD` and `refs` have no
+    /// `objects` beside them. Removing the parent would still delete the only
+    /// copy of its private ref and of the object pool next to it. The
+    /// control's plain files with Git's names keep nothing in the same pass.
+    #[test]
+    fn a_bare_repository_with_its_objects_elsewhere_keeps_its_unpublished_ref() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("objects-elsewhere", true);
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        // Only the inner repository's own commands learn where its objects are.
+        let inner = |args: &[&str]| {
+            let output = git_command(&target, args)
+                .env("GIT_OBJECT_DIRECTORY", target.join("pool"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let remote = volume.remote.to_str().unwrap();
+        inner(&["init", "--bare", "-b", "main", "probe"]);
+        inner(&[
+            "--git-dir=probe",
+            "fetch",
+            "--",
+            remote,
+            "main:refs/heads/main",
+        ]);
+        let draft = inner(&[
+            "--git-dir=probe",
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "main",
+            "-m",
+            "nested private draft",
+        ]);
+        inner(&[
+            "--git-dir=probe",
+            "update-ref",
+            "refs/heads/private",
+            &draft,
+        ]);
+        assert_eq!(inner(&["--git-dir=probe", "rev-parse", "--is-bare-repository"]), "true");
+        assert!(!target.join("probe/objects").exists() && target.join("pool/pack").is_dir());
+        assert!(clean_to_git(&parent));
+
+        let control = volume.worktree("build-output", true);
+        std::fs::create_dir_all(control.join("target/debug")).unwrap();
+        for name in ["HEAD", "objects", "refs"] {
+            std::fs::write(control.join("target/debug").join(name), "").unwrap();
+        }
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert!(!control.exists(), "plain files named like Git's directories keep nothing");
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/objects-elsewhere"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            inner(&["--git-dir=probe", "log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} nested private draft")
+        );
+    }
+
+    #[test]
+    fn reclaim_preserves_symlinked_bare_storage_and_removes_a_build_manifest() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("linked-storage", false);
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let probe = target.join("probe");
+        raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+        for (name, sibling) in [("objects", "pool"), ("refs", "references")] {
+            std::fs::rename(probe.join(name), target.join(sibling)).unwrap();
+            symlink(Path::new("..").join(sibling), probe.join(name)).unwrap();
+        }
+        // The parent can restore every file and link in probe itself. The
+        // sibling directories behind the links still hold the only draft.
+        raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+        raw_git(&parent, &["commit", "-m", "Record bare fixture with storage links"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+        assert_eq!(raw_git(&probe, &["rev-parse", "--is-bare-repository"]), "true");
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let control = volume.worktree("build-output", true);
+        let debug = control.join("target/debug");
+        std::fs::create_dir_all(debug.join("objects")).unwrap();
+        std::fs::write(debug.join("HEAD"), "build manifest version 1\n").unwrap();
+        std::fs::write(debug.join("objects/main.o"), "object code").unwrap();
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+        assert!(!control.exists());
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/linked-storage"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
+        );
+    }
+
+    #[test]
+    fn committed_bare_metadata_keeps_the_parent_when_its_objects_live_elsewhere() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let mut cases = Vec::new();
+        let read = |command: &mut Command| {
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for layout in [
+            "environment",
+            "local-and-environment",
+            "alternates",
+            "linked-pack",
+            "self-contained",
+        ] {
+            let parent = volume.worktree(layout, false);
+            let target = parent.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let probe = target.join("probe");
+            let pool = target.join("pool");
+            raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+            let draft =
+                raw_git(&probe, &["commit-tree", "main^{tree}", "-p", "main", "-m", layout]);
+            raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+            let objects = probe.join("objects");
+            let loose_path = objects.join(&draft[..2]).join(&draft[2..]);
+            let loose_commit = std::fs::read(&loose_path).unwrap();
+            raw_git(&probe, &["repack", "-ad"]);
+            if layout != "self-contained" {
+                std::fs::rename(&objects, &pool).unwrap();
+            }
+            match layout {
+                "local-and-environment" => {
+                    // Even the commit named by the ref is local. Only the
+                    // sibling pool can supply the tree and the parent commit.
+                    std::fs::create_dir_all(loose_path.parent().unwrap()).unwrap();
+                    std::fs::write(loose_path, loose_commit).unwrap();
+                    assert!(git_out(&probe, &["cat-file", "-e", "private"])
+                        .status
+                        .success());
+                    assert!(!git_out(&probe, &["cat-file", "-e", "private:fixture"])
+                        .status
+                        .success());
+                }
+                "alternates" => {
+                    std::fs::create_dir_all(objects.join("info")).unwrap();
+                    std::fs::write(objects.join("info/alternates"), "../../pool\n").unwrap();
+                }
+                "linked-pack" => {
+                    std::fs::create_dir(&objects).unwrap();
+                    symlink("../../pool/pack", objects.join("pack")).unwrap();
+                }
+                _ => {}
+            }
+            raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+            raw_git(&parent, &["commit", "-m", "Record the nested fixture"]);
+            raw_git(&parent, &["push", "origin", "HEAD"]);
+            assert!(clean_to_git(&parent), "{layout}");
+            assert!(!git_out(&volume.remote, &["cat-file", "-e", &draft])
+                .status
+                .success());
+            let mut read_draft = git_command(&probe, &["log", "-1", "--format=%H %s", "private"]);
+            if matches!(layout, "environment" | "local-and-environment") {
+                read_draft.env("GIT_OBJECT_DIRECTORY", &pool);
+            }
+            let expected = format!("{draft} {layout}");
+            assert_eq!(read(&mut read_draft), expected);
+            cases.push((parent, layout, read_draft, expected));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 5);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        let registered = repository::worktree_entries(&repo).unwrap();
+        for (parent, layout, mut read_draft, expected) in cases {
+            assert!(registered.iter().any(|entry| entry.path == parent), "{layout}");
+            assert_eq!(
+                kept_reason(&outcome, &format!("repo/.loom/worktrees/{layout}")),
+                "contains a nested Git repository (target/probe)"
+            );
+            assert_eq!(read(&mut read_draft), expected);
+        }
+    }
+
+    /// #17651: a directory with `HEAD` and `commondir` is a Git directory
+    /// with no `objects` or `refs` of its own, and a committed bare fixture
+    /// can reach private history through `info/grafts`. Removing either
+    /// parent would delete the object pool that holds the only copy.
+    #[test]
+    fn shared_and_grafted_git_directories_keep_their_private_history() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let remote = volume.remote.to_str().unwrap();
+        let tip = raw_git(&volume.remote, &["rev-parse", "main"]);
+        let mut cases = Vec::new();
+
+        for layout in ["commondir", "grafts"] {
+            let parent = volume.worktree(layout, true);
+            let target = parent.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let probe = target.join("probe");
+            let pool = target.join("pool");
+            raw_git(&target, &["clone", "--bare", remote, "probe"]);
+            let draft =
+                raw_git(&probe, &["commit-tree", "main^{tree}", "-p", "main", "-m", "private"]);
+            raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+            raw_git(&probe, &["repack", "-ad"]);
+            std::fs::rename(probe.join("objects"), &pool).unwrap();
+            let history = if layout == "commondir" {
+                // Everything but HEAD moves to a shared directory outside the
+                // checkout, whose objects link leads back into it.
+                let shared = volume._temp.path().join("shared.git");
+                std::fs::rename(&probe, &shared).unwrap();
+                symlink(&pool, shared.join("objects")).unwrap();
+                std::fs::create_dir(&probe).unwrap();
+                std::fs::write(probe.join("HEAD"), format!("{draft}\n")).unwrap();
+                std::fs::write(probe.join("commondir"), format!("{}\n", shared.display())).unwrap();
+                "HEAD"
+            } else {
+                // The committed fixture is complete on its own. Its graft
+                // names a parent that only the sibling pool holds.
+                raw_git(&target, &["clone", "--bare", remote, "clean"]);
+                std::fs::rename(target.join("clean/objects"), probe.join("objects")).unwrap();
+                std::fs::remove_dir_all(target.join("clean")).unwrap();
+                raw_git(&probe, &["update-ref", "-d", "refs/heads/private"]);
+                std::fs::create_dir_all(probe.join("info")).unwrap();
+                std::fs::write(probe.join("info/grafts"), format!("{tip} {draft}\n")).unwrap();
+                raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+                raw_git(&parent, &["commit", "-m", "Record the grafted fixture"]);
+                raw_git(&parent, &["push", "origin", "HEAD"]);
+                "main^"
+            };
+            let mut read = git_command(&probe, &["log", "-1", "--format=%H %s", history]);
+            if layout == "grafts" {
+                read.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &pool);
+            }
+            let out = read.output().unwrap();
+            assert!(out.status.success(), "{layout}: {out:?}");
+            assert_eq!(out.stdout, format!("{draft} private\n").into_bytes(), "{layout}");
+            assert!(clean_to_git(&parent), "{layout}");
+            cases.push((parent, layout, read, out.stdout));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        let registered = repository::worktree_entries(&repo).unwrap();
+        for (parent, layout, mut read, expected) in cases {
+            assert!(registered.iter().any(|entry| entry.path == parent), "{layout}");
+            assert_eq!(
+                kept_reason(&outcome, &format!("repo/.loom/worktrees/{layout}")),
+                "contains a nested Git repository (target/probe)"
+            );
+            assert_eq!(read.output().unwrap().stdout, expected, "{layout}");
+        }
+    }
+
+    /// #17651: an ignored directory the search cannot list may hold a
+    /// repository, so its otherwise eligible parent stays whole and the
+    /// report names the incomplete check. A superuser lists any directory,
+    /// finds the repository, and keeps the parent for that instead.
+    #[test]
+    fn an_ignored_directory_that_cannot_be_read_keeps_the_checkout_and_reports_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("sealed", true);
+        let sealed = parent.join("target/sealed");
+        raw_git(&parent, &["init", "-b", "main", "target/sealed/probe"]);
+        let seal = |mode| {
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        seal(0o000);
+        let expected = if std::fs::read_dir(&sealed).is_ok() {
+            "contains a nested Git repository (target/sealed/probe)"
+        } else {
+            "nested Git repository check incomplete (target/sealed: Permission denied (os error 13))"
+        };
+        assert!(clean_to_git(&parent));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now());
+        seal(0o755);
+        let outcome = outcome.unwrap();
+
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert!(sealed.join("probe/.git/HEAD").is_file(), "nothing under the parent was touched");
+        assert!(parent.join("sealed").is_file());
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(kept_reason(&outcome, "repo/.loom/worktrees/sealed"), expected);
+        assert_eq!(outcome.preserved, [expected]);
+    }
+
+    /// #17651: what the search counts as a repository. A `.git` entry counts
+    /// wherever it is — Git reports none, not even in a tracked directory —
+    /// and a bare repository counts whether or not its parent commits it,
+    /// with or without its own `objects` or `refs`. Build output that merely has an `objects` directory beside a
+    /// plain file called `refs`, and a link out of the checkout count for
+    /// nothing.
+    #[test]
+    fn the_nested_repository_search_counts_only_what_removal_would_destroy() {
+        use repository::{nested_repository, NestedRepository};
+
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let (checkout, outside) = (temp.path().join("checkout"), temp.path().join("outside"));
+        for repo in [&checkout, &outside] {
+            std::fs::create_dir(repo).unwrap();
+            raw_git(repo, &["init", "-b", "main"]);
+            configure(repo);
+        }
+        let fixture_path = "tests/fixture.git";
+        let fixture = checkout.join(fixture_path);
+        std::fs::create_dir_all(fixture.join("objects")).unwrap();
+        std::fs::write(fixture.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(fixture.join("objects/fixture.pack"), "committed").unwrap();
+        std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(checkout.join("tests/case.rs"), "tracked").unwrap();
+        raw_git(&checkout, &["add", "."]);
+        raw_git(&checkout, &["commit", "-m", "fixture"]);
+        std::fs::create_dir_all(checkout.join("target/debug/objects")).unwrap();
+        std::fs::write(checkout.join("target/debug/objects/app.o"), "output").unwrap();
+        std::fs::write(checkout.join("target/debug/refs"), "a file, not Git's directory").unwrap();
+        std::os::unix::fs::symlink(&outside, checkout.join("target/link")).unwrap();
+        let found = |path: &str| Some(NestedRepository::Found(path.into()));
+        assert_eq!(nested_repository(&checkout), found(fixture_path));
+        raw_git(&checkout, &["rm", "-r", "-q", fixture_path]);
+        raw_git(&checkout, &["commit", "-m", "drop the fixture"]);
+        assert_eq!(nested_repository(&checkout), None);
+
+        // `HEAD` beside `commondir` is enough, whatever either one holds.
+        let shared = checkout.join("target/shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("commondir"), "../elsewhere\n").unwrap();
+        assert_eq!(nested_repository(&checkout), None);
+        std::fs::write(shared.join("HEAD"), "unrecognized").unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/shared"));
+        std::fs::remove_dir_all(&shared).unwrap();
+
+        // A Git directory whose objects live elsewhere has none of its own.
+        let split = checkout.join("target/split");
+        std::fs::create_dir_all(split.join("refs")).unwrap();
+        std::fs::write(split.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/split"));
+        let detached = raw_git(&checkout, &["rev-parse", "HEAD"]);
+        std::fs::write(split.join("HEAD"), detached).unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/split"));
+        std::fs::remove_dir_all(&split).unwrap();
+
+        raw_git(&checkout, &["init", "-b", "main", "tests"]);
+        assert!(clean_to_git(&checkout), "Git lists no `.git` entry, tracked directory or not");
+        assert_eq!(nested_repository(&checkout), found("tests"));
     }
 
     #[test]

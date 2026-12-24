@@ -1614,8 +1614,8 @@ fn is_null_object_id(token: &[u8]) -> bool {
     token.iter().all(|&byte| byte == b'0')
 }
 
-/// A bounded read of one regular file, through no symlink and no FIFO.
-fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+/// Read at most `limit` bytes of a regular file, through no symlink or FIFO.
+fn read_admin_prefix(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let kind = std::fs::symlink_metadata(path)
         .map_err(|_| "unreadable")?
         .file_type();
@@ -1631,9 +1631,14 @@ fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
         return Err("not a regular file");
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| "unreadable")?;
+    Ok(bytes)
+}
+
+fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let bytes = read_admin_prefix(path, limit + 1)?;
     if bytes.len() as u64 > limit {
         return Err("too large");
     }
@@ -3305,6 +3310,115 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
         })
         .map(str::to_owned)
         .collect())
+}
+
+/// A Git repository inside a checkout that the checkout's own status never
+/// reports (#17651), or where the search for one stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NestedRepository {
+    /// A repository, by its bounded path relative to the checkout.
+    Found(String),
+    /// The bounded relative path where inspection failed, and the error.
+    Unreadable { path: String, error: String },
+}
+
+/// Search `checkout` for a Git repository that removing the checkout would
+/// delete (#17651). [`worktree_status`] cannot see one: status lists nothing
+/// under an ignored directory and never a `.git` entry, so a repository
+/// initialized under an ignored `target/` — or inside a tracked directory —
+/// leaves the checkout clean while its commits and edits exist nowhere else.
+///
+/// These shapes count, anywhere below the checkout's own `.git`:
+///
+/// - an entry named `.git`, whatever its type: a repository's directory, the
+///   gitfile of a checkout whose Git directory is elsewhere, or a link to
+///   one. Git tracks no path of that name, so nothing vouches for it;
+/// - a bare repository, including one with linked or separate storage. Both
+///   storage directories (`objects` and `refs`) also protect a repository
+///   with a damaged `HEAD`. With only one directory or with storage links,
+///   look for a Git `HEAD` to distinguish the layout from build output;
+/// - `HEAD` beside `commondir`, whose objects and refs live in the Git
+///   directory that file names. Neither file is read.
+///
+/// Committed bare fixtures count too: no parent commit vouches for what a
+/// repository can reach, so their checkouts are never reclaimed.
+pub(super) fn nested_repository(checkout: &Path) -> Option<NestedRepository> {
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let shown = || {
+            bounded_entry_name(if relative.as_os_str().is_empty() {
+                OsStr::new(".")
+            } else {
+                relative.as_os_str()
+            })
+        };
+        match directory_holds_repository(checkout, &relative, &mut pending) {
+            Ok(true) => return Some(NestedRepository::Found(shown())),
+            Ok(false) => {}
+            Err(error) => {
+                return Some(NestedRepository::Unreadable {
+                    path: shown(),
+                    error: error.to_string(),
+                })
+            }
+        }
+    }
+    None
+}
+
+fn directory_holds_repository(
+    checkout: &Path,
+    relative: &Path,
+    pending: &mut Vec<PathBuf>,
+) -> Result<bool> {
+    let dir = checkout.join(relative);
+    let nested = !relative.as_os_str().is_empty();
+    let mut head = None;
+    let mut common_dir = false;
+    let mut storage_dirs = 0;
+    let mut linked_storage = false;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            if nested {
+                return Ok(true);
+            }
+            continue;
+        }
+        let kind = entry.file_type()?;
+        match name.to_str() {
+            Some("HEAD") => head = Some(kind),
+            Some("commondir") => common_dir = true,
+            Some("objects" | "refs") if kind.is_symlink() => linked_storage = true,
+            Some("objects" | "refs") if kind.is_dir() => storage_dirs += 1,
+            _ => {}
+        }
+        if kind.is_dir() {
+            pending.push(relative.join(name));
+        }
+    }
+    Ok(nested
+        && (storage_dirs == 2
+            || common_dir && head.is_some()
+            || (storage_dirs > 0 || linked_storage) && has_git_head(&dir, head)?))
+}
+
+/// Git writes HEAD as a symbolic ref or a detached object ID. Older Git
+/// layouts can use a symlink. Recognize the link without opening its target.
+fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<bool> {
+    let Some(kind) = kind else { return Ok(false) };
+    if !kind.is_file() {
+        return Ok(kind.is_symlink());
+    }
+    // A symbolic HEAD starts with its ref prefix. Bound the read because a
+    // candidate named HEAD may instead be a large build artifact.
+    let bytes = read_admin_prefix(&dir.join("HEAD"), 256).map_err(std::io::Error::other)?;
+    let head = bytes.trim_ascii_end();
+    Ok(is_object_id(head)
+        || head
+            .strip_prefix(b"ref:")
+            .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
 }
 
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
