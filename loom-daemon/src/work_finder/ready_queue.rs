@@ -1,16 +1,14 @@
-//! Per-issue ready-queue recording for the multi-workspace tick (Issue #8852).
+//! Per-issue ready-queue recording (Issue #8852).
 //!
-//! `tick_multi_with_sharding` already decides, for every ready issue it lists,
-//! whether to skip, defer, or dispatch it, and bumps one [`super::TickReport`]
-//! counter for each outcome. This module records the same outcome **per
-//! issue**, next to the counter bump, so the operator can see which issue is
-//! next and what is holding each one.
+//! The step tick (`step_dispatch::tick`) records one
+//! [`TickQueueRow`] per item it lists, with the item's ordering keys and, once
+//! the tick decides, what it did with it, so the operator can see which issue
+//! is next and what is holding each one.
 //!
-//! Rows are ranked with [`super::candidate_cmp`], the comparator the tick
-//! itself sorts dispatch candidates with, so the queue order is the real
-//! dispatch order and is never re-derived here. Issues dropped before the sort
-//! (skip labels, backoff, peer claims, …) are ranked by the same comparator,
-//! which shows where they would sit once unblocked.
+//! Rows are ranked with [`super::candidate_cmp`], the comparator the queue is
+//! published in, so the queue order is never re-derived here. An item the
+//! classification or the draw passed is ranked by the same comparator, which
+//! shows where it would sit once unblocked.
 
 use std::path::PathBuf;
 
@@ -25,8 +23,8 @@ use super::{candidate_cmp, PriorityCandidate, WorkItem};
 pub struct TickQueueRow {
     /// The ordering keys, exactly as dispatch uses them.
     pub key: PriorityCandidate,
-    /// What the tick did with it. `None` only while a candidate is waiting
-    /// for pass 2; [`finish`] treats a still-`None` row as a capacity deferral.
+    /// What the tick did with it. `None` only until the tick decides;
+    /// [`finish`] treats a still-`None` row as a capacity deferral.
     pub disposition: Option<QueueDisposition>,
     /// Specifics (park label, open PR number, error text).
     pub detail: Option<String>,
@@ -51,26 +49,13 @@ pub struct TickQueueRow {
     pub step: Option<crate::work_finder::step_item::Step>,
 }
 
-/// The quiet resolution of `item`'s story points: [`PointsLabels::value`] —
-/// `None` for absent, out-of-vocabulary, and stacked labels, with **no log**
-/// (unlike `resolve_story_points`). The listing re-reads every ready issue
-/// every tick, so a curation defect here would otherwise warn per tick,
-/// duplicating the loud warn the dispatch path already emits for the same
-/// issue.
-fn points_of(item: &WorkItem) -> Option<u32> {
-    crate::story_points::classify_points_labels(&item.labels).value()
-}
-
-/// The ordering keys for `item` in workspace `idx`. Every candidate key —
-/// the view's and dispatch's — is built here, so the two cannot drift. The
-/// level comes only from the item's own `loom:important` /
-/// `loom:very-important` label (#11508): no star, inheritance or red-main
-/// bridge.
+/// The ordering keys for `item` in workspace `idx`. The level comes only
+/// from the item's own `loom:important` / `loom:very-important` label
+/// (#11508).
 ///
 /// `repo_red` is whether that repo's `main` is verified red this tick
 /// (#9244): [`PriorityCandidate::main_red_fix`] is set only then, so a marker
-/// on a green repo is inert. It is the leading ordering key (#11547) and the
-/// three red-main gate bypasses; on a green repo it is neither.
+/// on a green repo is inert. It is the leading ordering key (#11547).
 #[must_use]
 pub fn key_of(
     idx: usize,
@@ -88,12 +73,10 @@ pub fn key_of(
     }
 }
 
-/// Sort one workspace's ready items into the in-workspace order (#11103):
-/// verified red-main fix first (#11547), level, oldest `createdAt`, issue
-/// number. The single-workspace tick's ordering; the multi-workspace tick
-/// applies the same order inside each drawn workspace. `repo_red` is whether
-/// the repo's `main` is verified red this tick (`main_red_fix::evaluate`'s
-/// return): on a green repo the marker has no effect on the order.
+/// Sort one workspace's items into the in-workspace order (#11103): verified
+/// red-main fix first (#11547), level, oldest `createdAt`, issue number.
+/// `repo_red` is whether the repo's `main` is verified red this tick: on a
+/// green repo the marker has no effect on the order.
 pub fn sort_lanes(items: &mut [WorkItem], repo_red: bool) {
     items.sort_by(|a, b| {
         super::workspace_draw::in_workspace_cmp(
@@ -103,8 +86,8 @@ pub fn sort_lanes(items: &mut [WorkItem], repo_red: bool) {
     });
 }
 
-/// The dispatch-order seam (Issue #9288), re-exported beside [`key_of`]:
-/// [`candidate_cmp`] is the lexicographic compare of [`candidate_keys`].
+/// The dispatch-order seam (Issue #9288): [`candidate_cmp`] is the
+/// lexicographic compare of [`candidate_keys`].
 pub use super::ordering::{candidate_keys, CandidateKey, KeyValue};
 
 /// The comparator's key names, in order — the plan's `ordering`.
@@ -128,59 +111,7 @@ pub fn plan_keys(c: &PriorityCandidate) -> Vec<PlanKey> {
         .collect()
 }
 
-/// Record a ready issue the tick dropped before the global sort, with no
-/// time-boxed hold expiry. Mirrors [`record_skip_held`] with `held_until:
-/// None` — the common case, every disposition but the five Issue #9311
-/// tracks an expiry for.
-pub fn record_skip(
-    rows: &mut Vec<TickQueueRow>,
-    key: PriorityCandidate,
-    item: &WorkItem,
-    disposition: QueueDisposition,
-    detail: Option<String>,
-) {
-    record_skip_held(rows, key, item, disposition, detail, None);
-}
-
-/// [`record_skip`] plus a time-boxed hold's absolute expiry (Issue #9311):
-/// `RecheckInterval`, `DispatchBackoff`/`OpenPrBackoff`, `NoopCooldown`,
-/// `Declined`, or `PrlessRetry`, when known.
-pub fn record_skip_held(
-    rows: &mut Vec<TickQueueRow>,
-    key: PriorityCandidate,
-    item: &WorkItem,
-    disposition: QueueDisposition,
-    detail: Option<String>,
-    held_until: Option<DateTime<Utc>>,
-) {
-    rows.push(TickQueueRow {
-        key,
-        disposition: Some(disposition),
-        detail,
-        updated_at: item.updated_at.clone(),
-        held_until,
-        story_points: points_of(item),
-        step: None,
-    });
-}
-
-/// Record a ready issue that entered the dispatch candidate list. Pass 2
-/// resolves its disposition with [`resolve`]. Never carries a `held_until`:
-/// only a pass-1 skip can, and a dispatched/deferred candidate is never a
-/// time-boxed hold.
-pub fn record_candidate(rows: &mut Vec<TickQueueRow>, key: &PriorityCandidate, item: &WorkItem) {
-    rows.push(TickQueueRow {
-        key: key.clone(),
-        disposition: None,
-        detail: None,
-        updated_at: item.updated_at.clone(),
-        held_until: None,
-        story_points: points_of(item),
-        step: None,
-    });
-}
-
-/// Set the pass-2 outcome for candidate `cand`.
+/// Set the outcome for candidate `cand` whose row is still undecided.
 pub fn resolve(
     rows: &mut [TickQueueRow],
     cand: &PriorityCandidate,
@@ -194,30 +125,6 @@ pub fn resolve(
     }) {
         row.disposition = Some(disposition);
         row.detail = detail;
-    }
-}
-
-/// The first label on `item` that parks it, for the `Parked` row's detail.
-#[must_use]
-pub fn park_label(item: &WorkItem, extra_skip_labels: &[String]) -> Option<String> {
-    item.labels
-        .iter()
-        .find(|l| {
-            super::SKIP_LABELS.contains(&l.as_str()) || extra_skip_labels.iter().any(|x| x == *l)
-        })
-        .cloned()
-}
-
-/// Truncate free-form error text so one row stays one line on a dashboard.
-#[must_use]
-pub fn short_detail(text: &str) -> String {
-    const MAX: usize = 160;
-    let line = text.lines().next().unwrap_or_default();
-    if line.chars().count() <= MAX {
-        line.to_string()
-    } else {
-        let cut: String = line.chars().take(MAX).collect();
-        format!("{cut}…")
     }
 }
 

@@ -37,7 +37,8 @@ bench.py plan --set full --roles judge --runtimes codex --arms stock,auto --repe
 ```
 
 Seats and roots are the existing knobs: `LOOM_BENCH_CLAUDE_SEATS`, `LOOM_BENCH_CODEX_PROFILES`,
-`LOOM_BENCH_ROOT` and `KICAD_TOOLS_REPO`.
+`LOOM_BENCH_ROOT` and `KICAD_TOOLS_REPO`. From a linked worktree, set `KICAD_TOOLS_REPO`
+explicitly: its default is a sibling of the checkout root, which `.loom/worktrees/` is not.
 
 ## Result files
 
@@ -50,6 +51,9 @@ Seats and roots are the existing knobs: `LOOM_BENCH_CLAUDE_SEATS`, `LOOM_BENCH_C
 - Failures and timeouts are measured runs with their verdict. A void (`runner_error`,
   `grader_exception`, `harness_exception`) carries a reason and is never counted as a run.
   One failing grader does not stop the batch.
+- `attempts`: the Codex profiles that exited before a first turn (a spent or rate-limited
+  subscription). The trial is run again on the next profile, up to five times, and is a
+  void only if they all refuse.
 
 Codex `exec --json` does not report the served model snapshot, so a Codex trial carries the
 requested model and the CLI version only.
@@ -68,6 +72,16 @@ being compared. `--json` prints the report as data.
 `results/december-2026-08.json` holds the original numbers, transcribed from
 `docs/research/scaffolding-ablation-2026-12.md` by `import_december_doc.py`. It has one run
 per cell, so every December cell is flagged "not enough runs" next to a 3-repeat rerun.
+
+## Hosting a run
+
+Start a batch from a plain shell, or from an `env -i` that carries only `HOME`, `PATH` and
+the knobs above. `run` drops a dispatching session's `LOOM_ROLE`, `LOOM_STEP_*` and
+workspace handles, but nothing else from its environment.
+
+The full set takes longer than one agent step (~3.2 h at 6 parallel from the December wall
+times) and `run` has no resume, so it needs a host that outlives the step. Run the small
+set first and continue only if its trials complete.
 
 ## Tests (no model calls)
 

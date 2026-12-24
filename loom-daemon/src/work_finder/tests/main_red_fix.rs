@@ -1,7 +1,11 @@
 //! The red-main-fix lane (#9244 §6): a halted repo admits only its fixes on
-//! a verified-red `main`, and the CI fallback when the gate is disabled.
-//! #11547: while `main` is verified red the fix leads the dispatch order; on
-//! a green `main` the marker reorders nothing.
+//! a verified-red `main`, the CI fallback when the gate is disabled, and
+//! #10118's unpromoted fixes and escalation, through
+//! [`evaluate`](crate::work_finder::main_red_fix::evaluate) —
+//! the one call the step tick makes per repo
+//! (`step_dispatch::driver::list_one`). The order and admission the old
+//! `loom:issue` tick gave the lane are the step engine's now
+//! (`step_dispatch::item_draw_tests`, `step_dispatch::driver_tests`).
 
 use super::*;
 use crate::work_finder::main_red_fix::latest_run_is_failure;
@@ -30,121 +34,6 @@ fn the_marker_is_line_anchored() {
     assert!(!issue(1).is_main_red_fix());
     let quoted = issue(2).with_body(Some("Add `<!-- loom:main-red-fix -->` to it".into()));
     assert!(!quoted.is_main_red_fix(), "prose quoting the marker does not fire");
-}
-
-fn very_important(item: WorkItem) -> WorkItem {
-    let mut item = item;
-    item.labels.push("loom:very-important".into());
-    item
-}
-
-#[test]
-fn the_marker_leads_the_order_only_on_a_red_main() {
-    // The fix (#9) is newer than #1. #11547: on a verified-red repo the fix
-    // goes first anyway; on a green repo age decides.
-    let items = || {
-        vec![
-            dated(issue(1), "2026-01-01T00:00:00Z"),
-            dated(fix(9), "2026-09-01T00:00:00Z"),
-        ]
-    };
-    let mut multi = vec![(FakeSource::once(items()), RecordingDispatcher::default())];
-    let report = tick_multi_with_build_backoff(&mut multi, &[1], 1, &[false], None, &[RED], &[]);
-    assert_eq!(report.dispatched, 1);
-    assert_eq!(multi[0].1.dispatched, vec![9], "red main: the fix leads");
-
-    // Single-workspace path: red leads with the fix, green keeps age order.
-    for (lane, want) in [(RED, 9), (RedMainLane::default(), 1)] {
-        let mut dispatcher = RecordingDispatcher::default();
-        let src = &mut FakeSource::once(items());
-        tick_with_lanes(src, &mut dispatcher, 1, false, lane).unwrap();
-        assert_eq!(dispatcher.dispatched, vec![want], "{lane:?}");
-    }
-
-    // Labelled very-important, the fix goes first (red or green).
-    let labelled = || {
-        vec![
-            dated(issue(1), "2026-01-01T00:00:00Z"),
-            dated(very_important(fix(9)), "2026-09-01T00:00:00Z"),
-        ]
-    };
-    let mut multi = vec![(FakeSource::once(labelled()), RecordingDispatcher::default())];
-    tick_multi(&mut multi, &[1], 1, &[false]);
-    assert_eq!(multi[0].1.dispatched, vec![9]);
-}
-
-#[test]
-fn a_labelled_red_main_fix_outranks_an_important_issue_without_going_over_the_cap() {
-    // The very-important fix goes first and nothing goes over the cap of 1.
-    let important = WorkItem::new(5, vec!["loom:important".into()]);
-    let items = vec![very_important(fix(9)), important];
-    let mut multi = vec![(FakeSource::once(items), RecordingDispatcher::default())];
-    tick_multi_with_build_backoff(&mut multi, &[1], 1, &[false], None, &[RED], &[]);
-    assert_eq!(multi[0].1.dispatched, vec![9]);
-}
-
-#[test]
-fn a_halted_red_repo_admits_its_fixes_and_nothing_else() {
-    let important = WorkItem::new(5, vec!["loom:important".into()]);
-    let items = || vec![issue(1), important.clone(), fix(9)];
-
-    let mut multi = vec![(FakeSource::once(items()), RecordingDispatcher::default())];
-    let report = tick_multi_with_build_backoff(&mut multi, &[1], 10, &[true], None, &[RED], &[]);
-    assert!(report.halted, "report.halted semantics are unchanged");
-    assert_eq!(multi[0].1.dispatched, vec![9], "only the fix is admitted");
-    let rows = ready_queue::finish(&report.queue, &[]);
-    let halted: Vec<u32> = rows
-        .iter()
-        .filter(|r| r.disposition == Qd::WorkspaceHalted)
-        .map(|r| r.issue)
-        .collect();
-    assert_eq!(halted, vec![5, 1], "the important issue waits with the rest (ranked first)");
-    assert!(rows
-        .iter()
-        .any(|r| r.issue == 9 && r.disposition == Qd::Dispatched));
-
-    let mut dispatcher = RecordingDispatcher::default();
-    let src = &mut FakeSource::once(items());
-    let report = tick_with_lanes(src, &mut dispatcher, 10, true, RED).unwrap();
-    assert!(report.halted);
-    assert_eq!(dispatcher.dispatched, vec![9]);
-}
-
-#[test]
-fn a_hold_that_is_not_a_verified_red_main_admits_nothing() {
-    // Gate in flight / drain / breaker / pool hold: `halted` without (or on
-    // top of) a verified red main. Nothing is admitted, fixes included.
-    for lane in [
-        RedMainLane::default(),
-        RedMainLane {
-            other_hold: true,
-            ..RED
-        },
-    ] {
-        let mut multi = vec![(FakeSource::once(vec![fix(9)]), RecordingDispatcher::default())];
-        let report =
-            tick_multi_with_build_backoff(&mut multi, &[1], 10, &[true], None, &[lane], &[]);
-        assert!(multi[0].1.dispatched.is_empty(), "{lane:?}");
-        assert!(report.halted);
-
-        let mut dispatcher = RecordingDispatcher::default();
-        let src = &mut FakeSource::once(vec![fix(9)]);
-        tick_with_lanes(src, &mut dispatcher, 10, true, lane).unwrap();
-        assert!(dispatcher.dispatched.is_empty(), "{lane:?}");
-    }
-}
-
-#[test]
-fn a_red_main_fix_waits_for_capacity_when_the_cap_is_full() {
-    let mut multi = vec![(
-        FakeSource::once(vec![fix(9)]),
-        RecordingDispatcher {
-            in_flight: [1000, 1001].into_iter().collect(),
-            ..RecordingDispatcher::default()
-        },
-    )];
-    let report = tick_multi_with_build_backoff(&mut multi, &[1], 2, &[false], None, &[RED], &[]);
-    assert_eq!((report.dispatched, report.deferred_capacity), (0, 1));
 }
 
 #[test]
@@ -247,64 +136,89 @@ fn merge(ready: Vec<WorkItem>, rows: Vec<WorkItem>) -> Vec<WorkItem> {
     merge_red_fix_candidates(ready, rows, |a| policy.trusts(a))
 }
 
-/// Run one multi-workspace tick over `items` with `lane`; return what was
-/// dispatched and the tick's `seen` count.
-fn multi_tick(
-    items: Vec<WorkItem>,
-    lane: RedMainLane,
-    halted: bool,
+/// A [`WorkDispatcher`] recording what the lane asks of it.
+#[derive(Default)]
+struct LaneRecorder {
+    in_flight: HashSet<u32>,
+    /// What the CI fallback answers.
     ci_red: bool,
-) -> (Vec<u32>, usize) {
-    let dispatcher = RecordingDispatcher {
-        ci_red,
-        ..RecordingDispatcher::default()
-    };
-    let mut multi = vec![(FakeSource::once(items), dispatcher)];
-    let report = tick_multi_with_build_backoff(&mut multi, &[1], 1, &[halted], None, &[lane], &[]);
-    (multi[0].1.dispatched.clone(), report.seen)
+    /// How many times the CI fallback was asked.
+    ci_reads: std::cell::Cell<usize>,
+    escalations: Vec<(bool, Vec<u32>)>,
+    autofiles: Vec<RedMainLane>,
 }
 
-#[test]
-fn an_unpromoted_fix_is_buildable_on_a_red_repo() {
-    for label in ["loom:triage", "loom:curated"] {
-        let fix = unpromoted(9, label);
-        assert!(fix.is_unpromoted_red_fix(), "{label}");
-        let items = || {
-            vec![
-                dated(issue(1), "2026-01-01T00:00:00Z"),
-                dated(fix.clone(), "2026-09-01T00:00:00Z"),
-            ]
-        };
-        // Red: the fix is a candidate (seen) and leads the order (#11547).
-        assert_eq!(multi_tick(items(), RED, false, false), (vec![9], 2), "{label}");
-        // Red and halted by the gate: it is still admitted, alone.
-        assert_eq!(multi_tick(items(), RED, true, false).0, vec![9], "{label}");
-
-        let mut dispatcher = RecordingDispatcher::default();
-        let src = &mut FakeSource::once(items());
-        let report = tick_with_lanes(src, &mut dispatcher, 1, false, RED).unwrap();
-        assert_eq!((dispatcher.dispatched, report.seen), (vec![9], 2), "{label}");
+impl WorkDispatcher for LaneRecorder {
+    fn in_flight(&self) -> HashSet<u32> {
+        self.in_flight.clone()
+    }
+    fn main_red_via_ci(&self) -> bool {
+        self.ci_reads.set(self.ci_reads.get() + 1);
+        self.ci_red
+    }
+    fn escalate_red_fix(&mut self, red: bool, waiting: &[u32]) {
+        self.escalations.push((red, waiting.to_vec()));
+    }
+    fn autofile_red_main(&mut self, lane: RedMainLane) {
+        self.autofiles.push(lane);
     }
 }
 
-#[test]
-fn an_unpromoted_fix_is_inert_on_a_green_repo() {
-    let items = || vec![issue(1), unpromoted(9, "loom:triage")];
-    // Not a candidate at all: the ordinary issue is dispatched and the fix is
-    // not even counted as seen.
-    assert_eq!(multi_tick(items(), RedMainLane::default(), false, false), (vec![1], 1));
-    // A green repo the gate halted (a non-red hold) admits nothing.
-    assert!(multi_tick(items(), RedMainLane::default(), true, false)
-        .0
-        .is_empty());
-
-    let mut dispatcher = RecordingDispatcher::default();
-    let src = &mut FakeSource::once(items());
-    let lane = RedMainLane::default();
-    let report = tick_with_lanes(src, &mut dispatcher, 5, false, lane).unwrap();
-    assert_eq!((dispatcher.dispatched, report.seen), (vec![1], 1));
+/// [`evaluate`](crate::work_finder::main_red_fix::evaluate) over `items`.
+fn lane_tick(
+    items: Vec<WorkItem>,
+    lane: RedMainLane,
+    dispatcher: &mut LaneRecorder,
+) -> (bool, Vec<u32>) {
+    let mut ready = items;
+    let red = crate::work_finder::main_red_fix::evaluate(lane, &mut ready, dispatcher);
+    (red, ready.iter().map(|i| i.number).collect())
 }
 
+/// Only the verified-red halt, with nothing else holding the repo, still
+/// admits a halted repo's fixes: a green repo, or a gate run in flight, a
+/// drain, a breaker or a pool hold, admits nothing.
+#[test]
+fn only_a_verified_red_main_with_no_other_hold_admits_fixes_while_halted() {
+    assert!(RED.admits_fixes_while_halted());
+    assert!(!RedMainLane::default().admits_fixes_while_halted());
+    assert!(!RedMainLane {
+        other_hold: true,
+        ..RED
+    }
+    .admits_fixes_while_halted());
+}
+
+/// #10118: an unpromoted fix (`loom:triage` / `loom:curated`) is kept as a
+/// candidate while `main` is red and dropped when `main` is green, so a
+/// marker on a green repo is inert.
+#[test]
+fn evaluate_keeps_an_unpromoted_fix_on_a_red_repo_and_drops_it_on_a_green_one() {
+    for label in ["loom:triage", "loom:curated"] {
+        let unpromoted = unpromoted(9, label);
+        assert!(unpromoted.is_unpromoted_red_fix(), "{label}");
+        let items = || {
+            vec![
+                dated(issue(1), "2026-01-01T00:00:00Z"),
+                dated(unpromoted.clone(), "2026-09-01T00:00:00Z"),
+            ]
+        };
+
+        let mut red = LaneRecorder::default();
+        assert_eq!(lane_tick(items(), RED, &mut red), (true, vec![1, 9]), "{label}");
+        assert_eq!(red.ci_reads.get(), 0, "an enabled gate never consults CI");
+
+        let mut green = LaneRecorder::default();
+        assert_eq!(
+            lane_tick(items(), RedMainLane::default(), &mut green),
+            (false, vec![1]),
+            "{label}: on a green repo the fix is not a candidate at all"
+        );
+    }
+}
+
+/// With the gate disabled, the CI fallback decides whether `main` counts as
+/// red, and so whether an unpromoted fix is a candidate at all.
 #[test]
 fn with_the_gate_disabled_ci_decides_whether_an_unpromoted_fix_is_admitted() {
     let gate_off = RedMainLane {
@@ -312,25 +226,37 @@ fn with_the_gate_disabled_ci_decides_whether_an_unpromoted_fix_is_admitted() {
         ..RedMainLane::default()
     };
     let items = || vec![unpromoted(9, "loom:triage")];
-    assert_eq!(multi_tick(items(), gate_off, false, true).0, vec![9], "CI red");
-    assert!(
-        multi_tick(items(), gate_off, false, false).0.is_empty(),
+
+    let mut ci_red = LaneRecorder {
+        ci_red: true,
+        ..LaneRecorder::default()
+    };
+    assert_eq!(lane_tick(items(), gate_off, &mut ci_red), (true, vec![9]), "CI red");
+    assert_eq!(ci_red.ci_reads.get(), 1);
+
+    let mut ci_green = LaneRecorder::default();
+    assert_eq!(
+        lane_tick(items(), gate_off, &mut ci_green),
+        (false, Vec::new()),
         "CI green or unavailable"
     );
 }
 
+/// The escalation is fed with the marker-bearing fixes still waiting on a red
+/// `main`, and with `false` and nothing on a green one. The auto-filer is
+/// asked on every call, with the lane.
 #[test]
-fn an_unpromoted_fix_still_goes_through_the_skip_filters() {
-    for skip in [
-        "loom:blocked",
-        "loom:operator-only",
-        "loom:operator",
-        "loom:operator-decision",
-    ] {
-        let mut fix = unpromoted(9, "loom:triage");
-        fix.labels.push(skip.into());
-        assert!(multi_tick(vec![fix], RED, false, false).0.is_empty(), "{skip}");
-    }
+fn evaluate_feeds_the_escalation_with_the_fixes_waiting_on_a_red_main() {
+    let items = || vec![issue(1), unpromoted(9, "loom:triage"), fix(7)];
+    let mut red = LaneRecorder::default();
+    assert_eq!(lane_tick(items(), RED, &mut red), (true, vec![1, 9, 7]));
+    assert_eq!(red.escalations, vec![(true, vec![9, 7])]);
+    assert_eq!(red.autofiles, vec![RED]);
+
+    let mut green = LaneRecorder::default();
+    assert_eq!(lane_tick(items(), RedMainLane::default(), &mut green), (false, vec![1, 7]));
+    assert_eq!(green.escalations, vec![(false, Vec::new())]);
+    assert_eq!(green.autofiles, vec![RedMainLane::default()]);
 }
 
 #[test]
@@ -399,15 +325,7 @@ fn an_untrusted_authors_marker_is_not_admitted_unpromoted() {
     let numbers: Vec<u32> = merged.iter().map(|i| i.number).collect();
     assert_eq!(numbers, vec![6, 7, 8]);
 
-    // End to end on a red, halted repo: only the trusted fix is dispatched,
-    // and the untrusted one is not even seen.
-    let rows = vec![
-        unpromoted_by(1, "loom:triage", Author::new(Some("mallory"), Some("NONE"))),
-        unpromoted(2, "loom:triage"),
-    ];
-    let (dispatched, seen) = multi_tick(merge(Vec::new(), rows), RED, true, false);
-    assert_eq!(dispatched, vec![2]);
-    assert_eq!(seen, 1);
+    assert_eq!(numbers, vec![6, 7, 8]);
 }
 
 /// The trust policy is consulted only for marker-bearing rows that survive
@@ -474,42 +392,4 @@ fn a_failed_alert_filing_is_retried_with_backoff_until_it_succeeds() {
 
     assert!(watch.observe(at(2100), true, &[9], after).is_empty(), "no refile after success");
     assert!(watch.observe(at(9000), true, &[9], after).is_empty());
-}
-
-/// A dispatcher recording the escalation calls the tick makes.
-#[derive(Default)]
-struct EscalationRecorder {
-    inner: RecordingDispatcher,
-    calls: Vec<(bool, Vec<u32>)>,
-}
-
-impl WorkDispatcher for EscalationRecorder {
-    fn in_flight(&self) -> HashSet<u32> {
-        self.inner.in_flight()
-    }
-    fn dispatch(&mut self, issue: u32) -> Result<bool> {
-        self.inner.dispatch(issue)
-    }
-    fn escalate_red_fix(&mut self, red: bool, waiting: &[u32]) {
-        self.calls.push((red, waiting.to_vec()));
-    }
-}
-
-#[test]
-fn the_tick_feeds_the_escalation_with_the_fixes_waiting_on_a_red_main() {
-    let items = || vec![issue(1), unpromoted(9, "loom:triage"), fix(7)];
-    for (lane, halted, expect) in [
-        (RED, false, (true, vec![9, 7])),
-        (RED, true, (true, vec![9, 7])),
-        (RedMainLane::default(), false, (false, vec![])),
-    ] {
-        let mut multi = vec![(FakeSource::once(items()), EscalationRecorder::default())];
-        tick_multi_with_build_backoff(&mut multi, &[1], 0, &[halted], None, &[lane], &[]);
-        assert_eq!(multi[0].1.calls, vec![expect.clone()], "{lane:?} halted={halted}");
-
-        let mut dispatcher = EscalationRecorder::default();
-        let src = &mut FakeSource::once(items());
-        tick_with_lanes(src, &mut dispatcher, 0, halted, lane).unwrap();
-        assert_eq!(dispatcher.calls, vec![expect], "single: {lane:?} halted={halted}");
-    }
 }
