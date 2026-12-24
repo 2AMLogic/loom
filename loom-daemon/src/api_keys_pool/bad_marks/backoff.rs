@@ -20,26 +20,33 @@
 //! order. The streak, each refusal's step and the hold the marks carry are
 //! recomputed on every insertion from the set of events, in event time:
 //!
-//! * **The latest admission resets the streak.** Refusals before it are
-//!   dropped; they hold nothing and count for nothing. A refusal in the same
-//!   millisecond as an admission is *after* it — kept, counted and held —
-//!   at every comparison ([`Streak::recover`], [`refuse`], the bound): of the
-//!   two errors a tie can cause, probing a key the provider refused in that
-//!   instant is the one not to make. It is also how the store and the
-//!   fleet's exchange order a refusal against a success in one second.
-//! * **A refusal's step is its place** among the refusals after that
-//!   admission, ordered by instant, then model class, then jitter — one total
-//!   order, so two refusals in one millisecond rank the same way whichever is
-//!   counted first.
+//! * **An admission resets the streak of the scopes its success speaks for**
+//!   — the store's own rule for a release ([`recovery_covers`]): the
+//!   refusals of the class the admitted request ran on, and the account-wide
+//!   ones, are dropped when they came before it; they hold nothing and count
+//!   for nothing. A refusal of another class is not that success's to prove
+//!   over: it stays counted and its hold stands, until it lapses, until a
+//!   success on its own class or until a recorded release (#17764). A
+//!   refusal in the same millisecond as an admission is *after* it — kept,
+//!   counted and held — at every comparison ([`Streak::recover`], [`refuse`],
+//!   the bound): of the two errors a tie can cause, probing a key the
+//!   provider refused in that instant is the one not to make. It is also how
+//!   the store and the fleet's exchange order a refusal against a success in
+//!   one second.
+//! * **A refusal's step is its place** among the refusals still counted, of
+//!   every class, ordered by instant, then model class, then jitter — one
+//!   total order, so two refusals in one millisecond rank the same way
+//!   whichever is counted first.
 //! * **Its hold** ends at its second plus that step's backoff with its own
 //!   jitter, drawn once when it is counted and stored with it.
 //! * **A class is held** until the latest of its refusals' holds (a later
 //!   refusal never holds less: its step is higher and its second no
 //!   earlier), unless a recorded release of the scope came after it.
 //!
-//! A late admission therefore brings later refusals back down to their place
-//! in time, and a late refusal moves later ones up; either way the marks are
-//! rewritten to the recomputed holds ([`reconcile`]).
+//! A late admission therefore drops the refusals it speaks for and brings
+//! the refusals after them back down to their place, and a late refusal
+//! moves later ones up; either way the marks are rewritten to the recomputed
+//! holds ([`reconcile`]).
 //!
 //! # Who may shorten a hold
 //!
@@ -71,28 +78,30 @@
 //!   locked update. A log is read again by every pass that ingests it, so a
 //!   refusal is known by the harness's stamp — one already counted at that
 //!   millisecond is the same response read again — and the admissions are
-//!   recorded as the proxy records them, so the events order themselves in
-//!   time whatever order a pass reads them in.
+//!   recorded as the proxy records them, on the launch's class, so the
+//!   events order themselves in time whatever order a pass reads them in.
 //! * A recorded release of a scope ([`superseding_release`]: an operator's
 //!   `unblock`, a success another path saw) decides whether a hold is
 //!   written, never the streak: a refusal it proves over is still counted.
 //!
 //! # The bound
 //!
-//! A streak keeps at most [`STREAK_BOUND`] refusals since its latest
-//! admission, and only the first [`CAP_STEP`] steps differ — every later one
+//! A streak keeps at most [`STREAK_BOUND`] refusals, and only the first
+//! [`CAP_STEP`] steps differ — every later one
 //! is the cap. Past the bound the oldest refusal *after* those first steps is
 //! let go: it is at the cap whatever is counted later, so it is remembered
 //! as a count, the range of instants it falls in and, per class, the latest
 //! instant (its hold is that second plus the cap). The first steps are never
 //! let go. So with refusals only, the result is the same set function at any
 //! size. An admission is exact whenever it falls after every refusal let go
-//! (they are all dropped, and the refusals after it are all kept); one that
-//! falls before some of them — a key refused more than [`STREAK_BOUND`]
-//! times since its last admission, and that admission arriving later than
-//! the refusals let go — cannot rank what it did not keep, so it keeps them
-//! and holds every refusal after them at the cap: never shorter than the
-//! exact answer, so a still-refused key never looks fresh.
+//! of the classes it speaks for (they are all dropped, and the refusals
+//! after it are all kept); one that falls before some of them — a key
+//! refused more than [`STREAK_BOUND`] times since its last admission on that
+//! class, and that admission arriving later than the refusals let go —
+//! cannot rank what it did not keep, so it keeps them and holds every
+//! refusal after them at the cap: never shorter than the exact answer, so a
+//! still-refused key never looks fresh. The refusals let go of a class the
+//! admission does not speak for stay let go, and that class at the cap.
 //!
 //! # Storage
 //!
@@ -101,15 +110,17 @@
 //! marks it rewrites and the streak are one locked update, the marks written
 //! first. A daemon that predates the backoff ignores the file and reads the
 //! marks array as before. A file from before this shape — refusals with a
-//! stored `until`, the bound's `evicted_through_ms` — is read and migrated:
-//! its marks are not recorded as the ladder's, so they stand until they
-//! expire, and refusals it had let go keep the key at the cap. When the file
-//! cannot be read the caller marks with the flat default instead, so a key
-//! is never left without a hold.
+//! stored `until`, the bound's `evicted_through_ms`, one `last_success_ms`
+//! of no known class — is read and migrated: its marks are not recorded as
+//! the ladder's, so they stand until they expire, refusals it had let go
+//! keep the key at the cap, and its one admission speaks for the account
+//! alone, so nothing it would have proved over is held for less. When the
+//! file cannot be read the caller marks with the flat default instead, so a
+//! key is never left without a hold.
 //!
-//! A clock stepped backwards leaves the latest admission in the future, and
-//! every refusal until the clock catches up is before it and holds nothing,
-//! as with the store's releases.
+//! A clock stepped backwards leaves an admission in the future, and every
+//! refusal of its scope until the clock catches up is before it and holds
+//! nothing, as with the store's releases.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,8 +130,9 @@ use super::super::paths::{provider_dir, validate_account};
 use super::super::registry::{restrict_dir, write_secret};
 use super::super::reset::{self, CooldownSource};
 use super::{
-    epoch_now, is_registered, lock_registered, normalized_class, read_marks, superseding_release,
-    write_mark_locked, write_marks, BadMark, Horizon, MarkWrite, Writer, BACKOFF_FILE,
+    epoch_now, is_registered, lock_registered, normalized_class, read_marks, recovery_covers,
+    superseding_release, write_mark_locked, write_marks, BadMark, Horizon, MarkWrite, Writer,
+    BACKOFF_FILE,
 };
 
 /// The one pool provider whose transient refusals back off.
@@ -159,9 +171,9 @@ pub(crate) enum Outcome {
     Held { mark: MarkWrite, cooldown: u64 },
     /// The refusal's own hold had already ended. The caller writes nothing.
     Lapsed { cooldown: u64 },
-    /// The provider admitted a request on the key after this refusal — the
-    /// proxy saw it, or a release of the scope is recorded. Nothing is held
-    /// for it.
+    /// The provider admitted a request on the key for this refusal's scope
+    /// after it — the proxy saw it, or a release of the scope is recorded.
+    /// Nothing is held for it.
     ProvedOver,
     /// The bound let the refusal go: it is at the cap, and its class's hold
     /// already counts it. Nothing more to write.
@@ -195,7 +207,7 @@ impl From<Outcome> for Refused {
 pub(crate) enum Logged {
     /// A transient refusal: a rate-limit error event.
     Refused { at_ms: u64 },
-    /// A request the provider admitted.
+    /// A request the provider admitted: one of the launch's, so on its class.
     Admitted { at_ms: u64 },
 }
 
@@ -247,6 +259,35 @@ struct EvictedClass {
     at_ms: u64,
 }
 
+/// The provider admitted a request on one scope of the key, stamped with the
+/// instant it answered, in milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct Admission {
+    /// The class the admitted request ran on; `None` is a success with no
+    /// known class, which speaks only for the account as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
+    /// When the provider admitted it, Unix milliseconds.
+    at_ms: u64,
+}
+
+impl Admission {
+    /// Whether this admission proves a refusal of `class`, seen at `at_ms`,
+    /// over: it speaks for that class — the store's rule for a release —
+    /// and the refusal came strictly before it.
+    fn proves(&self, class: Option<&str>, at_ms: u64) -> bool {
+        at_ms < self.at_ms && recovery_covers(self.class.as_deref(), class)
+    }
+}
+
+/// Whether any of a key's admissions proves a refusal of `class` seen at
+/// `at_ms` over ([`Admission::proves`]).
+fn proved_over(admitted: &[Admission], class: Option<&str>, at_ms: u64) -> bool {
+    admitted
+        .iter()
+        .any(|admission| admission.proves(class, at_ms))
+}
+
 /// A hold the ladder wrote and still owns: the mark of `class` carrying
 /// exactly this deadline and instant is the ladder's to rewrite.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -269,16 +310,18 @@ struct Floor {
     observed_at: u64,
 }
 
-/// One key's streak: the refusals counted since its latest admission, what
-/// the bound let go of them, and the holds the ladder published.
+/// One key's streak: the refusals counted since the admissions that speak
+/// for their classes, what the bound let go of them, and the holds the
+/// ladder published.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Streak {
     /// Counted refusals in [`Key`] order; at most [`STREAK_BOUND`].
     #[serde(default)]
     refusals: Vec<Counted>,
-    /// The latest admission seen on the key, Unix milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_success_ms: Option<u64>,
+    /// Per scope, the latest admission seen on the key, in class order: the
+    /// refusals of the classes each speaks for and came after are dropped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admitted: Vec<Admission>,
     /// Refusals since that admission the bound has let go.
     #[serde(default)]
     evicted: usize,
@@ -301,6 +344,10 @@ struct Streak {
     /// written.
     #[serde(default, rename = "evicted_through_ms", skip_serializing)]
     legacy_evicted_through_ms: Option<u64>,
+    /// The key's single latest admission before this shape, of a class it
+    /// did not record: read to migrate, never written.
+    #[serde(default, rename = "last_success_ms", skip_serializing)]
+    legacy_last_success_ms: Option<u64>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -310,7 +357,9 @@ fn is_zero(n: &usize) -> bool {
 impl Streak {
     /// Read a streak written before this shape: refusals it had let go were
     /// its oldest, of unknown class, so every kept refusal is held at the
-    /// cap — never shorter than it was.
+    /// cap — never shorter than it was. Its one admission names no class, so
+    /// it speaks for the account alone: a refusal of a named class it would
+    /// have proved over is counted instead, and holds.
     fn migrate(&mut self) {
         let legacy = self.legacy_evicted_through_ms.take();
         if self.evicted > 0 && self.evicted_through.is_none() {
@@ -326,13 +375,27 @@ impl Streak {
                 jitter: i32::MAX,
             });
         }
+        if let Some(at_ms) = self.legacy_last_success_ms.take() {
+            if self.admitted.is_empty() {
+                self.admitted.push(Admission { class: None, at_ms });
+            }
+        }
     }
 
-    /// Whether the latest admission proves a refusal seen at `at_ms` over:
-    /// it came strictly before. The one tie-break, used everywhere.
-    fn proves_over(&self, at_ms: u64) -> bool {
-        self.last_success_ms
-            .is_some_and(|admitted| at_ms < admitted)
+    /// Whether an admission on the key proves a refusal of `class`, seen at
+    /// `at_ms`, over: one speaks for that class and came strictly after it.
+    /// The one tie-break, used everywhere.
+    fn proves_over(&self, class: Option<&str>, at_ms: u64) -> bool {
+        proved_over(&self.admitted, class, at_ms)
+    }
+
+    /// The latest admission that speaks for `class`, Unix milliseconds.
+    fn admitted_for(&self, class: Option<&str>) -> Option<u64> {
+        self.admitted
+            .iter()
+            .filter(|admission| recovery_covers(admission.class.as_deref(), class))
+            .map(|admission| admission.at_ms)
+            .max()
     }
 
     /// Whether a refusal stamped at `at_ms` is already counted. The proxy
@@ -429,53 +492,49 @@ impl Streak {
         }
     }
 
-    /// The provider admitted a request at `at_ms`. Whether the streak
-    /// changed: an admission no later than the latest one changes nothing.
-    fn recover(&mut self, at_ms: u64) -> bool {
-        if self
-            .last_success_ms
-            .is_some_and(|admitted| at_ms <= admitted)
-        {
-            return false;
+    /// The provider admitted a request on `admitted`'s scope. Whether the
+    /// streak changed: an admission no later than that scope's latest one
+    /// changes nothing.
+    ///
+    /// The kept refusals it proves over are dropped, wherever they sit among
+    /// the others; the refusals that remain are re-ranked. So are the ones
+    /// the bound let go of the classes it speaks for, each by its latest
+    /// instant; once none is left the bound is exact again and forgotten.
+    /// The bound keeps the rest as it was: a refusal it cannot rank again is
+    /// never held for less.
+    fn recover(&mut self, admitted: Admission) -> bool {
+        match self.admitted.iter_mut().find(|a| a.class == admitted.class) {
+            Some(latest) if latest.at_ms >= admitted.at_ms => return false,
+            Some(latest) => latest.at_ms = admitted.at_ms,
+            None => {
+                self.admitted.push(admitted);
+                self.admitted.sort();
+            }
         }
-        self.last_success_ms = Some(at_ms);
-        let dropped = self
-            .refusals
-            .partition_point(|counted| self.proves_over(counted.at_ms));
-        self.refusals.drain(..dropped);
+        let proved = |class: Option<&str>, at_ms: u64| proved_over(&self.admitted, class, at_ms);
         if self.evicted > 0 {
-            let past_all = self
-                .evicted_through
-                .as_ref()
-                .is_none_or(|through| self.proves_over(through.at_ms));
-            if past_all {
-                // Exact: every refusal let go was before it.
+            self.evicted_classes
+                .retain(|latest| !proved(latest.class.as_deref(), latest.at_ms));
+            if self.evicted_classes.is_empty() {
+                // Exact: every refusal let go spoke for a class this
+                // admission covers, and came before it.
                 self.evicted = 0;
                 self.head = 0;
                 self.evicted_from = None;
                 self.evicted_through = None;
-                self.evicted_classes.clear();
-            } else {
-                // It falls among the refusals let go, which cannot be ranked
-                // again: keep them, and every kept refusal after them, at
-                // the cap. A kept refusal before them is before it too.
-                self.head = self.head.saturating_sub(dropped);
-                let admitted = self.last_success_ms;
-                self.evicted_classes
-                    .retain(|latest| admitted.is_none_or(|a| latest.at_ms >= a));
-                if self
-                    .evicted_from
-                    .as_ref()
-                    .is_some_and(|from| from.at_ms < at_ms)
-                {
-                    self.evicted_from = Some(Key {
-                        at_ms,
-                        class: None,
-                        jitter: i32::MIN,
-                    });
-                }
+                self.refusals
+                    .retain(|counted| !proved(counted.class.as_deref(), counted.at_ms));
+                return true;
             }
+            let head = self.head.min(self.refusals.len());
+            let dropped = self.refusals[..head]
+                .iter()
+                .filter(|counted| proved(counted.class.as_deref(), counted.at_ms))
+                .count();
+            self.head -= dropped;
         }
+        self.refusals
+            .retain(|counted| !proved(counted.class.as_deref(), counted.at_ms));
         true
     }
 
@@ -557,7 +616,7 @@ pub(crate) fn refuse_jittered(
     let _lock = lock_registered(root, PROVIDER, name)?;
     let mut streaks = read_streaks(root, PROVIDER)?;
     let streak = streaks.entry(name.to_owned()).or_default();
-    if streak.proves_over(observed_at_ms) {
+    if streak.proves_over(class.as_deref(), observed_at_ms) {
         return Ok(Outcome::ProvedOver.into());
     }
     let counted = Counted {
@@ -669,15 +728,18 @@ pub(crate) fn replay(
 }
 
 /// The outcome for a refusal seen in second `observed_at` of which the
-/// streak keeps no refusal: the latest admission is in or after its second,
-/// so the provider has admitted the key over it; the bound let it go, and
+/// streak keeps no refusal. A refusal the ladder counted that no admission
+/// proved over is kept, so what is left is: proved over — an admission on
+/// the key is in or after its second (the replay does not know the refusal's
+/// class; the answer writes nothing either way); the bound let it go, and
 /// the class's hold already counts it; or — a [`replay`] only — the ladder
 /// never counted it.
 fn unanswered(streak: &Streak, observed_at: u64) -> Outcome {
     let at_ms = observed_at.saturating_mul(1000);
     if streak
-        .last_success_ms
-        .is_some_and(|admitted| admitted >= at_ms)
+        .admitted
+        .iter()
+        .any(|admission| admission.at_ms >= at_ms)
     {
         Outcome::ProvedOver
     } else if streak.let_go(at_ms) {
@@ -700,8 +762,9 @@ fn unanswered(streak: &Streak, observed_at: u64) -> Outcome {
 /// millisecond is the same response read again: it is asked for its hold
 /// and counts nothing more; its jitter was drawn when it was first counted.
 /// One the bound has let go stays let go. An admission is [`recover`]'s
-/// event, so the refusals before it are dropped whichever order a pass
-/// reads them in.
+/// event on `model_class` — the one class a launch runs on — so the log's
+/// class's refusals before it are dropped whichever order a pass reads them
+/// in, and a hold of another class is left as it is.
 ///
 /// # Errors
 /// As [`refuse`]: the caller then marks as it would without a ladder.
@@ -745,13 +808,19 @@ pub(crate) fn logged_jittered(
     for event in events {
         match *event {
             Logged::Admitted { at_ms } => {
-                streak.recover(at_ms);
+                streak.recover(Admission {
+                    class: class.clone(),
+                    at_ms,
+                });
             }
             Logged::Refused { at_ms } => {
                 // Nothing new: counted already, let go already, or proved
                 // over by an admission already recorded. Nothing is added,
                 // and no hold is drawn anew.
-                if streak.proves_over(at_ms) || streak.keeps(at_ms) || streak.let_go(at_ms) {
+                if streak.proves_over(class.as_deref(), at_ms)
+                    || streak.keeps(at_ms)
+                    || streak.let_go(at_ms)
+                {
                     continue;
                 }
                 streak.insert(Counted {
@@ -828,19 +897,30 @@ pub(crate) fn marked_elsewhere(root: &Path, name: &str, observed_at: u64) -> Res
         .any(|mark| mark.name == name && mark.observed_at == Some(observed_at)))
 }
 
-/// The provider admitted a request on the Z.ai key `name` at
-/// `observed_at_ms`: the refusals before it are dropped, the ones after it
-/// take their steps from the first again, and the key's holds are rewritten
-/// to match — shortened, where only the dropped refusals made them long.
-/// Recorded even for a key with no streak yet, so a refusal seen before it
-/// and counted later is proved over. Writes nothing for an account no
-/// longer registered, or when the admission changes nothing.
+/// The provider admitted a request on the Z.ai key `name`, running
+/// `model_class` (`None`: no known class, which speaks only for the account
+/// as a whole), at `observed_at_ms`: the refusals that success speaks for —
+/// its own class's, and the account-wide ones — are dropped, the ones that
+/// remain take their steps from the first again, and the holds are rewritten
+/// to match — shortened, where only the dropped refusals made them long. A
+/// hold on another class is not this success's to release, and stands. The
+/// admission is recorded even for a key with no streak yet, so a refusal of
+/// that class seen before it and counted later is proved over. Writes
+/// nothing for an account no longer registered, or when the admission
+/// changes nothing.
 ///
 /// # Errors
-/// A backoff file that cannot be read, or a write that fails. The streak and
-/// the holds then stand, which can only hold the key longer.
-pub(crate) fn recover(root: &Path, name: &str, observed_at_ms: u64) -> Result<(), String> {
+/// An unusable model class, a backoff file that cannot be read, or a write
+/// that fails. The streak and the holds then stand, which can only hold the
+/// key longer.
+pub(crate) fn recover(
+    root: &Path,
+    name: &str,
+    model_class: Option<&str>,
+    observed_at_ms: u64,
+) -> Result<(), String> {
     validate_account(name)?;
+    let class = normalized_class(model_class)?;
     if !provider_dir(root, PROVIDER).exists() {
         return Ok(());
     }
@@ -854,7 +934,10 @@ pub(crate) fn recover(root: &Path, name: &str, observed_at_ms: u64) -> Result<()
     }
     let mut streaks = read_streaks(root, PROVIDER)?;
     let streak = streaks.entry(name.to_owned()).or_default();
-    if !streak.recover(observed_at_ms) {
+    if !streak.recover(Admission {
+        class,
+        at_ms: observed_at_ms,
+    }) {
         return Ok(());
     }
     streak.size();
@@ -887,7 +970,6 @@ fn reconcile(
         .collect();
     classes.sort();
     classes.dedup();
-    let admitted = streak.last_success_ms.map(|at_ms| at_ms / 1000);
     let mut written = BTreeMap::new();
     for class in classes {
         let wanted = holds.get(&class).copied().filter(|&(until, seen)| {
@@ -905,7 +987,9 @@ fn reconcile(
             reason,
             class: class.clone(),
             now,
-            admitted,
+            admitted: streak
+                .admitted_for(class.as_deref())
+                .map(|at_ms| at_ms / 1000),
         };
         let (write, owned) = scope.reconcile(wanted, published)?;
         streak.published.extend(owned);
@@ -922,7 +1006,8 @@ struct Scope<'a> {
     reason: &'a str,
     class: Option<String>,
     now: u64,
-    /// The latest admission's second: a floor seen before it is proved over.
+    /// The second of the latest admission that speaks for this class: a
+    /// floor seen before it is proved over.
     admitted: Option<u64>,
 }
 
@@ -1292,7 +1377,7 @@ mod tests {
         assert_eq!(step(&root, "beta", now), 30);
         // The provider admits a request on alpha: its ladder starts over,
         // and beta's streak is untouched.
-        recover(&root, "alpha", ms(now) + 1).unwrap();
+        recover(&root, "alpha", CLASS, ms(now) + 1).unwrap();
         assert_eq!(step_ms(&root, "alpha", ms(now) + 2), 30);
         assert_eq!(step(&root, "beta", now), 60);
     }
@@ -1329,9 +1414,9 @@ mod tests {
         assert_eq!(step(&root, "alpha", T0 + 1), 60);
         // The harness retried and the provider took it.
         clock.set(T0 + 5);
-        recover(&root, "alpha", ms(T0 + 5)).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 5)).unwrap();
         // An older success arriving later moves nothing.
-        recover(&root, "alpha", ms(T0 + 3)).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 3)).unwrap();
         clock.set(T0 + 6);
         assert_eq!(replayed(&root, "alpha", T0 + 1), Outcome::ProvedOver);
         assert_eq!(step(&root, "alpha", T0 + 6), 30);
@@ -1365,7 +1450,7 @@ mod tests {
         let clock = test_clock::pin(T0);
         assert_eq!(step(&root, "alpha", T0), 30);
         clock.set(T0 + 40);
-        recover(&root, "alpha", ms(T0 + 40)).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 40)).unwrap();
         clock.set(T0 + 41);
         assert_eq!(replayed(&root, "alpha", T0), Outcome::ProvedOver);
         assert!(held(&root, "alpha", T0 + 41).is_none());
@@ -1445,10 +1530,10 @@ mod tests {
         let (_tmp, root) = pool(&["alpha"]);
         let _clock = test_clock::pin(T0);
         assert_eq!(step_ms(&root, "alpha", ms(T0) + 700), 30);
-        recover(&root, "alpha", ms(T0) + 200).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0) + 200).unwrap();
         assert_eq!(step(&root, "alpha", T0 + 1), 60, "held until T+61");
         // An admission later in the same second does clear it.
-        recover(&root, "alpha", ms(T0 + 1) + 500).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 1) + 500).unwrap();
         assert_eq!(step_ms(&root, "alpha", ms(T0 + 1) + 900), 30);
     }
 
@@ -1459,11 +1544,92 @@ mod tests {
     fn an_admission_before_any_streak_proves_a_late_refusal_over() {
         let (_tmp, root) = pool(&["alpha"]);
         let _clock = test_clock::pin(T0 + 2);
-        recover(&root, "alpha", ms(T0 + 2)).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 2)).unwrap();
         let refused = refuse_on(&root, "alpha", CLASS, ms(T0), 0);
         assert_eq!(refused.outcome, Outcome::ProvedOver);
         assert!(held(&root, "alpha", T0 + 2).is_none());
         assert_eq!(step(&root, "alpha", T0 + 3), 30);
+    }
+
+    /// #17764: an admission speaks for its class, as the store's release
+    /// does. One on another model neither releases this class's hold nor
+    /// starts its ladder over: the refusals stay counted, and one seen
+    /// before that admission and written after it still holds. One on this
+    /// model lets the hold go and starts the ladder again.
+    #[test]
+    fn an_admission_on_another_model_neither_releases_the_hold_nor_starts_the_ladder_over() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let _clock = test_clock::pin(T0);
+        assert_eq!(step(&root, "alpha", T0), 30);
+        assert_eq!(step(&root, "alpha", T0 + 1), 60);
+        recover(&root, "alpha", OTHER, ms(T0 + 2)).unwrap();
+        assert_eq!(
+            held(&root, "alpha", T0 + 2),
+            Some(T0 + 61),
+            "another model's success is no recovery of this class"
+        );
+        let late = refuse_on(&root, "alpha", CLASS, ms(T0 + 1) + 500, 0);
+        assert!(matches!(late.outcome, Outcome::Held { cooldown: 120, .. }), "{late:?}");
+        assert_eq!(step(&root, "alpha", T0 + 2), 240, "the ladder was not started over");
+        // This model is admitted: the hold goes, and the ladder starts again.
+        recover(&root, "alpha", CLASS, ms(T0 + 3)).unwrap();
+        assert!(held(&root, "alpha", T0 + 3).is_none());
+        assert_eq!(step(&root, "alpha", T0 + 3), 30);
+    }
+
+    /// #17764: an account-wide refusal is every class's, so any admission
+    /// proves it over; a success with no known class speaks only for the
+    /// account's own scope, and proves no class's refusal over.
+    #[test]
+    fn any_admission_proves_an_account_wide_refusal_over_and_a_nameless_one_no_classs() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let own_until = |class: Option<&str>, now: u64| {
+            read_marks(&root, PROVIDER)
+                .unwrap()
+                .into_iter()
+                .find(|mark| {
+                    mark.name == "alpha"
+                        && mark.model_class == class.map(str::to_string)
+                        && mark.is_active_at(now)
+                })
+                .and_then(|mark| mark.resets_at)
+        };
+        let _clock = test_clock::pin(T0);
+        refuse_on(&root, "alpha", None, ms(T0), 0);
+        assert_eq!(step(&root, "alpha", T0), 60);
+        assert_eq!(own_until(None, T0 + 1), Some(T0 + 30));
+        assert_eq!(own_until(CLASS, T0 + 1), Some(T0 + 60));
+        // A success with no known class: the account's own scope only.
+        recover(&root, "alpha", None, ms(T0 + 1)).unwrap();
+        assert_eq!(own_until(None, T0 + 1), None);
+        assert_eq!(
+            own_until(CLASS, T0 + 1),
+            Some(T0 + 30),
+            "the class's refusal is re-ranked, not released"
+        );
+        refuse_on(&root, "alpha", None, ms(T0 + 2), 0);
+        assert!(own_until(None, T0 + 2).is_some());
+        // Any class's success speaks for the account's scope.
+        recover(&root, "alpha", OTHER, ms(T0 + 3)).unwrap();
+        assert_eq!(own_until(None, T0 + 3), None);
+        assert_eq!(own_until(CLASS, T0 + 3), Some(T0 + 30));
+    }
+
+    /// #17764: a completed run on another model is an admission on that
+    /// class only — the ladder's hold on this class stands; one on this
+    /// class lets it go.
+    #[test]
+    fn a_completed_run_on_another_model_leaves_this_classs_hold_standing() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let _clock = test_clock::pin(T0 + 5);
+        assert_eq!(step(&root, "alpha", T0), 30);
+        let run = |class| {
+            logged_jittered(&root, "alpha", class, &[admitted_at(T0 + 4)], "rate-limited", || 0)
+        };
+        assert!(run(OTHER).unwrap().is_none());
+        assert_eq!(held(&root, "alpha", T0 + 5), Some(T0 + 30));
+        assert!(run(CLASS).unwrap().is_none());
+        assert!(held(&root, "alpha", T0 + 5).is_none());
     }
 
     #[test]
@@ -1576,7 +1742,7 @@ mod tests {
         std::fs::write(path(&root, PROVIDER), "{not json").unwrap();
         assert!(refuse_jittered(&root, "alpha", CLASS, ms(T0), "rate-limited", || 0).is_err());
         assert!(replay(&root, "alpha", T0, "rate-limited").is_err());
-        assert!(recover(&root, "alpha", ms(T0)).is_err());
+        assert!(recover(&root, "alpha", CLASS, ms(T0)).is_err());
         assert!(held(&root, "alpha", T0).is_none(), "the caller marks instead");
     }
 
@@ -1599,12 +1765,15 @@ mod tests {
     fn an_admission_is_recorded_for_a_registered_key_only() {
         let (_tmp, root) = pool(&["alpha"]);
         let _clock = test_clock::pin(T0);
-        recover(&root, "alpha", ms(T0)).unwrap();
-        assert_eq!(streaks(&root)["alpha"]["last_success_ms"], ms(T0));
+        recover(&root, "alpha", CLASS, ms(T0)).unwrap();
+        assert_eq!(
+            streaks(&root)["alpha"]["admitted"],
+            serde_json::json!([{ "class": CLASS.unwrap(), "at_ms": ms(T0) }])
+        );
         // An account removed while a launch of it was still running: no
         // error, and nothing written for it.
         registry::remove(&root, PROVIDER, "alpha").unwrap();
-        recover(&root, "alpha", ms(T0 + 1)).unwrap();
+        recover(&root, "alpha", CLASS, ms(T0 + 1)).unwrap();
         assert!(!streaks(&root).contains_key("alpha"));
     }
 
@@ -1646,9 +1815,10 @@ mod tests {
             .expect("the log quotes a refusal")
     }
 
-    /// A log of admissions only, as the ingest reads it.
+    /// A log of admissions only, as the ingest reads it: the launch ran on
+    /// [`CLASS`].
     fn read_admissions(root: &Path, account: &str, events: &[Logged]) -> Option<Refused> {
-        logged_jittered(root, account, None, events, "rate-limited", || 0).unwrap()
+        logged_jittered(root, account, CLASS, events, "rate-limited", || 0).unwrap()
     }
 
     fn logged_count(root: &Path, account: &str) -> usize {
@@ -1749,8 +1919,8 @@ mod tests {
     }
 
     /// A log of admissions only — a run the harness completed — is
-    /// [`recover`]: the refusals before it stop counting and the holds the
-    /// ladder wrote for them are let go.
+    /// [`recover`]: the refusals of its class before it stop counting and
+    /// the holds the ladder wrote for them are let go.
     #[test]
     fn a_log_of_admissions_restarts_the_ladder_and_lets_its_holds_go() {
         let (_tmp, root) = pool(&["alpha", "beta"]);
@@ -1761,13 +1931,19 @@ mod tests {
         clock.set(T0 + 5);
         assert!(read_admissions(&root, "alpha", &[admitted_at(T0 + 5)]).is_none());
         assert!(held(&root, "alpha", T0 + 5).is_none());
-        assert_eq!(streaks(&root)["alpha"]["last_success_ms"], ms(T0 + 5));
+        assert_eq!(
+            streaks(&root)["alpha"]["admitted"],
+            serde_json::json!([{ "class": CLASS.unwrap(), "at_ms": ms(T0 + 5) }])
+        );
         assert_eq!(logged_count(&root, "alpha"), 0);
         assert_eq!(held(&root, "beta", T0 + 5), Some(T0 + 31), "beta's streak is its own");
         // An older admission read later moves nothing.
         clock.set(T0 + 6);
         assert!(read_admissions(&root, "alpha", &[admitted_at(T0 + 2)]).is_none());
-        assert_eq!(streaks(&root)["alpha"]["last_success_ms"], ms(T0 + 5));
+        assert_eq!(
+            streaks(&root)["alpha"]["admitted"],
+            serde_json::json!([{ "class": CLASS.unwrap(), "at_ms": ms(T0 + 5) }])
+        );
         assert_eq!(step(&root, "alpha", T0 + 6), 30);
         assert_eq!(step(&root, "beta", T0 + 6), 60);
     }
