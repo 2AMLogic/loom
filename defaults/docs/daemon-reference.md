@@ -14663,6 +14663,18 @@ loom-daemon restart --abort-drain                 # cancel an in-progress drain,
     ended by itself during the pause is released as completed, with no forge
     write. A requeue whose forge write fails is handed to ordinary restart
     recovery.
+  - **Legacy `Issue` sweeps (#17746).** The daemon no longer starts an
+    `Issue` sweep itself (#17567); one an attended caller asks for is kept.
+    Every pause manifest a binary with that change writes says so
+    (`issue_sweeps_attended: true`). A manifest without the field was written
+    by a binary that still could start them, and nothing in it says whether
+    an `Issue` item was asked for: H5 requeues each with `legacy-issue-sweep`
+    instead of resuming it, a `failed` one too (a failed forge write still
+    goes to restart recovery). An item H4 already requeued keeps its own
+    reason. The field is read, not the version: `v0.20.174` has the
+    retirement without the field, and a build of `main` reports the same
+    version until the next release. One-release shim: removed once the fleet
+    floor is past the first release that writes the field.
   - **An unhealthy binary resumes nothing.** A failed health sample restarts
     probation (`daemon.roll.health_failed`, ERROR) and dispatch stays held.
     Once the manifest is older than the lease TTL the paused agents are
