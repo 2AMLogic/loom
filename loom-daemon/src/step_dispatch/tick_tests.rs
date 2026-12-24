@@ -81,22 +81,38 @@ fn workspace_cooling(
     cooldowns: crate::step_dispatch::outcome_ledger::StepCooldowns,
     host_id: &str,
 ) -> StepWorkspace {
+    workspace_weighed(
+        idx,
+        repo,
+        rows,
+        cooldowns,
+        host_id,
+        (RepoInput::default(), IssueFacts::default()),
+        false,
+    )
+}
+
+/// [`workspace_cooling`] on `facts` in the repo `RepoInput` describes, with
+/// the build back-off `engaged`.
+fn workspace_weighed(
+    idx: usize,
+    repo: &str,
+    rows: &[RestIssue],
+    cooldowns: crate::step_dispatch::outcome_ledger::StepCooldowns,
+    host_id: &str,
+    facts: (RepoInput, IssueFacts),
+    build_backoff_engaged: bool,
+) -> StepWorkspace {
     let pulls = rows
         .iter()
         .filter(|r| r.is_pull_request)
         .map(|r| pull_from_row(r, PullMarkers::default()))
         .collect();
-    let inputs = build_inputs(
-        rows,
-        pulls,
-        &IssueFacts::default(),
-        RepoInput::default(),
-        HostInput::default(),
-    );
+    let inputs = build_inputs(rows, pulls, &facts.1, facts.0, HostInput::default());
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);
     let ctx = WeighContext {
         now: now(),
-        build_backoff_engaged: false,
+        build_backoff_engaged,
         pool_exhausted_roles: BTreeSet::new(),
         parked_roles: BTreeSet::new(),
         host_id: host_id.to_string(),
@@ -2534,6 +2550,94 @@ esac
     assert_eq!(reads(), 4, "direct mode must skip queue discovery");
 }
 
+/// #17748: the build back-off's debt comes from the step tick's own listing.
+/// Review and changes PRs reach the work finder's ledger through the gather,
+/// with no role-runner tick anywhere, and the parked and held PRs their roles
+/// will not drain are left out.
+#[test]
+#[serial_test::serial]
+fn the_step_gather_records_review_and_changes_debt_for_the_build_backoff() {
+    use crate::discovery::{Chain, Discovery};
+    use crate::step_dispatch::{gather, stage_entry::StageEntryProvider};
+    use crate::sweep_registry::test_support::{forge_probing_registry, write_config};
+    use crate::work_finder::build_backoff::{self, BuildBackoffs, DebtReading};
+    use serde_json::json;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let slug = format!("acme/debt-{}", root.file_name().unwrap().to_string_lossy());
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_REPO", &slug)
+        .and_set("LOOM_GH_BIN", None)
+        .and_set("LOOM_MERGE_MODE", None);
+    write_config(
+        root,
+        r#"{"champion":{"mergeMode":"direct"},"autonomous":{"workFinder":{"buildBackoff":{
+            "high":30,"low":20}}}}"#,
+    );
+    let pr = |n: u64, labels: &[&str]| {
+        json!({
+            "number": n, "state": "open", "pull_request": {},
+            "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+            "body": format!("Closes #{}", n + 100),
+            "head": {"ref":"feature", "sha":"abc"}, "base": {"ref":"main"}
+        })
+    };
+    let mut rows: Vec<_> = (1..=20)
+        .map(|n| pr(n, &["loom:review-requested"]))
+        .collect();
+    rows.extend((21..=35).map(|n| pr(n, &["loom:changes-requested"])));
+    // Left out: what Judge and Doctor will not drain, and a held merge.
+    rows.extend((36..=40).map(|n| pr(n, &["loom:changes-requested", "loom:blocked"])));
+    rows.extend((41..=45).map(|n| pr(n, &["loom:review-requested", "loom:operator"])));
+    rows.extend((46..=48).map(|n| pr(n, &["loom:pr", "loom:operator"])));
+    fs::write(root.join("issues"), json!(rows).to_string()).unwrap();
+    fs::write(root.join("pulls"), "[]").unwrap();
+    let registry = Arc::new(Mutex::new(forge_probing_registry(
+        root,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat issues ;;
+  *'/pulls?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat pulls ;;
+  *) exit 1 ;;
+esac
+"#,
+    )));
+    let snapshot = Discovery::default().begin_tick(Chain::standalone(), now());
+    gather::gather(
+        root,
+        &registry,
+        &snapshot,
+        |_| false,
+        &BTreeSet::new(),
+        &mut StageEntryProvider::load(None, 0),
+        now(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected = DebtReading {
+        review: 20,
+        changes: 15,
+        merge: 0,
+    };
+    assert_eq!(
+        build_backoff::ledger().repo_debt_at(root, Instant::now()),
+        Some(expected),
+        "the gather's listing is the back-off's debt, parks and holds left out"
+    );
+
+    // The work finder's next tick: engaged on review + changes alone.
+    let mut backoffs = BuildBackoffs::default();
+    let roots = [root.to_path_buf()];
+    let holds = backoffs.step(root, &roots, build_backoff::ledger());
+    assert_eq!(holds.per_workspace, vec![true], "35 = 20 + 15 + 0 > high=30");
+    assert!(backoffs.repo_held(root));
+}
+
 // ---- #17721: the capacity waits -------------------------------------------
 
 /// Every capacity wait the tick counted, as the `loom.dispatch.decisions`
@@ -2844,4 +2948,114 @@ fn the_queue_counts_the_runnable_backlog_as_eligible() {
     // 3 dispatched + 5 waiting on a slot; the 2 refused rows are not.
     assert_eq!(eligible(&listed_points(&tick.report)), 8);
     assert_waits(&tick.report, &[("capacity", 5)]);
+}
+
+// ---- #9410/#10624: the build back-off in the step tick ---------------------
+
+/// A repo whose build back-off is engaged.
+fn held(idx: usize, repo: &str, rows: &[RestIssue]) -> StepWorkspace {
+    workspace_weighed(
+        idx,
+        repo,
+        rows,
+        Default::default(),
+        "host-a",
+        (RepoInput::default(), IssueFacts::default()),
+        true,
+    )
+}
+
+fn issues(range: std::ops::RangeInclusive<u32>) -> Vec<RestIssue> {
+    range.map(|n| row(n, &["loom:issue"], "", false)).collect()
+}
+
+/// A `loom:issue` whose body carries the red-main-fix marker (#9244).
+fn fix(n: u32) -> RestIssue {
+    row(n, &["loom:issue"], "Fixes red main.\n\n<!-- loom:main-red-fix -->\n", false)
+}
+
+/// How many of `repo`'s steps the tick's report counts out on the back-off.
+fn kept_out(tick: &StepTick, repo: &str) -> Option<usize> {
+    tick.report
+        .depth
+        .iter()
+        .find(|d| d.repo == repo)?
+        .excluded
+        .get("build_backoff")
+        .copied()
+}
+
+/// An engaged back-off keeps every Builder step of its repo out of the pool,
+/// whatever the item's priority (#11508): none is drawn or gets a queue row,
+/// and the repo's depth names the count. The same rows in a repo with no debt
+/// of its own are all dispatched.
+#[test]
+fn an_engaged_build_back_off_defers_every_builder_step_whatever_its_priority() {
+    let rows = vec![
+        row(5, &["loom:issue", "loom:very-important"], "", false),
+        row(6, &["loom:issue", "loom:important"], "", false),
+        row(1, &["loom:issue"], "", false),
+    ];
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![held(0, "acme/one", &rows)], limits(10), &mut spawner);
+    assert!(spawner.asked.is_empty(), "{:?}", spawner.asked);
+    assert_eq!((tick.report.dispatched, tick.report.deferred_build_backoff), (0, 3));
+    assert_eq!(kept_out(&tick, "acme/one"), Some(3));
+    assert!(tick.report.queue.is_empty(), "a deferred step never enters the pool");
+
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(10), &mut spawner);
+    assert_eq!((tick.report.dispatched, tick.report.deferred_build_backoff), (3, 0));
+}
+
+/// #10624: the hold is per repo. A held repo defers only its own Builder
+/// steps; a sibling with no debt of its own dispatches from the same pool.
+#[test]
+fn a_held_repo_defers_only_its_own_builder_steps() {
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(
+        vec![
+            held(0, "acme/held", &issues(1..=3)),
+            workspace(1, "acme/free", &issues(10..=11)),
+        ],
+        limits(10),
+        &mut spawner,
+    );
+    assert!(spawner.asked.iter().all(|a| a.0 == 1), "{:?}", spawner.asked);
+    assert_eq!((tick.report.dispatched, tick.report.deferred_build_backoff), (2, 3));
+    assert_eq!(kept_out(&tick, "acme/held"), Some(3));
+    assert_eq!(kept_out(&tick, "acme/free"), None);
+}
+
+/// #9244: a red-main fix is not deferred. While `main` is red nothing merges,
+/// so holding the fix would deadlock the debt the back-off waits on. The
+/// plain issue beside it in the same held repo still waits.
+#[test]
+fn a_red_main_fix_bypasses_the_back_off_but_a_plain_issue_waits() {
+    let rows = vec![row(1, &["loom:issue"], "", false), fix(9)];
+    let red = workspace_weighed(
+        0,
+        "acme/one",
+        &rows,
+        Default::default(),
+        "host-a",
+        (
+            RepoInput {
+                main_red: true,
+                ..RepoInput::default()
+            },
+            IssueFacts {
+                red_fix: std::collections::HashSet::from([9]),
+                ..IssueFacts::default()
+            },
+        ),
+        true,
+    );
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![red], limits(10), &mut spawner);
+    let asked: Vec<(usize, u32, StepRole)> =
+        spawner.asked.iter().map(|a| (a.0, a.1, a.2)).collect();
+    assert_eq!(asked, [(0, 9, StepRole::Builder)]);
+    assert_eq!((tick.report.dispatched, tick.report.deferred_build_backoff), (1, 1));
+    assert_eq!(kept_out(&tick, "acme/one"), Some(1));
 }

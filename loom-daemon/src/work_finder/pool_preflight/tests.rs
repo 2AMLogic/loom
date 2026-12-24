@@ -12,16 +12,12 @@
 
 use super::*;
 
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use anyhow::Result;
 use serial_test::serial;
 use tempfile::TempDir;
-
-use crate::work_finder::{tick, TickReport, WorkDispatcher, WorkItem, WorkSource};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -235,52 +231,21 @@ fn a_wrapper_observed_hold_expires_on_its_own_ttl() {
 // The incident-shaped regression test (Issue #7708 acceptance criterion)
 // ---------------------------------------------------------------------------
 
-/// One ready issue, and nothing else to dispatch.
-struct OneReadyIssue {
-    issue: u32,
-}
-
-impl WorkSource for OneReadyIssue {
-    fn list_ready_issues(&mut self) -> Result<Vec<WorkItem>> {
-        Ok(vec![WorkItem::new(self.issue, vec!["loom:issue".to_string()])])
-    }
-}
-
-/// Counts every dispatch attempt. A dispatch attempt is exactly the
-/// `loom:issue -> loom:building` label flip plus the `loom:lease` record
-/// comment in production, so "zero dispatches" here IS "zero label flips and
-/// zero lease comments" — the AC's forge-side claim, asserted without a forge.
-#[derive(Default)]
-struct CountingDispatcher {
-    attempts: usize,
-}
-
-impl WorkDispatcher for CountingDispatcher {
-    fn in_flight(&self) -> HashSet<u32> {
-        HashSet::new()
-    }
-    fn dispatch(&mut self, _issue: u32) -> Result<bool> {
-        self.attempts += 1;
-        Ok(true)
-    }
-}
-
-/// Run `ticks` work-finder ticks for one host against `root` and return how
-/// many dispatch attempts it made.
+/// Run `ticks` of one host's pre-flight against `root` and return on how many
+/// the root was left dispatchable (one dispatch attempt each: an attempt is
+/// exactly the `loom:issue -> loom:building` label flip plus the `loom:lease`
+/// record comment in production).
 ///
-/// `host = Some(..)` is the post-fix path (the tick consults that host's own
-/// pool hold). `host = None` reproduces the PRE-fix work finder exactly: the
-/// `halted` slice carried the main-health / drain / breaker / #5030 terms and
-/// nothing that could see `.bad_tokens`, so a dead pool was invisible to it.
-fn ticks_for_host(host: Option<&PoolHoldState>, root: &Path, issue: u32, ticks: usize) -> usize {
-    let mut source = OneReadyIssue { issue };
-    let mut dispatcher = CountingDispatcher::default();
-    for _ in 0..ticks {
-        let halted = host.is_some_and(|h| h.observe_root(root, chrono::Utc::now()));
-        let report: TickReport = tick(&mut source, &mut dispatcher, 4, halted).unwrap();
-        assert_eq!(report.seen, 1, "the issue stays ready the whole time");
-    }
-    dispatcher.attempts
+/// `host = Some(..)` is the post-fix path (the work finder holds the root
+/// while this host's own pool hold says so; a held root is never drawn —
+/// `step_dispatch::tick::tests::a_halted_workspace_is_never_drawn`).
+/// `host = None` reproduces the PRE-fix work finder exactly: its hold slice
+/// carried the main-health / drain / breaker / #5030 terms and nothing that
+/// could see `.bad_tokens`, so a dead pool was invisible to it.
+fn ticks_for_host(host: Option<&PoolHoldState>, root: &Path, ticks: usize) -> usize {
+    (0..ticks)
+        .filter(|_| !host.is_some_and(|h| h.observe_root(root, chrono::Utc::now())))
+        .count()
 }
 
 /// **The #7708 incident, reproduced.** Four hosts, one ready issue, a pool
@@ -302,9 +267,7 @@ fn four_hosts_one_ready_issue_and_a_dead_pool_dispatch_nothing() {
     // Control — the PRE-fix work finder, whose `halted` slice had no term
     // that could see `.bad_tokens`. This is the storm: every tick of every
     // host dispatches into a pool that cannot spawn anything.
-    let unbraked: usize = (0..4)
-        .map(|_| ticks_for_host(None, ws.path(), 6704, 20))
-        .sum();
+    let unbraked: usize = (0..4).map(|_| ticks_for_host(None, ws.path(), 20)).sum();
     assert_eq!(
         unbraked, 80,
         "precondition: without the pre-flight, 4 hosts x 20 ticks = 80 doomed dispatches"
@@ -320,7 +283,7 @@ fn four_hosts_one_ready_issue_and_a_dead_pool_dispatch_nothing() {
 
     let total: usize = hosts
         .iter()
-        .map(|host| ticks_for_host(Some(host), ws.path(), 6704, 20))
+        .map(|host| ticks_for_host(Some(host), ws.path(), 20))
         .sum();
 
     assert_eq!(
@@ -349,14 +312,14 @@ fn all_four_hosts_resume_on_the_tick_after_the_pool_recovers() {
         PoolHoldState::new(),
     ];
     for host in &hosts {
-        assert_eq!(ticks_for_host(Some(host), ws.path(), 6704, 5), 0);
+        assert_eq!(ticks_for_host(Some(host), ws.path(), 5), 0);
     }
 
     readmit_all(ws.path());
 
     for host in &hosts {
         assert_eq!(
-            ticks_for_host(Some(host), ws.path(), 6704, 1),
+            ticks_for_host(Some(host), ws.path(), 1),
             1,
             "one tick, one dispatch — no restart, no manual release"
         );
@@ -576,7 +539,7 @@ fn a_containment_liftable_codex_only_list_does_not_hold_or_stop_dispatch() {
     // every tick, where an attempt is exactly the `loom:issue` →
     // `loom:building` label flip in production.
     assert_eq!(
-        ticks_for_host(Some(&host), ws.path(), 13983, 3),
+        ticks_for_host(Some(&host), ws.path(), 3),
         3,
         "an unheld root dispatches on every tick"
     );

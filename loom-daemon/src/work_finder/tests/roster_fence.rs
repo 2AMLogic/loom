@@ -1,16 +1,16 @@
 use super::*;
 
-/// Issue #7691 (Phase B of #6704), dispatcher non-regression: a roster-mode
-/// **yield** gates role ticks only and never reaches dispatch.
+/// Issue #7691 (Phase B of #6704), non-regression: a roster-mode **yield**
+/// gates role ticks only and never reads as `owns nothing`.
 ///
 /// A fence yield must not flip `owned` to `false`: `owned` keeps the
-/// pre-roster verdict and only `admits_role_tick()` flips. Since #11682 the
-/// dispatcher reads no shard verdict at all (its repo slice is retired), so a
-/// self-fenced host — one whose roster heartbeat is failing — still
-/// dispatches every workspace.
+/// pre-roster verdict and only `admits_role_tick()` flips. Since #11682
+/// dispatch reads no shard verdict at all (its repo slice is retired), so a
+/// self-fenced host — one whose roster heartbeat is failing — still draws
+/// every workspace's work.
 #[test]
 #[serial]
-fn a_roster_mode_yield_leaves_dispatch_work_conserving() {
+fn a_roster_mode_yield_gates_only_role_ticks() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join(".loom")).unwrap();
@@ -61,14 +61,6 @@ fn a_roster_mode_yield_leaves_dispatch_work_conserving() {
         decision.owned,
         "a fence yield must NOT reach work_finder as `owns nothing` (#6704 blast radius)"
     );
-
-    // ...and dispatch still drains every workspace.
-    let mut workspaces = vec![
-        (FakeSource::once(vec![issue(1)]), RecordingDispatcher::default()),
-        (FakeSource::once(vec![issue(2)]), RecordingDispatcher::default()),
-    ];
-    let report = tick_multi(&mut workspaces, &[1, 1], 10, &[false, false]);
-    assert_eq!(report.dispatched, 2, "a roster yield must never starve dispatch");
 
     crate::role_shard::roster::clear_roster_snapshot_for_tests();
     crate::role_shard::roster::clear_generation_fence_for_tests();

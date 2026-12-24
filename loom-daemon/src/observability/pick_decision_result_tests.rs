@@ -695,7 +695,7 @@ fn read_errors_classify_from_the_gh_diagnostic() {
             E::Other,
             None,
         ),
-        ("no demand probe configured", E::Other, None),
+        ("no trigger probe configured", E::Other, None),
     ];
     for (text, class, status) in cases {
         assert_eq!(PickReadError::classify(text), class, "{text}");

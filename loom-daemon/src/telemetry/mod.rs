@@ -1096,9 +1096,9 @@ pub enum RoleTickResult {
     SkippedLoad,
     /// Skipped pre-spawn: a queue-gated role's work queue was empty (#9391).
     SkippedQueueEmpty,
-    /// Not reached this tick: a host-level limit (ceiling, role budget,
-    /// demand width, reservation) stopped the round-robin walk before this
-    /// repo's turn, so its next chance is a later tick (#12084).
+    /// Not reached this tick: a host-level limit (ceiling, role budget)
+    /// stopped the round-robin walk before this repo's turn, so its next
+    /// chance is a later tick (#12084).
     SkippedDeferred,
 }
 
@@ -1318,8 +1318,8 @@ pub struct RoleTickOutcomeRecord {
     /// The PR a step worked (#13563); set only on a step whose item is a PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u32>,
-    /// Which host limit deferred this repo's tick (#12084): `ceiling`,
-    /// `role_budget`, `demand_width` or `reservation`. Present exactly on
+    /// Which host limit deferred this repo's tick (#12084): `ceiling` or
+    /// `role_budget`. Present exactly on
     /// [`RoleTickResult::SkippedDeferred`]. Additive, no `schema_version`
     /// bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -58,7 +58,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 
@@ -324,10 +323,24 @@ def handle_merge_pr_sh(st: dict, argv: list[str]) -> int:
     return 0
 
 
+def real_daemon_bin() -> str:
+    """Path of the real `loom-daemon`, or "". Never this mock: the fixture links it onto PATH
+    first as `loom-daemon`, so an unfiltered `which` re-execs the mock forever (#17719)."""
+    override = os.environ.get("REAL_LOOM_DAEMON_BIN")
+    if override and os.path.isfile(override):
+        return override
+    me = os.path.realpath(__file__)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        cand = os.path.join(d, "loom-daemon") if d else ""
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.realpath(cand) != me:
+            return cand
+    return ""
+
+
 def handle_loom_daemon(st: dict, argv: list[str]) -> int:
     if argv and argv[0] in ("tokens", "accounts", "api-keys", "resolve-model", "resolve-role-model", "claude-config", "expand-prompt"):
-        real_bin = os.environ.get("REAL_LOOM_DAEMON_BIN") or shutil.which("loom-daemon") or ""
-        if real_bin and os.path.isfile(real_bin):
+        real_bin = real_daemon_bin()
+        if real_bin:
             os.execv(real_bin, [real_bin, *argv])
     record_call(st, "loom-daemon", argv)
     if not argv or argv[0] in ("-h", "--help"):
@@ -475,6 +488,9 @@ def handle_gh(st: dict, argv: list[str]) -> int:
         save_state(st)
         return _emit_json({"nameWithOwner": "2AMLogic/mock", "defaultBranchRef": {"name": "main"}}, argv[1:])
     if top == "api":
+        if argv[1:2] == ["graphql"] and any("rateLimit" in a for a in argv[2:]):
+            save_state(st)
+            return _emit_json({"data": {"rateLimit": {"limit": 5000, "remaining": 4900, "cost": 1, "resetAt": "2026-12-08T02:00:00Z"}}}, argv[1:])
         if any("rate_limit" in a for a in argv[1:]):
             save_state(st)
             return _emit_json({"resources": {"core": {"remaining": 4900}, "graphql": {"remaining": 4900}}}, argv[1:])
@@ -606,8 +622,8 @@ def main() -> int:
         "claude-config",
         "expand-prompt",
     ):
-        real_bin = os.environ.get("REAL_LOOM_DAEMON_BIN") or shutil.which("loom-daemon") or ""
-        if real_bin and os.path.isfile(real_bin):
+        real_bin = real_daemon_bin()
+        if real_bin:
             os.execv(real_bin, [real_bin, *argv])
 
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)

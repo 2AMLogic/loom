@@ -943,12 +943,8 @@ impl StepDriver {
                 .iter()
                 .filter(|c| c.step == Step::ChampionMerge)
                 .count();
-            claims.merge_concurrency = effective_merge_limit(
-                gathered.queue_mode,
-                claims.merge_concurrency,
-                eligible,
-                crate::role_runner::demand::read_demand_config(root).lane_k,
-            );
+            claims.merge_concurrency =
+                effective_merge_limit(gathered.queue_mode, claims.merge_concurrency, eligible);
             let listing = ListingState {
                 pulls_complete: gathered.pulls_complete,
                 stale_listing: gathered.stale_listing,
@@ -1187,16 +1183,21 @@ impl StepDriver {
 /// hand-offs than a default queue builds at once (#13367).
 pub const DEFAULT_QUEUE_BUILD_CAP: usize = 5;
 
+/// Eligible merges per step of a queue-mode repo's merge limit (#13367): the
+/// default the retired role-runner lane rule (#10630) used, now a constant
+/// (#17748).
+pub const MERGE_LIMIT_K: usize = 10;
+
 /// The effective Champion merge limit of a queue-mode repo (#13367):
-/// `clamp(ceil(eligible / laneK), floor, DEFAULT_QUEUE_BUILD_CAP)`, with the
-/// configured `champion.mergeConcurrencyPerRepo` as the floor (an operator who
-/// sets it higher than the cap keeps it). `eligible` is the repo's
+/// `clamp(ceil(eligible / MERGE_LIMIT_K), floor, DEFAULT_QUEUE_BUILD_CAP)`, with
+/// the configured `champion.mergeConcurrencyPerRepo` as the floor (an operator
+/// who sets it higher than the cap keeps it). `eligible` is the repo's
 /// `champion_merge` pool, so a drained debt falls back to the floor. Pure.
 #[must_use]
-pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize {
+pub fn demand_merge_limit(floor: usize, eligible: usize) -> usize {
     let floor = floor.max(1);
     eligible
-        .div_ceil(lane_k.max(1))
+        .div_ceil(MERGE_LIMIT_K)
         .min(DEFAULT_QUEUE_BUILD_CAP)
         .max(floor)
 }
@@ -1205,14 +1206,9 @@ pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize
 /// rule on a queue-mode repo, the configured `champion.mergeConcurrencyPerRepo`
 /// untouched on a direct-mode one, whatever its eligible debt. Pure.
 #[must_use]
-pub fn effective_merge_limit(
-    queue_mode: bool,
-    configured: usize,
-    eligible: usize,
-    lane_k: usize,
-) -> usize {
+pub fn effective_merge_limit(queue_mode: bool, configured: usize, eligible: usize) -> usize {
     if queue_mode {
-        demand_merge_limit(configured, eligible, lane_k)
+        demand_merge_limit(configured, eligible)
     } else {
         configured
     }

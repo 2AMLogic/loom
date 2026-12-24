@@ -920,8 +920,9 @@ pub(super) fn mark_refusal(
     Ok((written, refused.resized))
 }
 
-/// The provider accepted a request on this launch's pool account (#16597):
-/// let this host's matching automatic marks go, and tell the fleet.
+/// The provider accepted a request on this launch's pool account (#16597),
+/// running `model`: let this host's matching automatic marks go, and tell
+/// the fleet.
 ///
 /// Evidence is the admission itself — a 2xx is the provider saying the key is
 /// good — stamped [`forward`]'s `answered_at`, before the body streamed. What
@@ -929,10 +930,12 @@ pub(super) fn mark_refusal(
 /// marks of this account, on this class or account-wide, that were seen
 /// strictly before it. An operator's hold and any newer refusal still stand.
 /// For a Z.ai key the same admission is an event of its local backoff
-/// (#16600, [`backoff::recover`]): the refusals before it stop counting, the
-/// ones after it take their steps from the first again, and their holds are
-/// rewritten to match — however late the admission is recorded.
-async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
+/// (#16600, [`backoff::recover`]), on the class it ran: the refusals that
+/// class's success speaks for stop counting, the ones that remain take their
+/// steps from the first again, and their holds are rewritten to match —
+/// however late the admission is recorded. A hold the ladder wrote on
+/// another class is not this success's to release, and stands (#17764).
+pub(super) async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
     let observed_at = observed_at_ms / 1000;
     let (Some(site), Some(account)) =
         (record.site().cloned(), record.pool_account().map(str::to_string))
@@ -949,7 +952,7 @@ async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
         // #16600: the backoff runs whatever the release did, and a damaged
         // streak file must not keep the release from running.
         let recovered = if marked == backoff::PROVIDER {
-            backoff::recover(&site.root, &key, observed_at_ms)
+            backoff::recover(&site.root, &key, Some(&model), observed_at_ms)
         } else {
             Ok(())
         };

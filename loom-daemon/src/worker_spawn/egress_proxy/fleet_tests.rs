@@ -676,6 +676,77 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     assert_eq!(chosen(&b, Some(CLASS)), "beta");
 }
 
+/// The proxy's record for one live launch on `account`, as [`start_proxy`]
+/// registers it.
+fn record(site: &Site, account: &str, class: Option<&str>) -> Record {
+    Record::new(
+        "launch-16597",
+        PROVIDER,
+        Upstream::parse("http://127.0.0.1:9").unwrap(),
+        HeaderStyle::AuthorizationBearer,
+        "fake-key-not-a-real-credential",
+    )
+    .with_pool_account(site.clone(), account, class.map(str::to_string))
+}
+
+/// #17764: the recovery the proxy runs after a 2xx, awaited to its end, so
+/// no assertion races its blocking thread. A generation the provider admits
+/// on another model is no recovery of the class the key is held for — the
+/// hold stands, and the fleet hears nothing; the other class was never held.
+/// The held model admitted afterwards releases the hold here and on the
+/// fleet.
+#[tokio::test]
+async fn an_admitted_generation_on_another_model_leaves_the_held_models_hold_standing() {
+    let captain = TestCaptain::start();
+    let (_a, a) = host(&captain, "host-a", &["alpha", "beta"]);
+    let (_b, b) = host(&captain, "host-b", &["alpha", "beta"]);
+    let upstream = scripted_upstream(vec![(429, RATE_LIMITED)]).await;
+    let (addr, token) = start_proxy(&a, &upstream, "alpha", Some("configured-model")).await;
+    let generate = "/v1beta/models/gemini-3.5-flash:streamGenerateContent";
+    assert!(send_request(addr, token.as_str(), generate, "ignored-model")
+        .await
+        .starts_with("HTTP/1.1 429"));
+    let first = &captain.reported(1)[0]["observations"][0];
+    assert_eq!(first["model_class"], "gemini-3.5-flash");
+    assert_eq!(chosen(&a, Some("gemini-3.5-flash")), "beta");
+    past(first["observed_at"].as_u64().unwrap()).await;
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+
+    server::recover_at_proxy(
+        record(&a, "alpha", Some("configured-model")),
+        "another-model".to_string(),
+        now_ms(),
+    )
+    .await;
+    assert_eq!(
+        chosen(&a, Some("gemini-3.5-flash")),
+        "beta",
+        "another model's success is no recovery of this class"
+    );
+    assert_eq!(chosen(&a, Some("another-model")), "alpha");
+    assert_eq!(captain.reports().len(), 1, "the fleet hears nothing");
+
+    server::recover_at_proxy(
+        record(&a, "alpha", Some("configured-model")),
+        "gemini-3.5-flash".to_string(),
+        now_ms(),
+    )
+    .await;
+    assert_eq!(chosen(&a, Some("gemini-3.5-flash")), "alpha");
+    captain.reported(2);
+    assert_eq!(chosen(&b, Some("gemini-3.5-flash")), "alpha");
+}
+
+/// Only a generation response is evidence of its model: a `countTokens`
+/// refusal is neither marked nor recovered, and a generation's refusal marks
+/// and its success releases its own model alone — on the marking host and on
+/// the fleet. The proxy's recovery runs once it has replied, so each
+/// assertion is made after it has had time to land (#17764).
 #[tokio::test]
 async fn a_generation_response_only_marks_or_releases_its_own_model() {
     let captain = TestCaptain::start();
@@ -707,6 +778,7 @@ async fn a_generation_response_only_marks_or_releases_its_own_model() {
         assert!(send_request(addr, token.as_str(), path, model)
             .await
             .starts_with("HTTP/1.1 200"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(chosen(&a, Some("gemini-3.5-flash")), "beta");
         assert_eq!(captain.reports().len(), 1);
     }

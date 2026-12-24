@@ -90,12 +90,21 @@ impl LeaseCli {
     /// alone (no agent session, or the daemon already dispatched it): those two
     /// print their message and start nothing, with `mode` unset. `co-occupancy`
     /// reads the issue's lease comments, `release` reads them and posts the
-    /// yield. Every `renewer` action touches only the renewer ownership files
-    /// and process table or local diagnostics. `check` receives the issue state from its caller.
+    /// yield, and `publish` (#17628) reads them and posts the lease — unless
+    /// its argv is a usage error, which reaches nothing and must keep the
+    /// script's exit 1. Every `renewer` action touches only the renewer
+    /// ownership files and process table or local diagnostics. `check`
+    /// receives the issue state from its caller.
     #[must_use]
     pub fn needs_issue_mode_gate(&self) -> bool {
         match &self.command {
             LeaseCommand::Ensure(args) => args.reaches_forge(&SessionEnv::from_process()),
+            LeaseCommand::Publish(args) => super::lease_publish::Request::parse(&args.args)
+                .is_ok_and(|request| {
+                    request
+                        .usage_error(&|key| std::env::var(key).ok())
+                        .is_none()
+                }),
             LeaseCommand::CoOccupancy(_) | LeaseCommand::Release(_) | LeaseCommand::Read(_) => true,
             LeaseCommand::Renewer(action) => match action {
                 RenewerAction::Claim { .. }
@@ -122,7 +131,12 @@ impl LeaseCli {
         match &self.command {
             LeaseCommand::Ensure(args) => !args.require_ownership,
             LeaseCommand::CoOccupancy(_) => true,
-            LeaseCommand::Release(_)
+            // `publish` reports a lease it holds with exit 0, and its stdout
+            // is that lease's identity: with the route unresolved nothing was
+            // posted, so it answers "publication failed" (exit 2), never a
+            // fail-open success a caller would start renewal on.
+            LeaseCommand::Publish(_)
+            | LeaseCommand::Release(_)
             | LeaseCommand::Read(_)
             | LeaseCommand::Renewer(_)
             | LeaseCommand::Pr(_) => false,
@@ -138,6 +152,12 @@ impl LeaseCli {
             eprintln!("lease ensure: {error:#}");
             exit_indeterminate_ownership();
         }
+        if matches!(&self.command, LeaseCommand::Publish(_)) {
+            eprintln!(
+                "lease publish: {error:#} -- nothing published, no identity reported (exit 2)"
+            );
+            std::process::exit(super::lease_publish::EX_FAILED);
+        }
         if self.fails_open_on_mode_error() {
             eprintln!(
                 "lease {}: {error:#} -- failing open (a lease is evidence, never a precondition)",
@@ -148,12 +168,22 @@ impl LeaseCli {
         Err(error)
     }
 
+    /// #17628: the argv `lease publish` took verbatim after `publish`.
+    #[must_use]
+    pub fn publish_args(&self) -> Option<&[String]> {
+        match &self.command {
+            LeaseCommand::Publish(args) => Some(&args.args),
+            _ => None,
+        }
+    }
+
     fn verb(&self) -> &'static str {
         match &self.command {
             LeaseCommand::Ensure(_) => "ensure",
             LeaseCommand::CoOccupancy(_) => "co-occupancy",
             LeaseCommand::Release(_) => "release",
             LeaseCommand::Read(_) => "read",
+            LeaseCommand::Publish(_) => "publish",
             LeaseCommand::Renewer(_) => "renewer",
             LeaseCommand::Pr(_) => "pr",
         }
@@ -168,6 +198,7 @@ pub fn handle_lease_command(cli: LeaseCli) -> Result<()> {
     match cli.command {
         LeaseCommand::Pr(action) => action.run_tools(),
         command @ (LeaseCommand::Ensure(_)
+        | LeaseCommand::Publish(_)
         | LeaseCommand::CoOccupancy(_)
         | LeaseCommand::Release(_)
         | LeaseCommand::Read(_)
