@@ -5326,14 +5326,14 @@ the fleet state store can retune a live daemon without a restart:
 `loom-daemon fleet-config render` classifies a changed path from the same
 table in code (`fleet_store::reload`).
 
-> **This cap bounds SWEEP dispatch only (#6102).** Role-runner agents
-> (Curator / Judge / Doctor / Champion / Guide / …) are spawned by the role
-> runner's own interval and idle-edge loops and **never pass through this
-> admission path**, so `maxConcurrent` has never bounded them. Since #6102
-> they have their own ceiling, `autonomous.roleRunner.maxConcurrent`
-> (default: the number of interval-cadence default roles); this host's
-> worst-case agent count is `maxConcurrent + roleRunner.maxConcurrent`. See
-> [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102).
+> **This cap is the host's one agent budget (#17548).** Step dispatch and
+> the role runner (Guide / Auditor / Hermit / Architect / Champion and the
+> idle-edge roles) share every slot of it: a step, a step spawn still waiting
+> on its claim and a role run each hold one slot, counted together under one
+> lock, and no slot is reserved for either dispatcher. Until #17548 the role
+> runner admitted against its own ceiling and `maxConcurrent` bounded the
+> steps only. See
+> [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548).
 
 **Token health does not size the cap** (#5270): "we should only ever limit
 parallelism based on the machine." `.ranking` health still drives spawn-time
@@ -5414,10 +5414,9 @@ actually is**:
    it reserved every in-flight sweep's worst observed build peak at once and
    capped idle hosts near 1. The disk term went in #12406. Disk and RAM are
    watched from outside instead (the `loom.host.*` metrics), by adjusting
-   `maxConcurrent`. **It is not the whole *host*
-   policy**: role-runner agents are admitted outside this formula entirely and
-   carry their own ceiling since #6102 — see
-   [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102).
+   `maxConcurrent`. **It is the whole *host* policy since #17548**:
+   role-runner agents take their slots from the same budget — see
+   [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548).
 2. **The genuinely heavy stages serialize where they occur**, via the
    [machine-wide build slot](#machine-wide-build-slot-4512). N sweeps run
    concurrently; at most `LOOM_BUILD_SLOTS` of them hold the slot while running
@@ -5485,11 +5484,11 @@ instead of deferring. This mirrors `capacity::token_axis_limit`'s policy of fall
 back to the optimistic basis when no ranking data exists: the absence of a
 signal is not evidence of unhealthiness.
 
-#### The other half of the agent budget: role-runner agents (#6102)
+#### One host budget: steps and role-runner agents (#6102, #17548)
 
 `autonomous.workFinder.maxConcurrent` is the knob an operator reaches for after
 a load-induced crash — and until #6102 it delivered materially less protection
-than its own documentation implied, because **it bounds sweep dispatch only**.
+than its own documentation implied, because **it bounded the steps only**.
 
 On `studio-host` (Mac Studio M3 Ultra, 28 logical cores) an overnight hard halt
 under 1m load averages of **126–136** was remediated by lowering
@@ -5508,40 +5507,60 @@ other ten agents were role-runner ticks (25 registered workspaces × 7
 interval roles = up to 175 potentially concurrent), admitted entirely outside
 the sweep cap.
 
-**The fix is a distinct ceiling for the distinct population.**
+**Until #17548 the fix was a distinct ceiling for the distinct population.**
+#6102 gave the role runner its own `autonomous.roleRunner.maxConcurrent` /
+`LOOM_ROLE_RUNNER_MAX_CONCURRENT` (default: the count of interval-cadence
+default roles), reported beside the step cap so the two summed to the host's
+worst-case agent count. The two dispatchers still admitted independently, so
+together they could exceed the work-finder cap, and neither could see the
+other's count.
+
+**Since #17548 there is one budget: the `default-3-shared` decision.** Both
+dispatchers take every slot from `autonomous.workFinder.maxConcurrent`, with
+its existing precedence (env `LOOM_WORK_FINDER_MAX_CONCURRENT` >
+`hyperparameters.dispatch.maxConcurrent` > `autonomous.workFinder.maxConcurrent`
+> the compiled fallback of **3**), resolved from the daemon's **primary
+workspace**. There is no new config key, no role-runner ceiling, and no slot
+reserved for roles. If telemetry later shows roles starved under sustained
+step demand, a role reservation is a separate follow-up.
 
 | | Value |
 |---|---|
-| Config | `autonomous.roleRunner.maxConcurrent` |
-| Env | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` |
-| Default | the count of interval-cadence default roles (`role_runner::default_max_concurrent`) — **7** today |
-| Precedence | env > config > default, re-read every tick (a config edit hot-applies, as `workFinder.maxConcurrent` does since #9060) |
-| Scope | **process-wide across every managed workspace**, because the resource it protects (host CPU/RAM) is shared by all of them |
+| Ceiling | `autonomous.workFinder.maxConcurrent` — the same knob, tiers and fallback as the steps; hot-applies to both dispatchers |
+| What holds a slot | A step, counted live from its registry (a run adopted from the journal at startup included, before the first step tick); a step spawn, from its admission until its claim lands or fails; a role run, for the run's lifetime (a roll-resumed run rejoins unbounded and still counts) |
+| Scope | **One budget per daemon across every managed workspace**, because the resource it protects (host CPU/RAM) is shared by all of them |
+| Log line | `host_budget: one host budget = N` once at startup and once per change of `N`; a tick that reads the same value prints nothing |
+| Retired | `autonomous.roleRunner.maxConcurrent` and `LOOM_ROLE_RUNNER_MAX_CONCURRENT`: accepted and ignored, with one warning per knob per process |
 
 Design notes:
 
-- **Counted across roots, resolved per root.** The count compared against the
-  ceiling spans every managed workspace — a per-root ceiling would have bounded
-  nothing on a 25-workspace host. The *value* comes from whichever root's tick
-  is asking, exactly like `architectMaxProposals`; where roots disagree, the
-  tighter root simply refuses sooner.
-- **A derived default, not a magic number.** Defaulting to the number of
-  interval-cadence default roles bounds role-agent load at roughly *one wave of
-  distinct roles* instead of letting it scale with workspace count, and adding a
-  role raises the ceiling by exactly one rather than silently squeezing the
-  others.
+- **One lock, both orders.** Every admission compares `steps + pending spawns
+  + role runs` with the ceiling under the budget's one lock, with the steps
+  sampled inside it. A step and a role racing for the last slot admit at most
+  one of them, whichever asks first, on whichever root, and whatever a tick's
+  earlier count said: the step tick's count only sizes its draw, and each
+  spawn reserves its slot again at the claim.
+- **Steps keep every slot.** Under a sustained step backlog the steps may fill
+  the budget, at a ceiling of one included; a role is refused while it is full
+  and is admitted once a slot frees. The tick's fleet work capacity and its
+  local draw both deduct the role runs in flight.
+- **A lower cap never kills.** It leaves running agents alone and refuses new
+  admissions until occupancy falls below it, for steps and roles alike.
+- **Counted across roots, resolved once.** The count spans every managed
+  workspace. The value comes from the primary workspace only (before #17548 the
+  role ceiling was resolved from whichever root's tick was asking, so roots
+  could disagree).
 - **Refusals are `WARN`, and distinct from cadence overlap.** Once an interval
-  tick hits the ceiling it stops admitting for that tick and logs **one** line
-  per role: `role_runner: <role> tick stopped admitting — N role agent(s)
-  already in flight at the host ceiling of M …; K root(s) deferred to the next
-  tick` (#9391; before, every refused root logged its own line). An idle-edge
-  refusal still logs per root. The per-`(root, role)` overlap skip (#4364) stays
-  at `debug!` — it is routine cadence overlap, not a resource limit, and
-  conflating the two is what made role-agent load invisible.
-- **Not folded into the sweep cap.** Sweeps and role agents are admitted by
-  different subsystems against different queues; one cap over both would
-  misreport which is actually binding. They are reported as two ceilings whose
-  sum is the host's worst-case agent count.
+  tick hits the budget it stops admitting for that tick and logs **one** line
+  per role: `role_runner: <role> tick stopped admitting — N agent(s) already
+  in flight (steps and roles) at the host budget of M …; K root(s) deferred to
+  the next tick` (#9391). An idle-edge refusal still logs per root, and a step
+  spawn refused at its claim waits as `host_budget` (`DeferredCapacity`), never
+  an error. The per-`(root, role)` overlap skip (#4364) stays at `debug!` — it
+  is routine cadence overlap, not a resource limit.
+- **The per-role budget stays.** `autonomous.roleRunner.roleMaxConcurrent`
+  (#9391) still bounds runs of one role, under the shared budget; see
+  [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391).
 
 #### Concurrent across repositories, one instance per `(repository, role)` (#9391)
 
@@ -5564,16 +5583,16 @@ repository is now the parallelism boundary:
   the label state machine arbitrates between them as it already does between
   hosts. **No role declares repository exclusivity**; a mechanism for that will
   be added only when a concrete conflict is observed.
-- **Two limits, checked under one lock.** The host ceiling above still counts
-  every role together. Under it, **`autonomous.roleRunner.roleMaxConcurrent`**
-  (`{"<role>": N}`) bounds each role, so a burst of one role cannot take every
-  slot. The default is `max(1, ceiling / 2)` — **3** at the default ceiling of
-  7 — clamped to the ceiling. Idle-edge runs count against the same budget. A
-  budget refusal is reported the same way as a ceiling refusal: one line per
-  tick naming `roleMaxConcurrent`. Like `maxConcurrent`, `roleMaxConcurrent`
-  is read from the config of the root being admitted but counts that role's
-  runs host-wide, so if roots configure different values, each root's own
-  value governs its own admission.
+- **Two limits, checked under one lock.** The host budget above counts every
+  agent, steps and role runs together. Under it,
+  **`autonomous.roleRunner.roleMaxConcurrent`** (`{"<role>": N}`) bounds each
+  role, so a burst of one role cannot take every slot. The default is
+  `max(1, budget / 2)` — **1** at the fallback budget of 3 — clamped to the
+  budget. Idle-edge runs count against the same budget. A budget refusal is
+  reported the same way as a budget refusal: one line per tick naming
+  `roleMaxConcurrent`. `roleMaxConcurrent` is read from the config of the root
+  being admitted but counts that role's runs host-wide, so if roots configure
+  different values, each root's own value governs its own admission.
 - **Round-robin across repositories.** A tick stops at the first refusal, and
   no run can finish while the tick is walking the roots. So a walk that always
   began at the head of the registry would serve only the first `budget` roots
@@ -5618,20 +5637,24 @@ repository is now the parallelism boundary:
 immediately under the in-flight sweep table, plus the total:
 
 ```
-Role-runner agents in flight: 3 (ceiling 7)
-  (a SEPARATE ceiling from the sweep cap below — autonomous.workFinder.maxConcurrent
-   bounds sweep dispatch only; tune these agents with
-   autonomous.roleRunner.maxConcurrent / LOOM_ROLE_RUNNER_MAX_CONCURRENT, #6102)
+Role-runner agents in flight: 3 (host budget 7, shared with the steps)
+  (ONE budget for both: autonomous.workFinder.maxConcurrent bounds every agent on this
+   host, steps and role runs alike, and neither keeps a reserved slot — tune it with
+   autonomous.workFinder.maxConcurrent / LOOM_WORK_FINDER_MAX_CONCURRENT, #17548)
   total agents on this host = 1 sweep(s) + 3 role agent(s) = 4
 ```
 
 `--json` carries the same under a `role_agents` object (`active`,
-`max_concurrent`, `total_with_sweeps`,
-`bounded_by_work_finder_max_concurrent: false`); a pre-#6102 daemon sends
-neither field, which parses as `0` active and a `null` ceiling — read `null` as
-**unknown**, not as "unbounded". `loom-daemon calibrate` reports the ceiling
-next to `maxConcurrent` in its "Currently configured" block, and its one-line
-reading appends the worst-case agent sum whenever the role runner is enabled.
+`max_concurrent`, `total_with_sweeps`, `bounded_by_work_finder_max_concurrent:
+true` — the ceiling is the shared budget, the same number as the sweep cap); a
+pre-#6102 daemon sends neither field, which parses as `0` active and a `null`
+ceiling — read `null` as **unknown**, not as "unbounded". `loom-daemon
+calibrate` states in its "Currently configured" block that the role runner's
+agents take their slots from the cap above, and its one-line reading repeats
+that `maxConcurrent` bounds every agent whenever the role runner is enabled.
+The metrics side is `loom.dispatch.busy_slots{role="sweep"}` for the steps,
+one `busy_slots{role}` series per role-runner role, and
+`loom.dispatch.idle_slots` = `max_concurrent − (steps + role runs)`.
 
 #### Build back-off on review and merge debt (#9410)
 
@@ -5813,10 +5836,10 @@ Consequences worth internalizing:
 - **Nothing else holds the host back (#12406).** No brake or breaker sits
   behind this knob. Watch the exported `loom.host.*` disk, RAM and load
   metrics; sustained pressure is the signal to lower the knob for this
-  machine's workload — **unless few sweeps are in flight**, in which case the
-  load is not coming from the population this knob bounds. Check
-  `loom-daemon status`'s role-agent line before touching `maxConcurrent`:
-  lowering it cannot reach role-driven load (#6102).
+  machine's workload. Since #17548 this one knob bounds every agent on the
+  host, so lowering it reaches role-driven load too: running agents are left
+  alone and new admissions, steps and role runs alike, wait until occupancy
+  falls below the new cap.
 
 #### Machine-wide build slot (#4512)
 
@@ -5928,22 +5951,22 @@ loom-daemon calibrate --write         # DEPRECATED, ignored (prints a notice)
 - **What it prints**: host measurements (logical cpus, observed idle fraction +
   1m loadavg, healthy/total accounts — informational only, build slots), the
   currently resolved knobs, the cap (`cap` in the JSON; it is the configured
-  `maxConcurrent`, #12406), the **role-agent ceiling** and this host's
-  worst-case agent count (#6102), and one line of advice. It no longer reports
-  disk headroom, per-worktree GB, a binding term, an admission axis or the CPU
-  brake.
+  `maxConcurrent`, #12406), whether the role runner is enabled (its agents
+  draw from that same cap since #17548), and one line of advice. It no longer
+  reports disk headroom, per-worktree GB, a binding term, an admission axis or
+  the CPU brake.
 - **How to read it** (this is the tuning loop that replaces the old
   recommendation):
   - the cap is full **while the host sits idle** ⇒ raise `maxConcurrent`;
   - the cap is full **while the host is saturated** (low idle fraction) ⇒ the
     knob is already at/above what this machine sustains — leave it or lower it.
-- **`maxConcurrent` is only half the budget (#6102).** Every reading above
-  concerns **sweep** dispatch. When the role runner is enabled, the advice line
-  appends the role-agent ceiling and the worst-case sum
-  (`maxConcurrent + roleRunner.maxConcurrent`) — because a host that is
-  saturated with *few sweeps in flight* is not telling you to lower
-  `maxConcurrent`; lowering it cannot reach role-driven load. Use
-  `loom-daemon status`'s live role-agent count to tell the two apart.
+- **`maxConcurrent` is the whole budget (#17548).** The reading covers every
+  agent on the host: when the role runner is enabled, the advice line says its
+  agents share the cap, so a host that is saturated is telling you to lower
+  `maxConcurrent` whatever mix of steps and role runs fills it. Until #17548
+  the role runner held a separate ceiling (#6102) and lowering
+  `maxConcurrent` could not reach role-driven load; `loom-daemon status`'s
+  role-agent line tells the mix.
 - **Deprecation surface**: `calibrate` also prints the retired-knob notice to
   **stderr** — an operator running it to size a host is exactly who needs to hear
   that a stale `estCoresPerSweep` is doing nothing (see the previous
@@ -6521,7 +6544,7 @@ knobs not yet audited here.
 | `autonomous.modelFallback.chain` | *(config only)* | `["fable", "opus", "sonnet"]` | The fallback ladder, strongest first (#13873); walked strictly **below** the configured model (never climbs; a configured model not in the chain never falls back). Blank/unrecognized entries are skipped, not fatal |
 | `autonomous.workFinder.enabled` | `LOOM_WORK_FINDER` | `false` | Master on/off for the finder loop. **Restart required** — read once, before the loop is spawned; flipping it in config alone does not start/stop an already-running daemon's loop (#5963) |
 | `autonomous.workFinder.intervalSecs` | `LOOM_WORK_FINDER_INTERVAL_SECS` | `60` | Zero/invalid → default. **Restart required** — the ticker is built once at startup with this period (#12090 follow-up) |
-| `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` | `3` | The per-machine **sweep-dispatch** admission knob since #4512, and the only sweep cap since #12406 — **it bounds sweeps only; role-runner agents are admitted outside it and carry their own `autonomous.roleRunner.maxConcurrent` ceiling (#6102)** — an operator ceiling, not a fixed target, tuned empirically from `loom-daemon calibrate` / `status`. Per-machine **and workload-dependent** (#4903): ~10+ on an 8-core API-bound (software) worker, but **2–3** on the same 8 cores running analog/simulation sweeps. **Hot-applies (#9060)** — re-read every multi-workspace tick, so a config edit takes effect on the next tick without a restart; the transition is logged once (`work_finder: configured_max A -> B (source=config)`). The **env override is restart-only** (process environment is fixed at launch) and, while set, shadows config — the daemon logs `maxConcurrent=N is IGNORED` when that happens. The startup log line names the resolved value and its layer, `source=env`/`config`/`default` (#6203). See [Sizing `maxConcurrent`](#sizing-maxconcurrent-per-machine-and-per-workload-4512-4903) below |
+| `autonomous.workFinder.maxConcurrent` | `LOOM_WORK_FINDER_MAX_CONCURRENT` | `3` | The host's **one agent budget** since #17548: the per-machine admission knob since #4512 and the only cap since #12406, shared by step dispatch **and** the role runner — every step, pending step spawn and role run holds one slot, none is reserved for either dispatcher, and the retired `autonomous.roleRunner.maxConcurrent` is ignored — an operator ceiling, not a fixed target, tuned empirically from `loom-daemon calibrate` / `status`. Per-machine **and workload-dependent** (#4903): ~10+ on an 8-core API-bound (software) worker, but **2–3** on the same 8 cores running analog/simulation sweeps. **Hot-applies (#9060)** — re-read every multi-workspace tick, so a config edit takes effect on the next tick without a restart; the transition is logged once (`work_finder: configured_max A -> B (source=config)`). The **env override is restart-only** (process environment is fixed at launch) and, while set, shadows config — the daemon logs `maxConcurrent=N is IGNORED` when that happens. The startup log line names the resolved value and its layer, `source=env`/`config`/`default` (#6203). See [Sizing `maxConcurrent`](#sizing-maxconcurrent-per-machine-and-per-workload-4512-4903) below |
 | `autonomous.workFinder.buildBackoff.enabled` | *(config only)* | `true` | Build back-off on review + changes + merge debt (#9410), per repo (#10624). While a repo's is engaged, no new issue build is admitted in that repo whatever its priority; only a verified red-main fix bypasses it. Reads the debt the step tick's own listing records (#17748), so it works with the role runner on or off. `false` → pre-#9410 admission. Non-bool → default. **Live**. See [Build back-off on review and merge debt](#build-back-off-on-review-and-merge-debt-9410) |
 | `autonomous.workFinder.buildBackoff.high` | *(config only)* | `40` | Engage a repo's back-off when **its own** `review + changes + merge` debt is **strictly above** this (#10624). Zero, negative or non-integer → default. **Live** |
 | `autonomous.workFinder.buildBackoff.low` | *(config only)* | `25` | Release a repo's back-off when its debt is **strictly below** this. Zero, negative or non-integer → default; `low >= high` rejects the pair (both fall back to `40`/`25`, one `WARN`). **Live** |
@@ -6586,8 +6609,8 @@ knobs not yet audited here.
 | `autonomous.roleRunner.roles` | *(config only)* | the 7 **interval-default** roles (`architect` excluded, #5656) | Subset of `champion`/`curator`/`judge`/`doctor`/`auditor`/`guide`/`hermit`/`architect` to dispatch on the interval cadence; explicit empty array runs none. **The absent-key default is the interval-default subset, not the whole table**: `architect` is idle-addressable-only (see `onIdle` below) and is never swept in by the "unset ⇒ all defaults" fallback — naming it here explicitly is the deliberate opt-in to a timer-driven architect (1h cadence). **Allowlist, not an addition** — must be updated by hand when a new interval-default role ships, or it silently never dispatches (#5339); a non-empty pinned list missing an interval-default entry warns, once per resolved-config change, in one workspace-named aggregated line (#6163) (omitting `architect` never warns — that is correct, not stale; neither does omitting a role named in `onIdle`, which dispatches on the idle edge instead). Also resolved from each root's own config |
 | `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier. Below `roleIntervalSecs` for a role it names (#17558) |
 | `autonomous.roleRunner.roleIntervalSecs` | *(config only)* | *(unset)* | **Per-role cadence**, `{"<role>": N}` (#17558), between the env var and the uniform `intervalSecs`: **env > `roleIntervalSecs.<role>` > `intervalSecs` > the role's built-in**. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry; an absent or non-object map changes nothing. This is the key a [burst](#burst--loom-daemon-burst-17557) overlay names to quicken some roles and leave the rest alone — a burst's rows sit above the fleet tier and below `.loom-local/local.json`, so a host that wants a role to keep its own cadence through a burst sets that role here (or `roleIntervalSecs: null` to opt the whole map out). **Live**: the role loops re-resolve their interval whenever the burst overlay changes, so a quickened role's next tick moves up at once and returns to baseline at the burst's end, with no restart; a run already in flight is untouched |
-| `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | the 7 interval-default roles | **The ceiling on concurrently-running role agents (#6102)** — the role-runner counterpart of `workFinder.maxConcurrent`, which bounds sweep dispatch **only**. Counted **process-wide across every managed workspace and every role** (the host is shared; a per-root ceiling would bound nothing on a 25-workspace box) but resolved from each root's own config, like `architectMaxProposals`. Since #9391 role loops dispatch repositories **concurrently** (one instance per `(repository, role)`), bounded by this ceiling plus the per-role `roleMaxConcurrent` budgets. A tick that reaches it stops admitting and logs one `WARN` summary line per role; the deferred roots retry next tick — distinct from the `debug!`-level per-`(root, role)` overlap skip (#4364). Zero/non-integer at either tier drops to the next (a `0` ceiling is `enabled: false` spelled confusingly). **Live** — re-read every tick. See [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102) |
-| `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **3** at the default ceiling | **Per-role budget under the host ceiling (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the ceiling is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
+| `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | — (**retired**) | **Retired and ignored (#17548).** It was the ceiling on concurrently-running role agents (#6102); role runs now take their slots from the host's one budget, `autonomous.workFinder.maxConcurrent`, so neither this key nor its env var changes admission, whatever its value. Both are still accepted: the daemon starts and logs one `WARN` per knob per process (`… is retired and ignored: step dispatch and the role runner share one host budget …`) — remove them to silence it. A host that set them to bound role load should set `autonomous.workFinder.maxConcurrent` to the total it wants instead. The per-role `roleMaxConcurrent` below still applies. See [One host budget: steps and role-runner agents](#one-host-budget-steps-and-role-runner-agents-6102-17548) |
+| `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **1** at the fallback budget of 3 | **Per-role budget under the host budget (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the shared budget is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
 | `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main` and guide only on a changed ready/backlog set; unobserved inputs fail open. Curator is not gated here: it runs as a step (#11911). A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven auditor and guide triggers](#event-driven-auditor-and-guide-triggers-10816) |
 | `autonomous.roleRunner.eventTriggers.maxQuietSecs` | *(config only)* | `86400` | Quiet ceiling: a gated role that has not launched successfully for a root in this long launches anyway (trigger `floor`). Zero, negative or non-integer drops to the default. **Live** |
 | `autonomous.roleRunner.demandWidth.*` | *(config only)* | — | **RETIRED — removed (#17748).** The demand-weighted role width, the Champion-first ceiling reservation and the per-repository judge / doctor lanes it configured (`enabled`, `perRun`, `max`, `reserve`, `nonPrFloor`, `staleSecs`, `laneK`, `perRepoCap`, `doctorMaxPerRepo`) went with the role-runner dispatch of the item roles, which the step tick replaced. Every key under the block is ignored with one warning per key per process and never rejected, so a host that sets one keeps starting. `laneK` and `staleSecs` overrides no longer apply: the queue-mode merge limit's `K` is the constant 10, and the build back-off's reading is fresh for 30 min. Delete the block to silence the warning |
@@ -12021,9 +12044,9 @@ leaves the daemon's behavior byte-for-byte unchanged:
 |---------|-----------|------------|---------|
 | `LOOM_ROLE_RUNNER` | `autonomous.roleRunner.enabled` | env > config > default | `false` (off) |
 | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | `autonomous.roleRunner.intervalSecs` | env > config > default | per-role built-in (see above) |
-| `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | `autonomous.roleRunner.maxConcurrent` | env > config > default | the 7 interval-default roles (concurrent role-agent ceiling, #6102 — bounds the agents `workFinder.maxConcurrent` does not) |
+| `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | `autonomous.roleRunner.maxConcurrent` | — (**retired**) | ignored (#17548): role runs share the `LOOM_WORK_FINDER_MAX_CONCURRENT` / `autonomous.workFinder.maxConcurrent` budget; warned once per process while set |
 | — | `autonomous.roleRunner.roles` | config only | the 7 interval-default roles (`architect` excluded, #5656) |
-| — | `autonomous.roleRunner.roleMaxConcurrent` | config only | `max(1, maxConcurrent / 2)` per role (per-role budget under the host ceiling, #9391) |
+| — | `autonomous.roleRunner.roleMaxConcurrent` | config only | `max(1, maxConcurrent / 2)` per role (per-role budget under the shared host budget, #9391) |
 | — | `autonomous.roleRunner.demandWidth.*` | config only | — (**retired, #17748**: the block is ignored with one warning per key; role admission is Phase 1 only and the build back-off reads the step tick's own listing) |
 | — | `autonomous.roleRunner.onIdle` | config only | `[]` (none; may name any of the 8 shipped roles, `architect` included) |
 | — | `autonomous.roleRunner.model` | config only (`roleRunner.model` > `autonomous.model` > default) | `sonnet` (`DEFAULT_DISPATCH_MODEL`) |
