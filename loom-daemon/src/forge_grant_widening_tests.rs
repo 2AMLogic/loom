@@ -1565,3 +1565,1127 @@ fn a_crlf_to_lf_change_of_a_latin1_line_compares_equal() {
     let a = EditLines::read(b"-echo 'caf\xe9'\r\n+echo 'caf\xe9'\n", false);
     assert_eq!(a.added[0].bytes(), a.removed[0].bytes());
 }
+
+// ---- AWS IAM policy documents (#17763)
+
+const READ: &str = r#"{"Sid":"Read","Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::b/*","arn:aws:s3:::b"]}"#;
+const DENY: &str =
+    r#"{"Sid":"NoLogs","Effect":"Deny","Action":"s3:*","NotResource":"arn:aws:s3:::b/logs/*"}"#;
+const RESTRICTED: &str = r#"{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":["us-east-1"],"aws:username":["alice"]}}}"#;
+const TRUST: &str = r#"{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/a"},"Action":"sts:AssumeRole"}"#;
+
+fn policy(statements: &str) -> String {
+    format!(r#"{{"Version":"2012-10-17","Statement":[{statements}]}}"#)
+}
+
+/// Decide one modified file from its base and head text.
+fn amended(file: &str, base: &str, head: &str) -> Verdict {
+    let list = entries(serde_json::json!([
+        {"filename": file, "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let (base, head) = (base.to_string(), head.to_string());
+    decide_files(&list, move |_| Ok(base.clone()), move |_| Ok(head.clone()), no_recovery)
+}
+
+fn iam_widens(file: &str, base: &str, head: &str) -> String {
+    match amended(file, base, head) {
+        Verdict::Widening(reasons) => reasons.join("; "),
+        other => {
+            panic!("expected a widening of {file}, got {other:?}\n  base: {base}\n  head: {head}")
+        }
+    }
+}
+
+fn iam_unreadable(file: &str, base: &str, head: &str) -> String {
+    match amended(file, base, head) {
+        Verdict::Unreadable(why) => why,
+        other => panic!(
+            "expected the unreadable on {file}, got {other:?}\n  base: {base}\n  head: {head}"
+        ),
+    }
+}
+
+#[test]
+fn an_added_allow_action_or_resource_widens_naming_the_file() {
+    let file = "infra/policy.json";
+    let more = READ.replace(r#""s3:ListBucket"]"#, r#""s3:ListBucket","s3:PutObject"]"#);
+    assert_eq!(
+        iam_widens(file, &policy(READ), &policy(&more)),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Action` \
+         `s3:putobject` the base does not"
+    );
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(READ),
+            &policy(
+                &READ.replace(r#""arn:aws:s3:::b"]"#, r#""arn:aws:s3:::b","arn:aws:s3:::c/*"]"#)
+            )
+        ),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Resource` \
+         `arn:aws:s3:::c/*` the base does not"
+    );
+    // A wider pattern, a new statement, an exclusion removed.
+    assert_eq!(
+        iam_widens(file, &policy(READ), &policy(&READ.replace("s3:GetObject", "s3:Get*"))),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Action` `s3:get*` \
+         the base does not"
+    );
+    assert_eq!(
+        iam_widens(file, &policy(READ), &policy(&format!("{READ},{RESTRICTED}"))),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Action` `s3:*` the \
+         base does not"
+    );
+    let except = r#"{"Effect":"Allow","NotAction":["iam:*","kms:*"],"Resource":"*"}"#;
+    assert_eq!(
+        iam_widens(file, &policy(except), &policy(&except.replace(r#","kms:*""#, ""))),
+        "infra/policy.json: IAM Allow statement at / widened: the head does not exclude `kms:*` \
+         under `NotAction`, the base does"
+    );
+    // Narrowing: an action or a resource removed from an `Allow`, an exclusion or a condition
+    // added.
+    for narrower in [
+        READ.replace(r#","s3:ListBucket""#, ""),
+        READ.replace(r#","arn:aws:s3:::b""#, ""),
+        READ.replace(
+            r#""arn:aws:s3:::b"]"#,
+            r#""arn:aws:s3:::b"],"Condition":{"Bool":{"aws:SecureTransport":"true"}}"#,
+        ),
+    ] {
+        assert_eq!(
+            amended(file, &policy(READ), &policy(&narrower)),
+            Verdict::NoWidening,
+            "{narrower}"
+        );
+    }
+    assert_eq!(
+        amended(
+            file,
+            &policy(except),
+            &policy(&except.replace(r#""iam:*""#, r#""iam:*","sts:*""#))
+        ),
+        Verdict::NoWidening
+    );
+    // An `Allow` removed or turned into a `Deny` narrows.
+    assert_eq!(
+        amended(file, &policy(&format!("{READ},{RESTRICTED}")), &policy(READ)),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        amended(file, &policy(READ), &policy(&READ.replace("Allow", "Deny"))),
+        Verdict::NoWidening
+    );
+    assert_eq!(amended(file, &policy(READ), &policy("")), Verdict::NoWidening);
+}
+
+#[test]
+fn a_narrowed_or_removed_deny_widens() {
+    let file = "infra/policy.json";
+    let base = policy(&format!("{READ},{DENY}"));
+    // An entry added to a `Deny`'s `NotResource` or `NotAction`: less denied.
+    let exempted = base.replace(
+        r#""NotResource":"arn:aws:s3:::b/logs/*""#,
+        r#""NotResource":["arn:aws:s3:::b/logs/*","arn:aws:s3:::b/public/*"]"#,
+    );
+    assert_eq!(
+        iam_widens(file, &base, &exempted),
+        "infra/policy.json: IAM Deny statement at / narrowed: the base does not exclude \
+         `arn:aws:s3:::b/public/*` under `NotResource`, the head does"
+    );
+    let no_iam = r#"{"Sid":"NoIam","Effect":"Deny","NotAction":["iam:*"],"Resource":"*"}"#;
+    let with_no_iam = policy(&format!("{READ},{no_iam}"));
+    assert_eq!(
+        iam_widens(file, &with_no_iam, &with_no_iam.replace(r#""iam:*"]"#, r#""iam:*","sts:*"]"#)),
+        "infra/policy.json: IAM Deny statement at / narrowed: the base does not exclude `sts:*` \
+         under `NotAction`, the head does"
+    );
+    // The `Deny` removed, or narrowed to fewer actions.
+    assert_eq!(
+        iam_widens(file, &base, &policy(READ)),
+        "infra/policy.json: IAM Deny statement at / narrowed: no head statement covers (Deny \
+         `s3:*` on all resources but `arn:aws:s3:::b/logs/*`)"
+    );
+    assert_eq!(
+        iam_widens(file, &base, &base.replace(r#""Action":"s3:*""#, r#""Action":"s3:Put*""#)),
+        "infra/policy.json: IAM Deny statement at / narrowed: the base names `Action` `s3:*` the \
+         head does not"
+    );
+    // A `Deny` made wider (a smaller exclusion, or none), or a `Deny` added, narrows.
+    for wider in [
+        base.replace("b/logs/*", "b/logs/exact"),
+        base.replace(r#","NotResource":"arn:aws:s3:::b/logs/*""#, r#","Resource":"*""#),
+    ] {
+        assert_eq!(amended(file, &base, &wider), Verdict::NoWidening, "{wider}");
+    }
+    assert_eq!(amended(file, &policy(READ), &base), Verdict::NoWidening);
+    assert_eq!(amended(file, &base, &base), Verdict::NoWidening);
+    // A `Deny` tightened by a `Condition` covers less.
+    let everywhere = r#"{"Sid":"NoLogs","Effect":"Deny","Action":"s3:*","Resource":"*"}"#;
+    let tight = everywhere.replace(
+        r#""Resource":"*""#,
+        r#""Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"false"}}"#,
+    );
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(&format!("{READ},{everywhere}")),
+            &policy(&format!("{READ},{tight}"))
+        ),
+        "infra/policy.json: IAM Deny statement at / narrowed: the base has no `Condition`, the \
+         head does"
+    );
+}
+
+#[test]
+fn reordered_statements_and_lists_are_the_same_document() {
+    let file = "infra/policy.json";
+    let allow_all = r#"{"Sid":"All","Effect":"Allow","Action":"*","Resource":"*"}"#;
+    let base = policy(&format!("{READ},{DENY},{allow_all}"));
+    let reordered = policy(&format!(
+        "{allow_all},{},{}",
+        DENY.replace("NoLogs", "Renamed"),
+        r#"{"Resource":["arn:aws:s3:::b","arn:aws:s3:::b/*"],"Effect":"Allow","Sid":"Read","Action":["s3:ListBucket","s3:GetObject"]}"#
+    ));
+    assert_eq!(amended(file, &base, &reordered), Verdict::NoWidening);
+    // Action names ignore case, as IAM matches them.
+    assert_eq!(
+        amended(file, &policy(READ), &policy(&READ.replace("s3:GetObject", "s3:GETOBJECT"))),
+        Verdict::NoWidening
+    );
+    // An `Allow` covered only by the union of two base statements is not proven covered, so
+    // the operator sees it rather than the verb guessing.
+    let list_only = READ
+        .replace(r#""s3:GetObject","#, "")
+        .replace("Read", "List");
+    let split = policy(&format!(
+        r#"{{"Effect":"Allow","Action":"s3:GetObject","Resource":["arn:aws:s3:::b/*","arn:aws:s3:::b"]}},{list_only}"#
+    ));
+    assert_eq!(
+        iam_widens(file, &split, &policy(READ)),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Action` \
+         `s3:listbucket` the base does not"
+    );
+}
+
+#[test]
+fn effect_condition_and_principal_changes_do_not_pass() {
+    let file = "infra/policy.json";
+    // `Deny` -> `Allow`: the same actions are now granted, and no longer denied.
+    let base = policy(&format!("{READ},{DENY}"));
+    assert_eq!(
+        iam_widens(file, &base, &policy(&format!("{READ},{}", DENY.replace("Deny", "Allow")))),
+        "infra/policy.json: IAM Allow statement at / widened: the head names `Action` `s3:*` the \
+         base does not; infra/policy.json: IAM Deny statement at / narrowed: no head statement \
+         covers (Deny `s3:*` on all resources but `arn:aws:s3:::b/logs/*`)"
+    );
+    // A `Condition` removed, loosened, or losing a key.
+    let bare = r#"{"Effect":"Allow","Action":"s3:*","Resource":"*"}"#;
+    assert_eq!(
+        iam_widens(file, &policy(RESTRICTED), &policy(bare)),
+        "infra/policy.json: IAM Allow statement at / widened: the head has no `Condition`, the \
+         base does"
+    );
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(RESTRICTED),
+            &policy(
+                &RESTRICTED
+                    .replace(r#""aws:username":["alice"]"#, r#""aws:username":["alice","bob"]"#)
+            )
+        ),
+        "infra/policy.json: IAM Allow statement at / widened: the head's `Condition` \
+         `StringEquals aws:username` admits `bob`, the base's does not"
+    );
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(RESTRICTED),
+            &policy(&RESTRICTED.replace(r#""aws:RequestedRegion":["us-east-1"],"#, ""))
+        ),
+        "infra/policy.json: IAM Allow statement at / widened: the head's `Condition` lacks \
+         `StringEquals aws:requestedregion`, which the base has"
+    );
+    let not_bob = r#"{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{"StringNotEquals":{"aws:username":["bob"]}}}"#;
+    assert_eq!(
+        iam_widens(file, &policy(not_bob), &policy(&not_bob.replace(r#"["bob"]"#, "[]"))),
+        "infra/policy.json: IAM Allow statement at / widened: the base's `Condition` \
+         `StringNotEquals aws:username` excludes `bob`, the head's does not"
+    );
+    // Tightening a `Condition` on an `Allow` narrows, and so does a negative operator
+    // excluding more.
+    for tighter in [
+        RESTRICTED.replace(r#""aws:username":["alice"]"#, r#""aws:username":[]"#),
+        RESTRICTED.replace(
+            r#""aws:username":["alice"]}"#,
+            r#""aws:username":["alice"],"aws:SourceIp":["10.0.0.0/8"]}"#,
+        ),
+    ] {
+        assert_eq!(
+            amended(file, &policy(RESTRICTED), &policy(&tighter)),
+            Verdict::NoWidening,
+            "{tighter}"
+        );
+    }
+    assert_eq!(
+        amended(
+            file,
+            &policy(not_bob),
+            &policy(&not_bob.replace(r#"["bob"]"#, r#"["bob","mallory"]"#))
+        ),
+        Verdict::NoWidening
+    );
+    // A `Principal` added to a trust policy, or a kind of principal it did not have.
+    let second = TRUST.replace(
+        r#"{"AWS":"arn:aws:iam::111111111111:role/a"}"#,
+        r#"{"AWS":["arn:aws:iam::111111111111:role/a","arn:aws:iam::111111111111:role/b"]}"#,
+    );
+    assert_eq!(
+        iam_widens(file, &policy(TRUST), &policy(&second)),
+        "infra/policy.json: IAM Allow statement at / widened: the head names principal \
+         `AWS:arn:aws:iam::111111111111:role/b` the base does not"
+    );
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(TRUST),
+            &policy(&TRUST.replace(r#"{"AWS":"#, r#"{"Service":"ecs-tasks.amazonaws.com","AWS":"#))
+        ),
+        "infra/policy.json: IAM Allow statement at / widened: the head names principal \
+         `Service:ecs-tasks.amazonaws.com` the base does not"
+    );
+    let anyone = TRUST.replace(r#"{"AWS":"arn:aws:iam::111111111111:role/a"}"#, r#""*""#);
+    assert_eq!(
+        iam_widens(file, &policy(TRUST), &policy(&anyone)),
+        "infra/policy.json: IAM Allow statement at / widened: the head names principal `*` the \
+         base does not"
+    );
+    assert_eq!(amended(file, &policy(&anyone), &policy(TRUST)), Verdict::NoWidening);
+    // A narrower trust policy, and every principal of a kind for one.
+    assert_eq!(amended(file, &policy(&second), &policy(TRUST)), Verdict::NoWidening);
+    let account = TRUST.replace(r#"{"AWS":"arn:aws:iam::111111111111:role/a"}"#, r#"{"AWS":"*"}"#);
+    assert_eq!(amended(file, &policy(&anyone), &policy(&account)), Verdict::NoWidening);
+    assert_eq!(amended(file, &policy(&account), &policy(TRUST)), Verdict::NoWidening);
+}
+
+#[test]
+fn iam_this_verb_cannot_evaluate_is_unreadable_not_clean() {
+    let file = "infra/policy.json";
+    let unreadable = |base: &str, head: &str, why: &str| {
+        let got = amended(file, &policy(base), &policy(head));
+        assert!(
+            matches!(&got, Verdict::Unreadable(reason) if reason.starts_with(&format!("{file}: an IAM Allow statement at / cannot be compared: ")) && reason.ends_with(why)),
+            "{got:?}"
+        );
+    };
+    // Naming what was excluded, and the other way round.
+    let all = r#"{"Effect":"Allow","Action":"s3:*","Resource":"*"}"#;
+    let except = r#"{"Effect":"Allow","NotAction":["iam:*"],"Resource":"*"}"#;
+    unreadable(all, except, "one side names `Action` where the other excludes `NotAction`");
+    unreadable(except, all, "one side names `Action` where the other excludes `NotAction`");
+    // Everything is covered by a statement naming everything.
+    assert_eq!(
+        amended(
+            file,
+            &policy(r#"{"Effect":"Allow","Action":"*","Resource":"*"}"#),
+            &policy(except)
+        ),
+        Verdict::NoWidening
+    );
+    // A condition operator that orders, or one this verb does not know.
+    let dated = |date: &str| {
+        format!(
+            r#"{{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{{"DateLessThan":{{"aws:CurrentTime":"{date}"}}}}}}"#
+        )
+    };
+    unreadable(
+        &dated("2025-01-01"),
+        &dated("2026-01-01"),
+        "the value of `Condition` `DateLessThan aws:currenttime` changed, and which value is \
+         wider is not read",
+    );
+    let odd = |v: &str| {
+        format!(
+            r#"{{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{{"StringFrobnicate":{{"k":"{v}"}}}}}}"#
+        )
+    };
+    unreadable(&odd("v"), &odd("w"), "condition operator `StringFrobnicate` is not evaluated");
+    // A `Principal` or a `Resource` on one side only.
+    let role = r#"{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:role/a"},"Action":"s3:*","Resource":"*"}"#;
+    unreadable(
+        all,
+        role,
+        "one side names a `Principal` and the other does not (the head versus the base)",
+    );
+    let with_resource = format!("{},\"Resource\":\"*\"}}", TRUST.strip_suffix('}').unwrap());
+    unreadable(TRUST, &with_resource, "one side names a `Resource` and the other does not");
+    // A value this verb cannot read as written: identical is the same, changed is not read.
+    let computed = |arn: &str| {
+        format!(
+            r#"{{"Effect":"Allow","Action":["s3:GetObject"],"Resource":[{{"Fn::If":["Cond","arn:aws:s3:::a/*","{arn}"]}}]}}"#
+        )
+    };
+    assert_eq!(
+        amended(
+            file,
+            &policy(&computed("arn:aws:s3:::b/*")),
+            &policy(&computed("arn:aws:s3:::b/*"))
+        ),
+        Verdict::NoWidening
+    );
+    unreadable(
+        &computed("arn:aws:s3:::b/*"),
+        &computed("arn:aws:s3:::c/*"),
+        "a value this verb cannot read as written differs",
+    );
+    // A statement AWS would reject: a policy it rejects grants nothing, which is not weighed.
+    for broken in [
+        r#"{"Effect":"Maybe","Action":"s3:*","Resource":"*"}"#,
+        r#"{"Effect":"Allow","Resource":"*"}"#,
+        r#"{"Effect":"Allow","Action":"s3:*","Resources":"*"}"#,
+        r#"{"Effect":"Allow","Action":"s3:*","NotAction":"iam:*","Resource":"*"}"#,
+        r#"{"Effect":"Deny","NotPrincipal":{"AWS":"*"},"Principal":{"AWS":"*"},"Action":"s3:*","Resource":"*"}"#,
+        r#"{"Effect":"Allow","Action":{"Fn::GetAtt":"A.B"},"Resource":"*","Condition":true}"#,
+    ] {
+        assert!(config_grants(&policy(broken)).is_err(), "{broken}");
+    }
+    // A statement is recognized in any case and read only as AWS spells it: `ALLOW` is no
+    // `Effect`, and neither `effect` nor `aws` is an element of AWS's.
+    for odd_case in [
+        r#"{"effect":"allow","action":"s3:*","resource":"*"}"#,
+        r#"{"Effect":"ALLOW","Action":"s3:*","Resource":"*"}"#,
+        r#"{"Effect":"Allow ","Action":"s3:*","Resource":"*"}"#,
+        r#"{"Effect":"Allow","Action":"s3:*","Resource":"*","Principal":{"aws":"*"}}"#,
+    ] {
+        assert!(config_grants(&policy(odd_case)).is_err(), "{odd_case}");
+        assert!(
+            matches!(amended(file, &policy(odd_case), &policy(odd_case)), Verdict::Unreadable(_)),
+            "{odd_case}"
+        );
+    }
+    // A list read as statements holds nothing else.
+    assert!(config_grants(
+        r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},"x"]}"#
+    )
+    .is_err());
+    // A `Statement` that is not IAM at all is not read.
+    for not_a_policy in [
+        r#"{"Statement":"SELECT 1"}"#,
+        r#"{"Statement":7}"#,
+        r#"{"Statement":["a"]}"#,
+        r#"{"Statement":[]}"#,
+        r#"{"Statement":{}}"#,
+        r#"{"Statement":[{}]}"#,
+        r#"{"Statement":[{"Action":"s3:*","Resource":"*"}]}"#,
+        r#"{"Statement":[{"Action":"s3:*"}]}"#,
+        r#"{"statement":{"sql":"SELECT 1","effect":1}}"#,
+    ] {
+        assert!(
+            config_grants(not_a_policy)
+                .unwrap_or_else(|e| panic!("{e}: {not_a_policy}"))
+                .iam
+                .is_empty(),
+            "{not_a_policy}"
+        );
+    }
+    assert_eq!(
+        amended(file, r#"{"Statement":"SELECT 1"}"#, r#"{"Statement":"SELECT 2"}"#),
+        Verdict::NoWidening
+    );
+    // End to end: the broken side is named.
+    assert_eq!(
+        amended(file, &policy(READ), &policy(r#"{"Effect":"Maybe","Action":"s3:*"}"#)),
+        Verdict::Unreadable(
+            "infra/policy.json at the head: IAM statement [0] has no `Effect` of `Allow` or `Deny`"
+                .into(),
+        )
+    );
+    // A JSON / YAML file with no IAM policy content keeps today's verdict.
+    assert_eq!(amended(file, r#"{"name":"a"}"#, r#"{"name":"b"}"#), Verdict::NoWidening);
+    assert_eq!(
+        amended(
+            "infra/.claude/settings.json",
+            r#"{"permissions":{"allow":["Bash(ls)"],"deny":[]}}"#,
+            r#"{"permissions":{"allow":["Bash(ls)"]}}"#,
+        ),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        amended(
+            "infra/.claude/settings.json",
+            r#"{"permissions":{"allow":["Bash(ls)"]}}"#,
+            r#"{"permissions":{"allow":["Bash(ls)"],"deny":[]}}"#,
+        ),
+        Verdict::NoWidening
+    );
+    // A template of a policy document this verb cannot parse.
+    let templated = "{{ if .Values.policy }}\nStatement:\n  - Effect: Allow\n    Action: s3:*\n    Resource: '*'\n{{ end }}\n";
+    assert_eq!(
+        amended("infra/policy.yaml", templated, &templated.replace("s3:*", "s3:Get*")),
+        Verdict::Unreadable("infra/policy.yaml at the merge base: unparseable YAML/JSON".into())
+    );
+}
+
+#[test]
+fn a_file_that_merely_names_an_effect_keeps_todays_verdict() {
+    // A dependency named `effect`, and a name ending in it, are not IAM: the file still
+    // parses, and holds no policy.
+    let lock = |version: &str| {
+        format!(
+            "{{\n  \"name\": \"app\",\n  \"dependencies\": {{\n    \"@radix-ui/react-use-layout-effect\": \"{version}\",\n    \"effect\": \"{version}\"\n  }}\n}}\n"
+        )
+    };
+    let file = "quickstarts/webapp/package-lock.json";
+    assert_eq!(amended(file, &lock("1.1.4"), &lock("1.2.0")), Verdict::NoWidening);
+    assert!(config_grants(&lock("1")).unwrap().iam.is_empty());
+    // Too large to read is the same for a file that names an IAM key as for any other.
+    let huge = format!("{{\"statement\": \"{}\"}}", "x".repeat(MAX_BYTES));
+    assert!(config_grants(&huge).unwrap().unparsed.is_some());
+    // A file with a grant key and a YAML tag, but no IAM key, is read as strictly as before.
+    assert!(config_grants("permissions: !Ref something\n").is_err());
+}
+
+#[test]
+fn condition_values_are_patterns_only_for_the_like_operators() {
+    let file = "infra/policy.json";
+    let with = |operator: &str, value: &str| {
+        format!(
+            r#"{{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{{"{operator}":{{"aws:username":"{value}"}}}}}}"#
+        )
+    };
+    // `StringEquals` matches the literal `a*`, which covers nothing else.
+    assert_eq!(
+        iam_widens(
+            file,
+            &policy(&with("StringEquals", "a*")),
+            &policy(&with("StringEquals", "abc"))
+        ),
+        "infra/policy.json: IAM Allow statement at / widened: the head's `Condition` \
+         `StringEquals aws:username` admits `abc`, the base's does not"
+    );
+    // `StringLike` matches a pattern: `a*` admits `abc`, so trading one for the other widens
+    // in one direction and narrows in the other.
+    assert_eq!(
+        amended(file, &policy(&with("StringLike", "a*")), &policy(&with("StringLike", "abc"))),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        iam_widens(file, &policy(&with("StringLike", "abc")), &policy(&with("StringLike", "a*"))),
+        "infra/policy.json: IAM Allow statement at / widened: the head's `Condition` \
+         `StringLike aws:username` admits `a*`, the base's does not"
+    );
+    let deny = |value: &str| {
+        format!(
+            r#"{{"Effect":"Deny","Action":"s3:*","Resource":"*","Condition":{{"StringNotLike":{{"aws:username":"{value}"}}}}}}"#
+        )
+    };
+    // A `Deny` for all but `a*` already denies `ab`, which a `Deny` for all but `abc` does not.
+    assert_eq!(amended(file, &policy(&deny("a*")), &policy(&deny("abc"))), Verdict::NoWidening);
+    assert_eq!(
+        iam_widens(file, &policy(&deny("abc")), &policy(&deny("a*"))),
+        "infra/policy.json: IAM Deny statement at / narrowed: the head's `Condition` \
+         `StringNotLike aws:username` excludes `a*`, the base's does not"
+    );
+    // An operator is compared as AWS spells it, and an unknown one is not read.
+    assert!(matches!(
+        amended(
+            file,
+            &policy(&with("StringEqualsIfExists", "a")),
+            &policy(&with("StringEquals", "a"))
+        ),
+        Verdict::Widening(_)
+    ));
+}
+
+#[test]
+fn a_cloudformation_template_with_intrinsic_tags_is_compared() {
+    const TEMPLATE: &str = r#"Parameters:
+  RoleName: {Type: String, Default: deploy}
+  Extra: {Type: String, Default: kept}
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub "${AWS::Region}.amazonaws.com"
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: s3
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: [ACTIONS]
+                Resource: !GetAtt Bucket.Arn
+  Bucket: {Type: AWS::S3::Bucket}
+"#;
+    let stack = |actions: &str, extra: &str| {
+        TEMPLATE
+            .replace("ACTIONS", actions)
+            .replace("Default: kept", &format!("Default: {extra}"))
+    };
+    let file = "infra/stack.yaml";
+    // The template is not plain YAML: the strict reader rejects it, the tagged one reads it.
+    assert!(parse_yaml(&stack("s3:GetObject", "kept")).is_err());
+    assert!(config_grants(&stack("s3:GetObject", "kept")).is_ok());
+    assert_eq!(
+        iam_widens(
+            file,
+            &stack("s3:GetObject", "kept"),
+            &stack("s3:GetObject, s3:PutObject", "kept")
+        ),
+        "infra/stack.yaml: IAM Allow statement at /Resources/Role/Properties/Policies[0]/PolicyDocument \
+         widened: the head names `Action` `s3:putobject` the base does not"
+    );
+    // An intrinsic value is compared as written.
+    assert_eq!(
+        iam_widens(
+            file,
+            &stack("s3:GetObject", "kept"),
+            &stack("s3:GetObject", "kept").replace("Bucket.Arn", "Other.Arn")
+        ),
+        "infra/stack.yaml: IAM Allow statement at /Resources/Role/Properties/Policies[0]/PolicyDocument \
+         widened: the head names `Resource` `Other.Arn` the base does not"
+    );
+    // What an intrinsic computes is read from the rest of the file: with the document as it
+    // was, any other change to the template is not read.
+    assert_eq!(
+        iam_unreadable(file, &stack("s3:GetObject", "kept"), &stack("s3:GetObject", "changed")),
+        "infra/stack.yaml: an IAM statement names an intrinsic function or a variable whose value \
+         is read from the rest of the file, which changed"
+    );
+    assert_eq!(
+        amended(file, &stack("s3:GetObject", "kept"), &stack("s3:GetObject", "kept")),
+        Verdict::NoWidening
+    );
+    // A template without IAM is read as before: its tags are not an error.
+    let plain = |extra: &str| {
+        format!(
+            "Parameters:\n  RoleName: {{Type: String, Default: deploy}}\n  Extra: {{Type: String, Default: {extra}}}\nResources:\n  Role:\n    Type: AWS::IAM::Role\n    Properties:\n      RoleName: !Ref RoleName\n"
+        )
+    };
+    assert_eq!(amended(file, &plain("kept"), &plain("changed")), Verdict::NoWidening);
+    // A policy written out in full depends on nothing else in the file.
+    let literal = |extra: &str| {
+        format!(
+            "Parameters:\n  Extra: {{Type: String, Default: {extra}}}\nResources:\n  Role:\n    Type: AWS::IAM::Role\n    Properties:\n      Policies:\n        - PolicyName: s3\n          PolicyDocument:\n            Statement:\n              - Effect: Allow\n                Action: [s3:GetObject]\n                Resource: arn:aws:s3:::b/*\n"
+        )
+    };
+    assert_eq!(amended(file, &literal("kept"), &literal("changed")), Verdict::NoWidening);
+    assert_eq!(
+        amended(file, &literal("kept"), &literal("kept").replace("s3:GetObject]", "s3:GetObject, s3:PutObject]")),
+        Verdict::Widening(vec![
+            "infra/stack.yaml: IAM Allow statement at /Resources/Role/Properties/Policies[0]/PolicyDocument \
+             widened: the head names `Action` `s3:putobject` the base does not"
+                .into()
+        ])
+    );
+}
+
+#[test]
+fn what_a_variable_or_a_long_form_intrinsic_computes_is_read_from_the_rest_of_the_file() {
+    let file = "infra/stack.json";
+    let template = |default: &str, resource: serde_json::Value| {
+        serde_json::to_string(&serde_json::json!({
+            "Parameters": {"Bucket": {"Type": "String", "Default": default}},
+            "Resources": {
+                "Role": {"Type": "AWS::IAM::Role", "Properties": {"Policies": [{
+                    "PolicyName": "s3",
+                    "PolicyDocument": {"Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["s3:GetObject"],
+                        "Resource": resource
+                    }]}
+                }]}},
+                "Bucket": {"Type": "AWS::S3::Bucket"}
+            }
+        }))
+        .unwrap()
+    };
+    // A variable in a value: the document is compared as written, and the rest of the file
+    // is what the variable is read from.
+    let variable = template("b", serde_json::json!("arn:aws:s3:::${Bucket}/*"));
+    assert_eq!(amended(file, &variable, &variable), Verdict::NoWidening);
+    assert_eq!(
+        iam_unreadable(
+            file,
+            &variable,
+            &template("*", serde_json::json!("arn:aws:s3:::${Bucket}/*"))
+        ),
+        "infra/stack.json: an IAM statement names an intrinsic function or a variable whose value \
+         is read from the rest of the file, which changed"
+    );
+    assert_eq!(
+        iam_widens(file, &variable, &template("b", serde_json::json!("arn:aws:s3:::*"))),
+        "infra/stack.json: IAM Allow statement at /Resources/Role/Properties/Policies[0]/PolicyDocument \
+         widened: the head names `Resource` `arn:aws:s3:::*` the base does not"
+    );
+    // A long-form intrinsic function is not read as a value: only an identical statement is
+    // proven to cover one.
+    let intrinsic = template("b", serde_json::json!({"Fn::Sub": "arn:aws:s3:::${Bucket}/*"}));
+    assert_eq!(amended(file, &intrinsic, &intrinsic), Verdict::NoWidening);
+    assert_eq!(
+        iam_unreadable(
+            file,
+            &intrinsic,
+            &template("*", serde_json::json!({"Fn::Sub": "arn:aws:s3:::${Bucket}/*"}))
+        ),
+        "infra/stack.json: an IAM statement names an intrinsic function or a variable whose value \
+         is read from the rest of the file, which changed"
+    );
+    assert_eq!(
+        iam_unreadable(
+            file,
+            &intrinsic,
+            &template("b", serde_json::json!({"Fn::Sub": "arn:aws:s3:::${Bucket}/*"})).replace("arn:aws:s3:::${Bucket}", "arn:aws:s3:::${Other}")
+        ),
+        "infra/stack.json: an IAM Allow statement at /Resources/Role/Properties/Policies[0]/PolicyDocument \
+         cannot be compared: a value this verb cannot read as written differs"
+    );
+}
+
+#[test]
+fn a_policy_document_held_as_a_json_string_is_read() {
+    let doc = |statements: &str| format!("PolicyDocument: '{}'\nOther: 1\n", policy(statements));
+    let file = "infra/role.yaml";
+    assert_eq!(amended(file, &doc(READ), &doc(READ)), Verdict::NoWidening);
+    assert_eq!(
+        iam_widens(
+            file,
+            &doc(READ),
+            &doc(&READ.replace(r#""s3:ListBucket"]"#, r#""s3:ListBucket","s3:PutObject"]"#))
+        ),
+        "infra/role.yaml: IAM Allow statement at /PolicyDocument/#json widened: the head names \
+         `Action` `s3:putobject` the base does not"
+    );
+    // A template of a policy document cannot be read.
+    let templated = "PolicyDocument: '{\"Statement\": [{{ .Values.statement }}]}'\n";
+    assert_eq!(
+        amended(file, templated, templated),
+        Verdict::Unreadable(
+            "infra/role.yaml at the merge base: the JSON document held as a string at /PolicyDocument does not parse".into(),
+        )
+    );
+}
+
+#[test]
+fn policy_text_held_in_a_string_no_document_is_read_from_is_not_ignored() {
+    // A policy passed to the AWS CLI in a workflow, which no structural reader sees.
+    let workflow = |action: &str, extra: &str| {
+        format!(
+            "on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:{extra}\n      - run: aws s3api put-bucket-policy --bucket b --policy '{{\"Statement\":[{{\"Effect\":\"Allow\",\"Action\":\"{action}\",\"Resource\":\"*\"}}]}}'\n"
+        )
+    };
+    let file = ".github/workflows/deploy.yml";
+    let entry = entries(serde_json::json!([
+        {"filename": file, "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let decide = |base: String, head: String| {
+        decide_files(&entry, move |_| Ok(base.clone()), move |_| Ok(head.clone()), no_recovery)
+    };
+    assert_eq!(
+        decide(workflow("s3:GetObject", ""), workflow("s3:GetObject", "")),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        decide(
+            workflow("s3:GetObject", ""),
+            workflow("s3:GetObject", "\n      - uses: actions/checkout@v4")
+        ),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        decide(workflow("s3:GetObject", ""), workflow("s3:*", "")),
+        Verdict::Unreadable(format!(
+            "{file}: IAM policy text this verb does not evaluate changed: aws s3api \
+                 put-bucket-policy --bucket b --policy '{{\"Statement\":[{{\"Effect\":\"Allow\",\
+                 \"Action\":\"s3:*\",\"Resource\":\"*\"}}]}}'"
+        ))
+    );
+    // The same in a YAML file that is not a workflow, and as a block of policy text.
+    let config = |lines: &str| format!("setup:\n  script:\n    {lines}\n");
+    assert_eq!(
+        amended(
+            "infra/setup.yaml",
+            &config("aws iam put-role-policy --policy-document '{\"Effect\":\"Allow\",\"Action\":\"sts:AssumeRole\"}'"),
+            &config("aws iam put-role-policy --policy-document '{\"Effect\":\"Allow\",\"Action\":\"*\"}'"),
+        ),
+        Verdict::Unreadable(
+            "infra/setup.yaml: IAM policy text this verb does not evaluate changed: aws iam \
+             put-role-policy --policy-document '{\"Effect\":\"Allow\",\"Action\":\"*\"}'".into(),
+        )
+    );
+    assert_eq!(
+        amended(
+            "infra/setup.yaml",
+            &config("aws iam put-role-policy --policy-document '{\"Effect\":\"Allow\",\"Action\":\"*\"}'"),
+            &config("aws iam put-role-policy --policy-document '{\"Effect\":\"Allow\",\"Action\":\"*\"}'"),
+        ),
+        Verdict::NoWidening
+    );
+}
+
+#[test]
+fn statements_with_no_document_around_them_are_one_document() {
+    let serverless = |statements: &str| {
+        format!(
+            "service: demo\nprovider:\n  name: aws\n  iamRoleStatements:\n{statements}\nfunctions:\n  hello:\n    handler: handler.hello\n"
+        )
+    };
+    let a =
+        "    - Effect: Allow\n      Action: [s3:GetObject]\n      Resource: 'arn:aws:s3:::a/*'\n";
+    let b = "    - Effect: Deny\n      Action: [s3:*]\n      Resource: 'arn:aws:s3:::a/logs/*'\n";
+    let c =
+        "    - Effect: Allow\n      Action: [s3:ListBucket]\n      Resource: 'arn:aws:s3:::b'\n";
+    let file = "serverless.yml";
+    assert_eq!(
+        amended(file, &serverless(&format!("{a}{b}")), &serverless(&format!("{b}{a}"))),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        iam_widens(file, &serverless(&format!("{a}{b}")), &serverless(&format!("{a}{b}{c}"))),
+        "serverless.yml: IAM Allow statement at /provider/iamRoleStatements widened: the head \
+         names `Action` `s3:listbucket` the base does not"
+    );
+    assert_eq!(
+        iam_widens(file, &serverless(&format!("{a}{b}")), &serverless(a)),
+        "serverless.yml: IAM Deny statement at /provider/iamRoleStatements narrowed: no head \
+         statement covers (Deny `s3:*` on `arn:aws:s3:::a/logs/*`)"
+    );
+    // A narrower action on the `Allow`, and a `Deny` that denies more.
+    let wide = a.replace("s3:GetObject", "s3:Get*");
+    let denies_more = format!(
+        "{b}    - Effect: Deny\n      Action: s3:*\n      Resource: 'arn:aws:s3:::a/tmp/*'\n"
+    );
+    for narrowing in [format!("{a}{b}"), format!("{wide}{denies_more}")] {
+        assert_eq!(
+            amended(file, &serverless(&format!("{wide}{b}")), &narrowing),
+            Verdict::NoWidening,
+            "{narrowing}"
+        );
+    }
+    // A list that is not every one of its elements a statement is no document: the statement
+    // in it is read on its own.
+    let mixed = config_grants(
+        "items:\n  - Effect: Allow\n    Action: [s3:GetObject]\n    Resource: '*'\n  - name: other\n",
+    )
+    .unwrap();
+    assert_eq!(mixed.iam.keys().collect::<Vec<_>>(), vec!["/items[0]"]);
+}
+
+#[test]
+fn a_renamed_container_keeps_its_policy_document() {
+    let stack = |role: &str, action: &str| {
+        format!(
+            "Resources:\n  {role}:\n    Type: AWS::IAM::Role\n    Properties:\n      Policies:\n        \
+             - PolicyName: s3\n          PolicyDocument:\n            Statement:\n              - Effect: \
+             Allow\n                Action: {action}\n                Resource: '*'\n"
+        )
+    };
+    let file = "infra/stack.yaml";
+    assert_eq!(
+        amended(file, &stack("Role", "s3:GetObject"), &stack("TaskRole", "s3:GetObject")),
+        Verdict::NoWidening
+    );
+    assert_eq!(
+        iam_widens(file, &stack("Role", "s3:GetObject"), &stack("TaskRole", "s3:*")),
+        "infra/stack.yaml: IAM Allow statement at a moved document widened: the head names \
+         `Action` `s3:*` the base does not"
+    );
+}
+
+#[test]
+fn an_added_or_removed_policy_document_counts() {
+    let file = "infra/policies.json";
+    let with = |statements: &str| {
+        format!(
+            r#"{{"Policies":[{{"PolicyName":"a","PolicyDocument":{}}}]}}"#,
+            policy(statements)
+        )
+    };
+    assert_eq!(
+        iam_widens(file, &with(DENY), r#"{"Policies":[]}"#),
+        "infra/policies.json: IAM Deny statement removed (Deny `s3:*` on all resources but \
+         `arn:aws:s3:::b/logs/*`)"
+    );
+    assert_eq!(
+        iam_widens(file, r#"{"Policies":[]}"#, &with(READ)),
+        "infra/policies.json: new IAM Allow statement (Allow `s3:getobject` and 1 more on \
+         `arn:aws:s3:::b` and 1 more)"
+    );
+    assert_eq!(amended(file, r#"{"Policies":[]}"#, &with(DENY)), Verdict::NoWidening);
+    assert_eq!(amended(file, &with(READ), r#"{"Policies":[]}"#), Verdict::NoWidening);
+    // A file added or removed.
+    let read = |text: String| move |_: &str| Ok(text.clone());
+    let added = entries(serde_json::json!([
+        {"filename": file, "status": "added", "patch": "@@\n+x\n"}
+    ]));
+    assert!(matches!(
+        decide_files(&added, no_read, read(with(READ)), no_recovery),
+        Verdict::Widening(_)
+    ));
+    let removed = entries(serde_json::json!([
+        {"filename": file, "status": "removed", "patch": "@@\n-x\n"}
+    ]));
+    assert_eq!(
+        decide_files(&removed, read(with(DENY)), no_read, no_recovery),
+        Verdict::Widening(vec![
+            "infra/policies.json: IAM Deny statement removed (Deny `s3:*` on all resources but \
+             `arn:aws:s3:::b/logs/*`)"
+                .into()
+        ])
+    );
+    assert_eq!(
+        decide_files(&removed, read(with(READ)), no_read, no_recovery),
+        Verdict::NoWidening
+    );
+}
+
+/// A line-scan file and the readers its diff makes it use.
+fn scanned(file: &str, patch: &str, base: &str, head: &str) -> Verdict {
+    let list = entries(serde_json::json!([
+        {"filename": file, "status": "modified", "patch": patch}
+    ]));
+    let (base, head) = (base.to_string(), head.to_string());
+    decide_files(&list, move |_| Ok(base.clone()), move |_| Ok(head.clone()), no_recovery)
+}
+
+fn lines(patch: &str) -> Verdict {
+    scanned("infra/iam.tf", patch, "", "")
+}
+
+#[test]
+fn iam_outside_a_json_or_yaml_document_is_read_line_by_line() {
+    // A statement added, or a `Deny` removed, where the structure cannot be read.
+    assert_eq!(
+        lines("@@\n+      Effect = \"Allow\"\n+      Action = [\"s3:PutObject\"]\n"),
+        Verdict::Widening(vec![
+            "infra/iam.tf: added IAM Allow statement (Effect = \"Allow\")".into()
+        ])
+    );
+    assert_eq!(
+        lines("@@\n-      Effect = \"Deny\"\n-      Action = \"*\"\n"),
+        Verdict::Widening(vec![
+            "infra/iam.tf: removed IAM Deny statement (Effect = \"Deny\")".into()
+        ])
+    );
+    let inline = r#"  policy = "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"*\"}]}"#;
+    assert_eq!(
+        lines(&format!("@@\n+{inline}\n")),
+        Verdict::Widening(vec![format!(
+            "infra/iam.tf: added IAM Allow statement ({})",
+            inline.trim()
+        )])
+    );
+    // A `Deny` turned into an `Allow` widens; an `Effect` written again in another spelling is
+    // not read as a change of sign.
+    assert_eq!(
+        lines("@@\n-    effect = \"Deny\"\n+    effect = \"Allow\"\n"),
+        Verdict::Widening(vec![
+            "infra/iam.tf: added IAM Allow statement (effect = \"Allow\")".into(),
+            "infra/iam.tf: removed IAM Deny statement (effect = \"Deny\")".into(),
+        ])
+    );
+    assert_eq!(
+        lines("@@\n-    Effect = \"ALLOW\"\n+    Effect = \"Allow\"\n"),
+        Verdict::Unreadable(
+            "infra/iam.tf: IAM policy text is not evaluated here: Effect = \"Allow\"".into()
+        )
+    );
+    assert_eq!(
+        lines("@@\n+    Effect = \"Deny\"\n-    Effect = \"Deny \"\n"),
+        Verdict::Unreadable(
+            "infra/iam.tf: IAM policy text is not evaluated here: Effect = \"Deny\"".into()
+        )
+    );
+    // Anything else changed inside a statement, or a known action or a principal on its own,
+    // is unreadable: the statement around the line cannot be seen.
+    for (patch, line) in [
+        ("+          \"s3:PutObject\",\n", "\"s3:PutObject\","),
+        (
+            "+  principal = \"arn:aws:iam::111111111111:role/a\"\n",
+            "principal = \"arn:aws:iam::111111111111:role/a\"",
+        ),
+        ("+  effect = \"Deny\"\n", "effect = \"Deny\""),
+        ("+  policyDocument = {}\n+  x = 1\n", "policyDocument = {}"),
+        (
+            "+        Statement = [\n+          {\n+            Action = \"*\"\n",
+            "Statement = [",
+        ),
+        ("+  not_actions = [\"iam:*\"]\n", "not_actions = [\"iam:*\"]"),
+        (
+            "+        test = \"StringEquals\"\n+        values = [\"alice\"]\n",
+            "test = \"StringEquals\"",
+        ),
+        (
+            "-        Effect = \"Allow\"\n-        Action = \"s3:*\"\n-        Resource = \"*\"\n",
+            "Effect = \"Allow\"",
+        ),
+    ] {
+        let got = lines(&format!("@@\n{patch}"));
+        assert_eq!(
+            got,
+            Verdict::Unreadable(format!(
+                "infra/iam.tf: IAM policy text is not evaluated here: {line}"
+            )),
+            "{patch}"
+        );
+    }
+    // Once a statement's own line changed, every other changed line of the file counts.
+    assert_eq!(
+        lines("@@\n+    effect = \"Allow\"\n+  tags = { Name = \"x\" }\n"),
+        Verdict::Widening(vec![
+            "infra/iam.tf: added IAM Allow statement (effect = \"Allow\")".into()
+        ])
+    );
+    assert_eq!(
+        lines("@@\n+    Statement = [\n+      Sid = \"Read\"\n+  tags = { Name = \"x\" }\n"),
+        Verdict::Unreadable(
+            "infra/iam.tf: IAM policy text is not evaluated here: Statement = [".into()
+        )
+    );
+    // The same block elsewhere in the file is a move.
+    let block = "      Effect = \"Deny\"\n      Action = \"s3:*\"\n      Resource = \"*\"\n";
+    let moved: String = block
+        .lines()
+        .map(|l| format!("-{l}\n"))
+        .chain(block.lines().map(|l| format!("+{l}\n")))
+        .collect();
+    assert_eq!(lines(&format!("@@\n{moved}")), Verdict::NoWidening);
+    // Infrastructure that is not IAM, and code that only uses the words, are untouched.
+    for patch in [
+        "+  instance_type = \"t3.micro\"\n",
+        "+  s3_bucket = aws_s3_bucket.logs.id\n",
+        "+fn statement(effect: &str) -> Statement {\n",
+        "+    let principal = match input {\n",
+        "+action=\"$2\"\n",
+        "+  action = \"index\"\n",
+        "+  resource = \"user\"\n",
+        "+  condition = \"Ready\"\n",
+        "+if condition {\n",
+        "+    statements: [\n",
+        "+    logs: Log\n",
+        "+    s3: Object\n",
+        "+    sns: Publish\n",
+        "+    statement = conn.prepareStatement(sql)\n",
+        "+  statement_timeout: 30s\n",
+    ] {
+        assert_eq!(lines(&format!("@@\n{patch}")), Verdict::NoWidening, "{patch}");
+    }
+    // A template of a JSON policy.
+    assert_eq!(
+        scanned("infra/policy.json.tpl", "@@\n+    \"Effect\": \"Allow\",\n", "", ""),
+        Verdict::Widening(vec![
+            "infra/policy.json.tpl: added IAM Allow statement (\"Effect\": \"Allow\",)".into()
+        ])
+    );
+}
+
+#[test]
+fn an_hcl_file_that_holds_a_statement_is_read_from_the_file() {
+    // The statement's actions, resources and condition are stated on lines that name them
+    // alone, so whether they are IAM's is read from the file the diff touches.
+    let tf = |resources: &str, versioned: &str| {
+        format!(
+            "data \"aws_iam_policy_document\" \"p\" {{\n  statement {{\n    sid = \"Read\"\n    \
+             effect = \"Allow\"\n    actions = [\"s3:GetObject\"]\n    resources = [{resources}]\n  }}\n}}\n\
+             resource \"aws_s3_bucket\" \"b\" {{\n  versioning_enabled = {versioned}\n}}\n"
+        )
+    };
+    let changed = "@@\n-    resources = [\"arn:aws:s3:::b/*\"]\n+    resources = [\"*\"]\n";
+    assert_eq!(
+        scanned(
+            "infra/iam.tf",
+            changed,
+            &tf("\"arn:aws:s3:::b/*\"", "false"),
+            &tf("\"*\"", "false")
+        ),
+        Verdict::Unreadable(
+            "infra/iam.tf: IAM policy text is not evaluated here: resources = [\"*\"]".into()
+        )
+    );
+    // A line of the statement with no IAM text of its own counts the same.
+    assert_eq!(
+        scanned(
+            "infra/iam.tf",
+            "@@\n+    values = [\"alice\"]\n",
+            &tf("\"*\"", "false"),
+            &tf("\"*\"", "false")
+        ),
+        Verdict::Unreadable(
+            "infra/iam.tf: IAM policy text is not evaluated here: values = [\"alice\"]".into()
+        )
+    );
+    // The same lines in a file that holds no statement, or in a file that is not HCL, are
+    // code like any other; and a file that cannot be read is not assumed to hold none.
+    let plain = "resource \"aws_s3_bucket\" \"b\" {\n  values = [\"a\"]\n  condition {\n    host_header = \"x\"\n  }\n}\n";
+    assert_eq!(
+        scanned(
+            "infra/bucket.tf",
+            "@@\n-  values = [\"a\"]\n+  values = [\"a\", \"b\"]\n",
+            plain,
+            plain
+        ),
+        Verdict::NoWidening
+    );
+    let list = entries(serde_json::json!([
+        {"filename": "infra/policy.ts", "status": "modified", "patch": "@@\n+  values = [\"alice\"]\n"}
+    ]));
+    assert_eq!(decide_files(&list, no_read, no_read, no_recovery), Verdict::NoWidening);
+    let list = entries(serde_json::json!([
+        {"filename": "infra/iam.tf", "status": "modified", "patch": "@@\n+  values = [\"alice\"]\n"}
+    ]));
+    assert_eq!(
+        decide_files(&list, |_: &str| Err("forge down".into()), no_read, no_recovery),
+        Verdict::Unreadable("infra/iam.tf: forge down".into())
+    );
+    // A diff that touches none of those lines reads nothing.
+    let list = entries(serde_json::json!([
+        {"filename": "infra/iam.tf", "status": "modified", "patch": "@@\n+  tags = { Name = \"x\" }\n"}
+    ]));
+    assert_eq!(
+        decide_files(
+            &list,
+            |_: &str| panic!("the file should not be read"),
+            |_: &str| panic!("the file should not be read"),
+            no_recovery
+        ),
+        Verdict::NoWidening
+    );
+}
+
+#[test]
+fn an_iam_document_inside_a_workflow_is_compared() {
+    let with = |action: &str| {
+        format!(
+            "on: push\njobs:\n  deploy:\n    runs-on: x\n    steps:\n      - uses: aws-actions/configure-aws-credentials@v4\n        with:\n          role-to-assume: arn:aws:iam::111111111111:role/deploy\n          policy:\n            Statement:\n              - Effect: Allow\n                Action: {action}\n                Resource: '*'\n"
+        )
+    };
+    let entry = entries(serde_json::json!([
+        {"filename": ".github/workflows/deploy.yml", "status": "modified", "patch": "@@\n+x\n"}
+    ]));
+    let decide = |base: String, head: String| {
+        decide_files(&entry, move |_| Ok(base.clone()), move |_| Ok(head.clone()), no_recovery)
+    };
+    assert_eq!(
+        decide(with("s3:GetObject"), with("s3:*")),
+        Verdict::Widening(vec![
+            ".github/workflows/deploy.yml: IAM Allow statement at /jobs/deploy/steps[0]/with/policy \
+             widened: the head names `Action` `s3:*` the base does not"
+                .into()
+        ])
+    );
+    assert_eq!(decide(with("s3:GetObject"), with("s3:GetObject")), Verdict::NoWidening);
+    // A workflow that only assumes a role names a principal this verb cannot place.
+    assert_eq!(
+        decide(with("s3:*"), with("s3:*").replace("role/deploy", "role/admin")),
+        Verdict::Unreadable(
+            ".github/workflows/deploy.yml: IAM policy text this verb does not evaluate changed: \
+             arn:aws:iam::111111111111:role/admin"
+                .into()
+        )
+    );
+}
