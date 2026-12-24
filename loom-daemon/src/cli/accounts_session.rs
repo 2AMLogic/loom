@@ -411,12 +411,23 @@ pub(crate) fn handle_session_command(
                     dirty.recovery_guidance(&report.account)
                 );
             }
+            for broken in &clone.broken_worktrees {
+                println!(
+                    "{}: broken worktree {} ({}); registered on {} — nothing was read inside it, \
+                     and recover neither repairs nor removes it",
+                    report.account,
+                    broken.path,
+                    broken.reason,
+                    broken.branch.as_deref().unwrap_or("a detached HEAD")
+                );
+            }
             if clone.published.is_empty()
                 && clone.discarded.is_empty()
                 && clone.removed_worktrees.is_empty()
                 && clone.branches.is_empty()
                 && clone.detached.is_empty()
                 && clone.dirty_worktrees.is_empty()
+                && clone.broken_worktrees.is_empty()
             {
                 println!("{}: {} has no unpublished work", report.account, clone.repository);
             }
