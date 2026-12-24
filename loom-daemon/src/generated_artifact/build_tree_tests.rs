@@ -7,6 +7,8 @@ use std::os::unix::fs::symlink;
 
 pub(crate) const SIG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
 pub(crate) const RUSTC_INFO: &str = r#"{"rustc_fingerprint":123,"outputs":{}}"#;
+pub(crate) const RUSTDOC_FINGERPRINT: &str =
+    r#"{"rustc_vv":"rustc 1.98.1 (48a229cea 2026-09-01)\n"}"#;
 
 pub(crate) fn write(path: &Path, body: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -53,11 +55,11 @@ fn executable(path: &Path, body: &[u8]) {
 }
 
 /// A cargo target root at `dir` in the shape cargo 1.98.1 writes: both
-/// markers; a `debug/` profile with the fingerprints of a library, a binary,
-/// an example and a build script, the dep-info of each, the library and the
-/// binary uplifted as hard links, the script's binary and its run records,
-/// and an empty `incremental/`; and a `release/` profile under a target
-/// triple.
+/// markers and rustdoc's fingerprint; a `debug/` profile with the fingerprints
+/// of a library, a binary, an example and a build script, the dep-info of
+/// each, the library and the binary uplifted as hard links, the script's
+/// binary and its run records, and an empty `incremental/`; and a `release/`
+/// profile under a target triple, tagged as a cache directory.
 ///
 /// Every file in it is one a cargo record accounts for ([`cargo_owned`]), so
 /// the host pass takes a tree as written here whole. The output no record
@@ -66,6 +68,7 @@ fn executable(path: &Path, body: &[u8]) {
 pub(crate) fn cargo_tree(dir: &Path) {
     write(&dir.join("CACHEDIR.TAG"), SIG.as_bytes());
     write(&dir.join(".rustc_info.json"), RUSTC_INFO.as_bytes());
+    write(&dir.join(".rustdoc_fingerprint.json"), RUSTDOC_FINGERPRINT.as_bytes());
 
     let fingerprint = |unit: &str, stem: &str| {
         let unit_dir = dir.join("debug/.fingerprint").join(unit);
@@ -96,6 +99,7 @@ pub(crate) fn cargo_tree(dir: &Path) {
     write(&run_fingerprint.join("invoked.timestamp"), TIMESTAMP);
 
     write(&dir.join("debug/.cargo-lock"), b"");
+    write(&dir.join("debug/.cargo-build-lock"), b"");
     write(
         &dir.join("debug/deps/x.d"),
         &dep_info(dir, &["debug/deps/x.d", "debug/deps/libx.rlib"], "src/lib.rs"),
@@ -138,7 +142,10 @@ pub(crate) fn cargo_tree(dir: &Path) {
 
     fs::create_dir_all(dir.join("debug/incremental")).unwrap();
 
-    let release = dir.join("x86_64-unknown-linux-gnu/release");
+    let triple = dir.join("x86_64-unknown-linux-gnu");
+    write(&triple.join("CACHEDIR.TAG"), SIG.as_bytes());
+    write(&triple.join(".rustdoc_fingerprint.json"), RUSTDOC_FINGERPRINT.as_bytes());
+    let release = triple.join("release");
     let unit = "y-0f1e2d3c4b5a6978";
     let unit_dir = release.join(".fingerprint").join(unit);
     write(
@@ -296,6 +303,75 @@ fn proof_accepts_only_cargo_layout() {
     cargo_tree(&info_only);
     fs::remove_file(info_only.join("CACHEDIR.TAG")).unwrap();
     assert_eq!(prove_build_tree(&info_only), Ok(()));
+}
+
+/// #17655: a name the proof accepts is accepted as a regular file, and only
+/// where cargo writes it. In that place a symlink or a folder by the same
+/// name is content the proof does not know, and so is the file anywhere else.
+#[test]
+fn an_accepted_name_passes_only_as_a_regular_file_where_cargo_writes_it() {
+    const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    // Where cargo writes each name, and the top-level entry the proof names
+    // when the place holds something else.
+    let places: Vec<(String, &str)> = vec![
+        (".rustdoc_fingerprint.json".to_string(), ".rustdoc_fingerprint.json"),
+        ("debug/.cargo-build-lock".to_string(), "debug"),
+        (format!("{TRIPLE}/CACHEDIR.TAG"), TRIPLE),
+        (format!("{TRIPLE}/.rustdoc_fingerprint.json"), TRIPLE),
+    ];
+    for (rel, top) in &places {
+        let refused = |why: String| assert!(why.contains(&format!("`{top}`")), "{rel}: {why}");
+
+        let root = tmp.path().join("symlinked");
+        let _ = fs::remove_dir_all(&root);
+        cargo_tree(&root);
+        fs::remove_file(root.join(rel)).unwrap();
+        symlink(&elsewhere, root.join(rel)).unwrap();
+        refused(prove_build_tree(&root).unwrap_err());
+
+        // A folder by that name, empty and with a file in it.
+        for note in [None, Some("note.txt")] {
+            let root = tmp.path().join("folder");
+            let _ = fs::remove_dir_all(&root);
+            cargo_tree(&root);
+            fs::remove_file(root.join(rel)).unwrap();
+            fs::create_dir(root.join(rel)).unwrap();
+            if let Some(note) = note {
+                write(&root.join(rel).join(note), b"x");
+            }
+            refused(prove_build_tree(&root).unwrap_err());
+        }
+    }
+
+    // The same names as regular files, where cargo does not write them.
+    let misplaced: Vec<(String, &str)> = vec![
+        ("debug/.rustdoc_fingerprint.json".to_string(), "debug"),
+        (format!("{TRIPLE}/debug/.rustdoc_fingerprint.json"), TRIPLE),
+        (".cargo-build-lock".to_string(), ".cargo-build-lock"),
+        (format!("{TRIPLE}/.cargo-build-lock"), TRIPLE),
+        ("debug/CACHEDIR.TAG".to_string(), "debug"),
+        (format!("{TRIPLE}/release/CACHEDIR.TAG"), TRIPLE),
+        (format!("{TRIPLE}/TODO"), TRIPLE),
+        (format!("{TRIPLE}/release/TODO"), TRIPLE),
+    ];
+    for (rel, top) in &misplaced {
+        let root = tmp.path().join("misplaced");
+        let _ = fs::remove_dir_all(&root);
+        cargo_tree(&root);
+        write(&root.join(rel), b"x");
+        let why = prove_build_tree(&root).unwrap_err();
+        assert!(why.contains(&format!("`{top}`")), "{rel}: {why}");
+    }
+
+    // A folder holding only a cache tag is not a target-triple directory.
+    let root = tmp.path().join("tagged");
+    cargo_tree(&root);
+    write(&root.join("lookalike/CACHEDIR.TAG"), SIG.as_bytes());
+    let why = prove_build_tree(&root).unwrap_err();
+    assert!(why.contains("`lookalike`"), "{why}");
 }
 
 #[test]
@@ -828,55 +904,104 @@ fn throwaway_package(dir: &Path) {
     );
 }
 
-/// Build `package` into `target` the way a checkout is built: the example,
-/// the test binaries (which makes `tmp/`) and the documentation, in an empty
-/// `CARGO_HOME` so no host configuration shapes the tree.
-fn real_cargo_build(package: &Path, target: &Path) -> Result<(), String> {
+/// Run `cargo` with `args` on `package`, building into `target` in an empty
+/// `CARGO_HOME`, so no host configuration shapes the tree, and with the
+/// toolchain this repository pins. `env` is set on top of that.
+fn cargo_into(
+    package: &Path,
+    target: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<(), String> {
     let home = tempfile::tempdir().unwrap();
-    let toolchain = active_rustup_toolchain();
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(package)
+        .args(args)
+        .arg("--target-dir")
+        .arg(target)
+        .env("CARGO_HOME", home.path())
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    if let Some(toolchain) = active_rustup_toolchain() {
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("cargo cannot run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo {} failed:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Build `package` into `target` the way a checkout is built: the example,
+/// the test binaries (which makes `tmp/`) and the documentation.
+fn real_cargo_build(package: &Path, target: &Path) -> Result<(), String> {
     for args in [
         &["build", "--offline", "--examples"][..],
         &["test", "--offline", "--no-run"],
         &["doc", "--offline", "--no-deps"],
     ] {
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(package)
-            .args(args)
-            .arg("--target-dir")
-            .arg(target)
-            .env("CARGO_HOME", home.path())
-            .env_remove("RUSTFLAGS")
-            .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env_remove("CARGO_BUILD_RUSTFLAGS")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET_DIR")
-            .env_remove("CARGO_BUILD_TARGET")
-            .env_remove("CARGO_BUILD_BUILD_DIR");
-        if let Some(toolchain) = &toolchain {
-            command.env("RUSTUP_TOOLCHAIN", toolchain);
-        }
-        let out = command
-            .output()
-            .map_err(|e| format!("cargo cannot run: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo {} failed:\n{}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+        cargo_into(package, target, args, &[])?;
     }
     Ok(())
 }
 
+/// Whether the cargo that built into `target` lays the profile directory
+/// `profile` (below it) out as the pinned toolchain does, with a
+/// `.fingerprint/` of its own and the library in `deps/`. Cargo 1.100 does
+/// not: that layout is #17762's.
+fn pinned_layout(target: &Path, profile: &Path) -> bool {
+    let profile = target.join(profile);
+    let rlib = fs::read_dir(profile.join("deps")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rlib"))
+    });
+    rlib && profile.join(".fingerprint").is_dir()
+}
+
+/// The triple rustc builds for by default, which is the directory cargo
+/// builds into under `--target`: the `host:` line of `rustc -vV`, asked of
+/// the toolchain the tests build with.
+pub(crate) fn host_triple() -> Option<String> {
+    let mut command = Command::new("rustc");
+    command.arg("-vV");
+    if let Some(toolchain) = active_rustup_toolchain() {
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    let out = command.output().ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .map(str::to_owned)
+    })?
+}
+
+/// Say why a test of the pinned layout (#17655) ends without asserting: the
+/// cargo on `PATH` lays a target root out as cargo 1.100 does, which is
+/// #17762's.
+pub(crate) fn not_the_pinned_layout() {
+    eprintln!("the cargo on PATH lays a target root out as cargo 1.100 does: #17762's");
+}
+
 /// A target root at `target` that the cargo on `PATH` built. `Ok(false)`
 /// when that cargo lays a target root out other than the pinned toolchain
-/// does: the newer layout is #17655's, not this issue's.
-///
-/// The entries the proof does not accept yet (`.cargo-build-lock`,
-/// `.rustdoc_fingerprint.json`, #17655) are removed, so every tree a test
-/// builds here is one the proof reaches for the same reason.
+/// does: the newer layout is #17762's, not #17652's.
 ///
 /// # Errors
 ///
@@ -885,16 +1010,170 @@ pub(crate) fn real_cargo_tree(target: &Path) -> Result<bool, String> {
     let package = tempfile::tempdir().unwrap();
     throwaway_package(package.path());
     real_cargo_build(package.path(), target)?;
-    let rlib = fs::read_dir(target.join("debug/deps")).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rlib"))
-    });
-    if !rlib || !target.join("debug/.fingerprint").is_dir() {
+    if !pinned_layout(target, Path::new("debug")) {
+        not_the_pinned_layout();
         return Ok(false);
     }
-    for name in ["debug/.cargo-build-lock", ".rustdoc_fingerprint.json"] {
-        let _ = fs::remove_file(target.join(name));
-    }
     Ok(true)
+}
+
+/// A library with a build script that writes nothing into `OUT_DIR`.
+fn quiet_package(dir: &Path) {
+    write(
+        &dir.join("Cargo.toml"),
+        b"[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    write(
+        &dir.join("build.rs"),
+        b"fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n}\n",
+    );
+    write(&dir.join("src/lib.rs"), b"pub fn f() -> u8 {\n    1\n}\n");
+}
+
+/// A target root at `target` that the cargo on `PATH` built with `cargo
+/// build`, for the host triple (`Some`) or without one: with
+/// `CARGO_INCREMENTAL=0` and a build script that writes nothing, it holds no
+/// `doc/`, no `OUT_DIR` file and no incremental session, so nothing lies
+/// outside cargo's records.
+///
+/// `false` when that cargo lays a target root out other than the pinned
+/// toolchain does, saying so ([`not_the_pinned_layout`]).
+pub(crate) fn real_quiet_tree(target: &Path, triple: Option<&str>) -> bool {
+    let package = tempfile::tempdir().unwrap();
+    quiet_package(package.path());
+    let mut args = vec!["build", "--offline"];
+    if let Some(triple) = triple {
+        args.extend(["--target", triple]);
+    }
+    cargo_into(package.path(), target, &args, &[("CARGO_INCREMENTAL", "0")]).unwrap();
+    let profile = Path::new(triple.unwrap_or("")).join("debug");
+    if !pinned_layout(target, &profile) {
+        not_the_pinned_layout();
+        return false;
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// #17655: what the pinned cargo writes into a target root
+// ----------------------------------------------------------------------------
+
+/// A root the pinned cargo built passes the proof with nothing removed from
+/// it: built, documented, and each again for the host triple. The proof used
+/// to reject the lock file it takes in a profile, rustdoc's fingerprint and
+/// the cache tag it writes into a triple directory; cargo's records account
+/// for each. What it does not write there still fails the proof.
+#[test]
+fn a_root_the_pinned_cargo_built_passes_the_proof_with_nothing_removed() {
+    let Some(triple) = host_triple() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(".loom-target");
+    let package = tempfile::tempdir().unwrap();
+    throwaway_package(package.path());
+    let build = |args: &[&str]| {
+        cargo_into(package.path(), &root, args, &[]).unwrap();
+        assert_eq!(prove_build_tree(&root), Ok(()), "after `cargo {}`", args.join(" "));
+    };
+    build(&["build", "--offline"]);
+    if !pinned_layout(&root, Path::new("debug")) {
+        not_the_pinned_layout();
+        return;
+    }
+    build(&["doc", "--offline", "--no-deps"]);
+    build(&["build", "--offline", "--target", &triple]);
+    build(&["doc", "--offline", "--no-deps", "--target", &triple]);
+
+    for rel in [
+        ".rustdoc_fingerprint.json".to_string(),
+        "debug/.cargo-build-lock".to_string(),
+        format!("{triple}/CACHEDIR.TAG"),
+        format!("{triple}/.rustdoc_fingerprint.json"),
+        format!("{triple}/debug/.cargo-build-lock"),
+    ] {
+        assert!(root.join(&rel).is_file(), "{rel}: cargo did not write it");
+        assert!(cargo_owned(&root).unwrap().accounts_for(Path::new(&rel)), "{rel}");
+    }
+
+    // A file the proof does not know still fails it, in a profile and in a
+    // triple directory.
+    for rel in ["debug/TODO".to_string(), format!("{triple}/TODO")] {
+        write(&root.join(&rel), b"remember");
+        assert!(prove_build_tree(&root).is_err(), "{rel}");
+        fs::remove_file(root.join(&rel)).unwrap();
+    }
+    assert_eq!(prove_build_tree(&root), Ok(()));
+}
+
+/// [`real_cargo_tree`] hands back the tree as cargo wrote it, the lock file
+/// and rustdoc's fingerprint included, and the proof and the records take
+/// them as they are.
+#[test]
+fn real_cargo_tree_keeps_what_cargo_wrote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("tree");
+    match real_cargo_tree(&root) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(why) => panic!("{why}"),
+    }
+    let kept = [
+        "debug/.cargo-build-lock",
+        ".rustdoc_fingerprint.json",
+        "debug/.cargo-lock",
+        "debug/.cargo-artifact-lock",
+    ];
+    for rel in kept {
+        assert!(root.join(rel).is_file(), "{rel}");
+        assert!(cargo_owned(&root).unwrap().accounts_for(Path::new(rel)), "{rel}");
+    }
+    assert_eq!(prove_build_tree(&root), Ok(()));
+}
+
+/// A root the pinned cargo built with nothing in it that no record lists is
+/// all cargo's, so while it is unignored it is not untracked user work:
+/// built for the host triple and without one alike.
+#[test]
+fn a_quiet_root_the_pinned_cargo_built_is_not_user_work() {
+    let Some(triple) = host_triple() else {
+        return;
+    };
+    for target in [None, Some(triple.as_str())] {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        seeded_repo(wt);
+        write(&wt.join(".loom-managed"), b"");
+        let root = wt.join(".loom-target");
+        if !real_quiet_tree(&root, target) {
+            return;
+        }
+        let case = format!("--target {target:?}");
+        assert!(
+            git(
+                wt,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    ".loom-target"
+                ]
+            )
+            .contains(".loom-target"),
+            "{case}: not ignored"
+        );
+        let ownership = cargo_owned(&root).unwrap();
+        assert!(
+            ownership.everything_is_cargo(),
+            "{case}: {:?}",
+            ownership.unclaimed().collect::<Vec<_>>()
+        );
+        assert_eq!(prove_build_tree(&root), Ok(()), "{case}");
+        assert!(!has_untracked_user_work(wt), "{case}");
+
+        // One file of a person's, and the same root is user work again.
+        write(&root.join("debug/TODO"), b"remember");
+        assert!(has_untracked_user_work(wt), "{case}: with a note in it");
+    }
 }
