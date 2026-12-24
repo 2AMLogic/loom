@@ -232,6 +232,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`champion.run`](#championrun--what-one-champion-merge-or-hold-reevaluate-run-decided) | log, OTLP only | `observability/step_verdict.rs` (`emit_drain`), `observability/champion_run.rs` |
 | [`merge.queue.observed`](#mergequeueobserved--the-merge-queue-as-an-existing-read-saw-it) | log, OTLP only | `forge_merge_queue/group_github.rs` (`GroupForge::groups`) |
 | [`merge.queue.regime`](#mergequeueregime--the-merge-queue-settings-on-change-only) | log, OTLP only | `forge_merge_queue/group_run.rs` (`tick_groups`, from `preflight::github_preflight`) |
+| [`main_ci_watch.event`](#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch) | log, OTLP only | `main_ci_watch/telemetry.rs` (the daemon's claim-reconciliation tick) |
 | [`eta.dispatch_eligibility`](#etadispatch_eligibility--why-a-ready-item-is-or-is-not-schedulable) | log, OTLP only | `observability/dispatch_eligibility.rs` (collector sample of the last work-finder tick) |
 | [`eta.dispatch_state`](#etadispatch_state--each-classified-items-dispatch-gate-and-when-it-lifts) | log, OTLP only | `observability/dispatch_state.rs` (called from the step driver's tick with `step_dispatch/state_rows.rs` rows) |
 | [`eta.stage_occupancy`](#etastage_occupancy--items-still-waiting-in-a-pre-ready-stage) | log, OTLP only | `observability/stage_occupancy.rs` (collector sample of the open-issue queues) |
@@ -3826,7 +3827,7 @@ projected reason, so `passVerdictQuery` still parses both):
 | `head_sha` | the head evaluated, when the run recorded it (the Champion pin file, else the mirror); absent otherwise |
 | `step` | `champion_pr`, `champion_issue`, `doctor`, `curator` or `judge` |
 | `class` | `verdict`, `noop`, `refused` or `failed` |
-| `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v2` (`judge_step_v1` before #17686) or `judge_v1` |
+| `reason_set` | `champion_merge_v5`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v2` (`judge_step_v1` before #17686) or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
 | `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
@@ -3848,7 +3849,8 @@ non-marker event on the item, with `closed`, `claim_held` and `noop_marker` all
 false. An empty readable journal with `front_expected=true` supplies an
 unchanged post-state. An absent, unreadable or unobservable journal supplies
 no post-state, so `classify` produces `failed / probe_failed` except for
-no-write stops (`skipped`, `requeued`, `broker_unavailable`), which keep their
+no-write stops (`skipped`, `requeued`, `broker_unavailable`,
+`host_checkout_required`), which keep their
 `noop` class. These fields describe the reconstruction alone.
 
 Live control paths use separate evidence:
@@ -3879,13 +3881,14 @@ in the daemon settlement log. The bus event carries top-level `class=failed`
 and `reason=probe_failed`. A fast Champion settlement failure arms a local
 failure window.
 
-**Champion merge gate (`champion_merge_v4`, `step=champion_pr`).**
+**Champion merge gate (`champion_merge_v5`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
 `size`, `critical_file`, `stale`, `head_moved`, `not_eligible` or `unknown`
 (an unnamed criterion). `noop` carries `held`, or, for a `skipped` / `requeued`
 step, the gate it names with `reason=` (#12715): `facts_unread`, `janitor_rc3` (a foreign park, a failed read, or a PR stacked on a Loom `feature/issue-<N>` base),
 `verdict_rc11`, `ci_pending`, `mergeable_unknown`, `pin_missing`, `guard_refused`,
-`broker_unavailable`, `sequenced_hold` (a sequencing hold with a known predecessor, added in v4), `merge_rc<N>`,
+`broker_unavailable`, `sequenced_hold` (a sequencing hold with a known predecessor, added in v4),
+`host_checkout_required` (added in v5), `merge_rc<N>`,
 or `unspecified` when it named none or an unknown one. `ci_pending` is never
 inferred from the word `requeued`. A `skipped` / `requeued` step is never
 ledgered `failed`, even with no readable journal. `failed` carries
@@ -3943,8 +3946,9 @@ from documented vocabulary correspondences and genuine missing lines:
 | Terminal evidence | `loom.sweep` (`class` / `reason` / `gate`) | `pass.verdict` (`class` / `reason` / detail) | Relationship |
 |---|---|---|---|
 | `merged`, `held`, `not-eligible`, `head-moved`, `failed` (terminal-line-only) | `verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed` (no `gate`) | identical (`verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed`) | exact agreement |
-| `skipped` / `requeued` + `reason=<gate>` (except `broker_unavailable`) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
+| `skipped` / `requeued` + `reason=<gate>` (except the two placement misses below) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
 | `skipped` / `requeued` + `reason=broker_unavailable` | `noop / broker_unavailable` (no `gate`) | `noop / broker_unavailable` + `reason_detail=broker_unavailable` | exact agreement |
+| `skipped` / `requeued` + `reason=host_checkout_required` | `noop / host_checkout_required` (no `gate`) | `noop / host_checkout_required` + `reason_detail=host_checkout_required` | exact agreement |
 | `rejected` (+ optional journaled `champion:reject:*` / standing refusal) | `verdict / rejected` | `refused / <criterion>` (`ci_failing`, `conflict`, `label`, `size`, `critical_file`, `stale`, or `unknown` without a marker) | documented classification difference: the span folds `rejected` as a completed `verdict`, while `pass.verdict` classifies merge-gate refusal criteria under `refused` |
 | `triaged`, `triage-blocked`, `triage-operator` | `verdict / triaged`, `verdict / triage_blocked`, `verdict / triage_operator` | `champion_triage_v1`: `verdict / review_requested`, `refused / blocked`, `refused / operator` | documented PR-triage correspondence |
 | missing `CHAMPION-STEP` line (no journaled write or released lease) | `none` (no `reason`, no `gate`) | `failed / unclassified` + `reason_detail=no_step_line` | genuine missing terminal outcome |
@@ -3968,6 +3972,19 @@ host-checkout runtime on the worker: `loom.dispatch.step`
 `loom.dispatch.reason=broker_unavailable`) takes the same cooldown. v2
 (#12715) had no token for this stop: it projected `unspecified` and, on
 `skipped`, climbed the no-progress ladder.
+
+**`host_checkout_required` (v5, #16710).** A private-clone seat met a protected
+merge. Registering its revert watch needs the host daemon's control socket,
+which that session does not mount, so `main-ci-watch register` exits 3 with
+`LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`
+and the step ends `CHAMPION-STEP … outcome=requeued
+reason=host_checkout_required`. Every projection, the captain's neutral release
+and the short local cooldown are `broker_unavailable`'s, and so is a spawn
+refused because the worker has no host-checkout runtime for the step. The
+retry's placement comes from the PR's own `champion:protected-merge
+state=waiting` marker at its live head; ordinary merges stay eligible for
+private seats. A step that also posted that marker for the first time moved the
+PR, so the local ledger advances it with no cooldown.
 
 **Champion PR triage (`champion_triage_v1`, `step=champion_pr`, #12499).**
 A `--pr` step on an open, non-draft PR with no stage label and no hold.
@@ -5504,6 +5521,68 @@ Attributes: `loom.merge_queue.check_response_timeout_minutes` /
 `regime_ambiguous` / `version` / `revision` / `provenance_complete`
 (`MERGE_QUEUE_REGIME_LOG_ATTRIBUTE_KEYS`, kept by the collector's
 `transform/privacy` `keep_keys`, contract-tested).
+
+
+### `main_ci_watch.event` — a protected merge landing, its revert, or an unresolved watch
+
+One OTLP log per event in the life of a protected merge's post-merge CI watch
+(Issue #16710): `landed` (INFO) when Champion's protected merge is tied to
+the commit it became on the default branch, `reverted` (WARN) when a
+required check failed on that commit and the revert landed, and `unresolved`
+(WARN) when the watch ended without a verdict or without a revert. This is
+the auto-merge record #16708 asked for — repository, PR and landed SHA — and
+the revert record linked back to it. OTLP-only; a record whose provenance
+does not validate is not exported.
+
+The watch saves the event payload and its transition in one atomic write.
+It retains the payload until an exporter queue accepts it durably. A crash
+between enqueue and acknowledgement can replay the same event. Use
+`loom.fact_id` to count each landing or revert once. Its identity includes
+the repository, PR, admitted head, landed SHA and event. A tick without an
+exporter leaves the event pending for the daemon.
+
+| Field | Type | Notes |
+|---|---|---|
+| `event` | string | `landed`, `reverted` or `unresolved` (`loom.main_ci_watch.event`) |
+| `repo` | string | `owner/repo`, lower-cased (`loom.repo`) |
+| `pr` | number | the PR merged through the protected path (`loom.pr_number`) |
+| `head` | string | the admitted PR head the watch was registered for (`loom.main_ci_watch.head_sha`) |
+| `landed_sha` | string | the commit the PR became on the default branch: a squash, merge or merge-queue group commit (`loom.main_ci_watch.landed_sha`) |
+| `reason` | string? | `unresolved`: the reason token — `ci_never_settled`, `required_lookup_failed`, `no_required_checks`, `revert_conflict`, `revert_ci_red`, `revert_merge_refused`, `revert_not_landed`, `revert_widens_grant`, `revert_contribution_unclear`, … (`loom.main_ci_watch.reason`) |
+| `failed` | string[]? | the required contexts that concluded failing, once the verdict is red; body only |
+| `revert_pr` | number? | the revert PR, when one was opened (`loom.main_ci_watch.revert_pr`) |
+| `revert_sha` | string? | `reverted`: the commit the revert landed as (`loom.main_ci_watch.revert_sha`) |
+| `secs_since_landing` | number? | `at` minus the PR's `merged_at` (`loom.main_ci_watch.secs_since_landing`) |
+| `at` | RFC3339 | when the watch reached the event; both clocks |
+| `loom` | object | the emitting build's provenance (required) |
+
+Attributes: `loom.repo`, `loom.pr_number` and the `loom.main_ci_watch.*`
+keys (`MAIN_CI_WATCH_LOG_ATTRIBUTE_KEYS`, kept by the collector's
+`transform/privacy` `keep_keys`, contract-tested). A merge and its revert
+are one query away from each other: join on `loom.repo`, `loom.pr_number`
+and `loom.main_ci_watch.landed_sha`.
+
+```sql
+SELECT timestamp,
+       attributes_string['loom.main_ci_watch.event'] AS event,
+       attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.main_ci_watch.landed_sha'] AS landed_sha,
+       attributes_string['loom.main_ci_watch.reason'] AS reason
+FROM signoz_logs.logs_v2
+WHERE attributes_string['loom.kind'] = 'main_ci_watch.event'
+  AND timestamp >= now() - INTERVAL 7 DAY
+ORDER BY timestamp
+```
+
+**Zero rows on a host with no protected merges is expected**, so the kind is
+exempt from the export-silence watch (`kind_silence.rs`). **Limits.** The
+record covers only merges Champion registered before merging
+(`loom-daemon main-ci-watch register`). A head or destination mismatch is
+surfaced on the PR before any landing is attributed. Events require a verified
+landing. The main-health gate covers red commits outside a registered watch. The watch
+lives in one workspace's state, so a host lost before its watch concluded
+takes the unconcluded record with it.
 
 
 ### `merge.lane_wait` — a merge step held behind another PR's merge

@@ -129,6 +129,7 @@ use crate::merge_pr::zero_checks::{self, Action, Required};
 
 pub mod no_run;
 pub mod reads;
+pub mod requirements;
 pub mod verdict;
 
 #[cfg(test)]

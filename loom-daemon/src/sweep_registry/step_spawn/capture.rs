@@ -383,8 +383,9 @@ pub(crate) fn judge_admission_stop(
 /// not the telemetry projection, so a Champion `requeued` holds for any gate
 /// (`ci_pending`, `merge_rc<N>`, `pin_missing`): not merged, still approved,
 /// retry shortly. A Champion `skipped` stop is not listed and climbs the
-/// no-progress ladder — except the typed broker-unavailable stop (#16588),
-/// which releases as its own neutral outcome.
+/// no-progress ladder — except a typed placement miss (`broker_unavailable`,
+/// #16588; `host_checkout_required`, #16710), which releases as its own
+/// neutral outcome.
 const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 
 /// The captain release outcome for a step that ended `class` / `reason`: the
@@ -393,8 +394,10 @@ const CI_WAIT_REASONS: [&str; 2] = ["ci_pending", "requeued"];
 /// `failed` whose seat's sandbox refused every tool call is
 /// [`crate::fleet_dispatch::table::SANDBOX_UNAVAILABLE_OUTCOME`] (#14506);
 /// and a Champion stop whose session could not reach its status broker is
-/// [`crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME`] (#16588) —
-/// both held not at all and charged to no streak: the seat's or the
+/// [`crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME`] (#16588), and
+/// one that met a protected merge in a private seat is
+/// [`crate::fleet_dispatch::table::HOST_CHECKOUT_REQUIRED_OUTCOME`] (#16710) —
+/// all held not at all and charged to no streak: the seat's or the
 /// placement's fault, never the item's. Keyed on the line like the ledger, so
 /// the two never disagree about one step.
 fn release_token(class: &'static str, reason: &str) -> &'static str {
@@ -407,6 +410,10 @@ fn release_token(class: &'static str, reason: &str) -> &'static str {
     } else if class == "noop" && reason == crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE
     {
         crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME
+    } else if class == "noop"
+        && reason == crate::step_dispatch::outcome_ledger::HOST_CHECKOUT_REQUIRED
+    {
+        crate::fleet_dispatch::table::HOST_CHECKOUT_REQUIRED_OUTCOME
     } else {
         class
     }

@@ -3105,6 +3105,79 @@ enables it. With it off, the red-main-fix lane reads CI on `main` instead.
 Each run emits a `build_gate.run` span (`stage=main_health`). See
 [`build-gate.md` → Where the gate runs](build-gate.md#where-the-gate-runs-11690).
 
+### Main-branch CI watch for protected merges (#16710)
+
+The gate above reacts to any red `main`. A merge Champion landed through the
+protected path (#16708) gets one more thing: a **watch** that reverts it
+automatically when the commit it landed as fails a *required* check.
+
+- `loom-daemon main-ci-watch register --pr N --head <sha>` is Champion's one
+  call before the merge. The worker sends its repository, PR and head to the
+  running daemon over its owner-controlled socket. Exit 0 confirms the daemon
+  persisted the watch in the matching reconciled workspace. An unreachable
+  daemon or ambiguous workspace keeps the merge on hold. A retry for the same
+  head returns the existing registration.
+- A private-clone seat has no daemon socket, so it merges ordinary PRs and
+  never a protected one. There `register` exits 3 and prints
+  `LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`.
+  While the PR's `champion:protected-merge state=waiting` marker names its live
+  head, the dispatcher bars private seats from that PR's Champion merge step,
+  so it runs on a host checkout. A worker with no such runtime refuses the
+  step `host_checkout_required` and another worker may take it. Where every
+  Champion runtime is a private seat, protected PRs stay held. The daemon
+  binds its socket owner-only (`0600`) because `register` refuses one that a
+  group can write.
+- The claim-reconciliation tick steps every open watch. It ties the merge to
+  the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
+  merge-queue group commit) only when the PR merged at exactly the registered
+  head on the default branch. A registration stays open while the PR is open at
+  that head, however long it waits to land; it ends when the PR moves, closes
+  or merges. The watch verifies the required publisher and
+  the destination push. Actions results must belong to that push's workflow
+  suite. Other Apps must supply matching push evidence in their check suite.
+  A legacy commit status alone cannot establish the destination branch.
+  The watch follows the verified results until they conclude:
+  `green`, or `reverting` on a completed failure. A cancelled, missing or
+  still-running check is not a verdict; past a bounded window the watch ends
+  `unresolved` and says why — on the PR, in the log and in telemetry.
+- A revert is the reverse of the PR's **own contribution** — the three-way
+  merge of the PR head into the destination it landed on, diffed against that
+  destination — applied on top of the current default branch. Content the
+  destination already had, later commits and other PRs in the same
+  merge-queue group are preserved; a three-way apply that Git completes
+  cleanly is committed, and only paths Git leaves in conflict are a conflict.
+  A contribution that cannot be separated from the destination is surfaced
+  (`revert_contribution_unclear`). It is opened as a PR on
+  `loom/revert/pr-<N>-<sha>`. In a direct-merge repository it lands once the
+  revert head's required checks are green, through the same `forge_merge_pr`
+  call `merge-pr.sh` makes, pinned to that head. Before that call the watch
+  decides `forge grant-widening` on the revert itself (a widening is left for a
+  human, `revert_widens_grant`; unreadable evidence waits) and re-reads the PR:
+  a `loom:frozen` or `loom:operator*` label, or labels it cannot read, keep the
+  watch pending, and a changed head or destination stops it. GitHub's merge
+  call pins the head but not the base, so a retarget between that last read and
+  the merge is still possible. This window is accepted (operator ruling,
+  2026-12-23): the completion receipt below detects it, and the watch ends
+  `unresolved` for a human. In a merge-queue repository
+  the PR is offered to review (`loom:review-requested`) instead, because the
+  queue's own authorization check requires a Judge. A conflicting or refused
+  revert is never forced. The completion receipt must identify the expected
+  base, the built head and a full landed commit SHA. The watch retries an
+  incomplete receipt and surfaces a mismatched receipt as unresolved.
+- `loom-daemon main-ci-watch list` prints every watch of the checkout;
+  `loom-daemon main-ci-watch tick` runs one pass by hand.
+  `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
+  unsettled CI or an unlanded revert is waited on. Past the window the watch
+  still reads the evidence first: a CI result or a revert receipt that
+  concluded while the daemon was down is acted on, and no new write is made.
+- Telemetry: one `main_ci_watch.event` record per landing, revert or
+  unresolved watch. The daemon retries pending notices and telemetry after
+  restart. Event replays share a stable `loom.fact_id`
+  ([`telemetry-schema.md`](telemetry-schema.md#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch)).
+
+A red `main` that no registered merge explains is still the gate's to
+surface: this watch reverts registered protected merges only.
+
 ## Gate verdicts: VERIFIED_RED vs UNEVALUATED (#3974)
 
 A safety gate that fails closed on **its own** infrastructure failures converts

@@ -1417,6 +1417,70 @@ mod held_at_head {
         }
     }
 
+    /// #16710: a protected merge waiting at its live head needs a host
+    /// checkout. An ordinary merge, a hold of another class, a moved head and
+    /// an unknown one do not, so private seats keep taking those.
+    #[test]
+    fn only_a_protected_merge_at_its_live_head_needs_a_host_checkout() {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        use step_item::TrustedComments;
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            vec![],
+        );
+        let marked = |state: &str, sha: &str| {
+            let body = format!(
+                "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={sha} -->\n\
+                 <!-- champion:protected-merge state={state} head={sha} -->"
+            );
+            let record = serde_json::json!({"id": 1, "body": body, "created_at": RECORD_TIME,
+                "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+                "author_association": "MEMBER"});
+            TrustedComments::filtered(&policy, vec![record])
+        };
+        let placed = |labels: &[&str], markers: PullMarkers, live: &HashMap<u32, String>| {
+            let rows = vec![row(5, labels, "", true)];
+            let pulls = vec![pull_from_row(&rows[0], markers.clone())];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            items[0].second_review = None;
+            let by_pr = HashMap::from([(5, markers)]);
+            protected_merges_at_head(&mut items, &by_pr, live);
+            (items[0].step().map(StepRole::from), items[0].host_checkout)
+        };
+        let from = |state: &str| {
+            let mut m = PullMarkers::from_trusted(&marked(state, HEAD), "o/r", 5);
+            m.second_review = None;
+            m
+        };
+        let held = ["loom:pr", "loom:blocked"];
+        let merge = Some(StepRole::ChampionMerge);
+        assert_eq!(from("waiting").protected_waiting_head.as_deref(), Some(HEAD));
+        assert_eq!(placed(&held, from("waiting"), &map(HEAD)), (merge, true));
+        let moved = "f".repeat(40);
+        assert_eq!(placed(&held, from("waiting"), &map(&moved)), (merge, false));
+        assert_eq!(placed(&held, from("waiting"), &HashMap::new()), (merge, false));
+        for other in ["operator", "independent"] {
+            assert!(from(other).protected_waiting_head.is_none(), "{other}");
+            assert!(!placed(&held, from(other), &map(HEAD)).1, "{other}");
+        }
+        assert_eq!(placed(&["loom:pr"], PullMarkers::default(), &map(HEAD)), (merge, false));
+        // The Judge step of the same PR keeps every seat.
+        let mut review = from("waiting");
+        review.second_review = Some(step_item::SecondReview {
+            head: HEAD.to_string(),
+            exclude_runtimes: vec!["claude".to_string()],
+        });
+        assert_eq!(placed(&held, review, &map(HEAD)), (Some(StepRole::Judge), false));
+    }
+
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {

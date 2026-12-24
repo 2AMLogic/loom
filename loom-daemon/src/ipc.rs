@@ -541,7 +541,7 @@ impl IpcServer {
         // answered the probe above, i.e. the file is stale or absent).
         let _ = fs::remove_file(&self.socket_path).await;
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let listener = bind_control_socket(&self.socket_path)?;
         log::info!("IPC server listening at {}", self.socket_path.display());
 
         // Claim the pid file (#4774). THIS is the correct choke point: the bind
@@ -667,6 +667,18 @@ fn log_client_error(e: &anyhow::Error, elapsed: Duration) {
     }
 }
 
+/// Bind the control socket owner-only. A bound socket takes the process
+/// umask, and a service manager's `0002` left it group-writable, which
+/// [`crate::issue_state_read::client::check_socket_trust`] refuses: no
+/// checkout on such a host could register a protected merge's revert watch
+/// (#16710) or read issue state through the daemon.
+fn bind_control_socket(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: UnixStream,
@@ -757,6 +769,24 @@ async fn handle_client(
             };
             let response_json = serde_json::to_string(&response)?;
             writer.write_all(response_json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
+        if let Request::RegisterMainCiWatch { repo, pr, head, by } = request {
+            let fallback = fallback_root.to_path_buf();
+            let response = tokio::task::spawn_blocking(move || {
+                crate::main_ci_watch::registration::register_on_daemon(
+                    &fallback, &repo, pr, &head, &by,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|reply| reply)
+            .unwrap_or_else(|message| Response::Error { message });
+            writer
+                .write_all(serde_json::to_string(&response)?.as_bytes())
+                .await?;
             writer.write_all(b"\n").await?;
             continue;
         }
@@ -2483,6 +2513,9 @@ fn handle_request(
 
         // Structurally unreachable: `handle_client` answers it from
         // `fallback_root` before dispatching here (#14534).
+        Request::RegisterMainCiWatch { .. } => Response::Error {
+            message: "RegisterMainCiWatch requires the daemon workspace registry".into(),
+        },
         Request::GetPrimaryWorkspaceRoot => Response::Error {
             message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
         },

@@ -32,6 +32,13 @@ pub enum Request {
     /// it asks here instead of requiring an exported variable. Answered
     /// with [`Response::PrimaryWorkspaceRoot`]; carries only the path.
     GetPrimaryWorkspaceRoot,
+    /// Persist the admitted head in the workspace this daemon reconciles.
+    RegisterMainCiWatch {
+        repo: String,
+        pr: u64,
+        head: String,
+        by: String,
+    },
     /// Run one `loom-daemon burst` verb on this host (#17560): the captain's
     /// switch, for an attended MCP session. Answered in `handle_client` (it
     /// needs `fallback_root`, the daemon's own workspace) with
@@ -524,6 +531,13 @@ pub enum Response {
     /// absolute primary workspace root, and nothing else.
     PrimaryWorkspaceRoot {
         path: String,
+    },
+    MainCiWatchRegistered {
+        repo: String,
+        pr: u64,
+        head: String,
+        state: String,
+        root: PathBuf,
     },
     /// Result of [`Request::Burst`] (#17560).
     Burst(BurstReply),
