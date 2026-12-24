@@ -102,6 +102,9 @@
 //! refusal after them at the cap: never shorter than the exact answer, so a
 //! still-refused key never looks fresh. The refusals let go of a class the
 //! admission does not speak for stay let go, and that class at the cap.
+//! What a streak read from an earlier shape let go is remembered as its
+//! range alone, of no known class: no admission before the range's end is
+//! exact for it, whatever classes it speaks for, and any past it is.
 //!
 //! # Storage
 //!
@@ -113,10 +116,11 @@
 //! stored `until`, the bound's `evicted_through_ms`, one `last_success_ms`
 //! of no known class — is read and migrated: its marks are not recorded as
 //! the ladder's, so they stand until they expire, refusals it had let go
-//! keep the key at the cap, and its one admission speaks for the account
-//! alone, so nothing it would have proved over is held for less. When the
-//! file cannot be read the caller marks with the flat default instead, so a
-//! key is never left without a hold.
+//! keep the key at the cap until an admission is past their end, and its
+//! one admission speaks for the account alone, so nothing it would have
+//! proved over is held for less. When the file cannot be read the caller
+//! marks with the flat default instead, so a key is never left without a
+//! hold.
 //!
 //! A clock stepped backwards leaves an admission in the future, and every
 //! refusal of its scope until the clock catches up is before it and holds
@@ -357,9 +361,11 @@ fn is_zero(n: &usize) -> bool {
 impl Streak {
     /// Read a streak written before this shape: refusals it had let go were
     /// its oldest, of unknown class, so every kept refusal is held at the
-    /// cap — never shorter than it was. Its one admission names no class, so
-    /// it speaks for the account alone: a refusal of a named class it would
-    /// have proved over is counted instead, and holds.
+    /// cap — never shorter than it was — and the bound stands until an
+    /// admission is past their end, of any class ([`Streak::recover`]). Its
+    /// one admission names no class, so it speaks for the account alone: a
+    /// refusal of a named class it would have proved over is counted
+    /// instead, and holds.
     fn migrate(&mut self) {
         let legacy = self.legacy_evicted_through_ms.take();
         if self.evicted > 0 && self.evicted_through.is_none() {
@@ -499,9 +505,11 @@ impl Streak {
     /// The kept refusals it proves over are dropped, wherever they sit among
     /// the others; the refusals that remain are re-ranked. So are the ones
     /// the bound let go of the classes it speaks for, each by its latest
-    /// instant; once none is left the bound is exact again and forgotten.
-    /// The bound keeps the rest as it was: a refusal it cannot rank again is
-    /// never held for less.
+    /// instant. Once none is left, and the last of everything let go is
+    /// proved over as well — all a streak read from an earlier shape knows
+    /// of what it let go ([`Streak::migrate`]) — the bound is exact again
+    /// and forgotten. The bound keeps the rest as it was: a refusal it
+    /// cannot rank again is never held for less.
     fn recover(&mut self, admitted: Admission) -> bool {
         match self.admitted.iter_mut().find(|a| a.class == admitted.class) {
             Some(latest) if latest.at_ms >= admitted.at_ms => return false,
@@ -515,9 +523,19 @@ impl Streak {
         if self.evicted > 0 {
             self.evicted_classes
                 .retain(|latest| !proved(latest.class.as_deref(), latest.at_ms));
-            if self.evicted_classes.is_empty() {
-                // Exact: every refusal let go spoke for a class this
-                // admission covers, and came before it.
+            // The last refusal let go decides too. A streak of this shape
+            // records its class, so it is proved over whenever that class's
+            // latest is. One read from an earlier shape knows what it let go
+            // as a range of no class, ending there: no admission before
+            // that end is exact for it, whatever classes are recorded since
+            // and proved over (#17772).
+            let past_end = self
+                .evicted_through
+                .as_ref()
+                .is_none_or(|through| proved(through.class.as_deref(), through.at_ms));
+            if self.evicted_classes.is_empty() && past_end {
+                // Exact: every refusal let go came before an admission that
+                // speaks for it.
                 self.evicted = 0;
                 self.head = 0;
                 self.evicted_from = None;
