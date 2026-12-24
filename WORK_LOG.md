@@ -19,6 +19,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17755**: fix(daemon): raise REQUIRES_DAEMON to 0.20.176 for main-ci-watch register (#17754)
+- **PR #17756**: fix(benchmarks): launch step_outcome Claude trials again; record the small-set rerun
+- **PR #17759**: refactor(work_finder): remove the dead loom:issue finder tick
+- **PR #17760**: build-tree: keep the files Cargo's records do not account for (#17652)
+- **Issue #17652** (closed): prove_build_tree accepts cargo folders that hold handwritten files
+- **Issue #17747** (closed): Remove the dead loom:issue finder tick
+- **Issue #17754** (closed): main is red: install-compat floor 0.20.174 lacks `main-ci-watch register`
 - **PR #17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points
 - **PR #16776**: feat(daemon): watch required main CI for protected merges and revert on red
 - **Issue #17626** (closed): Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
