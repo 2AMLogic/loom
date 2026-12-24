@@ -78,10 +78,17 @@
 //! it once green;
 //! [`crate::work_finder::main_red_autofile`]). The gate loop feeds it each
 //! logged verdict, with the red output tail, through
-//! `log_transition_for_root`. Auto-revert of
-//! the offending PR (via `merge-pr.sh` / the Auditor cron) is an explicit
-//! non-goal for this issue — halting + surfacing is the hard requirement.
-//! No new event-bus topic is introduced (the six-topic taxonomy is frozen and
+//! `log_transition_for_root`.
+//!
+//! **Reverting is not this gate's, but it exists now** (#16710). A merge
+//! Champion landed through the protected path is watched by
+//! [`crate::main_ci_watch`]: the watch ties it to the commit it landed as
+//! and reverts it automatically when that commit's *required* checks fail.
+//! A red `main` that no registered protected merge explains — any ordinary
+//! merge, or a registered one past its watch — stays this gate's to surface:
+//! halting + surfacing is still the hard requirement, and an automatic
+//! revert of *those* merges remains a non-goal. No new event-bus topic is
+//! introduced by either (the six-topic taxonomy is frozen and
 //! has no home for a non-sweep-triggered health event — a follow-up issue would
 //! be required to add one).
 

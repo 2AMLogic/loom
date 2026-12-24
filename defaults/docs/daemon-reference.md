@@ -355,6 +355,21 @@ out to `defaults/scripts/spawn-claude.sh` for token rotation and detaches
 the child. Returns the `sweep_id`, child PID, token-account name, and
 per-sweep log path.
 
+**Every `/loom:sweep` the daemon runs began with this request (#11911).**
+Its callers are attended: `/loom:sweep`'s Stage -1 backend detection (which
+keeps routing here when a daemon and a multi-account pool are reachable),
+`/loom:loom`'s batch dispatch and `loom-daemon dispatch`.
+The daemon's own dispatchers never send it: the work finder spawns steps
+(#11909), the epic supervisor dispatches roles only, and the review-stall
+watchdog no longer converts a refused recovery into a PR-set sweep: the work
+finder draws the open PR as a Judge, Doctor or Champion step. On a host with
+the work finder off there is no such step, so the watchdog instead publishes
+the recovery (run `/loom:judge <PR>` attended, or enable the work finder) on
+`sweep.issue.{N}.blocker` with an empty `label_added`, and logs it. Once an
+attended caller has started a sweep, the daemon still supervises it (startup,
+mid-build and review-stall watchdogs, the reaper's crash resume, and a resume
+across a daemon roll).
+
 Inputs:
 - `kind` (required) — `{"Issue": <N>}` (spawns `/loom:sweep <N> --claim-owned
   <N>`, the full Curator/Builder/Judge/Doctor/Merge lifecycle for one issue)
@@ -2120,11 +2135,11 @@ cannot work with this daemon. The checkout copy is
 
   | Path | Refused by |
   |---|---|
-  | Sweeps: the work finder, IPC/MCP `DispatchSweep`, epic child sweeps, watchdog re-dispatch, crash resume | the sweep registry, for issue and PR-set dispatch, with a typed `WorkspaceHeldDispatchError` before any lock, label flip or forge call |
+  | Sweeps: the work finder, IPC/MCP `DispatchSweep`, watchdog re-dispatch, crash resume | the sweep registry, for issue and PR-set dispatch, with a typed `WorkspaceHeldDispatchError` before any lock, label flip or forge call |
   | Work-finder selection, the pre-flight recovery probe, the red-main fix lane | the per-root pre-filter: the held workspace's batch is skipped once per tick with `workspace_halted` rows whose cause is `install_incompatible`, `daemon_too_old`, `maintain_only` or `link_root_missing` |
   | Role runner, interval ticks | the tick's root filter; the hold is logged once when it starts and once when it ends |
   | Role runner, idle-edge (`onIdle`) runs | the idle-edge planner. A hold stops new sweeps, so the workspace drains and goes idle; the hold therefore causes the idle edge, and the planner refuses it. The edge is spent: the role fires on the next idle edge after the hold clears |
-  | Epic supervisor (`LOOM_EPIC_SUPERVISOR=1`): singleton roles (Architect, Champion) and epic child sweeps | the supervisor skips the held workspace's whole tick, logged each tick. Its role dispatch runs the checkout's spawn script outside the registry, so it also refuses on its own with the same typed `WorkspaceHeldDispatchError` before that script runs |
+  | Epic supervisor (`LOOM_EPIC_SUPERVISOR=1`): singleton roles (Architect, Champion); it dispatches no sweeps (#11911) | the supervisor skips the held workspace's whole tick, logged each tick. Its role dispatch runs the checkout's spawn script outside the registry, so it also refuses on its own with the same typed `WorkspaceHeldDispatchError` before that script runs |
 
   Three things are not refused, on purpose. The pause-and-roll resume
   relaunches sweeps and role runs that were already in flight when the host
@@ -3089,6 +3104,79 @@ the **one remaining host-side full-suite runner**, and only where an operator
 enables it. With it off, the red-main-fix lane reads CI on `main` instead.
 Each run emits a `build_gate.run` span (`stage=main_health`). See
 [`build-gate.md` → Where the gate runs](build-gate.md#where-the-gate-runs-11690).
+
+### Main-branch CI watch for protected merges (#16710)
+
+The gate above reacts to any red `main`. A merge Champion landed through the
+protected path (#16708) gets one more thing: a **watch** that reverts it
+automatically when the commit it landed as fails a *required* check.
+
+- `loom-daemon main-ci-watch register --pr N --head <sha>` is Champion's one
+  call before the merge. The worker sends its repository, PR and head to the
+  running daemon over its owner-controlled socket. Exit 0 confirms the daemon
+  persisted the watch in the matching reconciled workspace. An unreachable
+  daemon or ambiguous workspace keeps the merge on hold. A retry for the same
+  head returns the existing registration.
+- A private-clone seat has no daemon socket, so it merges ordinary PRs and
+  never a protected one. There `register` exits 3 and prints
+  `LOOM-MAIN-CI-WATCH REFUSED pr=<N> head=<sha> reason=host_checkout_required`.
+  While the PR's `champion:protected-merge state=waiting` marker names its live
+  head, the dispatcher bars private seats from that PR's Champion merge step,
+  so it runs on a host checkout. A worker with no such runtime refuses the
+  step `host_checkout_required` and another worker may take it. Where every
+  Champion runtime is a private seat, protected PRs stay held. The daemon
+  binds its socket owner-only (`0600`) because `register` refuses one that a
+  group can write.
+- The claim-reconciliation tick steps every open watch. It ties the merge to
+  the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
+  merge-queue group commit) only when the PR merged at exactly the registered
+  head on the default branch. A registration stays open while the PR is open at
+  that head, however long it waits to land; it ends when the PR moves, closes
+  or merges. The watch verifies the required publisher and
+  the destination push. Actions results must belong to that push's workflow
+  suite. Other Apps must supply matching push evidence in their check suite.
+  A legacy commit status alone cannot establish the destination branch.
+  The watch follows the verified results until they conclude:
+  `green`, or `reverting` on a completed failure. A cancelled, missing or
+  still-running check is not a verdict; past a bounded window the watch ends
+  `unresolved` and says why — on the PR, in the log and in telemetry.
+- A revert is the reverse of the PR's **own contribution** — the three-way
+  merge of the PR head into the destination it landed on, diffed against that
+  destination — applied on top of the current default branch. Content the
+  destination already had, later commits and other PRs in the same
+  merge-queue group are preserved; a three-way apply that Git completes
+  cleanly is committed, and only paths Git leaves in conflict are a conflict.
+  A contribution that cannot be separated from the destination is surfaced
+  (`revert_contribution_unclear`). It is opened as a PR on
+  `loom/revert/pr-<N>-<sha>`. In a direct-merge repository it lands once the
+  revert head's required checks are green, through the same `forge_merge_pr`
+  call `merge-pr.sh` makes, pinned to that head. Before that call the watch
+  decides `forge grant-widening` on the revert itself (a widening is left for a
+  human, `revert_widens_grant`; unreadable evidence waits) and re-reads the PR:
+  a `loom:frozen` or `loom:operator*` label, or labels it cannot read, keep the
+  watch pending, and a changed head or destination stops it. GitHub's merge
+  call pins the head but not the base, so a retarget between that last read and
+  the merge is still possible. This window is accepted (operator ruling,
+  2026-12-23): the completion receipt below detects it, and the watch ends
+  `unresolved` for a human. In a merge-queue repository
+  the PR is offered to review (`loom:review-requested`) instead, because the
+  queue's own authorization check requires a Judge. A conflicting or refused
+  revert is never forced. The completion receipt must identify the expected
+  base, the built head and a full landed commit SHA. The watch retries an
+  incomplete receipt and surfaces a mismatched receipt as unresolved.
+- `loom-daemon main-ci-watch list` prints every watch of the checkout;
+  `loom-daemon main-ci-watch tick` runs one pass by hand.
+  `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
+  unsettled CI or an unlanded revert is waited on. Past the window the watch
+  still reads the evidence first: a CI result or a revert receipt that
+  concluded while the daemon was down is acted on, and no new write is made.
+- Telemetry: one `main_ci_watch.event` record per landing, revert or
+  unresolved watch. The daemon retries pending notices and telemetry after
+  restart. Event replays share a stable `loom.fact_id`
+  ([`telemetry-schema.md`](telemetry-schema.md#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch)).
+
+A red `main` that no registered merge explains is still the gate's to
+surface: this watch reverts registered protected merges only.
 
 ## Gate verdicts: VERIFIED_RED vs UNEVALUATED (#3974)
 
@@ -4983,7 +5071,7 @@ epic lane (#3841):
 |---------------|-----------|--------------------|
 | `epic:needs_decomp` | body has `< 2` `### Phase` sections | **decompose** — Architect enriches the body in place (no PR) |
 | `epic:designed` | `≥ 2` phases, no `epic-phase` children yet | **expand** — Champion materializes phase-1 children (under the #3707 mutex) |
-| `epic:active` | a current-phase child is open | per-child `/loom:sweep` dispatch (`BuildChildren`) |
+| `epic:active` | a current-phase child is open | none — the supervisor waits. Each open child is an ordinary `loom:issue` item the work finder draws as a Builder step (#11909); the per-child `/loom:sweep` dispatch (`BuildChildren`) is removed (#11911) |
 | `epic:phase_join` | current phase's children all closed, more phases remain | **join** — Champion materializes phase N+1 children (mutex + barrier-gated) |
 | `epic:done` | all phases' children closed, no phases remain | **close** — Champion closes the epic (terminal) |
 
@@ -5072,9 +5160,9 @@ a record with `epic_held: true` and no label or comment write. The revisit
 never files issues and never applies `loom:issue`. A pending `pool_drained`
 stop while open epics report `drawable: 0` is now visible in these records.
 
-The `BuildChildren` transition (per-child `/loom:sweep` dispatch) has **no**
-epic-action topic — those dispatches already surface on the frozen
-`sweep.global.dispatch` topic. Subscribe to `epic.issue` to receive every
+An `active` epic has **no** epic-action topic: the supervisor dispatches
+nothing for it (#11911), and its children's Builder steps surface as steps.
+Subscribe to `epic.issue` to receive every
 epic-supervisor action across all epics, or `epic.issue.{N}` for one epic
 (segment-aligned prefix match, same routing rule as the sweep topics).
 
@@ -5752,7 +5840,7 @@ on its first tick after upgrade and stops admitting unstarred builds until its
 debt falls below `low`; that is the intended WIP limit. The escape hatches are
 `buildBackoff.enabled: false` and starring an issue.
 
-#### Event-driven curator, auditor and guide triggers (#10816)
+#### Event-driven auditor and guide triggers (#10816)
 
 Opt-in (`autonomous.roleRunner.eventTriggers.enabled`, default `false`; env
 `LOOM_ROLE_EVENT_TRIGGERS` overrides, env > config > default; resolved per root,
@@ -5763,22 +5851,25 @@ is re-checked, and the trigger decides whether an agent launches:
 | Role | Launches when | Input (no new forge write) |
 |---|---|---|
 | `auditor` | `origin/main` differs from the SHA its last **successful** run for this root saw | `git rev-parse refs/remotes/origin/main` on the already-fetched ref; no fetch |
-| `curator` | at least one open `loom:triage` issue (trigger `debt:untriaged`) | one ETag-cached `loom:triage` listing page |
 | `guide` | the open `loom:issue` + `loom:curated` issue-number set differs from the set its last successful run saw | the two ETag-cached label listings, every page |
+
+Curator had a third trigger (open `loom:triage` issues, trigger
+`debt:untriaged`) and a per-root untriaged count that ordered its visits
+(#9000). Both are removed (#11911): Curator runs only as a work-finder step
+(#11909), so the role runner has no Curator launch to gate.
 
 - **Fail open.** An input that cannot be read (git error, listing failure)
   launches with trigger `floor`; the gate never skips on missing information.
 - **Quiet ceiling.** A role that has not launched successfully for a root in
   `eventTriggers.maxQuietSecs` (default `86400`) launches with trigger `floor`,
-  so curator's approved-but-uncurated and blocked re-check passes, and a
-  primary clone nobody fetches, still get a daily pass.
+  so a primary clone nobody fetches still gets a daily pass.
 - **A failed run advances nothing.** The SHA / set is recorded only after a
   run ends in success, so a failed audit retries on the next tick.
 - **Skips are not failures.** A skipped tick ends `QueueEmpty` (no agent spent,
   `skipped_queue_empty` telemetry), never feeds the failure sentinel, and lets
   the dispatcher hand its slot to a deferred root, like the judge/doctor queue
   gate. Each gated tick logs one line with `role=`, `root=`, `trigger=`
-  (`event` / `debt:<axis>` / `idle` / `floor`) and `reason=`: launches at INFO,
+  (`event` / `idle` / `floor`) and `reason=`: launches at INFO,
   skips at DEBUG. Idle-edge runs are never held back and log `trigger=idle`.
 - The last-seen state is in memory per `(root, role)`: a daemon restart forgets
   it, so the first tick after a restart launches.
@@ -6592,7 +6683,7 @@ knobs not yet audited here.
 | `autonomous.roleRunner.roleIntervalSecs` | *(config only)* | *(unset)* | **Per-role cadence**, `{"<role>": N}` (#17558), between the env var and the uniform `intervalSecs`: **env > `roleIntervalSecs.<role>` > `intervalSecs` > the role's built-in**. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry; an absent or non-object map changes nothing. This is the key a [burst](#burst--loom-daemon-burst-17557) overlay names to quicken some roles and leave the rest alone — a burst's rows sit above the fleet tier and below `.loom-local/local.json`, so a host that wants a role to keep its own cadence through a burst sets that role here (or `roleIntervalSecs: null` to opt the whole map out). **Live**: the role loops re-resolve their interval whenever the burst overlay changes, so a quickened role's next tick moves up at once and returns to baseline at the burst's end, with no restart; a run already in flight is untouched |
 | `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | the 7 interval-default roles | **The ceiling on concurrently-running role agents (#6102)** — the role-runner counterpart of `workFinder.maxConcurrent`, which bounds sweep dispatch **only**. Counted **process-wide across every managed workspace and every role** (the host is shared; a per-root ceiling would bound nothing on a 25-workspace box) but resolved from each root's own config, like `architectMaxProposals`. Since #9391 role loops dispatch repositories **concurrently** (one instance per `(repository, role)`), bounded by this ceiling plus the per-role `roleMaxConcurrent` budgets. A tick that reaches it stops admitting and logs one `WARN` summary line per role; the deferred roots retry next tick — distinct from the `debug!`-level per-`(root, role)` overlap skip (#4364). Zero/non-integer at either tier drops to the next (a `0` ceiling is `enabled: false` spelled confusingly). **Live** — re-read every tick. See [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102) |
 | `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **3** at the default ceiling | **Per-role budget under the host ceiling (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the ceiling is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
-| `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven curator/auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main`, curator only with open `loom:triage` issues, guide only on a changed ready/backlog set; unobserved inputs fail open. A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven curator, auditor and guide triggers](#event-driven-curator-auditor-and-guide-triggers-10816) |
+| `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main` and guide only on a changed ready/backlog set; unobserved inputs fail open. Curator is not gated here: it runs as a step (#11911). A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven auditor and guide triggers](#event-driven-auditor-and-guide-triggers-10816) |
 | `autonomous.roleRunner.eventTriggers.maxQuietSecs` | *(config only)* | `86400` | Quiet ceiling: a gated role that has not launched successfully for a root in this long launches anyway (trigger `floor`). Zero, negative or non-integer drops to the default. **Live** |
 | `autonomous.roleRunner.demandWidth.enabled` | *(config only)* | `true` | **Demand-weighted role admission (#9392).** `false` restores exactly the Phase 1 (#9391) admission: no demand-ledger reads, no reservation, no champion `loom:pr` count. A non-bool value drops to the default. Resolved per root, **live**. See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
 | `autonomous.roleRunner.demandWidth.perRun` | *(config only)* | `3` | `k` in the PR-role width `clamp(ceil(debt / k), 1, min(max, roleMaxConcurrent budget))`: queued PRs per role run. Zero, negative or non-integer drops to the default. **Live** |
@@ -6607,7 +6698,7 @@ knobs not yet audited here.
 | `autonomous.roleRunner.onIdle` | *(config only)* | `[]` (none) | Subset of all **8** shipped roles — the 7 above **plus `architect`**, which is reachable here and nowhere else by default (#5656) — to fire on the work-finder **idle edge** (#4364) — the non-idle → idle transition (0 in-flight sweeps AND nothing dispatched this tick), in addition to the interval cadence. Absent → none (opposite default from `roles`); unknown names ignored with a warning. Debounced to min 60s per (root, role) and skipped while that role's interval/idle run is in progress. **Requires the work finder enabled** to observe idleness (a startup warning fires if set with the work finder off). **Also gated by that same root's own `enabled`** (#4377) — see below |
 | `autonomous.roleRunner.onIdleMaxWait` | *(config only)* | *(unset — no promotion, today's idle-edge-only firing)* | **Per-role starvation guard for an `onIdle` role (#7511).** A `{"<role>": "<duration>"}` object (e.g. `{"hermit": "24h", "auditor": "72h"}`, duration strings `<n>s`/`<n>m`/`<n>h`/`<n>d`) naming the longest a role may go without a completed tick before it is **promoted** into the next interval-cadence pass — see [`onIdleMaxWait` — promoting a starved `onIdle` role](#onidlemaxwait--promoting-a-starved-onidle-role-7511) below |
 | `autonomous.roleRunner.architectMaxProposals` | `LOOM_ARCHITECT_MAX_PROPOSALS` | `5` | **Per-invocation** cap on how many proposal issues one `architect` dispatch may file (#5656) — the actuator-saturation limit of the idle-edge control loop. Passed to the session as `/loom:architect --max-proposals <n>`, which `architect.md` enforces as a hard ceiling. Per-repo on purpose (the workable cap grows with a repo's maturity — ~5 while work is narrow, 7+ once it fans out), so it is read from each root's own config. Zero/negative/non-integer at either tier drops to the next one (a cap of `0` would spend a whole session forbidden from producing anything). Ignored for every other role |
-| `autonomous.roleRunner.championMode` | *(config only)* | *(retired)* | **Retired by #11909.** Every role-runner Champion launch is `/loom:champion --non-item`: proposals (architect/hermit/auditor), epics, Doctor-cap parked PRs, rollout checks and the batch-wide Pass 0 / held-PR census. Curated-issue promotion and `loom:pr` merges are work-finder steps (`/loom:champion --issue N` / `--pr N`, `champion-targeted.md`). Any value is ignored with a warning |
+| `autonomous.roleRunner.championMode` | *(config only)* | *(retired)* | **Retired by #11909.** Every role-runner Champion launch is `/loom:champion --non-item`: proposals (architect/hermit/auditor), epics, Doctor-cap parked PRs, rollout checks and the batch-wide Pass 0 / held-PR census. Curated-issue promotion and `loom:pr` merges are work-finder steps (`/loom:champion --issue N` / `--pr N`, `champion-targeted.md`). The key has no modes left (#11911): it is still parsed, never rejected, and any value but `"non-item"` is ignored with one warning per value |
 | **`curator.backlogTarget`** *(retired, #12077)* | *(config only)* | *(ignored)* | **Retired; set it and the daemon logs one `WARN` per process, then ignores it.** It drove backlog-pressure admission (#11819) on role-runner Curator ticks only; Curator now runs as step-dispatch steps, which never read it. The `backlog.level` OTLP log and the `--backlog-level/--backlog-open/--backlog-target` Curator flags are gone with it. Remove the key from every config tier. |
 | **`autonomous.balance.idleGate`** *(retired, #13273)* | *(`LOOM_BALANCE_IDLE_GATE` ignored)* | *(ignored)* | **Retired; set it and the daemon logs one `WARN` per process, then ignores it.** It gated `hermit`/`architect` idle generation on an empty pipeline (#10817); it was default-off and never granted, so an `onIdle` edge now means a free host slot, as before it existed. The env var is ignored silently. Per-repo |
 | `autonomous.roleRunner.collisionDetection` | `LOOM_ROLE_RUNNER_DETECT_COLLISIONS` | inherits `autonomous.collisionDetection.enabled`, else `false` | Cross-host role-tick collision baseline (#4623). Detection only — a pre-tick probe of that role's own label queue, logged/counted, never acted on. Absent → falls through to #4085's shared toggle; see [Cross-host role-tick collision detection](#cross-host-role-tick-collision-detection-4623) |
@@ -7135,6 +7226,14 @@ stall resolves to give-up and surfaces on the frozen `sweep.issue.{N}.crashed`
 topic (no new event topics). Gated to sweeps past startup so it never
 double-acts with the startup watchdog on the same tick. Defaults **on**; disable
 with `LOOM_SWEEP_REVIEW_STALL=0` or `autonomous.watchdog.reviewStall = false`.
+
+If the stalled sweep's issue already has an open linked PR, the re-dispatch is
+refused by the open-PR guard (#4123) and the watchdog stops there: it logs the
+refusal and starts nothing. The PR is an item the work finder draws as the
+Judge, Doctor or Champion step its labels call for, so it is not stranded.
+Until #11911 the watchdog converted that refusal into a daemon-spawned
+`/loom:sweep --prs <pr>` (#7649); the daemon no longer starts a PR-set sweep
+of its own.
 
 > **Root cause & scope (#3910).** The stall is a *harness-side* artifact — a
 > role subagent (`loom-judge`/`loom-doctor`) dispatched via the Claude Code
@@ -10658,6 +10757,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
         "cloneMaxAgeHours": 168,
         "cloneRemoveAfterHours": 720,
         "minIntervalSecs": 1800,
+        "seatWalkIntervalSecs": 21600,
         "dryRun": true
       }
     }
@@ -10675,6 +10775,39 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
 | `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
+| `LOOM_SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.seatWalkIntervalSecs` | env > config > default; floored at `minIntervalSecs`, capped at `604800` (7 days) | `21600` (6 h) |
+
+**Seat-walk cadence (#17497).** The private-workspace seat walk — the
+in-volume pass below that the eager pass and the scheduled reaper's tick both
+start — is not a cheap walk: for every seat volume on the host it runs Git's
+status over each linked checkout, seat after seat. On a 14-seat crew host a
+walk kept the disk busy for 351–1,178 s, and at `minIntervalSecs` (30 min)
+that was 38% of the day, most of what remained of the #17497
+`disk_io_busy` saturation once the seat volume sampler had slowed. So the two
+triggers wait for different intervals, in seconds:
+
+- the **eager pass** (free space below the floor) waits for `minIntervalSecs`
+  — 30 minutes, unchanged: pressure does not wait;
+- the **reaper's tick** (the routine walk above the floor, #15968) waits for
+  `seatWalkIntervalSecs` — 6 hours by default.
+
+Both share one host-wide clock: at most one walk is in flight, and a walk
+either path started resets both intervals. The seat-walk interval resolves
+**env > config > default**, is never shorter than `minIntervalSecs` (a
+configured or env value below it is raised to it) and never longer than
+604,800 s (7 days; a larger value is held there, so a typo cannot stop the
+routine walk). A zero, negative, fractional or unparseable value falls
+through to the next tier, as the other keys in this block do. It is read at
+each trigger, so a change takes effect at the next reaper tick or eager pass
+— no daemon restart. What the slower routine cadence costs: an eligible
+item waits at most one interval past its floor. That is small against
+scratch's `maxAgeHours` (24 h) and the clone windows (7 d, 30 d), and larger
+against a merged worktree's grace period (10 min by default), which an idle
+seat now settles within hours rather than within the half hour — a job
+admission on that seat still force-reaps a finished PR's worktrees at
+preparation (#14483), and a disk under pressure still gets the eager walk.
+Job admissions keep taking their own bounded maintenance turn
+(`maintenanceWindowSecs`) whatever this interval is.
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its
@@ -11910,7 +12043,7 @@ yields `not-running`.
 
 ### Autonomous periodic support-role runner (#4015)
 
-> **Step dispatch (#11894, live since #11909).** The item roles (Curator, Champion promote and merge, Judge, Doctor) are dispatched as steps by the work finder, never on these intervals: Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning, and `demandWidth` doesn't apply to them. Champion runs here as `/loom:champion --non-item` only; `championMode` is retired and ignored with a warning. The two concurrency budgets merge in #11911. See [`docs/design/work-finder-step-dispatch.md`](https://github.com/2AMLogic/loom/blob/main/docs/design/work-finder-step-dispatch.md) §12. The Judge CI gate (#12003) lives on the step path too (#12042): a Judge step whose PR head has CI running is a `ci_pending` pass until CI concludes, and a `ci_pending` no-op cools down for 10 min, not the 1 h no-op window ([`pr-planning.md`](pr-planning.md)).
+> **Step dispatch (#11894, live since #11909).** The item roles (Curator, Champion promote and merge, Judge, Doctor) are dispatched as steps by the work finder, never on these intervals: Curator, Judge and Doctor named in `roles` or `onIdle` are ignored with a warning, and `demandWidth` doesn't apply to them. Champion runs here as `/loom:champion --non-item` only; `championMode` is retired and a value other than `"non-item"` is ignored with a warning. No daemon path spawns `/loom:sweep` on its own (#11911): the epic supervisor's per-child dispatch, the review-stall watchdog's PR-set conversion and Curator's event trigger are removed, and the daemon runs a sweep only when an attended caller asks for one (`DispatchSweep`). The two concurrency budgets are still separate; merging them is #17548. See [`docs/design/work-finder-step-dispatch.md`](https://github.com/2AMLogic/loom/blob/main/docs/design/work-finder-step-dispatch.md) §12. The Judge CI gate (#12003) lives on the step path too (#12042): a Judge step whose PR head has CI running is a `ci_pending` pass until CI concludes, and a `ci_pending` no-op cools down for 10 min, not the 1 h no-op window ([`pr-planning.md`](pr-planning.md)).
 
 Before this loop, the periodic **standalone** support roles — Champion,
 Curator, Judge, Auditor, Guide — ran ONLY via GitHub Actions cron
@@ -12422,8 +12555,8 @@ per-invocation cap through as `/loom:architect --max-proposals <n>`; see
 **Champion runs non-item only (#11859, #11909).** Curated issues and `loom:pr`
 PRs are worked as per-item steps the work finder draws (`/loom:champion
 --issue N` / `--pr N`), so every interval and idle-edge Champion launch is
-`/loom:champion --non-item`. `championMode` is retired; see the config table
-above and `champion-targeted.md`.
+`/loom:champion --non-item`. `championMode` is retired and has no modes left
+(#11911); see the config table above and `champion-targeted.md`.
 
 
 `onIdle` (#4364) lists the subset of the shipped roles to *also* fire on the

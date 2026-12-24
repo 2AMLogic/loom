@@ -230,3 +230,99 @@ fn label_json_round_trips() {
     assert_eq!(parse_extra_mounts_label(&json), mounts);
     assert!(parse_extra_mounts_label("not json").is_empty());
 }
+
+const RELEASE: &str = "ghcr.io/2amlogic/loom-worker-session:0.20.160";
+const DIGEST: &str = "sha256:abababababababababababababababababababababababababababababababab";
+
+#[test]
+fn image_version_is_the_tag_else_the_digest_never_the_repository() {
+    assert_eq!(image_version(RELEASE), "0.20.160");
+    assert_eq!(image_version("ghcr.io/2amlogic/loom-worker-session:latest"), "latest");
+    assert_eq!(image_version(&format!("ghcr.io/2amlogic/loom-worker-session@{DIGEST}")), DIGEST);
+    // What `docker inspect` records for an image pulled by tag (#13479).
+    assert_eq!(image_version(&format!("{RELEASE}@{DIGEST}")), "0.20.160");
+    // An untagged name is Docker's `:latest`; a registry port is not a tag.
+    assert_eq!(image_version("example/private-session"), "latest");
+    assert_eq!(image_version("registry:5000/session"), "latest");
+    assert_eq!(image_version("registry:5000/session:pinned"), "pinned");
+    for image in [
+        RELEASE,
+        "example/private-session",
+        "registry:5000/session@sha256:abcd",
+    ] {
+        let version = image_version(image);
+        assert!(!version.contains('/'), "{image} -> {version}");
+    }
+}
+
+#[test]
+fn image_kind_never_reports_a_non_release_image_as_the_release() {
+    assert_eq!(image_kind(RELEASE, None), ImageKind::Release);
+    assert_eq!(
+        image_kind("ghcr.io/rjwalters/loom-worker-session:0.20.150", None),
+        ImageKind::Release
+    );
+    assert_eq!(
+        image_kind("ghcr.io/2amlogic/loom-worker-session:latest", None),
+        ImageKind::Latest
+    );
+    assert_eq!(image_kind("ghcr.io/2amlogic/loom-worker-session", None), ImageKind::Latest);
+    assert_eq!(
+        image_kind(&format!("ghcr.io/2amlogic/loom-worker-session@{DIGEST}"), None),
+        ImageKind::Digest
+    );
+    // A stock-repository tag that names no version is not a release.
+    assert_eq!(
+        image_kind("ghcr.io/2amlogic/loom-worker-session:canary", None),
+        ImageKind::Explicit
+    );
+    let derived = format!("ghcr.io/example/derived@{DIGEST}");
+    assert_eq!(image_kind(&derived, None), ImageKind::Explicit);
+    assert_eq!(image_kind(&derived, Some(&derived)), ImageKind::Override);
+    // A different spelling of the override (a tag the digest pin does not
+    // carry) is not the recorded image.
+    assert_eq!(image_kind("ghcr.io/example/derived:dev", Some(&derived)), ImageKind::Explicit);
+}
+
+#[test]
+fn expected_image_follows_the_reconcilers_rule() {
+    // A recorded override wins, whatever the seat runs.
+    let derived = format!("ghcr.io/example/derived@{DIGEST}");
+    assert_eq!(
+        expected_image(Some(&derived), Some(RELEASE), RELEASE).as_deref(),
+        Some(derived.as_str())
+    );
+    // A stock image, at any tag or digest, expects the release.
+    for running in [
+        "ghcr.io/2amlogic/loom-worker-session:latest".to_owned(),
+        "ghcr.io/rjwalters/loom-worker-session:0.20.150@sha256:abcd".to_owned(),
+        format!("ghcr.io/2amlogic/loom-worker-session@{DIGEST}"),
+    ] {
+        assert_eq!(expected_image(None, Some(&running), RELEASE).as_deref(), Some(RELEASE));
+    }
+    // Any other image expects itself.
+    assert_eq!(
+        expected_image(None, Some("example/private-session:pinned"), RELEASE).as_deref(),
+        Some("example/private-session:pinned")
+    );
+    assert_eq!(expected_image(None, None, RELEASE), None);
+    assert_eq!(expected_image(Some(&derived), None, RELEASE).as_deref(), Some(derived.as_str()));
+}
+
+#[test]
+fn on_expected_image_compares_stock_images_by_version_and_others_by_reference() {
+    assert!(on_expected_image(RELEASE, RELEASE));
+    assert!(on_expected_image(&format!("{RELEASE}@{DIGEST}"), RELEASE));
+    // The legacy repository at the same version is the same image.
+    assert!(on_expected_image("ghcr.io/rjwalters/loom-worker-session:0.20.160", RELEASE));
+    assert!(!on_expected_image("ghcr.io/2amlogic/loom-worker-session:0.20.150", RELEASE));
+    assert!(!on_expected_image("ghcr.io/2amlogic/loom-worker-session:latest", RELEASE));
+    assert!(!on_expected_image(
+        &format!("ghcr.io/2amlogic/loom-worker-session@{DIGEST}"),
+        RELEASE
+    ));
+    let derived = format!("ghcr.io/example/derived@{DIGEST}");
+    assert!(on_expected_image(&derived, &derived));
+    assert!(!on_expected_image("ghcr.io/example/derived:dev", &derived));
+    assert!(!on_expected_image(RELEASE, &derived));
+}

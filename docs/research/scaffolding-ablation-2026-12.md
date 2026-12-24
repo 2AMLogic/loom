@@ -3,7 +3,7 @@
 **Type**: Empirical benchmark & prototype evaluation
 **Date**: 2026-12-08
 **Tracking issues**: [#17331](https://github.com/2AMLogic/loom/issues/17331), [#17334](https://github.com/2AMLogic/loom/issues/17334), [#17339](https://github.com/2AMLogic/loom/issues/17339) (follow-up to [#17275](https://github.com/2AMLogic/loom/issues/17275) / [`freehand-evaluation.md`](freehand-evaluation.md))
-**Benchmark harness**: [`scripts/benchmarks/scaffolding_ablation/`](../../scripts/benchmarks/scaffolding_ablation/)
+**Benchmark harness**: [`scripts/benchmarks/scaffolding_ablation/`](../../scripts/benchmarks/scaffolding_ablation/) — rerun any table below with `bench.py plan|run|compare` ([README](../../scripts/benchmarks/scaffolding_ablation/README.md)); these numbers are committed as [`results/december-2026-08.json`](../../scripts/benchmarks/scaffolding_ablation/results/december-2026-08.json) so a rerun can be reported next to them (#17719)
 **Prototype & shipped surfaces**: [`defaults/roles/minimal/`](../../defaults/roles/minimal/), [`loom-daemon/src/expand_prompt_cli.rs`](../../loom-daemon/src/expand_prompt_cli.rs), [`defaults/runtimes/freehand.json`](../../defaults/runtimes/freehand.json), [`defaults/scripts/spawn-freehand.sh`](../../defaults/scripts/spawn-freehand.sh), [`defaults/scripts/spawn-generic.sh`](../../defaults/scripts/spawn-generic.sh), [`defaults/hooks/guard-freehand-bridge.sh`](../../defaults/hooks/guard-freehand-bridge.sh), [`defaults/scripts/lib/expand-role-prompt.sh`](../../defaults/scripts/lib/expand-role-prompt.sh)
 
 ## Executive Summary

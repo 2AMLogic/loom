@@ -431,3 +431,165 @@ fn an_override_seat_is_never_recreated_for_skew_and_never_from_the_stock_tag() {
     let out = skew_pass(&mut lifecycle, &env, &mut state, 120);
     assert!(matches!(out[..], [Outcome::SkewRecreated { .. }]), "{out:?}");
 }
+
+/// #17720: each decision of a host-mounted seat's roll is one
+/// `loom.codex_session.image_rolls` record with both image versions, and an
+/// outcome that stands across passes is one event.
+mod records {
+    use super::*;
+    use crate::observability::ops::capture::{capture, Captured};
+    use crate::telemetry::ops::MetricName;
+    use std::collections::BTreeMap;
+
+    type Labels = BTreeMap<String, String>;
+
+    fn records_of(captured: &Captured) -> Vec<Labels> {
+        captured
+            .metrics
+            .iter()
+            .filter(|point| point.name == MetricName::CodexSessionImageRolls)
+            .map(|point| point.labels.clone())
+            .collect()
+    }
+
+    fn one(captured: &Captured) -> Labels {
+        let records = records_of(captured);
+        assert_eq!(records.len(), 1, "{records:?}");
+        records.into_iter().next().unwrap()
+    }
+
+    fn seeded() -> (Env, SessionLifecycle<Fake>, ReconcileState) {
+        let env = setup(&["alice"], &["alice"]);
+        let lifecycle = SessionLifecycle::new(env.workspace.path(), Fake::default(), None);
+        seed(&lifecycle, Some("0.19.1151"), Some("0.19.624"));
+        (env, lifecycle, ReconcileState::default())
+    }
+
+    #[test]
+    #[serial]
+    fn a_recreated_seat_is_one_rolled_record_with_both_versions() {
+        let (env, mut lifecycle, mut state) = seeded();
+        let (outcomes, captured) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 0));
+        assert!(matches!(outcomes[..], [Outcome::SkewRecreated { .. }]));
+        let record = one(&captured);
+        assert_eq!(record["account"], "alice");
+        assert_eq!(record["container"], container_name("alice"));
+        assert_eq!(record["outcome"], "rolled");
+        assert_eq!(record["reason"], "daemon_skew");
+        assert_eq!(record["version"], "pinned", "the image the seat ran");
+        assert_eq!(record["expected"], "0.19.1151", "pinned to the host version");
+        // A host-mounted seat has no private volume: unknown, never present.
+        assert_eq!(record["volume"], "unknown");
+        for check in ["profile", "credential"] {
+            assert!(
+                ["present", "absent", "unknown"].contains(&record[check].as_str()),
+                "{check}={}",
+                record[check]
+            );
+        }
+        // The passes after it add nothing.
+        let (_, again) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 60));
+        assert!(records_of(&again).is_empty(), "{:?}", again.metrics);
+    }
+
+    #[test]
+    #[serial]
+    fn a_standing_busy_deferral_is_one_record_until_the_seat_is_rolled() {
+        let (env, mut lifecycle, mut state) = seeded();
+        let container = container_name("alice");
+        lifecycle
+            .runner()
+            .busy
+            .lock()
+            .unwrap()
+            .insert(container.clone(), true);
+        let (outcomes, first) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 0));
+        assert!(matches!(outcomes[..], [Outcome::SkewDeferred { .. }]));
+        let record = one(&first);
+        assert_eq!(record["outcome"], "deferred");
+        assert_eq!(record["reason"], "busy");
+        assert_eq!(record["version"], "pinned");
+        assert_eq!(record["expected"], "0.19.1151");
+        let (_, second) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 60));
+        assert!(
+            records_of(&second).is_empty(),
+            "the same deferral on the next pass is not a new event: {:?}",
+            second.metrics
+        );
+        lifecycle
+            .runner()
+            .busy
+            .lock()
+            .unwrap()
+            .insert(container, false);
+        let (_, rolled) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 120));
+        let record = one(&rolled);
+        assert_eq!(record["outcome"], "rolled");
+        assert_eq!(record["reason"], "daemon_skew");
+    }
+
+    #[test]
+    #[serial]
+    fn a_failed_pull_and_a_failed_recreate_are_each_one_record() {
+        let (env, mut lifecycle, mut state) = seeded();
+        *lifecycle.runner().fail_pull.lock().unwrap() = true;
+        let (_, first) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 0));
+        let record = one(&first);
+        assert_eq!(record["outcome"], "deferred");
+        assert_eq!(record["reason"], "image_unavailable");
+        assert_eq!(record["version"], "pinned");
+        assert_eq!(record["expected"], "0.19.1151");
+        // The backoff's later pulls of the same pair (passes 2 and 5, #13493)
+        // repeat nothing.
+        let (_, later) = capture(|| {
+            for pass_no in 1..=9u64 {
+                skew_pass(&mut lifecycle, &env, &mut state, pass_no * 60);
+            }
+        });
+        assert!(records_of(&later).is_empty(), "{:?}", later.metrics);
+        assert_eq!(lifecycle.runner().count("ensure_image"), 3, "two retried pulls");
+
+        // The pinned image comes (the pull due at pass 10), the seat is torn
+        // down, and its recreate fails: nothing restores it, which the record
+        // says.
+        *lifecycle.runner().fail_pull.lock().unwrap() = false;
+        *lifecycle.runner().fail_create.lock().unwrap() = true;
+        let (outcomes, failed) = capture(|| skew_pass(&mut lifecycle, &env, &mut state, 10 * 60));
+        assert!(matches!(outcomes[..], [Outcome::Failed { .. }]), "{outcomes:?}");
+        let record = one(&failed);
+        assert_eq!(record["outcome"], "failed");
+        assert_eq!(record["reason"], "recreate_failed");
+        assert_eq!(record["version"], "pinned");
+        assert_eq!(record["expected"], "0.19.1151");
+    }
+
+    #[test]
+    #[serial]
+    fn an_override_seat_is_recorded_kept_once_per_version_pair() {
+        let (env, mut lifecycle, mut state) = seeded();
+        lifecycle
+            .runner()
+            .containers
+            .lock()
+            .unwrap()
+            .get_mut(&container_name("alice"))
+            .unwrap()
+            .image = Some("ghcr.io/example/session-mine@sha256:aa55".into());
+        let config = SessionImageConfig {
+            image: Some("ghcr.io/example/session-mine@sha256:aa55".into()),
+            extra_mounts: Vec::new(),
+            object_mirrors: false,
+        };
+        let (_, first) =
+            capture(|| skew_pass_with_config(&mut lifecycle, &env, &mut state, 0, &config));
+        let record = one(&first);
+        assert_eq!(record["outcome"], "kept");
+        assert_eq!(record["reason"], "override_image");
+        // The digest, not a repository: the image the seat is kept on.
+        assert_eq!(record["version"], "sha256:aa55");
+        assert_eq!(record["expected"], "sha256:aa55");
+        let (_, again) =
+            capture(|| skew_pass_with_config(&mut lifecycle, &env, &mut state, 60, &config));
+        assert!(records_of(&again).is_empty(), "{:?}", again.metrics);
+    }
+}

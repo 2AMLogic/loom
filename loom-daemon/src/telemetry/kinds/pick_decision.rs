@@ -653,9 +653,13 @@ pub struct PickDecisionRecord {
     /// [`crate::observability::ops::dispatch::tick_result`] classified from
     /// the tick's own report (`dispatched`, `halted_<cause>`, `halted`,
     /// `saturation_held`, `error`, `build_backoff_held`, `no_eligible_work`,
-    /// `capacity_full`, `all_skipped`). Repeats on every chunk. Absent on
-    /// role ticks and on older daemons' records: absence means unavailable,
-    /// never idle or ready. Additive beside the legacy `outcome`.
+    /// `rate_limit_held`, `write_held`, `capacity_full`, `spawn_wait`,
+    /// `draw_stopped`, `all_skipped`). A tick the rate-limit breaker skipped
+    /// whole (#12083) carries `rate_limit_held` on an empty record; since
+    /// #17721 a tick whose spawns the breaker stopped mid-tick carries it
+    /// too. Repeats on every chunk. Absent on role ticks and on older
+    /// daemons' records: absence means unavailable, never idle or ready.
+    /// Additive beside the legacy `outcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_result: Option<String>,
     /// The closed-vocabulary class of a failed role tick (#16179): exactly

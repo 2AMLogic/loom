@@ -23,6 +23,7 @@ mod host_health;
 mod host_resource;
 mod host_status;
 mod issue_estimate;
+mod main_ci_watch;
 mod merge_authorization;
 mod merge_lane_wait;
 mod merge_queue_event;
@@ -711,6 +712,7 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::ChampionRun(_)
         | TelemetryRecord::MergeQueueObserved(_)
         | TelemetryRecord::MergeQueueRegime(_)
+        | TelemetryRecord::MainCiWatch(_)
         | TelemetryRecord::DaemonExit(_)
         | TelemetryRecord::RunStateRequest(_)
         | TelemetryRecord::ScopeMemory(_)
@@ -738,6 +740,7 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| champion_run::log_parts(r))
                 .or_else(|| merge_queue_observed::log_parts(r))
                 .or_else(|| merge_queue_regime::log_parts(r))
+                .or_else(|| main_ci_watch::log_parts(r))
                 .or_else(|| step_stderr::log_parts(r))?;
             time_unix_nano = parts.source_at;
             observed_time_unix_nano = parts.observed_at;

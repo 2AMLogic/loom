@@ -255,9 +255,10 @@ pub(crate) fn check(
         // The static runtime can be an unlisted Claude with no token pool.
         // #16802: a pinned walk never launches on the static runtime, so its
         // gate does not stand in for Codex's own refusal.
-        let broker_refused = resolution.skipped.iter().any(|skip| {
+        let placement_refused = resolution.skipped.iter().any(|skip| {
             matches!(&skip.reason, crate::runtime_preference::resolve::SkipReason::NotAdmitted { detail, .. }
-                if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE))
+                if detail.contains(crate::forge_merge_queue::status_route::HOST_BROKER_CONTAINMENT_NOTE)
+                    || detail.contains(crate::main_ci_watch::placement::HOST_CHECKOUT_CONTAINMENT_NOTE))
         });
         // #16601: a pinned relaunch, like a pinned escalation, never launches
         // on the static runtime.
@@ -265,7 +266,7 @@ pub(crate) fn check(
             relaunch,
             Some(crate::step_dispatch::rate_limit_retry::RelaunchPlan::Pinned { .. })
         );
-        if !broker_refused
+        if !placement_refused
             && escalation.is_none()
             && !relaunch_pinned
             && exclude_runtimes.is_empty()

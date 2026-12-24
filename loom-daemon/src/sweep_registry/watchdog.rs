@@ -1875,19 +1875,19 @@ impl SweepRegistry {
     /// frozen `sweep.issue.{N}.crashed` topic. Returns the number of sweeps
     /// restarted this tick.
     ///
-    /// # Open-linked-PR handoff (Issue #7649)
+    /// # An open linked PR is left to the step engine (#11911)
     ///
     /// A cancelled sweep that already produced a PR is not fresh Issue work,
     /// so its Issue-keyed recovery re-dispatch correctly hits the #4123
-    /// open-PR guard ([`OpenPrDispatchError`]). Rather than let that refusal
-    /// consume the bounded retry and strand the PR (the kicad-tools
-    /// #5366/#5371 incident this issue documents), the recovery converts to
-    /// the established `SweepKind::PrSet` Mode C surface (#5342/#6593) for
-    /// the exact PR the guard confirmed — Judge/Doctor -> Merge processing
-    /// picks it up with no Curator/Builder re-run and no worktree touch. The
-    /// conversion only fires on a downcast-matched, VERIFIED
-    /// `OpenPrDispatchError` (never a string-matched guess), so an
-    /// ambiguous/failed probe or any other refusal reason is unaffected.
+    /// open-PR guard ([`OpenPrDispatchError`]). The refusal is final here:
+    /// the watchdog logs it and dispatches nothing. The PR is an item the work
+    /// finder draws on its own, as the Judge, Doctor or Champion step its
+    /// labels call for (#11909), so it is not stranded.
+    ///
+    /// Until #11911 this refusal converted the recovery into a daemon-spawned
+    /// `/loom:sweep --prs <pr>` (`SweepKind::PrSet`, #7649), from before PRs
+    /// were drawn as steps. That conversion is retired: the daemon starts no
+    /// PR-set sweep of its own.
     ///
     /// [`sweep_made_progress`]: SweepRegistry::sweep_made_progress
     pub fn review_stall_watchdog_once(&mut self, timeout: Duration) -> usize {
@@ -2026,99 +2026,54 @@ impl SweepRegistry {
                             );
                         }
                         Err(e) => {
-                            // Issue #7649: the #4123 open-PR guard (dispatch.rs
+                            // #11911: the #4123 open-PR guard (dispatch.rs
                             // step 2.6) correctly refuses this Issue-keyed
                             // re-dispatch when issue #{issue} still has a
-                            // CONFIRMED open linked PR — that PR is this very
-                            // sweep's own already-built output (the review
-                            // phase that stalled was reviewing/repairing it),
-                            // not fresh Issue work. Before this fix the retry
-                            // was simply consumed here and the PR was
-                            // stranded (the kicad-tools #5366/#5371 incident
-                            // this issue documents). Route it to the
-                            // established Mode C surface instead —
-                            // `SweepKind::PrSet` (#5342), exactly the
-                            // alternative `OpenPrDispatchError`'s own
-                            // `Display` names (#6593) — so Judge/Doctor ->
-                            // Merge picks the PR up directly: no
-                            // Curator/Builder re-run, no worktree touch, and
-                            // the normal PR claim-lock dedup + capacity
-                            // admission + operator/review-hold handling that
-                            // every other PrSet dispatch already gets.
+                            // CONFIRMED open linked PR: that PR is this very
+                            // sweep's own already-built output, not fresh
+                            // Issue work. Nothing more is dispatched. The work
+                            // finder draws the PR as the Judge, Doctor or
+                            // Champion step its labels call for (#11909), so
+                            // the refusal strands nothing, and `cancel()`
+                            // above kept the issue's claim label because its
+                            // PR is open (#11852). The retired #7649
+                            // conversion spawned a `/loom:sweep --prs` here.
                             //
-                            // Only a VERIFIED `OpenPrDispatchError` (produced
-                            // solely from a confirmed `OpenPrProbe::Open`,
-                            // never from an ambiguous/failed probe — see
-                            // dispatch.rs step 2.6's fail-open comment)
-                            // triggers this conversion; a downcast match
-                            // rather than string-parsing keeps that
-                            // guarantee intact. Every other refusal (park
+                            // A downcast, not a string match: only a VERIFIED
+                            // `OpenPrDispatchError` is reported as "left to
+                            // the step engine". Every other refusal (park
                             // label, backoff, workspace-commands, a spawn
-                            // failure, …) falls through to the original
-                            // error log, unchanged.
+                            // failure, …) keeps the original error log.
                             if let Some(open_pr) = e.downcast_ref::<OpenPrDispatchError>() {
                                 let pr = open_pr.pr;
-                                log::warn!(
-                                    "review-stall-watchdog: issue #{issue}'s Issue-keyed \
-                                     recovery re-dispatch was refused because it already has a \
-                                     confirmed open linked PR #{pr} — converting the recovery \
-                                     to kind=PrSet([{pr}]) (Mode C, #5342/#6593) so the already- \
-                                     built PR reaches Judge/Doctor -> Merge instead of being \
-                                     stranded (#7649)."
-                                );
-                                match self.dispatch_from(
-                                    &SweepKind::PrSet(vec![pr]),
-                                    // Deliberately NOT the captured Issue-kind
-                                    // `idempotency_key`: `PrSet` is a distinct
-                                    // idempotency/claim domain (per-PR locks,
-                                    // not the per-issue claim lock), so reusing
-                                    // the Issue key here would dedup against
-                                    // the wrong namespace.
-                                    None,
-                                    model.as_deref(),
-                                    effort.as_deref(),
-                                    // `depends_on` (stacked-PR chaining) is
-                                    // Issue-only and silently ignored by PrSet
-                                    // dispatch regardless; pass None for
-                                    // clarity at the call site.
-                                    None,
-                                    DispatchOrigin::Watchdog,
-                                ) {
-                                    Ok(outcome) => {
-                                        restarts += 1;
-                                        log::warn!(
-                                            "review-stall-watchdog: recovered issue #{issue}'s \
-                                             stalled review onto PR #{pr} as {} (pid {}) via a \
-                                             PrSet conversion (#7649).",
-                                            outcome.sweep_id,
-                                            outcome.pid
-                                        );
-                                    }
-                                    Err(pr_err) => {
-                                        // Expected, not a bug: the PR is
-                                        // already claimed by a live peer PR
-                                        // sweep (per-PR lock collision), or a
-                                        // capacity/park/runtime-admission
-                                        // guard on the PrSet path refused —
-                                        // either way this is a deliberate
-                                        // skip, not a lost recovery: the
-                                        // issue's claim was already restored
-                                        // by `cancel()` above, and the #4123
-                                        // guard keeps refusing ordinary
-                                        // Issue-keyed re-dispatch of it for as
-                                        // long as PR #{pr} stays open, so the
-                                        // periodic Judge/Champion roles (or
-                                        // whichever sweep already owns the PR
-                                        // lock) remain the PR's path forward.
-                                        log::error!(
-                                            "review-stall-watchdog: PR-set recovery dispatch for \
-                                             issue #{issue}'s open PR #{pr} failed: {pr_err} \
-                                             (issue left recoverable — its claim was already \
-                                             restored; a live peer PR sweep or a hold on the PR \
-                                             may already own it)."
-                                        );
-                                    }
+                                if !self.step_consumer {
+                                    // No step loop on this host (work finder
+                                    // off): nothing will draw the PR, and the
+                                    // issue keeps `loom:building`. The attended
+                                    // caller's `/loom:sweep` returned at
+                                    // dispatch, so the recovery goes on the
+                                    // issue's frozen blocker topic as well as
+                                    // the log.
+                                    let reason = review_stall_no_consumer_recovery(issue, pr);
+                                    log::error!("review-stall-watchdog: {reason}");
+                                    self.emit_event(Event::SweepBlocker {
+                                        issue,
+                                        reason,
+                                        // The daemon adds no label: the issue
+                                        // keeps `loom:building` (#11852).
+                                        label_added: String::new(),
+                                        repo: None, // stamped by emit_event (#3929)
+                                    });
+                                    continue;
                                 }
+                                log::warn!(
+                                    "review-stall-watchdog: issue #{issue}'s recovery \
+                                     re-dispatch was refused because it already has a confirmed \
+                                     open linked PR #{pr}. Not re-dispatching: the work finder \
+                                     draws PR #{pr} as a Judge, Doctor or Champion step from its \
+                                     labels (#11909), and the daemon no longer starts a PR-set \
+                                     sweep for it (#11911)."
+                                );
                             } else {
                                 log::error!(
                                     "review-stall-watchdog: re-dispatch of issue #{issue} after a \
@@ -2220,6 +2175,19 @@ impl SweepRegistry {
         }
         reaped
     }
+}
+
+/// The operator recovery for a review-stalled sweep whose issue has a
+/// confirmed open PR on a host with no work-finder step loop (#11911): no
+/// step will draw the PR, so a person has to.
+fn review_stall_no_consumer_recovery(issue: u32, pr: u32) -> String {
+    format!(
+        "issue #{issue}'s stalled sweep was cancelled and its open PR #{pr} was not \
+         re-dispatched, but the work finder is disabled on this host, so no Judge, Doctor or \
+         Champion step will pick PR #{pr} up and issue #{issue} stays `loom:building`. \
+         Recover by running `/loom:judge {pr}` (or `/loom:doctor {pr}` if it has changes \
+         requested) attended, or enable the work finder (`LOOM_WORK_FINDER=1`)."
+    )
 }
 
 #[cfg(test)]

@@ -296,10 +296,30 @@ pub struct NotifyCleared {
     pub closed: i64,
     #[serde(default)]
     pub unblocked: bool,
+    /// Older brokers confirm only `unblocked`, without a destination or delta.
+    #[serde(default)]
+    pub unpark: Option<NotifyUnpark>,
     #[serde(default)]
     pub comment: Option<CommentRef>,
     #[serde(default)]
     pub replayed: bool,
+}
+
+/// The broker's confirmed destination and changes for this unpark.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct NotifyUnpark {
+    pub destination: UnparkDestination,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// The stage an unpark leaves on the dependent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum UnparkDestination {
+    #[serde(rename = "loom:triage")]
+    Triage,
+    #[serde(rename = "loom:curated")]
+    Curated,
 }
 
 /// The one marker comment the op guarantees (existing or freshly posted).
@@ -392,14 +412,20 @@ impl<T: Transport> Broker<T> {
     }
 
     /// Notify one dependent of one just-closed blocker: the broker verifies
-    /// the trigger and the citation, performs the eligible issue's
-    /// `loom:blocked` -> `loom:curated` transition first, and posts the one
-    /// marker comment deduplicated by loom's own
+    /// the trigger and the citation, performs the eligible issue's unpark
+    /// first, and posts the one marker comment deduplicated by loom's own
     /// `<!-- loom:blocker-cleared:#N -->` marker — so a comment posted
     /// locally and one posted here suppress each other.
     ///
+    /// The request is unchanged by #17441 and names no destination: the
+    /// broker reads the dependent's own labels and routes the unpark by the
+    /// local route's rule — `loom:blocked` goes, and exactly one stage label
+    /// remains. `loom:triage` stays (a `loom:curated` beside it is removed),
+    /// so a park that preceded a finished curation pass returns to Curator;
+    /// with no `loom:triage`, `loom:curated` is restored.
+    ///
     /// # Errors
-    /// See [`BrokerError`]; nothing was written on any error path.
+    /// See [`BrokerError`]; an unreadable response may follow a write.
     pub fn notify_cleared_blocker(
         &self,
         repo: &str,
@@ -408,7 +434,14 @@ impl<T: Transport> Broker<T> {
     ) -> Result<NotifyCleared, BrokerError> {
         let (request, _replay_key) = notify_request(repo, number, closed);
         self.call("notify_cleared_blocker", &request).and_then(|v| {
-            serde_json::from_value(v).map_err(|e| BrokerError::Unreadable(e.to_string()))
+            let outcome: NotifyCleared =
+                serde_json::from_value(v).map_err(|e| BrokerError::Unreadable(e.to_string()))?;
+            if (outcome.number, outcome.closed) != (number, closed) {
+                return Err(BrokerError::Unreadable(
+                    "notification outcome does not match the dependent and blocker".to_owned(),
+                ));
+            }
+            Ok(outcome)
         })
     }
 
@@ -520,7 +553,9 @@ pub fn curation_request(repo: &str, number: u32, points: u32) -> (Value, String)
 
 /// The `notify_cleared_blocker` request and its stable idempotency key: one
 /// key per (dependent, closed) pair, so a retried notification replays
-/// instead of double-posting.
+/// instead of double-posting. The scoped operation's shape (#14465); the
+/// unpark's destination is not part of it, because the broker derives that
+/// from the dependent's own labels (#17441).
 #[must_use]
 pub fn notify_request(repo: &str, number: i64, closed: i64) -> (Value, String) {
     let repo = repo.to_ascii_lowercase();

@@ -19,6 +19,35 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #17743**: feat(prompt-profile): default to auto for role launches with a minimal contract (#17713)
+- **Issue #17713** (closed): Decide whether promptProfile "auto" becomes the default for new installs
+- **PR #17741**: fix(notify): verify a split tracker's children before calling it finished
+- **Issue #17729** (closed): notify-cleared-blockers: a split child reopening just before the release drops the parent's loom:issue
+- **PR #17738**: fix: retire a pending unpark notice once the issue moves past its stage (#17728)
+- **PR #17734**: feat(telemetry): split the capacity dispatch reason into its waits and export eligible and held gauges
+- **Issue #17728** (closed): notify-cleared-blockers: retire a pending unpark notice when the issue's stage has moved on
+- **Issue #17721** (closed): Telemetry gap: the capacity dispatch reason mixes full slots, rate limit and pool, and no eligible count is exported
+- **PR #17736**: feat(observability): record each seat's session image and every image-roll outcome
+- **PR #17735**: fix(doctor): judge resync drift only on the PR's own paths, and pin the release from the title when no manifest
+- **Issue #17720** (closed): Telemetry gap: a seat's session image version and image-roll outcome are not recorded
+- **Issue #17732** (closed): Doctor resync drift gate blocks consumer resync PRs with no tracked install manifest or with excluded generator output
+- **PR #17731**: fix(replay): read namespace ids from the procfs link text
+- **PR #17726**: perf(seat-reclaim): give the routine seat walk a 6 h cadence
+- **Issue #17724** (closed): Replay launch is always refused under AppArmor: namespace ids are read through a disconnected path
+- **PR #17491**: fix: return a pre-curation Curator park to triage on unpark (#17441)
+- **PR #17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
+- **Issue #17497** (closed): Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated
+- **Issue #17441** (closed): notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
+- **Issue #11911** (closed): Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
+- **Issue #16989** (closed): guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
+- **PR #17722**: test(guard): pin a tracked pushd/popd behind a prefix word
+- **Issue #17058** (closed): guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement)
+- **PR #17075**: fix(guard): judge each mv source as a write target in confinement
+- **PR #17723**: feat(benchmarks): make the role-prompt ablation repeatable
+- **PR #17676**: fix(guard): never leave a repository silently without a generic guard
+- **PR #17716**: test(guard): keep the examples from PRs closed under the Rust guard epic
+- **Issue #17668** (closed): guard dispatcher: a linked Repo Skills guard can leave a repository with no generic guard, silently allowing everything
+- **Issue #15486** (closed): Live-verify the private seat image roll on a fleet host (#14112)
 - **PR #17712**: fix(merge-queue): do not route a stale removal over a newer approval
 - **PR #17711**: fix(step-dispatch): tell two hold releases at the same head apart
 - **PR #17710**: fix(champion): use the dispatching host's standing authorizations in Codex seats

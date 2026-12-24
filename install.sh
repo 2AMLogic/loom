@@ -2204,8 +2204,8 @@ elif [[ -d "$TARGET_PATH/.loom" ]]; then
     # shellcheck disable=SC2043  # deliberate list-of-one: an extension point
     # for the next generated-but-tracked path (see the comment above).
     for _generated_tracked in ".loom/install-metadata.json"; do
-      if git -C "$TARGET_PATH" diff --staged --name-only -- "$_generated_tracked" 2>/dev/null \
-           | grep -qxF "$_generated_tracked"; then
+      if _staged_names="$(git -C "$TARGET_PATH" diff --staged --name-only -- "$_generated_tracked" 2>/dev/null)" \
+           && grep -qxF "$_generated_tracked" <<< "$_staged_names"; then
         git -C "$TARGET_PATH" restore --staged -- "$_generated_tracked" 2>/dev/null || \
           git -C "$TARGET_PATH" reset -q HEAD -- "$_generated_tracked" 2>/dev/null || true
       fi
