@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17761**: feat(lease): port sweep-lease-publish.sh publish behind a thin exec stub (#17628)
+- **Issue #17628** (closed): Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub
 - **PR #17755**: fix(daemon): raise REQUIRES_DAEMON to 0.20.176 for main-ci-watch register (#17754)
 - **PR #17756**: fix(benchmarks): launch step_outcome Claude trials again; record the small-set rerun
 - **PR #17759**: refactor(work_finder): remove the dead loom:issue finder tick
