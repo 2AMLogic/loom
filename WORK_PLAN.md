@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T06:31:18Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T07:54:22Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -16,7 +16,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
-- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant *(held: champion merge-risk hold)*
 - **#17658**: fix: keep merged seat worktrees that hold a nested Git repository *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ *(held: champion merge-risk hold)*
@@ -115,13 +114,13 @@ Issues currently being built (`loom:building`).
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark
 - **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
-- **#17764**: test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4)
+- **#17772**: api-keys-pool: a migrated backoff streak forgets its bound on a backdated admission
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
+- **#17773**: lease fence: native pre-push fence behind sweep-lease-fence.sh (#17630)
 
 ## Approved (Awaiting Merge)
 
@@ -131,7 +130,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
-- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant — closes #17616 *(held: champion merge-risk hold)*
 - **#17658**: fix: keep merged seat worktrees that hold a nested Git repository — closes #17651 *(held: champion merge-risk hold)*
 - **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts — closes #17667 *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ — closes #17678 *(held: champion merge-risk hold)*
@@ -279,7 +277,7 @@ Issues carrying `loom:curated`.
 - **#17750**: Step tick does not run behaviors the retired loom:issue tick owned (intake reconcile, recheck interval, tracking parents, overlap gate, landed-cooldown lift) *(curated)*
 - **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout *(curated)* *(held)*
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0 *(curated)*
-- **#17764**: test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4) *(curated)*
+- **#17772**: api-keys-pool: a migrated backoff streak forgets its bound on a backdated admission *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -299,14 +297,14 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 19 |
+| Operator merge-risk holds | 18 |
 | Very important | 3 |
 | Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
 | In Progress (`loom:building`) | 24 |
 | Held, no other bucket | 27 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 19 |
+| Approved PRs awaiting merge | 18 |
 | Curated | 129 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |

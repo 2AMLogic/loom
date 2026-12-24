@@ -19,6 +19,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #17771**: fix(api-keys-pool): a Z.ai backoff admission releases only its own class's hold
+- **PR #17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
+- **PR #17766**: refactor(role_runner): remove demandWidth and per-repo lanes; re-source the build back-off and merge limit
+- **Issue #17764** (closed): test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4)
+- **Issue #17748** (closed): Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
 - **PR #17761**: feat(lease): port sweep-lease-publish.sh publish behind a thin exec stub (#17628)
 - **Issue #17628** (closed): Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub
 - **PR #17755**: fix(daemon): raise REQUIRES_DAEMON to 0.20.176 for main-ci-watch register (#17754)
