@@ -58,7 +58,7 @@ before() {
     local a b; a="$(line_of "$1")"; b="$(line_of "$2")"
     if [[ -n "$a" && -n "$b" && "$a" -lt "$b" ]]; then ok "$3"; else fail "$3" "'$1' at ${a:-none}, '$2' at ${b:-none}"; fi
 }
-before "_admit_kept_set_hold" "_check_verdict_label_contradiction" "the gate's own hold is recognised before the contradiction guard"
+before "_admit_kept_set_hold" '_run_review_signal_guards || _REVIEW_SIGNAL_GUARDS_RC=$?' "the gate's own hold is recognised before the contradiction guard"
 before "_apply_champion_hold_release" "_check_kept_set" "an operator release is posted before the gate reads it"
 before "_check_kept_set" "_record_merge_decision || true" "the decision is recorded after the gate"
 gate="$(line_of "_check_kept_set")"
