@@ -401,11 +401,11 @@ fn resync_script() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Run the real, extracted `is_ignored()` against `ignore_file` for `rel`.
+/// Run the real, extracted `is_ignored()` (and its `_resync_pin_line()`) against `ignore_file` for `rel`.
 fn shell_is_ignored(script: &Path, ignore_file: &Path, rel: &str) -> bool {
     let driver = r#"
         set -euo pipefail
-        FN="$(sed -n '/^is_ignored() {/,/^}/p' "$1")"
+        FN="$(sed -n -e '/^_resync_pin_line() {/,/^}/p' -e '/^is_ignored() {/,/^}/p' "$1")"
         [[ -n "$FN" ]] || exit 2
         eval "$FN"; IGNORE_FILE="$2"; is_ignored "$3"
     "#;
