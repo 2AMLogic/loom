@@ -115,6 +115,17 @@
 //!   trusted comment, never by Champion's own acknowledgement of the
 //!   release, and a thread one side did not read differs in nothing.
 //!
+//! Which inputs count is the kind's own ([`InputFingerprint::compare`]).
+//! The base SHA counts for the ordinary merge and the Doctor and not for a
+//! hold re-evaluation (#17692, [`input_fingerprint::BASE_KINDS`]): a merge
+//! to the base branch is not a release of a Champion hold, so it neither
+//! compares as changed nor reads as new release evidence (that evidence
+//! carries a hash of the same inputs), and a held PR's hold and streak stand
+//! whichever base tip each host names. A worker from before that change
+//! names a base and sends its hash under another name; both are ignored
+//! here. A captain from before it reads a claim that names no base as
+//! incomplete and decides it by time.
+//!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
 //! the worker's own claim of it shows nothing changed. A release with no
