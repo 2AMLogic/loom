@@ -128,13 +128,17 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// (#17505). Daemon 0.20.151 lacks the conditional splice, so the
 /// provisional floor is 0.20.152 (`VERSION` + 1, #14985).
 /// The Champion prompt (`champion-protected-merge.md`) calls
-/// `main-ci-watch register` (#16710). Daemon 0.20.173 lacks the verb, so the
-/// provisional floor is 0.20.174 (`VERSION` + 1, #14985).
+/// `main-ci-watch register` (#16710). Its floor is 0.20.176: it was set
+/// provisionally to 0.20.174 (`VERSION` + 1, #14985), but the prompt reached
+/// `main` before its verb (#16776), and v0.20.174 and v0.20.175 were both cut
+/// in between. Neither release carries the verb, so direction B failed against
+/// the published v0.20.174 (#17754). The verb is on `main` under `VERSION`
+/// 0.20.175, so every release from 0.20.176 on carries it.
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.174";
+pub const REQUIRES_DAEMON: &str = "0.20.176";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
