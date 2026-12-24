@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T23:21:12Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T00:39:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -29,6 +29,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once *(held: champion merge-risk hold)*
 - **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 *(held: champion merge-risk hold)*
 - **#17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold *(held: champion merge-risk hold)*
+- **#17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746) *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -75,6 +76,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#17692**: A merge to the base branch restarts Champion on held PRs whose hold does not depend on it
+- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -109,7 +111,6 @@ Issues currently being built (`loom:building`).
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
 - **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release
 - **#17747**: Remove the dead loom:issue finder tick
-- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
 
 ## PRs Awaiting Review
 
@@ -138,6 +139,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once — closes #17691 *(held: champion merge-risk hold)*
 - **#17727**: recover: report a broken worktree entry instead of aborting with exit 128 — closes #17224 *(held: champion merge-risk hold)*
 - **#17740**: feat(fleet-dispatch): dispatch merges, reviews and fixes during a content-creation hold — closes #17576 *(held: champion merge-risk hold)*
+- **#17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746) — closes #17746 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -268,6 +270,7 @@ Issues carrying `loom:curated`.
 - **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release *(curated)*
 - **#17747**: Remove the dead loom:issue finder tick *(curated)*
 - **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit *(curated)*
+- **#17750**: Step tick does not run behaviors the retired loom:issue tick owned (intake reconcile, recheck interval, tracking parents, overlap gate, landed-cooldown lift) *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -287,15 +290,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 17 |
+| Operator merge-risk holds | 18 |
 | Very important | 3 |
 | Important | 27 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 19 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 18 |
 | Held, no other bucket | 32 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 17 |
-| Curated | 125 |
+| Approved PRs awaiting merge | 18 |
+| Curated | 126 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
