@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T05:06:39Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T06:31:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -30,6 +30,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746) *(held: champion merge-risk hold)*
 - **#17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain *(held: champion merge-risk hold)*
 - **#17758**: feat(session): private seats follow the configured image pin once marked (#17632) *(held: champion merge-risk hold)*
+- **#17767**: build-tree: accept what the pinned cargo writes into a target root (#17655) *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -99,7 +100,8 @@ Issues currently being built (`loom:building`).
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract)
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
-- **#17628**: Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub
+- **#17629**: Port sweep-lease-renew.sh (start, renew-once, stop) to loom-daemon lease verbs behind a thin exec stub
+- **#17630**: Port sweep-lease-fence.sh check to a loom-daemon lease verb behind a thin exec stub
 - **#17632**: Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
 - **#17655**: prove_build_tree rejects trees from current cargo because of .cargo-build-lock
@@ -112,14 +114,14 @@ Issues currently being built (`loom:building`).
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark
 - **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release
-- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
+- **#17764**: test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#17761**: feat(lease): port sweep-lease-publish.sh publish behind a thin exec stub (#17628)
+- **#17769**: fix(benchmarks): mock the Curator pool gate, make bench.py runs resumable, start the full set
 
 ## Approved (Awaiting Merge)
 
@@ -143,6 +145,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17751**: Requeue legacy issue sweeps from pre-change pause manifests for one release (#17746) — closes #17746 *(held: champion merge-risk hold)*
 - **#17757**: chore(labels): retire loom:blocked-unnamed and its Curator drain — closes #12094 *(held: champion merge-risk hold)*
 - **#17758**: feat(session): private seats follow the configured image pin once marked (#17632) — closes #17632 *(held: champion merge-risk hold)*
+- **#17767**: build-tree: accept what the pinned cargo writes into a target root (#17655) — closes #17655 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -256,7 +259,8 @@ Issues carrying `loom:curated`.
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
-- **#17628**: Port sweep-lease-publish.sh to a loom-daemon lease verb behind a thin exec stub *(curated)*
+- **#17629**: Port sweep-lease-renew.sh (start, renew-once, stop) to loom-daemon lease verbs behind a thin exec stub *(curated)*
+- **#17630**: Port sweep-lease-fence.sh check to a loom-daemon lease verb behind a thin exec stub *(curated)*
 - **#17632**: Private seats never follow a changed accounts.session.image pin: roll idle seats to the configured image *(curated)*
 - **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders *(curated)*
 - **#17655**: prove_build_tree rejects trees from current cargo because of .cargo-build-lock *(curated)*
@@ -272,10 +276,10 @@ Issues carrying `loom:curated`.
 - **#17694**: Seat Git calls inherit GIT_* settings that can point them at another repository *(curated)*
 - **#17719**: Turn the role-prompt ablation into a repeatable benchmark *(curated)*
 - **#17746**: Requeue legacy issue sweeps from pre-change pause manifests for one release *(curated)*
-- **#17748**: Remove demandWidth and per-repo lanes; re-source build back-off and merge limit *(curated)*
 - **#17750**: Step tick does not run behaviors the retired loom:issue tick owned (intake reconcile, recheck interval, tracking parents, overlap gate, landed-cooldown lift) *(curated)*
 - **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout *(curated)* *(held)*
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0 *(curated)*
+- **#17764**: test flake: a_generation_response_only_marks_or_releases_its_own_model fails on Rust Unit Tests (2/4) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -295,15 +299,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 18 |
+| Operator merge-risk holds | 19 |
 | Very important | 3 |
 | Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 23 |
-| Held, no other bucket | 29 |
+| In Progress (`loom:building`) | 24 |
+| Held, no other bucket | 27 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 18 |
-| Curated | 128 |
+| Approved PRs awaiting merge | 19 |
+| Curated | 129 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
