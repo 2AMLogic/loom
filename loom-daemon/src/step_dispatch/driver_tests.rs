@@ -1351,6 +1351,12 @@ fn a_role_admitted_after_the_tick_counted_holds_every_spawn() {
 /// The captain's offer holds a slot like a draw (#12817) and meets the same
 /// budget: with the role taking the slot after the tick's count, the offer is
 /// not claimed, its row waits with the draw's, and it is given back.
+///
+/// The offered item is proved to be in the gated pool (`on_listed`), so the
+/// tick takes it for its offered spawn; that a taken offer spawns first into
+/// a free slot is `tick`'s own (#12817). This fixture's captain refuses every
+/// claim, and an offer needs none (its grant stands in), so a free slot here
+/// would launch the step for real: the full budget is the case it can show.
 #[test]
 #[serial_test::serial]
 fn an_offered_step_waits_for_the_same_budget() {
@@ -1367,7 +1373,17 @@ fn an_offered_step_waits_for_the_same_budget() {
     let late = Arc::clone(&budget);
     let run = Arc::new(std::sync::Mutex::new(None::<RoleRunGuard>));
     let kept = Arc::clone(&run);
-    let on_listed = move |_: &TickReport| {
+    let on_listed = move |report: &TickReport| {
+        assert!(
+            report.queue.iter().any(|row| {
+                row.key.workspace_idx == 0
+                    && row.key.number == 7
+                    && row.step.map(StepRole::from) == Some(StepRole::ChampionMerge)
+                    && row.disposition.is_none()
+            }),
+            "the offered merge is in the gated pool, unresolved: {:?}",
+            report.queue
+        );
         *kept.lock().unwrap() = RoleRunGuard::admit(
             Arc::clone(&late),
             PathBuf::from("/elsewhere/a-late-role-root"),
@@ -1400,38 +1416,50 @@ fn an_offered_step_waits_for_the_same_budget() {
             .any(|row| row.detail.as_deref() == Some(HOLD_HOST_BUDGET)),
         "the rows name the hold: {rows:?}"
     );
+    let offered = report
+        .queue
+        .iter()
+        .find(|row| row.key.workspace_idx == 0 && row.key.number == 7)
+        .expect("the offered merge has its row");
+    assert_eq!(
+        (offered.disposition, offered.detail.as_deref()),
+        (Some(Qd::DeferredCapacity), Some(HOLD_HOST_BUDGET)),
+        "the offered merge's own spawn was the one the budget held"
+    );
     assert_eq!(report.spawn_hold.as_deref(), Some(HOLD_HOST_BUDGET));
     assert_eq!((report.dispatched, report.errors), (0, 0));
     assert_eq!(report.occupancy, Some(1), "the role holds the slot");
 }
 
-/// The control for the test above: the same offer with a free slot is
-/// claimed for its repo, and nothing is given back.
+/// No slot is held back for roles: at a ceiling of one with no role in
+/// flight, the step tick has the whole budget, and a role is admitted again
+/// once the refused claim has left it free.
 #[test]
 #[serial_test::serial]
-fn an_offered_step_is_claimed_into_a_free_slot() {
-    use crate::fleet_dispatch::proto;
-    use crate::types::QueueDisposition as Qd;
+fn steps_may_fill_every_slot_at_a_ceiling_of_one() {
+    use crate::fleet_dispatch::{proto, worker};
+    use crate::role_runner::RoleRunGuard;
 
-    let case = FleetCapacityCase {
-        offered: true,
-        ..FleetCapacityCase::default()
-    };
-    let mut fixture = CapacityFixture::with_budget(
-        &case,
-        Arc::new(crate::host_budget::HostBudget::new(1)),
-        |_| {},
-    );
+    let case = FleetCapacityCase::default();
+    let budget = Arc::new(crate::host_budget::HostBudget::new(1));
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), |_| {});
     fixture.max_concurrent = 1;
+
     let report = fixture.tick(&case, 1, None);
-    let claims = fixture.captain.requests_to(proto::CLAIM_PATH);
-    assert_eq!(claims.len(), 1, "the offer was claimed: {claims:?}");
-    assert_eq!(claims[0]["repo"], serde_json::json!(fixture.repos[0]));
+    worker::on_reaper_tick(&fixture.roots[0], &[]);
+    let heartbeats = fixture.captain.wait_for(proto::HEARTBEAT_PATH, 1);
+    let heartbeat: HeartbeatRequest = serde_json::from_value(heartbeats[0].clone()).unwrap();
+    assert_eq!(heartbeat.free_slots, 1, "the fleet is offered the only slot");
+    assert_eq!(report.passes.as_ref().unwrap().budget, 1, "the draw got the only slot");
     assert!(
-        fixture.captain.requests_to(proto::REFUSE_PATH).is_empty(),
-        "nothing was given back"
+        !fixture.captain.requests_to(proto::CLAIM_PATH).is_empty(),
+        "a step asked for the slot; the fixture's captain holds every claim"
     );
-    assert_eq!(CapacityFixture::rows(&report, 0), [(Some(Qd::LeaseHeld), Some("captain_held"))]);
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.occupancy, Some(0), "the held claims run nothing");
+    let role =
+        RoleRunGuard::admit(Arc::clone(&budget), PathBuf::from("/elsewhere/a-role-root"), "guide");
+    assert!(role.into_guard().is_some(), "a free slot admits a role");
 }
 
 /// An admitted spawn holds its slot while its claim is pending: a role

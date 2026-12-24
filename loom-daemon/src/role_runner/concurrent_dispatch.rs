@@ -377,7 +377,8 @@ impl RootTickDecision {
 
 /// Admit `(root, role)` against the host's one budget and `role`'s budget.
 /// The tail of `decide_root_tick_detailed`, shared so tests can drive
-/// admission without the enablement/sharding prefix.
+/// admission without the enablement/sharding prefix. `_config` is the
+/// caller's resolved block, no longer consulted: the ceiling is the budget's.
 #[must_use]
 pub fn admit_root_tick(
     root: &Path,
