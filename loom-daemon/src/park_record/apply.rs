@@ -7,7 +7,7 @@
 //! *necessary*: every role still applied the label with a bare
 //! `gh issue edit N --add-label "loom:blocked"` and named the blocker in a
 //! comment. The (since removed, #11104) star-liveness pass,
-//! `check-stale-blocked` and Guide's unblock sweep all read the **body**, so those parks read as `blocked-unnamed`, were escalated to
+//! `check-stale-blocked` and Guide's unblock sweep all read the **body**, so those parks read as undocumented, were escalated to
 //! the operator, and were never released automatically (#10129, #10125, #10120,
 //! 2AMLogic/2am#2062 … on 2026-10-03/04).
 //!
@@ -168,7 +168,7 @@ pub fn precheck(req: &ApplyRequest) -> Option<String> {
         return Some(
             "no blocker named: pass --blocked-by N, or state why there is none with \
              --reason (e.g. --reason operator). A park with no named blocker reads as \
-             blocked-unnamed and is never released automatically (#10152)"
+             undocumented and is never released automatically (#10152)"
                 .to_string(),
         );
     }
