@@ -2264,6 +2264,404 @@ fn recover_lists_dirty_worktrees_with_counts_when_nothing_is_unpublished() {
     assert!(listed(&f.root.join("repo")).is_none());
 }
 
+/// A registered linked worktree whose checkout can no longer be read
+/// (#17224): `gone` removes its directory, otherwise only the `.git` link
+/// that makes it this clone's worktree. Git keeps listing the registration,
+/// so the branch it records stays held.
+fn broken_worktree(path: &Path, gone: bool) -> PathBuf {
+    if gone {
+        std::fs::remove_dir_all(path).unwrap();
+    } else {
+        std::fs::remove_file(path.join(".git")).unwrap();
+    }
+    path.to_path_buf()
+}
+
+fn still_registered(repo: &Path, worktree: &Path) -> bool {
+    git(repo, &["worktree", "list", "--porcelain"])
+        .contains(&format!("worktree {}\n", worktree.display()))
+}
+
+/// #17224: every Git read inside a worktree that lost its `.git` link fails
+/// with exit 128, which used to abort the whole listing. The listing now
+/// names the checkout as broken and still reports every branch — the one that
+/// checkout was on included — and prunes nothing.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_lists_a_worktree_that_lost_its_git_link_and_still_reports_every_branch() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, issue4) = two_unpublished_branches();
+    let broken = linked_worktree(&f, "issue-9");
+    std::fs::write(broken.join("fixture"), "on the broken checkout").unwrap();
+    git(&broken, &["commit", "-am", "on the broken checkout"]);
+    let issue9 = git(&repo, &["rev-parse", "issue-9"]);
+    broken_worktree(&broken, false);
+
+    let out = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+
+    assert_eq!(
+        out.branches
+            .iter()
+            .map(|b| (b.branch.as_str(), b.ahead))
+            .collect::<Vec<_>>(),
+        vec![("issue-3", 1), ("issue-4", 1), ("issue-9", 1)]
+    );
+    assert_eq!(
+        out.broken_worktrees,
+        vec![BrokenWorktree {
+            path: broken.display().to_string(),
+            reason: repository::CHECKOUT_UNREADABLE.to_owned(),
+            branch: Some("issue-9".to_owned()),
+        }]
+    );
+    assert!(
+        out.dirty_worktrees.is_empty() && out.detached.is_empty(),
+        "nothing was judged inside it: {out:?}"
+    );
+    // Nothing was pruned: the registration, the branch, its commit and the
+    // files are all where they were.
+    assert!(still_registered(&repo, &broken));
+    assert_eq!(git(&repo, &["rev-parse", "issue-9"]), issue9);
+    assert_eq!(git(&repo, &["rev-parse", "issue-3"]), issue3);
+    assert_eq!(git(&repo, &["rev-parse", "issue-4"]), issue4);
+    assert_eq!(
+        std::fs::read_to_string(broken.join("fixture")).unwrap(),
+        "on the broken checkout"
+    );
+    // Repaired by hand, the checkout is readable again and leaves the list.
+    crate::test_git_helpers::git_out(&repo, &["worktree", "repair", broken.to_str().unwrap()]);
+    let out = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+    assert!(out.broken_worktrees.is_empty(), "{out:?}");
+    assert_eq!(git(&broken, &["rev-parse", "HEAD"]), issue9);
+}
+
+/// #17224: the same for a registered worktree whose directory is gone. Its
+/// commit lives in the clone's object store, not in the directory, and is
+/// still reported on its branch.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_lists_a_worktree_whose_directory_is_gone_and_still_reports_every_branch() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, issue4) = two_unpublished_branches();
+    let gone = linked_worktree(&f, "issue-9");
+    std::fs::write(gone.join("fixture"), "committed before the directory went").unwrap();
+    git(&gone, &["commit", "-am", "before the directory went"]);
+    let issue9 = git(&repo, &["rev-parse", "issue-9"]);
+    broken_worktree(&gone, true);
+
+    let out = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+
+    assert_eq!(
+        out.branches
+            .iter()
+            .map(|b| (b.branch.as_str(), b.ahead))
+            .collect::<Vec<_>>(),
+        vec![("issue-3", 1), ("issue-4", 1), ("issue-9", 1)]
+    );
+    assert_eq!(
+        out.broken_worktrees,
+        vec![BrokenWorktree {
+            path: gone.display().to_string(),
+            reason: repository::CHECKOUT_MISSING.to_owned(),
+            branch: Some("issue-9".to_owned()),
+        }]
+    );
+    assert!(
+        out.dirty_worktrees.is_empty() && out.detached.is_empty(),
+        "nothing was judged inside it: {out:?}"
+    );
+    assert!(still_registered(&repo, &gone), "the registration is not pruned");
+    assert_eq!(git(&repo, &["rev-parse", "issue-9"]), issue9);
+    assert_eq!(git(&repo, &["rev-parse", "issue-3"]), issue3);
+    assert_eq!(git(&repo, &["rev-parse", "issue-4"]), issue4);
+    assert!(!gone.exists());
+}
+
+/// #17224: inside the clone — where Loom keeps a step's worktree — a
+/// directory that lost its `.git` link makes Git walk up and answer for the
+/// main checkout. The listing must not take that for the checkout's own
+/// state: it is reported as broken, the main checkout's dirt is reported once
+/// under its own path, and commits only the broken checkouts reach are still
+/// reported.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_does_not_mistake_a_broken_checkout_inside_the_clone_for_the_main_checkout() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let real = repo.canonicalize().unwrap();
+    let held = repo.join(".loom/worktrees/issue-11");
+    git(&repo, &["worktree", "add", "-b", "issue-11", held.to_str().unwrap()]);
+    std::fs::write(held.join("fixture"), "held").unwrap();
+    git(&held, &["commit", "-am", "held"]);
+    let held_tip = git(&repo, &["rev-parse", "issue-11"]);
+    let stranded_at = repo.join(".loom/worktrees/detached");
+    git(&repo, &["worktree", "add", "--detach", stranded_at.to_str().unwrap()]);
+    std::fs::write(stranded_at.join("fixture"), "stranded").unwrap();
+    git(&stranded_at, &["commit", "-am", "stranded"]);
+    let stranded = git(&stranded_at, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("fixture"), "edited in the main checkout").unwrap();
+    broken_worktree(&held, false);
+    broken_worktree(&stranded_at, false);
+    // Git itself, asked inside either directory, answers for the main checkout.
+    for broken in [&held, &stranded_at] {
+        assert_eq!(
+            git(broken, &["rev-parse", "--absolute-git-dir"]),
+            real.join(".git").display().to_string()
+        );
+    }
+
+    let out = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+
+    let broken = |path: &Path| {
+        out.broken_worktrees
+            .iter()
+            .find(|b| b.path == path.display().to_string())
+            .unwrap_or_else(|| {
+                panic!("not reported as broken: {path:?} in {:?}", out.broken_worktrees)
+            })
+    };
+    assert_eq!(out.broken_worktrees.len(), 2);
+    assert_eq!(
+        (broken(&held).reason.as_str(), broken(&held).branch.as_deref()),
+        (repository::CHECKOUT_UNREADABLE, Some("issue-11"))
+    );
+    assert_eq!(
+        (broken(&stranded_at).reason.as_str(), broken(&stranded_at).branch.as_deref()),
+        (repository::CHECKOUT_UNREADABLE, None)
+    );
+    // The main checkout is reported once, under its own path and with its own
+    // edit — never again under a broken directory that answers for it.
+    assert_eq!(
+        out.dirty_worktrees
+            .iter()
+            .map(|d| (d.path.as_str(), d.tracked))
+            .collect::<Vec<_>>(),
+        vec![(repo.display().to_string().as_str(), 1)]
+    );
+    // The commits only the broken checkouts reach are still reported.
+    assert_eq!(
+        out.detached,
+        vec![DetachedWork {
+            path: stranded_at.display().to_string(),
+            revision: stranded.clone(),
+            ahead: 1,
+        }]
+    );
+    assert_eq!(
+        out.branches
+            .iter()
+            .map(|b| (b.branch.as_str(), b.ahead))
+            .collect::<Vec<_>>(),
+        vec![("issue-11", 1)]
+    );
+    assert_eq!(git(&repo, &["rev-parse", "issue-11"]), held_tip);
+    assert_eq!(git(&repo, &["rev-parse", &stranded]), stranded);
+    assert!(still_registered(&repo, &held) && still_registered(&repo, &stranded_at));
+}
+
+/// #17224: a broken checkout never widens into a refusal of healthy work.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn publish_and_discard_of_healthy_branches_are_not_aborted_by_a_broken_checkout() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, _issue4) = two_unpublished_branches();
+    let broken = linked_worktree(&f, "issue-9");
+    broken_worktree(&broken, false);
+
+    let mut args = recover_args(&f.remote);
+    args.publish = true;
+    args.branch = vec!["issue-3".into()];
+    let published = repository::recover(&f.root, &args).unwrap();
+    assert_eq!(published.published, vec!["issue-3".to_owned()]);
+    assert_eq!(git(&f.remote, &["rev-parse", "issue-3"]), issue3);
+
+    args.publish = false;
+    args.discard = true;
+    args.branch = vec!["issue-4".into()];
+    let discarded = repository::recover(&f.root, &args).unwrap();
+    assert_eq!(discarded.discarded, vec!["issue-4".to_owned()]);
+    assert!(!git_ok(&repo, &["show-ref", "--verify", "refs/heads/issue-4"]));
+
+    // Both outcomes still name the broken checkout, which was left alone
+    // with its branch.
+    for out in [&published, &discarded] {
+        assert_eq!(
+            out.broken_worktrees
+                .iter()
+                .map(|b| b.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![broken.display().to_string().as_str()]
+        );
+    }
+    assert!(git_ok(&repo, &["show-ref", "--verify", "refs/heads/issue-9"]));
+    assert!(broken.is_dir() && !broken.join(".git").exists());
+    assert!(still_registered(&repo, &broken));
+}
+
+/// #17224: Git refuses to delete a branch a registered checkout is on,
+/// broken or not. The discard names the checkout instead of failing on Git's
+/// own refusal, and resolves that before any mutation.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn discard_refuses_a_branch_a_broken_checkout_holds_and_names_it() {
+    let _fork = fork_guard();
+    let (f, repo, _issue3, issue4) = two_unpublished_branches();
+    let gone = linked_worktree(&f, "issue-9");
+    std::fs::write(gone.join("fixture"), "unpublished").unwrap();
+    git(&gone, &["commit", "-am", "unpublished"]);
+    let issue9 = git(&repo, &["rev-parse", "issue-9"]);
+    broken_worktree(&gone, true);
+
+    let mut args = recover_args(&f.remote);
+    args.discard = true;
+    args.branch = vec!["issue-4".into(), "issue-9".into()];
+    let error = repository::recover(&f.root, &args).unwrap_err().to_string();
+    assert!(error.contains(&gone.display().to_string()), "{error}");
+    assert!(error.contains("discarded branch issue-9"), "{error}");
+    assert!(error.contains(repository::CHECKOUT_MISSING), "{error}");
+    assert!(error.contains("git worktree remove --force"), "{error}");
+    // Nothing was discarded: neither the branch the broken checkout holds
+    // nor the healthy one named beside it.
+    assert_eq!(git(&repo, &["rev-parse", "issue-4"]), issue4);
+    assert_eq!(git(&repo, &["rev-parse", "issue-9"]), issue9);
+    assert!(still_registered(&repo, &gone));
+}
+
+/// #17224: a worktree discard names a broken checkout instead of judging
+/// the checkout Git answers for in its place, and removes nothing.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn discard_worktree_refuses_a_broken_checkout_and_names_it() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let broken = repo.join(".loom/worktrees/issue-9");
+    git(&repo, &["worktree", "add", "-b", "issue-9", broken.to_str().unwrap()]);
+    broken_worktree(&broken, false);
+    let mut args = recover_args(&f.remote);
+    args.discard = true;
+    args.worktree = vec![broken.clone()];
+    let error = repository::recover(&f.root, &args).unwrap_err().to_string();
+    assert!(error.contains(&broken.display().to_string()), "{error}");
+    assert!(error.contains(repository::CHECKOUT_UNREADABLE), "{error}");
+    assert!(error.contains("git worktree repair"), "{error}");
+    assert!(broken.is_dir(), "the directory and whatever is in it stay");
+    assert!(still_registered(&repo, &broken));
+}
+
+/// #17224: a Git failure that still stops the listing names the checkout it
+/// stopped at. (An intact link over a damaged index: the checkout reads as
+/// registered and enterable, and fails only when status is taken.)
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_names_the_checkout_where_a_git_read_failed() {
+    let _fork = fork_guard();
+    let (f, repo, _issue3, _issue4) = two_unpublished_branches();
+    let damaged = linked_worktree(&f, "issue-9");
+    let dirty = linked_worktree(&f, "issue-10");
+    std::fs::write(dirty.join("stray.txt"), "x").unwrap();
+    std::fs::write(repo.join(".git/worktrees/issue-9/index"), "damaged index").unwrap();
+
+    let error = repository::recover(&f.root, &recover_args(&f.remote))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with(&format!("{}: workspace Git status failed", damaged.display())),
+        "{error}"
+    );
+    assert!(dirty.join("stray.txt").exists(), "a refusal mutates nothing");
+}
+
+/// The case the operator ruling named: `work/` holds role scratch that is no
+/// Git repository at all, beside the account's additional clones. Neither
+/// keeps the listing from any branch (#17224).
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_ignores_non_git_scratch_directories_under_work() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, issue4) = two_unpublished_branches();
+    let additional = repository::PrepareArgs {
+        account: "fixture".into(),
+        repository: f.remote.to_string_lossy().into_owned(),
+        base: "main".into(),
+        container_id: "test-container".into(),
+        branch: None,
+        slug: Some("owner-repo-12345678".into()),
+        mirror_objects: None,
+    };
+    repository::prepare(&f.root, &additional).unwrap();
+    let scratch = [
+        "judge-16560.8s5IzBDx",
+        "doctor-8227.Q6hUPw28",
+        "champion-pass.XkqfHOEe",
+        "curator-scratch",
+        "loom-gh-invocations",
+    ];
+    for name in scratch {
+        let dir = f.root.join("work").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "scratch").unwrap();
+    }
+
+    let out = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+    assert_eq!(
+        out.branches
+            .iter()
+            .map(|b| (b.branch.as_str(), b.ahead))
+            .collect::<Vec<_>>(),
+        vec![("issue-3", 1), ("issue-4", 1)]
+    );
+    assert!(out.broken_worktrees.is_empty() && out.dirty_worktrees.is_empty(), "{out:?}");
+    assert_eq!(git(&repo, &["rev-parse", "issue-3"]), issue3);
+    assert_eq!(git(&repo, &["rev-parse", "issue-4"]), issue4);
+
+    let mut scoped = recover_args(&f.remote);
+    scoped.slug = Some("owner-repo-12345678".into());
+    let out = repository::recover(&f.root, &scoped).unwrap();
+    assert!(out.cloned && out.broken_worktrees.is_empty(), "{out:?}");
+    for name in scratch {
+        assert!(
+            f.root.join("work").join(name).join("notes.txt").exists(),
+            "scratch is never touched: {name}"
+        );
+    }
+}
+
+/// #17224: preparation's holder lookup skips a checkout that can no longer be
+/// read. Inside the clone, Git would otherwise answer for the main checkout
+/// and name the broken directory as holding the main checkout's branch.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn holding_worktree_skips_a_checkout_that_can_no_longer_be_read() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let broken = repo.join(".loom/worktrees/issue-9");
+    git(&repo, &["worktree", "add", "-b", "issue-9", broken.to_str().unwrap()]);
+    git(&repo, &["switch", "-c", "held"]);
+    broken_worktree(&broken, false);
+    assert_eq!(git(&broken, &["branch", "--show-current"]), "held");
+    assert_eq!(
+        repository::holding_worktree(&repo, "held").unwrap(),
+        None,
+        "the main checkout holds the branch, not the broken directory"
+    );
+    assert_eq!(repository::holding_worktree(&repo, "issue-9").unwrap(), None);
+}
+
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(private_workspace_fork)]

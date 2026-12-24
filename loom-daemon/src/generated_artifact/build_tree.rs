@@ -18,7 +18,8 @@
 //!    an allow-list of shapes: every top-level entry must be a cargo root
 //!    file, a cargo/tool-owned output directory, a profile directory (carries
 //!    a `.fingerprint/` and only profile-shaped entries), or a target-triple
-//!    directory holding only profile directories. Anything else — a `.rs`
+//!    directory holding only profile directories and the files cargo writes
+//!    beside them. Anything else — a `.rs`
 //!    file, a `src/`, a symlink, a stray note — fails the proof and the
 //!    directory is kept as user work. The proof stops at cargo-owned
 //!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...)
@@ -67,13 +68,15 @@ const DISCOVERY_MAX_ENTRIES: usize = 50_000;
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 
-/// Regular files cargo writes at a target root.
+/// Regular files cargo writes at a target root; rustdoc's fingerprint only
+/// once something was documented without `--target`.
 const ROOT_FILES: &[&str] = &[
     "CACHEDIR.TAG",
     ".rustc_info.json",
     ".future-incompat-report.json",
     ".cargo-lock",
     ".package-cache",
+    ".rustdoc_fingerprint.json",
 ];
 
 /// Output directories cargo (or a cargo subcommand) owns at a target root.
@@ -91,8 +94,14 @@ const OPAQUE_ROOT_DIRS: &[&str] = &[
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
 
-/// Regular files inside a profile directory with no extension to judge by.
-const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock"];
+/// Regular files inside a profile directory with no extension to judge by:
+/// the locks cargo takes in a profile it builds in.
+const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"];
+
+/// Regular files cargo writes into a target-triple directory beside its
+/// profile directories: its cache tag once anything is built for the triple,
+/// and rustdoc's fingerprint once anything is documented for it.
+const TRIPLE_FILES: &[&str] = &["CACHEDIR.TAG", ".rustdoc_fingerprint.json"];
 
 /// Extensions of uplifted cargo outputs in a profile directory.
 const PROFILE_FILE_EXTS: &[&str] = &[
@@ -228,7 +237,9 @@ fn is_profile_dir(dir: &Path) -> bool {
 }
 
 /// A target-triple directory (`x86_64-unknown-linux-gnu/`): non-empty, and
-/// only profile directories or `doc/` inside it.
+/// only profile directories, `doc/`, and cargo's own regular files
+/// ([`TRIPLE_FILES`]) inside it. At least one of the directories must be
+/// there: the files alone are a folder cargo tagged and nothing more.
 fn is_triple_dir(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -238,8 +249,17 @@ fn is_triple_dir(dir: &Path) -> bool {
         let Ok(entry) = entry else {
             return false;
         };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if file_type.is_file() {
+            if !TRIPLE_FILES.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                return false;
+            }
+            continue;
+        }
         any = true;
-        let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let real_dir = file_type.is_dir();
         if !real_dir || !(entry.file_name() == "doc" || is_profile_dir(&entry.path())) {
             return false;
         }
@@ -417,6 +437,16 @@ fn profile_directories(directories: &BTreeSet<PathBuf>) -> Vec<&Path> {
         .collect()
 }
 
+/// The target-triple directories among `profiles`: the parents of the
+/// profile directories that lie below one.
+fn triple_directories<'a>(profiles: &[&'a Path]) -> BTreeSet<&'a Path> {
+    profiles
+        .iter()
+        .filter_map(|profile| profile.parent())
+        .filter(|triple| triple.components().count() == 1)
+        .collect()
+}
+
 /// Whether every component of `rel` is an ordinary name, so that joined to
 /// the root it stays inside it.
 fn is_enclosed(rel: &Path) -> bool {
@@ -479,7 +509,8 @@ fn dep_info_outputs(path: &Path) -> Vec<String> {
 /// cargo's output may lie; it does not say which files there are cargo's
 /// (#17652). Only cargo's own records in the same tree say that:
 ///
-/// - the root files and the profile lock files, by name;
+/// - the root files, the profile lock files and the files beside a triple's
+///   profiles, by name;
 /// - in `.fingerprint/<unit>/`, the files of each `<stem>.json` fingerprint:
 ///   the record and its hash, its dep-info, output and link companions, the
 ///   unit's `invoked.timestamp`, and the files its `local` entries name;
@@ -513,8 +544,14 @@ pub fn cargo_owned(dir: &Path) -> Result<Ownership, String> {
     for name in ROOT_FILES {
         claimed.insert(PathBuf::from(*name));
     }
-    for profile in profile_directories(&walk.directories) {
+    let profiles = profile_directories(&walk.directories);
+    for profile in &profiles {
         claim_profile(&root, profile, &walk, &mut claimed);
+    }
+    for triple in triple_directories(&profiles) {
+        for name in TRIPLE_FILES {
+            claimed.insert(triple.join(name));
+        }
     }
 
     let mut ownership = Ownership::default();

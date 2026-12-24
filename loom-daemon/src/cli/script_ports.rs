@@ -1069,6 +1069,14 @@ pub(crate) enum MergePrCommand {
     /// 0+`LOOM-KEPT-SET-OK` = merge, 10 = held (the hold is recorded on the
     /// PR), 5 = unreadable (nothing written), 3 = the head moved.
     KeptSet(super::merge_pr_kept_set::KeptSetArgs),
+
+    /// The review-signal guards (#8191 slice): the `loom:pr` review-signal
+    /// guard with its hold-state warning and override comment, the
+    /// `--release-hold` decision and the verdict-label contradiction, run in
+    /// that order in one process. Emits records ending in a
+    /// `LOOM-REVIEW-SIGNAL-GUARDS ` terminator, exiting 0 (every guard
+    /// passed), 1 (one refused) or 7 (held by a sequencing order).
+    ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
 }
 
 impl MergePrCommand {
@@ -1118,6 +1126,7 @@ impl MergePrCommand {
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
             MergePrCommand::PreMergeGuards(args) => args.run(),
             MergePrCommand::KeptSet(args) => args.run(),
+            MergePrCommand::ReviewSignalGuards(args) => args.run(),
         }
     }
 }
