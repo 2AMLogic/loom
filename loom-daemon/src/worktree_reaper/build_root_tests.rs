@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::generated_artifact::build_tree::tests::{
-    build_script_output, cargo_tree, handwritten_files, mixed_tree, real_cargo_tree,
-    rustdoc_output, seeded_repo, write, Saved,
+    build_script_output, cargo_tree, handwritten_files, host_triple, mixed_tree, real_cargo_tree,
+    real_quiet_tree, rustdoc_output, seeded_repo, write, Saved,
 };
 use crate::test_git_helpers::run as git;
 use crate::worktree_ops::clean::{classify_pr_worktree, production_pr_probes, PrWorktreeProbes};
@@ -863,10 +863,7 @@ fn real_cargo_trees_keep_a_saved_file_and_free_cargos_output() {
         let folder = wt.join(".loom-target");
         match real_cargo_tree(&folder) {
             Ok(true) => Some((wt, folder)),
-            Ok(false) => {
-                eprintln!("the cargo on PATH lays a target root out as cargo 1.100 does: #17655's");
-                None
-            }
+            Ok(false) => None,
             Err(why) => panic!("{why}"),
         }
     }
@@ -976,5 +973,81 @@ fn real_cargo_trees_keep_a_saved_file_and_free_cargos_output() {
         assert!(!rlib.exists(), "{case}: the .rlib is freed");
         assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
         assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{name}: after the pass");
+    }
+}
+
+/// #17655: a root the pinned cargo built with nothing in it that no record
+/// lists is cargo's whole, for the host triple and without one alike. The
+/// host pass takes it whole out of a kept worktree, and it does not keep a
+/// merged `pr-<N>` worktree in place. Before, the proof rejected the lock
+/// file cargo takes in a profile and the cache tag it writes into a triple
+/// directory.
+#[test]
+#[serial]
+fn real_cargo_trees_with_nothing_unlisted_go_whole() {
+    let Some(triple) = host_triple() else {
+        return;
+    };
+    let merged = |wt: &Path, _: u32| decide(wt, &Gates::default());
+    // The host pass over a worktree kept for a reason of its own: an open PR.
+    let pass = |root: &Path| {
+        reclaim_kept(
+            root,
+            &class("pr", &open_pr),
+            false,
+            Duration::ZERO,
+            &probes(&no_handles, &no_executables),
+            &never_stop,
+        )
+    };
+    for target in [None, Some(triple.as_str())] {
+        let case = format!("--target {target:?}");
+
+        // Unignored, and still not user work: a merged PR's worktree that
+        // holds it is removable.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = managed_worktree(tmp.path(), "pr-8");
+        if !real_quiet_tree(&wt.join(".loom-target"), target) {
+            return;
+        }
+        assert!(
+            git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
+                .contains(".loom-target"),
+            "{case}: not ignored"
+        );
+        assert!(!build_tree::has_untracked_user_work(&wt), "{case}");
+        assert_eq!(merged(&wt, 8), WorktreeDecision::Remove, "{case}");
+
+        // Out of a kept worktree the host pass takes the whole root.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = managed_worktree(tmp.path(), "pr-8");
+        let folder = wt.join(".loom-target");
+        if !real_quiet_tree(&folder, target) {
+            return;
+        }
+        let report = pass(tmp.path());
+        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
+        assert!(report.kept.is_empty(), "{case}: {report:?}");
+        assert_eq!(report.reclaimed, [(8, vec![".loom-target".to_string()])], "{case}: {report:?}");
+        assert!(!folder.exists(), "{case}: the whole root goes");
+
+        // One file of a person's in the same kind of tree: the root is kept
+        // whole with its reason, and a merged PR's worktree with it.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = managed_worktree(tmp.path(), "pr-8");
+        let folder = wt.join(".loom-target");
+        if !real_quiet_tree(&folder, target) {
+            return;
+        }
+        let note = folder.join("debug/TODO");
+        write(&note, b"handwritten note\n");
+        assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{case}");
+        let report = pass(tmp.path());
+        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
+        assert!(
+            reasons(&report)[".loom-target"].contains("not a proven cargo build tree"),
+            "{case}: {report:?}"
+        );
+        assert_eq!(fs::read(&note).unwrap(), b"handwritten note\n", "{case}");
     }
 }
