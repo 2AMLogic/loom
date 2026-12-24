@@ -898,15 +898,8 @@ _lease_case() {
     tee "$cap" <"$fifo" >/dev/null &
     L_TEE=$!
     local start=$SECONDS
-    # Job control for the launch only: a background job of a non-interactive
-    # shell inherits SIGINT ignored (POSIX), and bash refuses to trap a signal
-    # that was ignored on entry — without this, INT could never reach the handler.
-    local monitor=0
-    [[ $- == *m* ]] && monitor=1
-    set -m
     "$@" >/dev/null 2>"$fifo" &
     L_EXEC=$!
-    ((monitor)) || set +m
     for _ in $(seq 1 300); do
         [[ -f "$L_WAITPIDFILE" ]] && break
         sleep 0.1
@@ -957,13 +950,33 @@ kill() {
 }
 _rj_main run "$2"
 DRIVER
+# _reset_int_exec <command...>
+#
+# exec <command> with SIGINT back at its default. A background job of a
+# non-interactive shell inherits SIGINT ignored (POSIX), `run-ci-suites.sh`
+# starts this suite as exactly that, and bash refuses to trap a signal that was
+# ignored on entry — so an INT sent from here reaches no handler unless some
+# non-shell program resets the disposition first. `exec` keeps the caller's
+# `$!` pointing at the executor.
+_reset_int_exec() {
+    exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die "exec $ARGV[0]: $!\n"' -- "$@"
+}
+
 for sig in TERM INT HUP; do
     id="job-todropkill-$(printf '%s' "$sig" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$sig" == INT ]] && ! command -v perl >/dev/null 2>&1; then
+        echo "  SKIP: the INT drain case needs perl to reset the inherited SIGINT ignore"
+        continue
+    fi
     reset_state
     export FAKE_JOB_EXIT=5 FAKE_JOB_WAIT_SLEEP=30
     rm -f "$droplog"
-    _lease_case "$id" "$sig" \
-        bash "$dropkill" "$EXEC_LIB" "$(printf '%s' "$(jq -c --arg id "$id" '.id=$id' <<<"$lease_spec")" | base64 | tr -d '\n')" "$droplog"
+    launch=(bash "$dropkill" "$EXEC_LIB" "$(printf '%s' "$(jq -c --arg id "$id" '.id=$id' <<<"$lease_spec")" | base64 | tr -d '\n')" "$droplog")
+    if [[ "$sig" == INT ]]; then
+        _lease_case "$id" "$sig" _reset_int_exec "${launch[@]}"
+    else
+        _lease_case "$id" "$sig" "${launch[@]}"
+    fi
     drops="$(wc -l <"$droplog" 2>/dev/null | tr -d '[:space:]')"
     assert_eq "75" "$L_RC" "a $sig drain whose watchdog kill is dropped still exits 75"
     assert_contains "$L_CAP" "LOOM_RUN_JOB_DETACHED id=$id" "a $sig drain whose watchdog kill is dropped still announces the detach"
