@@ -1070,6 +1070,14 @@ pub(crate) enum MergePrCommand {
     /// `LOOM-REVIEW-SIGNAL-GUARDS ` terminator, exiting 0 (every guard
     /// passed), 1 (one refused) or 7 (held by a sequencing order).
     ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
+
+    /// The merge-precondition gate (#8191 slice): the fresh head read, the
+    /// `--expected-head` pin, the required-context conclusion gate, the
+    /// deferred `--release-hold` write and the parent re-pin, in that order
+    /// in one process. Emits records ending in a `LOOM-MERGE-PRECONDITION `
+    /// terminator, exiting 0 (passed, or `--dry-run`), 1 (refused), 5 (held)
+    /// or 8 (the head moved under `--expected-head`).
+    MergePrecondition(super::merge_pr_merge_precondition::MergePreconditionArgs),
 }
 
 impl MergePrCommand {
@@ -1119,6 +1127,7 @@ impl MergePrCommand {
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
             MergePrCommand::PreMergeGuards(args) => args.run(),
             MergePrCommand::ReviewSignalGuards(args) => args.run(),
+            MergePrCommand::MergePrecondition(args) => args.run(),
         }
     }
 }
