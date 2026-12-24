@@ -225,11 +225,25 @@ to ignore red. So the `report` job is part of the mechanism, not a nicety:
   one.** `skipped`, `cancelled` and `neutral` leave any open issue exactly as
   it is — rule 6 applied to the reporter itself: a job that did not run is
   not a job that passed, and must not close a standing failure.
-- **`(warn-only)` in a job's name is a contract**, not decoration: the
-  reporter never files for such a job. `continue-on-error: true` alone is not
-  enough, because the job still reports a `failure` conclusion to the jobs
-  API. Rust beta is the only job that carries it today — an upcoming-toolchain
-  regression is information, not a defect in this repo.
+- **`(warn-only)` in a job's name is a contract**, not decoration, and it has
+  two halves. The reporter never files for such a job. And the job never
+  reports a red check for what it measured: its build-and-test step is
+  `continue-on-error: true` at **step** level, and a following `always()`
+  step turns a failed outcome into a `::warning::` annotation and a
+  step-summary entry, so the job's check-run concludes `success`. Rust beta is
+  the only job that carries it today — an upcoming-toolchain regression is
+  information, not a defect in this repo. `continue-on-error: true` on the job
+  alone is enough for neither half: the job still reports a `failure`
+  conclusion, and the exact-head all-CI gate (#10485) refuses on any red
+  check, required or not, with no exemption by name. A `workflow_dispatch` of
+  this workflow on a PR head attaches every job to that head, so a red
+  warn-only job would block that head's approval for as long as the
+  regression stands — a rerun cannot clear it (#17812). Only the measurement
+  is warn-only: a failed setup step (checkout, toolchain install, a non-beta
+  rustc) still fails the job, because that is an infrastructure failure a
+  rerun clears or a defect in this workflow, not a finding about the
+  toolchain. `ci_daily_warn_only_tests.rs` runs the workflow's own step
+  scripts over a stubbed failing `cargo`.
 - **The tracking issues use an existing label, never a new one.** They are
   filed with `loom:triage` — the ordinary intake label — so they enter the
   normal pipeline like any other filed issue. The workflow creates no labels:
