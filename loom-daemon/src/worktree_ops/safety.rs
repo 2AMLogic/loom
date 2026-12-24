@@ -643,11 +643,14 @@ pub fn is_loom_own_untracked_path(path: &str) -> bool {
 ///
 /// #11193 narrowed the untracked half in exactly one way: an agent-chosen
 /// `CARGO_TARGET_DIR` (`.loom-target/`, `.loom/target-doctor-<N>/`, ...)
-/// whose whole content is proven cargo output no longer counts as user work.
-/// A marker beside anything else — a `.rs`, a symlink, an unrecognised file —
-/// still does, and every other removal gate is untouched. A `git` failure
-/// (including the #5177 orphaned-directory case) reports `false`, the same
-/// fail-toward-proceed convention as [`check_uncommitted_changes`].
+/// laid out as a cargo target root has its cargo output no longer count as
+/// user work. The marker beside anything else — a `.rs`, a symlink, an
+/// unrecognised file — still does, and so (#17652) does any file in the tree
+/// that cargo's own records do not account for, such as a note saved into
+/// `deps/` or `build/<pkg>/out/`. Every other removal gate is untouched. A
+/// `git` failure (including the #5177 orphaned-directory case) reports
+/// `false`, the same fail-toward-proceed convention as
+/// [`check_uncommitted_changes`].
 #[must_use]
 pub fn check_uncommitted_or_unproven_untracked_changes(worktree_path: &Path) -> bool {
     check_uncommitted_changes(worktree_path)

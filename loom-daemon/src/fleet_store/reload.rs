@@ -75,10 +75,10 @@ const TABLE: &[(&str, Reloadability)] = &[
     // home is overlaid inside that same `read_work_finder_config` call.
     ("autonomous.workFinder.maxConcurrent", Reloadability::Live),
     ("hyperparameters.dispatch.maxConcurrent", Reloadability::Live),
-    // Re-read fresh on every candidate-list call —
-    // `WorkDispatcher::extra_skip_labels` in
-    // `loom-daemon/src/work_finder/forge.rs` reads
-    // `.loom/config.json` directly each time, never cached.
+    // Re-read fresh on every gather — the step tick's gather and doctor
+    // grant call `resolve_extra_skip_labels_with_config`
+    // (`loom-daemon/src/work_finder.rs`), which reads `.loom/config.json`
+    // directly each time, never cached.
     ("autonomous.workFinder.extraSkipLabels", Reloadability::Live),
     // Read from config each time a red-main fix is waiting (#10118) —
     // `main_red_fix::escalate_after`, never cached.

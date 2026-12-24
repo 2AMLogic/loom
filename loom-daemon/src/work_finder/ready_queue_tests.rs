@@ -1,96 +1,42 @@
-//! Coverage for the per-issue ready queue (Issue #8852). Its own file with
-//! its own minimal fakes, for the reason `prless_retry_tests.rs` gives: it
-//! stays independent of the shared `work_finder/tests.rs` harness.
+//! Coverage for the per-issue ready queue (Issue #8852): the rows the step
+//! tick records are ranked with the daemon's own comparator and published
+//! with their level. Its own file, independent of the shared
+//! `work_finder/tests.rs` harness.
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::super::*;
 use crate::types::{QueueDisposition, ReadyQueueRow};
 
-struct OneShotSource(Option<Vec<WorkItem>>);
-
-/// A source whose forge listing may fail (`None`).
-struct MaybeSource(Option<OneShotSource>);
-
-impl WorkSource for MaybeSource {
-    fn list_ready_issues(&mut self) -> Result<Vec<WorkItem>> {
-        match &mut self.0 {
-            Some(src) => src.list_ready_issues(),
-            None => Err(anyhow::anyhow!("gh: not found")),
-        }
+/// A queue row as the step tick records one: the item's ordering keys and
+/// its disposition.
+fn row(
+    idx: usize,
+    weight: u32,
+    n: u32,
+    labels: &[&str],
+    created: &str,
+    disposition: QueueDisposition,
+) -> ready_queue::TickQueueRow {
+    let labels: Vec<String> = labels.iter().map(|l| (*l).to_string()).collect();
+    ready_queue::TickQueueRow {
+        key: PriorityCandidate {
+            workspace_idx: idx,
+            workspace_weight: weight,
+            created_at: Some(created.to_string()),
+            number: n,
+            level: crate::priority_pick::Level::of(&labels),
+            main_red_fix: false,
+        },
+        disposition: Some(disposition),
+        detail: None,
+        updated_at: None,
+        held_until: None,
+        story_points: None,
+        step: None,
     }
-}
-
-impl WorkSource for OneShotSource {
-    fn list_ready_issues(&mut self) -> Result<Vec<WorkItem>> {
-        Ok(self.0.take().unwrap_or_default())
-    }
-}
-
-fn item(n: u32, labels: &[&str], created: &str) -> WorkItem {
-    WorkItem::with_created_at(
-        n,
-        labels.iter().map(|l| (*l).to_string()).collect(),
-        Some(created.to_string()),
-    )
-}
-
-#[derive(Default)]
-struct Disp {
-    dispatched: Vec<u32>,
-    in_flight: HashSet<u32>,
-    backed_off: HashSet<u32>,
-    open_pr: HashSet<u32>,
-    quarantined: HashSet<u32>,
-    noop: HashSet<u32>,
-    declined: HashSet<u32>,
-    prless: HashSet<u32>,
-    fail: HashSet<u32>,
-}
-
-impl WorkDispatcher for Disp {
-    fn in_flight(&self) -> HashSet<u32> {
-        self.in_flight.clone()
-    }
-    fn backed_off(&self) -> HashSet<u32> {
-        self.backed_off.clone()
-    }
-    fn quarantined(&self) -> HashSet<u32> {
-        self.quarantined.clone()
-    }
-    fn noop_cooldown(&self) -> HashSet<u32> {
-        self.noop.clone()
-    }
-    fn declined(&self) -> HashSet<u32> {
-        self.declined.clone()
-    }
-    fn prless_retry(&self) -> HashSet<u32> {
-        self.prless.clone()
-    }
-    fn occupancy(&self) -> usize {
-        self.dispatched.len()
-    }
-    fn dispatch(&mut self, issue: u32) -> Result<bool> {
-        if self.fail.contains(&issue) {
-            return Err(anyhow::anyhow!("spawn failed\nsecond line"));
-        }
-        if self.open_pr.contains(&issue) {
-            return Err(OpenPrDispatchError { issue, pr: 900 }.into());
-        }
-        self.dispatched.push(issue);
-        Ok(true)
-    }
-}
-
-fn rows(report: &TickReport, roots: &[PathBuf]) -> Vec<ReadyQueueRow> {
-    ready_queue::finish(&report.queue, roots)
-}
-
-fn order(rows: &[ReadyQueueRow]) -> Vec<(u32, QueueDisposition)> {
-    rows.iter().map(|r| (r.issue, r.disposition)).collect()
 }
 
 /// The queue follows the daemon's own comparator (#11508): level first, then
@@ -98,28 +44,50 @@ fn order(rows: &[ReadyQueueRow]) -> Vec<(u32, QueueDisposition)> {
 /// row reports its level (#11510).
 #[test]
 fn queue_is_ranked_by_dispatch_order_and_reports_the_level() {
-    let mut multi = vec![
-        (
-            OneShotSource(Some(vec![
-                item(5, &["loom:issue"], "2026-09-03T00:00:00Z"),
-                item(6, &["loom:issue", "loom:important"], "2026-09-04T00:00:00Z"),
-                item(8, &["loom:issue"], "2026-09-05T00:00:00Z"),
-                item(7, &["loom:issue"], "2026-09-01T00:00:00Z"),
-            ])),
-            Disp::default(),
-        ),
-        (
-            OneShotSource(Some(vec![item(1, &["loom:issue"], "2026-09-09T00:00:00Z")])),
-            Disp::default(),
-        ),
-    ];
-    // Workspace 1 has the higher priority (lower number).
-    let report = tick_multi(&mut multi, &[1, 10], 2, &[false, false]);
+    let report = TickReport {
+        queue: vec![
+            row(
+                0,
+                1,
+                5,
+                &["loom:issue"],
+                "2026-09-03T00:00:00Z",
+                QueueDisposition::DeferredCapacity,
+            ),
+            row(
+                0,
+                1,
+                6,
+                &["loom:issue", "loom:important"],
+                "2026-09-04T00:00:00Z",
+                QueueDisposition::Dispatched,
+            ),
+            row(
+                0,
+                1,
+                8,
+                &["loom:issue"],
+                "2026-09-05T00:00:00Z",
+                QueueDisposition::DeferredCapacity,
+            ),
+            row(
+                0,
+                1,
+                7,
+                &["loom:issue"],
+                "2026-09-01T00:00:00Z",
+                QueueDisposition::DeferredCapacity,
+            ),
+            row(1, 10, 1, &["loom:issue"], "2026-09-09T00:00:00Z", QueueDisposition::Dispatched),
+        ],
+        ..TickReport::default()
+    };
     let roots = vec![PathBuf::from("/repo/a"), PathBuf::from("/repo/b")];
-    let q = rows(&report, &roots);
+    let q: Vec<ReadyQueueRow> = ready_queue::finish(&report.queue, &roots);
 
+    let order: Vec<(u32, QueueDisposition)> = q.iter().map(|r| (r.issue, r.disposition)).collect();
     assert_eq!(
-        order(&q),
+        order,
         vec![
             (6, QueueDisposition::Dispatched),
             (7, QueueDisposition::DeferredCapacity),
@@ -137,171 +105,6 @@ fn queue_is_ranked_by_dispatch_order_and_reports_the_level() {
     assert_eq!(wire["level"], "important");
     assert!(wire.get("operator_priority").is_none() && wire.get("tier").is_none(), "{wire}");
 }
-
-/// Every seen issue gets exactly one row, and the row names the same reason
-/// the aggregate counter records.
-#[test]
-fn every_seen_issue_gets_one_row_with_its_reason() {
-    let mut multi = vec![(
-        OneShotSource(Some(vec![
-            item(1, &["loom:issue"], "2026-09-01T00:00:00Z"),
-            item(2, &["loom:issue", "loom:blocked"], "2026-09-02T00:00:00Z"),
-            item(3, &["loom:issue"], "2026-09-03T00:00:00Z"),
-            item(4, &["loom:issue"], "2026-09-04T00:00:00Z"),
-            item(5, &["loom:issue"], "2026-09-05T00:00:00Z"),
-            item(6, &["loom:issue"], "2026-09-06T00:00:00Z"),
-        ])),
-        Disp {
-            in_flight: HashSet::from([3]),
-            backed_off: HashSet::from([4]),
-            open_pr: HashSet::from([1]),
-            ..Default::default()
-        },
-    )];
-    let report = tick_multi(&mut multi, &[], 10, &[false]);
-    let q = rows(&report, &[]);
-
-    assert_eq!(q.len(), report.seen);
-    assert_eq!(
-        order(&q),
-        vec![
-            (1, QueueDisposition::OpenPr),
-            (2, QueueDisposition::Parked),
-            (3, QueueDisposition::InFlight),
-            (4, QueueDisposition::DispatchBackoff),
-            (5, QueueDisposition::Dispatched),
-            (6, QueueDisposition::Dispatched),
-        ]
-    );
-    assert_eq!(q[0].detail.as_deref(), Some("open PR #900"));
-    assert_eq!(q[1].detail.as_deref(), Some("loom:blocked"));
-    assert_eq!(q[0].repo, "workspace #0");
-}
-
-/// Issue #9674: each row carries the issue's resolved story-point size, read
-/// off the labels the listing already fetched — a legal single label
-/// resolves, an unsized issue stays `None` (never zero), and a stacked pair
-/// resolves to nothing rather than guessing (the loud warn belongs to the
-/// dispatch path, not to this per-tick read).
-#[test]
-fn rows_carry_the_resolved_story_points() {
-    let mut multi = vec![(
-        OneShotSource(Some(vec![
-            item(1, &["loom:issue", "points:5"], "2026-09-01T00:00:00Z"),
-            item(2, &["loom:issue"], "2026-09-02T00:00:00Z"),
-            item(3, &["loom:issue", "points:3", "points:8"], "2026-09-03T00:00:00Z"),
-            item(4, &["loom:issue", "points:21"], "2026-09-04T00:00:00Z"),
-        ])),
-        Disp::default(),
-    )];
-    let report = tick_multi(&mut multi, &[], 10, &[false]);
-    let by_issue = |n: u32| {
-        rows(&report, &[])
-            .into_iter()
-            .find(|r| r.issue == n)
-            .unwrap()
-            .story_points
-    };
-    assert_eq!(by_issue(1), Some(5));
-    assert_eq!(by_issue(2), None, "absent is never 0");
-    assert_eq!(by_issue(3), None, "stacked labels are never guessed");
-    assert_eq!(by_issue(4), None, "out-of-vocabulary is a defect, not a size");
-}
-
-/// A halted repo's issues still appear, marked blocked by the gate, so an
-/// empty "ready" list is never mistaken for an empty backlog.
-#[test]
-fn a_halted_workspace_reports_its_issues_as_blocked() {
-    let mut multi = vec![(
-        OneShotSource(Some(vec![item(9, &["loom:issue"], "2026-09-01T00:00:00Z")])),
-        Disp::default(),
-    )];
-    let report = tick_multi(&mut multi, &[], 10, &[true]);
-    let q = rows(&report, &[]);
-
-    assert_eq!(order(&q), vec![(9, QueueDisposition::WorkspaceHalted)]);
-    assert_eq!(q[0].disposition.state(), "blocked");
-}
-
-/// The published summary carries the rows with repo names; an older wire
-/// payload without `queue` still parses.
-#[test]
-fn summary_carries_named_rows_and_old_payloads_parse() {
-    let mut multi = vec![(
-        OneShotSource(Some(vec![item(3, &["loom:issue"], "2026-09-01T00:00:00Z")])),
-        Disp::default(),
-    )];
-    let report = tick_multi(&mut multi, &[], 10, &[false]);
-    let summary = tick_summary(&report, 10, chrono::Utc::now(), &[PathBuf::from("/r")], None);
-    assert_eq!(summary.queue.len(), 1);
-    assert_eq!(summary.queue[0].repo, "/r");
-
-    let mut json = serde_json::to_value(&summary).unwrap();
-    json.as_object_mut().unwrap().remove("queue");
-    let old: crate::types::WorkFinderTickSummary = serde_json::from_value(json).unwrap();
-    assert!(old.queue.is_empty());
-}
-
-#[test]
-fn short_detail_keeps_one_bounded_line() {
-    assert_eq!(ready_queue::short_detail("a\nb"), "a");
-    let long = "x".repeat(400);
-    assert_eq!(ready_queue::short_detail(&long).chars().count(), 161);
-}
-
-/// Brakes that live on the dispatcher, and a real dispatch failure, each get
-/// their own disposition.
-#[test]
-fn dispatcher_brakes_and_errors_get_their_own_rows() {
-    let items = (1..=5)
-        .map(|n| item(n, &["loom:issue"], &format!("2026-09-0{n}T00:00:00Z")))
-        .collect();
-    let mut multi = vec![(
-        OneShotSource(Some(items)),
-        Disp {
-            quarantined: HashSet::from([1]),
-            noop: HashSet::from([2]),
-            declined: HashSet::from([3]),
-            prless: HashSet::from([4]),
-            fail: HashSet::from([5]),
-            ..Default::default()
-        },
-    )];
-    let report = tick_multi(&mut multi, &[], 10, &[false]);
-    let q = rows(&report, &[]);
-    assert_eq!(
-        order(&q),
-        vec![
-            (1, QueueDisposition::Quarantined),
-            (2, QueueDisposition::NoopCooldown),
-            (3, QueueDisposition::Declined),
-            (4, QueueDisposition::PrlessRetry),
-            (5, QueueDisposition::DispatchError),
-        ]
-    );
-    assert_eq!(q[4].detail.as_deref(), Some("spawn failed"));
-}
-
-/// A repo whose listing fails is named on the summary, so its missing
-/// backlog reads as incomplete rather than empty.
-#[test]
-fn a_failed_listing_is_named_not_shown_as_empty() {
-    let ok = OneShotSource(Some(vec![item(2, &["loom:issue"], "2026-09-01T00:00:00Z")]));
-    let mut multi = vec![
-        (MaybeSource(None), Disp::default()),
-        (MaybeSource(Some(ok)), Disp::default()),
-    ];
-    let report = tick_multi(&mut multi, &[], 10, &[false, false]);
-    let roots = [PathBuf::from("/repo/broken"), PathBuf::from("/repo/ok")];
-    let summary = tick_summary(&report, 10, chrono::Utc::now(), &roots, None);
-    assert_eq!(summary.errors, 1);
-    assert_eq!(summary.listing_failed, vec!["/repo/broken".to_string()]);
-    assert_eq!(order(&summary.queue), vec![(2, QueueDisposition::Dispatched)]);
-}
-
-// ===================================================================
-// candidate_keys — the single dispatch-order seam (Issue #9288)
-// ===================================================================
 
 fn oldest_first(a: Option<&String>, b: Option<&String>) -> std::cmp::Ordering {
     use std::cmp::Ordering;

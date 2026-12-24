@@ -578,11 +578,18 @@ fn an_unread_journal_leaves_decisions_unobserved() {
 #[test]
 fn work_finder_record_carries_the_workspace_draw() {
     use crate::work_finder::workspace_draw::draw_order;
-    use crate::work_finder::{ready_queue, WorkItem};
-    let item = |n: u32| WorkItem::with_created_at(n, vec!["loom:issue".into()], None);
+    use crate::work_finder::PriorityCandidate;
     let candidates = vec![
-        ready_queue::key_of(0, 0, &item(1), false),
-        ready_queue::key_of(1, 1, &item(2), false),
+        PriorityCandidate {
+            number: 1,
+            ..PriorityCandidate::default()
+        },
+        PriorityCandidate {
+            workspace_idx: 1,
+            workspace_weight: 1,
+            number: 2,
+            ..PriorityCandidate::default()
+        },
     ];
     let (order, log) =
         draw_order(candidates, &[3, 1], 99, &crate::priority_pick::WeightBonus::default());
@@ -652,11 +659,13 @@ fn work_finder_record_carries_the_seed_inputs() {
     use crate::work_finder::workspace_draw::{
         draw_order, minute_seed, SeedInputs, DRAW_SEED_SCHEME,
     };
-    use crate::work_finder::{ready_queue, WorkItem};
-    let item = |n: u32| WorkItem::with_created_at(n, vec!["loom:issue".into()], None);
+    use crate::work_finder::PriorityCandidate;
     let seed = minute_seed(29_000_000, "host-a");
     let (_, log) = draw_order(
-        vec![ready_queue::key_of(0, 0, &item(1), false)],
+        vec![PriorityCandidate {
+            number: 1,
+            ..PriorityCandidate::default()
+        }],
         &[1],
         seed,
         &crate::priority_pick::WeightBonus::default(),

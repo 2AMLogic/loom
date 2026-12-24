@@ -127,6 +127,7 @@ def normalize_trial(
     ended_utc: str | None = None,
     void_reason: str | None = None,
     error: str | None = None,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fold a suite runner's own record into the batch schema. Never raises on odd input."""
     raw = raw if isinstance(raw, dict) else {}
@@ -170,6 +171,7 @@ def normalize_trial(
         "list_cost_usd": float(tel.get("list_cost_usd") or 0.0),
         "model_reported": sorted(tel.get("model_usage") or []),
         "prompts": _prompts(trial, raw),
+        "attempts": attempts or [],
         "started_utc": started_utc,
         "ended_utc": ended_utc or now_utc(),
         "telemetry": tel,
