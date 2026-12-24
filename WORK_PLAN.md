@@ -7,11 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T15:22:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T16:48:48Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
+- **#16311**: feat: scope Codex, tier-3 and native-harness launches like Claude *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
@@ -22,7 +23,9 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once *(held: champion merge-risk hold)*
 - **#17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763) *(held: champion merge-risk hold)*
 - **#17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629) *(held: champion merge-risk hold)*
+- **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository *(held: champion merge-risk hold)*
+- **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -90,6 +93,7 @@ Issues currently being built (`loom:building`).
 - **#17678**: Seat pass: free idle Cargo output in a checkout's own ignored target/
 - **#17691**: Champion re-runs every ~2 minutes on an approved PR it just rejected for a merge conflict
 - **#17693**: Seat pass can delete edits in a clone whose core.worktree points elsewhere
+- **#17762**: Build-tree proof and ownership do not understand the cargo 1.100.0 target layout
 - **#17763**: forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
 
@@ -97,13 +101,13 @@ Issues currently being built (`loom:building`).
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#16311**: feat: scope Codex, tier-3 and native-harness launches like Claude *(held)*
-- **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778)
+- **#17798**: build-tree: read the target layout of cargo 1.100 (#17762)
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
+- **#16311**: feat: scope Codex, tier-3 and native-harness launches like Claude — closes #16272 *(held: champion merge-risk hold)*
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof — closes #17157 *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
@@ -114,7 +118,9 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once — closes #17691 *(held: champion merge-risk hold)*
 - **#17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763) — closes #17763 *(held: champion merge-risk hold)*
 - **#17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629) — closes #17629 *(held: champion merge-risk hold)*
+- **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) — closes #17778 *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository — closes #17657 *(held: champion merge-risk hold)*
+- **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -255,14 +261,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 11 |
+| Operator merge-risk holds | 14 |
 | Very important | 3 |
 | Important | 24 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 12 |
+| In Progress (`loom:building`) | 13 |
 | Held, no other bucket | 26 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 11 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 14 |
 | Curated | 116 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
