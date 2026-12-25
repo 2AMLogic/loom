@@ -9,12 +9,22 @@ use crate::stale_token_retry::tests::{calls, counting_refresh, refusing_gh, REFU
 
 const SHA: &str = "5555555555555555555555555555555555555555";
 
+fn live_pr() -> ConflictPr {
+    ConflictPr {
+        number: 8909,
+        head_sha: Some(SHA.into()),
+        mergeable: Mergeable::Conflicting,
+        labels: vec![REVIEW_REQUESTED.into()],
+        updated_at: None,
+    }
+}
+
 #[test]
 fn both_flag_writes_land_each_on_its_own_retry() {
     let dir = tempfile::tempdir().unwrap();
     let (gh, log) = refusing_gh(dir.path(), false);
     let refreshed = counting_refresh(true);
-    flag(&gh, dir.path(), 8909, SHA, &[REVIEW_REQUESTED]).unwrap();
+    flag(&gh, dir.path(), 8909, SHA, || Some(live_pr())).unwrap();
     set_test_refresh(None);
     assert_eq!(calls(&log, "pr comment 8909"), 2, "the comment: refused, then landed");
     assert_eq!(calls(&log, "pr edit 8909"), 2, "the relabel: refused, then landed");
@@ -36,10 +46,22 @@ fn a_comment_refused_twice_aborts_before_the_relabel() {
     let dir = tempfile::tempdir().unwrap();
     let (gh, log) = refusing_gh(dir.path(), true);
     let refreshed = counting_refresh(true);
-    let err = flag(&gh, dir.path(), 8909, SHA, &[REVIEW_REQUESTED]).unwrap_err();
+    let err = flag(&gh, dir.path(), 8909, SHA, || Some(live_pr())).unwrap_err();
     set_test_refresh(None);
     assert!(err.to_string().contains(REFUSED), "{err}");
     assert_eq!((calls(&log, "pr comment 8909"), calls(&log, "pr edit 8909")), (2, 0));
+    assert_eq!(refreshed.get(), 1);
+}
+
+#[test]
+fn a_flag_write_retry_rechecks_eligibility_after_remint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, log) = refusing_gh(dir.path(), false);
+    let refreshed = counting_refresh(true);
+    let result = flag(&gh, dir.path(), 8909, SHA, || (refreshed.get() == 0).then(live_pr));
+    set_test_refresh(None);
+    assert_eq!(result.unwrap(), None);
+    assert_eq!((calls(&log, "pr comment 8909"), calls(&log, "pr edit 8909")), (1, 0));
     assert_eq!(refreshed.get(), 1);
 }
 

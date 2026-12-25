@@ -17,18 +17,17 @@
 //!
 //! # Why the last read is enough
 //!
-//! A read decides only once it shows this host's own notice or an older one
-//! ([`surplus`]); until then it is a replica that lags the post, and is
-//! repeated. Of any two notices, the host whose post landed second therefore
-//! reads a thread holding both, and deletes the newer. The oldest is never
-//! deleted, because no host reads one older than it.
+//! A read must confirm the same conflict boundary as the pre-post read and
+//! show this host's post when its id is known ([`surplus`]). Otherwise a
+//! lagging read could mistake a notice from an earlier conflict at the same
+//! head for the one to keep. Within the confirmed conflict, hosts keep the
+//! oldest notice and delete only duplicates visible in the thread.
 
 use std::path::Path;
 use std::time::Duration;
 
 use super::super::merge_sequence::landing::{comment_api, fetch_thread_as, ThreadComment};
-use super::super::VERDICT_MARKER_PREFIX;
-use super::{carries_state_marker, BASE_CONFLICT_MARKER};
+use super::{conflict_comment, ConflictComment};
 use crate::forge_identity::FleetLogins;
 
 /// How often [`settle`] reads the thread before it gives up.
@@ -43,27 +42,33 @@ pub(super) fn read(gh_bin: &Path, root: &Path, number: u32) -> Option<Vec<Thread
     fetch_thread_as("review_conflict.notices", gh_bin, root, number)
 }
 
-/// Is `comment` a notice this pass wrote for `head_sha`? It must open with the
-/// marker: a comment that quotes a notice is not one (and is never deleted).
-fn is_notice_for(comment: &ThreadComment, head_sha: &str) -> bool {
-    let body = comment.body.trim_start();
-    body.starts_with(BASE_CONFLICT_MARKER)
-        && body.contains(&format!("{VERDICT_MARKER_PREFIX}{head_sha} "))
+pub(super) struct Standing<'a> {
+    /// The state change preceding these notices, if one has been recorded.
+    pub(super) boundary: Option<&'a ThreadComment>,
+    pub(super) notices: Vec<&'a ThreadComment>,
 }
 
 /// The notices for the conflict that stands at `head_sha` now, oldest first.
 /// A `cleared` marker, a later verdict or a notice for another head ends the
 /// conflict that the notices before it describe, so a conflict that comes back
 /// at the same head has no standing notice and gets a new one.
-pub(super) fn standing<'a>(thread: &'a [ThreadComment], head_sha: &str) -> Vec<&'a ThreadComment> {
-    let mut notices: Vec<_> = thread
-        .iter()
-        .rev()
-        .filter(|c| carries_state_marker(&c.body))
-        .take_while(|c| is_notice_for(c, head_sha))
-        .collect();
+pub(super) fn standing<'a>(thread: &'a [ThreadComment], head_sha: &str) -> Standing<'a> {
+    let mut notices = Vec::new();
+    let mut boundary = None;
+    for comment in thread.iter().rev() {
+        match conflict_comment(&comment.body) {
+            Some(ConflictComment::Flagged(Some(head))) if head == head_sha => {
+                notices.push(comment);
+            }
+            Some(_) => {
+                boundary = Some(comment);
+                break;
+            }
+            None => {}
+        }
+    }
     notices.reverse();
-    notices
+    Standing { boundary, notices }
 }
 
 /// The id of the comment `gh pr comment` just posted, from the URL it prints.
@@ -77,27 +82,28 @@ pub(super) fn posted_id(stdout: &[u8]) -> Option<u64> {
 /// that this host posted `own` (`None`: posted, but `gh` printed no id).
 /// Another host's copy is deleted only when `fleet` knows its author.
 ///
-/// `None` when `thread` shows neither `own` nor an older notice: it was read
-/// before this host's post reached it, so it may be missing others too.
+/// `None` if the read cannot confirm the conflict this pass posted about.
 fn surplus(
     thread: &[ThreadComment],
     head_sha: &str,
+    before_post: Option<&ThreadComment>,
     own: Option<u64>,
     fleet: impl Fn(&str) -> bool,
 ) -> Option<Vec<u64>> {
-    let notices = standing(thread, head_sha);
-    let oldest = notices.iter().filter_map(|c| c.id).min();
-    let keep = match (oldest, own) {
-        (Some(oldest), Some(own)) if oldest > own => return None,
-        (None, Some(_)) => return None,
-        (None, None) => return Some(Vec::new()),
-        (Some(oldest), _) => oldest,
-    };
+    let Standing { boundary, notices } = standing(thread, head_sha);
+    if before_post.is_some_and(|c| c.id.is_none())
+        || boundary.map(|c| c.id) != before_post.map(|c| c.id)
+        || own.is_some_and(|id| !notices.iter().any(|c| c.id == Some(id)))
+    {
+        return None;
+    }
+    let keep = notices.iter().filter_map(|c| c.id).min()?;
     let mut delete: Vec<u64> = notices
         .iter()
-        .filter(|c| c.author.as_deref().is_some_and(&fleet))
+        .filter(|c| {
+            own.is_some_and(|id| c.id == Some(id)) || c.author.as_deref().is_some_and(&fleet)
+        })
         .filter_map(|c| c.id)
-        .chain(own)
         .filter(|id| *id != keep)
         .collect();
     delete.sort_unstable();
@@ -108,15 +114,22 @@ fn surplus(
 /// This host just posted a notice for `head_sha`: leave one on the thread.
 /// See the module docs. Best effort: the conflict is already flagged, so a
 /// failure here costs a duplicate, never the flag.
-pub(super) fn settle(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, own: Option<u64>) {
+pub(super) fn settle(
+    gh_bin: &Path,
+    root: &Path,
+    number: u32,
+    head_sha: &str,
+    before_post: Option<&ThreadComment>,
+    own: Option<u64>,
+) {
     let fleet = FleetLogins::for_root(root);
     for attempt in 0..SETTLE_READS {
         if attempt > 0 {
             std::thread::sleep(SETTLE_PAUSE);
         }
-        let Some(delete) = read(gh_bin, root, number)
-            .and_then(|thread| surplus(&thread, head_sha, own, |login| fleet.contains(login)))
-        else {
+        let Some(delete) = read(gh_bin, root, number).and_then(|thread| {
+            surplus(&thread, head_sha, before_post, own, |login| fleet.contains(login))
+        }) else {
             continue;
         };
         let failed = delete

@@ -8,8 +8,8 @@
 
 use super::super::{
     flag_comment_body, reconcile_review_conflicts, ReviewConflictStats, APPROVED,
-    BASE_CONFLICT_CLEARED_MARKER, CHANGES_REQUESTED, MERGE_CONFLICT, REVIEW_CONFLICT_ENABLED_ENV,
-    REVIEW_REQUESTED,
+    BASE_CONFLICT_CLEARED_MARKER, BASE_CONFLICT_MARKER, CHANGES_REQUESTED, MERGE_CONFLICT,
+    REVIEW_CONFLICT_ENABLED_ENV, REVIEW_REQUESTED, VERDICT_MARKER_PREFIX,
 };
 use super::*;
 use crate::claim_reconciliation::open_pr_listing::test_support::{listing, row};
@@ -45,62 +45,118 @@ fn cleared(id: u64) -> ThreadComment {
     comment(id, format!("{BASE_CONFLICT_CLEARED_MARKER}\nback to review"))
 }
 
-fn ids(notices: &[&ThreadComment]) -> Vec<u64> {
-    notices.iter().filter_map(|c| c.id).collect()
+fn standing_ids(thread: &[ThreadComment], head_sha: &str) -> Vec<u64> {
+    standing(thread, head_sha)
+        .notices
+        .iter()
+        .filter_map(|c| c.id)
+        .collect()
 }
 
 #[test]
 fn a_notice_stands_until_the_conflict_it_describes_has_ended() {
     let chatter = comment(9, "just a comment");
-    assert_eq!(ids(&standing(&[notice(1), chatter.clone()], HEAD)), [1]);
-    assert_eq!(ids(&standing(&[notice(1), notice(2), chatter.clone()], HEAD)), [1, 2]);
+    assert_eq!(standing_ids(&[notice(1), chatter.clone()], HEAD), [1]);
+    assert_eq!(standing_ids(&[notice(1), notice(2), chatter.clone()], HEAD), [1, 2]);
     // Cleared, or superseded by a verdict: the next conflict needs its own.
-    assert!(standing(&[notice(1), cleared(2)], HEAD).is_empty());
-    assert!(standing(&[notice(1), verdict(2)], HEAD).is_empty());
+    assert!(standing_ids(&[notice(1), cleared(2)], HEAD).is_empty());
+    assert!(standing_ids(&[notice(1), verdict(2)], HEAD).is_empty());
     // It got its own: only that one stands.
-    assert_eq!(ids(&standing(&[notice(1), cleared(2), notice(3)], HEAD)), [3]);
+    assert_eq!(standing_ids(&[notice(1), cleared(2), notice(3)], HEAD), [3]);
     // Another head's notice is another conflict.
-    assert!(standing(&[notice(1)], OTHER).is_empty());
-    assert!(standing(&[chatter], HEAD).is_empty());
-    assert!(standing(&[], HEAD).is_empty());
+    assert!(standing_ids(&[notice(1)], OTHER).is_empty());
+    assert!(standing_ids(&[chatter], HEAD).is_empty());
+    assert!(standing_ids(&[], HEAD).is_empty());
 }
 
 #[test]
-fn a_comment_quoting_a_notice_is_not_one() {
-    let quote = comment(1, format!("see this:\n{}", flag_comment_body(HEAD)));
-    assert!(standing(&[quote], HEAD).is_empty());
+fn quoted_markers_do_not_end_a_standing_conflict() {
+    for body in [
+        format!("see this: {BASE_CONFLICT_MARKER}"),
+        format!("see this:\n{}", flag_comment_body(HEAD)),
+        format!("example:\n```\n{}\n```", flag_comment_body(HEAD)),
+        format!("> {BASE_CONFLICT_MARKER}\n> {VERDICT_MARKER_PREFIX}{HEAD} verdict=approved -->"),
+        format!("a quoted verdict: `{VERDICT_MARKER_PREFIX}{HEAD} verdict=approved -->`"),
+    ] {
+        let quote = comment(2, body);
+        assert!(standing_ids(std::slice::from_ref(&quote), HEAD).is_empty());
+        assert_eq!(standing_ids(&[notice(1), quote.clone()], HEAD), [1], "{:?}", quote.body);
+    }
+    // A real verdict can follow a quoted flag in the same comment.
+    let body = format!("see this:\n{}\n\n{}", flag_comment_body(HEAD), verdict(2).body);
+    assert!(standing_ids(&[notice(1), comment(2, body)], HEAD).is_empty());
 }
 
 #[test]
 fn every_host_deletes_all_but_the_oldest() {
     let thread = [notice(1), notice(2), notice(3)];
     for own in 1..=3 {
-        assert_eq!(surplus(&thread, HEAD, Some(own), |_| true), Some(vec![2, 3]), "{own}");
+        assert_eq!(surplus(&thread, HEAD, None, Some(own), |_| true), Some(vec![2, 3]), "{own}");
     }
-    assert_eq!(surplus(&[notice(1)], HEAD, Some(1), |_| true), Some(vec![]));
+    assert_eq!(surplus(&[notice(1)], HEAD, None, Some(1), |_| true), Some(vec![]));
     // An earlier conflict's notice is history, not a duplicate.
     assert_eq!(
-        surplus(&[notice(1), cleared(2), notice(3), notice(4)], HEAD, Some(4), |_| true),
+        surplus(
+            &[notice(1), cleared(2), notice(3), notice(4)],
+            HEAD,
+            Some(&cleared(2)),
+            Some(4),
+            |_| true
+        ),
         Some(vec![4])
     );
 }
 
 #[test]
 fn a_read_older_than_the_post_decides_nothing() {
-    assert_eq!(surplus(&[], HEAD, Some(2), |_| true), None);
-    assert_eq!(surplus(&[notice(3)], HEAD, Some(2), |_| true), None);
-    // An older notice settles it, whether or not our own is visible yet.
-    assert_eq!(surplus(&[notice(1)], HEAD, Some(2), |_| true), Some(vec![2]));
+    for thread in [vec![], vec![notice(3)], vec![notice(1)]] {
+        assert_eq!(surplus(&thread, HEAD, None, Some(2), |_| true), None);
+    }
+}
+
+#[test]
+fn a_read_missing_the_conflict_boundary_cannot_remove_the_new_notice() {
+    let boundary = cleared(51);
+    for thread in [vec![notice(50)], vec![notice(50), notice(101)]] {
+        assert_eq!(surplus(&thread, HEAD, Some(&boundary), Some(101), |_| true), None);
+    }
+    assert_eq!(
+        surplus(
+            &[notice(50), boundary.clone(), notice(101)],
+            HEAD,
+            Some(&boundary),
+            Some(101),
+            |_| true
+        ),
+        Some(vec![])
+    );
+    assert_eq!(
+        surplus(
+            &[
+                notice(50),
+                boundary.clone(),
+                notice(101),
+                cleared(102),
+                notice(103),
+                notice(104)
+            ],
+            HEAD,
+            Some(&boundary),
+            Some(101),
+            |_| true
+        ),
+        None
+    );
 }
 
 #[test]
 fn an_unknown_accounts_notice_is_left_alone_but_our_own_is_not() {
     let thread = [notice(1), notice(2), notice(3)];
-    assert_eq!(surplus(&thread, HEAD, Some(2), |_| false), Some(vec![2]));
-    assert_eq!(surplus(&thread, HEAD, Some(1), |_| false), Some(vec![]));
+    assert_eq!(surplus(&thread, HEAD, None, Some(2), |_| false), Some(vec![2]));
+    assert_eq!(surplus(&thread, HEAD, None, Some(1), |_| false), Some(vec![]));
     // `gh` printed no id: what the fleet wrote is still tidied.
-    assert_eq!(surplus(&thread, HEAD, None, |_| true), Some(vec![2, 3]));
-    assert_eq!(surplus(&[], HEAD, None, |_| true), Some(vec![]));
+    assert_eq!(surplus(&thread, HEAD, None, None, |_| true), Some(vec![2, 3]));
+    assert_eq!(surplus(&[], HEAD, None, None, |_| true), None);
 }
 
 #[test]
@@ -117,11 +173,13 @@ fn the_posted_id_is_the_one_in_the_url_gh_prints() {
 /// single-PR read, the comments and every write act on the live files.
 ///
 /// Switches, each a file in the state directory (`<h>` is a host number):
-/// `barrier` (N: a host's first comments read waits until N hosts have made
-/// theirs), `lag-<h>` (N: after its post, the host's next N comments reads
-/// still answer what it read before), and `fail-<verb>-<h>` (N: the host's
+/// `barrier` (N: each post waits for N hosts to attempt posting), `lag-<h>`
+/// (N: after its post, the host's next N comments reads answer the pre-post
+/// snapshot or the supplied `stale-thread-<h>`), and `fail-<verb>-<h>` (N: the host's
 /// Nth such call from now fails; the verbs are `pull`, `comments`, `edit` and
-/// `delete`).
+/// `delete`). The first thread read and the post can change live PR state
+/// using the `after-read-labels-<h>`, `after-post-labels-<h>` and
+/// `after-post-head-<h>` fixtures.
 struct Forge {
     dir: tempfile::TempDir,
     _env: EnvGuard,
@@ -149,29 +207,42 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "$S/listing.json" ;;
   api*'/pulls/7'*)
     fail_once pull
+    lock
     labels=$(sed 's/.*/{"name":"&"}/' "$S/labels" | paste -sd, -)
     printf 'HTTP/2.0 200 OK\r\n\r\n'
-    echo "{\"number\":7,\"state\":\"$(cat "$S/state")\",\"mergeable\":$(cat "$S/mergeable"),\"labels\":[$labels],\"head\":{\"sha\":\"$(cat "$S/head")\"}}" ;;
+    echo "{\"number\":7,\"state\":\"$(cat "$S/state")\",\"mergeable\":$(cat "$S/mergeable"),\"labels\":[$labels],\"head\":{\"sha\":\"$(cat "$S/head")\"}}"
+    unlock ;;
   api*'/issues/7/comments?per_page='*)
     fail_once comments
     if [ -s "$S/lag-$H" ] && [ -e "$S/posted-$H" ]; then
       left=$(cat "$S/lag-$H")
-      if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$S/lag-$H"; cat "$S/seen-$H"; exit 0; fi
+      if [ "$left" -gt 0 ]; then
+        echo $((left - 1)) > "$S/lag-$H"
+        if [ -e "$S/stale-thread-$H" ]; then cat "$S/stale-thread-$H"; else cat "$S/seen-$H"; fi
+        exit 0
+      fi
     fi
     lock; thread > "$S/now-$H"; unlock
     if [ ! -e "$S/seen-$H" ]; then
       cp "$S/now-$H" "$S/seen-$H"
-      if [ -e "$S/barrier" ]; then
-        : > "$S/arrived-$H"
-        until [ "$(ls "$S" | grep -c '^arrived-')" -ge "$(cat "$S/barrier")" ]; do sleep 0.01; done
-      fi
+      if [ -e "$S/after-read-labels-$H" ]; then cp "$S/after-read-labels-$H" "$S/labels"; fi
     fi
     cat "$S/now-$H" ;;
   'pr comment 7 --body '*)
+    if [ -e "$S/barrier" ]; then
+      : > "$S/arrived-$H"
+      for ((i=0; i<500; i++)); do
+        if [ "$(ls "$S" | grep -c '^arrived-')" -ge "$(cat "$S/barrier")" ]; then break; fi
+        sleep 0.01
+      done
+      if [ "$i" = 500 ]; then echo 'timed out waiting for concurrent posts' >&2; exit 1; fi
+    fi
     lock
     id=$(($(cat "$S/next") + 1)); echo "$id" > "$S/next"
     printf '{"id":%s,"user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"body":"%s"}\n' "$id" "${5//$'\n'/\\n}" > "$S/comments/$id"
     : > "$S/posted-$H"
+    if [ -e "$S/after-post-labels-$H" ]; then cp "$S/after-post-labels-$H" "$S/labels"; fi
+    if [ -e "$S/after-post-head-$H" ]; then cp "$S/after-post-head-$H" "$S/head"; fi
     unlock
     echo "https://github.com/o/r/pull/7#issuecomment-$id" ;;
   'pr edit 7 '*)
@@ -187,7 +258,9 @@ case "$*" in
   api*'/issues/comments/'*' --method DELETE')
     fail_once delete
     id="${2##*/}"
-    rm "$S/comments/$id" 2>/dev/null || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; } ;;
+    lock
+    if rm "$S/comments/$id" 2>/dev/null; then unlock
+    else unlock; echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi ;;
   *) echo "unexpected: $*" >&2; exit 97 ;;
 esac
 "##;
@@ -264,9 +337,12 @@ impl Forge {
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| {
-                std::fs::read_to_string(p)
-                    .unwrap()
-                    .contains(BASE_CONFLICT_MARKER)
+                let comment: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+                matches!(
+                    comment["body"].as_str().and_then(conflict_comment),
+                    Some(ConflictComment::Flagged(_))
+                )
             })
             .map(|p| p.file_name().unwrap().to_str().unwrap().parse().unwrap())
             .collect();
@@ -330,7 +406,7 @@ fn hosts_that_all_look_before_any_posts_leave_one_notice() {
         assert_eq!(forge.calls("pr comment"), hosts as usize, "the race happened");
         assert_eq!(forge.notices(), [101], "{hosts} hosts");
         assert_eq!(forge.labels(), FLAGGED, "{hosts} hosts");
-        assert!(stats.iter().all(|s| s.flagged == 1), "{stats:?}");
+        assert!(stats.iter().any(|s| s.flagged == 1), "{stats:?}");
     }
 }
 
@@ -381,6 +457,65 @@ fn a_later_pass_finishes_a_half_done_flag_without_a_second_notice() {
 
 #[test]
 #[serial]
+fn quoting_a_standing_notice_does_not_make_the_next_pass_post_again() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(50));
+    forge.put(&comment(51, format!("see this: {BASE_CONFLICT_MARKER}")));
+
+    assert_eq!(forge.pass(1).flagged, 1);
+    assert_eq!(forge.calls("pr comment"), 0);
+    assert_eq!(forge.notices(), [50]);
+    assert_eq!(forge.labels(), FLAGGED);
+}
+
+#[test]
+#[serial]
+fn a_claim_during_the_thread_read_prevents_both_flag_writes() {
+    for existing_notice in [false, true] {
+        let forge = Forge::new(&[REVIEW_REQUESTED]);
+        if existing_notice {
+            forge.put(&notice(50));
+        }
+        forge.set("after-read-labels-1", "loom:review-requested\nloom:reviewing\n");
+        assert_eq!(forge.pass(1).flagged, 0);
+        assert_eq!(forge.writes(), 0);
+        assert_eq!(forge.labels(), [REVIEW_REQUESTED, "loom:reviewing"]);
+    }
+}
+
+#[test]
+#[serial]
+fn a_claim_or_head_move_after_posting_prevents_relabeling() {
+    for (fixture, value, labels) in [
+        (
+            "after-post-labels-1",
+            "loom:review-requested\nloom:reviewing\n",
+            &[REVIEW_REQUESTED, "loom:reviewing"][..],
+        ),
+        (
+            "after-post-labels-1",
+            "loom:blocked\nloom:review-requested\n",
+            &["loom:blocked", REVIEW_REQUESTED][..],
+        ),
+        (
+            "after-post-labels-1",
+            "loom:review-requested\nloom:sequenced\n",
+            &[REVIEW_REQUESTED, "loom:sequenced"][..],
+        ),
+        ("after-post-head-1", OTHER, &[REVIEW_REQUESTED][..]),
+    ] {
+        let forge = Forge::new(&[REVIEW_REQUESTED]);
+        forge.set(fixture, value);
+        assert_eq!(forge.pass(1).flagged, 0, "{fixture}={value}");
+        assert_eq!(forge.calls("pr comment"), 1);
+        assert_eq!(forge.calls("pr edit"), 0);
+        assert_eq!(forge.notices(), [101]);
+        assert_eq!(forge.labels(), labels);
+    }
+}
+
+#[test]
+#[serial]
 fn a_pr_that_moved_on_since_the_listing_gets_nothing() {
     let labels: [&[&str]; 6] = [
         &[REVIEW_REQUESTED, "loom:reviewing"],
@@ -414,10 +549,16 @@ fn a_pr_that_moved_on_since_the_listing_gets_nothing() {
 #[test]
 #[serial]
 fn the_labels_removed_are_the_live_ones() {
-    let forge = Forge::new(&[REVIEW_REQUESTED]);
-    forge.labelled(&[APPROVED]);
-    assert_eq!(forge.pass(1).flagged, 1);
-    assert_eq!(forge.labels(), FLAGGED);
+    for after_post in [false, true] {
+        let forge = Forge::new(&[REVIEW_REQUESTED]);
+        if after_post {
+            forge.set("after-post-labels-1", "loom:pr\n");
+        } else {
+            forge.labelled(&[APPROVED]);
+        }
+        assert_eq!(forge.pass(1).flagged, 1);
+        assert_eq!(forge.labels(), FLAGGED);
+    }
 }
 
 #[test]
@@ -440,13 +581,39 @@ fn a_conflict_that_returns_at_the_same_head_gets_a_new_notice() {
     }
 }
 
+#[test]
+#[serial]
+fn cleanup_that_only_sees_the_previous_conflict_keeps_the_new_notice() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(50));
+    forge.put(&cleared(51));
+    let old_comment = std::fs::read_to_string(forge.state("comments/50")).unwrap();
+    forge.set("stale-thread-1", &format!("[{old_comment}]"));
+    forge.set("lag-1", &SETTLE_READS.to_string());
+
+    assert_eq!(forge.pass(1).flagged, 1);
+    assert_eq!(forge.notices(), [50, 101]);
+    assert_eq!(forge.calls("--method DELETE"), 0);
+
+    forge.set("mergeable", "true");
+    forge.set("listing.json", &listing(&[row(PR, &FLAGGED).sha(HEAD)]));
+    assert_eq!(forge.pass(2).cleared, 1);
+    assert_eq!(forge.labels(), [REVIEW_REQUESTED]);
+}
+
 /// An unreadable PR or thread writes nothing, and nothing is left behind that
 /// would stop the next pass.
 #[test]
 #[serial]
 fn a_failed_read_leaves_the_conflict_for_the_next_pass() {
-    // `pull` 1 is the pass's mergeability read, 2 the re-read before the write.
-    for (read, nth) in [("pull", "1"), ("pull", "2"), ("comments", "1")] {
+    // The three `pull` reads precede the comment: mergeability, transition
+    // eligibility, and the check after reading the thread.
+    for (read, nth) in [
+        ("pull", "1"),
+        ("pull", "2"),
+        ("pull", "3"),
+        ("comments", "1"),
+    ] {
         let forge = Forge::new(&[REVIEW_REQUESTED]);
         forge.set(&format!("fail-{read}-1"), nth);
         assert_eq!(forge.pass(1).flagged, 0, "{read}");
@@ -457,4 +624,18 @@ fn a_failed_read_leaves_the_conflict_for_the_next_pass() {
             (1, FLAGGED.map(String::from).to_vec())
         );
     }
+}
+
+#[test]
+#[serial]
+fn a_failed_post_comment_recheck_leaves_the_labels_for_a_later_pass() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.set("fail-pull-1", "4");
+    assert_eq!(forge.pass(1).flagged, 0);
+    assert_eq!(forge.calls("pr edit"), 0);
+    assert_eq!(forge.notices(), [101]);
+
+    assert_eq!(forge.pass(2).flagged, 1);
+    assert_eq!(forge.calls("pr comment"), 1);
+    assert_eq!(forge.labels(), FLAGGED);
 }
