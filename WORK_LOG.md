@@ -19,6 +19,27 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #17827**: fix: delete the keychain credential clone with its agent config dir
+- **PR #17810**: fix(private-workspace): give the Docker fixture its Git trust through config, not the environment
+- **PR #16311**: feat: scope Codex, tier-3 and native-harness launches like Claude
+- **PR #17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629)
+- **PR #17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag
+- **PR #17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator
+- **PR #17798**: build-tree: read the target layout of cargo 1.100 (#17762)
+- **PR #17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763)
+- **PR #17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812)
+- **PR #17819**: fix(guard): treat a + refspec, an f-cluster and --mirror as forced pushes (#17809)
+- **PR #17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778)
+- **PR #17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository
+- **Issue #16272** (closed): Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude
+- **Issue #17629** (closed): Port sweep-lease-renew.sh (start, renew-once, stop) to loom-daemon lease verbs behind a thin exec stub
+- **Issue #17470** (closed): Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
+- **Issue #17762** (closed): Build-tree proof and ownership do not understand the cargo 1.100.0 target layout
+- **Issue #17763** (closed): forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
+- **Issue #17812** (closed): ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval
+- **Issue #17809** (closed): Destructive-command guard misses a forced push written as a + refspec
+- **Issue #17778** (closed): Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
+- **Issue #17657** (closed): seat-reclaim: evicting an idle clone's working tree deletes Git repositories nested in ignored folders
 - **PR #17825**: fix(ci): skip the ci-daily report job off the default branch
 
 ### 2026-12-24
