@@ -994,6 +994,8 @@ fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<H
                 analyze_str(&w.text, home, depth + 1, hits);
             }
         }
+        // `argv_text` prefixes `$()` to a substituted word that would read as
+        // `/` or home. Every rule sees that sentinel, not only the `find` one.
         let argv: Vec<String> = seg
             .iter()
             .filter(|w| w.kind == WordKind::Plain)
