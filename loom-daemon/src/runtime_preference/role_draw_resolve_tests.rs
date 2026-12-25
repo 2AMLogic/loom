@@ -6,11 +6,17 @@
 //! Here a launched attempt that fails is recorded exactly as
 //! `role_runner::launch::hold_feed` records it, and the next role tick must
 //! draw from the attempt-2 table and land on Claude.
+use super::launch_failure_hold as hold;
 use super::role_draw::{self, attempts};
 use super::tests::{fixture, provision_claude_pool, write_config, ClearedRuntimeEnv};
 use super::{
-    resolve_for_dispatch, resolve_runtime_for, Decision, DispatchContext, Intent, PreferenceSource,
+    resolve_for_dispatch, resolve_runtime_for, Decision, DispatchContext, Intent, NoContainment,
+    PreferenceSource, Tap,
 };
+use crate::step_role::StepRole;
+use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest};
+use crate::sweep_registry::test_support::fixture_registry;
+use crate::sweep_registry::SweepRegistry;
 use serde_json::json;
 use std::path::Path;
 
@@ -42,6 +48,7 @@ fn role_tick() -> DispatchContext<'static> {
     DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
+        tracked_attempt: true,
         ..Default::default()
     }
 }
@@ -283,6 +290,7 @@ fn dispatch_tick(root: &Path, role: &str) -> (Option<String>, role_draw::RoleDra
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: true,
+        tracked_attempt: true,
         ..Default::default()
     };
     let Decision::Preference {
@@ -398,4 +406,76 @@ fn a_pick_that_never_launches_gives_its_slot_back() {
     let (runtime, _) = role_draw::with_seed(7, || dispatch_tick(dir.path(), "builder"));
     std::env::remove_var(reservation::RESERVATION_STALE_SECS_ENV);
     assert_eq!(runtime.as_deref(), Some("opencode"));
+}
+
+/// One Champion stage step's launch resolution, through the path step spawn
+/// takes (`resolve_step_launch` → `runtime_preflight::check`).
+fn champion_step(root: &Path, role: StepRole) -> Result<role_draw::RoleDrawRecord, StepRefusal> {
+    let mut config = fixture_registry(root).0.config().clone();
+    // Off, so the step is admitted and drawn as a real launch is, which needs
+    // the role's command installed.
+    config.skip_label_flip = false;
+    let commands = root.join(".claude/commands/loom");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("champion.md"), "# /loom:champion (test fixture)\n").unwrap();
+    let request = StepSpawnRequest::new(7, role);
+    let launch = SweepRegistry::resolve_step_launch(&config, &request, None)?;
+    let stamp = launch.admission.admitted.unwrap().preference.unwrap();
+    Ok(*stamp.draw.expect("a draw record"))
+}
+
+/// #17838: Champion is the one step role that also runs role ticks, under the
+/// same role name, so its steps must not read the count those ticks write.
+#[test]
+#[serial_test::serial]
+fn a_stage_step_draws_attempt_one_while_the_role_tick_draws_its_tracked_attempt() {
+    let _env = DrawEnv::new();
+    let dir = workspace(&json!({"roleDraw": {"champion": {
+        "1": {"claude/opus": 100}, "2": {"claude/fable": 100}}}}));
+    attempts::record_failure(dir.path(), "champion");
+
+    for role in [StepRole::ChampionPromote, StepRole::ChampionMerge] {
+        let draw = champion_step(dir.path(), role).unwrap();
+        assert_eq!((draw.attempt, draw.model.as_deref()), (1, Some("opus")), "{role}");
+    }
+
+    let tick = crate::role_runner::runtime_preflight::check(
+        dir.path(),
+        &dir.path().join(".loom/logs"),
+        "champion",
+        Some(&crate::runtime_admission::resolve_and_admit(dir.path(), "champion", None)),
+        &mut NoContainment,
+        None,
+        None,
+        &[],
+        true,
+    )
+    .unwrap();
+    let draw = tick.admitted.unwrap().preference.unwrap().draw.unwrap();
+    assert_eq!((draw.attempt, draw.model.as_deref()), (2, Some("fable")));
+}
+
+/// #17838 changes only which attempt a step draws: a step still passes over a
+/// tap under the launch-failure hold that role ticks armed (#11453).
+#[test]
+#[serial_test::serial]
+fn a_stage_step_still_consults_the_launch_failure_hold() {
+    let _env = DrawEnv::new();
+    let dir = workspace(&json!({"roleDraw": {"champion": {"1": {"claude/opus": 100}}}}));
+    assert!(champion_step(dir.path(), StepRole::ChampionPromote).is_ok());
+
+    let tap = Tap {
+        runtime: "claude".into(),
+        model_profile: None,
+        model: Some("opus".into()),
+    };
+    let config = crate::config_resolver::resolve_effective_config(dir.path());
+    let key = hold::Key::new(dir.path(), "champion", &tap);
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    for _ in 0..2 {
+        hold::record_failure(&key, "toolless-launch", hold::fingerprint(&config, &tap), now);
+    }
+
+    let refusal = champion_step(dir.path(), StepRole::ChampionPromote).unwrap_err();
+    assert!(refusal.detail.contains("launch-failure-hold"), "{refusal}");
 }

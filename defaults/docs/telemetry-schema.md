@@ -1002,12 +1002,13 @@ same key and the same rules, so step duration and load can be read by size:
   and final picks differ, is unavailable for comparison. The skip list is
   also absent when the first roll won and nothing was skipped. **Not
   `loom.step.draw_attempt`**: that is the 1-based item redraw count within a
-  dispatch slot. Stage steps draw attempt 1 (no failure feed, #14235), so
-  `loom.role_draw.attempt` on this span stays `1` until one lands.
+  dispatch slot. Stage steps have no failure feed (declined, #14235), so
+  `loom.role_draw.attempt` on this span is `1`, also where the role runs ticks
+  that have failed.
   **Escalation rate**: for role ticks, count `loom.role_attempt` spans with
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
-  stays flat at attempt 1 until #14235.
+  does not measure step escalation.
 - **GLM-to-Codex escalation** (#16802). After two Builder attempts on an issue
   ran on the GLM route (OpenCode) and failed, the issue's next Builder draw is
   pinned to Codex. That attempt's `loom.dispatch.step` span — refused or
@@ -3045,6 +3046,7 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 | `doctor_grant.issued` span | instant, its own root, through the ops sink; one per operator cycle grant (Issue #17447) a daemon first sees standing — authorized by a human operator and not yet consumed — at the PR's current head. Emitted by the step gather, once per grant per daemon (a process-wide ledger keeps a repeated tick from emitting it again; it resets with the daemon) | `loom.repo`, `loom.pr_number`, `loom.doctor_grant.id` (the grant comment's id), `loom.doctor_grant.transition` (`issued`), `loom.head_sha` (the granted head), `loom.doctor_grant.cap` (`doctor_cycle_cap`, `review_thrash` or `none`: the cap the grant lifts as the markers read it), `loom.doctor_grant.scope_chars` (the scope's length; its text is never emitted) | how many grants operators issue, on which PRs and against which cap. Status `ok` |
 | `doctor_grant.consumed` span | instant, its own root, through the ops sink; one per consumption (Issue #17447), emitted by the step spawn that spent the grant to dispatch its Doctor pass — the one writer, so the span is single across hosts | as `doctor_grant.issued`, with `loom.doctor_grant.transition` = `consumed` and `loom.doctor_grant.cap` = `consumed` | which granted passes actually ran, and how long a grant stood between issue and consumption (the two spans' instants). Status `ok` |
 | `doctor_grant.expired` span | instant, its own root, through the ops sink; one per unspent grant superseded by a newer operator grant or observed at a different verified PR head (#17447), once per grant per daemon. An unavailable head leaves expiration by head movement undecided | as `doctor_grant.issued`, with `loom.doctor_grant.transition` = `expired` | grants that went stale before a pass was drawn — a push racing the draw, or a grant nobody could use. Status `ok` |
+| `doctor_grant.refused` span | instant, its own root, through the ops sink; one per grant and reason (Issue #17778) for a grant that stands at the PR's current head while the step engine draws no Doctor step under it: the pass the operator authorized cannot run. Emitted by the step gather, once per grant and reason per daemon (a repeated tick does not emit it again; a new reason does; the ledger resets with the daemon). A grant at another head, or on a PR the cap no longer stops, is not a refusal | as `doctor_grant.issued`, with `loom.doctor_grant.transition` = `refused` and `loom.doctor_grant.refusal`: `independent_park` (a park the grant does not lift: a person's park, one naming a blocker, a transient one), `unreleased_hold_record` (a Champion hold's park record that no trusted release of its kind postdates), `no_sweep_park` (no Champion hold stands and the body holds no park of the sweep's own), `operator_hold` (an operator label that is not the recovery routing), `frozen_label`, or `labels_not_grantable` (not `loom:changes-requested` with `loom:blocked`, or another park label beside them) | grants that were issued but could not run, and what stands in the way. Status `ok` |
 | `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it), and `loom.fleet_dispatch.hold_kind` (the step kind, e.g. `champion_hold_reevaluate`, whose inputs the hold stored; absent on a time-only hold, #16722). A claim refused because its inputs are unchanged has `reason` `unchanged_inputs` on the captain and `unchanged` on a worker, with the same hold keys; its `hold_rung` is the rung it re-armed. On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`, and for `skipped_unchanged`: a claim the captain refused because its inputs equal those of the last no-progress run of its kind, #16722) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. The captain's fleet-wide hold on content-creating writes (#17575) records each of its transitions in a captain span with `loom.fleet_dispatch.endpoint` `write-hold` and `result` `ok`: `reason` `content_creation_blocked` (a hold started, was extended or was re-armed by its own probe's refusal; `host` is the reporter, `hold_ms` the hold's length and `retry_after_s` its remaining seconds), `hold_ended` (its time passed and the probe claim was admitted; `assignment_id` is the probe's), or `probe_ok` / `probe_lost` (the probe's lease comment landed, or its host answered neither way within 120 s; `hold_ms` is then how long the hold stood). A claim refused behind it is a `/v1/claim` span with `reason` `write_held` on the captain and `loom.dispatch.reason` `captain_write_held` on the worker, with `retry_after_s`; the refusal that armed it is a `/v1/refuse` span with `reason` `content_creation_blocked`, the same reason on the worker's `loom.dispatch.step` span. The content-creation budget (#17578) adds `/v1/write-permit` to the endpoint set: `result` `granted` with `reason` = the permit's class (`verdict` / `proposal`), or `refused` with `reason` `write_held` or `write_queued` and `retry_after_s`; every grant carries `loom.assignment.id` = its `permit_id`, which its caller's `/v1/release` or `/v1/refuse` repeats. A claim refused for want of a permit is a `/v1/claim` span with `reason` `write_queued` on the captain and `loom.dispatch.reason` `captain_write_queued` on the worker, with `retry_after_s` (the seconds until one). A grant that deferred its lease comment (#17576: a merge, a review or a fix that starts on the captain's claim while the gate stands, its comment written afterwards through `/v1/write-permit`) is a `/v1/claim` or `/v1/next` span with `result` `granted` and `reason` `lease_deferred`, on the captain. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
 | `loom.burst` span | instant, its own root, through the ops sink; one per edge of a captain-managed burst (#17557): each record the fleet captain appends to its burst history, and each `burst on` / `off` a non-captain host refused; a scheduled occurrence's start, skip, refusal and expiry (#17559) ride the same span. Stamped at the instant the edge took effect — for an expiry that is the deadline, whenever the captain wrote it down. See [`daemon-reference.md`](daemon-reference.md#burst--loom-daemon-burst-17557) | `loom.burst.event` (`started` / `extended` / `stopped` / `expired` / `refused` / `skipped`), `loom.burst.interval` (the interval id; absent on a refusal with none running), `loom.burst.by` and `loom.burst.source` (who asked, and through what: `manual`; an expiry is `captain` / `deadline`; a scheduled occurrence's decision is `captain` / `schedule`), `loom.burst.reason` (the requester's one-line reason, cut to 256 bytes; `deadline reached` on an expiry), `loom.burst.started_at` and `loom.burst.until` (the interval's start and its deadline once the edge is applied, RFC 3339 UTC; on a refusal the deadline that stands), `loom.burst.previous_until` (on `extended`: the deadline it replaced), `loom.burst.requested_s` (the length asked for, seconds), `loom.burst.refusal` (on `refused`: `not_captain` / `no_captain` / `no_definition` / `invalid_definition` / `over_maximum` / `not_later` / `invalid_length`), `loom.burst.recorded_at` (on `expired`: when the captain wrote it down), and on a scheduled occurrence's records (#17559: `started`, `expired` and `refused` for the interval it started, and `skipped`) `loom.burst.occurrence` (the occurrence's identity: its scheduled start, RFC 3339 UTC) and on `skipped` `loom.burst.skip` (`window_missed` / `burst_active` / `cooldown` / `no_observation` / `stale_observation` / `missing_reading` / `weekly_reset` / `utilization`). Status is always `ok`: a refusal or a skip is the bound working |
 
@@ -5414,7 +5416,9 @@ newest status is never guessed into it.
 
 The JSON body holds `commit`, `reason`, `pr` (the entry the group was built
 for), `members`, `status_write` (`posted` / `unchanged` / `failed`),
-`status_confirmed` (true for `posted` and `unchanged`), `other_total` /
+`status_confirmed` (true for `posted` and `unchanged`; on a pending evaluation
+`unchanged` means the commit already shows `pending`, whatever its description,
+#17850), `other_total` /
 `other_success` / `other_pending` / `other_failure` (only when the context read
 succeeded), `at` and `loom` build provenance (there is no policy-version
 constant; a record whose provenance does not validate is not exported). A field
@@ -5742,6 +5746,123 @@ Query (refusals by repo and host, and since when): in SigNoz Logs, filter
 attribute `loom.kind = write_scope.refused`,
 group by `loom.repo` and `host.id` (add `loom.write_scope.reason` to split by
 cause), and take `min(timestamp)` per group for "since when".
+
+
+### `loom.fleet.sync` — one fleet-sync pass
+
+One OTLP log record per fleet-sync pass (Issue #17854), emitted by
+`fleet_sync::telemetry` from `fleet_sync::report` — the one place the
+**startup** pass and every **timer** pass go through once their snapshot is
+published — so a pass yields exactly one record whatever its halves found.
+Before this kind the daemon's fleet-store reads were visible in the store only
+as the forge calls they made (`invoke github` spans with
+`github.operation = fleet_store`): a pass that failed *before* that call (a
+reader credential that could not be set up) or *after* it (a roster that did
+not parse) left a `daemon.log` line, an event-bus record and, after several
+failing passes, a `fleet.sync-error` alert — and no row in SigNoz. Envelopes
+carry `schema_version: 12`. **OTLP-only.**
+
+**Scope.** The daemon process, on a host that reads a fleet store
+(`fleet.repo`). A host with no store runs no pass and emits none; the on-demand
+floor re-read (`fleet_sync::refresh_floor`) is not a pass and emits none
+either.
+
+| Field | Type | Notes |
+|---|---|---|
+| `pass` | string | `startup` or `timer` |
+| `outcome` | `ok` \| `error` | see below |
+| `reason` | string? | a value of the closed set below; present exactly when the pass is degraded (an error, or a cached snapshot); absent on a clean live pass |
+| `stage` | string? | which half of the pass `reason` describes: `config`, `roster`, `repo_config`, `floor`, or `pass` (the pass as a whole did not finish); present exactly when `reason` is |
+| `cached` | boolean | the config half's snapshot came from the cache rather than the forge |
+| `store_repo` | string | the store, `OWNER/REPO` |
+| `commit` | string? | the store commit the pass read; **absent** when none was read (a fetch failure with no cache, a pass that did not finish) — never a placeholder |
+| `host` | string | the host that ran the pass |
+| `at` | RFC3339 | when the pass started; the record time |
+| `loom` | object | the observing build's provenance (required; a record without valid provenance is not emitted) |
+
+**Outcome.** `error` when any of the `config`, `roster`, `floor` or
+`repo_config` halves recorded an error — the same four `FleetSyncStatus::errored`
+counts, including a failure that made no forge call at all — or when the pass
+did not finish (below). `reason` is then the class of the **first** errored half
+in the order `config`, `roster`, `repo_config`, `floor`, and `stage` names it: a
+failed fetch with no cache errors the config, roster and floor halves alike,
+and the record says `forge-*` at `config`, not `other` at `floor`. `ok` otherwise, **including a pass whose fetch
+failed and was served from the cache**: the host still runs the store's config,
+from the last commit the forge confirmed, so it is not an error — it is
+`cached = true` with the fetch failure's class in `reason` at stage `config`.
+The run-state half (`state.error`, which also carries the benign "nothing to
+enforce" note) is deliberately not an error here; an unreadable run state is
+the `fleet.sync-error` alert's subject.
+
+**Reason** is a closed set, so no free text rides as an attribute. The pass's
+errors are free-form `anyhow` strings that can carry local paths and `gh`
+stderr; the emitter classifies them into exactly one of:
+
+| `reason` | Meaning |
+|---|---|
+| `reader-bootstrap-failed` | no reader can serve the store and minting a bootstrap reader failed — the reader setup itself needs fixing |
+| `reader-unavailable` | the read was shed: no reader can serve the store |
+| `forge-unreachable` | the forge could not be reached: `gh` did not run, or gave no HTTP response |
+| `forge-refused` | the forge answered an error status (a credential that cannot see the store answers `404`) |
+| `content-rejected` | fetched content did not parse or is incomplete: the snapshot, tree or blob, the compiled `fleet.json`, the roster, or a contract file the store lacks |
+| `host-not-in-store` | this host's id names no store host (#11740) |
+| `floor-malformed` | `loom_min_version` is malformed; the last good floor is kept (#10711) |
+| `write-failed` | a rendered tier or a roster change could not be written |
+| `lossy-render-refused` | a render was refused because it would drop top-level blocks the file on disk carries (2am#1653) |
+| `machine-tier-disabled` | the machine tier is disabled (the private-defaults env is empty) |
+| `registry-unreadable` | the workspace registry could not be resolved or read |
+| `pass-panicked` | the pass panicked |
+| `startup-timeout` | the startup pass did not finish within its cap |
+| `other` | an error the classifier does not recognise — the daemon log has the text |
+
+**A pass that does not finish** is not silent. A startup or timer pass that
+panics, and a startup pass that exceeds `LOOM_FLEET_SYNC_STARTUP_TIMEOUT_SECS`,
+each produce one `error` record with `reason` `pass-panicked` / `startup-timeout`
+and `stage = pass`: no snapshot came out of the pass, so `cached` is `false`
+and `commit` is absent, and `at` is when the pass started. The startup pass's
+background continuation emits nothing when it eventually finishes, so the pass
+still has exactly one record.
+
+**The startup record is held for the exporters.** The startup pass runs in
+`fleet_sync::start`, long before `observer_tasks::spawn` registers the
+`observability::ops` sink — until then `ops::emit_record` is a no-op. So a
+record that finds no sink is held (FIFO, at most 8; the startup record is never
+the one dropped) and `fleet_sync::telemetry::release_held`, called from
+`run_daemon` right before `alerts::start`, hands everything held to the sink
+the observers just registered. Two cases where the startup record **cannot**
+reach the exporter, by construction:
+
+- **Observability off / no `otlp` exporter.** There is no sink to hand it to:
+  the held records are dropped at release, and every later pass emits nothing.
+  The pass, its snapshot and `loom-daemon status` are unchanged either way —
+  export is best effort and an export failure never alters a pass.
+- **A `stopped` host.** `fleet_sync::start` resolves the desired run state in
+  the startup pass and exits `EXIT_FLEET_STOPPED` inside it (#9598), before any
+  observer exists, so `release_held` never runs and that host's startup record
+  is never exported. Its exit is `daemon.exit`'s to report (#11839).
+
+**OTLP.** Severity `WARN` for `error`, `INFO` for `ok`. Both timestamps are
+`at`; the executing host is `host.id` on the resource. Attributes:
+`loom.fleet.sync.outcome` / `.reason` / `.stage` / `.pass` / `.cached` (and the
+build as `.version` / `.revision` / `.provenance_complete`),
+`loom.fleet.store.repo`, and `loom.fleet.store.commit` when a commit was read
+(`FLEET_SYNC_LOG_ATTRIBUTE_KEYS`, kept by the collector's `transform/privacy`
+`keep_keys`, contract-tested). The store's commit is an attribute **on this
+record**, never a `vcs.*` resource slot: the resource describes the daemon's own
+build, and `loom.fleet.config_sha` on it stays the commit *applied* on the
+host, which differs from the commit a failed or cached pass read.
+
+**Wire safety.** The record holds no error string, no store file content, no
+key or token and no path: every string in it is the store slug, a commit, the
+host id, a pass name or a member of the closed sets above (contract-tested
+against an error carrying a marker value). The body is the record's JSON.
+
+Query (hosts that could not read the store, and since when): in SigNoz Logs,
+filter `loom.kind = loom.fleet.sync` and `loom.fleet.sync.outcome = error`,
+group by `host.id`, `loom.fleet.store.repo` and `loom.fleet.sync.reason` (add
+`loom.fleet.sync.stage` to split a `content-rejected` by half), and take
+`min(timestamp)` per group. Hosts running a stale store:
+`loom.fleet.sync.cached = true`, grouped by `loom.fleet.sync.reason`.
 
 
 ## Persistence & read surface (`sweep.outcome`, Issue #4704)

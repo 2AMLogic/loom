@@ -399,9 +399,28 @@ pub(crate) enum PostFailure {
     Post(String),
 }
 
-/// Makes the forge one native publish talks to.
+/// Makes the forge one native publish talks to, and — for an install that
+/// carries no renew script — starts this binary's own renewal loop.
 pub(crate) trait LeaseForgeFactory {
     fn forge(&mut self, root: &Path, issue: u64, require_ownership: bool) -> Box<dyn LeaseForge>;
+
+    /// Start the native renewal loop for the identity publish resolved
+    /// (#17629), with the outcome folded into an `Outcome` exactly as the
+    /// script's exit status is. A test that reaches it substitutes its own.
+    fn start_renewal(
+        &mut self,
+        _args: &super::lease_ensure::LeaseEnsureArgs,
+        _root: &Path,
+        host: &str,
+        sweep_id: &str,
+        _watch_pid: u32,
+    ) -> super::lease_ensure::Outcome {
+        super::lease_ensure::Outcome::Renewing {
+            host: host.to_string(),
+            sweep_id: sweep_id.to_string(),
+            loop_pid: None,
+        }
+    }
 }
 
 /// The forges of a real checkout.
@@ -410,6 +429,17 @@ pub(crate) struct CheckoutForges;
 impl LeaseForgeFactory for CheckoutForges {
     fn forge(&mut self, root: &Path, issue: u64, require_ownership: bool) -> Box<dyn LeaseForge> {
         Box::new(CheckoutForge::new(root, issue, require_ownership, &process_env))
+    }
+
+    fn start_renewal(
+        &mut self,
+        args: &super::lease_ensure::LeaseEnsureArgs,
+        root: &Path,
+        host: &str,
+        sweep_id: &str,
+        watch_pid: u32,
+    ) -> super::lease_ensure::Outcome {
+        super::lease_ensure::start_renewal_natively(args, root, host, sweep_id, watch_pid)
     }
 }
 
@@ -882,7 +912,7 @@ fn gitea_records(rows: &[Value], policy: &TrustPolicy) -> Vec<LeaseRecord> {
 }
 
 /// The login the Gitea credential authenticates as (`GET /api/v1/user`).
-fn gitea_self_login(connection: &crate::forge_cmd::GiteaConfig) -> Option<String> {
+pub(super) fn gitea_self_login(connection: &crate::forge_cmd::GiteaConfig) -> Option<String> {
     let (status, body) = crate::write_scope::probe::gitea_get(connection, "user").ok()?;
     if status != 200 {
         return None;

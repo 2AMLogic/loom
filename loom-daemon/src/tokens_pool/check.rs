@@ -1050,6 +1050,17 @@ fn is_evidence_free_status(status: &str) -> bool {
     status == "error" || status == "blocked"
 }
 
+/// Whether a measured 7d utilization proves the weekly window was cleared.
+///
+/// Usage only grows inside one weekly window, so a reading far below
+/// [`EXHAUSTED_THRESHOLD`] after an `exhausted` row means the window was reset.
+/// The bar is the selector's own load gate, not the exhausted threshold: an
+/// account still most of the way through its week (#14195 saw 0.72) keeps its
+/// hold. An unmeasured utilization proves nothing.
+fn weekly_window_has_headroom(s7d_utilization: Option<f64>) -> bool {
+    s7d_utilization.is_some_and(|used| used < super::select::resolve_load_gate())
+}
+
 /// Whether a fresh `row` must yield to the `carried` previous `exhausted`
 /// row (issue #14145 / #14195 / #14265).
 ///
@@ -1062,6 +1073,10 @@ fn is_evidence_free_status(status: &str) -> bool {
 ///   overwriting `name|exhausted||<7d-reset>` with a bare `name|available`
 ///   would collapse the weekly hold to the 6h fixed cooldown. A
 ///   genuinely-recovered 2xx reports the header and still overwrites.
+/// - `available` with no 5h utilization but a **measured 7d utilization under
+///   the load gate** overwrites ([`weekly_window_has_headroom`]). A spent
+///   usage-limit reset zeroes the weekly window and leaves its reset instant
+///   unchanged, so the carried row's future reset says nothing about it.
 /// - Both header-less `available` and `unknown` yield **only while the carried
 ///   hold is credibly running**: the previous row's `limit_reset` parses and satisfies
 ///   `now < reset <= now + MAX_WEEKLY_RESET_HORIZON_SECS` — the same
@@ -1076,7 +1091,9 @@ fn carries_forward(row: &AccountResult, carried: &str, now: DateTime<Utc>) -> bo
     if is_evidence_free_status(&row.status) {
         return true;
     }
-    if row.status == "available" && row.s5h_utilization.is_some() {
+    if row.status == "available"
+        && (row.s5h_utilization.is_some() || weekly_window_has_headroom(row.s7d_utilization))
+    {
         return false;
     }
     if row.status != "available" && row.status != super::codex_check::STATUS_UNKNOWN {
@@ -1169,8 +1186,8 @@ fn format_ranking_lines_with_preserve(
 ///
 /// Issue #14145: before overwriting, the file's current `exhausted` rows are
 /// read and a fresh row that carries no release evidence
-/// ([`carries_forward`] — `error` / `blocked`, `available` with no 5h
-/// utilization (#14195) or a codex `unknown`, both only while the hold's reset
+/// ([`carries_forward`] — `error` / `blocked`, `available` with neither a 5h
+/// utilization (#14195) nor a 7d one under the load gate, or a codex `unknown`, both only while the hold's reset
 /// is in the future and within the credibility horizon) does not replace the
 /// previous `exhausted` row for the same
 /// account; the previous row is carried forward (trimmed) so neither a
@@ -2537,6 +2554,39 @@ mod tests {
             format!("agent-1|exhausted||{reset}\nunrelated|available\n"),
             "a header-less 2xx must carry the exhausted hold row forward, not write a bare `available`"
         );
+    }
+
+    /// A spent usage-limit reset zeroes the weekly window but keeps its reset
+    /// instant, and Claude responses may carry no 5h header at all. The
+    /// measured 7d utilization must release the carried row; a reading at the
+    /// load gate, or none, must not.
+    #[test]
+    fn headerless_2xx_with_weekly_headroom_releases_the_carried_row() {
+        let now = instant("2026-12-25T01:30:00Z");
+        let line = "agent-1|exhausted||2026-12-27T17:00:00Z";
+        let previous = HashMap::from([("agent-1".to_string(), line.to_string())]);
+        let gate = crate::tokens_pool::select::resolve_load_gate();
+        for (used, released) in [
+            (Some(0.0), true),
+            (Some(gate - 0.01), true),
+            (Some(gate), false),
+            (Some(0.98), false),
+            (None, false),
+        ] {
+            let mut fresh = AccountResult::new("agent-1", "available");
+            fresh.s7d_utilization = used;
+            fresh.s7d_reset = Some("2026-12-27T17:00:00Z".into());
+            let report = ProbeReport {
+                ranked_at: "x".into(),
+                accounts: vec![fresh],
+            };
+            let want = if released { "agent-1|available" } else { line };
+            assert_eq!(
+                format_ranking_lines_with_preserve(&report, &previous, now),
+                format!("{want}\n"),
+                "7d utilization {used:?}"
+            );
+        }
     }
 
     /// #14195 boundary: positive evidence overwrites as before. A fresh

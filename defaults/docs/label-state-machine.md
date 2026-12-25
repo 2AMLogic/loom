@@ -339,8 +339,26 @@ the operator inbox with `loom:operator`.
 - **Eligibility.** The PR must have `loom:changes-requested` and `loom:blocked`
   at a trusted cap on a GitHub repository with exclusive PR leases. A sweep
   park with `by=sweep` and reason `doctor cycle exhausted` or `doctor cap`
-  qualifies with or without a Champion hold. Independent parks, frozen labels
-  and linked-issue holds keep their authority.
+  qualifies with or without a Champion hold. A Champion hold qualifies whether
+  it still stands or the trusted thread has since released it (#17778): the
+  park record a release leaves in the PR body is retired by the release or
+  clear marker of its own kind — a person's or the keys' release, the ee key's
+  routing to Doctor, a cleared hold, the merge-risk reversal — but only when
+  that marker postdates the record, so the PR needs no `by=sweep` park beside
+  it. The body is author-editable: a hold record no trusted release covers, an
+  undated one, or `loom:blocked` with neither a hold nor a sweep park still
+  refuses the grant. Independent parks, frozen labels and linked-issue holds
+  keep their authority.
+- **The review after the pass.** The same rule covers the handback: at the
+  head the receipt names, with `loom:review-requested` and `loom:blocked`, the
+  step engine and Judge's queue both admit the review over that leftover
+  record.
+- **A refused grant.** A grant that stands at the PR's current head and
+  admits no Doctor step is reported instead of passing only as `blocked`:
+  one `doctor_grant.refused` span and one daemon warning per grant and reason
+  per daemon, with the draw's reason (`independent_park`,
+  `unreleased_hold_record`, `no_sweep_park`, `operator_hold`, `frozen_label`
+  or `labels_not_grantable`).
 - **Consumption.** With the Doctor lease held, the dispatcher checks the current
   grant ID, operator, scope, head, PR and linked-issue holds. Removing inbox
   routing requires a live label application attributable to the recovery record.
@@ -389,7 +407,8 @@ the operator inbox with `loom:operator`.
   gets both.
 
 Each lifecycle transition is one span (`telemetry-schema.md`:
-`doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`).
+`doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`), and
+a standing grant the draw refuses is `doctor_grant.refused`.
 
 ### The stale-PR route out of `loom:pr` (#5802, #6720, #6852)
 

@@ -17,8 +17,39 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **Issue #17321** (closed): guard-destructive-generic.sh: a write INSIDE a same-command function body is judged against the pre-cd cwd (f() { cd ~; echo hi > f; }; f allows) (worktree confinement)
+- **Issue #17170** (closed): guard-destructive-generic.sh: the write scan reads an arithmetic shift '<< word' as a heredoc opener, so a later line equal to the operand hides the write after it (worktree confinement)
+- **PR #17830**: fix(tokens_pool): release a benched account when its weekly usage was reset
+- **Issue #17638** (closed): Operator ruling: may script-invocation usage records be exported? (exception to #12536, deferred from #17622)
+- **Issue #17829** (closed): token pool: a spent Claude usage-limit reset does not release an exhausted account
+- **PR #17827**: fix: delete the keychain credential clone with its agent config dir
+- **PR #17810**: fix(private-workspace): give the Docker fixture its Git trust through config, not the environment
+- **PR #16311**: feat: scope Codex, tier-3 and native-harness launches like Claude
+- **PR #17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629)
+- **PR #17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag
+- **PR #17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator
+- **PR #17798**: build-tree: read the target layout of cargo 1.100 (#17762)
+- **PR #17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763)
+- **PR #17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812)
+- **PR #17819**: fix(guard): treat a + refspec, an f-cluster and --mirror as forced pushes (#17809)
+- **PR #17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778)
+- **PR #17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository
+- **Issue #16272** (closed): Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude
+- **Issue #17629** (closed): Port sweep-lease-renew.sh (start, renew-once, stop) to loom-daemon lease verbs behind a thin exec stub
+- **Issue #17470** (closed): Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
+- **Issue #17762** (closed): Build-tree proof and ownership do not understand the cargo 1.100.0 target layout
+- **Issue #17763** (closed): forge grant-widening does not compare AWS IAM policy, so a widened IAM grant exits 0
+- **Issue #17812** (closed): ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval
+- **Issue #17809** (closed): Destructive-command guard misses a forced push written as a + refspec
+- **Issue #17778** (closed): Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
+- **Issue #17657** (closed): seat-reclaim: evicting an idle clone's working tree deletes Git repositories nested in ignored folders
+- **PR #17825**: fix(ci): skip the ci-daily report job off the default branch
+
 ### 2026-12-24
 
+- **PR #17822**: fix(run-job): lease the timeout watchdog to the executor so a drain cannot strand it
 - **PR #17821**: fix(step-dispatch): keep a held PR's rung through a base move (#17692)
 - **Issue #17814** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 1)
 - **Issue #17816** (closed): [ci-daily] Full Suite (clean, unpartitioned)
@@ -4354,35 +4385,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #13151**: test: fold per-file git/hermetic helpers into common::git
 - **PR #13197**: feat: dispatch isolated EE and market ratification review sessions
 - **Issue #13189** (closed): Ratification lane: two isolated key-review sessions with pinned instructions
-
-### 2026-10-25
-
-- **PR #13191**: feat: add ratification lane selection layer
-- **PR #13184**: refactor: remove unwired session.output S3 chunker
-- **PR #13177**: docs: stop roles passing --signoff; route DCO-gated PRs to the operator
-- **PR #13159**: feat: export a span on every safehouse forge-lookup failure
-- **PR #13154**: feat: serve Judge CI hold from worklist check summaries and count live discovery reads
-- **Issue #13187** (closed): Ratification lane core: config, candidate finder, head-marker skip, self-author refusal
-- **Issue #13183** (closed): Remove the inert session.output S3 chunker (never registered; operator ruled per-session archives instead)
-- **Issue #13156** (closed): safehouse: emit a counted event when a forge lookup fails and narration degrades
-- **Issue #13089** (closed): DCO-gated repos: reconcile role sign-off with route-to-operator at PR open
-- **Issue #12317** (closed): Step gather's per-item reads: CI at Judge heads and stage-entry times from the snapshot; classify the landed closes-graph and hold-marker reads
-- **PR #13181**: fix: admit champion pin/facts files in worktree write guards
-- **Issue #13180** (closed): Champion --pr steps blocked by Loom's own guards writing the head-pin file (rm-scope + worktree-isolation)
-- **Issue #13179** (closed): Telemetry: PR-pipeline gauge (open PRs by stage/hold, oldest age) so stuck approved PRs show up in ClickHouse
-- **Issue #13178** (closed): merge-pr: null allow_* flags read as disabled, so Champion can't merge on ruleset repos (13 approved PRs stuck)
-- **PR #13172**: refactor: remove dead file-IPC MCP tools and writeMCPCommand
-- **PR #13168**: fix: drop stored ETags on miss-triggered installation refresh
-- **Issue #13174** (closed): labels: registry aliases for common non-Loom labels, and a 'labels check' for made-up labels
-- **Issue #13167** (closed): Remove dead MCP file-IPC (writeMCPCommand) and the seven tools that can never succeed
-- **Issue #12589** (closed): Archive older WORK_PLAN and WORK_LOG content through shared Loom maintenance
-- **Issue #9736** (closed): health: detect stalled release updates without a source checkout
-- **PR #12442**: feat: restart the daemon onto the same binary for restart-required config
-- **PR #12262**: fix: track cd in subshells, brace groups and pushd in write-confinement guard
-- **Issue #12425** (closed): auto-update: arm pause-and-roll from the config-restart demand (#12419 child 3)
-- **Issue #12419** (closed): fleet-sync: a restart-only fleet config change arms the pause-and-roll restart
-- **Issue #12082** (closed): Worktree-isolation guard blocks Bash writes to paths outside the repo when the cwd is the main checkout
-- **Issue #12863** (closed): Review dated guard-confinement evidence and owner-specific cases from gf180-opamp #214
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 

@@ -8,8 +8,13 @@
 //! uses; `fixture` comes from the shared `support/worker_cli.rs`.
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod exec_support;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
+#[cfg(target_os = "linux")]
+#[path = "support/worker_scope.rs"]
+mod worker_scope;
 use worker_cli::fixture;
 
 fn worker(root: &std::path::Path, runtime: &str) -> Command {
@@ -116,6 +121,126 @@ fn kimi_config_alias_profile_passes_m_and_never_touches_env_family_vars() {
     // prompt there.
     assert!(text.contains("stdin_len=0"), "{text}");
     assert!(!text.contains("hello\nSTDIN"), "prompt must not reach stdin: {text}");
+}
+
+/// Exercise two real native dispatches while the parent harness is still running.
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_harness_stays_in_the_parent_scope_and_keeps_literal_argv() {
+    for (reject_unit, expected_unit) in [("0", "loom-agent-step-test.scope"), ("1", "unnamed")] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        kimi_alias_profile(root);
+        let prompt = "explain ${SCOPE_EXAMPLE}";
+        // The fixture runs 1.sh as a tool. Its nested harness is the leaf.
+        std::fs::write(
+            root.join("1.sh"),
+            r#"FIXTURE_TOOL_CALLS=0 "$TEST_DAEMON" spawn-worker -- -p 'explain ${SCOPE_EXAMPLE}'"#,
+        )
+        .unwrap();
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
+            .env("LOOM_AGENT_SCOPE_UNIT", "loom-agent-step-test.scope")
+            .env("LOOM_SWEEP_MEMORY_MAX", "192")
+            .env("REJECT_UNIT", reject_unit)
+            .env("SCOPE_EXAMPLE", "expanded")
+            .env("TEST_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+            .env("FIXTURE_TOOL_DIR", root)
+            .env("FIXTURE_TOOL_CALLS", "1")
+            .args(["-p", "parent"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout.contains("tool_exit=0") && stdout.contains(&format!("arg={prompt:?}")),
+            "{stdout}"
+        );
+        let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+        // Only the parent asks systemd to move into a scope. Both the parent
+        // and the nested harness therefore share its 192 MiB ceiling.
+        assert_eq!(
+            scopes.trim_end(),
+            format!("{expected_unit} literal=yes memory=192M description=Loom agent")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_bus_supports_unnamed_scope_with_memory_limit_and_description() {
+    for (reject_memory, expected_memory) in [("0", "128M"), ("1", "unset")] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        kimi_alias_profile(root);
+        let prompt = "sample prompt for the harness";
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
+            .env("LOOM_SWEEP_MEMORY_MAX", "128")
+            .env("REJECT_UNIT", "1")
+            .env("REJECT_MEMORY", reject_memory)
+            .args(["-p", prompt])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("arg={prompt:?}")));
+        let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+        assert_eq!(
+            scopes.trim_end(),
+            format!("unnamed literal=yes memory={expected_memory} description=Loom agent")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_user_manager_falls_back_to_unscoped_launch() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    kimi_alias_profile(root);
+    let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["-p", "hello"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("scope probe failed (Failed to connect to bus)"), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("arg=\"hello\""));
+    assert!(!root.join("scopes").exists(), "an offline manager cannot wrap the CLI");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unusable_native_cli_preserves_its_exec_status_on_a_scope_host() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    kimi_alias_profile(root);
+    let name = "loom-scope-test-blocked-kimi";
+    let blocked = root.join(name);
+    let missing = root.join("missing-kimi");
+    fs::write(&blocked, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o644)).unwrap();
+
+    for (bin, expected) in [
+        (blocked.as_path(), 126),
+        (Path::new(name), 126),
+        (missing.as_path(), 127),
+    ] {
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
+            .env("LOOM_KIMI_BIN", bin)
+            .args(["-p", "hello"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{}: {}",
+            bin.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!root.join("scopes").exists(), "an unusable CLI reached systemd-run");
 }
 
 /// The prompt has no stdin route on Kimi, so the adapter pins the child's

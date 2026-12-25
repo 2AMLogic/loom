@@ -1,10 +1,15 @@
 //! Regression tests for the native worker seam. No provider calls or shell fixtures.
 use std::process::Command;
+#[cfg(target_os = "linux")]
+mod exec_support;
 #[cfg(unix)]
 #[path = "support/replay_bundle.rs"]
 mod replay_bundle;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
+#[cfg(target_os = "linux")]
+#[path = "support/worker_scope.rs"]
+mod worker_scope;
 use worker_cli::fixture;
 #[path = "support/write_scope_root.rs"]
 mod write_scope_root;
@@ -1265,6 +1270,73 @@ fn a_rejected_preflight_writes_the_typed_marker_and_never_launches() {
     assert!(!stderr.contains("LOOM_LAUNCH_REJECTED"), "{stderr}");
 }
 
+/// A version handler can itself exit 126/127. Only a failed exec gets
+/// those statuses at the launcher boundary, whether the probe is scoped or plain.
+#[cfg(target_os = "linux")]
+#[test]
+fn opencode_distinguishes_exec_errors_from_version_handler_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let broken = root.join("opencode-broken");
+    exec_support::write_executable(&broken, "#!/no-such-opencode-interpreter\n");
+    let denied = root.join("opencode-denied");
+    // A directory cannot serve as the script's interpreter (EACCES).
+    exec_support::write_executable(&denied, "#!/\n");
+    for scoped in [false, true] {
+        let launch = || {
+            let mut cmd = worker(root, "opencode");
+            if scoped {
+                worker_scope::scoped_worker(root, cmd)
+            } else {
+                cmd.env("LOOM_AGENT_SCOPE", "0");
+                cmd
+            }
+        };
+        for code in ["126", "127"] {
+            let out = launch()
+                .env("FIXTURE_VERSION_EXIT", code)
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(78),
+                "scoped={scoped} version exit={code}: {stderr}"
+            );
+            assert!(
+                stderr.contains("# LOOM_LAUNCH_REJECTED code=78 stage=cli_qualification"),
+                "{stderr}"
+            );
+        }
+        for (bin, code) in [(&broken, 127), (&denied, 126)] {
+            let out = launch()
+                .env("LOOM_OPENCODE_BIN", bin)
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "scoped={scoped}: {stderr}");
+            assert!(!stderr.contains("LOOM_LAUNCH_REJECTED"), "{stderr}");
+        }
+        let out = launch().args(["-p", "hello"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "scoped={scoped}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+    assert_eq!(
+        scopes
+            .lines()
+            .filter(|s| s.starts_with("loom-agent-probe-"))
+            .count(),
+        5,
+        "{scopes}"
+    );
+}
+
 /// #14634: the OpenCode CLI-qualification guard (an unqualified major, or a
 /// version probe that fails) is a typed preflight boundary, so the recurrence
 /// receipt can name it instead of `unclassified`.
@@ -1525,4 +1597,43 @@ fn replay_qualification_refuses_before_launch_for_either_role() {
         assert!(!stage.path().join("cli-ran").exists());
         assert!(!gh_calls.exists());
     }
+}
+
+/// #17836: z.ai coding-plan launches raise OpenCode's 32000 per-message output
+/// cap, however the model was chosen; every other launch is left alone.
+#[test]
+fn opencode_zai_coding_plan_launches_raise_the_output_token_cap() {
+    const KEY: &str = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX";
+    let d = tempfile::tempdir().unwrap();
+    let launch = |runtime: &str, args: &[&str], inherited: Option<&str>| {
+        let mut c = worker(d.path(), runtime);
+        c.env_remove(KEY).env("FIXTURE_PRINT_ENV", KEY).args(args);
+        if let Some(value) = inherited {
+            c.env(KEY, value);
+        }
+        let out = c.args(["-p", "hello"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let carries = |text: &str, value: &str| {
+        let want = format!("child_env {KEY}={value}");
+        assert!(text.lines().any(|line| line == want), "want {want:?} in {text}");
+    };
+
+    // The bundled default profile, and a qualified pin that skips profiles.
+    carries(&launch("opencode", &[], None), "65536");
+    carries(&launch("opencode", &["--model", "zai-coding-plan/glm-5.4"], None), "65536");
+    // Another provider, and another harness on the same z.ai profile.
+    carries(&launch("opencode", &["--model", "example/model-v2"], None), "");
+    carries(&launch("pi", &[], None), "");
+    // An explicit value in the launching environment is not overwritten.
+    carries(&launch("opencode", &[], Some("48000")), "48000");
+
+    config(
+        d.path(),
+        serde_json::json!({"runtimes": {"modelProfileOverrides": {"zai-full": {"model": "glm-5.4"}}}}),
+    );
+    let text = launch("opencode", &["--profile", "zai-full"], None);
+    assert!(text.contains("arg=\"zai-coding-plan/glm-5.4\""), "{text}");
+    carries(&text, "65536");
 }

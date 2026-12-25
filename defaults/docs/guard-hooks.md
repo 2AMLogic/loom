@@ -1714,6 +1714,8 @@ A TTY probe cannot make this call: a `Stop` hook's stdin is the pipe carrying it
 
 In interactive mode the hook emits `{"continue": true, "systemMessage": "…"}` — the stop proceeds, and the advisory carries the *same* accounting the block would have (counts plus the outstanding tool-use ids), stating that the stop was allowed and naming `LOOM_SESSION_MODE=headless` as the way to restore the hard block. It never says `STOP BLOCKED`, and it is emitted only when something is actually outstanding — a clean stop stays silent in both modes. The `stop_hook_active` loop guard is unaffected and still short-circuits *ahead* of mode detection, so a second stop in the same sequence is silent in both modes.
 
+**A finished daemon step is not held for background shells (#17837)**. A daemon step's log is written with `output_format=text`, so it holds only the session's final reply. A Judge posted its verdict, ended its reply with a correct `LOOM_STEP_OUTCOME` line, was blocked over a `wait-checks` watcher, and wrote a second reply without the line; the step closed `class=none`. When the session is a step (`LOOM_SWEEP_ID` of the form `step-<step>-<item>-<epoch>`, plus `-r<n>` after a roll resume) and the reply being stopped on (`last_assistant_message`, else the transcript's last assistant text) has a whole line naming that step's `LOOM_ROLE` and item, outstanding background Bash tasks (other than a job a subagent left behind, #9081) and timers do not block. An outstanding subagent, or such a job, still blocks, and the reason asks the session to end its next reply with the line again. A step whose reply has no such line is blocked as before.
+
 **Wiring note**: this hook only fires if a `Stop` hook entry is actually wired for the repo. Fresh consumer installs get this from the user-scope `provision-hooks.sh` wiring; a repo that also carries a per-repo `.loom/hooks/` copy (this repo included) must additionally wire `Stop` in its own project-scope `.claude/settings.json` — the user-scope entry defers to a project copy when one exists, so it silently no-ops otherwise (the #4389 wiring gap).
 
 The guard is **on by default**. It is resolved in this order (highest precedence first):
@@ -1981,6 +1983,21 @@ stay outside repositories; publish only non-secret references and aggregates.
 the canary key stays default-off. Turning the guard on for every installed
 workspace (making the consumer gate default-on, or dropping it) is a separate,
 explicitly approved follow-up that reviews the published canary results first.
+
+### Disk-Wide Find Deny (`loom:disk-wide-find`, #17847)
+
+`guard-loom-workflow.sh` **denies** an unbounded `find` that starts at the root or the home directory. On a dispatch host with tens of millions of files such a search walks for minutes, competes for disk I/O and often runs into the tool timeout.
+
+It denies when **both** hold:
+
+- **Any start path** is `/`, `~`, `$HOME`, `${HOME}` or the literal home directory (trailing `/` and `/.` included), also after `-H`/`-L`/`-P`/`-D`/`-O`. A path *below* one of them (`~/GitHub/repo`, a worktree under home) is not.
+- **Nothing bounds the walk**: no `-maxdepth` of **6 or less** and no `-prune`. `-xdev` alone does not count.
+
+The denial names the way through: search the repository or worktree path, add `-maxdepth`, or `-prune`.
+
+There is **no toggle**: those per-command forms are the way out. It is not a member of the ungated floor either: it protects time, not data, so **whatever cannot be resolved is allowed**: a start path built from a variable or substitution, a script file, `cd /` followed by `find .`, a command sent to another host, and other recursive scanners (`du`, `grep -r`). Quoted text (`echo`, `-m`, `--body`) and heredoc bodies that no local shell reads are never an invocation.
+
+**Where it lives.** The logic is `loom-daemon command-analysis disk-wide-find --command <cmd>` on the shared command lexer (`loom-daemon/src/role_tool_policy/command_match_find.rs`), so `sudo`, `timeout`, `bash -c`, `eval` and `$( … )` are seen through. It is not in `guard-destructive-generic.sh`, whose [read-only fast path](#read-only-fast-path-guard-toggle-guardsreadonlyfastpath--loom_guard_readonly_fastpath) admits a plain `find` before any deny rule. `guard-loom-workflow.sh` is Loom-owned, so the rule also applies where the Repo Skills guard is the generic engine, and it stays when `loom-guard` replaces the bash guard (#17177). A `loom-daemon` without the verb leaves the rule inert.
 
 ### Workspace Registry Guard (`guards.workspaceRegistry` / `LOOM_GUARD_WORKSPACE_REGISTRY`)
 
@@ -2325,7 +2342,10 @@ root and a config-tier root.
 
 By default `guard-destructive.sh` **asks** for confirmation on every `git push
 --force` / `-f` / `--force-with-lease` and `git reset --hard`, regardless of
-which branch is targeted. For an autonomous/background agent that cannot answer
+which branch is targeted — and, since #17809, on the forced pushes that carry
+no force flag at all: a `+` refspec, `f` inside a short-option cluster, and
+`--mirror` (see "What counts as a force op" below). For an
+autonomous/background agent that cannot answer
 an interactive prompt, that stalls the agent on *routine* work — force-pushing or
 hard-resetting its own single-owner working branch is a normal part of the
 rebase/amend/reset workflow. The genuinely dangerous case is a force op against a
@@ -2363,12 +2383,37 @@ this session's traffic, not a host-wide constant.
 Setting it in `.loom/config.json` closes the gap for every session shape at
 once. It changes nothing about the protected set: **no protected-branch force
 op moves from deny or ask to allow.** Note the precise tiers, since "still
-denies" would overstate it — only the six literal
-`git push --force|-f|--force-with-lease origin main|master` forms are
-`ALWAYS_BLOCK` hard denies; every other default-branch-targeting form
-(`HEAD:main`, `+main`, a flag after the refspec, `--force-with-lease=…`, and
-`git reset --hard` on `main`) **asks** via `force-op:protected`, in this mode
-as before.
+denies" would overstate it — the `ALWAYS_BLOCK` hard denies are the six
+literal `git push --force|-f|--force-with-lease origin main|master` forms,
+the same push with another option in the way or with `f` inside a
+short-option cluster (`git push -uf origin main`), and a `+` refspec that
+names `main`/`master` itself (`git push origin +main`, in any refspec
+position) (#17809); every other default-branch-targeting form
+(`HEAD:main`, `+HEAD:main`, `refs/heads/main`, a flag after the refspec, a
+protected branch in a later refspec, and `git reset --hard` on `main`)
+**asks** via `force-op:protected`, in this mode as before.
+
+**What counts as a force op** (#17809). Besides `--force`, `-f` and
+`--force-with-lease[=…]`, all of these are a forced push:
+
+- a refspec that starts with `+`, quoted or not — for that refspec only, so
+  `git push origin main +feature/x` forces `feature/x` and leaves `main`
+  alone. Each `+` refspec gets exactly the decision
+  `git push --force origin <same refspec>` gets in the mode in force:
+  `+feature/x` asks in `"all"` and passes in `"protected"`, `+HEAD` resolves
+  to the checked-out branch, `+HEAD:main` asks. The exception is `+main` /
+  `+master`, a hard deny in every mode including `"off"`.
+- `f` anywhere in a combined short-option cluster (`-uf`, `-fu`), which is
+  `-f`. It follows `-f` all the way: `git push -uf origin main` is the
+  literal force-push-to-main and denies.
+- `--mirror`, which force-updates and prunes every remote ref at once. It
+  asks in `"all"`, and in `"protected"` it asks from an own working branch
+  too because it can never be scoped to one. It is not one of the literal
+  `main`/`master` denies, so `"off"` still allows it.
+
+One neighbour is **not** a force op and is unchanged in every mode, as a
+stated decision: a delete (`git push origin :main`, `-d`, `--delete`) removes
+a ref without a non-fast-forward update, and the guard does not gate it.
 
 **Protected set & branch resolution**:
 - Protected branches = the repo default branch (detected offline via
@@ -2376,8 +2421,10 @@ as before.
   `LOOM_DEFAULT_BRANCH` override) plus the literals `main` and `master`.
 - The target branch is resolved from the push refspec — `<src>:<dst>` → `<dst>`,
   a bare ref → the ref with a leading `+` stripped, and `HEAD` / no refspec → the
-  **checked-out branch**. `git reset --hard` always resolves to the checked-out
-  branch. The checked-out branch is read at the command's effective cwd, honoring
+  **checked-out branch**. A leading `refs/heads/` is dropped first, so
+  `refs/heads/main` is judged as `main` in both the flagged and the `+` form
+  (#17809). `git reset --hard` always resolves to the checked-out branch. The
+  checked-out branch is read at the command's effective cwd, honoring
   a `git -C <path>` prefix, else the hook's `cwd`.
 - **Detached HEAD** (or any unresolved branch identity) is treated as ambiguous
   and **asks** — it is never silently allowed.
