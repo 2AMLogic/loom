@@ -7,26 +7,25 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T21:04:05Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T01:23:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#16311**: feat: scope Codex, tier-3 and native-harness launches like Claude *(held: champion merge-risk hold)*
-- **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag *(held: champion merge-risk hold)*
-- **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue *(held: champion merge-risk hold)*
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory *(held: champion merge-risk hold)*
-- **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once *(held: champion merge-risk hold)*
 - **#17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763) *(held: champion merge-risk hold)*
 - **#17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629) *(held: champion merge-risk hold)*
 - **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository *(held: champion merge-risk hold)*
 - **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17798**: build-tree: read the target layout of cargo 1.100 (#17762) *(held: champion merge-risk hold)*
+- **#17819**: fix(guard): treat a + refspec, an f-cluster and --mirror as forced pushes (#17809) *(held: champion merge-risk hold)*
+- **#17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812) *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -78,7 +77,7 @@ _None._
 
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude — open PR #16311 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
-- **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (held)
+- **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge — open PR #17051 (in review)
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
 
 ## In Progress
@@ -100,35 +99,33 @@ Issues currently being built (`loom:building`).
 - **#17778**: Doctor-cycle grant is never consumed when Champion's hold was released but loom:blocked remains
 - **#17809**: Destructive-command guard misses a forced push written as a + refspec
 - **#17812**: ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval
-- **#17817**: ci-daily: a branch dispatch opens and closes the main-branch tracking issues
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
+- **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block
 - **#17810**: fix(private-workspace): give the Docker fixture its Git trust through config, not the environment
-- **#17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812)
-- **#17822**: fix(run-job): lease the timeout watchdog to the executor so a drain cannot strand it
+- **#17827**: fix: delete the keychain credential clone with its agent config dir
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#16311**: feat: scope Codex, tier-3 and native-harness launches like Claude — closes #16272 *(held: champion merge-risk hold)*
-- **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17200**: fix: wire pinned hooks into the resync settings.json waiver proof — closes #17157 *(held: champion merge-risk hold)*
 - **#17475**: resync waiver: read Repo Skills from 2AMLogic/repo and tell an unresolved tag lookup from a missing tag — closes #17470 *(held: champion merge-risk hold)*
-- **#17682**: fix(conflicts): leave one base-conflict notice per conflict across hosts — closes #17667 *(held: champion merge-risk hold)*
 - **#17683**: feat: free idle Cargo output in a seat checkout's own target/ — closes #17678 *(held: champion merge-risk hold)*
 - **#17700**: feat(merge): enforce the protected-file rule in merge-pr.sh and the merge queue — closes #17672 *(held: champion merge-risk hold)*
 - **#17706**: fix(seat-reclaim): keep checkouts Git resolves to another directory — closes #17693 *(held: champion merge-risk hold)*
-- **#17707**: fix(champion): route a merge-conflict rejection to Doctor at once — closes #17691 *(held: champion merge-risk hold)*
 - **#17784**: fix(forge): compare AWS IAM policy in grant-widening (#17763) — closes #17763 *(held: champion merge-risk hold)*
 - **#17785**: feat(lease): port sweep-lease-renew.sh start|renew-once to lease renewer verbs behind an exec stub (#17629) — closes #17629 *(held: champion merge-risk hold)*
 - **#17793**: fix(step-dispatch): a released hold's leftover park record no longer refuses a Doctor cycle grant (#17778) — closes #17778 *(held: champion merge-risk hold)*
 - **#17795**: fix(seat-reclaim): keep an idle clone that holds a nested Git repository — closes #17657 *(held: champion merge-risk hold)*
 - **#17797**: feat(merge-pr): port the merge-precondition gate to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17798**: build-tree: read the target layout of cargo 1.100 (#17762) — closes #17762 *(held: champion merge-risk hold)*
+- **#17819**: fix(guard): treat a + refspec, an f-cluster and --mirror as forced pushes (#17809) — closes #17809 *(held: champion merge-risk hold)*
+- **#17820**: ci(ci-daily): report a warn-only beta failure as a warning, not a red check (#17812) — closes #17812 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -251,7 +248,7 @@ Issues carrying `loom:curated`.
 - **#17786**: Role-prompt benchmark: after the Codex weekly reset, resume the full batch once to measure its 97 void trials *(curated)* *(held)*
 - **#17809**: Destructive-command guard misses a forced push written as a + refspec *(curated)*
 - **#17812**: ci: a red (warn-only) job from a ci-daily dispatch blocks exact-head approval *(curated)*
-- **#17817**: ci-daily: a branch dispatch opens and closes the main-branch tracking issues *(curated)*
+- **#17817**: ci-daily: a branch dispatch opens and closes the main-branch tracking issues *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -271,14 +268,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 15 |
+| Operator merge-risk holds | 14 |
 | Very important | 3 |
 | Important | 25 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 16 |
-| Held, no other bucket | 26 |
+| In Progress (`loom:building`) | 15 |
+| Held, no other bucket | 27 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 15 |
+| Approved PRs awaiting merge | 14 |
 | Curated | 118 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |

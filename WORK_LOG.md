@@ -17,8 +17,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #17825**: fix(ci): skip the ci-daily report job off the default branch
+
 ### 2026-12-24
 
+- **PR #17822**: fix(run-job): lease the timeout watchdog to the executor so a drain cannot strand it
 - **PR #17821**: fix(step-dispatch): keep a held PR's rung through a base move (#17692)
 - **Issue #17814** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 1)
 - **Issue #17816** (closed): [ci-daily] Full Suite (clean, unpartitioned)
@@ -4354,35 +4359,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #13151**: test: fold per-file git/hermetic helpers into common::git
 - **PR #13197**: feat: dispatch isolated EE and market ratification review sessions
 - **Issue #13189** (closed): Ratification lane: two isolated key-review sessions with pinned instructions
-
-### 2026-10-25
-
-- **PR #13191**: feat: add ratification lane selection layer
-- **PR #13184**: refactor: remove unwired session.output S3 chunker
-- **PR #13177**: docs: stop roles passing --signoff; route DCO-gated PRs to the operator
-- **PR #13159**: feat: export a span on every safehouse forge-lookup failure
-- **PR #13154**: feat: serve Judge CI hold from worklist check summaries and count live discovery reads
-- **Issue #13187** (closed): Ratification lane core: config, candidate finder, head-marker skip, self-author refusal
-- **Issue #13183** (closed): Remove the inert session.output S3 chunker (never registered; operator ruled per-session archives instead)
-- **Issue #13156** (closed): safehouse: emit a counted event when a forge lookup fails and narration degrades
-- **Issue #13089** (closed): DCO-gated repos: reconcile role sign-off with route-to-operator at PR open
-- **Issue #12317** (closed): Step gather's per-item reads: CI at Judge heads and stage-entry times from the snapshot; classify the landed closes-graph and hold-marker reads
-- **PR #13181**: fix: admit champion pin/facts files in worktree write guards
-- **Issue #13180** (closed): Champion --pr steps blocked by Loom's own guards writing the head-pin file (rm-scope + worktree-isolation)
-- **Issue #13179** (closed): Telemetry: PR-pipeline gauge (open PRs by stage/hold, oldest age) so stuck approved PRs show up in ClickHouse
-- **Issue #13178** (closed): merge-pr: null allow_* flags read as disabled, so Champion can't merge on ruleset repos (13 approved PRs stuck)
-- **PR #13172**: refactor: remove dead file-IPC MCP tools and writeMCPCommand
-- **PR #13168**: fix: drop stored ETags on miss-triggered installation refresh
-- **Issue #13174** (closed): labels: registry aliases for common non-Loom labels, and a 'labels check' for made-up labels
-- **Issue #13167** (closed): Remove dead MCP file-IPC (writeMCPCommand) and the seven tools that can never succeed
-- **Issue #12589** (closed): Archive older WORK_PLAN and WORK_LOG content through shared Loom maintenance
-- **Issue #9736** (closed): health: detect stalled release updates without a source checkout
-- **PR #12442**: feat: restart the daemon onto the same binary for restart-required config
-- **PR #12262**: fix: track cd in subshells, brace groups and pushd in write-confinement guard
-- **Issue #12425** (closed): auto-update: arm pause-and-roll from the config-restart demand (#12419 child 3)
-- **Issue #12419** (closed): fleet-sync: a restart-only fleet config change arms the pause-and-roll restart
-- **Issue #12082** (closed): Worktree-isolation guard blocks Bash writes to paths outside the repo when the cwd is the main checkout
-- **Issue #12863** (closed): Review dated guard-confinement evidence and owner-specific cases from gf180-opamp #214
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 
