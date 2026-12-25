@@ -682,10 +682,24 @@ fn author_label(author: &crate::comment_trust::Author) -> String {
 fn verdict_row(gate: &GateVerdict, status: &LaneStatus) -> String {
     match gate {
         GateVerdict::Pass => {
-            "GATE: PASS — both keys approve this head. No operator sign-off is needed \
-                              (#16708): the operator may veto within 24 hours of the merge \
-                              (ratification-lane.md, \"The post-merge veto\")."
-                .to_string()
+            // #17857: a market `not-applicable` passed on the ee key's
+            // approval alone; the row says so rather than that both approved.
+            let not_applicable = status
+                .market
+                .effective
+                .as_ref()
+                .and_then(|m| m.verdict.as_deref())
+                == Some(Key::NOT_APPLICABLE);
+            let lead = if not_applicable {
+                "GATE: PASS — the ee key approves this head and the market key found nothing to \
+                 score (not-applicable)."
+            } else {
+                "GATE: PASS — both keys approve this head."
+            };
+            format!(
+                "{lead} No operator sign-off is needed (#16708): the operator may veto within 24 \
+                 hours of the merge (ratification-lane.md, \"The post-merge veto\")."
+            )
         }
         GateVerdict::Hold(waiting) => {
             let parts: Vec<String> = waiting.iter().map(|w| waiting_text(w, status)).collect();
@@ -699,11 +713,25 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
         WaitingOn::Key {
             key,
             verdict: Some(v),
+        } if *key == Key::Market && v == Key::NOT_APPLICABLE => {
+            format!(
+                "{} key (verdict {v}, which clears only beside an ee approve at this head)",
+                key.wire()
+            )
+        }
+        WaitingOn::Key {
+            key,
+            verdict: Some(v),
         } => format!("{} key (verdict {v})", key.wire()),
         WaitingOn::Key { key, verdict: None } if status.key(*key).effective.is_some() => {
             format!("{} key (its marker is legacy and carries no verdict)", key.wire())
         }
         WaitingOn::Key { key, verdict: None } => format!("{} key", key.wire()),
+        WaitingOn::RelaxAfterFail => {
+            "market key (verdict not-applicable never clears an ee review that says \
+             relax-after-fail: only a scored verdict can)"
+                .to_string()
+        }
     }
 }
 
@@ -834,6 +862,7 @@ mod tests {
             format: MarkerFormat::Legacy,
             verdict: None,
             reviewer: None,
+            relax_after_fail: false,
         }
     }
 
@@ -926,6 +955,50 @@ mod tests {
         assert!(row.starts_with("GATE: PASS — both keys approve this head."), "{row}");
         assert!(row.contains("No operator sign-off is needed"), "{row}");
         assert!(row.contains("veto within 24 hours of the merge"), "{row}");
+    }
+
+    /// #17857: a market `not-applicable` the gate did not take says what it
+    /// needs — the ee approve it stands on, or why it never clears a
+    /// relax-after-fail review.
+    #[test]
+    fn verdict_row_says_what_a_not_applicable_verdict_needs() {
+        let na = ratify_key(2, "2026-11-28T10:01:00", "not-applicable", "ratification-market");
+        let row = verdict_row(
+            &GateVerdict::Hold(vec![
+                WaitingOn::Key {
+                    key: Key::Ee,
+                    verdict: Some("request-changes".into()),
+                },
+                WaitingOn::Key {
+                    key: Key::Market,
+                    verdict: Some("not-applicable".into()),
+                },
+            ]),
+            &status(None, Some(na)),
+        );
+        assert_eq!(
+            row,
+            "GATE: HOLD — waiting on: ee key (verdict request-changes), market key (verdict \
+             not-applicable, which clears only beside an ee approve at this head)."
+        );
+        let row =
+            verdict_row(&GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]), &status(None, None));
+        assert_eq!(
+            row,
+            "GATE: HOLD — waiting on: market key (verdict not-applicable never clears an ee \
+             review that says relax-after-fail: only a scored verdict can)."
+        );
+        // Taken, it is a pass that says what the market key ruled, not that both approved.
+        let ee = ratify_key(1, "2026-11-28T10:00:00", "approve", "ratification-ee");
+        let na = ratify_key(2, "2026-11-28T10:01:00", "not-applicable", "ratification-market");
+        let row = verdict_row(&GateVerdict::Pass, &status(Some(ee), Some(na)));
+        assert!(
+            row.starts_with(
+                "GATE: PASS — the ee key approves this head and the market key found nothing to \
+                 score (not-applicable). No operator sign-off is needed"
+            ),
+            "{row}"
+        );
     }
 
     fn at(s: &str) -> chrono::DateTime<chrono::Utc> {

@@ -7,7 +7,22 @@
 //! The gate passes when, both at the same head:
 //!
 //! 1. the ee key's effective marker carries an approving verdict (`approve`);
-//! 2. the market key's does (`competitive` / `adequate-for-catalog`).
+//! 2. the market key's does (`competitive` / `adequate-for-catalog`) — or
+//!    says `not-applicable` (#17857), which clears the market key only beside
+//!    that approving ee key, and never when the ee review classifies its own
+//!    case `relax-after-fail`.
+//!
+//! `not-applicable` is the market key's word for a PR that changes nothing a
+//! buyer or a connected device could observe. It is no approval, so it stands
+//! on the ee key's alone: without an ee `approve` at the same head the gate
+//! holds naming both keys. And it never clears a relax-after-measured-FAIL
+//! finding: 2AMLogic/2am `ratification/protocol.md` §3 lets only an explicit
+//! `competitive` release that case, and a market key that ruled nothing in
+//! scope has not found the relaxed value competitive against anything. The
+//! classification is read off the ee marker's own comment
+//! ([`MarkerLink::relax_after_fail`]), as `scripts/ratify-key.sh release`
+//! reads it. (That §3 also bars `adequate-for-catalog` there is a separate,
+//! existing gap of this gate, not changed here.)
 //!
 //! No operator sign-off is a gate fact (operator ruling 2026-12-03, #16708):
 //! the operator's control is a **post-merge veto** — revert the merge or
@@ -24,7 +39,7 @@
 //! - A key with no marker, a legacy marker (it carries no verdict), or a
 //!   non-approving verdict holds the gate.
 
-use super::ratification_lane::{Key, LaneStatus};
+use super::ratification_lane::{Key, LaneStatus, MarkerLink};
 
 /// What the gate is still waiting on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +47,16 @@ pub enum WaitingOn {
     /// The key has no marker at this head, or its effective marker's verdict
     /// is not an approving one — the verdict, when a marker carries one.
     Key { key: Key, verdict: Option<String> },
+    /// The market key says `not-applicable` beside an ee `approve` whose
+    /// review classifies the case `relax-after-fail` (#17857): a verdict that
+    /// nothing was in scope never clears a relaxed measured FAIL.
+    RelaxAfterFail,
 }
 
 /// The gate's answer at one head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateVerdict {
-    /// Both keys approve this head.
+    /// Both keys clear this head.
     Pass,
     /// What is missing, in gate order: ee, then market.
     Hold(Vec<WaitingOn>),
@@ -51,23 +70,42 @@ impl GateVerdict {
     }
 }
 
+/// Whether `key`'s effective marker carries one of the key's approving
+/// verdicts.
+fn approves(marker: Option<&MarkerLink>, key: Key) -> bool {
+    marker
+        .and_then(|m| m.verdict.as_deref())
+        .is_some_and(|v| key.approving_tokens().contains(&v))
+}
+
+/// What the gate waits on for `key`, `None` when the key clears. `ee` is the
+/// ee key's effective marker: a market `not-applicable` clears only when
+/// that marker approves and its review does not relax a measured FAIL.
+fn waiting_on(key: Key, status: &LaneStatus, ee: Option<&MarkerLink>) -> Option<WaitingOn> {
+    let marker = status.key(key).effective.as_ref();
+    let verdict = marker.and_then(|m| m.verdict.clone());
+    if approves(marker, key) {
+        return None;
+    }
+    if key == Key::Market && verdict.as_deref() == Some(Key::NOT_APPLICABLE) {
+        let ee_approves = ee.is_some_and(|ee| approves(Some(ee), Key::Ee));
+        return match ee {
+            Some(ee) if ee_approves && ee.relax_after_fail => Some(WaitingOn::RelaxAfterFail),
+            Some(_) if ee_approves => None,
+            _ => Some(WaitingOn::Key { key, verdict }),
+        };
+    }
+    Some(WaitingOn::Key { key, verdict })
+}
+
 /// Evaluate the gate for the head [`LaneStatus`] resolved.
 #[must_use]
 pub fn evaluate_gate(status: &LaneStatus) -> GateVerdict {
-    let mut waiting = Vec::new();
-    for key in [Key::Ee, Key::Market] {
-        let verdict = status
-            .key(key)
-            .effective
-            .as_ref()
-            .and_then(|m| m.verdict.clone());
-        if !verdict
-            .as_deref()
-            .is_some_and(|v| key.approving_tokens().contains(&v))
-        {
-            waiting.push(WaitingOn::Key { key, verdict });
-        }
-    }
+    let ee = status.ee.effective.as_ref();
+    let waiting: Vec<WaitingOn> = [Key::Ee, Key::Market]
+        .into_iter()
+        .filter_map(|key| waiting_on(key, status, ee))
+        .collect();
     if waiting.is_empty() {
         GateVerdict::Pass
     } else {

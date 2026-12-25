@@ -96,6 +96,14 @@ operator's control moves after the merge: a 24-hour veto from the forge's
 merge timestamp, exercised by revert or by reopening the decision
 ([`ratification-lane.md` § The post-merge veto](ratification-lane.md#the-post-merge-veto)).
 
+A market **`not-applicable`** beside that ee `approve` counts as much as an
+approving market key (#17857): the market key found nothing a buyer or a
+connected device could observe, which is its own verdict, not a missing key,
+so the verb answers `keys=pass` and the notice shows `market=not-applicable`.
+It does not count when the ee review says `relax-after-fail`; the hold then
+stays, for the operator
+([`ratification-lane.md` § A market `not-applicable`](ratification-lane.md#a-market-not-applicable-17857)).
+
 ## The ee key's rejection goes to Doctor (#16715)
 
 Two gaps in how a held ratification PR reached the operator, both in the

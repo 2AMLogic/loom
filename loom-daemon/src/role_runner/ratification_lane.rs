@@ -87,6 +87,15 @@
 //! (#17687): the PR gets one fixed notice, and the key is held at that head
 //! for the window rather than reviewed again.
 //!
+//! The market key may also rule that there is nothing for it to score:
+//! `verdict=not-applicable` ([`Key::NOT_APPLICABLE`], #17857), for a PR that
+//! changes nothing a buyer or a connected device could observe. The review
+//! then lists every row the PR adds or changes with why each is out of
+//! scope, and a review without that list is `verdict_invalid`, never
+//! `no_verdict`: its verdict line was written. The marker completes the key
+//! like any other; what clears it at the gate is
+//! [`super::ratification_gate`].
+//!
 //! The lane's earlier `<!-- ratify:key=<k> sha=<sha> -->` line is **legacy**
 //! ([`MarkerFormat::Legacy`]): still read, never written. It completes its
 //! key (the review happened) but carries no verdict, so it never approves and
@@ -824,6 +833,7 @@ impl Key {
                 "adequate-for-catalog",
                 "uncompetitive",
                 "escalate",
+                Self::NOT_APPLICABLE,
             ],
         }
     }
@@ -839,6 +849,27 @@ impl Key {
             Key::Market => &["competitive", "adequate-for-catalog"],
         }
     }
+
+    /// The verdict tokens that let this key stand cleared at Loom's gate and
+    /// never block a head on their own: its [`approving_tokens`], and for the
+    /// market key [`Self::NOT_APPLICABLE`] (#17857) — which is no approval,
+    /// and which the gate takes only beside an ee key that clears
+    /// ([`super::ratification_gate`]).
+    #[must_use]
+    pub fn clearing_tokens(self) -> &'static [&'static str] {
+        match self {
+            Key::Ee => &["approve"],
+            Key::Market => &["competitive", "adequate-for-catalog", Self::NOT_APPLICABLE],
+        }
+    }
+
+    /// The market key's word for a PR that changes nothing a buyer or a
+    /// connected device could observe (#17857): no row is the market key's
+    /// to score, so it rules on none. A market verdict only — the ee key's
+    /// vocabulary does not carry it — and one the central `2am/ratification`
+    /// evaluator does not know: where that status is required, the PR still
+    /// waits on it.
+    pub const NOT_APPLICABLE: &'static str = "not-applicable";
 }
 
 /// A key review parsed from a reviewer session's output (#13762).
@@ -936,6 +967,12 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 /// decode. Text after the first comma is the template's "one sentence why"
 /// and is not read for a second verdict word.
 ///
+/// A market verdict of [`Key::NOT_APPLICABLE`] has one more requirement
+/// (#17857): the review lists every row the PR adds or changes with why each
+/// is out of scope ([`check_not_applicable`]), and a review without that
+/// list is [`ReviewError::Invalid`]. The word is the market key's alone: on
+/// the ee key it is an unknown token.
+///
 /// # Errors
 ///
 /// The output is not a review for `key`; the reason is logged as withheld.
@@ -1017,10 +1054,124 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
     if !key.allowed_tokens().contains(&token.as_str()) {
         return Err(Invalid(format!("unknown verdict token {raw:?}")));
     }
+    if key == Key::Market && token == Key::NOT_APPLICABLE {
+        check_not_applicable(review).map_err(Invalid)?;
+    }
     Ok(ParsedReview {
         token,
         text: review.to_string(),
     })
+}
+
+/// The row list's label line, as the lane contract asks a market
+/// `not-applicable` review to write it ([`check_not_applicable`]).
+const OUT_OF_SCOPE_ROWS: &str = "out-of-scope rows";
+
+/// Whether a market `not-applicable` review carries the row list its verdict
+/// requires (#17857): under a line reading `Out-of-scope rows` — a heading, a
+/// bold label or a bare line, colon or not — a Markdown table with a header
+/// row, a separator row, and then **at least one** data row whose first cell
+/// names a row the PR adds or changes and whose second says why it is out of
+/// scope. The lane checks that rows and reasons are present, never that the
+/// list is complete: whether it lists *every* row is the reviewer's to write
+/// and the operator's to read.
+///
+/// The list is read from the review's own prose, outside fenced or indented
+/// code and block quotes ([`blank_block_code`]), so a template echoed in a
+/// fence supplies none. A cell that is blank, the template's `<...>`
+/// placeholder or a bare "nothing" mark ([`cell_filled`]) is an empty cell.
+/// The reason says which requirement is missing.
+fn check_not_applicable(review: &str) -> Result<(), String> {
+    const NEED: &str =
+        "a not-applicable verdict needs an `Out-of-scope rows` table: a header row, \
+                        a separator row, then one row for every row the PR adds or changes, each \
+                        with why it is out of scope";
+    let shown = blank_block_code(review);
+    let lines: Vec<&str> = review.lines().collect();
+    let Some(label) = shown.lines().position(is_out_of_scope_rows_label) else {
+        return Err(format!("{NEED}; the review has no `Out-of-scope rows` line"));
+    };
+    // The table directly under the label (blank lines aside), in the review's
+    // own lines.
+    let table: Vec<&str> = shown
+        .lines()
+        .zip(&lines)
+        .skip(label + 1)
+        .skip_while(|(shown, _)| shown.trim().is_empty())
+        .take_while(|(shown, _)| shown.trim_start().starts_with('|'))
+        .map(|(_, line)| *line)
+        .collect();
+    if table.len() < 3 || !is_table_rule(table[1]) {
+        return Err(format!("{NEED}; the table under that line has no row"));
+    }
+    for (n, row) in table.iter().enumerate().skip(2) {
+        let cells = table_cells(row);
+        let missing = if cells.first().is_some_and(|c| cell_filled(c)) {
+            "reason"
+        } else {
+            "row"
+        };
+        if cells.len() < 2 || !cells.iter().take(2).all(|c| cell_filled(c)) {
+            return Err(format!("{NEED}; row {} of the table names no {missing}", n - 1));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `line` is the row list's label ([`OUT_OF_SCOPE_ROWS`]): those
+/// words alone, after any `#` heading markers and `*` emphasis, in any ASCII
+/// case, with an optional trailing `:` `.` — and nothing else on the line.
+fn is_out_of_scope_rows_label(line: &str) -> bool {
+    let t = line.trim().trim_start_matches('#').trim_start();
+    let t = t.trim_start_matches('*');
+    t.get(..OUT_OF_SCOPE_ROWS.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(OUT_OF_SCOPE_ROWS))
+        && t[OUT_OF_SCOPE_ROWS.len()..]
+            .trim_end_matches(['*', ':', '.', ' '])
+            .is_empty()
+}
+
+/// The trimmed cells of a Markdown table row, its outer pipes dropped.
+fn table_cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    t.split('|').map(str::trim).collect()
+}
+
+/// Whether `line` is a Markdown table's separator row (`|---|---|`,
+/// `| :--- | :---: |`): every cell a run of dashes between optional colons.
+fn is_table_rule(line: &str) -> bool {
+    let cells = table_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = c.trim_matches(':');
+            !c.is_empty() && c.bytes().all(|b| b == b'-')
+        })
+}
+
+/// Whether a table cell says something: not blank once its backticks and
+/// emphasis are off, not the template's `<...>` placeholder, and not a bare
+/// "nothing" mark — a dash, a question mark, `n/a`, `tbd`.
+fn cell_filled(cell: &str) -> bool {
+    let c = cell.trim_matches(['`', '*', '_']).trim();
+    !(c.is_empty()
+        || (c.starts_with('<') && c.ends_with('>'))
+        || matches!(
+            c.to_ascii_lowercase().as_str(),
+            "-" | "--"
+                | "\u{2014}"
+                | "\u{2013}"
+                | "?"
+                | "??"
+                | "n/a"
+                | "na"
+                | "n.a."
+                | "none"
+                | "nil"
+                | "tbd"
+                | "tba"
+        ))
 }
 
 /// Whether a review block that holds no verdict line does carry a verdict
@@ -3494,6 +3645,15 @@ pub struct MarkerLink {
     pub verdict: Option<String>,
     /// The marker's `reviewer=`, when it carries one.
     pub reviewer: Option<String>,
+    /// Whether the comment says `relax-after-fail` anywhere in its body, in
+    /// any ASCII case — the ee key's own Step-1 change classification, the
+    /// one word 2AMLogic/2am `scripts/ratify-key.sh release` reads off the
+    /// ee review body to apply `ratification/protocol.md` §3 (the
+    /// relax-after-measured-FAIL gate). Read for an ee marker's comment
+    /// only; `false` for a market marker's, whatever it says. Loom's gate
+    /// applies it to a market `not-applicable` (#17857), which never clears
+    /// such a finding.
+    pub relax_after_fail: bool,
 }
 
 impl MarkerLink {
@@ -3505,8 +3665,18 @@ impl MarkerLink {
             format: marker.format,
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
+            relax_after_fail: marker.key == Key::Ee && is_relax_after_fail(&comment.body),
         }
     }
+}
+
+/// Whether an ee review body classifies its own case `relax-after-fail`:
+/// `scripts/ratify-key.sh release`'s own reading (`grep -qi`), a
+/// case-insensitive `relax-after-fail` anywhere in the comment that carries
+/// the ee marker. The comment is read raw, as that script reads it.
+#[must_use]
+pub fn is_relax_after_fail(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("relax-after-fail")
 }
 
 /// What the report says about one key at one head (#14834).

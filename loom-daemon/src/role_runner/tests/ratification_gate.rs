@@ -435,6 +435,57 @@ esac"#,
     );
     assert!(out.contains("veto within 24 hours of the merge"), "{out}");
 
+    // #17857: a market `not-applicable` beside the ee approve passes the same
+    // way, its verdict shown on its row...
+    std::fs::write(
+        root.join("comments"),
+        json!([
+            record(1, "rjwalters", "OWNER", &marker("ee", "approve", HEAD, "o/r#9")),
+            record(2, "rjwalters", "OWNER", &marker("market", "not-applicable", HEAD, "o/r#9")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let out = run().unwrap();
+    assert!(
+        out.contains("#issuecomment-2 (RATIFY-KEY) verdict=not-applicable reviewer=hand-run\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "GATE: PASS — the ee key approves this head and the market key found nothing to \
+             score (not-applicable). No operator sign-off is needed"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("GATE: PASS — both keys approve"), "{out}");
+    // ...and holds, saying why, once the ee review says relax-after-fail.
+    std::fs::write(
+        root.join("comments"),
+        json!([
+            record(
+                1,
+                "rjwalters",
+                "OWNER",
+                &format!(
+                    "{}Change type (Step 1): relax-after-fail\n",
+                    marker("ee", "approve", HEAD, "o/r#9")
+                )
+            ),
+            record(2, "rjwalters", "OWNER", &marker("market", "not-applicable", HEAD, "o/r#9")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let out = run().unwrap();
+    assert!(
+        out.contains(
+            "GATE: HOLD — waiting on: market key (verdict not-applicable never clears an ee review \
+             that says relax-after-fail: only a scored verdict can).\n"
+        ),
+        "{out}"
+    );
+
     // A pushed head: the same thread, nothing at the new head.
     let pushed = "f".repeat(40);
     pr_record("loom-fleet-dispatch[bot]", "Bot", "NONE", &pushed);
@@ -455,4 +506,71 @@ fn a_legacy_link_shows_no_fields_and_holds() {
         verdict, reviewer, ..
     } = status.ee.effective.unwrap();
     assert_eq!((verdict, reviewer), (None, None));
+}
+
+/// #17857: the market key's `not-applicable` clears only beside an ee
+/// `approve` at the same head, and never beside an ee review that classifies
+/// its own case `relax-after-fail`.
+#[test]
+fn a_market_not_applicable_clears_only_beside_an_approving_ee_key() {
+    let na = marker("market", "not-applicable", HEAD, BLOCK);
+    let named = |ee: Option<&str>| {
+        let mut comments = vec![mc(1, &na)];
+        comments.extend(ee.map(|body| mc(2, body)));
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments))
+    };
+    // The ee key missing, at an older head, or requesting changes: the market
+    // word stands on nothing, and the gate names both keys.
+    let waiting = |verdict: Option<&str>| {
+        vec![
+            key(Key::Ee, verdict),
+            key(Key::Market, Some("not-applicable")),
+        ]
+    };
+    assert_eq!(named(None), GateVerdict::Hold(waiting(None)));
+    assert_eq!(
+        named(Some(&marker("ee", "request-changes", HEAD, BLOCK))),
+        GateVerdict::Hold(waiting(Some("request-changes")))
+    );
+    assert_eq!(
+        named(Some(&marker("ee", "approve", &"f".repeat(40), BLOCK))),
+        GateVerdict::Hold(waiting(None))
+    );
+    assert_eq!(named(Some(&legacy("ee", HEAD))), GateVerdict::Hold(waiting(None)));
+    // An ee marker carrying the market word is no ee approval either.
+    assert_eq!(
+        named(Some(&marker("ee", "not-applicable", HEAD, BLOCK))),
+        GateVerdict::Hold(waiting(Some("not-applicable")))
+    );
+    // Beside this head's ee approve the gate passes: no operator sign-off.
+    let approve = marker("ee", "approve", HEAD, BLOCK);
+    assert_eq!(named(Some(&approve)), GateVerdict::Pass);
+    // ...but not when the ee review says relax-after-fail, wherever and in
+    // whatever case its comment says it.
+    for said in [
+        format!("{approve}Change type (Step 1): Relax-After-Fail\n"),
+        format!("change type: relax-after-fail.\n{approve}"),
+    ] {
+        let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &na), mc(2, &said)]);
+        assert!(status.ee.effective.as_ref().unwrap().relax_after_fail, "{said}");
+        assert_eq!(evaluate_gate(&status), GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]));
+    }
+    // The near-miss of a market review's own heading is not the word.
+    let said = format!("{na}### Relax-after-measured-FAIL check\nnot applicable here.\n");
+    let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &said), mc(2, &approve)]);
+    assert!(!status.market.effective.as_ref().unwrap().relax_after_fail);
+    assert!(!status.ee.effective.as_ref().unwrap().relax_after_fail);
+    assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
+    // A newer ee review that does not say it is the effective one.
+    let status = resolve_status(
+        HEAD,
+        "o/r",
+        7,
+        &[
+            mc(1, &format!("{approve}Change type (Step 1): relax-after-fail\n")),
+            mc(2, &na),
+            mc(3, &approve),
+        ],
+    );
+    assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
 }
