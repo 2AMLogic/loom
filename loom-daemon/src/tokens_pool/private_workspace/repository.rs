@@ -2827,13 +2827,11 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
 /// every `work/.removing-<slug>` directory under `work`. Such a directory is
 /// only ever written by `remove_idle_clone`, after the clone passed every
 /// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed, and a surviving registered
-/// checkout protects its containing directory. A directory that still cannot
-/// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(
-    work: &Path,
-    protected_paths: &std::collections::BTreeSet<PathBuf>,
-) -> u64 {
+/// symlink is never followed and never removed, and `is_protected` keeps a
+/// directory a surviving checkout or an unattributed directory holds. A
+/// directory that still cannot be deleted is left for the next pass. Returns
+/// the bytes freed.
+pub(super) fn sweep_abandoned_removals(work: &Path, is_protected: &dyn Fn(&Path) -> bool) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -2846,7 +2844,7 @@ pub(super) fn sweep_abandoned_removals(
         let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
             continue;
         };
-        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
+        if !safe_segment(slug) || slug.contains("..") || is_protected(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
