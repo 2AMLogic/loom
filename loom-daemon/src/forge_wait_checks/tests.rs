@@ -520,6 +520,46 @@ fn a_failing_legacy_status_is_red() {
     assert_eq!(o.detail(), vec!["ci/jenkins\thttps://ci.example/7\t-"]);
 }
 
+/// A `workflow_dispatch` of `ci-daily.yml` on a PR head (#17812). The
+/// `(warn-only)` suffix is a contract of that workflow, not of this reader:
+/// its beta job reports a regression as a green check, and a red check from
+/// any other job on the same head is RED under that job's name alone.
+#[test]
+fn a_red_job_beside_a_green_warn_only_job_is_red_under_its_own_name() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            run("Upcoming Toolchain: Rust beta (warn-only)", "completed", Some("success")),
+            run("Full Suite (clean, unpartitioned)", "completed", Some("failure")),
+            run("Docker Image Smokes (unfiltered)", "in_progress", None),
+        ],
+    );
+    let o = go(&f, Selector::Pr(42), &opts(1800), &mut FakeClock::new());
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Full Suite (clean, unpartitioned)"));
+}
+
+/// Nothing in a check's name exempts it (#10485 refuses every red check,
+/// required or not): a `(warn-only)` job that concludes `failure` is RED like
+/// any other, which is why `ci-daily.yml` keeps that job green itself.
+#[test]
+fn a_warn_only_name_is_no_exemption_from_red() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[run(
+            "Upcoming Toolchain: Rust beta (warn-only)",
+            "completed",
+            Some("failure"),
+        )],
+    );
+    let o = go(&f, Selector::Pr(42), &opts(1800), &mut FakeClock::new());
+    assert_eq!(
+        o.sentinel(),
+        format!("LOOM-CHECKS-RED {SHA} Upcoming Toolchain: Rust beta (warn-only)")
+    );
+}
+
 #[test]
 fn a_missing_pr_is_error_not_timeout() {
     let f = Forge::new();

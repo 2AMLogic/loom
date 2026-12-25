@@ -29,10 +29,11 @@ pub(crate) struct CodexSandboxNoopArgs {
 impl CodexSandboxNoopArgs {
     /// Never returns: exits `0` with the verdict line, `1` otherwise.
     pub(crate) fn run(self) -> Result<()> {
-        let Ok(bytes) = std::fs::read(&self.capture) else {
+        // The capture grows with the transcript. Scan it with bounded memory.
+        let Ok(verdict) = crate::codex_sandbox_noop::scan_file(&self.capture) else {
             std::process::exit(1);
         };
-        match crate::codex_sandbox_noop::scan(&String::from_utf8_lossy(&bytes)) {
+        match verdict {
             Some(noop) => {
                 println!("{noop}");
                 std::process::exit(0);

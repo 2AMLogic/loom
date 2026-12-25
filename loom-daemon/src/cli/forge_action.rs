@@ -755,8 +755,9 @@ pub(crate) enum ForgeAction {
     /// widen a credential's, App's or token's grant? Compares the effective grants at the merge
     /// base and the head: workflow and job `permissions` (inherited defaults and `write-all`
     /// included), secrets, environments and privileged triggers; App permission and token-scope
-    /// configuration; and, in other code, added grant lines and removed restrictions. Backs
-    /// Champion's protected-merge path (`champion-protected-merge.md`).
+    /// configuration; AWS IAM policy statements in JSON / YAML documents (and IAM text in other
+    /// files, line by line); and, in other code, added grant lines and removed restrictions.
+    /// Backs Champion's protected-merge path (`champion-protected-merge.md`).
     ///
     /// Exits 0 (`GRANT_WIDENING=0`) when nothing widens, 1 (`GRANT_WIDENING=1` plus one
     /// `GRANT_WIDENING_REASON=` line per finding) on a widening, and 3 (`GRANT_WIDENING=unknown`)

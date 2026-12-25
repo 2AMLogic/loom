@@ -353,6 +353,14 @@ pub struct PullMarkers {
     /// Latest trusted critical-file acknowledgement of the operator removing `loom:blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_release_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the trusted thread last ended each kind of Champion hold (#17778,
+    /// [`crate::champion_hold::HoldReleases`]): a hold's park record left in
+    /// the PR body is a leftover only once a release of its kind postdates it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::champion_hold::HoldReleases::is_empty"
+    )]
+    pub hold_releases: crate::champion_hold::HoldReleases,
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
@@ -1526,7 +1534,21 @@ impl IssueMarkers {
 
 impl PullMarkers {
     pub(crate) fn grant_park_allows(&self, body: &str) -> bool {
-        crate::champion_hold::grantable_park(body, self.champion_hold, self.blocked_release_at)
+        self.grant_park_refusal(body).is_none()
+    }
+
+    /// What in the PR body's park records keeps a cycle grant from the PR
+    /// (#17778, [`crate::champion_hold::park_refusal`]); `None` when nothing does.
+    pub(crate) fn grant_park_refusal(
+        &self,
+        body: &str,
+    ) -> Option<crate::champion_hold::ParkRefusal> {
+        crate::champion_hold::park_refusal(
+            body,
+            self.champion_hold,
+            self.blocked_release_at,
+            &self.hold_releases,
+        )
     }
 
     /// From a PR's trusted comments, the thrash bound at its default length
@@ -1576,6 +1598,7 @@ impl PullMarkers {
         Self {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
+            hold_releases: champion_hold::hold_releases(trusted.records()),
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
             protected_bound_head: match &protected {
                 ProtectedHold::Bound(head) => head.clone(),
@@ -1669,17 +1692,37 @@ pub(crate) fn branch_metadata_unverified(row: &crate::forge_pull_listing::RestPu
 
 impl PullInput {
     fn granted_doctor(&self, labels: &[String]) -> bool {
-        self.markers.cycle_grant.is_some()
-            && self.markers.doctor_cycle_capped
-            && crate::champion_hold::doctor_shape_granted(labels)
-            && (!super::is_operator_hold(labels)
-                || (self.markers.capped_routed
-                    && !crate::operator_decision::render::has_decision_block(
-                        self.body.as_deref().unwrap_or_default(),
-                    )))
-            && self
-                .markers
-                .grant_park_allows(self.body.as_deref().unwrap_or_default())
+        self.markers.cycle_grant.is_some() && self.grant_refusal(labels).is_none()
+    }
+
+    /// Why the cycle grant standing on this PR admits no Doctor step (#17778):
+    /// the draw's own conditions, each named for the operator. `None` when
+    /// the grant is admitted.
+    pub(crate) fn grant_refusal(&self, labels: &[String]) -> Option<&'static str> {
+        let body = self.body.as_deref().unwrap_or_default();
+        if !self.markers.doctor_cycle_capped {
+            return Some("cap_lifted");
+        }
+        if has(labels, FROZEN) {
+            return Some("frozen_label");
+        }
+        if super::is_operator_hold(labels)
+            && !(self.markers.capped_routed
+                && !crate::operator_decision::render::has_decision_block(body))
+        {
+            return Some("operator_hold");
+        }
+        if !crate::champion_hold::doctor_shape_granted(labels) {
+            return Some("labels_not_grantable");
+        }
+        match self.markers.grant_park_refusal(body) {
+            Some(crate::champion_hold::ParkRefusal::IndependentPark) => Some("independent_park"),
+            Some(crate::champion_hold::ParkRefusal::UnreleasedHold) => {
+                Some("unreleased_hold_record")
+            }
+            Some(crate::champion_hold::ParkRefusal::NoSweepPark) => Some("no_sweep_park"),
+            None => None,
+        }
     }
 
     /// From an open-PR listing row of `owner_repo`, with the trust facts the

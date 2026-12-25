@@ -1159,3 +1159,130 @@ fn an_operator_decision_added_after_reservation_stops_the_launch() {
         .standing
         .is_some());
 }
+
+/// #17778: a ratification hold the ee key's rejection released leaves its
+/// park record in the PR body. The consumption classifies through the draw's
+/// rule: the pass the draw admitted is consumed, and a park the grant does
+/// not lift refuses it before any write.
+#[test]
+fn the_consumption_admits_a_released_hold_s_leftover_record_as_the_draw_did() {
+    use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
+    let stamped = |mut record: Value, at: &str| {
+        record["created_at"] = at.into();
+        record
+    };
+    let p = policy();
+    let g = grant(3, H1);
+    let leftover = crate::park_record::render_park(
+        &[],
+        Some(crate::champion_hold::HOLD_BY),
+        Some("2026-12-22T15:11:22Z"),
+        Some(crate::champion_hold::ratification::HOLD_REASON),
+    );
+    let human = r#"<!-- loom:park by=human at=2026-12-24T00:00:00Z reason="parked until after the tapeout" -->"#;
+    let forge = |body: String| FakeForge {
+        thread: vec![
+            stamped(bot(1, &format!("{HOLD_MARKER}\nheld")), "2026-12-22T15:11:22Z"),
+            stamped(
+                bot(
+                    2,
+                    &format!("{RELEASED_MARKER}\n<!-- champion:ratification-doctor head={H1} -->"),
+                ),
+                "2026-12-22T15:21:18Z",
+            ),
+            bot(10, "<!-- loom:doctor-cycle-cap -->\nparked"),
+            grant_record(3, H1),
+        ],
+        head: Some(H1.into()),
+        labels: vec![CHANGES.into(), "loom:blocked".into()],
+        body,
+        ..FakeForge::default()
+    };
+    // What a dispatcher that read this PR would draw.
+    let draw = |forge: &FakeForge| {
+        let trusted = TrustedComments::filtered(&p, forge.thread.clone());
+        let mut m = PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5)
+            .with_cycle_grant(&trusted, &p, "o/r#21");
+        m.bind_cycle_grant(Some(H1));
+        assert!(!m.champion_hold, "the hold is released");
+        let pull = PullInput {
+            number: 21,
+            labels: forge.labels.clone(),
+            body: Some(forge.body.clone()),
+            markers: m,
+            ..PullInput::default()
+        };
+        decide_pr(&pull, &canonical_labels(&pull.labels)).1
+    };
+
+    let mut admitted = forge(format!("A change.\n\n{leftover}\n"));
+    assert_eq!(draw(&admitted), Verdict::Step(Step::Doctor));
+    assert!(
+        !consume_with(&mut admitted, 21, &g, &p, "step-doctor-21-1")
+            .unwrap()
+            .restore_routing
+    );
+    assert!(
+        admitted.writes[2].starts_with("comment:<!-- loom:doctor-cycle-grant consumed"),
+        "{:?}",
+        admitted.writes
+    );
+
+    let mut refused = forge(format!("A change.\n\n{leftover}\n\n{human}\n"));
+    assert_ne!(draw(&refused), Verdict::Step(Step::Doctor));
+    refusal(
+        REASON_ROUTING,
+        consume_with(&mut refused, 21, &g, &p, "step-doctor-21-1").unwrap_err(),
+    );
+    assert!(refused.writes.iter().all(|w| w.starts_with("read:")), "no write");
+}
+
+/// #17778: a grant standing at the PR's head that admits no Doctor step is
+/// reported with the draw's reason, once per grant and reason per daemon. An
+/// admitted grant is no refusal, and neither is a grant at another head.
+#[test]
+fn a_standing_grant_the_draw_refuses_is_reported_once_per_grant_and_reason() {
+    let slug = "grant-refusals/o";
+    let p = policy();
+    let trusted = TrustedComments::filtered(&p, FakeForge::capped(H1).thread);
+    let mut m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
+        &trusted,
+        &p,
+        &format!("{slug}#21"),
+    );
+    m.bind_cycle_grant(Some(H1));
+    let mut parked = row(21, &[CHANGES, "loom:blocked"]);
+    let key = (slug.to_string(), 21, 3);
+    let reported = || ledger().lock().unwrap().refused.get(&key).cloned();
+    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    note_refusal(slug, 21, &m, Some(H2), &[parked.clone()]);
+    note_refusal(slug, 21, &m, Some(H1), &[]);
+    assert_eq!(reported(), None, "admitted, at another head, or unlisted");
+    parked.body = Some(
+        "A change.\n\n<!-- loom:park by=human at=2026-12-24T00:00:00Z reason=\"parked until after \
+         the tapeout\" -->\n"
+            .to_string(),
+    );
+    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    assert_eq!(reported().as_deref(), Some("independent_park"));
+    parked.labels.push("loom:frozen".into());
+    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    assert_eq!(reported().as_deref(), Some("frozen_label"), "a new reason is reported");
+    // Not capped: an ordinary Doctor step, which consults no grant.
+    let uncapped = FakeForge {
+        thread: vec![
+            bot(1, "<!-- champion:merge-risk-hold -->\nheld"),
+            grant_record(3, H1),
+        ],
+        ..FakeForge::default()
+    };
+    let trusted = TrustedComments::filtered(&p, uncapped.thread);
+    let mut m = PullMarkers::from_trusted_bounded(&trusted, slug, 21, 5).with_cycle_grant(
+        &trusted,
+        &p,
+        &format!("{slug}#21"),
+    );
+    m.bind_cycle_grant(Some(H1));
+    note_refusal(slug, 21, &m, Some(H1), &[parked.clone()]);
+    assert_eq!(reported().as_deref(), Some("frozen_label"), "uncapped: nothing new");
+}

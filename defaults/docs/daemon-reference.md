@@ -7976,6 +7976,12 @@ let one of them be read as the sentinel:
 | `LOOM-CHECKS-HEAD-MOVED <old> <new>` | 4 | PR mode: the head changed mid-wait, so no verdict for `<old>` applies to `<new>` |
 | `LOOM-CHECKS-NO-RUN <sha>` | 5 | #11389: after a grace period (`LOOM_WAIT_CHECKS_NO_RUN_GRACE`, default 120s), with nothing observed still running, the head has zero `github-actions` check suites — no workflow run exists, usually because of a skip-CI marker in the head commit message (stderr hint). A queued Actions suite is a run: the wait continues. A failed suite lookup falls back to `TIMEOUT` |
 
+No check is exempt by name (#17812). A `(warn-only)` job of a dispatched
+`ci-daily` run is refused like any other red check — the suffix is that
+workflow's contract, not this reader's — so `ci-daily.yml` keeps the job's
+check green and reports the job's finding as a warning annotation
+([`ci-principles.md`](ci-principles.md), "The daily backstop").
+
 `--timeout 0` is one snapshot poll. Default mode settles on every observed check,
 and before `GREEN` also waits for a required context that has not registered yet
 (no check-run or status for it exists): that context is pending, not green. The
@@ -13118,13 +13124,14 @@ It never runs automatically and nothing else in this repo invokes it — a bare
 leave in-flight work running exactly as documented above; this is the
 opt-in "actually drain the host" tool an operator reaches for when the ordinary
 stop is not enough (host maintenance, cost, or — the incident's own trigger —
-stopping a host from continuing to draw on an exhausted token pool). Its two
-enumeration mechanisms:
-- **Linux systemd --user**: every active `loom-agent-*.scope` unit — the
-  predictable per-spawn naming (`loom-agent-<pid>-<rand>.scope`, grouped under
-  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129,
-  replacing the opaque `run-r<hex>.scope` name systemd generates by default —
-  via `systemctl --user stop`.
+stopping a host from continuing to draw on an exhausted token pool). Quiesce
+finds workers in two ways.
+
+- **On Linux with systemd**, quiesce calls `systemctl --user stop` on active
+  scopes named `loom-agent-*.scope` or carrying the exact description `Loom agent`.
+  Claude, Codex, tier-3 and native launchers (OpenCode, Pi and Kimi) set this
+  description even when the manager rejects an explicit name or slice and assigns
+  a name such as `run-r<hex>.scope`. The name check also covers older workers.
 - **Every platform** (the *only* mechanism on launchd, which has no
   scope/unit construct): any process whose command line names a
   `claude`/`claude-wrapper.sh` binary AND a `-p /loom:` prompt flag — SIGTERM

@@ -129,7 +129,10 @@
 # timeout must stay >= the ~10 s settle window; 0 would read as TIMEOUT);
 # RED (any failing check, required or not; cancelled, timed_out,
 # action_required, stale and startup_failure count as failing; success,
-# neutral and skipped count as green) refuses with exit 6; TIMEOUT (pending,
+# neutral and skipped count as green; no check is exempt by name — a
+# `(warn-only)` ci-daily job counts like any other, which is why that
+# workflow tolerates the job's measurement at step level and reports it as a
+# warning, ci-principles.md #17812) refuses with exit 6; TIMEOUT (pending,
 # or empty with required contexts, e.g. approval-required workflows), ERROR,
 # HEAD-MOVED, a head other than <sha>, no sentinel (older/missing daemon) or a
 # failed head read all refuse with exit 5. Immediately before either verdict
