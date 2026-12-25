@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **Issue #17321** (closed): guard-destructive-generic.sh: a write INSIDE a same-command function body is judged against the pre-cd cwd (f() { cd ~; echo hi > f; }; f allows) (worktree confinement)
+- **Issue #17170** (closed): guard-destructive-generic.sh: the write scan reads an arithmetic shift '<< word' as a heredoc opener, so a later line equal to the operand hides the write after it (worktree confinement)
 - **PR #17830**: fix(tokens_pool): release a benched account when its weekly usage was reset
 - **Issue #17638** (closed): Operator ruling: may script-invocation usage records be exported? (exception to #12536, deferred from #17622)
 - **Issue #17829** (closed): token pool: a spent Claude usage-limit reset does not release an exhausted account
