@@ -28,11 +28,9 @@ it.
   ([`role-draw.md`](../../defaults/docs/role-draw.md), "Attempts"). The count is
   in daemon memory
   ([`attempts.rs`](../../loom-daemon/src/runtime_preference/role_draw/attempts.rs)).
-- **Stage steps.** No step outcome feeds that count. A step reads it, though:
-  [`runtime_preflight.rs`](../../loom-daemon/src/role_runner/runtime_preflight.rs)
-  resolves steps with `role_tick: true`, so a step of a role that also runs
-  ticks (Champion `--non-item`) can draw past attempt 1. The docs say a step
-  always draws attempt 1; #17838 tracks the difference.
+- **Stage steps.** No step outcome feeds that count, and a step does not read
+  it: it draws attempt 1. At `d759acccb` a step of a role that also runs ticks
+  (Champion `--non-item`) could draw past attempt 1; #17838 fixed that.
 - **Runtime changes without escalation.** The draw seed includes the minute
   (`role-draw.md`, "Reproducibility and telemetry"), and the walk passes over a
   tap with no usable credential (same file, "Resolution"). Either can change the

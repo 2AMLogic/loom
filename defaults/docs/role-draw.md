@@ -146,9 +146,9 @@ restart starts every role at attempt 1.
 Sweep dispatch and `worker run` phases draw attempt 1. So do stage steps
 (Curator, Builder, Judge, Doctor, Champion): nothing feeds a step's failure
 into the count today, so `loom.role_draw.attempt` on a `loom.dispatch.step`
-span reads `1`. Only role ticks feed it, and the count is keyed by workspace
-and role (a step of a role that also runs ticks reads that count: #17838). A
-step failure feed was considered and declined (#14235, Loom's
+span reads `1`. Only role ticks feed or read it, and the count is keyed by
+workspace and role: a step of a role that also runs ticks (Champion) still draws
+attempt 1. A step failure feed was considered and declined (#14235, Loom's
 `docs/design/roledraw-reason-escalation.md`).
 
 Do not confuse it with `loom.step.draw_attempt` on the same span: that is the
