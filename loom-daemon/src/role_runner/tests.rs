@@ -562,6 +562,7 @@ fn test_config_reads_enabled_roles_and_interval() {
             enabled: Some(true),
             roles: Some(vec!["curator".to_string(), "guide".to_string()]),
             interval_secs: Some(120),
+            role_interval_secs: BTreeMap::new(),
             on_idle: None,
             model: None,
             role_models: BTreeMap::new(),
@@ -571,7 +572,6 @@ fn test_config_reads_enabled_roles_and_interval() {
             role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
-            champion_mode: None,
             on_idle_max_wait: None,
         }
     );
@@ -615,6 +615,7 @@ fn test_config_project_tier_only_is_honored_like_legacy() {
             enabled: Some(true),
             roles: Some(vec!["curator".to_string()]),
             interval_secs: Some(60),
+            role_interval_secs: BTreeMap::new(),
             on_idle: None,
             model: None,
             role_models: BTreeMap::new(),
@@ -624,7 +625,6 @@ fn test_config_project_tier_only_is_honored_like_legacy() {
             role_service_tiers: BTreeMap::new(),
             architect_max_proposals: None,
             max_concurrent: None,
-            champion_mode: None,
             on_idle_max_wait: None,
         }
     );
@@ -1484,6 +1484,62 @@ fn test_resolve_interval_for_role_with_source_tiers() {
     assert!(source.is_uniform_override());
 }
 
+/// #17558: `roleIntervalSecs` is the per-role cadence a burst overlay names —
+/// above the uniform `intervalSecs`, below the env var, exactly as
+/// `roleModels` sits above `model`. A malformed entry is dropped alone.
+#[test]
+#[serial(loom_config_env)]
+fn test_role_interval_secs_is_per_role_above_the_uniform_interval_and_below_the_env() {
+    std::env::remove_var(ROLE_RUNNER_INTERVAL_ENV);
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let tmp = tempfile::tempdir().unwrap();
+    write_config(
+        tmp.path(),
+        r#"{"autonomous": {"roleRunner": {"intervalSecs": 900, "roleIntervalSecs": {
+            "architect": 60, " Hermit ": 120, "judge": 0, "doctor": "soon", "auditor": -1
+        }}}}"#,
+    );
+    let cfg = read_role_runner_config(tmp.path());
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+    assert_eq!(cfg.interval_secs, Some(900));
+    assert_eq!(
+        cfg.role_interval_secs,
+        BTreeMap::from([("architect".to_string(), 60), ("hermit".to_string(), 120)])
+    );
+    let spec = |name: &str| {
+        DEFAULT_ROLES
+            .iter()
+            .find(|s| s.name == name)
+            .copied()
+            .unwrap()
+    };
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("architect"), &cfg),
+        (Duration::from_secs(60), IntervalSource::RoleConfig)
+    );
+    assert!(!IntervalSource::RoleConfig.is_uniform_override());
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("judge"), &cfg),
+        (Duration::from_secs(900), IntervalSource::Config),
+        "a dropped entry falls through to the uniform interval"
+    );
+    let line = resolved_interval_log_line(tmp.path(), &spec("architect"), &cfg);
+    assert!(
+        line.contains(
+            "interval=60s source=config:autonomous.roleRunner.roleIntervalSecs.architect"
+        ),
+        "{line}"
+    );
+
+    std::env::set_var(ROLE_RUNNER_INTERVAL_ENV, "30");
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("architect"), &cfg),
+        (Duration::from_secs(30), IntervalSource::Env),
+        "the daemon's own environment still wins outright"
+    );
+    std::env::remove_var(ROLE_RUNNER_INTERVAL_ENV);
+}
+
 // ===================================================================
 // Loop wiring — a scripted fake runner drives the production
 // multi-workspace loop (#13832) through its runner seam
@@ -1844,6 +1900,136 @@ async fn test_drain_stops_role_ticks_from_starting() {
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
 
     handle.abort();
+}
+
+/// #17558: a burst overlay that quickens Architect and Hermit moves their
+/// next ticks in the same daemon process — no restart — and its end moves
+/// their cadence back, by its deadline and by a manual stop alike. An
+/// unrelated role keeps its cadence, a drain holds new work while the burst
+/// is active, and a run that straddles a transition completes normally.
+///
+/// The paused clock makes the schedule a property of the loops: time advances
+/// straight to each timer, and the three loops' ticks land where their
+/// resolved intervals put them.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_a_burst_overlay_quickens_the_named_roles_and_its_end_restores_the_cadence() {
+    let _env = LoopEnv::new();
+    let ws = tempfile::tempdir().unwrap();
+    write_config(
+        ws.path(),
+        r#"{"autonomous": {"roleRunner": {"enabled": true,
+            "roles": ["architect", "hermit", "auditor"], "intervalSecs": 600}}}"#,
+    );
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(ws.path());
+    let spec = |name: &str| {
+        DEFAULT_ROLES
+            .iter()
+            .find(|s| s.name == name)
+            .copied()
+            .unwrap()
+    };
+    let counter = || std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (architect, hermit, auditor) = (counter(), counter(), counter());
+    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_progress = new_in_progress_guard();
+    let spawn = |role: RoleSpec, calls: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+        spawn_multi_role_task_with(
+            role,
+            ws.path().to_path_buf(),
+            Duration::from_secs(600),
+            drain.clone(),
+            in_progress.clone(),
+            None,
+            fake_runner_factory(vec![RoleTickOutcome::Success; 32], calls),
+        )
+    };
+    let mut loops = vec![
+        spawn(spec("architect"), architect.clone()),
+        spawn(spec("hermit"), hermit.clone()),
+        spawn(spec("auditor"), auditor.clone()),
+    ];
+    type Counters = (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    );
+    fn count(c: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        c.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn counts(c: &Counters) -> (usize, usize, usize) {
+        (count(&c.0), count(&c.1), count(&c.2))
+    }
+    /// Advance the paused clock by `d`, let the loops take the ticks that
+    /// fell due and start their runs, then wait for those runs to finish:
+    /// each executes on a blocking thread, in real time. Waiting for the end
+    /// (not only the call) is what keeps the next tick's admission from
+    /// finding the run still in flight.
+    async fn step(
+        d: Duration,
+        expected: (usize, usize, usize),
+        c: &Counters,
+        guard: &InProgressGuard,
+    ) {
+        tokio::time::sleep(d).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while counts(c) != expected || active_run_count(guard) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "after {d:?}: saw {:?}, expected {expected:?}, {} run(s) in flight",
+                counts(c),
+                active_run_count(guard)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let counters = (architect.clone(), hermit.clone(), auditor.clone());
+    let burst = |seconds: i64| crate::fleet_burst::overlay::BurstState {
+        interval: "20261221T090000Z-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+        overlay: serde_json::json!({"autonomous": {"roleRunner": {
+            "roleIntervalSecs": {"architect": 60, "hermit": 60}
+        }}}),
+    };
+    // Baseline: one tick each at 600 s.
+    step(Duration::from_secs(600), (1, 1, 1), &counters, &in_progress).await;
+
+    // A burst names Architect and Hermit alone: 200 s of it left. Their next
+    // ticks come 60 s apart from the last one; Auditor's stay 600 s apart.
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), Some(burst(200))));
+    step(Duration::from_secs(60), (2, 2, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(60), (3, 3, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(60), (4, 4, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(10), (4, 4, 1), &counters, &in_progress).await;
+
+    // The deadline passes with no reply at all: the overlay lapses on the
+    // instant and the cadence returns to baseline from the last tick (780 s
+    // + 600 s). Auditor's own 1200 s tick falls in between.
+    step(Duration::from_secs(11), (4, 4, 1), &counters, &in_progress).await;
+    assert!(crate::fleet_burst::overlay::current_for(ws.path()).is_none());
+    step(Duration::from_secs(500), (4, 4, 2), &counters, &in_progress).await;
+    step(Duration::from_secs(100), (5, 5, 2), &counters, &in_progress).await;
+
+    // A second burst is stopped by hand: the quickened cadence runs while it
+    // is in force (1380 s + 60 s), and a drain holds new work meanwhile.
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), Some(burst(3600))));
+    step(Duration::from_secs(40), (6, 6, 2), &counters, &in_progress).await;
+    drain.store(true, std::sync::atomic::Ordering::SeqCst);
+    step(Duration::from_secs(60), (6, 6, 2), &counters, &in_progress).await;
+    drain.store(false, std::sync::atomic::Ordering::SeqCst);
+    step(Duration::from_secs(60), (7, 7, 2), &counters, &in_progress).await;
+
+    // The stop: baseline again from the last quickened tick (1560 s + 600 s).
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), None));
+    step(Duration::from_secs(500), (7, 7, 3), &counters, &in_progress).await;
+    step(Duration::from_secs(100), (8, 8, 3), &counters, &in_progress).await;
+
+    for handle in &mut loops {
+        handle.abort();
+    }
 }
 
 /// A panicking invocation is contained (#6201's neighborhood): the panicked
@@ -2755,33 +2941,32 @@ fn test_role_run_guard_blocks_second_acquire_then_releases_on_drop() {
 }
 
 // ===================================================================
-// Concurrent role-agent ceiling (#6102)
+// One host budget (#17548): the role runner shares the work finder's
+// maxConcurrent
 // ===================================================================
 
-/// The ceiling refuses admission once the process-wide active count reaches
-/// it — the bound `autonomous.workFinder.maxConcurrent` never provided,
-/// because role agents never pass through work-finder admission.
-///
+/// The shared ceiling refuses admission once the host-wide count reaches it.
 /// Crucially the refusal is counted **across roots**: the incident host had
 /// 25 registered workspaces, so a per-root ceiling would have bounded
 /// nothing.
 #[test]
 fn test_admit_refuses_once_ceiling_reached_across_roots() {
     let set = new_in_progress_guard();
+    set.set_ceiling(2);
     let a = PathBuf::from("/tmp/loom-ceiling-a");
     let b = PathBuf::from("/tmp/loom-ceiling-b");
     let c = PathBuf::from("/tmp/loom-ceiling-c");
 
-    let g1 = RoleRunGuard::admit(set.clone(), a, "champion", 2)
+    let g1 = RoleRunGuard::admit(set.clone(), a, "champion")
         .into_guard()
         .expect("first admit under a ceiling of 2");
     // A DIFFERENT root and a DIFFERENT role — still counts against the same
     // host-wide budget.
-    let g2 = RoleRunGuard::admit(set.clone(), b, "curator", 2)
+    let g2 = RoleRunGuard::admit(set.clone(), b, "curator")
         .into_guard()
         .expect("second admit under a ceiling of 2");
 
-    match RoleRunGuard::admit(set.clone(), c.clone(), "judge", 2) {
+    match RoleRunGuard::admit(set.clone(), c.clone(), "judge") {
         RoleAdmission::CeilingReached { active, ceiling } => {
             assert_eq!(active, 2, "refusal must report the sampled active count");
             assert_eq!(ceiling, 2, "refusal must report the ceiling it compared against");
@@ -2792,7 +2977,7 @@ fn test_admit_refuses_once_ceiling_reached_across_roots() {
     // Releasing one guard frees exactly one slot.
     drop(g1);
     assert!(
-        RoleRunGuard::admit(set.clone(), c, "judge", 2)
+        RoleRunGuard::admit(set.clone(), c, "judge")
             .into_guard()
             .is_some(),
         "a dropped guard must free a slot in the ceiling"
@@ -2808,22 +2993,24 @@ fn test_admit_refuses_once_ceiling_reached_across_roots() {
 fn test_admit_distinguishes_in_progress_from_ceiling_reached() {
     let set = new_in_progress_guard();
     let root = PathBuf::from("/tmp/loom-ceiling-distinct");
-    let _held = RoleRunGuard::admit(set.clone(), root.clone(), "champion", 4)
+    let _held = RoleRunGuard::admit(set.clone(), root.clone(), "champion")
         .into_guard()
         .expect("first admit");
 
     // Same (root, role) with headroom to spare ⇒ overlap, not a ceiling hit.
     assert!(
         matches!(
-            RoleRunGuard::admit(set.clone(), root.clone(), "champion", 4),
+            RoleRunGuard::admit(set.clone(), root.clone(), "champion"),
             RoleAdmission::InProgress
         ),
         "same (root, role) while held must report InProgress"
     );
-    // Different role, but the ceiling is already met ⇒ ceiling, not overlap.
+    // Different role, but the ceiling is lowered to what is running ⇒
+    // ceiling, not overlap.
+    set.set_ceiling(1);
     assert!(
         matches!(
-            RoleRunGuard::admit(set, root, "curator", 1),
+            RoleRunGuard::admit(set, root, "curator"),
             RoleAdmission::CeilingReached {
                 active: 1,
                 ceiling: 1
@@ -2833,11 +3020,13 @@ fn test_admit_distinguishes_in_progress_from_ceiling_reached() {
     );
 }
 
-/// `try_acquire` keeps its pre-#6102 unbounded behavior, so the #4364
-/// overlap contract is unchanged for every caller that has no ceiling.
+/// `try_acquire` keeps its unbounded behavior (a roll-resumed run already
+/// held its slot, #10832), so the #4364 overlap contract is unchanged — and
+/// the run still counts against the shared ceiling.
 #[test]
-fn test_try_acquire_remains_unbounded() {
+fn test_try_acquire_remains_unbounded_and_counts() {
     let set = new_in_progress_guard();
+    set.set_ceiling(1);
     let mut held = Vec::new();
     for (i, role) in ["champion", "curator", "judge", "doctor", "guide"]
         .iter()
@@ -2848,15 +3037,25 @@ fn test_try_acquire_remains_unbounded() {
         held.push(g);
     }
     assert_eq!(active_run_count(&set), 5);
+    assert!(
+        matches!(
+            RoleRunGuard::admit(set.clone(), PathBuf::from("/tmp/r-new"), "hermit"),
+            RoleAdmission::CeilingReached {
+                active: 5,
+                ceiling: 1
+            }
+        ),
+        "the resumed runs hold their slots against an ordinary admission"
+    );
 }
 
-/// The shipped default is derived from the interval-default role table, not
-/// hard-coded — so adding a role raises the ceiling by one instead of
-/// silently squeezing every other role.
+/// A guard with no published ceiling sits at the work finder's compiled
+/// fallback, the one budget's own default (#17548).
 #[test]
-fn test_default_max_concurrent_is_derived_from_interval_default_roles() {
-    assert_eq!(default_max_concurrent(), interval_default_roles().len());
-    assert!(default_max_concurrent() >= 1, "a 0 ceiling would admit nothing");
+fn test_the_unpublished_ceiling_is_the_shared_fallback() {
+    let set = new_in_progress_guard();
+    assert_eq!(set.ceiling(), crate::work_finder::DEFAULT_WORK_FINDER_MAX_CONCURRENT);
+    assert_eq!(set.ceiling(), 3);
 }
 
 #[test]
@@ -2868,8 +3067,7 @@ fn test_config_max_concurrent_parses_and_rejects_zero() {
     let parsed = read_role_runner_config(tmp.path()).max_concurrent;
 
     let tmp0 = tempfile::tempdir().unwrap();
-    // 0 soft-fails to `None` (falls through to env/default) rather than
-    // being honored as "admit nothing" — that is `enabled: false`.
+    // 0 soft-fails to `None`, as before the key was retired.
     write_config(tmp0.path(), r#"{"autonomous": {"roleRunner": {"maxConcurrent": 0}}}"#);
     let zero = read_role_runner_config(tmp0.path()).max_concurrent;
 
@@ -2883,30 +3081,62 @@ fn test_config_max_concurrent_parses_and_rejects_zero() {
     assert_eq!(bad, None, "a non-integer must soft-fail to None");
 }
 
+/// Both retired knobs are named, and neither reaches admission: with
+/// `LOOM_ROLE_RUNNER_MAX_CONCURRENT=1` and `maxConcurrent: 1` set, a role
+/// still admits up to the shared ceiling, and each knob warns once per
+/// process across repeated reads and roots.
 #[test]
-#[serial(loom_role_runner_max_concurrent_env)]
-fn test_resolve_max_concurrent_precedence_env_over_config_over_default() {
-    std::env::remove_var(ROLE_RUNNER_MAX_CONCURRENT_ENV);
-    let unset = RoleRunnerConfig::default();
-    let configured = RoleRunnerConfig {
-        max_concurrent: Some(2),
-        champion_mode: None,
-        on_idle_max_wait: None,
-        ..RoleRunnerConfig::default()
-    };
-    assert_eq!(resolve_max_concurrent(&unset), default_max_concurrent());
-    assert_eq!(resolve_max_concurrent(&configured), 2);
+#[serial(loom_retired_role_ceiling)]
+fn test_retired_role_ceiling_knobs_are_ignored_and_warn_once() {
+    let prev = std::env::var(ROLE_RUNNER_MAX_CONCURRENT_ENV).ok();
+    std::env::set_var(ROLE_RUNNER_MAX_CONCURRENT_ENV, "1");
+    reset_retired_max_concurrent_warnings();
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
 
-    std::env::set_var(ROLE_RUNNER_MAX_CONCURRENT_ENV, "9");
-    assert_eq!(resolve_max_concurrent(&configured), 9, "env must outrank config");
+    let block = serde_json::json!({"maxConcurrent": 1, "enabled": true});
+    assert_eq!(
+        retired_max_concurrent_knobs(&block),
+        vec![
+            format!("autonomous.roleRunner.{ROLE_RUNNER_MAX_CONCURRENT_KEY}"),
+            ROLE_RUNNER_MAX_CONCURRENT_ENV.to_string()
+        ]
+    );
+    let first = crate::test_log_capture::capture_logs(|| warn_retired_max_concurrent(&block));
+    let warned: Vec<String> = first
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, message)| message.clone())
+        .collect();
+    assert_eq!(warned.len(), 2, "one warning per deprecated knob: {warned:?}");
+    assert!(warned[0].contains("autonomous.roleRunner.maxConcurrent is retired and ignored"));
+    assert!(warned[1].contains("LOOM_ROLE_RUNNER_MAX_CONCURRENT is retired and ignored"));
+    // A repeated tick and another root's block say nothing more.
+    let again = crate::test_log_capture::capture_logs(|| {
+        warn_retired_max_concurrent(&block);
+        warn_retired_max_concurrent(&serde_json::json!({"maxConcurrent": 9}));
+    });
+    assert!(
+        !again.iter().any(|(level, _)| *level == log::Level::Warn),
+        "warned once per process: {again:?}"
+    );
 
-    // A zero / unparseable env value drops to the next tier rather than
-    // being honored — same contract as `architectMaxProposals`.
-    std::env::set_var(ROLE_RUNNER_MAX_CONCURRENT_ENV, "0");
-    assert_eq!(resolve_max_concurrent(&configured), 2);
-    std::env::set_var(ROLE_RUNNER_MAX_CONCURRENT_ENV, "lots");
-    assert_eq!(resolve_max_concurrent(&unset), default_max_concurrent());
-    std::env::remove_var(ROLE_RUNNER_MAX_CONCURRENT_ENV);
+    // Neither knob reaches admission: two roles fit the shared fallback of 3.
+    let tmp = tempfile::tempdir().unwrap();
+    write_config(tmp.path(), r#"{"autonomous": {"roleRunner": {"maxConcurrent": 1}}}"#);
+    let set = new_in_progress_guard();
+    let config = read_role_runner_config(tmp.path());
+    let root = PathBuf::from("/tmp/loom-retired-ceiling");
+    let _a =
+        concurrent_dispatch::admit_root_tick(&root, "guide", "/loom:guide".into(), &set, &config);
+    let _b =
+        concurrent_dispatch::admit_root_tick(&root, "judge", "/loom:judge".into(), &set, &config);
+    assert_eq!(active_run_count(&set), 2, "the retired knob of 1 does not bind");
+
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+    match prev {
+        Some(v) => std::env::set_var(ROLE_RUNNER_MAX_CONCURRENT_ENV, v),
+        None => std::env::remove_var(ROLE_RUNNER_MAX_CONCURRENT_ENV),
+    }
 }
 
 /// The status surface's read path (#6102 AC3): after the daemon registers
@@ -2927,10 +3157,9 @@ fn test_global_active_run_count_tracks_registered_guard() {
     register_global_in_progress(set.clone());
     assert_eq!(global_active_run_count(), 0, "an empty guard reads as 0");
 
-    let g =
-        RoleRunGuard::admit(set.clone(), PathBuf::from("/tmp/loom-global-count"), "champion", 4)
-            .into_guard()
-            .expect("admit under the ceiling");
+    let g = RoleRunGuard::admit(set.clone(), PathBuf::from("/tmp/loom-global-count"), "champion")
+        .into_guard()
+        .expect("admit under the ceiling");
     assert_eq!(global_active_run_count(), 1, "a live role agent must be visible to status");
     drop(g);
     assert_eq!(global_active_run_count(), 0, "the count must fall as agents finish");
@@ -3314,7 +3543,7 @@ fn test_observe_and_fire_idle_cross_config_disabled_target_root_warns_and_suppre
         "idle edge on a disabled-but-onIdle-configured root must record the warning"
     );
     assert!(
-        in_progress.lock().unwrap().is_empty(),
+        active_run_count(&in_progress) == 0,
         "a disabled root must never acquire/fire a run"
     );
 
@@ -3324,7 +3553,7 @@ fn test_observe_and_fire_idle_cross_config_disabled_target_root_warns_and_suppre
     observe_and_fire_idle(&mut trigger, &in_progress, tmp.path(), true, false);
     std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
     assert!(trigger.disabled_warned(tmp.path()));
-    assert!(in_progress.lock().unwrap().is_empty());
+    assert!(active_run_count(&in_progress) == 0);
 }
 
 // ===================================================================
@@ -3771,10 +4000,7 @@ async fn test_interval_loop_skips_while_guard_held() {
     let root = ws.path().to_path_buf();
     let in_progress = new_in_progress_guard();
     // Pre-hold the guard for (root, champion) so the loop cannot acquire it.
-    in_progress
-        .lock()
-        .unwrap()
-        .insert((root.clone(), "champion", 0));
+    assert!(in_progress.take_role_unbounded(root.clone(), "champion"));
     let handle = spawn_multi_role_task_with(
         spec,
         root.clone(),
@@ -3794,7 +4020,7 @@ async fn test_interval_loop_skips_while_guard_held() {
     );
 
     // Release the guard — dispatch resumes, proving the gate (not a dead loop).
-    in_progress.lock().unwrap().remove(&(root, "champion", 0));
+    in_progress.release_role(&(root.clone(), "champion"));
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
 
     handle.abort();
@@ -4622,22 +4848,23 @@ fn decide_root_tick_still_skips_an_on_idle_role_with_no_max_wait_configured() {
 
 /// #7511 AC: a promoted role is admitted through the SAME
 /// `RoleRunGuard::admit` ceiling as any interval role — proven here by
-/// saturating a `maxConcurrent: 1` ceiling with one promoted root's guard
-/// and showing a second, equally-overdue promotable root is refused, not
-/// waved through.
+/// saturating the shared host budget at a ceiling of 1 (#17548) with one
+/// promoted root's guard and showing a second, equally-overdue promotable
+/// root is refused, not waved through.
 #[test]
 #[serial]
 fn decide_root_tick_promotion_respects_the_concurrency_ceiling() {
     let prev_env = std::env::var(ROLE_RUNNER_ENABLE_ENV).ok();
     std::env::remove_var(ROLE_RUNNER_ENABLE_ENV);
 
-    let config_body = r#"{"autonomous":{"roleRunner":{"enabled":true,"roles":["judge"],"onIdle":["hermit"],"onIdleMaxWait":{"hermit":"1s"},"maxConcurrent":1}}}"#;
+    let config_body = r#"{"autonomous":{"roleRunner":{"enabled":true,"roles":["judge"],"onIdle":["hermit"],"onIdleMaxWait":{"hermit":"1s"}}}}"#;
     let root_a = tempfile::tempdir().unwrap();
     write_config(root_a.path(), config_body);
     let root_b = tempfile::tempdir().unwrap();
     write_config(root_b.path(), config_body);
 
     let in_progress = new_in_progress_guard();
+    in_progress.set_ceiling(1);
 
     let decision_a = decide_root_tick(
         root_a.path(),
@@ -4670,7 +4897,7 @@ fn decide_root_tick_promotion_respects_the_concurrency_ceiling() {
 
     assert!(
         decision_b.is_none(),
-        "a promoted role must still be refused once maxConcurrent is saturated"
+        "a promoted role must still be refused once the host budget is saturated"
     );
 }
 
@@ -4852,4 +5079,6 @@ mod run_target_dir;
 mod shard_dispatch;
 mod tick_ring;
 mod triggers;
+// #17552: shared with the interval and roll-resume callers' own cases.
+pub(super) mod usage_owed;
 mod workspace_hold;

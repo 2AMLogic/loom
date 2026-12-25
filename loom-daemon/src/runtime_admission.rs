@@ -113,9 +113,11 @@ pub enum AdmissionContext<'a> {
     #[default]
     Host,
     PrivateClone(&'a ContainmentProof),
+    Replay(&'a ReplayProof),
 }
 
 pub use crate::tokens_pool::private_workspace::containment::ContainmentProof;
+pub use crate::worker_spawn::replay::ReplayProof;
 
 /// How an execution-specific context satisfied a capability (#8787). Carried
 /// on [`ResolvedRuntime::execution`] into diagnostics, daemon logs and the
@@ -918,11 +920,20 @@ fn resolve_and_admit_with(
             .unwrap_or("absent")
             .to_string()
     };
-    // Containment is bound to exactly one runtime. A proof prepared for a
-    // Codex private clone can never satisfy a requirement for some other
-    // runtime the same binding happened to choose.
+    // Containment is bound to exactly one runtime (and, for a replay proof,
+    // one role). A proof prepared for a Codex private clone or replay job can
+    // never satisfy a requirement for another runtime or role.
+    enum BoundProof<'a> {
+        PrivateClone(&'a ContainmentProof),
+        Replay(&'a ReplayProof),
+    }
     let proof = match context {
-        AdmissionContext::PrivateClone(proof) if proof.runtime() == runtime => Some(proof),
+        AdmissionContext::PrivateClone(proof) if proof.runtime() == runtime => {
+            Some(BoundProof::PrivateClone(proof))
+        }
+        AdmissionContext::Replay(proof) if proof.satisfies(&runtime, canonical) => {
+            Some(BoundProof::Replay(proof))
+        }
         _ => None,
     };
     let mut unmet = Vec::new();
@@ -972,7 +983,10 @@ fn resolve_and_admit_with(
         for capability in contained.iter().map(String::as_str).chain(["hooks"]) {
             native.insert(capability.to_string(), native_value(capability));
         }
-        proof.provenance(contained.clone(), native)
+        match proof {
+            BoundProof::PrivateClone(proof) => proof.provenance(contained.clone(), native),
+            BoundProof::Replay(proof) => proof.provenance(contained.clone(), native),
+        }
     });
     if canonical == "sweep-lifecycle" && crate::worker_spawn::is_native(&runtime) {
         for phase in ["curator", "judge", "doctor"] {

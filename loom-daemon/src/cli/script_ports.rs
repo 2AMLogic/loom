@@ -349,7 +349,8 @@ pub(crate) enum ScriptPortCommand {
     /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
     /// on a runtime that reads them as a spec, hand-written around: `guide
     /// work-plan-receipt record|reset|read` owns the
-    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `.loom-work-plan-receipt` file, `work-plan-region` reads the current
+    /// plan body for change detection, and `work-plan-splice` replaces the
     /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
     /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
     /// default guard before execution, leaving the #13923 provenance gate
@@ -479,6 +480,16 @@ pub(crate) enum ScriptPortCommand {
     #[command(subcommand)]
     ParkRecord(super::park_record::ParkRecordCommand),
 
+    /// The post-merge main-CI watch for protected merges (#16710):
+    /// `register --pr N --head SHA` pins an admitted head before Champion
+    /// merges it (exit 0 once the watch is on disk), `list` prints the
+    /// workspace's watches, and `tick` runs one pass by hand. The daemon's
+    /// claim-reconciliation tick ties each registered merge to the commit it
+    /// lands as, judges that commit's required checks, and lands a revert
+    /// through the repository's own protections when they fail.
+    #[command(subcommand)]
+    MainCiWatch(super::main_ci_watch_cmd::MainCiWatchCommand),
+
     /// Classify a PR for Champion's Verdict-State Janitor and merge step
     /// (#11932): Champion's own hold, another actor's `loom:blocked` park, a
     /// verdict contradiction, or clear; and the once-per-head "Merge Failed"
@@ -497,6 +508,10 @@ pub(crate) enum ScriptPortCommand {
     /// an error), 3 = `--probe` found systemd rejects it. New logic behind a
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
+
+    /// Run a command under a wall-clock ceiling that ends its whole process
+    /// tree (#16272). Exit 124 = the ceiling was reached.
+    AgentDeadline(super::agent_deadline::AgentDeadlineArgs),
 
     /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
     TasksScopeLimit {
@@ -520,10 +535,11 @@ pub(crate) enum ScriptPortCommand {
     /// `check-stale-blocked`'s enumeration and the `dep_recheck` parsers.
     /// Called from `merge-pr.sh`'s post-merge path. Unlike
     /// `CheckStaleBlocked` it WRITES: a comment, plus the #13331 carve-out
-    /// that swaps `loom:blocked` for `loom:curated` on a fully-resolved
-    /// Curator park. `--resweep` applies that carve-out to every open
-    /// `loom:blocked` issue regardless of prior markers; `--dry-run`
-    /// previews. Always exits 0.
+    /// that unparks a fully-resolved Curator park onto one stage label —
+    /// `loom:triage` stays where the issue still carries it (#17441), else
+    /// `loom:blocked` is swapped for `loom:curated`. `--resweep` applies that
+    /// carve-out to every open `loom:blocked` issue regardless of prior
+    /// markers; `--dry-run` previews. Always exits 0.
     NotifyClearedBlockers(super::notify_cleared_blockers::NotifyClearedBlockersArgs),
     /// `sync-labels.sh`'s duplicate-declared-name scan (#8875): a
     /// `labels.yml` that carries two `- name:` entries for the same label
@@ -625,7 +641,7 @@ pub(crate) enum ScriptPortCommand {
 impl ScriptPortCommand {
     /// Never returns: every arm exits with its subcommand's own code, which
     /// the stubs' callers branch on.
-    pub(crate) fn run(self) -> Result<()> {
+    pub(crate) async fn run(self) -> Result<()> {
         match self {
             ScriptPortCommand::PrQueue(args) => args.run(),
             ScriptPortCommand::Preflight(args) => args.run(),
@@ -694,9 +710,11 @@ impl ScriptPortCommand {
             ScriptPortCommand::ParkRecord(cmd) => {
                 cmd.run(crate::operator_decision::cli::WorkflowWriter::Gh)
             }
+            ScriptPortCommand::MainCiWatch(cmd) => cmd.run().await,
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::AgentDeadline(args) => args.run(),
             ScriptPortCommand::TasksScopeLimit { probe } => {
                 super::ram_scope_limit::run_tasks(probe)
             }
@@ -1042,6 +1060,29 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
+
+    /// The pre-merge policy guards (#8191 slice): the merge-ordering pin
+    /// (`stacked-children`), the version policy (`version-policy`) and the
+    /// workflow scope (`workflow-scope`), run in that order in one process.
+    /// Emits `LEVEL\ttext` records ending in a `LOOM-PRE-MERGE-GUARDS `
+    /// terminator, exiting 0 (every guard passed) or 1 (one refused).
+    PreMergeGuards(super::merge_pr_pre_merge_guards::PreMergeGuardsArgs),
+
+    /// The review-signal guards (#8191 slice): the `loom:pr` review-signal
+    /// guard with its hold-state warning and override comment, the
+    /// `--release-hold` decision and the verdict-label contradiction, run in
+    /// that order in one process. Emits records ending in a
+    /// `LOOM-REVIEW-SIGNAL-GUARDS ` terminator, exiting 0 (every guard
+    /// passed), 1 (one refused) or 7 (held by a sequencing order).
+    ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
+
+    /// The merge-precondition gate (#8191 slice): the fresh head read, the
+    /// `--expected-head` pin, the required-context conclusion gate, the
+    /// deferred `--release-hold` write and the parent re-pin, in that order
+    /// in one process. Emits records ending in a `LOOM-MERGE-PRECONDITION `
+    /// terminator, exiting 0 (passed, or `--dry-run`), 1 (refused), 5 (held)
+    /// or 8 (the head moved under `--expected-head`).
+    MergePrecondition(super::merge_pr_merge_precondition::MergePreconditionArgs),
 }
 
 impl MergePrCommand {
@@ -1089,6 +1130,9 @@ impl MergePrCommand {
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
+            MergePrCommand::PreMergeGuards(args) => args.run(),
+            MergePrCommand::ReviewSignalGuards(args) => args.run(),
+            MergePrCommand::MergePrecondition(args) => args.run(),
         }
     }
 }

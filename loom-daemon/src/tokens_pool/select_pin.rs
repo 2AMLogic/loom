@@ -27,7 +27,7 @@ use std::path::Path;
 /// Select exactly the account `pin`, or fail.
 ///
 /// `model_class` narrows the `.bad_tokens` check the same way it does for
-/// [`super::select_token_for_class_and_role`]: an account bad-marked only for
+/// [`super::select_token_for_class`]: an account bad-marked only for
 /// another model class is still eligible.
 ///
 /// # Errors
@@ -74,7 +74,6 @@ pub fn select_pinned_token(
         key,
         mode: "pinned",
         upstream_id: upstream_id_for(&manifest, pin),
-        cache_affinity_hit: None,
     })
 }
 

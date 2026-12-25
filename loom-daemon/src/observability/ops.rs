@@ -75,6 +75,7 @@ pub mod reader_withdrawal;
 pub mod reaper;
 pub mod safehouse_forge_lookup;
 pub mod scope_memory;
+pub mod session_image_roll;
 pub mod stage_entry;
 pub mod stage_events;
 pub mod turnaround;
@@ -241,6 +242,19 @@ pub fn emit_metrics(points: Vec<MetricPoint>) {
     }
 }
 
+/// Build and export a gauge batch with its observation time. With telemetry
+/// disabled the caller need not allocate the points and labels.
+fn emit_metrics_at(points: impl FnOnce() -> Vec<MetricPoint>, end: chrono::DateTime<Utc>) {
+    #[cfg(test)]
+    if capture::active() {
+        capture::metrics(points());
+        return;
+    }
+    if let Some(sink) = global_ops_sink() {
+        sink.emit_metrics_over(points(), None, end);
+    }
+}
+
 /// Emit one OTLP-only log record through the global sink; a no-op when none
 /// is registered (Issue #10414).
 pub fn emit_record(record: TelemetryRecord) {
@@ -253,14 +267,33 @@ pub fn emit_record(record: TelemetryRecord) {
     }
 }
 
-/// [`emit_record`] joined to the trace `context` (#11858); a test capture
-/// records the record alone.
+/// Offer a persisted event to the durable queue. Keep its original timestamp
+/// so replay after a crash has the same record identity. A process without
+/// an exporter leaves ownership with the caller's outbox.
+pub(crate) fn offer_record_durable(
+    record: TelemetryRecord,
+    at: chrono::DateTime<Utc>,
+) -> std::io::Result<bool> {
+    #[cfg(test)]
+    let Some(record) = capture::record(record) else {
+        return Ok(true);
+    };
+    let Some(sink) = global_ops_sink() else {
+        return Ok(false);
+    };
+    let mut envelope = TelemetryEnvelope::new(sink.host_id.clone(), record);
+    envelope.emitted_at = at;
+    sink.queue.offer_durable(envelope)?;
+    Ok(true)
+}
+
+/// [`emit_record`] joined to the trace `context` (#11858).
 pub fn emit_record_in(
     record: TelemetryRecord,
     context: Option<crate::telemetry::trace::TraceContext>,
 ) {
     #[cfg(test)]
-    let Some(record) = capture::record(record) else {
+    let Some(record) = capture::record_in(record, context.clone()) else {
         return;
     };
     if let Some(sink) = global_ops_sink() {

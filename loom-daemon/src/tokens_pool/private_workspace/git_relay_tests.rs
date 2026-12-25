@@ -17,25 +17,25 @@ use crate::test_git_helpers::{configure, run as git};
 use super::git_relay::{RelayRead, RelayRoute, RELAY_HEADER_ENV, RELAY_URL_ENV};
 
 const SYNTHETIC_KEY: &str = "synthetic-relay-key-14935";
-const SYNTHETIC_HEADER: &str = "Authorization: Bearer synthetic-relay-key-14935";
+pub(super) const SYNTHETIC_HEADER: &str = "Authorization: Bearer synthetic-relay-key-14935";
 
 /// One request the fake server received.
 #[derive(Clone, Debug, PartialEq)]
-struct Seen {
-    method: String,
+pub(super) struct Seen {
+    pub(super) method: String,
     /// Path with its query string.
-    target: String,
-    authorization: Option<String>,
+    pub(super) target: String,
+    pub(super) authorization: Option<String>,
 }
 
 impl Seen {
-    fn is_probe(&self) -> bool {
+    pub(super) fn is_probe(&self) -> bool {
         self.method == "GET"
             && self.target.ends_with("/info/refs?service=git-upload-pack")
             && self.target.contains(".git")
     }
 
-    fn has(&self, needle: &str) -> bool {
+    pub(super) fn has(&self, needle: &str) -> bool {
         self.target.contains(needle)
     }
 }
@@ -43,7 +43,7 @@ impl Seen {
 /// What a fake git HTTP endpoint serves: upload-pack reads from a backing
 /// repository, receive-pack writes (`None` refuses them the way the relay
 /// refuses every profile), or one fixed refusal for everything.
-enum Surface {
+pub(super) enum Surface {
     Git {
         backing: std::path::PathBuf,
         receive: bool,
@@ -55,14 +55,14 @@ enum Surface {
 /// Content-Length bodies (the shape `git http-backend` served before v2 and
 /// every git still falls back to). One worker thread; every request is
 /// recorded with the exact `Authorization` header it carried.
-struct FakeEndpoint {
+pub(super) struct FakeEndpoint {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl FakeEndpoint {
-    fn start(surface: Surface) -> Self {
+    pub(super) fn start(surface: Surface) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
         listener
             .set_nonblocking(true)
@@ -95,11 +95,11 @@ impl FakeEndpoint {
 
     /// `http://<host>/<path>` for this endpoint — the loopback test seam
     /// the relay contract accepts (`git_relay::is_loopback`).
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("http://{}/{}", self.addr, path)
     }
 
-    fn requests(&self) -> Vec<Seen> {
+    pub(super) fn requests(&self) -> Vec<Seen> {
         self.seen.lock().expect("log lock").clone()
     }
 

@@ -296,6 +296,7 @@ fn seal_request(codex_args: Vec<String>, launch_dir: Option<PathBuf>) -> seal::R
         codex_args,
         container: None,
         command: Some(bundle::registration()),
+        replay_boundary: false,
     }
 }
 
@@ -451,6 +452,7 @@ pub fn admit_new(
         owner,
         role,
         dispatch::ForgeNeed::of_role(role),
+        false,
     );
     admit_selection(root, role, explicit, rejection, selection)
 }
@@ -550,6 +552,10 @@ pub struct Preparer<'a> {
     seat_unavailable: bool,
     /// Why this launch requires the host checkout (#16588).
     barred: Option<&'static str>,
+    /// This preparer answers a read-only diagnostic (`roles draw --explain`)
+    /// rather than a launch (#17486): it reserves seats, and takes no
+    /// maintenance turn while doing so.
+    probe: bool,
 }
 
 impl<'a> Preparer<'a> {
@@ -570,7 +576,17 @@ impl<'a> Preparer<'a> {
             held: None,
             seat_unavailable: false,
             barred: None,
+            probe: false,
         }
+    }
+
+    /// A preparer for a read-only diagnostic (#17486): the seats it reserves
+    /// get no maintenance turn, so reading an explanation never reclaims and
+    /// never spends the turn the next job is owed.
+    #[must_use]
+    pub fn probing(mut self) -> Self {
+        self.probe = true;
+        self
     }
 
     /// Keep both containment admission and ordinary seat reservation on the
@@ -650,6 +666,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &self.owner,
             role,
             dispatch::ForgeNeed::of_role(role),
+            self.probe,
         );
         self.note_seat_availability(&selection);
         let (admitted, selection, proof) =
@@ -677,6 +694,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &admitted.role,
             dispatch::ForgeNeed::of_role(&admitted.role),
             self.barred,
+            self.probe,
         );
         self.note_seat_availability(&selection);
         let selection = selection.map_err(|error| RuntimeRejection {

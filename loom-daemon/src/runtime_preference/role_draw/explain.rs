@@ -121,6 +121,7 @@ fn admission_preparer<'a>(
             (!model.is_empty()).then_some(model)
         }),
     )
+    .probing()
 }
 
 /// The explain view as JSON (the `--json` form, and the source of the text).

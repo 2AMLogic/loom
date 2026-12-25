@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v4`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v5`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -11,9 +11,10 @@
 //! such line, the typed outcome of the step's own released lease (#14639).
 
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
+use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v4";
+pub const MERGE_REASON_SET: &str = "champion_merge_v5";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -33,7 +34,9 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 /// `broker_unavailable`: the step's execution context could not resolve or
 /// probe the status broker the target requires — a session-placement miss.
 /// v4 adds `sequenced_hold` for a sequencing guard that identified its predecessor.
-pub const MERGE_REASONS: [&str; 24] = [
+/// v5 (#16710) adds `host_checkout_required`: a protected merge met in a
+/// private seat, which cannot register its revert watch.
+pub const MERGE_REASONS: [&str; 25] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -56,6 +59,7 @@ pub const MERGE_REASONS: [&str; 24] = [
     "guard_refused",
     "broker_unavailable",
     "sequenced_hold",
+    "host_checkout_required",
     "unspecified",
     "skipped",
 ];
@@ -63,7 +67,7 @@ pub const MERGE_REASONS: [&str; 24] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 9] = [
+pub const STOP_REASONS: [&str; 10] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -73,6 +77,7 @@ pub const STOP_REASONS: [&str; 9] = [
     "guard_refused",
     "broker_unavailable",
     "sequenced_hold",
+    "host_checkout_required",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].
@@ -109,9 +114,6 @@ pub const PROPOSAL_LABELS: [&str; 4] = [
     "loom:auditor",
 ];
 
-/// The step-end line Champion ends every mode with.
-const STEP_LINE: &str = "CHAMPION-STEP";
-
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
     project,
@@ -127,31 +129,12 @@ fn step_name(is_pr: bool) -> &'static str {
     }
 }
 
-/// Outcome and optional reason from the same, last matching step line.
-fn step_words(text: &str, is_pr: bool, item: u32) -> Option<(&str, Option<&str>)> {
-    let mode = if is_pr { "pr" } else { "issue" };
-    text.lines().rev().find_map(|line| {
-        let mut words = line.split_whitespace();
-        if words.next()? != STEP_LINE {
-            return None;
-        }
-        let field = |key: &str| {
-            words
-                .clone()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        // A matching line with a missing outcome stays unclassified.
-        (field("mode")? == mode && field("item")?.parse::<u32>().ok()? == item)
-            .then(|| (field("outcome").unwrap_or_default(), field("reason")))
-    })
-}
-
 fn outcome_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item).map(|(outcome, _)| outcome.to_string())
+    Some(champion_status(text, is_pr, item)?.outcome)
 }
 
 fn reason_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item)?.1.map(str::to_string)
+    champion_status(text, is_pr, item)?.reason
 }
 
 /// The merge-gate reason a stop names (`requeued` / `skipped`): a

@@ -2,10 +2,11 @@
 //!
 //! Single canonical Rust implementation of prompt-profile resolution
 //! (`LOOM_PROMPT_PROFILE` > `runtimes.rolePromptProfiles.<role>` >
-//! `runtimes.promptProfile` > `"stock"`), `"auto"` model-tier routing
+//! `runtimes.promptProfile` > `"auto"`), `"auto"` model-tier routing
 //! (`frontier` Claude/Freehand -> `"freehand"`, `executor` & other runtimes ->
-//! `"minimal"`, `/loom:sweep*` -> `"stock"`), and shell-adapter `/loom:<role>`
-//! prompt expansion with the 1-line truthful `Time budget:` header.
+//! `"minimal"`, no minimal contract -> `"stock"`, `/loom:sweep*` ->
+//! `"stock"`), and shell-adapter `/loom:<role>` prompt expansion with the
+//! 1-line truthful `Time budget:` header.
 //!
 //! `defaults/scripts/lib/expand-role-prompt.sh` delegates here when a capable
 //! `loom-daemon` binary is available (and retains a pure shell/python fallback
@@ -17,7 +18,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::worker_spawn::prompt::{
-    format_time_budget_header, resolve_prompt_profile, role_invocation,
+    format_time_budget_header, has_minimal_contract, minimal_role_candidates,
+    resolve_prompt_profile, role_invocation,
 };
 
 #[derive(Debug, Args)]
@@ -98,16 +100,21 @@ pub fn classify_model_tier(model: Option<&str>) -> &'static str {
 }
 
 /// Map a requested profile (`stock`, `slim-tools`, `minimal`, `freehand`, `auto`)
-/// + `(runtime, model, prompt)` to the effective adapter profile.
+/// + `(runtime, model, prompt)` under `root` to the effective adapter profile.
 ///
 /// `/loom:sweep*` (case-insensitive) always stays `"stock"` so Claude Code
-/// retains `Task` subagent tools and slash-command expansion.
+/// retains `Task` subagent tools and slash-command expansion. `auto` is also
+/// `"stock"` unless `prompt` is a `/loom:<role>` launch whose role has a
+/// minimal contract under `root` (#17713): it only selects between contracts
+/// that exist, so a launch without one keeps the `stock` tools, flags and
+/// system prompt.
 #[must_use]
 pub fn resolve_effective_prompt_profile(
     requested: &str,
     runtime: &str,
     model: Option<&str>,
     prompt: Option<&str>,
+    root: &Path,
 ) -> &'static str {
     if let Some(p) = prompt {
         if p.to_ascii_lowercase().starts_with("/loom:sweep") {
@@ -133,6 +140,7 @@ pub fn resolve_effective_prompt_profile(
                 "minimal"
             }
         }
+        "auto" if !has_minimal_contract(root, prompt) => "stock",
         "auto" => {
             if classify_model_tier(model) == "frontier"
                 && matches!(rt.as_str(), "claude" | "freehand")
@@ -195,22 +203,20 @@ pub(crate) fn expand_adapter_role_prompt_with(
         return prompt.to_string();
     }
 
-    let prof_norm = profile.trim().to_ascii_lowercase().replace('_', "-");
+    let mut prof_norm = profile.trim().to_ascii_lowercase().replace('_', "-");
     let use_minimal = matches!(prof_norm.as_str(), "minimal" | "freehand" | "auto");
     let file = format!("{canonical}.md");
 
     let mut candidate: Option<PathBuf> = None;
     if use_minimal {
-        candidate = [
-            repo_root.join(".loom-project/roles/minimal").join(&file),
-            repo_root.join(".loom-project/roles-minimal").join(&file),
-            repo_root.join(".loom/roles/minimal").join(&file),
-            repo_root.join(".loom/roles-minimal").join(&file),
-            repo_root.join("defaults/roles/minimal").join(&file),
-            repo_root.join("defaults/roles-minimal").join(&file),
-        ]
-        .into_iter()
-        .find_map(|p| backing(&p));
+        candidate = minimal_role_candidates(repo_root, &file)
+            .into_iter()
+            .find_map(|p| backing(&p));
+    }
+    // `auto` only swaps in a contract the role has. Without one it is `stock`,
+    // time-budget header included (#17713).
+    if prof_norm == "auto" && candidate.is_none() {
+        prof_norm = "stock".to_string();
     }
     if candidate.is_none() {
         candidate = [
@@ -277,7 +283,10 @@ fn non_empty_env(key: &str) -> Option<String> {
 
 pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
     let root = resolve_workspace(args.workspace.as_deref());
-    let mut stdout = io::stdout().lock();
+    dispatch_to(args, &root, &mut io::stdout().lock())
+}
+
+fn dispatch_to(args: ExpandPromptArgs, root: &Path, stdout: &mut dyn Write) -> Result<()> {
     match args.action {
         ExpandPromptAction::Resolve(res) => {
             let env_profile = res
@@ -299,7 +308,7 @@ pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
             let configured = if let Some(ref ov) = env_profile {
                 ov.trim().to_string()
             } else {
-                let effective_cfg = crate::config_resolver::resolve_effective_config(&root);
+                let effective_cfg = crate::config_resolver::resolve_effective_config(root);
                 resolve_prompt_profile(&effective_cfg, inferred_role.as_deref(), None)
             };
             if res.configured_only {
@@ -315,6 +324,7 @@ pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
                     &res.runtime,
                     model.as_deref(),
                     res.prompt.as_deref(),
+                    root,
                 );
                 write!(stdout, "{eff}")?;
             }
@@ -329,14 +339,14 @@ pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
                 .or_else(|| non_empty_env("LOOM_PROMPT_PROFILE"))
                 .unwrap_or_else(|| {
                     let role = role_invocation(&exp.prompt).map(|(r, _)| r);
-                    let effective_cfg = crate::config_resolver::resolve_effective_config(&root);
+                    let effective_cfg = crate::config_resolver::resolve_effective_config(root);
                     resolve_prompt_profile(&effective_cfg, role, None)
                 });
             let started = non_empty_env(crate::launch_env::STEP_STARTED_UTC_ENV);
             let timeout = non_empty_env(crate::launch_env::STEP_TIMEOUT_SECS_ENV);
             let deadline = non_empty_env(crate::launch_env::STEP_DEADLINE_UTC_ENV);
             let out = expand_adapter_role_prompt(
-                &root,
+                root,
                 &exp.prompt,
                 &profile,
                 started.as_deref(),
@@ -356,36 +366,22 @@ mod tests {
     use super::*;
     use crate::step_dispatch::outcome_ledger::{parse_outcome_line, OutcomeClass};
     use crate::step_role::StepRole;
+    use serial_test::serial;
 
     #[test]
     fn effective_profile_routes_frontier_vs_executor_and_protects_sweep() {
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "claude",
-                Some("claude-opus-4-7"),
-                Some("/loom:builder 1")
-            ),
-            "freehand"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "claude",
-                Some("claude-sonnet-4-6"),
-                Some("/loom:builder 1")
-            ),
-            "minimal"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "codex",
-                Some("gpt-6.2-astra"),
-                Some("/loom:judge 5")
-            ),
-            "minimal"
-        );
+        // The checkout ships every minimal contract the `auto` rows rely on.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let auto = |runtime: &str, model: &str, prompt: &str| {
+            resolve_effective_prompt_profile("auto", runtime, Some(model), Some(prompt), root)
+        };
+        assert_eq!(auto("claude", "claude-opus-4-7", "/loom:builder 1"), "freehand");
+        assert_eq!(auto("claude", "claude-sonnet-4-6", "/loom:builder 1"), "minimal");
+        assert_eq!(auto("codex", "gpt-6.2-astra", "/loom:judge 5"), "minimal");
+        assert_eq!(auto("freehand", "gpt-6.3-astra", "/loom:builder 1"), "freehand");
+        assert_eq!(auto("codex", "gpt-6.3-astra", "/loom:judge 5"), "minimal");
+        assert_eq!(auto("agy", "gemini-4-neon", "/loom:judge 5"), "minimal");
+        assert_eq!(auto("claude", "opus", "/loom:Sweep 42"), "stock");
         assert_eq!(classify_model_tier(Some("gpt-6.3-astra")), "frontier");
         assert_eq!(classify_model_tier(Some("openai/gpt-6.3-astra")), "frontier");
         assert_eq!(classify_model_tier(Some("codex/gpt-6.3-astra")), "frontier");
@@ -395,49 +391,167 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_prompt_profile(
-                "auto",
-                "freehand",
-                Some("gpt-6.3-astra"),
-                Some("/loom:builder 1")
-            ),
-            "freehand"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "codex",
-                Some("gpt-6.3-astra"),
-                Some("/loom:judge 5")
-            ),
-            "minimal"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "agy",
-                Some("gemini-4-neon"),
-                Some("/loom:judge 5")
-            ),
-            "minimal"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
-                "auto",
-                "claude",
-                Some("opus"),
-                Some("/loom:Sweep 42")
-            ),
-            "stock"
-        );
-        assert_eq!(
-            resolve_effective_prompt_profile(
                 "slim-tools",
                 "codex",
                 Some("gpt-6.2-sol"),
-                Some("/loom:builder 1")
+                Some("/loom:builder 1"),
+                root
             ),
             "stock"
         );
+    }
+
+    /// #17713: `auto` (the default) only changes a launch that has a minimal
+    /// contract to run. Each row is a launch that must keep `stock`.
+    #[test]
+    fn auto_keeps_stock_for_every_launch_without_a_minimal_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("defaults/roles")).unwrap();
+        std::fs::create_dir_all(root.join("defaults/roles/minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles/driver.md"), "DRIVER").unwrap();
+        std::fs::write(root.join("defaults/roles/minimal/builder.md"), "MINIMAL").unwrap();
+        for (runtime, model) in [("claude", "opus"), ("claude", "sonnet"), ("codex", "astra")] {
+            let keeps_stock = [
+                Some("fix the typo"),
+                Some(""),
+                Some("/loom:driver 1"),
+                Some("/loom:site-local 1"),
+                Some("/loom:sweep 1"),
+                None,
+            ];
+            for prompt in keeps_stock {
+                assert_eq!(
+                    resolve_effective_prompt_profile("auto", runtime, Some(model), prompt, root),
+                    "stock",
+                    "{runtime} {model} {prompt:?}"
+                );
+            }
+            assert_ne!(
+                resolve_effective_prompt_profile(
+                    "auto",
+                    runtime,
+                    Some(model),
+                    Some("/loom:builder 1"),
+                    root
+                ),
+                "stock"
+            );
+        }
+        // An explicit profile is not second-guessed: only `auto` looks for a contract.
+        for requested in ["minimal", "freehand"] {
+            assert_ne!(
+                resolve_effective_prompt_profile(
+                    requested,
+                    "claude",
+                    Some("opus"),
+                    Some("fix the typo"),
+                    root
+                ),
+                "stock"
+            );
+        }
+        assert_eq!(
+            resolve_effective_prompt_profile(
+                "stock",
+                "claude",
+                Some("opus"),
+                Some("/loom:builder 1"),
+                root
+            ),
+            "stock"
+        );
+    }
+
+    /// The `expand-prompt resolve` CLI, as the shell adapters call it, with no
+    /// profile in the environment or any config tier (#17713).
+    #[test]
+    #[serial]
+    fn expand_prompt_resolve_defaults_to_auto_only_for_a_role_with_a_contract() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ExpandPromptArgs,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("defaults/roles/minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles/minimal/builder.md"), "MINIMAL").unwrap();
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            "LOOM_PROMPT_PROFILE",
+            "LOOM_ROLE",
+            "LOOM_MODEL",
+            crate::config_resolver::PRIVATE_DEFAULTS_ENV,
+        ]);
+        let run = |args: &[&str]| -> String {
+            let parsed = Cli::try_parse_from(
+                std::iter::once("expand-prompt")
+                    .chain(args.iter().copied())
+                    .chain(["--workspace", root.to_str().unwrap()]),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            dispatch_to(parsed.args, root, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let resolve = |runtime: &str, model: &str, prompt: Option<&str>| {
+            let mut args = vec!["resolve", "--runtime", runtime, "--model", model];
+            if let Some(prompt) = prompt {
+                args.extend(["--prompt", prompt]);
+            }
+            run(&args)
+        };
+        assert_eq!(run(&["resolve", "--configured-only"]), "auto");
+        assert_eq!(run(&["resolve", "--configured-only", "--prompt", "/loom:driver 1"]), "auto");
+        assert_eq!(resolve("claude", "opus", Some("/loom:builder 1")), "freehand");
+        assert_eq!(resolve("claude", "sonnet", Some("/loom:builder 1")), "minimal");
+        assert_eq!(resolve("codex", "gpt-6.3-astra", Some("/loom:builder 1")), "minimal");
+        assert_eq!(resolve("freehand", "", Some("/loom:builder 1")), "freehand");
+        for keeps_stock in [
+            Some("/loom:driver 1"),
+            Some("fix the typo"),
+            Some("/loom:sweep 1"),
+            None,
+        ] {
+            assert_eq!(resolve("claude", "opus", keeps_stock), "stock", "{keeps_stock:?}");
+        }
+
+        // An explicit `stock` wins from the environment, the global key or the role key.
+        {
+            let _stock = crate::env_test_support::EnvGuard::set("LOOM_PROMPT_PROFILE", "stock");
+            assert_eq!(resolve("claude", "opus", Some("/loom:builder 1")), "stock");
+        }
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        std::fs::write(
+            root.join(".loom/config.json"),
+            serde_json::json!({"runtimes": {"promptProfile": "stock"}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(run(&["resolve", "--configured-only"]), "stock");
+        assert_eq!(resolve("claude", "opus", Some("/loom:builder 1")), "stock");
+        std::fs::remove_file(root.join(".loom/config.json")).unwrap();
+        std::fs::create_dir_all(root.join(".loom-project")).unwrap();
+        std::fs::write(
+            root.join(".loom-project/project.json"),
+            serde_json::json!({"runtimes": {"rolePromptProfiles": {"builder": "stock"}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(run(&["resolve", "--configured-only", "--role", "builder"]), "stock");
+        assert_eq!(
+            run(&[
+                "resolve",
+                "--configured-only",
+                "--prompt",
+                "/loom:development-worker 1"
+            ]),
+            "stock"
+        );
+        assert_eq!(run(&["resolve", "--configured-only", "--prompt", "/loom:judge 1"]), "auto");
+        assert_eq!(resolve("claude", "opus", Some("/loom:development-worker 1")), "stock");
     }
 
     #[test]
@@ -484,6 +598,29 @@ mod tests {
         );
         assert!(!stock_out.contains("Time budget:"));
         assert!(stock_out.contains("STOCK_JUDGE 77"));
+
+        // `auto` with no contract to swap in is `stock`, header included (#17713).
+        std::fs::write(stock_dir.join("driver.md"), "STOCK_DRIVER $ARGUMENTS\n").unwrap();
+        let stock_driver = expand_adapter_role_prompt(
+            tmp.path(),
+            "/loom:driver 7",
+            "stock",
+            Some("2026-12-09T20:00:00Z"),
+            Some("1800"),
+            Some("2026-12-09T20:30:00Z"),
+        );
+        assert_eq!(
+            expand_adapter_role_prompt(
+                tmp.path(),
+                "/loom:driver 7",
+                "auto",
+                Some("2026-12-09T20:00:00Z"),
+                Some("1800"),
+                Some("2026-12-09T20:30:00Z"),
+            ),
+            stock_driver
+        );
+        assert!(stock_driver.contains("STOCK_DRIVER 7"));
 
         assert_eq!(
             expand_adapter_role_prompt(

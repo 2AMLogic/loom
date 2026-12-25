@@ -232,16 +232,17 @@ fn a_fresh_reader_dir_is_used_and_a_near_expiry_one_is_not() {
     let reader = &r.readers[0];
     let now = SystemTime::now();
     let soon = chrono::Utc::now() + chrono::Duration::seconds(30);
-    let dir = write_reader_dir(tmp.path(), "Acme", reader, soon);
+    write_reader_dir(tmp.path(), "Acme", reader, soon);
     assert!(
         read_credential_in(tmp.path(), &r, "Acme/app", now).is_none(),
         "30s left is below the floor"
     );
 
     let later = chrono::Utc::now() + chrono::Duration::minutes(40);
-    write_reader_dir(tmp.path(), "Acme", reader, later);
+    // On a case-sensitive filesystem the near-expiry profile still exists.
+    let dir = write_reader_dir(tmp.path(), "acme", reader, later);
     let (got_dir, app) = read_credential_in(tmp.path(), &r, "Acme/app", now).unwrap();
-    assert_eq!(got_dir, dir);
+    assert_eq!(got_dir.canonicalize().unwrap(), dir.canonicalize().unwrap());
     assert_eq!(app, "fresh-1");
     // The token file is the writer's own delivery format.
     assert!(std::fs::read_to_string(dir.join("hosts.yml"))
@@ -372,6 +373,9 @@ fn only_reviewed_read_paths_request_reader_credentials() {
         "gh_invocation/reader_route_v2.rs",
         // The test-only route regression uses temporary reader directories and an inert gh.
         "gh_invocation/reader_route_v2_tests.rs",
+        // #17515: the release reads' route regression — the same injected
+        // router, temporary reader directories and an inert gh.
+        "gh_invocation/release_gateway_tests.rs",
         // W7: the ETag store's W4-C deferrable chain (`ConditionalRead::
         // deferrable`), the same reviewed routing step with the router injected.
         "forge_etag_store/deferrable.rs",

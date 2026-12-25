@@ -413,6 +413,21 @@ pub struct PauseManifest {
     pub items: Vec<ManifestItem>,
     #[serde(default)]
     pub events: Vec<ManifestEvent>,
+    /// Set by every writer since the daemon stopped starting `Issue` sweeps
+    /// itself (#17567), so an `Issue` item it recorded was asked for by an
+    /// attended caller. Absent on a manifest written by a binary that still
+    /// could start them: its `Issue` items cannot be told daemon-started from
+    /// attended, and H5 requeues them (#17746) instead of resuming a sweep
+    /// this daemon would not have begun. Not a version comparison on purpose:
+    /// the retirement shipped in `v0.20.174` without this field, and a build
+    /// of `main` reports the same version until the next release.
+    ///
+    /// One-release shim (#17746). Remove this field and the requeue it gates
+    /// (`pause_resume::plan_item`) once the fleet floor is at or past the
+    /// first release that writes it: from then on no running binary can write
+    /// a manifest without it.
+    #[serde(default)]
+    pub issue_sweeps_attended: bool,
 }
 
 impl PauseManifest {

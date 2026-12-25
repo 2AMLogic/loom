@@ -11,6 +11,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  describeBurst,
   describeObservability,
   relayDirective,
   renderDaemonStatus,
@@ -182,5 +183,41 @@ describe("renderDaemonStatus", () => {
     const out = renderDaemonStatus(report);
     expect(out).toContain("Observability: unknown");
     expect(out).not.toContain("OK");
+  });
+});
+
+describe("describeBurst (#17560)", () => {
+  it("names the deadline the crew applies, exactly as burst status writes it", () => {
+    expect(
+      describeBurst({ active: true, interval: "20261221T090000Z-1", until: "2026-12-21T10:00:00Z" })
+    ).toBe("Burst: active until 2026-12-21T10:00:00Z (interval 20261221T090000Z-1)");
+  });
+
+  it("baseline and an older daemon read differently", () => {
+    expect(describeBurst({ active: false })).toBe("Burst: baseline (no fleet burst in force on this host)");
+    // A view with no deadline is not in force, whatever `active` says.
+    expect(describeBurst({ active: true, until: null })).toContain("baseline");
+    expect(describeBurst(undefined)).toContain("Burst: unknown");
+    expect(describeBurst(undefined)).not.toContain("baseline");
+  });
+
+  it("daemon_status carries the line, and never reads a missing view as baseline", () => {
+    const base: DaemonStatusReport = {
+      daemon_build_commit: "8703b78",
+      in_flight: [],
+      observability_export: exportStatus((s) => {
+        s.state = "healthy";
+      }),
+      observability_host_id_mismatch: null,
+    };
+    const active = renderDaemonStatus({
+      ...base,
+      burst: { active: true, until: "2026-12-21T10:00:00Z" },
+    });
+    expect(active).toContain("Burst: active until 2026-12-21T10:00:00Z");
+    expect(active).not.toContain("RELAY");
+    const older = renderDaemonStatus(base);
+    expect(older).toContain("Burst: unknown (older daemon binary");
+    expect(older).not.toContain("Burst: baseline");
   });
 });

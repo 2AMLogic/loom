@@ -100,11 +100,13 @@
 //!   "env-var / built-in default").
 //! - **Precedence env > config > default** for `enabled`, the role subset,
 //!   and the cadence.
-//! - **One task per role**, each with its own ticker at that role's resolved
+//! - **One task per role**, each with its own timer at that role's resolved
 //!   interval (defaults mirror the commented-out `cron:` schedules in
 //!   `.github/workflows/loom-*.yml`: champion 10m, curator 5m, judge 5m,
 //!   auditor 10m, guide 15m) — so a fast-cadence role (curator) is not forced
-//!   onto a slow role's tick.
+//!   onto a slow role's tick. The timer follows the interval as it resolves
+//!   now ([`Cadence`], #17558): a burst overlay that quickens a role moves
+//!   its next tick, and its end moves the cadence back, with no restart.
 //! - **Multi-workspace** ([`spawn_multi_role_task`]): re-reads the workspace
 //!   registry each tick and, for every registered repo that has this role
 //!   enabled, runs one invocation — exactly like
@@ -163,20 +165,17 @@ pub const ROLE_RUNNER_INTERVAL_ENV: &str = "LOOM_ROLE_RUNNER_INTERVAL_SECS";
 /// [`DEFAULT_ARCHITECT_MAX_PROPOSALS`].
 pub const ARCHITECT_MAX_PROPOSALS_ENV: &str = "LOOM_ARCHITECT_MAX_PROPOSALS";
 
-/// Environment variable overriding the **concurrent role-agent ceiling**
-/// (#6102) — how many role invocations may be in flight at once across every
-/// managed workspace. Highest-precedence tier of
-/// env > `autonomous.roleRunner.maxConcurrent` >
-/// [`default_max_concurrent`].
+/// `LOOM_ROLE_RUNNER_MAX_CONCURRENT`, the retired env override of the
+/// concurrent role-agent ceiling (#6102).
 ///
-/// This is the role-runner counterpart of
-/// `LOOM_WORK_FINDER_MAX_CONCURRENT`, and it exists because that knob bounds
-/// **sweep dispatch only**: role-runner agents are spawned by this module's own
-/// interval / idle loops, never routed through
-/// [`crate::work_finder`]'s `maxConcurrent` admission, so
-/// before #6102 nothing bounded them at all. See
-/// [`resolve_max_concurrent`].
+/// Accepted and ignored since #17548: step dispatch and the role runner
+/// share one host budget, the work finder's `maxConcurrent` (see
+/// [`crate::host_budget`]). It is named only so
+/// [`warn_retired_max_concurrent`] can say so once per process.
 pub const ROLE_RUNNER_MAX_CONCURRENT_ENV: &str = "LOOM_ROLE_RUNNER_MAX_CONCURRENT";
+
+/// The retired `autonomous.roleRunner.maxConcurrent` key.
+pub const ROLE_RUNNER_MAX_CONCURRENT_KEY: &str = "maxConcurrent";
 
 /// Built-in per-invocation architect proposal cap when neither
 /// [`ARCHITECT_MAX_PROPOSALS_ENV`] nor
@@ -893,6 +892,14 @@ pub trait RoleInvocationRunner {
     fn last_output(&self) -> Option<String> {
         None
     }
+
+    /// The workspace this runner invokes in, where a session's close-of-tick
+    /// telemetry is journalled. `None` for a runner with no workspace: the
+    /// ratification lane (#15911) then has nowhere to close a session's
+    /// record. Defaulted so a test double is unaffected.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The concrete [`RoleInvocationRunner`]: shells out to
@@ -1075,6 +1082,7 @@ fn note_pre_spawn_skip(logs_dir: &Path, role: &str, reason: &str) {
 }
 
 mod launch;
+pub(crate) use launch::failure_class::run_exit_class;
 use launch::run_role_with_timeout;
 
 /// SIGTERM the timed-out child's process group, give it [`TERMINATE_GRACE`]
@@ -1268,6 +1276,15 @@ pub struct RoleRunnerConfig {
     /// uniformly to every enabled role's cadence (a zero/invalid value is
     /// dropped to `None`, falling through to that role's own default).
     pub interval_secs: Option<u64>,
+    /// `autonomous.roleRunner.roleIntervalSecs` — a per-role cadence,
+    /// `{"<role>": N}` (#17558), above the uniform [`interval_secs`](Self::interval_secs)
+    /// and below the env var, exactly as `roleModels` sits above `model`.
+    /// Keys are lower-cased and trimmed; a zero, negative or non-integer
+    /// value is dropped **per entry**, so one bad row never silences the
+    /// others; an absent or non-object map is empty and changes nothing.
+    /// This is the key a burst overlay names to quicken some roles and leave
+    /// the rest at their cadence.
+    pub role_interval_secs: BTreeMap<String, u64>,
     /// `autonomous.roleRunner.onIdle` — the subset of [`DEFAULT_ROLES`] (by
     /// name) to fire on the work-finder **idle edge** (#4364), in addition to
     /// (never replacing) the interval cadence. Unlike [`roles`](Self::roles),
@@ -1280,9 +1297,9 @@ pub struct RoleRunnerConfig {
     /// [`on_idle`](Self::on_idle) role may go without a completed tick
     /// (tracked via [`last_role_tick_snapshot`]) before it is **promoted**
     /// into the next interval-cadence pass, admitted through the exact same
-    /// [`RoleRunGuard::admit`] call (and therefore the same
-    /// `maxConcurrent`/token/disk/RAM ceilings) as an ordinary interval
-    /// role — see the promotion check in [`decide_root_tick`].
+    /// [`RoleRunGuard::admit`] call (and therefore the same host budget
+    /// and per-role budget) as an ordinary interval role — see the promotion
+    /// check in [`decide_root_tick`].
     ///
     /// Duration strings use a single trailing unit suffix — `s`/`m`/`h`/`d`
     /// (seconds/minutes/hours/days), e.g. `"24h"`, `"90m"` — parsed by
@@ -1372,24 +1389,13 @@ pub struct RoleRunnerConfig {
     /// `.loom/config.json`, like every other key here) because the workable
     /// cap is a property of the repo's maturity, not of the daemon.
     pub architect_max_proposals: Option<u64>,
-    /// `autonomous.roleRunner.maxConcurrent` — the ceiling on how many role
-    /// invocations may run **at once across every managed workspace** (#6102).
-    /// `None` (key absent, zero, or non-integer) falls through to
-    /// [`ROLE_RUNNER_MAX_CONCURRENT_ENV`]'s tier and then
-    /// [`default_max_concurrent`]; resolved by [`resolve_max_concurrent`] and
-    /// enforced at admission time by [`RoleRunGuard::admit`].
-    ///
-    /// **Read per-root (like every other key here) but compared against a
-    /// process-wide count.** That asymmetry is deliberate: the resource being
-    /// protected is the *host*, which is shared by every workspace this daemon
-    /// manages, so the count must be global; the value comes from whichever
-    /// root's tick is asking, exactly as `architectMaxProposals` does. On a
-    /// fleet host where the roots disagree, the effective ceiling for a given
-    /// tick is that root's own — the tighter root simply refuses sooner.
+    /// `autonomous.roleRunner.maxConcurrent`, the retired role-agent ceiling
+    /// (#6102). Parsed so it can be named by [`warn_retired_max_concurrent`]
+    /// and otherwise ignored: since #17548 role runs take their slots from
+    /// the host's one budget, the work finder's `maxConcurrent`
+    /// ([`crate::host_budget`]). `None` when the key is absent, zero or
+    /// non-integer.
     pub max_concurrent: Option<usize>,
-    /// `autonomous.roleRunner.championMode` (#11859), retired by #11909:
-    /// parsed only to warn. Champion always runs non-item ([`champion_mode`]).
-    pub champion_mode: Option<champion_mode::ChampionMode>,
 }
 
 /// Hand-rolled duration-string parser for
@@ -1522,12 +1528,37 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
         })
         .unwrap_or_default();
 
+    // `roleIntervalSecs` (#17558): a `{ "<role>": <seconds> }` object, the
+    // per-entry soft-fail contract `roleEfforts` uses.
+    let role_interval_secs = block
+        .get("roleIntervalSecs")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim().to_ascii_lowercase();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let secs = v.as_u64().filter(|&secs| secs > 0)?;
+                    Some((key, secs))
+                })
+                .collect::<BTreeMap<String, u64>>()
+        })
+        .unwrap_or_default();
+
     // `effort` / `roleEfforts` (#8054) — parsed by the module that resolves
     // them (`role_runner/model_resolution.rs`), with the identical
     // trim/blank-is-unset/per-entry-soft-fail contract `roleModels` uses above.
     let (effort, role_efforts) = model_resolution::parse_effort_config(block);
     // `serviceTier` / `roleServiceTiers` (#14454) — same contract, same module.
     let (service_tier, role_service_tiers) = model_resolution::parse_service_tier_config(block);
+    // `championMode` (#11859) has no modes left (#11911): parsed only to warn.
+    champion_mode::warn_retired_champion_mode(block);
+    // The #9392 demand-width block is retired (#17748): parsed only to warn.
+    demand::warn_retired_demand_width(block);
+    // #6102's role-runner ceiling is retired (#17548): one host budget.
+    warn_retired_max_concurrent(block);
 
     RoleRunnerConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
@@ -1538,6 +1569,7 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
             .filter(|&s| s > 0),
         on_idle,
         on_idle_max_wait,
+        role_interval_secs,
         model,
         role_models,
         effort,
@@ -1555,17 +1587,13 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
             .and_then(serde_json::Value::as_u64)
             .filter(|&n| n > 0),
         // `maxConcurrent` (#6102): a zero / negative / non-integer value
-        // soft-fails to `None` — a ceiling of 0 would mean "run the role
-        // runner but never admit a tick", which is what
-        // `autonomous.roleRunner.enabled=false` (or an empty `roles`) already
-        // expresses far more legibly. Falls through to env, then the built-in
-        // default.
+        // soft-fails to `None`, as before the key was retired. The value is
+        // no longer read: role runs share the host's one budget (#17548).
         max_concurrent: block
             .get("maxConcurrent")
             .and_then(serde_json::Value::as_u64)
             .filter(|&n| n > 0)
             .and_then(|n| usize::try_from(n).ok()),
-        champion_mode: champion_mode::parse_champion_mode(block),
     }
 }
 
@@ -2082,10 +2110,11 @@ pub fn resolve_on_idle_max_wait_status(
 /// Which tier of the interval precedence chain actually supplied a role's
 /// resolved tick interval (#6204).
 ///
-/// Only [`IntervalSource::BuiltIn`] is *per-role*: both override tiers are
-/// uniform, so when either is set every role logs the same number and the
-/// per-role cadence diversity in [`DEFAULT_ROLES`] is entirely inert. That is
-/// exactly the state #6204 was filed against — a host whose daemon inherited
+/// [`IntervalSource::BuiltIn`] and [`IntervalSource::RoleConfig`] are
+/// *per-role*; the other two are uniform, so when either of those is set
+/// every role logs the same number and the per-role cadence diversity in
+/// [`DEFAULT_ROLES`] is entirely inert. That is exactly the state #6204 was
+/// filed against — a host whose daemon inherited
 /// `LOOM_ROLE_RUNNER_INTERVAL_SECS` from its launchd plist logged a uniform
 /// interval for all eight roles, which read as a bug in the built-ins (the
 /// documented 5–15 min per-role defaults) because the log named no source.
@@ -2095,12 +2124,15 @@ pub enum IntervalSource {
     /// the **daemon's own process environment**, which on a launchd/systemd
     /// host is not the operator's interactive shell environment.
     Env,
+    /// `autonomous.roleRunner.roleIntervalSecs.<role>` (#17558) — this role
+    /// alone, from whichever config tier set it (a burst overlay included).
+    RoleConfig,
     /// `autonomous.roleRunner.intervalSecs` — uniform across every role, from
     /// whichever config tier `config_resolver` resolved it out of (which may
     /// be a private/shared defaults file, not the repo's committed config).
     Config,
-    /// That role's own [`RoleSpec::default_interval_secs`] — the only per-role
-    /// tier, and the only one under which the shipped 5–15 min cadence
+    /// That role's own [`RoleSpec::default_interval_secs`] — the per-role
+    /// default, and the tier under which the shipped 5–15 min cadence
     /// diversity is observable.
     BuiltIn,
 }
@@ -2116,11 +2148,18 @@ impl IntervalSource {
 
 /// Resolve a single role's tick interval with precedence **env
 /// ([`ROLE_RUNNER_INTERVAL_ENV`], applied uniformly to every role) > config
-/// (`autonomous.roleRunner.intervalSecs`, also uniform) > that role's own
-/// [`RoleSpec::default_interval_secs`]**.
+/// for this role (`autonomous.roleRunner.roleIntervalSecs.<role>`, #17558) >
+/// config for every role (`autonomous.roleRunner.intervalSecs`, also
+/// uniform) > that role's own [`RoleSpec::default_interval_secs`]**.
 #[must_use]
 pub fn resolve_interval_for_role(spec: &RoleSpec, config: &RoleRunnerConfig) -> Duration {
     resolve_interval_for_role_with_source(spec, config).0
+}
+
+/// The dotted key of `role`'s per-role cadence (`roleIntervalSecs.<role>`),
+/// for the tier label.
+fn role_interval_key(role: &str) -> String {
+    format!("autonomous.roleRunner.roleIntervalSecs.{role}")
 }
 
 /// [`resolve_interval_for_role`] plus the tier that produced the value
@@ -2133,6 +2172,9 @@ pub fn resolve_interval_for_role_with_source(
 ) -> (Duration, IntervalSource) {
     if let Some(secs) = crate::env_flag::env_positive(ROLE_RUNNER_INTERVAL_ENV) {
         return (Duration::from_secs(secs), IntervalSource::Env);
+    }
+    if let Some(secs) = config.role_interval_secs.get(spec.name) {
+        return (Duration::from_secs(*secs), IntervalSource::RoleConfig);
     }
     if let Some(secs) = config.interval_secs {
         return (Duration::from_secs(secs), IntervalSource::Config);
@@ -2164,6 +2206,12 @@ pub fn resolved_interval_log_line(
     let source_label = match source {
         IntervalSource::Env => format!(
             "env:{ROLE_RUNNER_INTERVAL_ENV} (uniform override; per-role built-in {}s not used)",
+            spec.default_interval_secs
+        ),
+        IntervalSource::RoleConfig => format!(
+            "config:{} from {} (per-role override of the built-in {}s)",
+            role_interval_key(spec.name),
+            config_tier_label(repo_root, &role_interval_key(spec.name), "no file tier sets it"),
             spec.default_interval_secs
         ),
         IntervalSource::Config => format!(
@@ -2253,62 +2301,62 @@ pub fn resolve_architect_max_proposals(config: &RoleRunnerConfig) -> u64 {
         .unwrap_or(DEFAULT_ARCHITECT_MAX_PROPOSALS)
 }
 
-/// The built-in concurrent role-agent ceiling (#6102) when neither
-/// [`ROLE_RUNNER_MAX_CONCURRENT_ENV`] nor
-/// `autonomous.roleRunner.maxConcurrent` is set.
-///
-/// **Derived, not a magic number**: it is the count of interval-cadence
-/// default roles ([`interval_default_roles`]) — so the shipped ceiling bounds
-/// role-agent load at roughly *one wave of distinct roles*, instead of letting
-/// it scale with the number of registered workspaces. That distinction is the
-/// whole point of #6102: the incident host had 25 registered workspaces × 7
-/// interval roles = 175 potentially-concurrent role agents with nothing
-/// bounding them, while the operator's `maxConcurrent=8` bounded only sweeps.
-///
-/// Because it is derived, adding a role to [`DEFAULT_ROLES`] raises the
-/// default ceiling by exactly one rather than silently squeezing every other
-/// role — the same self-maintaining property `interval_default_roles` gives
-/// the allowlist fallback. `.max(1)` keeps it a usable ceiling even if the
-/// table were ever emptied (a `0` ceiling would deadlock the loop).
+/// The retired role-runner ceiling knobs a root's `autonomous.roleRunner`
+/// block and the process environment still set (#17548), in warning order:
+/// `autonomous.roleRunner.maxConcurrent`, then `LOOM_ROLE_RUNNER_MAX_CONCURRENT`.
+/// Nothing reads either: both dispatchers take their slots from one host
+/// budget, the work finder's `maxConcurrent` ([`crate::host_budget`]). The
+/// list is only what [`warn_retired_max_concurrent`] names.
 #[must_use]
-pub fn default_max_concurrent() -> usize {
-    interval_default_roles().len().max(1)
+pub fn retired_max_concurrent_knobs(block: &serde_json::Value) -> Vec<String> {
+    let mut knobs = Vec::new();
+    if block
+        .get(ROLE_RUNNER_MAX_CONCURRENT_KEY)
+        .is_some_and(|v| !v.is_null())
+    {
+        knobs.push(format!("autonomous.roleRunner.{ROLE_RUNNER_MAX_CONCURRENT_KEY}"));
+    }
+    if std::env::var_os(ROLE_RUNNER_MAX_CONCURRENT_ENV).is_some() {
+        knobs.push(ROLE_RUNNER_MAX_CONCURRENT_ENV.to_string());
+    }
+    knobs
 }
 
-/// Resolve the **concurrent role-agent ceiling** (#6102) with precedence
-/// **env ([`ROLE_RUNNER_MAX_CONCURRENT_ENV`]) > config
-/// (`autonomous.roleRunner.maxConcurrent`, read from each root's own
-/// `.loom/config.json`) > [`default_max_concurrent`]**.
-///
-/// A zero or unparseable value at either tier is dropped to the next one
-/// rather than honored: a ceiling of 0 admits nothing, which is
-/// `enabled=false` spelled confusingly.
-///
-/// # Why this exists separately from `maxConcurrent`
-///
-/// `autonomous.workFinder.maxConcurrent` bounds **sweep dispatch only**. Role
-/// agents are spawned by this module's interval loops and the work-finder's
-/// idle-edge path *without* passing through
-/// [`crate::work_finder`]'s admission checks, so they were admitted entirely
-/// outside the `maxConcurrent` cap — an operator lowering that knob
-/// after a load-induced crash got less protection than the knob's own
-/// documentation implied (#6102). This is the distinct ceiling for the other
-/// half of the host's agent load; the two together, not `maxConcurrent`
-/// alone, bound how many agents this daemon can have running.
-#[must_use]
-pub fn resolve_max_concurrent(config: &RoleRunnerConfig) -> usize {
-    crate::env_flag::env_positive(ROLE_RUNNER_MAX_CONCURRENT_ENV)
-        .or(config.max_concurrent)
-        .unwrap_or_else(default_max_concurrent)
+/// Warn, once per knob per process, when the retired role-runner ceiling
+/// knobs are still set ([`retired_max_concurrent_knobs`]). Neither is
+/// rejected, so a host that sets them keeps starting; `block` is read on
+/// every role tick, and the warning fires once however many ticks and roots
+/// see it. The per-role `roleMaxConcurrent` still applies.
+pub fn warn_retired_max_concurrent(block: &serde_json::Value) {
+    for knob in retired_max_concurrent_knobs(block) {
+        let first = RETIRED_MAX_CONCURRENT_WARNED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(knob.clone());
+        if first {
+            log::warn!(
+                "role_runner: {knob} is retired and ignored: step dispatch and the role runner \
+                 share one host budget, autonomous.workFinder.maxConcurrent / \
+                 LOOM_WORK_FINDER_MAX_CONCURRENT (#17548). Remove it to silence this warning; a \
+                 per-role limit is still autonomous.roleRunner.roleMaxConcurrent"
+            );
+        }
+    }
 }
 
-/// Resolve the ceiling for `repo_root` by reading its own
-/// `.loom/config.json` — the convenience form of
-/// [`read_role_runner_config`] + [`resolve_max_concurrent`] for callers
-/// (`loom-daemon status`, `calibrate`) that hold only a path.
-#[must_use]
-pub fn resolve_max_concurrent_for(repo_root: &Path) -> usize {
-    resolve_max_concurrent(&read_role_runner_config(repo_root))
+static RETIRED_MAX_CONCURRENT_WARNED: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// Forget which retired ceiling knobs were warned about (tests).
+#[cfg(test)]
+pub(crate) fn reset_retired_max_concurrent_warnings() {
+    if let Some(warned) = RETIRED_MAX_CONCURRENT_WARNED.get() {
+        warned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
 }
 
 /// The prompt string actually passed to `claude -p` for one dispatch of
@@ -2348,33 +2396,36 @@ pub fn resolve_role_prompt(spec: &RoleSpec, config: &RoleRunnerConfig) -> String
 // ============================================================================
 
 /// Shared "a role invocation is currently running" set, keyed by
-/// `(workspace_root, role_name, lane)`. Lane `0` is the one classic run per
-/// `(root, role)`; only doctor's per-repository width opens lanes above it
-/// (#10632, [`concurrent_dispatch::lanes`]).
+/// `(workspace_root, role_name)` — and the host's one concurrency budget
+/// since #17548.
 ///
 /// Shared (one instance, cloned) between the interval role loops
-/// ([`spawn_multi_role_task`]) and the idle-edge-triggered path
-/// ([`plan_idle_runs`]) so the two never overlap for the same `(root, role)`:
-/// an interval tick holds the entry for the duration of its `invoke`, and the
-/// idle path refuses to fire while the entry is present (and vice versa). This
-/// is **in-process shared state only** — deliberately not an event-bus topic
-/// (the taxonomy is frozen, #4364).
-pub type InProgressGuard = Arc<Mutex<HashSet<(PathBuf, &'static str, usize)>>>;
+/// ([`spawn_multi_role_task`]), the idle-edge-triggered path
+/// ([`plan_idle_runs`]) and the step tick, which counts the role runs here
+/// against the same ceiling ([`crate::host_budget`]): an interval tick holds
+/// the entry for the duration of its `invoke`, and the idle path refuses to
+/// fire while the entry is present (and vice versa). This is **in-process
+/// shared state only** — deliberately not an event-bus topic (the taxonomy is
+/// frozen, #4364).
+pub type InProgressGuard = std::sync::Arc<crate::host_budget::HostBudget>;
 
 static ROLE_RUN_START_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Construct an empty [`InProgressGuard`]. One instance is created in `main.rs`
-/// and cloned into every interval role loop and the work-finder's idle path so
-/// they share a single view.
+/// Construct an empty [`InProgressGuard`] at the compiled fallback ceiling.
+/// One instance is created in `daemon_service.rs` and cloned into every
+/// interval role loop and the work-finder's idle path so they share a single
+/// view; the daemon then registers its registries on it
+/// ([`crate::host_budget::HostBudget::register_steps`]) and publishes the
+/// ceiling.
 #[must_use]
 pub fn new_in_progress_guard() -> InProgressGuard {
-    Arc::new(Mutex::new(HashSet::new()))
+    std::sync::Arc::new(crate::host_budget::HostBudget::fallback())
 }
 
 /// Number of role invocations active across all managed workspaces.
 #[must_use]
 pub fn active_run_count(set: &InProgressGuard) -> usize {
-    set.lock().unwrap_or_else(PoisonError::into_inner).len()
+    set.role_count()
 }
 
 /// Monotonic process-wide count of successfully started role invocations.
@@ -2386,25 +2437,26 @@ pub fn role_run_start_generation() -> u64 {
     ROLE_RUN_START_GENERATION.load(Ordering::Relaxed)
 }
 
-/// RAII guard: [`try_acquire`](Self::try_acquire) inserts `(root, role)` into
-/// the shared [`InProgressGuard`]; [`Drop`] removes it.
+/// RAII guard: [`try_acquire`](Self::try_acquire) takes `(root, role)` in the
+/// shared [`InProgressGuard`]; [`Drop`] releases it.
 ///
 /// Because removal runs in `Drop`, the entry is cleared on **every** exit path
 /// of the invocation it guards — success, failure, timeout, or a panic
 /// unwinding the task — so a wedged run can never leave a stale entry that
-/// permanently blocks that role from ever running again.
+/// permanently blocks that role from ever running again, nor a slot held
+/// forever.
 #[derive(Debug)]
 pub struct RoleRunGuard {
     set: InProgressGuard,
-    key: (PathBuf, &'static str, usize),
+    key: crate::host_budget::RoleKey,
 }
 
 /// The outcome of one role-agent admission attempt ([`RoleRunGuard::admit`]).
 ///
 /// Three states, not two, because the caller must log the *reason* it skipped:
-/// "a run for this (root, role) is already going" and "the host's role-agent
-/// ceiling is full" are operationally different conditions, and conflating them
-/// is exactly what made role-runner load invisible before #6102.
+/// "a run for this (root, role) is already going" and "the host's budget is
+/// full" are operationally different conditions, and conflating them is
+/// exactly what made role-runner load invisible before #6102.
 #[derive(Debug)]
 pub enum RoleAdmission {
     /// Admitted. Hold the guard for the whole invocation.
@@ -2412,18 +2464,18 @@ pub enum RoleAdmission {
     /// Refused: an interval or idle run already holds this `(root, role)`
     /// (#4364). Unchanged pre-#6102 behavior.
     InProgress,
-    /// Refused: admitting would exceed the concurrent role-agent ceiling
-    /// ([`resolve_max_concurrent`], #6102). Carries the sampled numbers so the
-    /// caller's log line names them.
+    /// Refused: admitting would exceed the host's one concurrency budget
+    /// ([`crate::host_budget`], #17548), shared with step dispatch. Carries
+    /// the sampled numbers so the caller's log line names them.
     CeilingReached {
-        /// Role invocations already in flight across every managed workspace.
+        /// Steps, pending step spawns and role invocations, together.
         active: usize,
         /// The ceiling this tick was resolved against.
         ceiling: usize,
     },
     /// Refused: this role already holds its per-role budget of in-flight
     /// runs (`autonomous.roleRunner.roleMaxConcurrent`, #9391), though the
-    /// host ceiling still has room — so one role cannot take every slot.
+    /// host budget still has room — so one role cannot take every slot.
     RoleBudgetReached {
         /// The role that is at its budget.
         role: &'static str,
@@ -2431,20 +2483,6 @@ pub enum RoleAdmission {
         active: usize,
         /// The per-role budget this tick was resolved against.
         budget: usize,
-    },
-    /// Refused: the host ceiling has room, but not once the slots held for
-    /// higher-priority PR roles are left free — the Champion-first
-    /// reservation of `autonomous.roleRunner.demandWidth` (#9392). Only
-    /// [`RoleRunGuard::admit_with_demand`] returns it.
-    ReservationHeld {
-        /// Role invocations already in flight across every managed workspace.
-        active: usize,
-        /// The ceiling this tick was resolved against.
-        ceiling: usize,
-        /// Ceiling slots held for the PR roles in `held_for`.
-        reserved: usize,
-        /// The PR roles the slots are held for.
-        held_for: demand::HeldFor,
     },
 }
 
@@ -2455,93 +2493,70 @@ impl RoleAdmission {
     pub fn into_guard(self) -> Option<RoleRunGuard> {
         match self {
             Self::Admitted(g) => Some(g),
-            Self::InProgress
-            | Self::CeilingReached { .. }
-            | Self::RoleBudgetReached { .. }
-            | Self::ReservationHeld { .. } => None,
+            Self::InProgress | Self::CeilingReached { .. } | Self::RoleBudgetReached { .. } => None,
         }
     }
 }
 
 impl RoleRunGuard {
-    /// Try to mark `(root, role)` in progress. Returns `None` when it is
-    /// already marked (another interval or idle run holds it) — the caller then
-    /// skips rather than overlapping.
-    ///
-    /// **Unbounded**: this is [`Self::admit`] with a ceiling of
-    /// [`usize::MAX`], retained for callers that genuinely have no ceiling to
-    /// apply (and for tests of the #4364 overlap contract in isolation).
-    /// Production loops call [`Self::admit`] with the resolved ceiling.
+    /// Take `(root, role)` in the shared set without a ceiling check: for a
+    /// roll-resumed run, which already held its slot before the roll
+    /// (#10832). Returns `None` when it is already marked (another interval
+    /// or idle run holds it) — the caller then skips rather than overlapping.
+    /// The run still counts against the host budget while it holds the guard.
     #[must_use]
     pub fn try_acquire(set: InProgressGuard, root: PathBuf, role: &'static str) -> Option<Self> {
-        Self::admit(set, root, role, usize::MAX).into_guard()
+        set.take_role_unbounded(root.clone(), role)
+            .then(|| Self::started(set, (root, role)))
     }
 
-    /// Try to mark `(root, role)` in progress, subject to the process-wide
-    /// concurrent role-agent `ceiling` (#6102).
-    ///
-    /// Both checks happen under **one** lock acquisition, so the count a
-    /// decision is made against is the same count the insert lands in: two role
-    /// loops ticking on different runtime threads cannot both read `ceiling - 1`
-    /// active and both admit. (A check-then-acquire pair would be exactly that
-    /// race, and it is the race that matters here — a ceiling that leaks under
-    /// concurrency is no ceiling.)
-    ///
-    /// The ceiling is compared against the count across **every** managed
-    /// workspace, because the resource it protects (host CPU/RAM) is shared by
-    /// all of them — see [`RoleRunnerConfig::max_concurrent`] on why the value
-    /// is nonetheless read per-root.
-    #[must_use]
-    pub fn admit(
-        set: InProgressGuard,
-        root: PathBuf,
-        role: &'static str,
-        ceiling: usize,
-    ) -> RoleAdmission {
-        Self::admit_with_role_budget(set, root, role, ceiling, usize::MAX)
+    /// Try to mark `(root, role)` in progress, subject to the host's one
+    /// concurrency budget (#17548).
+    pub fn admit(set: InProgressGuard, root: PathBuf, role: &'static str) -> RoleAdmission {
+        Self::admit_with_role_budget(set, root, role, usize::MAX)
     }
 
     /// [`Self::admit`] plus the per-role `role_budget` (#9391), checked under
     /// the **same** lock in the order `InProgress`, host `CeilingReached`,
     /// then `RoleBudgetReached` — the budget counts in-flight entries whose
     /// role is `role`, across every workspace.
-    #[must_use]
+    ///
+    /// The ceiling is the shared one, and it is compared against the steps
+    /// the registries run, the step spawns still pending and the role runs
+    /// together, read under that one lock: a step and a role racing for the
+    /// last slot admit at most one of them.
     pub fn admit_with_role_budget(
         set: InProgressGuard,
         root: PathBuf,
         role: &'static str,
-        ceiling: usize,
         role_budget: usize,
     ) -> RoleAdmission {
-        let key = (root, role, 0);
-        {
-            let mut guard = set.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.contains(&key) {
-                return RoleAdmission::InProgress;
+        let key = (root, role);
+        match set.admit_role(key.0.clone(), role, role_budget) {
+            Ok(()) => RoleAdmission::Admitted(Self::started(set, key)),
+            Err(crate::host_budget::RoleRefusal::InProgress) => RoleAdmission::InProgress,
+            Err(crate::host_budget::RoleRefusal::Ceiling { active, ceiling }) => {
+                RoleAdmission::CeilingReached { active, ceiling }
             }
-            let active = guard.len();
-            if active >= ceiling {
-                return RoleAdmission::CeilingReached { active, ceiling };
-            }
-            let role_active = guard.iter().filter(|(_, r, _)| *r == role).count();
-            if role_active >= role_budget {
-                return RoleAdmission::RoleBudgetReached {
+            Err(crate::host_budget::RoleRefusal::RoleBudget { active, budget }) => {
+                RoleAdmission::RoleBudgetReached {
                     role,
-                    active: role_active,
-                    budget: role_budget,
-                };
+                    active,
+                    budget,
+                }
             }
-            guard.insert(key.clone());
         }
+    }
+
+    fn started(set: InProgressGuard, key: crate::host_budget::RoleKey) -> Self {
         ROLE_RUN_START_GENERATION.fetch_add(1, Ordering::Relaxed);
-        RoleAdmission::Admitted(Self { set, key })
+        Self { set, key }
     }
 }
 
 impl Drop for RoleRunGuard {
     fn drop(&mut self) {
-        let mut guard = self.set.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(&self.key);
+        self.set.release_role(&self.key);
     }
 }
 
@@ -2717,13 +2732,14 @@ pub fn plan_idle_runs(
     if crate::workspace_hold::refuse_role_start(root, "idle edge") {
         return Vec::new();
     }
-    // Concurrent role-agent ceiling (#6102), resolved from this root's own
-    // config. Resolved ONCE for the whole edge rather than per-spec so a single
-    // idle edge cannot admit a burst that each individually passed a
+    // The host's one concurrency budget (#17548), shared with step dispatch
+    // and resolved from the primary workspace's config by the loop that
+    // published it. Resolved ONCE for the whole edge rather than per-spec so a
+    // single idle edge cannot admit a burst that each individually passed a
     // re-resolved ceiling; the count itself is still re-sampled per admission
     // (inside `admit`), so guards taken earlier in this loop do count against
     // the ones taken later.
-    let ceiling = resolve_max_concurrent(config);
+    let ceiling = in_progress.ceiling();
     let mut out = Vec::new();
     for spec in resolve_on_idle_roles(config) {
         if !trigger.debounce_ok(root, spec.name, now) {
@@ -2745,7 +2761,6 @@ pub fn plan_idle_runs(
             in_progress.clone(),
             root.to_path_buf(),
             spec.name,
-            ceiling,
             role_budget,
         ) {
             RoleAdmission::Admitted(g) => g,
@@ -2764,10 +2779,9 @@ pub fn plan_idle_runs(
                 // existed. The per-(root, role) skip above stays `debug!`
                 // because it is routine cadence overlap, not a resource limit.
                 log::warn!(
-                    "role_runner: idle edge for {} — {} not admitted: {active} role agent(s) \
-                     already in flight at the ceiling of {ceiling} \
-                     (autonomous.roleRunner.maxConcurrent / \
-                     {ROLE_RUNNER_MAX_CONCURRENT_ENV}, #6102)",
+                    "role_runner: idle edge for {} — {} not admitted: {active} agent(s) already \
+                     in flight at the host budget of {ceiling} (autonomous.workFinder.maxConcurrent \
+                     / LOOM_WORK_FINDER_MAX_CONCURRENT, #17548)",
                     root.display(),
                     spec.name
                 );
@@ -2783,17 +2797,6 @@ pub fn plan_idle_runs(
                      already in flight at its budget of {budget} \
                      (autonomous.roleRunner.roleMaxConcurrent, #9391)",
                     root.display()
-                );
-                continue;
-            }
-            // Unreachable: idle-edge runs keep the Phase 1 budget and take no
-            // demand reservation (#9392).
-            RoleAdmission::ReservationHeld { .. } => {
-                log::debug!(
-                    "role_runner: idle edge for {} — {} not admitted: ceiling reservation \
-                     held (#9392)",
-                    root.display(),
-                    spec.name
                 );
                 continue;
             }
@@ -2997,9 +3000,9 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
 ) -> invocation::InvocationOutcome {
     crate::role_collision::probe_before_tick(root, role, interval);
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
-    let outcome = runner.invoke(role, prompt);
+    let invocation = invocation::InvocationOutcome::invoke(runner, role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    invocation::InvocationOutcome::capture(outcome, runner)
+    invocation
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its
@@ -3247,8 +3250,8 @@ fn decide_root_tick_detailed(
         // `onIdleMaxWait` deadline has passed with no idle-edge trigger is
         // *promoted* here, falling through into the exact same admission path
         // (`RoleRunGuard::admit` below) an ordinary interval role uses, so the
-        // promoted tick still respects `maxConcurrent` and every other
-        // interval-tick ceiling — no bypass.
+        // promoted tick still respects the host budget and every other
+        // interval-tick limit — no bypass.
         if on_idle_role_is_promotable(spec, &config, root, chrono::Utc::now()) {
             log::info!(
                 "role_runner: {} promoted into the interval cadence for {} — its \
@@ -3271,10 +3274,11 @@ fn decide_root_tick_detailed(
     // carries this root's own resolved per-invocation proposal cap
     // (per-root, like every other knob resolved from `config` above).
     let prompt = resolve_role_prompt(spec, &config);
-    // Shared in-progress guard (#4364), host ceiling (#6102) and per-role
-    // budget (#9391), all under one lock — see `admit_root_tick`. A ceiling or
-    // budget refusal is returned (not logged per root) so the dispatcher can
-    // stop admitting for the rest of the tick and log one summary line.
+    // Shared in-progress guard (#4364), the host's one budget (#17548) and
+    // the per-role budget (#9391), all under one lock — see `admit_root_tick`.
+    // A ceiling or budget refusal is returned (not logged per root) so the
+    // dispatcher can stop admitting for the rest of the tick and log one
+    // summary line.
     concurrent_dispatch::admit_root_tick(root, name, prompt, in_progress, &config)
 }
 
@@ -3295,8 +3299,8 @@ fn decide_root_tick_detailed(
 /// `(root, role)` run is spawned into a [`tokio::task::JoinSet`] holding its
 /// in-progress guard, and the tick does not wait for it. A run still going at
 /// the next tick is refused as `RoleAdmission::InProgress`, so there is at
-/// most one instance per `(repository, role)`; the host ceiling and the
-/// per-role budget bound the total. Finished runs are reaped as they complete
+/// most one instance per `(repository, role)`; the shared host budget and
+/// the per-role budget bound the total. Finished runs are reaped as they complete
 /// (and at the top of every tick), where the fail/recover log dedup (#4349)
 /// and the pool-exhausted feed below run. See
 /// [`concurrent_dispatch::RoleDispatcher`].
@@ -3326,6 +3330,72 @@ pub fn spawn_multi_role_task(
     )
 }
 
+/// The loop's timer (#17558): the next tick is one resolved interval after
+/// the last one, and the interval is resolved again whenever the burst
+/// overlay changes, so a burst that quickens this role takes effect on the
+/// very next tick and its end restores the cadence without a restart. An overdue
+/// tick runs immediately and the following interval starts from that tick.
+struct Cadence {
+    spec: RoleSpec,
+    root: PathBuf,
+    interval: Duration,
+    last_tick: tokio::time::Instant,
+    changes: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Cadence {
+    /// A cadence starting at `interval`, its first tick one interval from now.
+    fn new(spec: RoleSpec, root: PathBuf, interval: Duration) -> Self {
+        Self {
+            spec,
+            root,
+            interval,
+            last_tick: tokio::time::Instant::now(),
+            changes: crate::fleet_burst::overlay::subscribe(),
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Resolve the interval from the daemon workspace's config as it stands
+    /// now; `true` when it moved.
+    fn resolve(&mut self) -> bool {
+        let config = read_role_runner_config(&self.root);
+        let now = resolve_interval_for_role(&self.spec, &config);
+        if now == self.interval {
+            return false;
+        }
+        log::info!(
+            "role_runner: {} interval {}s -> {}s (its resolved cadence changed, #17558)",
+            self.spec.name,
+            self.interval.as_secs(),
+            now.as_secs()
+        );
+        self.interval = now;
+        true
+    }
+
+    /// Wait for the next tick, re-arming it whenever the cadence changes.
+    async fn wait(&mut self) {
+        let mut deadline = (self.last_tick + self.interval).max(tokio::time::Instant::now());
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.last_tick = tokio::time::Instant::now();
+                    return;
+                }
+                _ = self.changes.changed() => {
+                    if self.resolve() {
+                        deadline = self.last_tick + self.interval;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The runner seam behind [`spawn_multi_role_task`] (#13832): the identical
 /// production loop with the invocation runner factory injected, so tests
 /// drive the loop the daemon actually runs instead of a second hand-maintained
@@ -3335,6 +3405,9 @@ pub fn spawn_multi_role_task(
 /// fake. Everything else — the drain gate, the rate-limit cooldown, the
 /// registry re-read, missing-root and hold filtering, admission, concurrent
 /// dispatch, reaping and outcome logging — is the production path unchanged.
+///
+/// `interval` is the cadence at startup; from then on the loop follows the
+/// interval resolved from `fallback_root`'s config ([`Cadence`], #17558).
 pub(crate) fn spawn_multi_role_task_with(
     spec: RoleSpec,
     fallback_root: PathBuf,
@@ -3350,12 +3423,16 @@ pub(crate) fn spawn_multi_role_task_with(
         interval.as_secs()
     );
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // skip immediate first tick (see module docs)
+        // The loop's first wait is the skipped immediate first tick (see
+        // module docs): the first tick falls one interval from now.
+        let mut cadence = Cadence::new(spec, fallback_root.clone(), interval);
+        // #17548: the loop publishes the host budget's ceiling from the
+        // primary workspace on every tick, so a config edit reaches role
+        // admission on this loop's own cadence even when no step tick runs.
+        let primary_root = fallback_root.clone();
 
         // #10414: liveness beats once per tick, from spawn on.
-        crate::task_liveness::beat_role(spec.name, interval);
+        crate::task_liveness::beat_role(spec.name, cadence.interval());
         // Missing-root warn-once-per-period state (#4326), shared discipline
         // with `work_finder` via `filter_missing_roots`.
         let mut missing_roots_warned: HashSet<PathBuf> = HashSet::new();
@@ -3387,7 +3464,13 @@ pub(crate) fn spawn_multi_role_task_with(
                     }
                     continue;
                 }
-                _ = ticker.tick() => crate::task_liveness::beat_role(spec.name, interval),
+                _ = cadence.wait() => {
+                    crate::task_liveness::beat_role(spec.name, cadence.interval());
+                    // The collision window (#4623) follows the cadence too.
+                    dispatcher.set_interval(cadence.interval());
+                    // #17548: a config edit of the shared ceiling is live here.
+                    in_progress.publish(&primary_root);
+                }
             }
             dispatcher.reap_finished();
 
@@ -3891,11 +3974,12 @@ fn log_outcome_for_root_deduped(
 // gating (#9391) — see `role_runner/concurrent_dispatch.rs`.
 pub mod concurrent_dispatch;
 
-// Demand-weighted width and Champion-first reservation (#9392) — see
+// PR queue debt per axis: the queue-gate rule and the build back-off's
+// counting, plus the retired role-runner demand-width key's warning — see
 // `role_runner/demand.rs`.
 pub mod demand;
 
-// Event-driven curator/auditor/guide triggers (#10816) — see
+// Event-driven auditor/guide triggers (#10816) — see
 // `role_runner/triggers.rs`.
 pub mod triggers;
 
@@ -3930,7 +4014,8 @@ pub use model_resolution::{
 // The process-global guard handle and its read-backs (#6102, #11847).
 mod in_progress_global;
 pub use in_progress_global::{
-    global_active_run_count, global_active_runs_by_role, register_global_in_progress,
+    global_active_run_count, global_active_runs_by_role, global_host_ceiling, global_role_pool,
+    register_global_in_progress,
 };
 
 mod skip_counters;

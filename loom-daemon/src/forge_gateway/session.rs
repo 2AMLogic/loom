@@ -3,7 +3,7 @@
 //! `loom-daemon` (epic #12708).
 //!
 //! A daemon host gets its profiles from the refresh loop
-//! ([`super::spawn_refresh`]), which publishes into its workspace's
+//! ([`super::DaemonPublisher::spawn_refresh`]), which publishes into its workspace's
 //! `.loom/gh-config-gateway/` and rewrites them every cadence. A session-only
 //! host has no loop, so its fleet reads fell back to whatever smaller direct
 //! credential was left and hit the quota wall (#14884). `loom-tools gateway
@@ -222,16 +222,21 @@ pub fn refresh(base: &Path, host: &Value, deps: &dyn Deps) -> (PassOutcome, Vec<
         clean(base);
         return (PassOutcome::GhTooOld(seen), warnings);
     };
-    let wrote = publish::write_all(base, &cfg, &gh_path, deps);
+    if let Err(e) = publish::publish_policy(base, &cfg)
+        .and_then(|()| publish::publish_gh_marker(base, &gh_path))
+    {
+        warnings.push(format!("cannot publish gateway policy in {}: {e}", base.display()));
+        return (
+            PassOutcome::Published {
+                owners: Vec::new(),
+                failed: cfg.key_refs.keys().cloned().collect(),
+            },
+            warnings,
+        );
+    }
+    let wrote = publish::write_all(base, &cfg, deps);
     for (owner, why) in &wrote.failed {
         warnings.push(format!("{owner}: {why}"));
-    }
-    if !wrote.marker_ok {
-        warnings.push(format!(
-            "could not write the {} marker in {}",
-            publish::GH_MARKER,
-            base.display()
-        ));
     }
     (
         PassOutcome::Published {

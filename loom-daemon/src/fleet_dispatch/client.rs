@@ -426,6 +426,7 @@ mod tests {
             repo: "o/r".into(),
             item: 9,
             step: "judge".into(),
+            defer_lease: None,
             fingerprint: None,
             kind: None,
         };

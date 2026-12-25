@@ -319,6 +319,13 @@ pub enum GhCompletion {
     /// was involved. Classified as
     /// [`crate::cmd_out::Unavailable::DeadlineReached`].
     DeadlineReached,
+    /// Not run (#17578): a content-creating write whose permit the captain
+    /// said to wait for. No request was sent. Classified as
+    /// [`crate::cmd_out::Unavailable::WriteDeferred`].
+    WriteDeferred {
+        reason: String,
+        retry_after_s: Option<u64>,
+    },
 }
 
 /// Set to `1` on every child the facade spawns (W5): this execution is
@@ -353,6 +360,7 @@ pub struct EnvEntry {
 struct SiteCredential {
     config_dir: Option<PathBuf>,
     strip_token_env: bool,
+    site_token: Option<OsString>,
     role: Option<crate::forge_identity::IdentityRole>,
 }
 
@@ -419,6 +427,9 @@ pub struct GhInvocation {
     /// Further variables removed from the child, applied last
     /// ([`GhInvocation::strip_env`]).
     stripped_env: Vec<&'static str>,
+    /// Further variables the site sets on the child, applied last
+    /// ([`GhInvocation::child_env`]).
+    extra_env: Vec<EnvEntry>,
     /// The [`OutputContract::CredentialHelper`] request written to stdin.
     stdin_input: Vec<u8>,
     inherit_stdin: bool,
@@ -435,6 +446,9 @@ pub struct GhInvocation {
     /// [`GhInvocation::route_site_credential`]); restored only on a host
     /// with no reader pool, where it is the only credential there is.
     site_credential: Option<SiteCredential>,
+    /// A token the site chose for this call ([`GhInvocation::token`], #10229):
+    /// the child's `GH_TOKEN`, and the only credential it can see.
+    site_token: Option<OsString>,
     /// The identity role the accounting row records; `None` = writer.
     role: Option<crate::forge_identity::IdentityRole>,
     /// The #9777 call identity this execution is accounted under (#9831).
@@ -461,6 +475,13 @@ pub struct GhInvocation {
     /// attempt (2am#15098, `fleet_store::gh`); its fresh claim reads and
     /// writes never do.
     gateway_exempt: bool,
+    /// The captain's content-creation permit for this write (#17578):
+    /// `None` until asked; `Some(None)` when the write was asked for and
+    /// there is nothing to answer (fleet mode off, a fail-open, a grant that
+    /// named no permit, or a parent that already asked —
+    /// [`GhInvocation::write_already_permitted`]); `Some(Some(permit))`
+    /// while a grant is held, answered when the run ends.
+    permit: Option<Option<crate::fleet_dispatch::write_permit::Permit>>,
     /// A listing the daemon makes to find work (#12310): the site said so
     /// ([`GhInvocation::discovery`]) or built the call inside a
     /// [`purpose::discovery`] scope. Meaningful for reads only.
@@ -492,20 +513,36 @@ impl GhInvocation {
             path: None,
             strip_token_env: false,
             stripped_env: Vec::new(),
+            extra_env: Vec::new(),
             stdin_input: Vec::new(),
             inherit_stdin: false,
             writer_only: false,
             reader_only: false,
             single_attempt: false,
             site_credential: None,
+            site_token: None,
             role: None,
             identity: crate::forge_call_stats::CallIdentity::default(),
             route_slug: None,
             read_class: ReadClass::Gate,
             disagree_counted: false,
             gateway_exempt: false,
+            permit: None,
             discovery: purpose::in_discovery_scope(),
         }
+    }
+
+    /// This write's content-creation permit is already the caller's
+    /// business (#17578): the facade does not ask the captain, and marks the
+    /// child so the `gh` front does not either
+    /// ([`crate::fleet_dispatch::write_permit::PERMITTED_ENV`]). For a write
+    /// that spent its permit elsewhere — a claim's lease comment, whose
+    /// permit `/v1/claim` took before the table granted — so one write never
+    /// spends two.
+    #[must_use]
+    pub fn write_already_permitted(mut self) -> Self {
+        self.permit = Some(None);
+        self
     }
 
     /// Account this execution under an inventoried forge operation (#9831).
@@ -614,6 +651,18 @@ impl GhInvocation {
         self
     }
 
+    /// Authenticate with a token the site chose itself (#10229): the child's
+    /// `GH_TOKEN`, and — as [`GhInvocation::without_token_env`] — the only
+    /// credential `gh` can see. A site-chosen credential like
+    /// [`GhInvocation::gh_config_dir`]: a read carrying it is still routed to
+    /// a reader on a host with a reader pool (#12584).
+    #[must_use]
+    pub fn token(mut self, token: impl AsRef<OsStr>) -> Self {
+        self.site_token = Some(token.as_ref().to_os_string());
+        self.strip_token_env = true;
+        self
+    }
+
     /// Remove `key` from the child's environment, after everything else the
     /// facade sets — so `strip_env("GH_REPO")` wins over the `LOOM_REPO`
     /// mapping. For a site that must reproduce a `gh` command which itself
@@ -622,6 +671,16 @@ impl GhInvocation {
     #[must_use]
     pub fn strip_env(mut self, key: &'static str) -> Self {
         self.stripped_env.push(key);
+        self
+    }
+
+    /// Set one more variable on the child, after everything else the facade
+    /// sets ([`GhInvocation::child_env`]); `None` removes it. For a site that
+    /// tags each of its own attempts with a variable `gh`'s front reads
+    /// (`LOOM_LEASE_CREDENTIAL`, #10229): attribution only, never routing.
+    #[must_use]
+    pub fn child_env(mut self, key: &'static str, value: Option<OsString>) -> Self {
+        self.extra_env.push(EnvEntry { key, value });
         self
     }
 
@@ -742,7 +801,10 @@ impl GhInvocation {
     /// [`IdentityRole::Reader`]: crate::forge_identity::IdentityRole::Reader
     #[must_use]
     pub(crate) fn route_site_credential(mut self) -> Self {
-        let chosen = self.config_dir.is_some() || self.strip_token_env || self.role.is_some();
+        let chosen = self.config_dir.is_some()
+            || self.strip_token_env
+            || self.role.is_some()
+            || self.site_token.is_some();
         if chosen
             && self.site_credential.is_none()
             && self.role != Some(crate::forge_identity::IdentityRole::Reader)
@@ -757,6 +819,7 @@ impl GhInvocation {
             self.site_credential = Some(SiteCredential {
                 config_dir: self.config_dir.take(),
                 strip_token_env: std::mem::take(&mut self.strip_token_env),
+                site_token: self.site_token.take(),
                 role: self.role.take(),
             });
         }
@@ -769,6 +832,7 @@ impl GhInvocation {
         if let Some(c) = self.site_credential.take() {
             self.config_dir = c.config_dir;
             self.strip_token_env = c.strip_token_env;
+            self.site_token = c.site_token;
             self.role = c.role;
         }
     }
@@ -1007,6 +1071,12 @@ impl GhInvocation {
                 plan.push(EnvEntry { key, value: None });
             }
         }
+        if let Some(token) = &self.site_token {
+            plan.push(EnvEntry {
+                key: "GH_TOKEN",
+                value: Some(token.clone()),
+            });
+        }
         if let Some(path) = &self.path {
             plan.push(EnvEntry {
                 key: "PATH",
@@ -1016,6 +1086,7 @@ impl GhInvocation {
         for key in &self.stripped_env {
             plan.push(EnvEntry { key, value: None });
         }
+        plan.extend(self.extra_env.iter().cloned());
         plan
     }
 
@@ -1024,6 +1095,11 @@ impl GhInvocation {
         let mut cmd = Command::new(program);
         cmd.args(self.spawn_args());
         cmd.env(BOOKED_ENV, "1");
+        if self.permit.is_some() {
+            // #17578: this write's permit was asked for here (or by the
+            // caller); a `gh` front that is this child does not ask again.
+            cmd.env(crate::fleet_dispatch::write_permit::PERMITTED_ENV, "1");
+        }
         if matches!(self.args.as_slice(), [arg] if arg == "--version") {
             // A local version probe must not trigger a network update check.
             cmd.env(crate::forge_gateway::NO_UPDATE_NOTIFIER_ENV, "1");
@@ -1072,14 +1148,67 @@ impl GhInvocation {
         if let Some(routed) = test_routing::run(&self) {
             return routed;
         }
-        // 2am#4367 P4: the gateway profile first (a no-op while
-        // `forge.gateway` is unset), unless the site opted out.
-        let route = read_router(self.skips_gateway());
+        // #17578: a content-creating write asks the captain for its permit
+        // before it is sent; held, it is not sent at all.
+        let mut this = self;
+        if let Err((reason, retry_after_s)) = this.ask_write_permit() {
+            log::info!(
+                "gh: {} not sent: the captain said to wait ({reason}, retry after {:?}s) (#17578)",
+                this.operation.as_str(),
+                retry_after_s
+            );
+            return Ok(GhCompletion::WriteDeferred {
+                reason,
+                retry_after_s,
+            });
+        }
+        let permit = this.permit.clone().unwrap_or(None);
+        let route = read_router(this.skips_gateway());
         let lookup = move |req: &crate::forge_identity::RouteRequest<'_>| {
             route(req, std::time::SystemTime::now())
         };
-        self.with_derived_route()
-            .execute_routed_v2(&lookup, &reader_route::withdraw_reader)
+        let result = this
+            .with_derived_route()
+            .execute_routed_v2(&lookup, &reader_route::withdraw_reader);
+        if let Some(permit) = permit {
+            if let Some(settled) = crate::fleet_dispatch::write_permit::Settled::of_run(&result) {
+                crate::fleet_dispatch::write_permit::settle(&Some(permit), settled);
+            }
+        }
+        result
+    }
+
+    /// #17578: ask the captain for this write's permit, unless its argv
+    /// creates no content the budget paces, the caller already asked
+    /// ([`GhInvocation::write_already_permitted`]) or this host is not in
+    /// fleet mode. `Err` is the captain's refusal: the write must wait.
+    fn ask_write_permit(&mut self) -> Result<(), (String, Option<u64>)> {
+        use crate::fleet_dispatch::write_permit;
+        if self.permit.is_some() || !write_permit::asking_enabled() {
+            return Ok(());
+        }
+        let words: Vec<String> = self
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let Some(class) =
+            write_permit::class_for_argv(&words, self.intent, self.identity.operation.as_deref())
+        else {
+            return Ok(());
+        };
+        let root = self.cwd.clone().unwrap_or_else(write_permit::ambient_root);
+        let answer = write_permit::acquire(
+            &root,
+            crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
+            class,
+            write_permit::wait_from_env(),
+        );
+        if let Some((reason, retry_after_s)) = answer.wait() {
+            return Err((reason.to_string(), retry_after_s));
+        }
+        self.permit = Some(answer.permit().cloned());
+        Ok(())
     }
 
     /// A read the tick deadline stopped (#12074): shed, nothing sent.
@@ -1197,6 +1326,10 @@ pub(crate) mod test_routing;
 pub(crate) mod test_support;
 
 #[cfg(test)]
+#[path = "write_permit_gate_tests.rs"]
+mod write_permit_gate_tests;
+
+#[cfg(test)]
 #[path = "w4c_sites_tests.rs"]
 mod w4c_sites_tests;
 
@@ -1226,7 +1359,7 @@ mod migrated_sites_tests_e;
 
 #[cfg(test)]
 #[path = "release_gateway_tests.rs"]
-mod release_gateway_tests;
+pub(crate) mod release_gateway_tests;
 
 /// The read router an execution uses (2am#4367 P4): the forge gateway first
 /// ([`crate::forge_gateway::route_read`]), or — for a

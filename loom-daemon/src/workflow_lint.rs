@@ -55,6 +55,15 @@ use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 pub enum Node {
     Null,
     Bool(bool),
+    /// An integer in sign-magnitude form, exact across everything the parser
+    /// infers as one (`i128` and `u128`). Mapping keys and step ids compare by
+    /// value, so two integers are the same key only when they are the same
+    /// number; an `f64` would merge neighbours above 2^53.
+    Int {
+        negative: bool,
+        magnitude: u128,
+    },
+    /// A number that is not an integer: fractional, infinite or NaN.
     Number(f64),
     String(String),
     Seq(Vec<Node>),
@@ -68,9 +77,10 @@ impl Node {
         match self {
             Node::String(s) => Some(s.clone()),
             Node::Bool(b) => Some(b.to_string()),
-            Node::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => {
-                Some(format!("{}", *n as i64))
-            }
+            Node::Int {
+                negative,
+                magnitude,
+            } => Some(format!("{}{magnitude}", if *negative { "-" } else { "" })),
             Node::Number(n) => Some(n.to_string()),
             _ => None,
         }
@@ -78,6 +88,27 @@ impl Node {
 
     fn new_string(s: &str) -> Node {
         Node::String(s.to_owned())
+    }
+
+    /// The one `Int` of a value: zero carries no sign.
+    fn int(negative: bool, magnitude: u128) -> Node {
+        Node::Int {
+            negative: negative && magnitude != 0,
+            magnitude,
+        }
+    }
+
+    /// A float as written. One with an integer value is that integer, so `1`
+    /// and `1.0` remain the same mapping key and the same step id.
+    fn float(v: f64) -> Node {
+        // `u128::MAX` rounds up to 2^128, the first magnitude `Int` cannot
+        // hold; every integral `f64` below it converts without loss.
+        const INT_MAGNITUDE_END: f64 = u128::MAX as f64;
+        if v.fract() == 0.0 && v.abs() < INT_MAGNITUDE_END {
+            Node::int(v < 0.0, v.abs() as u128)
+        } else {
+            Node::Number(v)
+        }
     }
 }
 
@@ -103,15 +134,25 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 
     fn visit_i64<E>(self, v: i64) -> std::result::Result<Node, E> {
-        Ok(Node::Number(v as f64))
+        Ok(Node::int(v < 0, u128::from(v.unsigned_abs())))
     }
 
     fn visit_u64<E>(self, v: u64) -> std::result::Result<Node, E> {
-        Ok(Node::Number(v as f64))
+        Ok(Node::int(false, u128::from(v)))
+    }
+
+    // The parser hands over an integer outside the 64-bit range through the
+    // 128-bit callbacks, whose serde defaults reject it as an invalid type.
+    fn visit_i128<E>(self, v: i128) -> std::result::Result<Node, E> {
+        Ok(Node::int(v < 0, v.unsigned_abs()))
+    }
+
+    fn visit_u128<E>(self, v: u128) -> std::result::Result<Node, E> {
+        Ok(Node::int(false, v))
     }
 
     fn visit_f64<E>(self, v: f64) -> std::result::Result<Node, E> {
-        Ok(Node::Number(v))
+        Ok(Node::float(v))
     }
 
     fn visit_str<E>(self, v: &str) -> std::result::Result<Node, E> {
@@ -167,9 +208,15 @@ fn lint_document(content: &str) -> Vec<String> {
     // duplicate `on:` is then reported as `'true'`, a quoted `"on":` (a
     // string) escapes detection against a plain `on:`, and distinct ids
     // `yes` and `y` collide.
+    //
+    // `lowercase_radix_prefixes_only` keeps a plain scalar spelled with an
+    // uppercase radix prefix (`0X10`, `0O20`, `0B1`) as its text, the way
+    // GitHub reads it. Without it each is inferred as an integer, and distinct
+    // keys or step ids that spell one number (`0X10` and `0O20`) collide.
     let options = serde_saphyr::options! {
         with_snippet: false,
         strict_booleans: true,
+        lowercase_radix_prefixes_only: true,
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
     };
     let root: Node = match serde_saphyr::from_str_with_options(content, options) {
@@ -584,10 +631,145 @@ jobs:
     fn scalar_text_renders_each_scalar_shape() {
         assert_eq!(Node::String("id".into()).scalar_text().as_deref(), Some("id"));
         assert_eq!(Node::Bool(true).scalar_text().as_deref(), Some("true"));
-        assert_eq!(Node::Number(42.0).scalar_text().as_deref(), Some("42"));
-        assert_eq!(Node::Number(0.5).scalar_text().as_deref(), Some("0.5"));
+        assert_eq!(Node::float(42.0).scalar_text().as_deref(), Some("42"));
+        assert_eq!(Node::float(-0.0).scalar_text().as_deref(), Some("0"));
+        assert_eq!(Node::int(true, 7).scalar_text().as_deref(), Some("-7"));
+        assert_eq!(
+            Node::int(false, u128::MAX).scalar_text().as_deref(),
+            Some("340282366920938463463374607431768211455")
+        );
+        assert_eq!(Node::float(0.5).scalar_text().as_deref(), Some("0.5"));
         assert_eq!(Node::Null.scalar_text(), None);
         assert_eq!(Node::Seq(vec![]).scalar_text(), None);
+    }
+
+    /// A workflow whose `matrix.counter` list holds `values` verbatim.
+    fn matrix_workflow(values: &str) -> String {
+        format!(
+            "name: Counter formats\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    \
+             strategy:\n      matrix:\n        counter: [{values}]\n    steps:\n      - run: echo ok\n"
+        )
+    }
+
+    // One past each end of the 64-bit range, then the ends of the 128-bit one.
+    const WIDE_INTEGERS: [&str; 4] = [
+        "18446744073709551616",
+        "-9223372036854775809",
+        "340282366920938463463374607431768211455",
+        "-170141183460469231731687303715884105728",
+    ];
+
+    #[test]
+    fn integers_beyond_64_bits_are_clean_matrix_values() {
+        for value in WIDE_INTEGERS {
+            assert_eq!(lint_document(&matrix_workflow(value)), Vec::<String>::new(), "{value}");
+        }
+        assert_eq!(
+            lint_document(&matrix_workflow(&WIDE_INTEGERS.join(", "))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn neighbouring_wide_integer_keys_are_distinct() {
+        // Each pair rounds to one `f64`; only the exact value tells them apart.
+        for (a, b) in [
+            ("9007199254740992", "9007199254740993"),
+            ("18446744073709551616", "18446744073709551617"),
+            ("-9223372036854775809", "-9223372036854775810"),
+        ] {
+            let doc = format!("env:\n  {a}: x\n  {b}: y\n");
+            assert_eq!(lint_document(&doc), Vec::<String>::new(), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn repeated_wide_integer_key_is_named_verbatim() {
+        for value in WIDE_INTEGERS {
+            let doc = format!("env:\n  {value}: x\n  {value}: y\n");
+            let defects = lint_document(&doc);
+            assert_eq!(defects.len(), 1, "{defects:?}");
+            assert!(
+                defects[0].contains(&format!("duplicate mapping key '{value}'")),
+                "{defects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_and_float_spellings_of_one_number_are_a_duplicate_key() {
+        for (a, b) in [
+            ("1", "1.0"),
+            ("0", "-0.0"),
+            ("18446744073709551616", "1.8446744073709551616e19"),
+        ] {
+            let defects = lint_document(&format!("env:\n  {a}: x\n  {b}: y\n"));
+            assert_eq!(defects.len(), 1, "{a} / {b}: {defects:?}");
+            assert!(defects[0].contains(&format!("duplicate mapping key '{a}'")), "{defects:?}");
+        }
+        // A float that merely rounds to the integer's neighbour is another key.
+        let doc = "env:\n  18446744073709551617: x\n  1.8446744073709551616e19: y\n";
+        assert_eq!(lint_document(doc), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wide_integer_step_ids_compare_exactly() {
+        let steps = |a: &str, b: &str| {
+            format!("jobs:\n  build:\n    steps:\n      - id: {a}\n      - id: {b}\n")
+        };
+        assert_eq!(
+            lint_document(&steps("18446744073709551616", "18446744073709551617")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            lint_document(&steps("18446744073709551616", "18446744073709551616")),
+            vec!["job 'build': duplicate step id '18446744073709551616'".to_string()]
+        );
+    }
+
+    // GitHub reads a mapping key or step id spelled with an uppercase radix
+    // prefix (`0X`, `0O`, `0B`) as its text, so two that spell one number are
+    // different names.
+    #[test]
+    fn uppercase_radix_prefixed_keys_are_distinct_names() {
+        for (a, b) in [
+            ("0X10", "0O20"),
+            ("0X10", "0B10000"),
+            ("0X10", "16"),
+            ("0X10", "0x10"),
+            ("-0X10", "-16"),
+        ] {
+            let doc = format!(
+                "name: Radix keys\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    \
+                 strategy:\n      matrix:\n        sample:\n          - {{{a}: one, {b}: two}}\n    \
+                 steps:\n      - run: echo ok\n"
+            );
+            assert_eq!(lint_document(&doc), Vec::<String>::new(), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn repeated_uppercase_radix_prefixed_key_is_named_verbatim() {
+        for doc in [
+            "env:\n  0X10: x\n  0X10: y\n",
+            "env:\n  0X10: x\n  \"0X10\": y\n",
+        ] {
+            let defects = lint_document(doc);
+            assert_eq!(defects.len(), 1, "{defects:?}");
+            assert!(defects[0].contains("duplicate mapping key '0X10'"), "{defects:?}");
+        }
+    }
+
+    #[test]
+    fn uppercase_radix_prefixed_step_ids_compare_by_spelling() {
+        let steps = |a: &str, b: &str| {
+            format!("jobs:\n  build:\n    steps:\n      - id: {a}\n      - id: {b}\n")
+        };
+        assert_eq!(lint_document(&steps("0X10", "0O20")), Vec::<String>::new());
+        assert_eq!(
+            lint_document(&steps("0X10", "0X10")),
+            vec!["job 'build': duplicate step id '0X10'".to_string()]
+        );
     }
 
     #[test]

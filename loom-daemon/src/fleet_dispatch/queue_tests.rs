@@ -104,9 +104,68 @@ fn stacked_conflicts_are_offered_until_the_original_is_parked() {
         pulls: Some(pulls),
         ..snapshot(REPO, rows)
     };
-    let entries = classify_repo(&snapshot);
+    let entries = classify_repo(&snapshot, &TrustPolicy::default());
     assert_eq!(entries.len(), 1);
     assert_eq!((entries[0].item, entries[0].step), (1, StepRole::Doctor));
+}
+
+/// The captain's half of the #17660 table, from listing rows: the unlabeled,
+/// fleet-authored hold digest is not queued, and the three other unlabeled
+/// rows (an ordinary issue, an untrusted author's copy of the title, another
+/// of the marker) are each queued for Curator.
+#[test]
+fn the_trusted_hold_digest_is_never_queued_for_curator() {
+    use crate::stale_blocked::digest::fixtures;
+    let mut q = Queue::new(Duration::from_secs(600));
+    q.set_trust(fixtures::policy());
+    q.refresh_all(mono(0), &[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO), fixtures::CURATOR_OWNED.map(|n| (n, StepRole::Curator)));
+}
+
+/// Both dispatch consumers answer the table alike: what the worker's gather
+/// and classifier step is exactly what the captain queues, so the captain
+/// never offers a Curator step the worker would refuse.
+#[test]
+fn the_captain_and_the_worker_agree_on_the_hold_digest() {
+    use crate::stale_blocked::digest::{fixtures, trusted_digests};
+    let (rows, policy) = (fixtures::rows(), fixtures::policy());
+    let inputs = gather::build_inputs(
+        &rows,
+        Vec::new(),
+        &gather::IssueFacts {
+            digests: trusted_digests(&rows, &policy),
+            ..gather::IssueFacts::default()
+        },
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    let worker: Vec<(u32, StepRole)> = step_item::classify(&inputs)
+        .into_iter()
+        .filter_map(|item| Some((item.target()?, item.step()?.into())))
+        .collect();
+    let captain: Vec<(u32, StepRole)> = classify_repo(&snapshot(REPO, rows), &policy)
+        .into_iter()
+        .map(|e| (e.item, e.step))
+        .collect();
+    assert_eq!(captain, worker);
+    assert!(captain.iter().all(|(item, _)| *item != fixtures::DIGEST));
+    assert_eq!(captain.len(), fixtures::CURATOR_OWNED.len());
+}
+
+/// The queue classifies under the rules it was last handed. Before any
+/// arrive it believes repo insiders only, so a fleet App's digest is queued
+/// as it was before #17660 rather than dropped on a guess; the next refresh
+/// after the rules arrive takes it out.
+#[test]
+fn the_queue_classifies_under_the_trust_it_was_handed() {
+    use crate::stale_blocked::digest::fixtures;
+    let mut q = Queue::new(Duration::from_secs(600));
+    q.refresh_all(mono(0), &[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO).first(), Some(&(fixtures::DIGEST, StepRole::Curator)));
+    q.set_trust(fixtures::policy());
+    assert_eq!(q.len(), 4, "held entries wait for their repo's next read");
+    q.refresh_repos(&[snapshot(REPO, fixtures::rows())]);
+    assert_eq!(steps(&q, REPO), fixtures::CURATOR_OWNED.map(|n| (n, StepRole::Curator)));
 }
 
 #[test]

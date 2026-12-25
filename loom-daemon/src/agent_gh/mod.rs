@@ -62,6 +62,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use crate::fleet_dispatch::write_permit;
 use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput, GhWrite};
 use classify::Route;
 
@@ -222,6 +223,12 @@ pub fn run(raw: &[OsString]) -> i32 {
         // #12207: and the daemon's reader pool, for the served reads no
         // gateway profile answers (gateway, then readers, then the writer).
         crate::forge_identity::enable_front_readers();
+        // #17593: an ordinary `gh issue comment` / `gh pr comment` is offered
+        // to the github-write Worker. Off by default; anything it does not
+        // take continues below, unchanged.
+        if let Some(code) = worker_comment(raw) {
+            return code;
+        }
         if let Some(out) = serve(raw, &next) {
             record("revalidated", raw);
             let mut stdout = std::io::stdout().lock();
@@ -265,15 +272,41 @@ pub fn run(raw: &[OsString]) -> i32 {
             return EX_TEMPFAIL;
         }
         let booked_repo = ledger::book(raw, cwd.as_deref(), None, route.read);
-        // #13170: a classified write inside a traced execution runs as a
-        // spanned child instead of the exec below, which has no "after".
         if !route.read {
+            // #17578: a write that did not come from the daemon facade asks
+            // the captain for its content-creation permit before it is sent.
+            // Held, it is not sent: EX_TEMPFAIL, the caller's "retry later"
+            // (the code `create-issue.sh` returns for a deferred burst).
+            let words: Vec<String> = raw
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let gate = write_span::gate(
+                &words,
+                env_on(crate::gh_invocation::BOOKED_ENV)
+                    || env_on(crate::fleet_dispatch::write_permit::PERMITTED_ENV),
+            );
+            if let Some((reason, retry_after_s)) =
+                gate.as_ref().and_then(write_permit::Answer::wait)
+            {
+                eprintln!(
+                    "gh (loom front): {} not sent — the captain said to wait ({reason}{}) \
+                     (#17578); retry later",
+                    words.join(" "),
+                    retry_after_s.map_or_else(String::new, |s| format!("; retry after {s}s"))
+                );
+                return EX_TEMPFAIL;
+            }
+            // #13170: a classified write inside a traced execution runs as a
+            // spanned child instead of the exec below, which has no "after".
             if let Some(code) = write_span::run(
                 &next,
                 raw,
                 (SENTINEL_ENV, OsString::from((depth + 1).to_string())),
                 cwd.as_deref(),
                 booked_repo.as_deref(),
+                env_on(crate::gh_invocation::BOOKED_ENV),
+                gate.as_ref(),
             ) {
                 if code == 0 {
                     record_bypass_write_with(raw, env_on(crate::gh_invocation::BOOKED_ENV));
@@ -301,6 +334,78 @@ pub fn run(raw: &[OsString]) -> i32 {
     );
     eprintln!("gh (loom front): failed to exec {}: {err}", next.display());
     127
+}
+
+/// Offer a plain `gh issue comment` / `gh pr comment` to the github-write
+/// Worker (#17593, [`crate::forge_write_worker`]). `Some(code)` when the
+/// Worker settled it: `0` with the comment's URL on stdout, as `gh` prints
+/// it; [`EX_TEMPFAIL`] when the Worker is pacing the write, which is never
+/// re-sent on the session's credential; `1` on a rejected key. `None` is
+/// every other case (the route is off, the argv is not a plain comment, the
+/// body carries a control marker, the Worker's policy does not carry the
+/// write) and the caller goes on to the direct path as before.
+fn worker_comment(raw: &[OsString]) -> Option<i32> {
+    use crate::forge_write_worker::{self as worker, FrontBody, Outcome};
+    let args = raw
+        .iter()
+        .map(|a| a.to_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()?;
+    let comment = worker::parse_front_comment(&args)?;
+    let cwd = std::env::current_dir().ok()?;
+    // Before the body or the remotes are read: nearly every install is off.
+    if !worker::Settings::resolve(&cwd).enabled {
+        return None;
+    }
+    let nwo = match comment.repo.clone() {
+        Some(repo) => repo,
+        None => match std::env::var("GH_REPO").ok().filter(|r| !r.is_empty()) {
+            Some(r) => crate::forge_slug::valid_slug(&r).then_some(r)?,
+            None => implicit_repo(&git_remote_config(&cwd)?)?,
+        },
+    };
+    let body = match &comment.body {
+        FrontBody::Text(text) => text.clone(),
+        // An unreadable file is `gh`'s error to report.
+        FrontBody::File(path) => {
+            // gh still owns this path on a direct fallback. Opening a FIFO or
+            // reading pipe-backed /dev/stdin here would consume its only copy.
+            if !std::fs::metadata(path).ok()?.is_file() {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()?
+        }
+    };
+    match worker::try_comment(&cwd, &nwo, comment.number, comment.is_pr, &body, &body) {
+        Outcome::Done(posted) => {
+            record("worker", raw);
+            forge_output::record_ambient(&ForgeOutput::Comment(comment.number));
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{}", posted.url);
+            let _ = stdout.flush();
+            Some(0)
+        }
+        Outcome::Direct(why) => {
+            if let Some(note) = why.note() {
+                eprintln!("gh (loom front): {note}");
+            }
+            None
+        }
+        Outcome::Retryable {
+            retry_after_s,
+            detail,
+            ..
+        } => {
+            eprintln!(
+                "gh (loom front): {}",
+                worker::retryable_message("the comment", retry_after_s, &detail)
+            );
+            Some(EX_TEMPFAIL)
+        }
+        Outcome::MayExist(why) | Outcome::Failed(why) => {
+            eprintln!("gh (loom front): github-write: {why}");
+            Some(1)
+        }
+    }
 }
 
 fn run_bypass_write(next: &Path, raw: &[OsString], depth: u32) -> Option<i32> {
@@ -377,10 +482,7 @@ fn serve(raw: &[OsString], next: &Path) -> Option<Served> {
         .map(|a| a.to_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()?;
     let route = classify::classify(&args);
-    if route == Route::Passthrough
-        || crate::forge_cmd::detect_forge(None) == crate::forge_cmd::ForgeType::Gitea
-        || std::env::var("GH_HOST").is_ok_and(|h| !h.is_empty() && h != "github.com")
-    {
+    if route == Route::Passthrough || !github_read_routes() {
         return None;
     }
     let cwd = std::env::current_dir().ok();
@@ -428,11 +530,11 @@ fn serve(raw: &[OsString], next: &Path) -> Option<Served> {
 /// Run a classified read under `dir` — its owner's gateway profile
 /// (`gateway`) or a reader App's directory — with every env token removed
 /// (one would outrank the profile), and replay its output. `None` when the
-/// attempt failed with a `5xx` or a transport error: the caller then tries
-/// the next credential. When a gateway signalled the fault itself, the
-/// outage is also recorded beside the profiles so the next calls skip the
-/// gateway ([`crate::forge_gateway::outage`]); a reader's fault records
-/// nothing there, as that file belongs to the gateway base. Output is
+/// attempt encountered a transport error, a `5xx`, or a reader refusal:
+/// the caller then tries the next read credential. A gateway-signalled
+/// outage is recorded in the worker's cache so the next calls skip the
+/// gateway ([`crate::forge_gateway::outage`]). A reader's fault leaves the
+/// gateway's hold alone. Output is
 /// buffered, so the classifier never sends a streaming call (`--watch`) or a
 /// log dump (`run view --log`) here.
 fn run_on_profile(
@@ -460,33 +562,20 @@ fn run_on_profile(
     } else {
         crate::forge_gateway::outage::fault(response.as_ref(), &stdout, &stderr)
     };
-    // A reader also hands the read on when it is the reader's own refusal —
-    // not covering the repo, a refused token, a spent bucket — as the
-    // served reads' reader-then-writer chain does. The front is a new
-    // process per call, so no withdrawal remembers it: this is decided on
-    // every call.
-    // That is also why a reader's 404 is always shed here (#12511): the
-    // facade lets a 404 through as the item's own answer when the reader
-    // recently served the repo (`served::judge_coverage`), but that evidence
-    // is a process-local map and this process has just started, so it is
-    // always empty. Applying the rule would only ever say "no evidence", so a
-    // genuinely missing item (a new-branch probe) exits 75 until the call is
-    // made through the facade.
-    let refused = !gateway
-        && !out.status.success()
+    // Either profile can refuse its credential, exhaust its budget, or
+    // lack repository coverage. The front starts fresh for each call and
+    // has no prior coverage evidence to treat a 404 as an item answer.
+    let refused = !out.status.success()
         && read_route::reader_refused(
             &stderr,
             response.as_ref().map(|r| r.status),
             read_route::resource_of(raw),
         );
     if fault.reruns() || refused {
-        // Any 5xx or transport error is run again on the next credential.
-        // Only a fault the gateway itself signalled keeps the next calls off
-        // it.
+        // A credential refusal alone does not mark the gateway down for
+        // other owners.
         if gateway && fault == crate::forge_gateway::outage::Fault::Withdraw {
-            if let Some(base) = dir.parent() {
-                crate::forge_gateway::outage::note_front_outage(base);
-            }
+            crate::forge_gateway::outage::withdraw_for_outage(STATS_CALLER);
         }
         return None;
     }
@@ -543,6 +632,12 @@ fn shed_message(owner: Option<&str>, uncovered: &dyn Fn(&str) -> bool) -> String
 /// from the daemon's pool (#12245); anything else, or any doubt, keeps the
 /// session's credential. A write or unclassified call is decided from its
 /// argv alone: no forge detection, no `git` read of the remote.
+///
+/// The break-glass line is an *adopted* gateway base, not a live one
+/// ([`crate::forge_gateway::adopted`]): in the window of a recorded front
+/// outage no profile is live, but the host still has a read route, so on a
+/// gateway-only host the read is shed — never run on the session's
+/// credential, the writer (#12394, #17514).
 fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontRoute {
     let Some(args) = raw
         .iter()
@@ -558,15 +653,12 @@ fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontR
         read: true,
         ..read_route::FrontRoute::default()
     };
-    if !crate::forge_gateway::any_live() && crate::forge_identity::front_root().is_none() {
+    if !crate::forge_gateway::adopted() && crate::forge_identity::front_root().is_none() {
         // Break-glass: no gateway and no reader pool — nothing beyond the
         // classification of the argv.
         return direct_read;
     }
-    if std::io::stdout().is_terminal()
-        || std::env::var("GH_HOST").is_ok_and(|h| !h.is_empty() && h != "github.com")
-        || crate::forge_cmd::detect_forge(None) == crate::forge_cmd::ForgeType::Gitea
-    {
+    if std::io::stdout().is_terminal() || !github_read_routes() {
         // A TTY gets gh's live output, which a buffered attempt would hold
         // back; another forge has no gateway or reader pool.
         return direct_read;
@@ -580,6 +672,13 @@ fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontR
         &crate::forge_gateway::profile_for,
         &|repo| read_route::pool_reader(repo, resource),
     )
+}
+
+/// Both front paths use the same host rule as the read router.
+fn github_read_routes() -> bool {
+    let host = crate::forge_etag_store::effective_host(None);
+    crate::forge_identity::route::is_github(host.as_deref())
+        && crate::forge_cmd::detect_forge(None) != crate::forge_cmd::ForgeType::Gitea
 }
 
 /// Environment that makes `gh` print something else off a TTY: a forced
@@ -617,7 +716,7 @@ const GIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 /// `git config --get-regexp ^remote\.` in `cwd`, killed after
 /// [`GIT_BUDGET`]: a `git` that does not answer leaves the repo unknown (the
 /// call then keeps the session's credential), never the agent waiting.
-fn git_remote_config(cwd: &Path) -> Option<String> {
+pub(crate) fn git_remote_config(cwd: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["config", "--get-regexp", r"^remote\."])
         .current_dir(cwd)

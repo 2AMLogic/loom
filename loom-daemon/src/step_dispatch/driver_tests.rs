@@ -186,7 +186,7 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
     let mut tick = |w: &super::super::item_draw::Weighing,
                     draw: Option<(QueueDisposition, Option<&str>)>| {
         let mut messages = Vec::new();
-        let mut gates = ChampionGates::from_weighing(now, &gathered, &windows, w);
+        let mut gates = ChampionGates::from_weighing(now, &gathered, w);
         if let Some((disposition, detail)) = draw {
             gates.finish_draw(60, disposition, detail);
         }
@@ -208,7 +208,9 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
         excluded.excluded_items.push(ExcludedItem {
             item,
             exclusion: reason,
-            gate_until: (reason == Exclusion::CoolingDown).then_some(until),
+            gate: windows
+                .gate(60, step)
+                .filter(|_| reason == Exclusion::CoolingDown),
         });
         let lines = tick(&excluded, None);
         assert_eq!(lines.len(), 1);
@@ -240,39 +242,223 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
     assert!(tick(&red, None).is_empty());
 }
 
+/// #17408: the `(#16798)` line and the item's `eta.dispatch_state` row of one
+/// tick name the same gate and the same end, whichever gate it is.
+#[test]
+fn the_gate_line_and_the_row_name_the_same_gate() {
+    use super::super::gather::Gathered;
+    use super::super::item_draw::DrawInput;
+    use super::super::outcome_ledger::{CooldownCause, OutcomeLedger};
+    use super::super::reeval_ladder::Reeval;
+    use crate::step_role::StepRole;
+
+    let now: chrono::DateTime<Utc> = "2026-12-23T07:00:00Z".parse().unwrap();
+    let step = StepRole::ChampionMerge;
+    let at = |mins: i64| now + chrono::Duration::minutes(mins);
+    let rung = Reeval {
+        step,
+        rung: 2,
+        next: at(50),
+        observation: None,
+        head: Some("aaaaaaa".into()),
+    };
+    let mut item = workspace(0, "acme/one", &forge())
+        .weighing
+        .pool
+        .into_iter()
+        .find(|c| c.item.pr == Some(60))
+        .unwrap()
+        .item;
+    item.inputs = None;
+    let captain = |l: &mut OutcomeLedger| {
+        l.arm_captain(60, step, at(90), None, Some(Step::ChampionHoldReevaluate), now);
+    };
+    let fast_fail = |l: &mut OutcomeLedger| {
+        l.arm(60, step, at(120), CooldownCause::FastFail, now);
+    };
+    let uncaused = |l: &mut OutcomeLedger| {
+        let file = serde_json::json!([{"item": 60, "step": step, "until": at(70)}]);
+        l.restore(serde_json::from_value(file).unwrap(), now);
+    };
+    let mirror = |l: &mut OutcomeLedger| l.mirror_ladder(60, &rung, now);
+    let shorter = |l: &mut OutcomeLedger| {
+        l.arm_captain(60, step, at(40), None, Some(Step::ChampionMerge), now);
+        l.arm(60, step, at(30), CooldownCause::FastFail, now);
+    };
+    type Arm<'a> = &'a dyn Fn(&mut OutcomeLedger);
+    /// What is armed, then the gate's source, arming step, end and log name.
+    type Case<'a> = (&'a [Arm<'a>], &'a str, Option<&'a str>, i64, &'a str);
+    // The rung is in the body every time; the last window to end wins.
+    let cases: [Case; 6] = [
+        (&[], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        // The rung ties with this host's mirror of it: still the ladder.
+        (&[&mirror], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        // It outlasts a captain hold and a fast-fail window on this host.
+        (&[&shorter], "forge_ladder", None, 50, "re-evaluation ladder rung 2"),
+        (&[&mirror, &uncaused], "unknown", None, 70, "unknown cooldown"),
+        (
+            &[&mirror, &uncaused, &captain],
+            "captain_hold",
+            Some("champion_hold_reevaluate"),
+            90,
+            "captain_hold cooldown",
+        ),
+        (&[&mirror, &captain, &fast_fail], "fast_fail", None, 120, "fast_fail cooldown"),
+    ];
+    for (arms, source, arming_step, until, named) in cases {
+        let mut ledger = OutcomeLedger::default();
+        for arm in arms {
+            arm(&mut ledger);
+        }
+        let gathered = Gathered {
+            heads: HashMap::from([(60, "aaaaaaa".into())]),
+            reevals: HashMap::from([(60, rung.clone())]),
+            inputs: vec![DrawInput {
+                item: item.clone(),
+                labels: Vec::new(),
+                host_constraint: Default::default(),
+                created_at: None,
+                recheck_until: None,
+                surface: None,
+                stage_entry: None,
+            }],
+            ..Gathered::default()
+        };
+        let mut ws = workspace(0, "acme/one", &[]);
+        ws.weighing = weigh(
+            &gathered.inputs,
+            &WeighContext {
+                now,
+                build_backoff_engaged: false,
+                pool_exhausted_roles: BTreeSet::new(),
+                parked_roles: BTreeSet::new(),
+                host_id: "host-a".into(),
+                workspace_idx: 0,
+                cooldowns: gathered.cooldowns(&ledger, now),
+            },
+            &ItemWeights::default(),
+        );
+        let gates = ChampionGates::from_weighing(now, &gathered, &ws.weighing);
+        let reevals = HashMap::from([(0, gathered.reevals.clone())]);
+        let rows = super::super::state_rows::state_rows(&[ws], &reevals, &PoolKnobs::default());
+        let row = &rows[0];
+        assert_eq!(row.exclusion.as_deref(), Some("cooling_down"));
+        assert_eq!(
+            (row.gate_source.as_deref(), row.gate_arming_step.as_deref(), row.gate_until),
+            (Some(source), arming_step, Some(at(until)))
+        );
+        let end = at(until).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(
+            gates.messages[&60],
+            format!("champion_merge not drawn at head aaaaaaa: {named} holds until {end} (#16798)")
+        );
+    }
+}
+
+/// #17408: the captain's answer reaches the ledger through the tick's own
+/// spawn, and the hold and the step that armed it are still there after the
+/// daemon restarts.
+#[test]
+#[serial_test::serial]
+fn a_captains_refusal_leaves_its_hold_and_arming_step_for_the_next_draw() {
+    use super::super::outcome_ledger::CooldownCause;
+    use crate::fleet_dispatch::{test_server::TestServer, worker};
+    use crate::step_role::StepRole;
+
+    struct ResetWorker;
+    impl Drop for ResetWorker {
+        fn drop(&mut self) {
+            worker::reset_for_test();
+        }
+    }
+    worker::reset_for_test();
+    let _reset = ResetWorker;
+    let _overrides = crate::env_test_support::EnvGuard::clear(&["LOOM_REPO", "LOOM_GH_BIN"]);
+    for (kind, arming_step) in [
+        (Some("champion_hold_reevaluate"), Some(Step::ChampionHoldReevaluate)),
+        // An older captain, or a hold that recorded none.
+        (None, None),
+    ] {
+        let captain = TestServer::start(move |_, _| {
+            let mut answer = serde_json::json!({
+                "server_epoch": "fixture", "granted": false,
+                "reason": "cooldown", "retry_after_s": 3600,
+            });
+            if let Some(kind) = kind {
+                answer["hold_kind"] = kind.into();
+            }
+            (200, answer)
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        crate::sweep_registry::test_support::write_config(
+            &root,
+            &serde_json::json!({"fleetDispatch": {"enabled": true, "url": captain.url()}})
+                .to_string(),
+        );
+        let registry = Arc::new(Mutex::new(fixture_capacity_registry(&root, "acme/one")));
+        let spawns = SpawnContext {
+            registries: vec![Arc::clone(&registry)],
+            roots: vec![root.clone()],
+            budget: Arc::new(crate::host_budget::HostBudget::fallback()),
+            recheck: None,
+            writer_holds_before_draw: HashMap::new(),
+            retried_roles: HashMap::new(),
+        };
+        let request = StepSpawnRequest::new(60, StepRole::ChampionMerge);
+        let (SpawnResult::Refused(reason), _) = spawns.spawn_one(0, &request, false) else {
+            panic!("the captain refused the claim");
+        };
+        assert_eq!(reason, tick::REFUSAL_CAPTAIN_COOLDOWN);
+        let restarted = fixture_capacity_registry(&root, "acme/one");
+        let now = Utc::now();
+        let live = lock(&registry).step_cooldowns(now);
+        for windows in [live, restarted.step_cooldowns(now)] {
+            let gate = windows.gate(60, StepRole::ChampionMerge).unwrap();
+            assert_eq!((gate.source, gate.arming_step), (CooldownCause::CaptainHold, arming_step));
+        }
+    }
+}
+
 /// #13367: a direct-mode repo keeps its configured merge limit, whatever its
 /// eligible debt; only queue mode applies the demand rule.
 #[test]
 fn a_direct_mode_repo_keeps_the_configured_merge_limit() {
     for eligible in [0, 1, 11, 60] {
-        assert_eq!(effective_merge_limit(false, 1, eligible, 10), 1, "{eligible}");
-        assert_eq!(effective_merge_limit(false, 3, eligible, 10), 3, "{eligible}");
+        assert_eq!(effective_merge_limit(false, 1, eligible), 1, "{eligible}");
+        assert_eq!(effective_merge_limit(false, 3, eligible), 3, "{eligible}");
     }
-    assert_eq!(effective_merge_limit(true, 1, 60, 10), DEFAULT_QUEUE_BUILD_CAP);
+    assert_eq!(effective_merge_limit(true, 1, 60), DEFAULT_QUEUE_BUILD_CAP);
 }
 
-/// #13367: a queue-mode repo's merge limit scales with its eligible debt
-/// (`laneK` 10), is bounded by the queue's build cap, and never drops below
-/// the configured floor.
+/// #13367: a queue-mode repo's merge limit ramps with its eligible debt
+/// (`MERGE_LIMIT_K` 10), is bounded by the queue's build cap, and never
+/// drops below the configured floor.
 #[test]
 fn the_queue_merge_limit_follows_the_eligible_debt() {
-    assert_eq!(demand_merge_limit(1, 0, 10), 1);
-    assert_eq!(demand_merge_limit(1, 1, 10), 1);
-    assert_eq!(demand_merge_limit(1, 10, 10), 1);
-    assert_eq!(demand_merge_limit(1, 11, 10), 2);
-    assert_eq!(demand_merge_limit(1, 60, 10), DEFAULT_QUEUE_BUILD_CAP);
-    assert_eq!(demand_merge_limit(3, 1, 10), 3, "the configured floor holds");
-    assert_eq!(demand_merge_limit(8, 60, 10), 8, "an explicit value above the cap is kept");
-    assert_eq!(demand_merge_limit(0, 5, 0), DEFAULT_QUEUE_BUILD_CAP, "zeros fail safe");
+    assert_eq!(demand_merge_limit(1, 0), 1);
+    assert_eq!(demand_merge_limit(1, 1), 1);
+    assert_eq!(demand_merge_limit(1, 10), 1);
+    assert_eq!(demand_merge_limit(1, 11), 2);
+    assert_eq!(demand_merge_limit(1, 21), 3, "the ramp: one more per 10 eligible");
+    assert_eq!(demand_merge_limit(1, 41), 5, "the cap");
+    assert_eq!(demand_merge_limit(1, 60), DEFAULT_QUEUE_BUILD_CAP);
+    assert_eq!(demand_merge_limit(3, 1), 3, "the configured floor holds");
+    assert_eq!(demand_merge_limit(8, 60), 8, "an explicit value above the cap is kept");
+    assert_eq!(demand_merge_limit(0, 5), 1, "a zero floor is one");
 }
 
 #[derive(Default)]
 struct FleetCapacityCase {
     exhausted: [bool; 2],
     halted: [bool; 2],
+    /// Each held workspace's cause, parallel to `halted` (#17721).
+    causes: [Option<HaltCause>; 2],
     lanes: [RedMainLane; 2],
     truncate: bool,
     offer_exhausted: bool,
+    /// The captain offers repo 0's merge to a healthy workspace.
+    offered: bool,
 }
 
 fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistry {
@@ -292,13 +478,20 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
         "head": {"ref": "fixture", "sha": "fixture-head"},
         "user": {"login": "fixture"}
     }]);
+    // An old installation can still serve Champion even with Builder work queued.
+    let issues = serde_json::json!([row[0], {
+        "number": 8,
+        "state": "open",
+        "labels": [{"name": "loom:issue"}]
+    }]);
     std::fs::write(
         &gh,
         format!(
             r#"#!/bin/sh
 case "$*" in
   'repo view'*) printf '%s\n' '{repo}' ;;
-  *'/issues?state=open'*|*'/pulls?state=open'*)
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{issues}' ;;
+  *'/pulls?state=open'*)
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{row}' ;;
   *) exit 1 ;;
 esac
@@ -316,103 +509,190 @@ esac
 }
 
 fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest, [String; 2]) {
-    use crate::fleet_dispatch::{proto, test_server::TestServer, worker};
+    fleet_capacity_tick_observed(case, Duration::ZERO, None).0
+}
 
-    struct ResetWorker;
-    impl Drop for ResetWorker {
-        fn drop(&mut self) {
-            worker::reset_for_test();
-        }
+/// Two fixture repos behind a fake captain, and the driver that ticks them.
+struct CapacityFixture {
+    captain: crate::fleet_dispatch::test_server::TestServer,
+    roots: [PathBuf; 2],
+    repos: [String; 2],
+    pool: WorkspacePool,
+    driver: StepDriver,
+    /// The ceiling each tick publishes on the budget (`maxConcurrent`).
+    max_concurrent: usize,
+    _runtime: tokio::runtime::Runtime,
+    _temp: tempfile::TempDir,
+    _overrides: crate::env_test_support::EnvGuard,
+    _reset_worker: ResetWorker,
+}
+
+struct ResetWorker;
+impl Drop for ResetWorker {
+    fn drop(&mut self) {
+        crate::fleet_dispatch::worker::reset_for_test();
+    }
+}
+
+impl CapacityFixture {
+    /// The captain refuses every claim as `held`, once `on_claim` returns
+    /// for the claimed repo.
+    fn new(case: &FleetCapacityCase, on_claim: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self::with_budget(case, Arc::new(crate::host_budget::HostBudget::new(usize::MAX)), on_claim)
     }
 
-    worker::reset_for_test();
-    let _reset_worker = ResetWorker;
-    let _overrides = crate::env_test_support::EnvGuard::clear(&["LOOM_REPO", "LOOM_GH_BIN"]);
-    let temp = tempfile::tempdir().unwrap();
-    let roots = [temp.path().join("one"), temp.path().join("two")];
-    let suffix = temp.path().file_name().unwrap().to_string_lossy();
-    let repos = [
-        format!("acme/capacity-{suffix}-0"),
-        format!("acme/capacity-{suffix}-1"),
-    ];
-    let assignments = if case.offer_exhausted {
-        vec![serde_json::json!({
-            "assignment_id": "fixture-exhausted", "repo": repos[0], "item": 7,
-            "step": "champion_merge", "ttl_s": 1200
-        })]
-    } else {
-        Vec::new()
-    };
-    let captain = TestServer::start(move |path, _| match path {
-        proto::HEARTBEAT_PATH => {
-            (200, serde_json::json!({"server_epoch": "fixture", "grace": false}))
-        }
-        proto::NEXT_PATH => {
-            (200, serde_json::json!({"server_epoch": "fixture", "assignments": assignments}))
-        }
-        proto::REFUSE_PATH => (200, serde_json::json!({"server_epoch": "fixture", "known": true})),
-        // The worker only sends test traffic. Table decisions are checked on
-        // the captured heartbeat without admitting a real step spawn.
-        _ => (
-            200,
-            serde_json::json!({"server_epoch": "fixture", "granted": false, "reason": "held"}),
-        ),
-    });
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let pool =
-        WorkspacePool::new(Arc::new(crate::event_bus::EventBus::new()), runtime.handle().clone());
-    for (idx, root) in roots.iter().enumerate() {
-        crate::sweep_registry::test_support::write_config(
-            root,
-            &serde_json::json!({"fleetDispatch": {
-                "enabled": true, "url": captain.url(), "request": {"jitter": 0, "startupSecs": 0}
-            }})
-            .to_string(),
-        );
-        let repo = &repos[idx];
-        let git = |args: &[&str]| {
-            let out = crate::test_git_helpers::git_out(root, args);
-            assert!(out.status.success());
+    /// [`Self::new`] on `budget`, the driver's host budget (#17548).
+    fn with_budget(
+        case: &FleetCapacityCase,
+        budget: Arc<crate::host_budget::HostBudget>,
+        on_claim: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        use crate::fleet_dispatch::{proto, test_server::TestServer, worker};
+
+        worker::reset_for_test();
+        let reset_worker = ResetWorker;
+        let overrides = crate::env_test_support::EnvGuard::clear(&["LOOM_REPO", "LOOM_GH_BIN"]);
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("one"), temp.path().join("two")];
+        let suffix = temp.path().file_name().unwrap().to_string_lossy();
+        let repos = [
+            format!("acme/capacity-{suffix}-0"),
+            format!("acme/capacity-{suffix}-1"),
+        ];
+        let assignments = if case.offer_exhausted || case.offered {
+            vec![serde_json::json!({
+                "assignment_id": if case.offered { "fixture-offered" } else { "fixture-exhausted" },
+                "repo": repos[0], "item": 7, "step": "champion_merge", "ttl_s": 1200
+            })]
+        } else {
+            Vec::new()
         };
-        git(&["-c", "init.templateDir=", "init", "-q"]);
-        git(&[
-            "remote",
-            "add",
-            "origin",
-            &format!("https://github.com/{repo}.git"),
-        ]);
-        let mut registry = fixture_capacity_registry(root, repo);
-        if case.exhausted[idx] {
-            registry.record_role_tick_pool_exhausted("champion");
+        let captain = TestServer::start(move |path, body| match path {
+            proto::HEARTBEAT_PATH => {
+                (200, serde_json::json!({"server_epoch": "fixture", "grace": false}))
+            }
+            proto::NEXT_PATH => {
+                (200, serde_json::json!({"server_epoch": "fixture", "assignments": assignments}))
+            }
+            proto::REFUSE_PATH => {
+                (200, serde_json::json!({"server_epoch": "fixture", "known": true}))
+            }
+            // The worker only sends test traffic. Table decisions are checked
+            // on the captured heartbeat without admitting a real step spawn.
+            _ => {
+                on_claim(body["repo"].as_str().unwrap_or_default());
+                (
+                    200,
+                    serde_json::json!({"server_epoch": "fixture", "granted": false, "reason": "held"}),
+                )
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let pool = WorkspacePool::new(
+            Arc::new(crate::event_bus::EventBus::new()),
+            runtime.handle().clone(),
+        );
+        for (idx, root) in roots.iter().enumerate() {
+            crate::sweep_registry::test_support::write_config(
+                root,
+                &serde_json::json!({"fleetDispatch": {
+                    "enabled": true, "url": captain.url(), "request": {"jitter": 0, "startupSecs": 0}
+                }})
+                .to_string(),
+            );
+            let repo = &repos[idx];
+            let git = |args: &[&str]| {
+                let out = crate::test_git_helpers::git_out(root, args);
+                assert!(out.status.success());
+            };
+            git(&["-c", "init.templateDir=", "init", "-q"]);
+            git(&[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{repo}.git"),
+            ]);
+            let mut registry = fixture_capacity_registry(root, repo);
+            if case.exhausted[idx] {
+                registry.record_role_tick_pool_exhausted("champion");
+            }
+            pool.seed(root.clone(), Arc::new(Mutex::new(registry)));
         }
-        pool.seed(root.clone(), Arc::new(Mutex::new(registry)));
+        let driver = StepDriver::new(Arc::clone(&budget));
+        Self {
+            captain,
+            roots,
+            repos,
+            pool,
+            driver,
+            max_concurrent: 2,
+            _runtime: runtime,
+            _temp: temp,
+            _overrides: overrides,
+            _reset_worker: reset_worker,
+        }
     }
-    let mut driver = StepDriver {
-        discovery: crate::discovery::Discovery::default(),
-        provider: StageEntryProvider::load(None, 0),
-        next_start: 0,
-        starvation: Starvation::default(),
-        requests: None,
-        recheck: crate::discovery::recheck::Shared::default(),
-        champion_gates: HashMap::new(),
-    };
-    let report = driver.tick(&TickInputs {
-        pool: &pool,
-        roots: &roots,
-        weights: &[1, 1],
-        halted: &case.halted,
-        halt_causes: &[None, None],
-        lanes: &case.lanes,
-        build_backoff: &[false, false],
-        max_concurrent: 2,
-        deadline: case.truncate.then(Instant::now),
-        gather_concurrency: 1,
-        spawn_concurrency: 1,
-        discovery: crate::discovery::Chain::standalone(),
+
+    /// One tick with two slots.
+    fn tick(
+        &mut self,
+        case: &FleetCapacityCase,
+        spawn_concurrency: usize,
+        on_listed: Option<&(dyn Fn(&TickReport) + Sync)>,
+    ) -> TickReport {
+        self.driver.tick(&TickInputs {
+            pool: &self.pool,
+            roots: &self.roots,
+            weights: &[1, 1],
+            halted: &case.halted,
+            halt_causes: &case.causes,
+            lanes: &case.lanes,
+            build_backoff: &[false, false],
+            max_concurrent: self.max_concurrent,
+            deadline: case.truncate.then(Instant::now),
+            gather_concurrency: 1,
+            spawn_concurrency,
+            discovery: crate::discovery::Chain::standalone(),
+            on_listed,
+        })
+    }
+
+    /// The disposition and detail of each of `idx`'s queue rows.
+    fn rows(
+        report: &TickReport,
+        idx: usize,
+    ) -> Vec<(Option<crate::types::QueueDisposition>, Option<&str>)> {
+        report
+            .queue
+            .iter()
+            .filter(|row| row.key.workspace_idx == idx)
+            .map(|row| (row.disposition, row.detail.as_deref()))
+            .collect()
+    }
+}
+
+/// [`fleet_capacity_tick`] with the spawn phase observed (#14560): the
+/// captain delays every claim by `claim_delay` (a spawn's first slow step),
+/// `on_listed` is the tick's pre-draw publication hook, and the second
+/// return is when the captain first heard a claim.
+fn fleet_capacity_tick_observed(
+    case: FleetCapacityCase,
+    claim_delay: Duration,
+    on_listed: Option<&(dyn Fn(&TickReport) + Sync)>,
+) -> ((TickReport, HeartbeatRequest, [String; 2]), Option<Instant>) {
+    use crate::fleet_dispatch::{proto, worker};
+
+    let first_claim = Arc::new(Mutex::new(None));
+    let claim_heard = Arc::clone(&first_claim);
+    let mut fixture = CapacityFixture::new(&case, move |_| {
+        claim_heard.lock().unwrap().get_or_insert_with(Instant::now);
+        std::thread::sleep(claim_delay);
     });
-    worker::on_reaper_tick(&roots[0], &[]);
+    let report = fixture.tick(&case, 1, on_listed);
+    worker::on_reaper_tick(&fixture.roots[0], &[]);
+    let captain = &fixture.captain;
     let heartbeats = captain.wait_for(proto::HEARTBEAT_PATH, 1);
     let requests = captain.requests_to(proto::NEXT_PATH);
     assert_eq!(heartbeats.len(), 1, "one heartbeat");
@@ -428,7 +708,147 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         assert_eq!(refused[0]["assignment_id"], "fixture-exhausted");
         assert_eq!(refused[0]["reason"], "not_eligible");
     }
-    (report, heartbeat, repos)
+    let first_claim = *first_claim.lock().unwrap();
+    ((report, heartbeat, fixture.repos.clone()), first_claim)
+}
+
+/// #14560: one attempt that does not return held the whole tick (605 s on
+/// loom-crew-8, tick 47 of 2026-12-22), so nothing was listed or counted
+/// meanwhile. The tick now ends with its wait while the claim is still open,
+/// applies the other repo's answer, and reports the attempt as pending; the
+/// attempt itself runs on and settles.
+#[test]
+#[serial_test::serial]
+fn a_spawn_that_outlasts_the_wait_does_not_hold_the_tick() {
+    use crate::types::QueueDisposition as Qd;
+
+    let case = FleetCapacityCase::default();
+    // Holding the lock keeps the first repo's claims unanswered.
+    let gate = Arc::new(Mutex::new(()));
+    let claim_gate = Arc::clone(&gate);
+    let mut fixture = CapacityFixture::new(&case, move |repo| {
+        if repo.ends_with("-0") {
+            drop(claim_gate.lock());
+        }
+    });
+    // Under the captain client's own 2 s timeout, which would end the claim.
+    fixture.driver.spawn_wait = SpawnWait {
+        phase: Duration::from_secs(1),
+        round: Duration::ZERO,
+    };
+    let blocked = gate.lock().unwrap();
+    let report = fixture.tick(&case, 2, None);
+
+    let running = fixture.driver.spawns.running();
+    assert_eq!(running.len(), 1, "the tick returned with the attempt still running");
+    assert_eq!((&running[0].root, running[0].item), (&fixture.roots[0], 7));
+    assert_eq!(
+        CapacityFixture::rows(&report, 0),
+        [(Some(Qd::DeferredCapacity), Some("spawn_pending"))]
+    );
+    assert_eq!(
+        CapacityFixture::rows(&report, 1),
+        [(Some(Qd::LeaseHeld), Some("captain_held"))],
+        "the repo that answered is unaffected"
+    );
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.occupancy, Some(1), "the attempt keeps its slot");
+
+    drop(blocked);
+    let settled_by = Instant::now() + Duration::from_secs(10);
+    while !fixture.driver.spawns.running().is_empty() {
+        assert!(Instant::now() < settled_by, "the attempt settles on its own");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// #14560: an earlier tick's attempt still counts against the cap and holds
+/// its workspace, so a repo never has two spawns at once and the host never
+/// overfills; the rest of the fleet's work goes on. Settling releases both.
+#[test]
+#[serial_test::serial]
+fn an_attempt_in_flight_holds_its_slot_and_its_workspace_until_it_settles() {
+    use crate::fleet_dispatch::proto;
+    use crate::types::QueueDisposition as Qd;
+
+    let case = FleetCapacityCase::default();
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let claimed = |fixture: &CapacityFixture, idx: usize| {
+        fixture
+            .captain
+            .requests_to(proto::CLAIM_PATH)
+            .iter()
+            .filter(|claim| claim["repo"] == fixture.repos[idx].as_str())
+            .count()
+    };
+    let attempt = fixture
+        .driver
+        .spawns
+        .begin(&fixture.roots[0], &StepSpawnRequest::new(9, StepRole::Judge));
+
+    let report = fixture.tick(&case, 2, None);
+    assert_eq!(
+        CapacityFixture::rows(&report, 0),
+        [(Some(Qd::DeferredCapacity), Some("spawn_pending"))]
+    );
+    assert_eq!((claimed(&fixture, 0), claimed(&fixture, 1)), (0, 1));
+    assert_eq!(report.passes.as_ref().unwrap().budget, 1, "one of the two slots is taken");
+    assert_eq!(report.occupancy, Some(1));
+
+    attempt.settle(&SpawnResult::Spawned);
+    let report = fixture.tick(&case, 2, None);
+    assert_eq!(claimed(&fixture, 0), 1, "the workspace draws again");
+    assert_eq!(report.passes.as_ref().unwrap().budget, 2);
+}
+
+/// #17721: a workspace an exhausted account pool holds is never listed, so
+/// its candidates reach no `loom.dispatch.decisions` reason at all. The hold
+/// is the signal: `loom.dispatch.held{reason="token_pool"}` on every tick it
+/// stands, whether the other workspace dispatches beside it or is held too.
+#[test]
+#[serial_test::serial]
+fn a_pool_held_workspace_is_exported_as_a_hold_not_a_decision() {
+    use crate::observability::ops::dispatch::{held_points, tick_points, tick_result};
+    use crate::telemetry::ops::{MetricName, MetricValue};
+
+    let held = |report: &TickReport, reason: &str| {
+        tick_points(report, 2)
+            .into_iter()
+            .find(|p| p.name == MetricName::DispatchHeld && p.labels["reason"] == reason)
+            .map(|p| p.value)
+    };
+    let mut case = FleetCapacityCase {
+        halted: [true, false],
+        causes: [Some(HaltCause::TokenPool), None],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    let report = fixture.tick(&case, 1, None);
+
+    // Not listed: no row of its own reaches the tick, beside a listed sibling.
+    assert!(CapacityFixture::rows(&report, 0).is_empty());
+    assert!(report.queue.iter().all(|row| row.key.workspace_idx == 1));
+    assert!(report.depth[0].pool.is_empty(), "a held workspace has no pool");
+    assert!(CapacityFixture::rows(&report, 1)
+        .iter()
+        .any(|(d, _)| d.is_some()));
+    assert!((report.halted, report.halt_partial, report.held_roots) == (true, true, 1));
+    assert_eq!(report.halt_causes, [HaltCause::TokenPool]);
+    // A partial hold falls through to the sibling's per-candidate result.
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(held(&report, "main_red"), Some(MetricValue::Int(0)));
+    assert_eq!(held(&report, "rate_limited"), Some(MetricValue::Int(0)));
+    assert_ne!(tick_result(&report), "halted_token_pool");
+
+    // Every workspace held: the tick reads the pool's hold.
+    case.halted = [true, true];
+    case.causes = [Some(HaltCause::TokenPool), Some(HaltCause::TokenPool)];
+    let report = fixture.tick(&case, 1, None);
+    assert!(report.queue.is_empty());
+    assert_eq!((report.halt_partial, report.held_roots), (false, 2));
+    assert_eq!(held(&report, "token_pool"), Some(MetricValue::Int(1)));
+    assert_eq!(tick_result(&report), "halted_token_pool");
+    assert_eq!(held_points(false, &[]).len(), 1 + HaltCause::ALL.len());
 }
 
 fn capacity_claim(
@@ -501,19 +921,19 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
     worker::set_host_root(first.path());
 
     for (item, retry) in [(1, None), (2, Some(0))] {
-        let answer = worker::claim(first.path(), item, StepRole::ChampionMerge, None);
+        let answer = worker::claim(first.path(), item, StepRole::ChampionMerge, None, false);
         assert!(
             matches!(answer, Ask::Refused(RefusalReason::NotEligible, r) if r.retry_after_s == retry)
         );
         assert!(worker::local_role_holds(second.path(), Instant::now()).is_empty());
     }
     assert!(matches!(
-        worker::claim(first.path(), 4, StepRole::Judge, None),
+        worker::claim(first.path(), 4, StepRole::Judge, None, false),
         Ask::Refused(RefusalReason::Held, _)
     ));
     let arm_champion = || {
         assert!(matches!(
-            worker::claim(first.path(), 3, StepRole::ChampionMerge, None),
+            worker::claim(first.path(), 3, StepRole::ChampionMerge, None, false),
             Ask::Refused(RefusalReason::NotEligible, r) if r.retry_after_s == Some(60)
         ));
         worker::role_hold_deadline_for_test(StepRole::ChampionPromote).unwrap()
@@ -555,6 +975,7 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
             &mut spawner,
             offers,
             &roles,
+            &mut |_| {},
         );
         (result, spawner.0)
     };
@@ -590,7 +1011,7 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
 
     let expiry = arm_champion();
     for item in 100..100 + ENTER_AFTER_FAILURES {
-        assert_eq!(worker::claim(first.path(), item, StepRole::Judge, None), Ask::FailOpen);
+        assert_eq!(worker::claim(first.path(), item, StepRole::Judge, None, false), Ask::FailOpen);
     }
     assert_eq!(worker::mode(), Mode::Fallback);
     assert_eq!(
@@ -626,9 +1047,79 @@ fn fleet_role_capacity_advertises_champion_for_a_healthy_workspace() {
         .excluded
         .iter()
         .any(|item| item.repo == repos[0] && item.reason == "pool_exhausted"));
+    for repo in &repos {
+        assert!(draw.excluded.iter().any(|item| {
+            item.repo == *repo && item.reason == "install_incompatible" && item.count == 1
+        }));
+    }
     let decision = capacity_claim(&heartbeat, &repos[1]);
     eprintln!("mixed pools: {:?}; {drawn:?}; {decision:?}", heartbeat.roles_ok);
     assert!(matches!(decision, ClaimDecision::Granted { .. }), "{decision:?}");
+}
+
+/// #14560: the fleet's same-process count gaps (313–393 s on 2026-11-26)
+/// were the spawn phase inside the tick's span (127–271 s), with the listing
+/// whole and the count known before a single spawn. The pre-draw report
+/// reaches `on_listed` before the first spawn, carrying every pooled row
+/// unresolved and the listing notes, so the loop can publish the count
+/// while the spawns run; the completion report still carries the draws.
+#[test]
+#[serial_test::serial]
+fn the_queue_snapshot_is_captured_before_the_first_spawn() {
+    let listed = std::sync::Mutex::new(None);
+    let claim_delay = Duration::from_millis(300);
+    let started = Instant::now();
+    let ((report, _, _), first_claim) = fleet_capacity_tick_observed(
+        FleetCapacityCase::default(),
+        claim_delay,
+        Some(&|pre_draw: &TickReport| {
+            let at = Instant::now();
+            *listed.lock().unwrap() = Some((pre_draw.clone(), at));
+        }),
+    );
+    let returned = Instant::now();
+    let (pre_draw, listed_at) = listed
+        .into_inner()
+        .unwrap()
+        .expect("the tick published its listings");
+    let first_claim = first_claim.expect("the draws asked the captain");
+
+    // The measured behaviour: the spawn phase is the tick's slow part.
+    assert!(
+        returned >= first_claim + 2 * claim_delay,
+        "two serial claims of {claim_delay:?} each ran inside the tick"
+    );
+    // The captured source time precedes the first claim.
+    assert!(
+        listed_at < first_claim,
+        "listed at +{:?}, first spawn at +{:?}",
+        listed_at - started,
+        first_claim - started
+    );
+    // What the pre-draw report says: the pool as listed, nothing drawn yet,
+    // with the listing quality and the holds the completion report repeats.
+    assert_eq!(pre_draw.dispatched, 0);
+    assert_eq!(pre_draw.queue.len(), report.queue.len(), "every pooled row is there");
+    assert!(pre_draw.queue.iter().all(|row| row.disposition.is_none()));
+    assert_eq!(pre_draw.listing_failed, report.listing_failed);
+    assert_eq!(pre_draw.listing_incomplete, report.listing_incomplete);
+    assert_eq!((pre_draw.halted, pre_draw.seen), (report.halted, report.seen));
+    assert_eq!(pre_draw.queue.len(), 2, "one merge per fixture repo");
+    let listed_points = crate::observability::ops::queue::listed_points(&pre_draw);
+    for (reason, count) in [("undrawn", 2), ("deferred_capacity", 0)] {
+        assert!(
+            listed_points.iter().any(|point| {
+                point.name == MetricName::QueueIssues
+                    && point.labels["reason"] == reason
+                    && point.value == crate::telemetry::ops::MetricValue::Int(count)
+            }),
+            "free slots at listing: {reason}={count}"
+        );
+    }
+    assert!(
+        report.queue.iter().all(|row| row.disposition.is_some()),
+        "the completion report carries the draws' answers"
+    );
 }
 
 #[test]
@@ -762,4 +1253,424 @@ fn a_deadline_skipped_repo_reports_an_incomplete_listing() {
 
     let (whole, _, _) = fleet_capacity_tick(FleetCapacityCase::default());
     assert!(whole.listing_not_whole().is_empty(), "a whole tick holds every backlog");
+}
+
+/// #17750: the step tick runs the Curator intake reconcile (#10041) once per
+/// root, before it gathers, where the retired `loom:issue` tick ran it; a
+/// held root is no exception, since the pass labels issues whatever holds
+/// the root's dispatch.
+#[test]
+#[serial_test::serial]
+fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
+    use crate::work_finder::affected_files::Surfaces;
+
+    static SEEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let seen = &SEEN;
+    seen.lock().unwrap().clear();
+    let mut case = FleetCapacityCase {
+        halted: [true, false],
+        causes: [Some(HaltCause::MaintainOnly), None],
+        ..FleetCapacityCase::default()
+    };
+    let mut fixture = CapacityFixture::new(&case, |_| {});
+    fixture.driver.intake = |_, root| {
+        SEEN.lock().unwrap().push(root.to_path_buf());
+        0
+    };
+    let report = fixture.tick(&case, 1, None);
+    // The held workspace carries its cause, and lists no rows of its own.
+    assert!(CapacityFixture::rows(&report, 0).is_empty());
+    assert_eq!(report.halt_causes, [HaltCause::MaintainOnly]);
+    case.halted = [false, false];
+    case.causes = [None, None];
+    let _ = fixture.tick(&case, 1, None);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            fixture.roots[0].clone(),
+            fixture.roots[1].clone(),
+            fixture.roots[0].clone(),
+            fixture.roots[1].clone()
+        ]
+    );
+
+    // The overlap gate's view of a workspace (#9781): each item's surface, and
+    // the surface the in-flight and `loom:building` items occupy.
+    let surface = |paths: &[&str]| {
+        Some(
+            paths
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<BTreeSet<String>>(),
+        )
+    };
+    let input = |issue: u32, label: &str, surface| DrawInput {
+        item: crate::work_finder::step_item::Item {
+            issue: Some(issue),
+            pr: None,
+            state: crate::work_finder::step_item::ItemState::Ready,
+            verdict: crate::work_finder::step_item::Verdict::Step(Step::Builder),
+            lane: Lane::Normal,
+            send_back: false,
+            story_points: None,
+            hold_auth: None,
+            hold_observation: None,
+            pr_review: false,
+            operator_hold_issue: None,
+            inputs: None,
+            second_review: None,
+            host_checkout: false,
+            cycle_grant: None,
+        },
+        labels: vec![label.to_string()],
+        host_constraint: Default::default(),
+        created_at: None,
+        recheck_until: None,
+        surface,
+        stage_entry: None,
+    };
+    let mut claims = DrawClaims::default();
+    claims.items.insert(3);
+    let surfaces = surfaces_of(
+        &[
+            input(1, "loom:issue", None),
+            input(2, "loom:building", surface(&["b.rs", "shared.rs"])),
+            input(3, "loom:issue", surface(&["c.rs"])),
+        ],
+        &claims,
+    );
+    assert_eq!(
+        surfaces.surfaces.keys().copied().collect::<Vec<_>>(),
+        [2, 3],
+        "an unknown surface is absent"
+    );
+    assert_eq!(
+        surfaces.occupied,
+        ["b.rs", "c.rs", "shared.rs"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>(),
+        "a `loom:building` item and a live claim occupy"
+    );
+    assert_eq!(surfaces_of(&[], &claims), Surfaces::default());
+}
+
+// -- One host budget (#17548): the step tick shares its slots with the role
+//    runner ------------------------------------------------------------------
+
+/// The tick's advertised fleet capacity and its draw both deduct a role run:
+/// with a ceiling of 2 and one role in flight, one slot is free, and the
+/// tick's occupancy counts the role beside its own steps.
+#[test]
+#[serial_test::serial]
+fn a_role_run_leaves_one_fewer_slot_for_the_tick() {
+    use crate::fleet_dispatch::{proto, worker};
+    use crate::role_runner::RoleRunGuard;
+    use crate::types::QueueDisposition as Qd;
+
+    let case = FleetCapacityCase::default();
+    let budget = Arc::new(crate::host_budget::HostBudget::new(2));
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), |_| {});
+    let role = RoleRunGuard::try_acquire(
+        Arc::clone(&budget),
+        PathBuf::from("/elsewhere/a-role-root"),
+        "guide",
+    )
+    .unwrap();
+
+    let report = fixture.tick(&case, 1, None);
+    worker::on_reaper_tick(&fixture.roots[0], &[]);
+    let heartbeats = fixture.captain.wait_for(proto::HEARTBEAT_PATH, 1);
+    let heartbeat: HeartbeatRequest = serde_json::from_value(heartbeats[0].clone()).unwrap();
+    assert_eq!(heartbeat.free_slots, 1, "the fleet is offered the one free slot");
+    assert_eq!(report.passes.as_ref().unwrap().budget, 1, "the draw got one slot");
+    assert_eq!(
+        CapacityFixture::rows(&report, 0),
+        [(Some(Qd::LeaseHeld), Some("captain_held"))],
+        "the free slot was drawn for"
+    );
+    assert_eq!(report.occupancy, Some(1), "the role run is a slot in use");
+    assert_eq!(report.step_occupancy, Some(0), "no step runs: the sweep pool is empty");
+    drop(role);
+    assert_eq!(budget.role_count(), 0, "the finished run freed its slot");
+}
+
+/// The tick's count is a snapshot: a role run admitted after it, before the
+/// first spawn, fills a ceiling of 1. No spawn claims; the tick stops on the
+/// budget hold, its rows wait, and nothing is an error.
+#[test]
+#[serial_test::serial]
+fn a_role_admitted_after_the_tick_counted_holds_every_spawn() {
+    use crate::role_runner::RoleRunGuard;
+    use crate::step_dispatch::tick::{TickStop, HOLD_HOST_BUDGET};
+    use crate::types::QueueDisposition as Qd;
+
+    let case = FleetCapacityCase::default();
+    let budget = Arc::new(crate::host_budget::HostBudget::new(1));
+    let late = Arc::clone(&budget);
+    // The run's guard, held for the rest of the tick: a dropped guard frees
+    // the slot at once.
+    let run = Arc::new(std::sync::Mutex::new(None::<RoleRunGuard>));
+    let kept = Arc::clone(&run);
+    // Between the count (one slot free) and the first spawn: a role takes it.
+    let on_listed = move |report: &TickReport| {
+        assert!(report.queue.iter().all(|row| row.disposition.is_none()));
+        *kept.lock().unwrap() = RoleRunGuard::admit(
+            Arc::clone(&late),
+            PathBuf::from("/elsewhere/a-late-role-root"),
+            "guide",
+        )
+        .into_guard();
+    };
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), |_| {});
+    fixture.max_concurrent = 1;
+    let report = fixture.tick(&case, 1, Some(&on_listed));
+    assert!(run.lock().unwrap().is_some(), "the role had the slot to take and holds it");
+    let claims = fixture
+        .captain
+        .requests_to(crate::fleet_dispatch::proto::CLAIM_PATH)
+        .len();
+    let passes = report.passes.as_ref().unwrap();
+    assert_eq!(claims, 0, "the full budget refused the spawn before any claim");
+    assert_eq!(passes.budget, 1, "the tick had counted one free slot");
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.spawn_hold.as_deref(), Some(HOLD_HOST_BUDGET));
+    assert_eq!(passes.stop, Some(TickStop::SpawnHold.as_str()));
+    let rows = &report.queue;
+    assert!(
+        rows.iter()
+            .all(|row| row.disposition == Some(Qd::DeferredCapacity)),
+        "every candidate waits for a later tick: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.detail.as_deref() == Some(HOLD_HOST_BUDGET)),
+        "the drawn candidate names the hold: {rows:?}"
+    );
+    assert_eq!(report.occupancy, Some(1), "the role holds the slot");
+}
+
+/// The captain's offer holds a slot like a draw (#12817) and meets the same
+/// budget: with the role taking the slot after the tick's count, the offer is
+/// not claimed, its row waits with the draw's, and it is given back.
+///
+/// The offered item is proved to be in the gated pool (`on_listed`), so the
+/// tick takes it for its offered spawn; that a taken offer spawns first into
+/// a free slot is `tick`'s own (#12817). This fixture's captain refuses every
+/// claim, and an offer needs none (its grant stands in), so a free slot here
+/// would launch the step for real: the full budget is the case it can show.
+#[test]
+#[serial_test::serial]
+fn an_offered_step_waits_for_the_same_budget() {
+    use crate::fleet_dispatch::proto;
+    use crate::role_runner::RoleRunGuard;
+    use crate::step_dispatch::tick::HOLD_HOST_BUDGET;
+    use crate::types::QueueDisposition as Qd;
+
+    let case = FleetCapacityCase {
+        offered: true,
+        ..FleetCapacityCase::default()
+    };
+    let budget = Arc::new(crate::host_budget::HostBudget::new(1));
+    let late = Arc::clone(&budget);
+    let run = Arc::new(std::sync::Mutex::new(None::<RoleRunGuard>));
+    let kept = Arc::clone(&run);
+    let on_listed = move |report: &TickReport| {
+        assert!(
+            report.queue.iter().any(|row| {
+                row.key.workspace_idx == 0
+                    && row.key.number == 7
+                    && row.step.map(StepRole::from) == Some(StepRole::ChampionMerge)
+                    && row.disposition.is_none()
+            }),
+            "the offered merge is in the gated pool, unresolved: {:?}",
+            report.queue
+        );
+        *kept.lock().unwrap() = RoleRunGuard::admit(
+            Arc::clone(&late),
+            PathBuf::from("/elsewhere/a-late-role-root"),
+            "guide",
+        )
+        .into_guard();
+    };
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), |_| {});
+    fixture.max_concurrent = 1;
+
+    let report = fixture.tick(&case, 1, Some(&on_listed));
+    assert!(run.lock().unwrap().is_some(), "the role had the slot to take and holds it");
+    assert_eq!(
+        fixture.captain.requests_to(proto::CLAIM_PATH).len(),
+        0,
+        "the offered step is refused before its claim, like a drawn one"
+    );
+    let given_back = fixture.captain.wait_for(proto::REFUSE_PATH, 1);
+    assert_eq!(given_back.len(), 1, "an unclaimed offer goes back: {given_back:?}");
+    assert_eq!(given_back[0]["assignment_id"], "fixture-offered");
+    assert_eq!(given_back[0]["reason"], "not_eligible");
+    let rows = &report.queue;
+    assert!(
+        rows.iter()
+            .all(|row| row.disposition == Some(Qd::DeferredCapacity)),
+        "the offer and the draws wait for a later tick: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.detail.as_deref() == Some(HOLD_HOST_BUDGET)),
+        "the rows name the hold: {rows:?}"
+    );
+    let offered = report
+        .queue
+        .iter()
+        .find(|row| row.key.workspace_idx == 0 && row.key.number == 7)
+        .expect("the offered merge has its row");
+    assert_eq!(
+        (offered.disposition, offered.detail.as_deref()),
+        (Some(Qd::DeferredCapacity), Some(HOLD_HOST_BUDGET)),
+        "the offered merge's own spawn was the one the budget held"
+    );
+    assert_eq!(report.spawn_hold.as_deref(), Some(HOLD_HOST_BUDGET));
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.occupancy, Some(1), "the role holds the slot");
+}
+
+/// No slot is held back for roles: at a ceiling of one with no role in
+/// flight, the step tick has the whole budget, and a role is admitted again
+/// once the refused claim has left it free.
+#[test]
+#[serial_test::serial]
+fn steps_may_fill_every_slot_at_a_ceiling_of_one() {
+    use crate::fleet_dispatch::{proto, worker};
+    use crate::role_runner::RoleRunGuard;
+
+    let case = FleetCapacityCase::default();
+    let budget = Arc::new(crate::host_budget::HostBudget::new(1));
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), |_| {});
+    fixture.max_concurrent = 1;
+
+    let report = fixture.tick(&case, 1, None);
+    worker::on_reaper_tick(&fixture.roots[0], &[]);
+    let heartbeats = fixture.captain.wait_for(proto::HEARTBEAT_PATH, 1);
+    let heartbeat: HeartbeatRequest = serde_json::from_value(heartbeats[0].clone()).unwrap();
+    assert_eq!(heartbeat.free_slots, 1, "the fleet is offered the only slot");
+    assert_eq!(report.passes.as_ref().unwrap().budget, 1, "the draw got the only slot");
+    assert!(
+        !fixture.captain.requests_to(proto::CLAIM_PATH).is_empty(),
+        "a step asked for the slot; the fixture's captain holds every claim"
+    );
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+    assert_eq!(report.occupancy, Some(0), "the held claims run nothing");
+    let role =
+        RoleRunGuard::admit(Arc::clone(&budget), PathBuf::from("/elsewhere/a-role-root"), "guide");
+    assert!(role.into_guard().is_some(), "a free slot admits a role");
+}
+
+/// An admitted spawn holds its slot while its claim is pending: a role
+/// racing it is refused with the reservation counted, and the slot frees
+/// when the claim fails.
+#[test]
+#[serial_test::serial]
+fn a_pending_spawn_keeps_its_slot_against_a_role() {
+    use crate::role_runner::RoleRunGuard;
+
+    let case = FleetCapacityCase::default();
+    let budget = Arc::new(crate::host_budget::HostBudget::new(1));
+    let claim_budget = Arc::clone(&budget);
+    let raced = Arc::new(std::sync::Mutex::new(None));
+    let in_claim = Arc::clone(&raced);
+    let mut fixture = CapacityFixture::with_budget(&case, Arc::clone(&budget), move |_| {
+        // The captain's thread, while the spawn waits on its claim: the
+        // spawn has reserved its slot.
+        let admitted = RoleRunGuard::admit(
+            Arc::clone(&claim_budget),
+            PathBuf::from("/elsewhere/a-racing-role-root"),
+            "guide",
+        )
+        .into_guard()
+        .is_some();
+        *in_claim.lock().unwrap() = Some((admitted, claim_budget.occupancy()));
+    });
+    fixture.max_concurrent = 1;
+
+    let report = fixture.tick(&case, 1, None);
+    let raced = raced.lock().unwrap().take();
+    assert_eq!(
+        raced,
+        Some((false, 1)),
+        "the role was refused: the pending spawn's reservation is a slot in use"
+    );
+    // The captain held the claim: the attempt ended and released its slot.
+    assert_eq!(budget.occupancy(), 0);
+    assert!(
+        RoleRunGuard::admit(
+            Arc::clone(&budget),
+            PathBuf::from("/elsewhere/a-free-role-root"),
+            "guide"
+        )
+        .into_guard()
+        .is_some(),
+        "a failed claim releases its reservation"
+    );
+    assert_eq!((report.dispatched, report.errors), (0, 0));
+}
+
+/// The daemon's step reading is live (#17548): a run a registry adopted from
+/// the journal at startup is a slot before any step tick has read it, whichever
+/// provisioned registry runs it, and its end frees the slot.
+#[test]
+fn an_adopted_run_counts_through_the_daemons_step_sampler() {
+    use crate::host_budget::HostBudget;
+    use crate::role_runner::{RoleAdmission, RoleRunGuard};
+    use crate::sweep_registry::test_support::{insert_running_at, insert_terminal_issue};
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let pool = Arc::new(WorkspacePool::new(
+        Arc::new(crate::event_bus::EventBus::new()),
+        runtime.handle().clone(),
+    ));
+    let mut second = None;
+    for name in ["one", "two"] {
+        let root = temp.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = Arc::new(Mutex::new(fixture_capacity_registry(&root, "acme/adopted")));
+        if name == "two" {
+            second = Some(Arc::clone(&registry));
+        }
+        pool.seed(root, registry);
+    }
+    let second = second.unwrap();
+    let adopted = insert_running_at(&mut second.lock().unwrap(), 8, 1, chrono::Utc::now());
+
+    let budget = Arc::new(HostBudget::new(1));
+    assert!(
+        budget.register_steps(crate::step_dispatch::driver::step_sampler(Arc::clone(&pool))),
+        "the daemon registers its reading once"
+    );
+    assert_eq!(budget.step_occupancy(), 1, "the adopted run holds the only slot");
+    assert!(
+        !budget.register_steps(Arc::new(|| 0)),
+        "a second reading never replaces the first"
+    );
+    let role = PathBuf::from("/elsewhere/a-role-root");
+    assert!(
+        matches!(
+            RoleRunGuard::admit(Arc::clone(&budget), role.clone(), "guide"),
+            RoleAdmission::CeilingReached {
+                active: 1,
+                ceiling: 1
+            }
+        ),
+        "no step tick has run, and the role still sees the run"
+    );
+
+    // The reaper marks the run ended: the next reading is empty and a role
+    // takes the slot.
+    insert_terminal_issue(&mut second.lock().unwrap(), &adopted, 8, None);
+    assert_eq!(budget.step_occupancy(), 0, "a finished run frees its slot");
+    assert!(RoleRunGuard::admit(Arc::clone(&budget), role, "guide")
+        .into_guard()
+        .is_some());
 }

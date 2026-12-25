@@ -144,13 +144,12 @@ fn a_verdict_write_journals_one_applied_entry_with_the_head() {
 /// journaled run.
 #[test]
 fn a_hand_back_journals_one_applied_entry_with_the_confirmed_head() {
-    let ((), entries) = with_journal(|| record_handback(31, "abc1234"));
+    let ((), entries) =
+        with_journal(|| record_handback(31, HANDBACK_SUCCEEDED_ACTION, Some("abc1234")));
     assert!(matches!(
         entries.as_slice(),
         [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: Some(sha), .. }]
-            if action == HANDED_BACK_ACTION
-                && by == DOCTOR_HANDBACK_BY
-                && action == "handed_back"
+            if action == "handback_succeeded"
                 && by == "doctor-handback"
                 && sha == "abc1234"
     ));
@@ -158,6 +157,31 @@ fn a_hand_back_journals_one_applied_entry_with_the_confirmed_head() {
     assert_eq!(parse(&line), entries);
     set_test_journal(None);
     if std::env::var_os(PICK_JOURNAL_ENV).is_none() {
-        record_handback(31, "abc1234");
+        record_handback(31, HANDBACK_SUCCEEDED_ACTION, Some("abc1234"));
     }
+}
+
+/// #17555: the journal can carry the head independently of the outcome.
+#[test]
+fn a_same_sha_hand_back_names_no_head_and_a_failed_one_names_its_own_action() {
+    let ((), entries) = with_journal(|| record_handback(31, HANDBACK_SUCCEEDED_ACTION, None));
+    assert!(matches!(
+        entries.as_slice(),
+        [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: None, .. }]
+            if action == "handback_succeeded" && by == "doctor-handback"
+    ));
+    assert!(!serde_json::to_string(&entries[0])
+        .unwrap()
+        .contains("head_sha"));
+    let ((), entries) =
+        with_journal(|| record_handback(31, HANDBACK_FAILED_ACTION, Some("abc1234")));
+    assert!(matches!(
+        entries.as_slice(),
+        [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: Some(sha), .. }]
+            if action == "handback_failed"
+                && by == "doctor-handback"
+                && sha == "abc1234"
+    ));
+    let line = serde_json::to_string(&entries[0]).unwrap();
+    assert_eq!(parse(&line), entries);
 }

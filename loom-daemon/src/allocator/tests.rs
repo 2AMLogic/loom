@@ -1,10 +1,28 @@
 use std::time::Duration;
 
-use crate::allocator::procfs::{self, heap_breakdown, parse_start_time_ticks, Mapping};
+use crate::allocator::procfs::{
+    self, heap_breakdown, parse_boot_time_epoch_secs, parse_start_time_ticks, start_time_wallclock,
+    Mapping,
+};
 use crate::allocator::{monitor_interval, JemallocStats, Snapshot, DEFAULT_MONITOR_INTERVAL};
 
 fn mib(n: u64) -> u64 {
     n * 1024 * 1024
+}
+
+#[test]
+fn boot_time_and_start_ticks_resolve_to_a_wall_clock_instant() {
+    let stat = "cpu  1 2 3 4 5 6 7 8 9 10 11\nbtime 1700000000\nprocesses 42\n";
+    assert_eq!(parse_boot_time_epoch_secs(stat), Some(1_700_000_000));
+    assert_eq!(parse_boot_time_epoch_secs("cpu  1 2 3 4\n"), None);
+
+    // 15,000 ticks at the Linux `CLK_TCK` of 100 is 150 s after boot.
+    let started = start_time_wallclock(1_700_000_000, 15_000).expect("wall-clock start");
+    assert_eq!(started.to_rfc3339(), "2023-11-14T22:15:50+00:00");
+    assert_eq!(
+        start_time_wallclock(1_700_000_000, 0).map(|t| t.timestamp()),
+        Some(1_700_000_000)
+    );
 }
 
 fn mapping(start: u64, len: u64, perms: &str, path: &str, rss_kb: u64) -> Mapping {
@@ -86,6 +104,13 @@ fn snapshot_log_line_renders_jemalloc_counters_and_na_fallbacks() {
             vm_hwm_kb: Some(963_820),
             threads: Some(48),
         }),
+        glibc_heaps: Some(procfs::HeapBreakdown {
+            heap_regions: 127,
+            full_regions: 0,
+            committed_kb: 206_476,
+            rss_kb: 196_996,
+            ..procfs::HeapBreakdown::default()
+        }),
         jemalloc: Some(JemallocStats {
             epoch: 7,
             allocated_bytes: 52_428_800,
@@ -99,21 +124,26 @@ fn snapshot_log_line_renders_jemalloc_counters_and_na_fallbacks() {
     assert_eq!(
         snap.log_line("periodic"),
         "allocator: site=periodic pid=4242 rss_kb=716056 pss_kb=701200 anon_kb=669224 \
-         vmhwm_kb=963820 threads=48 jemalloc_epoch=7 allocated_bytes=52428800 \
-         active_bytes=67108864 resident_bytes=83886080 retained_bytes=134217728 \
-         metadata_bytes=6291456 mapped_bytes=100663296"
+         vmhwm_kb=963820 threads=48 heap_regions=127 heap_rss_kb=196996 \
+         glibc_arena_max=NA glibc_trim_threshold_bytes=NA glibc_mmap_threshold_bytes=NA \
+         jemalloc_epoch=7 allocated_bytes=52428800 active_bytes=67108864 \
+         resident_bytes=83886080 retained_bytes=134217728 metadata_bytes=6291456 \
+         mapped_bytes=100663296"
     );
 
     let empty = Snapshot {
         pid: 99,
         memory: None,
+        glibc_heaps: None,
         jemalloc: None,
     };
     assert_eq!(
         empty.log_line("startup"),
         "allocator: site=startup pid=99 rss_kb=NA pss_kb=NA anon_kb=NA vmhwm_kb=NA \
-         threads=NA jemalloc_epoch=NA allocated_bytes=NA active_bytes=NA \
-         resident_bytes=NA retained_bytes=NA metadata_bytes=NA mapped_bytes=NA"
+         threads=NA heap_regions=NA heap_rss_kb=NA glibc_arena_max=NA \
+         glibc_trim_threshold_bytes=NA glibc_mmap_threshold_bytes=NA jemalloc_epoch=NA \
+         allocated_bytes=NA active_bytes=NA resident_bytes=NA retained_bytes=NA \
+         metadata_bytes=NA mapped_bytes=NA"
     );
 }
 

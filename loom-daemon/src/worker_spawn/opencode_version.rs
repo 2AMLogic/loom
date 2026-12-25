@@ -7,12 +7,14 @@
 use super::{LaunchError, LaunchStage};
 use crate::proc_exec::{Completion, ExecError};
 use std::{
-    fmt,
+    fmt, io,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
+/// Most bytes retained per stream from the version probe.
+const PROBE_OUTPUT_CAP: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPPORTED: &str = "supported OpenCode versions: 1.x (guarded and unguarded launches, \
      verified on 1.18.31) and 2.x (unguarded launches only, argv built for 2.0.10)";
@@ -66,14 +68,54 @@ pub struct Probed {
 }
 
 /// Probe `bin --version`, then admit the launch for the reported major.
-pub fn detect(bin: &Path, guarded: bool) -> Result<Probed, LaunchError> {
-    let mut probe = Command::new(bin);
-    probe.arg("--version").stdin(Stdio::null());
-    let probe = crate::proc_exec::run_bounded(probe, PROBE_TIMEOUT);
+pub(crate) fn detect(
+    bin: &Path,
+    guarded: bool,
+    scope: &super::agent_scope::Scope,
+) -> Result<Probed, LaunchError> {
+    let probe = probe_version(bin, scope);
     let version =
         completed_stdout(&probe).and_then(|stdout| plain_version(&stdout).map(str::to_owned));
     let major = admit(probe, guarded)?;
     Ok(Probed { major, version })
+}
+
+fn probe_version(bin: &Path, scope: &super::agent_scope::Scope) -> Result<Completion, ExecError> {
+    let run = |mut cmd: Command| {
+        cmd.stdin(Stdio::null());
+        crate::proc_exec::run_bounded_capped(cmd, PROBE_TIMEOUT, PROBE_OUTPUT_CAP)
+    };
+    let Some(mut runner) = scope.probe_runner() else {
+        let mut cmd = Command::new(bin);
+        cmd.arg("--version");
+        return run(cmd);
+    };
+    runner
+        .arg(std::env::current_exe().map_err(ExecError::Spawn)?)
+        .args(["worker", "opencode-version", "--"])
+        .arg(bin);
+    let result = run(runner)?;
+    if let Completion::Exited(output) = &result {
+        // The scoped helper maps EVERY unsuccessful child exit to 1.
+        // Only an actual spawn failure can produce either reserved code.
+        match output.status.code() {
+            Some(127) => return Err(ExecError::Spawn(io::ErrorKind::NotFound.into())),
+            Some(126) => return Err(ExecError::Spawn(io::Error::other("scoped exec failed"))),
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+/// Called inside the scope. The dispatcher bounds the entire process group
+/// and drains both inherited streams. Distinguish OS spawn errors here,
+/// while they are still observable separately from the CLI's exit status.
+pub(super) fn scoped_version_status(bin: &Path) -> i32 {
+    match Command::new(bin).arg("--version").spawn() {
+        Ok(mut child) => i32::from(!child.wait().is_ok_and(|s| s.success())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 127,
+        Err(_) => 126,
+    }
 }
 
 /// The stdout of a probe that exited `0`, or `None` for any other outcome.
@@ -283,6 +325,8 @@ mod tests {
             exited(0, "garbage\n"),
             exited(0, ""),
             exited(1, "1.18.31\n"),
+            exited(126, ""),
+            exited(127, ""),
             Ok(Completion::TimedOut {
                 stdout: Vec::new(),
                 stderr: Vec::new(),

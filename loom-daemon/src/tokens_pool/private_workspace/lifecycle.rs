@@ -2,10 +2,11 @@ use super::super::account_registry::AccountDescriptor;
 use super::super::session_hold::{self, OperatorHeld};
 use super::super::session_lifecycle::{
     container_name, image_reference, is_release_image, mark_session_managed, release_session_image,
-    DAEMON_RELEASE_TAG,
+    same_image, DAEMON_RELEASE_TAG,
 };
 use super::*;
 use crate::git_utils::checkout_facts::{stamp, FileStamp};
+use crate::observability::ops::session_image_roll::{RollNotes, RollReason};
 use crate::session_reconcile::skew::{refuse_downgrade, DaemonVersion};
 use anyhow::anyhow;
 
@@ -651,6 +652,7 @@ fn start_batch(
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         added.push(primary.clone());
         for (i, url, base) in &valid[1..] {
@@ -728,11 +730,23 @@ fn start_batch(
     } else if state.is_none() {
         let configured = super::super::session_image::read_session_image_config(workspace)?;
         let configured_image = configured.image.clone();
+        let inherited_pin = configured_image.is_some();
         if start_image.is_none() {
             start_image.clone_from(&configured_image);
         }
         config.session_image = if start_image == configured_image {
             configured_image
+        } else {
+            None
+        };
+        // How the image was chosen is recorded with it (#17632): an explicit
+        // `--image` is the operator's own choice, even when it equalled the
+        // pin, and is never replaced; the configured pin, inherited without
+        // one, is followed as it changes.
+        config.image_choice = if image.is_some() {
+            Some(ImageChoice::Explicit)
+        } else if inherited_pin {
+            Some(ImageChoice::Pin)
         } else {
             None
         };
@@ -883,7 +897,7 @@ fn start_batch(
             counts.deduplicated
         );
     }
-    snapshot(config, dir)
+    snapshot(config, dir, workspace)
 }
 
 /// The forge configuration directory a NEW private workspace records and
@@ -1041,7 +1055,7 @@ pub fn recover(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(&config, &held, None)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1111,7 +1125,7 @@ pub fn recover(
     let id = state["Id"].as_str().context("container id unavailable")?;
     docker::setup(&config)?;
     docker::control(&config, id)?;
-    snapshot(config, &dir)
+    snapshot(config, &dir, workspace)
 }
 
 /// The image a roll needed could not be obtained: neither on hand nor
@@ -1135,6 +1149,25 @@ impl std::fmt::Display for ImageUnavailable {
 
 impl std::error::Error for ImageUnavailable {}
 
+/// The configured pin a seat that follows it was to be moved onto is on hand
+/// but refused: its sealed control bundle does not match this daemon (#17632).
+/// The seat was not touched. Typed so the reconcile pass counts the image
+/// pair as attempted: the refusal stands until the pin changes.
+#[derive(Debug)]
+pub struct TargetRefused(pub String);
+
+impl std::fmt::Display for TargetRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the configured session image {} was refused before the seat was touched",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TargetRefused {}
+
 /// What an unattended image roll of a private session did (#14112).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rolled {
@@ -1151,24 +1184,42 @@ pub enum Rolled {
     Unchanged,
 }
 
+/// The configured `accounts.session.image`, when one is configured and the
+/// block can be read. An unreadable block reads as unset: it changes nothing.
+pub(super) fn configured_pin(workspace: &Path) -> Option<String> {
+    super::super::session_image::read_session_image_config(workspace)
+        .ok()?
+        .image
+}
+
+/// Whether the seat registered for `profile` follows the configured pin
+/// (#17632); `false` without a readable registration.
+pub(crate) fn follows_pin(profile: &Path) -> bool {
+    registrations(profile).is_some_and(|config| config.follows_pin())
+}
+
 /// A recorded override takes precedence (#14451). Otherwise a seat in either
 /// stock repository expects `release`, even if started with an explicit tag
 /// or digest. A seat in another repository expects its running image. With
-/// neither a recorded override nor a container the expected image is unknown.
+/// neither a recorded override nor a container the expected image is unknown
+/// (`tokens_pool::session_image::expected_image`). A seat that follows the
+/// configured pin expects it, whatever it runs (#17632).
 pub(super) fn expected_image(
     config: &Config,
+    workspace: &Path,
     running: Option<&str>,
     release: &str,
 ) -> Option<String> {
-    if let Some(recorded) = config.session_image.as_deref() {
-        return Some(recorded.to_owned());
+    if config.follows_pin() {
+        if let Some(pin) = configured_pin(workspace) {
+            return Some(pin);
+        }
     }
-    let running = running?;
-    Some(if is_release_image(running) {
-        release.to_owned()
-    } else {
-        running.to_owned()
-    })
+    crate::tokens_pool::session_image::expected_image(
+        config.session_image.as_deref(),
+        running,
+        release,
+    )
 }
 
 /// [`AccountBusy`] for a seat a job or an unleased worker is using: its image
@@ -1194,16 +1245,33 @@ const ROLL_CHANGED: &str =
 /// A seat on a recorded override (issue #14019) or an image outside the stock
 /// repositories is [`Rolled::Kept`].
 ///
+/// **A seat that follows the configured pin** (`accounts.session.image`,
+/// #17632) is the one exception: it is recreated from the configured pin in
+/// place of its recorded one — the previous digest of the same repository, a
+/// stock image — and its record then names the pin. The target must be the
+/// configured pin itself; a pin that cannot be read changes nothing.
+///
 /// # Checks before stopping the container
 ///
 /// Obtain the image, check the recorded mounts and recheck idle/hold before
 /// changing the seat. Keep the original container stopped until its replacement
 /// passes verification. A failed replacement restores the original under the lease.
+/// A following seat's pin is also probed for the sealed control bundle this
+/// daemon enforces before the stop ([`TargetRefused`]).
+///
+/// # Records
+///
+/// Every outcome is one `loom.codex_session.image_rolls` record (#17720):
+/// `rolled`, `deferred` (busy, changed, or the image is not obtainable),
+/// `failed` (the replacement, its rollback, or an error before the seat was
+/// touched) or `kept` (an override or an explicit image, a newer release),
+/// with the image versions and what the seat kept. An operator hold records
+/// nothing: it is not a roll outcome.
 ///
 /// # Errors
 /// The seat is busy ([`AccountBusy`]) or held ([`OperatorHeld`]), `image`
-/// could not be obtained ([`ImageUnavailable`]), the seat fails validation, or
-/// a Docker call fails.
+/// could not be obtained ([`ImageUnavailable`]) or was refused
+/// ([`TargetRefused`]), the seat fails validation, or a Docker call fails.
 pub fn roll(
     workspace: &Path,
     name: &str,
@@ -1211,22 +1279,81 @@ pub fn roll(
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Rolled> {
     let (config, dir) = resolve(workspace, name)?;
+    let mut notes = RollNotes::new(&config.account, &config.container, image);
+    // Only a seat that follows the configured pin has its recorded image
+    // replaced (#17632), and only by that pin.
+    let onto_pin = config.follows_pin() && configured_pin(workspace).as_deref() == Some(image);
     // An override seat is never rolled (issue #14019): its derived image
     // carries the daemon it was built on, so recreating from it reproduces
-    // the same skew, and the stock image is not a replacement for it. The fix
-    // is a rebuild FROM the new base, a new digest pin, then stop and start.
-    if config.session_image.is_some() {
+    // the same skew, and the stock image is not a replacement for it.
+    if config.session_image.is_some() && !onto_pin {
+        let advice = match config.image_choice {
+            Some(ImageChoice::Explicit) => {
+                "started with --image; never replaced while a pin is configured (stop and start \
+                 the seat without --image to change its image)"
+            }
+            _ => {
+                "no record of how its image was chosen; `accounts session follow-pin` marks it \
+                  to follow accounts.session.image, or stop and start the seat"
+            }
+        };
         log::warn!(
             "private session {}: runs the configured override image {}; a daemon roll does not \
-                         move an override seat (rebuild it FROM the base session image of this \
-                         release, update the digest pin, then stop and start the seat)",
+             move it ({advice})",
             config.account,
             config.session_image.as_deref().unwrap_or_default()
         );
+        // Read-only, for the record alone: what the seat runs and keeps.
+        if let Some(state) = docker::inspect(&config.container).ok().flatten() {
+            notes.on(
+                state["Config"]["Image"].as_str().unwrap_or_default(),
+                docker::kept_checks(Some(&config), Some(&state)).with_credential(&config.profile),
+            );
+        }
+        notes.kept(RollReason::OverrideImage);
         return Ok(Rolled::Kept);
     }
-    let lease = lease::Lease::acquire(&dir)?;
-    if load(&dir)? != config {
+    let lease = match lease::Lease::acquire(&dir) {
+        Ok(lease) => lease,
+        Err(error) => {
+            if error.downcast_ref::<AccountBusy>().is_some() {
+                notes.deferred(RollReason::Busy);
+            }
+            return Err(error);
+        }
+    };
+    let result =
+        roll_under_lease(&config, &dir, workspace, image, onto_pin, &lease, check_hold, &mut notes);
+    let held = result
+        .as_ref()
+        .is_err_and(|error| error.is::<OperatorHeld>());
+    let recorded = notes.recorded()
+        || result.as_ref().is_err_and(|error| {
+            error.is::<image_roll::RollAttempted>() || error.is::<image_roll::Recorded>()
+        });
+    if result.is_err() && !recorded && !held {
+        notes.failed(RollReason::PreflightFailed);
+    }
+    result
+}
+
+/// [`roll`] from the lease on: the seat is looked at, and changed only once
+/// every check has passed. Each decision records its own outcome through
+/// `notes`; an error that recorded nothing is [`roll`]'s to record. `onto_pin`
+/// says the roll moves a seat that follows the pin onto it (#17632).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn roll_under_lease(
+    config: &Config,
+    dir: &Path,
+    workspace: &Path,
+    image: &str,
+    onto_pin: bool,
+    lease: &lease::Lease,
+    check_hold: &dyn Fn() -> Result<()>,
+    notes: &mut RollNotes,
+) -> Result<Rolled> {
+    if load(dir)? != *config {
+        notes.deferred(RollReason::Changed);
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     let held = || -> Result<()> {
@@ -1235,7 +1362,7 @@ pub fn roll(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(config, &held, Some(image))?;
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1243,33 +1370,49 @@ pub fn roll(
         return Ok(Rolled::Unchanged);
     };
     let running = state["Config"]["Image"].as_str().unwrap_or_default();
-    if !is_release_image(running) {
-        log::warn!(
-            "private session {}: runs {}, an image named explicitly rather than the stock \
-                         session image; the daemon never substitutes one for it (stop and start \
-                         the seat with the image you want)",
-            config.account,
-            running
-        );
-        return Ok(Rolled::Kept);
+    notes.on(
+        running,
+        docker::kept_checks(Some(config), Some(&state)).with_credential(&config.profile),
+    );
+    if onto_pin {
+        // A seat that follows the pin is expected on it whatever it runs —
+        // the previous digest of the same repository, which a comparison
+        // without the digest cannot tell apart.
+        if same_image(running, image) {
+            return Ok(Rolled::Unchanged);
+        }
+    } else {
+        if !is_release_image(running) {
+            log::warn!(
+                "private session {}: runs {}, an image named explicitly rather than the stock \
+                 session image; the daemon never substitutes one for it (stop and start \
+                 the seat with the image you want)",
+                config.account,
+                running
+            );
+            notes.kept(RollReason::ExplicitImage);
+            return Ok(Rolled::Kept);
+        }
+        let running_ref = image_reference(running);
+        if running_ref == image {
+            return Ok(Rolled::Unchanged);
+        }
+        // The reconciler's earlier snapshot may describe a different container.
+        if DaemonVersion::from_image(running_ref)
+            .is_some_and(|version| refuse_downgrade(image, &[&version]).is_err())
+        {
+            notes.kept(RollReason::NewerRelease);
+            return Ok(Rolled::Kept);
+        }
     }
-    let running_ref = image_reference(running);
-    if running_ref == image {
-        return Ok(Rolled::Unchanged);
-    }
-    // The reconciler's earlier snapshot may describe a different container.
-    if DaemonVersion::from_image(running_ref)
-        .is_some_and(|version| refuse_downgrade(image, &[&version]).is_err())
-    {
-        return Ok(Rolled::Kept);
-    }
-    docker::validate(&config, &state)?;
+    docker::validate(config, &state)?;
     // A released flock can leave a live worker named in job.json. Defer before
     // stale-lease recovery so its record survives and the next pass retries.
     if !docker::idle(Some(&state), &config.container)? {
+        notes.deferred(RollReason::Busy);
         return Err(lease::AccountBusy(ROLL_BUSY).into());
     }
-    lease.recover(&config, Some(&state))?;
+    lease.recover(config, Some(&state))?;
     held()?;
     match docker::ensure_image(image) {
         Ok(()) => {}
@@ -1280,12 +1423,22 @@ pub fn roll(
         {
             return Err(error);
         }
-        Err(error) => return Err(error.context(ImageUnavailable(image.to_owned()))),
+        Err(error) => {
+            notes.deferred(RollReason::ImageUnavailable);
+            return Err(error.context(ImageUnavailable(image.to_owned())));
+        }
     }
-    check_extra_mounts(workspace, &config)?;
+    if onto_pin {
+        // The pin is a derived image: its sealed control bundle is proven
+        // against this daemon before the seat is touched (#17632), exactly
+        // as at a create. A refusal leaves the seat running and is not
+        // retried for the same pair.
+        docker::verify_image(image).context(TargetRefused(image.to_owned()))?;
+    }
+    check_extra_mounts(workspace, config)?;
     // The recreation must carry exactly the mirror binds the seat has
     // (#14680): a clone that borrows through one dangles without it.
-    mirror::ensure_bound(workspace, &config)?;
+    mirror::ensure_bound(workspace, config)?;
     // Looked at once more under the lease, right before stopping the container:
     // the same container, still running, still provably idle.
     let now = docker::inspect(&config.container)?
@@ -1294,22 +1447,29 @@ pub fn roll(
         || now["Id"] != state["Id"]
         || !docker::idle(Some(&now), &config.container)?
     {
+        notes.deferred(RollReason::Changed);
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
     let mut target_config = config.clone();
     target_config.gh_gateway = resolve_gh_gateway(workspace);
-    image_roll::replace(&config, &target_config, &now, image)?;
-    if target_config != config {
+    if onto_pin {
+        // From here the seat runs the pin: a later recovery recreates it
+        // from the same image.
+        target_config.session_image = Some(image.to_owned());
+    }
+    let checks = image_roll::replace(config, &target_config, &now, image)?;
+    if target_config != *config {
         save(&dir.join("workspace.json"), &target_config)?;
     }
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
-                 and profile",
+         and profile",
         config.account,
         running,
         image
     );
+    notes.rolled(RollReason::ImageRoll, checks);
     Ok(Rolled::Recreated)
 }
 
@@ -1634,6 +1794,98 @@ fn registered_urls(config: &Config) -> String {
         .join(", ")
 }
 
+/// Mark every private seat on this host as following the configured
+/// `accounts.session.image` (#17632), reporting what happened to each.
+///
+/// A seat whose record predates its image provenance cannot say whether its
+/// image was inherited from the pin or chosen with `--image`, so it is never
+/// moved onto the pin until someone says it follows it: here, for every seat
+/// at once. Each record is rewritten under its exclusive account lease, so a
+/// job, a start or a roll holding the seat is never raced and neither write
+/// is lost; a busy seat is reported and left for a later run (safe to
+/// repeat). A seat recorded as started with `--image` is never converted, and
+/// one that already follows the pin is left alone. No container is stopped or
+/// started: the reconcile pass moves a marked seat onto the pin once idle.
+///
+/// Every seat counts, whether or not a registered workspace lists its account:
+/// the seats are the `.private-sessions` directories of the Codex profile root
+/// that hold a `workspace.json`. Sorted by account.
+///
+/// # Errors
+/// The Codex profile root is disabled or cannot be listed.
+pub fn follow_all() -> Result<Vec<SeatFollow>> {
+    let root = crate::tokens_pool::paths::codex_profile_root().context(
+        "the Codex profile root is disabled (LOOM_CODEX_PROFILE_ROOT); no private seat can be found",
+    )?;
+    let sessions = root.join(".private-sessions");
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(
+                anyhow::Error::from(error).context(format!("cannot list {}", sessions.display()))
+            );
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        // A seat's state is a real directory beside its profile, never a link.
+        if !entry.file_type()?.is_dir() || !entry.path().join("workspace.json").is_file() {
+            continue;
+        }
+        let mut seat = SeatFollow {
+            account: entry.file_name().to_string_lossy().into_owned(),
+            outcome: FollowOutcome::Unreadable,
+            error: None,
+        };
+        let result = follow_seat(&entry.path(), &mut seat.account);
+        match result {
+            Ok(outcome) => seat.outcome = outcome,
+            Err(error) if error.downcast_ref::<AccountBusy>().is_some() => {
+                seat.outcome = FollowOutcome::Busy;
+            }
+            Err(error) => seat.error = Some(format!("{error:#}")),
+        }
+        out.push(seat);
+    }
+    out.sort_by(|a, b| a.account.cmp(&b.account));
+    Ok(out)
+}
+
+/// [`follow_all`] for one seat's state directory: read, mark and write under
+/// the account lease, or say why not.
+fn follow_seat(dir: &Path, account: &mut String) -> Result<FollowOutcome> {
+    let mut located = |config: &Config| -> Result<()> {
+        account.clone_from(&config.account);
+        anyhow::ensure!(
+            state_dir(&config.profile)? == dir.canonicalize()?,
+            "the record belongs to the profile {}, not this directory",
+            config.profile.display()
+        );
+        Ok(())
+    };
+    located(&load(dir)?)?;
+    // Everything else that rewrites a seat's record holds this lease for its
+    // whole read-modify-write, so the mark and that change cannot lose each other.
+    let _lease = lease::Lease::acquire(dir)?;
+    let mut config = load(dir)?;
+    located(&config)?;
+    match config.image_choice {
+        Some(ImageChoice::Explicit) => Ok(FollowOutcome::Explicit),
+        Some(ImageChoice::Pin) => Ok(FollowOutcome::AlreadyFollowed),
+        None => {
+            config.image_choice = Some(ImageChoice::Pin);
+            save(&dir.join("workspace.json"), &config)?;
+            log::info!(
+                "private session {account}: marked as following accounts.session.image; the \
+                 reconcile pass moves it onto the configured pin once it is idle"
+            );
+            Ok(FollowOutcome::Marked)
+        }
+    }
+}
+
 /// The `running` status field from a `docker inspect` object. Docker sets
 /// `State.Running=true` while a crash-looping seat backs off under
 /// `--restart unless-stopped`, so the shared `container_running` rule
@@ -1642,7 +1894,7 @@ pub(super) fn reports_running(state: Option<&serde_json::Value>) -> bool {
     state.is_some_and(super::super::session_state::container_running)
 }
 
-fn snapshot(config: Config, dir: &Path) -> Result<Status> {
+fn snapshot(config: Config, dir: &Path, workspace: &Path) -> Result<Status> {
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
@@ -1656,7 +1908,8 @@ fn snapshot(config: Config, dir: &Path) -> Result<Status> {
             .as_ref()
             .and_then(|s| s["Id"].as_str().map(str::to_owned)),
         image: running.map(str::to_owned),
-        expected_image: expected_image(&config, running, &release),
+        expected_image: expected_image(&config, workspace, running, &release),
+        follows_pin: config.follows_pin(),
         extra_mounts: config.extra_mounts.clone(),
         running: reports_running(state.as_ref()),
         held: session_hold::held_across(std::slice::from_ref(&config.profile)),
@@ -1668,7 +1921,7 @@ fn snapshot(config: Config, dir: &Path) -> Result<Status> {
 
 pub fn status(workspace: &Path, name: &str) -> Result<Status> {
     let (config, dir) = resolve(workspace, name)?;
-    snapshot(config, &dir)
+    snapshot(config, &dir, workspace)
 }
 
 pub fn stop(workspace: &Path, name: &str, force: bool) -> Result<Status> {
@@ -1701,7 +1954,7 @@ pub fn stop(workspace: &Path, name: &str, force: bool) -> Result<Status> {
     }
     // Deliberately retain the volume, account profile and clone identity.
     lease.finish()?;
-    snapshot(config, &dir)
+    snapshot(config, &dir, workspace)
 }
 
 /// CLI-process entry point: session-exec installs cancellation handlers.
@@ -1716,6 +1969,9 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         // Before the lease and any clone: an excluded forge never reaches git.
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
+    // #17486: resolved before the lease, so the job's window is never spent
+    // on a configuration lookup.
+    let maintenance = super::seat_reclaim::Maintenance::resolve(workspace);
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
@@ -1724,6 +1980,17 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
         bail!("private session is not running and idle; refuse job admission");
     }
+    // One bounded maintenance turn before the job begins (#17486): the seat
+    // is leased and idle, so nothing in flight is preempted.
+    let state = super::seat_reclaim::admission_turn(
+        workspace,
+        &maintenance,
+        &config,
+        &dir,
+        &state,
+        &std::cell::Cell::new(None),
+    )?
+    .unwrap_or(state);
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1767,6 +2034,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         env,
         child_env: auth.child_env(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: args.command,
     })?;
     let after =
@@ -1794,12 +2062,35 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
 /// step scratch, clean, published, merged-past-grace worktrees, the working
 /// tree of an idle additional clone and, past a second idle window (#16145),
 /// such a clone whole, its record with it.
-pub fn seat_reclaim(
+/// The walk over every seat with explicit verb windows and no maintenance
+/// record in play — the pass exactly as it ran before #17486. The
+/// configuration-resolved form the daemon drives is [`seat_reclaim_paced`].
+/// Test seam: production always resolves its windows and record.
+#[cfg(test)]
+pub(super) fn seat_reclaim_walk(
     workspace: &Path,
-    max_age_secs: i64,
-    clone_max_age_secs: i64,
-    clone_remove_after_secs: i64,
-    grace_secs: i64,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
+) -> Vec<super::seat_reclaim::SeatWalkResult> {
+    seat_reclaim_seats(workspace, windows, pacing)
+}
+
+/// [`seat_reclaim`] as the production walk drives it (#17486): the verb's
+/// windows and the seat's maintenance record in play. A seat whose last turn
+/// — a job admission's or an earlier walk's — is within the minimum interval
+/// is skipped [`SeatSkip::Recent`] rather than swept a second time, and a
+/// seat the walk sweeps is recorded, so the next admission waits too.
+pub fn seat_reclaim_paced(
+    workspace: &Path,
+    maintenance: &super::seat_reclaim::Maintenance,
+) -> Vec<super::seat_reclaim::SeatWalkResult> {
+    seat_reclaim_seats(workspace, &maintenance.windows, Some(maintenance))
+}
+
+fn seat_reclaim_seats(
+    workspace: &Path,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
 ) -> Vec<super::seat_reclaim::SeatWalkResult> {
     use super::super::account_registry::{account_inventory, AccountProvider};
 
@@ -1824,15 +2115,7 @@ pub fn seat_reclaim(
         // it is known for a seat that ran as well as for one the verb
         // refused, and `None` for an attempt that returned before that.
         let mut image = None;
-        let result = seat_reclaim_one(
-            workspace,
-            &config,
-            max_age_secs,
-            clone_max_age_secs,
-            clone_remove_after_secs,
-            grace_secs,
-            &mut image,
-        );
+        let result = seat_reclaim_one(workspace, &config, windows, pacing, &mut image);
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
@@ -1846,44 +2129,58 @@ pub fn seat_reclaim(
 /// One seat's pass; every early return is a typed skip, never an error worth
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
-/// have reached and could not, and the walk reports it at `warn` (#15968).
+/// have reached and could not, and the walk reports it at `warn` (#15968)
+/// with the failing step's token on its span (#17485).
 /// `image` receives the session image reference the container runs, set as
 /// soon as the container is inspected (#17217), so a skip before that point
 /// leaves it `None`.
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
-    max_age_secs: i64,
-    clone_max_age_secs: i64,
-    clone_remove_after_secs: i64,
-    grace_secs: i64,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
     image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
-    use super::seat_reclaim::SeatSkip;
-    let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    use super::seat_reclaim::{SeatFailure, SeatSkip};
+    let dir = state_dir(&config.profile)
+        .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
             SeatSkip::Busy
         } else {
-            SeatSkip::Other(error.to_string())
+            SeatSkip::failed(SeatFailure::Lease, error.to_string())
         }
     })?;
     let state = docker::inspect(&config.container)
-        .map_err(|e| SeatSkip::Other(e.to_string()))?
+        .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
-    docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    docker::validate(config, &state)
+        .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))
-        .map_err(|e| SeatSkip::Other(e.to_string()))?;
+        .map_err(|e| SeatSkip::failed(SeatFailure::Lease, e.to_string()))?;
     if state["State"]["Running"] != true
         || !docker::idle(Some(&state), &config.container)
-            .map_err(|e| SeatSkip::Other(e.to_string()))?
+            .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?
     {
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
-        return Err(SeatSkip::Other("container id unavailable".into()));
+        return Err(SeatSkip::failed(SeatFailure::ContainerIdentity, "container id unavailable"));
+    }
+    // The seat's maintenance record (#17486) is in play once a job admission
+    // has left one or this workspace turns maintenance on; with neither the
+    // walk is exactly what it was. A seat turned recently — by an admission
+    // or an earlier walk — waits for its interval instead of being swept
+    // twice in a row.
+    let recorded = dir.join(super::seat_reclaim::MAINTENANCE_RECORD).exists();
+    if let Some(maintenance) = pacing {
+        if (recorded || maintenance.window.is_some())
+            && !super::seat_reclaim::turn_due(&dir, chrono::Utc::now(), maintenance.min_interval)
+        {
+            return Err(SeatSkip::Recent);
+        }
     }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
@@ -1891,15 +2188,19 @@ fn seat_reclaim_one(
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
-    super::seat_reclaim::endpoint_skip(
+    let outcome = super::seat_reclaim::endpoint_skip(
         docker::seat_reclaim(
             config,
-            max_age_secs,
-            clone_max_age_secs,
-            clone_remove_after_secs,
-            grace_secs,
+            windows.max_age_secs,
+            windows.clone_max_age_secs,
+            windows.clone_remove_after_secs,
+            windows.grace_secs,
             &auth,
         ),
         state["Config"]["Image"].as_str(),
-    )
+    );
+    if outcome.is_ok() && pacing.is_some_and(|m| recorded || m.window.is_some()) {
+        let _ = super::seat_reclaim::record_turn(&dir, chrono::Utc::now());
+    }
+    outcome
 }

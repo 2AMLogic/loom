@@ -38,6 +38,8 @@
 //! 3. A repo reached through a symlink: the shell refuses a live worktree.
 //! 4. An unregistered `issue-4` beside a registered `issue-44`: the shell
 //!    accepts it, and writes a sentinel into it.
+//! 5. A commit that tracks `.repo/` (#17675, found after the port): the shell
+//!    leaves the directory out of the cone; the port includes it.
 
 #[allow(dead_code)]
 mod common;
@@ -266,7 +268,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// `<root>/repo` with files in and out of every cone the corpus uses, and
 /// `<root>/repo/.loom/worktrees/issue-7` in the scenario's starting state.
+/// No `.repo/`: that is divergence 5's, and its absence here is what keeps
+/// the corpus agreeing with the retired four-path set.
 fn materialize(root: &Path, start: Start) -> (PathBuf, PathBuf) {
+    materialize_with(root, start, &[])
+}
+
+/// [`materialize`] with each path in `more` committed as a file too.
+fn materialize_with(root: &Path, start: Start, more: &[&str]) -> (PathBuf, PathBuf) {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).expect("mkdir");
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -279,7 +288,10 @@ fn materialize(root: &Path, start: Start) -> (PathBuf, PathBuf) {
         ".claude/c.md",
         "vendor/v.txt",
         "my dir/m.txt",
-    ] {
+    ]
+    .into_iter()
+    .chain(more.iter().copied())
+    {
         let file = repo.join(path);
         fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
         fs::write(&file, path).expect("write");
@@ -669,6 +681,127 @@ fn an_unregistered_dir_beside_a_registered_superstring_was_accepted_and_no_longe
         .expect("git");
     assert!(!main_cfg.status.success(), "the main workspace was never touched");
     assert!(pt_repo.join("vendor/v.txt").exists());
+}
+
+/// Divergence 5 (#17675): a commit that tracks `.repo/`. The retired set knew
+/// four paths, so the Repo Skills `SessionStart` hooks — in the always
+/// included `.claude/` — had no `.repo/install-metadata.json` to read
+/// `min_version` from, and ran the handoff with no version check. The port
+/// adds the one directory, after the four and before the extras, and changes
+/// nothing else: exit code, messages, sentinel, config and the cone minus
+/// that entry are the shell's, on both arms.
+#[test]
+fn a_tracked_repo_dir_was_left_out_of_the_cone_and_no_longer_is() {
+    const METADATA: &str = ".repo/install-metadata.json";
+    struct Case {
+        name: &'static str,
+        arm: &'static str,
+        start: Start,
+        json: bool,
+        extra: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "create",
+            arm: "create",
+            start: Start::NoCheckout,
+            json: false,
+            extra: None,
+        },
+        Case {
+            name: "create-json-extra",
+            arm: "create",
+            start: Start::NoCheckout,
+            json: true,
+            extra: Some("vendor"),
+        },
+        Case {
+            name: "reconf-full",
+            arm: "reconfigure",
+            start: Start::Full,
+            json: false,
+            extra: None,
+        },
+        Case {
+            name: "reconf-json",
+            arm: "reconfigure",
+            start: Start::Full,
+            json: true,
+            extra: None,
+        },
+        Case {
+            name: "reconf-sparse-extra",
+            arm: "reconfigure",
+            start: Start::Sparse(&["src/lib"]),
+            json: false,
+            extra: Some("vendor"),
+        },
+    ];
+    let cone: Option<&[&str]> = Some(&["src/lib"]);
+
+    for case in cases {
+        let tree = TempTree::new(&format!("repo-{}", case.name));
+        let (sh_repo, sh_wt) = materialize_with(&tree.0.join("shell"), case.start, &[METADATA]);
+        let (pt_repo, pt_wt) = materialize_with(&tree.0.join("port"), case.start, &[METADATA]);
+        assert_eq!(
+            files_under(&sh_wt),
+            files_under(&pt_wt),
+            "{}: the two materialisations differ BEFORE either side ran",
+            case.name
+        );
+
+        let shell_out = run_shell(&sh_repo, &sh_wt, case.arm, cone, case.json, case.extra);
+        let port_out = run_port(&pt_repo, &pt_wt, case.arm, cone, case.json, case.extra);
+        let shell = observe(&tree.0.join("shell"), &sh_wt, &shell_out);
+        let port = observe(&tree.0.join("port"), &pt_wt, &port_out);
+        let name = case.name;
+
+        assert_eq!(shell.code, Some(0), "{name}: {}", shell.stderr);
+        assert_eq!(port.code, shell.code, "{name}");
+        assert!(!sh_wt.join(METADATA).exists(), "{name}: the retired defect, as reproduced");
+        assert!(pt_wt.join(METADATA).exists(), "{name}: the port materializes it");
+
+        // The one entry is the whole difference in the worktree's state.
+        let mut files = shell.files.clone();
+        files.push(METADATA.to_string());
+        files.sort();
+        assert_eq!(port.files, files, "{name}: files");
+        let mut listed = shell
+            .sparse_list
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        listed.push(".repo".into());
+        listed.sort();
+        assert_eq!(
+            port.sparse_list
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            listed,
+            "{name}: sparse-checkout list"
+        );
+        assert_eq!(port.sparse_cfg, shell.sparse_cfg, "{name}");
+        assert_eq!(port.sentinel, shell.sentinel, "{name}");
+        assert_eq!(port.stderr, shell.stderr, "{name}");
+
+        // And in the output: under --json it is `,".repo"` right after the
+        // four defaults; without --json the cone is not printed at all.
+        if case.json {
+            assert!(
+                port.stdout.contains("\"scripts\",\".repo\""),
+                "{name}: the entry follows the defaults: {}",
+                port.stdout
+            );
+            assert_eq!(
+                port.stdout.replace(",\".repo\"", ""),
+                shell.stdout,
+                "{name}: the document differs by that entry alone"
+            );
+        } else {
+            assert_eq!(port.stdout, shell.stdout, "{name}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

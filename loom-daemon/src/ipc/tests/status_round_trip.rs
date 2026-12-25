@@ -141,6 +141,11 @@ fn test_daemon_status_request_response_round_trip() {
             room: Some("fleet".to_string()),
             reason: None,
         }),
+        burst: Some(crate::types::BurstView {
+            active: true,
+            interval: Some("20261221T090000Z-1".to_string()),
+            until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        }),
         work_finder_enabled: Some(true),
         last_work_finder_tick: Some(crate::types::WorkFinderTickSummary {
             at: chrono::Utc::now(),
@@ -309,6 +314,11 @@ fn test_daemon_status_request_response_round_trip() {
                 Some("test-fixture")
             );
             assert_eq!(r.work_finder_enabled, Some(true));
+            // #17560: the crew's burst view survives the wire, deadline and all.
+            let burst = r.burst.as_ref().expect("burst view round-trips");
+            assert!(burst.active);
+            assert_eq!(burst.interval.as_deref(), Some("20261221T090000Z-1"));
+            assert!(burst.until.is_some_and(|until| until > chrono::Utc::now()));
         }
         other => panic!("Expected DaemonStatus, got: {other:?}"),
     }

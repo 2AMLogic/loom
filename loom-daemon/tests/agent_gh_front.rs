@@ -126,6 +126,8 @@ impl Sandbox {
             "GH_CACHE_DISABLE",
             "LOOM_ETAG_LIST_DISABLE",
             "LOOM_GH_FRONT_ACTIVE",
+            "LOOM_GH_GATEWAY_DIR",
+            "LOOM_GH_READER_ROOT",
             "LOOM_REPO",
             "GH_REPO",
             "GIT_DIR",

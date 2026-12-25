@@ -746,10 +746,29 @@ busy fraction means "I/O in flight most of the time", not "saturated": read it
 alongside `loom.host.disk_read_bytes_per_sec`, the device's own latency and
 the host's I/O pressure-stall `full` line. At the default cadence the EWMA
 rises during a cold walk and decays within roughly two minutes of its end,
-about every 15 minutes, so the daily **median** on an otherwise idle host is
-expected to stay below 0.10 — the #17497 acceptance target, to be confirmed by
-a day of samples on a deployed host. A daily median near 0.8 means something
-else is reading, or the walks are running far more often than configured.
+about every 15 minutes.
+
+**The other routine walk: seat reclaim.** The sampler is not the host's only
+periodic walk of the seat volumes. The private-workspace seat-reclaim walk
+(`private-workspace seat-reclaim`, see
+[`private-session-dispatch.md`](private-session-dispatch.md)) runs Git's
+status over every linked checkout of every clone in every seat volume, seat
+after seat, and reads the same metadata the sampler does. On a 14-seat crew
+host a walk took 351–1,178 s and held the device at about 0.9 busy with
+8–12 MB/s of reads; at its former 30-minute cooldown that was 38% of the
+day, and once the sampler had slowed it alone held the daily median on
+crew-1 to crew-4 at 0.48–0.58. Since #17497 the scheduled reaper's routine
+tick waits for `scratchReclaim.seatWalkIntervalSecs` (6 h by default), which
+makes the walk 3–5% of the day on that host, while the eager pass below the
+free-space floor still starts one per 30 minutes. The sampler's bound and the
+walk's measured share are what the #17497 target rests on: the daily
+**median** on an otherwise idle host is expected to stay below 0.10, to be
+confirmed by a day of samples on a deployed host. The daemon log names each
+walk's cost — `private_workspace seat_reclaim: off-tick walk from … finished
+in <seconds>s — <n> seat(s): …` — so a host's seat-walk duty cycle is those
+durations summed over a day and divided by 86,400. A daily median near 0.8
+means something else is reading, or a walk is running far more often than
+configured: read that line first.
 
 **Queue dwell and starvation (#8856).** Each multi-workspace tick also emits
 `loom.queue.*` from the same per-issue ready-queue rows that `loom-daemon queue`
@@ -800,16 +819,30 @@ sweep finishing to the next issue-sweep dispatch
 (`loom.dispatch.slot_turnaround` / `.samples`). The tick adds idle slots
 (`loom.dispatch.idle_slots`) and the slot-seconds left idle while ready work
 waited (`loom.dispatch.idle_slot_seconds`). Busy slots by role (#11847,
-`loom.dispatch.busy_slots{role}`) split the load: `role="sweep"` is the issue
-sweeps (so `busy_slots{role="sweep"} + idle_slots = max_concurrent`), and each
-role-runner role has its own series, with the role pool's ceiling and spare
-in `loom.dispatch.role_max_concurrent` and `loom.dispatch.role_idle_slots`.
+`loom.dispatch.busy_slots{role}`) split the load under one host budget
+(#17548): `role="sweep"` is the steps, and each role-runner role has its own
+series, so `Σ busy_slots + idle_slots = max_concurrent`. The budget itself is
+`loom.dispatch.role_max_concurrent`, and `loom.dispatch.role_idle_slots` is
+what a role run could take now, the steps' slots deducted.
 Forge label-stage dwell is not exported by the daemon (the sampler and
 `loom.forge.stage_dwell` / `loom.forge.stage_items` were deleted in #12316):
 dwell is a consumer's computation over the mirror's per-item label times.
 The fleet-captain gauge producer (`fleet.captainGauges`, `loom.captain.*`) was
 removed in #11406: every host reads the snapshot's `loom:blocked` listing itself.
 Details are in [`telemetry-schema.md`](telemetry-schema.md#metricpoints).
+
+**Capacity waits, eligible work and holds (#17721).** The waits that stop a
+runnable candidate are five `loom.dispatch.decisions` reasons, not one:
+`capacity` (a full slot), `rate_limited`, `spawn_wait`, `write_held` and
+`draw_stopped`. Beside the listed backlog (`loom.dispatch.candidates`),
+`loom.dispatch.eligible` is the part that passed every per-item skip reason,
+and `loom.dispatch.held{reason}` is `1` while a rate limit or a workspace
+hold (an exhausted account pool's `token_pool` among them) keeps work out of
+the tick's reasons entirely — on a breaker-skipped tick too, which exports
+nothing else. The pool-limited share of a host's time is the time-average of
+`held{reason="token_pool"}`; the definitions, the partial-hold case and what
+a reader of the old single `capacity` reason must sum are in
+[`telemetry-schema.md`](telemetry-schema.md#metricpoints).
 
 **Merge-chain re-date pressure (#10163).** The `loom.merge.redate_prs{state}`,
 `loom.merge.redates_max{state}` and `loom.merge.time_to_land_max` gauges that
@@ -974,7 +1007,26 @@ every span also names the endpoint: `github.route` (a template such as
 `/repos/{owner}/{repo}/pulls/{n}`, from the same finite table as gh-shim's
 `github.api.route`), `http.request.method`, and `github.command` (`pr view`
 for an agent front read), so `api.rest` and `agent_gh_front` spend can be
-ranked by route. Role steps emit a
+ranked by route. Since #17574 every span also carries `github.write_class`
+(`content_creating` for a comment, an issue, a PR or a review, a closing or
+reopening comment included; `other_write` for any other write; `read`), so
+content creation can be counted on its own. One creation is one
+`content_creating` span: when a facade invocation runs `gh` through the agent
+front, the front's nested span of that call is `other_write`, and a creation
+is never sampled out. A GraphQL mutation an agent sends itself is not counted.
+Count those spans and nothing else, front or no front
+(full rule in [`telemetry-schema.md`](telemetry-schema.md)):
+
+```sql
+SELECT toStartOfMinute(timestamp) AS minute, count() AS content_creations
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'invoke github'
+  AND attributes_string['github.write_class'] = 'content_creating'
+  AND timestamp >= now() - INTERVAL 1 HOUR
+GROUP BY minute ORDER BY minute
+```
+
+Role steps emit a
 `pass.verdict` per artifact; Champion
 steps add `pass.verdict` rows with `mechanism=step:champion` (Judge steps and
 verdict-writing Judge ticks add `mechanism=step:judge`, #12362) and a
@@ -1180,7 +1232,16 @@ ride the `loom.queue.*` span attributes:
   `loom.queue.listing_failed_repos` and `loom.queue.listing_incomplete_repos`
   (#11139, a partial listing). These use the labels already on the
   allowlist, so no gateway change is needed. They never carry an issue number
-  or a repo.
+  or a repo. A slow draw can also publish the pre-spawn pool, with
+  `reason=undrawn` for rows awaiting their first draw. The publisher waits
+  for the listing's UTC minute to close. A completion in that minute takes
+  precedence, so Fleet reads a single set of dispositions for the tick in
+  its 60-second bucket. Both queue batches carry `loom.queue.seen` and
+  `loom.dispatch.candidates`, the latter being Fleet's listed count.
+  The completion line records `listed_at` when the early batch went out
+  (#14560). Update the imported stale-finder alert to the
+  [completion-only rule](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/alerts/work-finder-stale.json)
+  before deploying paired queue emissions.
 
 ### Which host and runtime ran a role tick? (#12342)
 
@@ -1381,14 +1442,17 @@ sender resources are merged, so a request normally carries one bound
 
 **Redaction.** Every string the sender controls passes through the same
 scrubber as live session output ([`session-output.md`](session-output.md),
-policy `producer/v1`): log bodies, attribute values at any depth, span and
-event names, status messages, metric descriptions. An attribute value is
-scrubbed together with its key, so `password = …` is caught even though the
-value alone has no shape to match — numbers included (`password = 123456789`
-becomes the marker). An attribute whose *key* is secret-shaped is dropped
-whole. A `schema_url` the scrubber would change is cleared. A `bytes` value is
-replaced by its length. This scrubs secret *shapes*; it is not a content
-filter — which is why the content gates above stay off.
+policy `producer/v3`, which since #17521 also replaces the password of a
+`scheme://user:password@host` URL, up to its last `@` since #17544): log
+bodies, attribute values at any depth, span and event names, status
+messages, metric descriptions. An
+attribute value is scrubbed together with its key, so `password = …` is
+caught even though the value alone has no shape to match — numbers included
+(`password = 123456789` becomes the marker). An attribute whose *key* is
+secret-shaped is dropped whole. A `schema_url` the scrubber would change is
+cleared. A `bytes` value is replaced by its length. This scrubs secret
+*shapes*; it is not a content filter — which is why the content gates above
+stay off.
 
 **Back-pressure.** The receiver acknowledges a request as soon as it is
 scrubbed and queued; it never waits on your endpoint. Each `otlp` sink has its
@@ -1575,11 +1639,13 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `champion.run` | observability/step_verdict.rs | daemon | logs |  |
 | `merge.queue.observed` | forge_merge_queue/group_github.rs | daemon | logs |  |
 | `merge.queue.regime` | forge_merge_queue/group_run.rs | daemon | logs |  |
+| `main_ci_watch.event` | main_ci_watch/telemetry.rs | daemon | logs | One record per protected-merge landing, revert or unresolved watch (#16710); emitted once per event per workspace. |
 | `eta.dispatch_eligibility` | observability/dispatch_eligibility.rs | daemon | logs |  |
 | `eta.dispatch_state` | observability/dispatch_state.rs | daemon | logs |  |
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
+| `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker

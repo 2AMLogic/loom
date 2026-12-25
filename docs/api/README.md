@@ -83,7 +83,7 @@ loom-daemon init --force --defaults ./custom /path/to/repo
 
 **Implementation:**
 
-- **File:** `loom-daemon/src/init.rs`
+- **File:** `loom-daemon/src/init/mod.rs`
 - **Function:** `initialize_workspace(workspace_path, defaults_path, force)`
 - **CLI Parser:** `loom-daemon/src/main.rs` (Clap argument parsing)
 

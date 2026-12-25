@@ -33,17 +33,22 @@ pub(crate) mod seat_reclaim;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 
+pub(crate) use docker::kept_checks;
 pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
 pub use lifecycle::{
-    check_binding, configured, converge, converge_batch, rebind, recover, registered_repositories,
-    registrations, roll, run_job, session_recover, start, status, stop, Converged,
-    ImageUnavailable, Rolled,
+    check_binding, configured, converge, converge_batch, follow_all, rebind, recover,
+    registered_repositories, registrations, roll, run_job, session_recover, start, status, stop,
+    Converged, ImageUnavailable, Rolled, TargetRefused,
 };
-pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing, SeatRefused};
+pub(crate) use lifecycle::{
+    converge_batch_on_profile, follows_pin, ConfiguredSeatMissing, SeatRefused,
+};
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
 /// and the separate attach/publication decisions over them.
@@ -135,9 +140,12 @@ pub struct Config {
     pub gh_gateway: Option<PathBuf>,
     /// The configured `accounts.session.image` the container was last created
     /// from by an operator `start` (#14451). `None` for the stock image or an
-    /// explicit `--image`. Recorded so an unattended [`recover`] recreates a
-    /// missing container from — and re-verifies — the same pinned image, never
-    /// the stock one and never whatever the config names by then.
+    /// explicit `--image` of another image. Recorded so an unattended
+    /// [`recover`] recreates a missing container from — and re-verifies — the
+    /// same pinned image, never the stock one and never whatever the config
+    /// names by then. Whether a later pin may replace it is
+    /// [`Config::image_choice`]'s to say (#17632): only for a seat that
+    /// follows the pin, and then this becomes the pin it was moved onto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_image: Option<String>,
     /// The `accounts.session.extraMounts` resolved at the last operator `start`
@@ -145,6 +153,17 @@ pub struct Config {
     /// Absent in state written before it, which reads as none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_mounts: Vec<ExtraMount>,
+    /// How the image of a seat created after #17632 was chosen, and whether
+    /// an older seat has been marked as following the configured pin. `Pin`:
+    /// inherited from `accounts.session.image` at the last create, or marked
+    /// by `accounts session follow-pin` — the seat is moved onto the
+    /// configured pin whenever that changes. `Explicit`: named with
+    /// `--image`, even when that equalled the pin — never replaced while a
+    /// pin is configured. `None`: no provenance (state written before
+    /// #17632, or a stock seat created while no pin was configured) — today's
+    /// behaviour, and never moved onto a pin until marked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_choice: Option<ImageChoice>,
     /// Repository slugs whose origin object mirror (#14680) the container was
     /// **last created** with, each bound read-only at `MIRRORS/<slug>/objects`.
     /// Docker binds are fixed at container creation, so this snapshot — not
@@ -175,7 +194,25 @@ pub(super) struct Target {
     pub slug: Option<String>,
 }
 
+/// How a seat's image was chosen (#17632), as `workspace.json` records it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageChoice {
+    /// Inherited from the configured `accounts.session.image` at the last
+    /// create, or marked as following it: the seat follows the pin.
+    Pin,
+    /// Chosen with `--image` at the last operator start, even when that
+    /// equalled the pin: never replaced while a pin is configured.
+    Explicit,
+}
+
 impl Config {
+    /// Whether the seat follows the configured `accounts.session.image`: the
+    /// unattended roll moves it onto the pin in place of its recorded one.
+    pub(crate) fn follows_pin(&self) -> bool {
+        self.image_choice == Some(ImageChoice::Pin)
+    }
+
     pub(super) fn primary(&self) -> Target {
         Target {
             repository: self.repository.clone(),
@@ -292,11 +329,17 @@ pub struct Status {
     /// The image the session container was created from, as Docker reports it
     /// (#14451); `None` while there is no container.
     pub image: Option<String>,
-    /// The image this daemon expects the seat to run (#14112): the override
-    /// recorded at its last operator `start`, else the release image for a
-    /// seat in either stock repository, else the running image. With neither a
-    /// container nor a recorded override the expected image is unknown.
+    /// The image this daemon expects the seat to run (#14112): the configured
+    /// `accounts.session.image` for a seat that follows the pin (#17632),
+    /// else the override recorded at its last operator `start`, else the
+    /// release image for a seat in either stock repository, else the running
+    /// image. With neither a container nor a recorded override the expected
+    /// image is unknown.
     pub expected_image: Option<String>,
+    /// Whether the seat follows the configured `accounts.session.image`
+    /// (#17632): inherited from it at the last create, or marked with
+    /// `accounts session follow-pin`.
+    pub follows_pin: bool,
     /// The read-only extra mounts the session is validated against (#14451).
     /// Also under `config.extra_mounts`; empty without the setting.
     pub extra_mounts: Vec<ExtraMount>,
@@ -316,9 +359,9 @@ impl Status {
     pub(crate) fn image_difference(&self) -> Option<(&str, &str)> {
         let running = self.image.as_deref()?;
         let expected = self.expected_image.as_deref()?;
-        // Docker can append a digest to a requested tag. When the expected
-        // reference itself pins a digest, only an exact match satisfies it.
-        (running != expected && super::session_lifecycle::image_reference(running) != expected)
+        // Docker can append a digest to a requested tag, which is still the
+        // tag's image; two digests of one repository are two images (#17632).
+        (running != expected && !super::session_lifecycle::same_image(running, expected))
             .then_some((running, expected))
     }
 
@@ -439,6 +482,22 @@ fn recovery_guidance(account: &str, path: &str, discardable: bool) -> String {
     }
 }
 
+/// A linked worktree this clone still registers, whose checkout can no longer
+/// be read (#17224): its directory is gone, or Git no longer resolves it to
+/// the clone's registration of it. Nothing was inspected inside it, so it is
+/// neither dirty nor clean; the commits its registration records are reported
+/// like any other, on their branch or as detached work.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BrokenWorktree {
+    pub path: String,
+    /// A fixed cause, never Git's own wording.
+    pub reason: String,
+    /// The branch the registration puts the checkout on. Git still refuses
+    /// that branch elsewhere until the registration is gone; `None` when the
+    /// registered HEAD is detached.
+    pub branch: Option<String>,
+}
+
 /// One clone's recover outcome, as the in-container
 /// `private-workspace recover` verb reports it (#14030).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -461,6 +520,10 @@ pub struct RecoverOutcome {
     /// unpublished (#14458).
     #[serde(default)]
     pub dirty_worktrees: Vec<DirtyWorktree>,
+    /// Registered worktrees whose checkout can no longer be read (#17224).
+    /// Report-only: recover neither repairs nor prunes them.
+    #[serde(default)]
+    pub broken_worktrees: Vec<BrokenWorktree>,
     /// Worktrees this call removed (`--discard --worktree`, #14458).
     #[serde(default)]
     pub removed_worktrees: Vec<String>,
@@ -524,6 +587,36 @@ pub struct RebindReport {
     pub clone_path: String,
     pub before: CloneState,
     pub after: CloneState,
+}
+
+/// What `accounts session follow-pin` did to one seat (#17632).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowOutcome {
+    /// The seat had no provenance and now follows the pin; its record was
+    /// rewritten with nothing else changed.
+    Marked,
+    /// The seat already followed the pin; nothing was written.
+    AlreadyFollowed,
+    /// The seat is recorded as started with `--image`: an explicitly chosen
+    /// image is never converted.
+    Explicit,
+    /// A job or lifecycle command holds the account lease; nothing was
+    /// written. Rerun the command once the seat is idle.
+    Busy,
+    /// The seat's record could not be read; nothing was written.
+    Unreadable,
+}
+
+/// One seat's result of `accounts session follow-pin` (#17632).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeatFollow {
+    /// The seat's account, as its record names it.
+    pub account: String,
+    pub outcome: FollowOutcome,
+    /// Why an [`FollowOutcome::Unreadable`] seat could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A Codex account not found in the inventories used for convergence.

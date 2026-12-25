@@ -11,7 +11,7 @@ use super::capture::{
     StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::{PrRecovery, ProviderRefusal};
-use super::lease::{claim_args, claim_verdict, ClaimRun};
+use super::lease::{claim_args, claim_verdict, deferred_write_args, pre_claim_args, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
 use crate::observability::ops::capture::capture;
@@ -27,6 +27,13 @@ fn cancel_all(reg: &mut SweepRegistry) {
     for id in ids {
         let _ = reg.cancel(&id, Duration::from_millis(50));
     }
+}
+
+/// [`cancel_all`] on a shared registry, the lock released before it returns:
+/// a later `spawn_step_unlocked` on the same thread must not find it held.
+fn cancel_all_shared(registry: &Arc<Mutex<SweepRegistry>>) {
+    let mut reg = registry.lock().unwrap();
+    cancel_all(&mut reg);
 }
 
 fn step_span_reason(spans: &[crate::telemetry::trace::SpanRecord]) -> Vec<(String, String)> {
@@ -50,19 +57,21 @@ fn step_span_reason(spans: &[crate::telemetry::trace::SpanRecord]) -> Vec<(Strin
 #[serial]
 fn a_step_launches_its_roles_prompt_and_is_tracked_as_a_step() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
     let request = StepSpawnRequest {
         draw_attempt: 2,
         age_source: "events".into(),
         ..StepSpawnRequest::new(9_100, StepRole::Judge)
     };
-    let (outcome, signals) = capture(|| reg.spawn_step(&request));
+    let (outcome, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
     let outcome = outcome.unwrap();
     assert!(outcome.sweep_id.starts_with("step-judge-9100-"), "{}", outcome.sweep_id);
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
     assert!(recorded.contains("arg: /loom:judge 9100"), "{recorded}");
     // A PR step's item is a PR, never an issue claim (`build-gate.sh`).
     assert!(recorded.contains("LOOM_SWEEP_CLAIM_OWNED=unset"), "{recorded}");
+    let mut reg = registry.lock().unwrap();
     let info = &reg.entries[&outcome.sweep_id];
     assert_eq!(
         info.kind,
@@ -88,13 +97,16 @@ fn a_step_launches_its_roles_prompt_and_is_tracked_as_a_step() {
 #[serial]
 fn a_champion_merge_step_runs_the_targeted_pr_mode() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
-    let outcome = reg
-        .spawn_step(&StepSpawnRequest::new(9_101, StepRole::ChampionMerge))
-        .unwrap();
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
+    let outcome = SweepRegistry::spawn_step_unlocked(
+        &registry,
+        &StepSpawnRequest::new(9_101, StepRole::ChampionMerge),
+    )
+    .unwrap();
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
     assert!(recorded.contains("arg: /loom:champion --pr 9101"), "{recorded}");
-    cancel_all(&mut reg);
+    cancel_all_shared(&registry);
 }
 
 /// The role's resolvers: `roleModels` / `roleEfforts` for that role, never
@@ -103,17 +115,21 @@ fn a_champion_merge_step_runs_the_targeted_pr_mode() {
 #[serial]
 fn a_step_runs_with_its_roles_model_and_effort() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
     write_config(
         dir.path(),
         r#"{"autonomous":{"roleRunner":{"roleModels":{"doctor":"claude-doctor-pin"},"roleEfforts":{"doctor":"high"}}}}"#,
     );
-    let outcome = reg
-        .spawn_step(&StepSpawnRequest::new(9_102, StepRole::Doctor))
-        .unwrap();
+    let outcome = SweepRegistry::spawn_step_unlocked(
+        &registry,
+        &StepSpawnRequest::new(9_102, StepRole::Doctor),
+    )
+    .unwrap();
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", outcome.sweep_id));
     assert!(recorded.contains("arg: --model\narg: claude-doctor-pin"), "{recorded}");
     assert!(recorded.contains("arg: --effort\narg: high"), "{recorded}");
+    let mut reg = registry.lock().unwrap();
     assert_eq!(reg.entries[&outcome.sweep_id].model.as_deref(), Some("claude-doctor-pin"));
     cancel_all(&mut reg);
 }
@@ -124,18 +140,23 @@ fn a_step_runs_with_its_roles_model_and_effort() {
 #[serial]
 fn a_held_item_is_refused_as_claimed() {
     let dir = tempdir().unwrap();
-    let (mut reg, _) = fixture_registry(dir.path());
+    let (reg, _) = fixture_registry(dir.path());
     crate::sweep_registry::test_support::write_lock_owner(
         &reg,
         9_103,
         "sweep-issue-9103-1",
         std::process::id(),
     );
-    let (result, signals) =
-        capture(|| reg.spawn_step(&StepSpawnRequest::new(9_103, StepRole::Curator)));
+    let registry = Arc::new(Mutex::new(reg));
+    let (result, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(
+            &registry,
+            &StepSpawnRequest::new(9_103, StepRole::Curator),
+        )
+    });
     let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
     assert_eq!(refusal.reason, "claimed");
-    assert!(reg.entries.is_empty());
+    assert!(registry.lock().unwrap().entries.is_empty());
     assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
 }
 
@@ -273,46 +294,10 @@ fn ci_attrs(
     attrs
 }
 
-/// #15972: a Judge step whose head's CI is still running is refused at spawn,
-/// before any claim or launch. The draw's per-tick hold reads only the first
-/// few Judge heads in item order and draws the rest unread, so this read is
-/// the one that saves the session.
+/// #15972: a Judge head with CI running is refused before any claim or launch.
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn a_judge_step_whose_head_ci_is_running_is_refused_before_any_claim() {
-    let dir = tempdir().unwrap();
-    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
-    let (gh, calls) = fake_ci_gh(dir.path());
-    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
-    set_ci(dir.path(), "in_progress", 1);
-    let (result, signals) =
-        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
-    let refusal = match result {
-        Err(e) => e.downcast::<StepRefusal>().unwrap(),
-        Ok(_) => panic!("a Judge step whose head's CI is running must not spawn"),
-    };
-    assert_eq!(refusal.reason, CI_PENDING_REASON, "{}", refusal.detail);
-    assert_eq!(CI_PENDING_REASON, "ci_pending");
-    assert!(
-        refusal.detail.contains("0123456789ab"),
-        "the refusal names the head: {}",
-        refusal.detail
-    );
-    assert!(reg.entries.is_empty());
-    assert!(!record.exists(), "nothing launched");
-    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "ci_pending".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, false, 1, 0, 1));
-    let log = std::fs::read_to_string(&calls).unwrap();
-    assert!(log.contains("pulls/7"), "the head was read: {log}");
-    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
-    assert!(!log.contains("comments"), "no claim ran: {log}");
-}
-
-/// #15972: the production entrypoint (`spawn_step_unlocked`) holds the same
-/// gate: a Judge head with CI running is refused before any claim or launch.
-#[test]
-#[serial_test::serial(loom_config_env)]
-fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
     let dir = tempdir().unwrap();
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let (gh, calls) = fake_ci_gh(dir.path());
@@ -338,30 +323,7 @@ fn the_unlocked_judge_spawn_refuses_a_head_whose_ci_is_running() {
 
 #[test]
 #[serial_test::serial(loom_config_env)]
-fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_locked_path() {
-    let dir = tempdir().unwrap();
-    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
-    let (gh, calls) = fake_ci_gh(dir.path());
-    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
-    set_checks(dir.path(), settled_red_checks());
-    std::fs::create_dir_all(reg.config.locks_dir().join("pr-7")).unwrap();
-    let (result, signals) =
-        capture(|| reg.begin_step_spawn(&StepSpawnRequest::new(7, StepRole::Judge)));
-    let refusal = match result {
-        Err(e) => e.downcast::<StepRefusal>().unwrap(),
-        Ok(_) => panic!("the held PR lock refuses the step past the gate"),
-    };
-    assert_eq!(refusal.reason, "claimed", "{}", refusal.detail);
-    assert_eq!(step_span_reason(&signals.spans), vec![("refused".into(), "claimed".into())]);
-    assert_eq!(ci_gate_attrs(&signals.spans), ci_attrs(false, true, 2, 0, 1));
-    assert!(!record.exists(), "nothing launched");
-    let log = std::fs::read_to_string(&calls).unwrap();
-    assert!(log.contains("check-runs"), "CI was read under the head: {log}");
-}
-
-#[test]
-#[serial_test::serial(loom_config_env)]
-fn an_admitted_young_head_carries_its_reading_past_the_gate_on_the_unlocked_path() {
+fn an_admitted_young_head_carries_its_reading_past_the_gate() {
     let dir = tempdir().unwrap();
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let (gh, calls) = fake_ci_gh(dir.path());
@@ -404,12 +366,11 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
     let request = StepSpawnRequest::new(9_104, StepRole::Judge);
     let (outcome, signals) = capture(|| {
         let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None)?;
-        let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
-        let (token_name, runtime, death) = poll_and_classify_spawned_child(
-            &mut prepared.child,
-            &prepared.log_path,
-            &prepared.header_anchor,
-        );
+        let sweep_id = generate_sweep_id(&request.kind());
+        reg.acquire_pr_lock(request.item, &sweep_id)?;
+        let mut prepared = reg.spawn_prepared_step(&request, &sweep_id, launch, false, None)?;
+        prepared.ci_gate = Some(Box::new(reading));
+        let (token_name, runtime, death) = prepared.poll();
         reg.finish_step_spawn(prepared, token_name, runtime, death)
     });
     let outcome = outcome.unwrap();
@@ -424,9 +385,15 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
 #[serial]
 fn a_judge_step_the_gate_never_asked_the_forge_about_reads_unread() {
     let dir = tempdir().unwrap();
-    let (mut reg, _) = fixture_registry(dir.path());
-    let (_, signals) = capture(|| reg.spawn_step(&StepSpawnRequest::new(9_105, StepRole::Judge)));
-    cancel_all(&mut reg);
+    let (reg, _) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
+    let (_, signals) = capture(|| {
+        SweepRegistry::spawn_step_unlocked(
+            &registry,
+            &StepSpawnRequest::new(9_105, StepRole::Judge),
+        )
+    });
+    cancel_all_shared(&registry);
     assert_eq!(
         ci_gate_attrs(&signals.spans),
         vec![
@@ -786,10 +753,24 @@ fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_ref
     );
     assert_eq!(refused.unmet_capabilities, vec![CONTAINMENT_SATISFIES]);
     assert!(preparer.take().is_none(), "no private clone was prepared");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).reason, BROKER_UNAVAILABLE_REASON);
-    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&rejection, Some("o/r")).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).detail, refused.refusal_line());
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).reason, BROKER_UNAVAILABLE_REASON);
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, Some("o/r"), false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).detail, refused.refusal_line());
+
+    // #16710: a protected merge is barred and typed the same way, under its
+    // own reason, and only for a step that asked for a host checkout.
+    use crate::main_ci_watch::placement::{
+        HOST_CHECKOUT_CONTAINMENT_NOTE, HOST_CHECKOUT_REQUIRED_REASON,
+    };
+    preparer.bar_containment(HOST_CHECKOUT_CONTAINMENT_NOTE);
+    let protected = preparer
+        .contain("champion", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+    assert_eq!(launch_refusal(&protected, None, true).reason, HOST_CHECKOUT_REQUIRED_REASON);
+    assert_eq!(launch_refusal(&protected, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, None, true).reason, "runtime_rejected");
 }
 
 #[test]
@@ -800,7 +781,7 @@ fn a_pool_or_runtime_gate_refuses_with_its_own_reason() {
 
 /// #14026 acceptance criterion 3, at the refusal boundary: a preference-path
 /// exhaustion longer than the marker's 160-char cap reaches the step refusal
-/// — the text `begin_step_spawn` logs after its `sweep_registry:` prefix —
+/// — the text `spawn_step_unlocked` logs after its `sweep_registry:` prefix —
 /// as ONE line carrying the full untruncated reason, never the multi-line
 /// operator diagnostic.
 #[test]
@@ -874,6 +855,32 @@ fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
         "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
          claude --workspace /ws"
     );
+}
+
+/// #17576: a step that starts on the captain's grant with its lease comment
+/// deferred pre-claims with `--lease-deferred` (every check, no write), and
+/// the daemon's writer is the ordinary claim watching the child.
+#[test]
+fn a_deferred_step_pre_claims_without_writing_and_writes_after_the_spawn() {
+    let root = Path::new("/ws");
+    let plain = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), false);
+    assert!(!plain.contains(&"--lease-deferred".to_string()), "{plain:?}");
+    let pre = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), true);
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --lease-deferred"
+    );
+    let write =
+        deferred_write_args(root, 42, StepRole::Judge, "step-judge-42-1", 777, Some("codex"));
+    assert_eq!(
+        write.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --watch-pid 777 --write-deferred"
+    );
+    // Only the three steps the ruling names may defer (#17576).
+    assert!(crate::fleet_dispatch::proto::defers_lease(StepRole::ChampionMerge.as_str()));
+    assert!(!crate::fleet_dispatch::proto::defers_lease(StepRole::Builder.as_str()));
 }
 
 #[test]
@@ -1218,6 +1225,19 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
         assert_eq!(
             release_class_fallback(&log, "s-1", role, 7),
             crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME,
+            "{outcome}"
+        );
+    }
+    // #16710: so does a protected merge met in a private seat.
+    for outcome in ["requeued", "skipped"] {
+        let body = format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome={outcome} reason=host_checkout_required\n",
+            header("s-1")
+        );
+        std::fs::write(&log, body).unwrap();
+        assert_eq!(
+            release_class_fallback(&log, "s-1", role, 7),
+            crate::fleet_dispatch::table::HOST_CHECKOUT_REQUIRED_OUTCOME,
             "{outcome}"
         );
     }
@@ -2021,11 +2041,11 @@ fn a_noted_provider_refusal_is_taken_once() {
     let id = "step-builder-13966-take-once";
     let take = super::capture::take_step_provider_refusal;
     assert_eq!(take(id), None, "nothing noted yet");
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted);
-    assert_eq!(take(id), Some(ProviderRefusal::Exhausted), "the end reads it once");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted, None);
+    assert_eq!(take(id), Some((ProviderRefusal::Exhausted, None)), "the end reads it once");
     assert_eq!(take(id), None, "and it is gone");
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
-    assert_eq!(take(id), Some(ProviderRefusal::RateLimited), "the cause rides along");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited, None);
+    assert_eq!(take(id), Some((ProviderRefusal::RateLimited, None)), "the cause rides along");
     assert_eq!(take(id), None, "taken once, whatever the cause");
 }
 /// Capture parity with role ticks (#11877): a step's end writes the same
@@ -2050,6 +2070,7 @@ fn a_steps_end_writes_the_role_ticks_outcome_record() {
         effort: "high".into(),
         stage: "champion_merge".into(),
         log_path: dir.path().join("step-champion_merge-8.log"),
+        usage: None,
     });
     let journal = crate::sweep_outcomes::default_role_tick_telemetry_path(dir.path());
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
@@ -2087,6 +2108,7 @@ fn a_step_with_no_outcome_line_records_none_on_its_record() {
         effort: "high".into(),
         stage: "judge".into(),
         log_path: dir.path().join("step-judge-9.log"),
+        usage: None,
     });
     let journal = crate::sweep_outcomes::default_role_tick_telemetry_path(dir.path());
     let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
@@ -2220,7 +2242,7 @@ fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
     assert!(step_down(&root, item, "builder", "fable", "fable").is_some());
 
     let id = "step-builder-16599-model-redraw";
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited, None);
     reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
     let _ = super::ended::take(&root);
@@ -2363,15 +2385,20 @@ fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
 #[serial]
 fn only_a_builder_step_names_its_item_as_the_owned_claim() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
-    let builder = reg
-        .spawn_step(&StepSpawnRequest::new(9_105, StepRole::Builder))
-        .unwrap();
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
+    let builder = SweepRegistry::spawn_step_unlocked(
+        &registry,
+        &StepSpawnRequest::new(9_105, StepRole::Builder),
+    )
+    .unwrap();
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", builder.sweep_id));
     assert!(recorded.contains("LOOM_SWEEP_CLAIM_OWNED=9105"), "{recorded}");
-    let curator = reg
-        .spawn_step(&StepSpawnRequest::new(9_106, StepRole::Curator))
-        .unwrap();
+    let curator = SweepRegistry::spawn_step_unlocked(
+        &registry,
+        &StepSpawnRequest::new(9_106, StepRole::Curator),
+    )
+    .unwrap();
     let recorded = assert_child_wrote(&record, &format!("LOOM_SWEEP_ID={}", curator.sweep_id));
     // This launch's own record: from its `argv:` line to its sweep id.
     let block = recorded[..recorded
@@ -2381,13 +2408,12 @@ fn only_a_builder_step_names_its_item_as_the_owned_claim() {
         .next()
         .unwrap_or_default();
     assert!(block.contains("LOOM_SWEEP_CLAIM_OWNED=unset"), "{block}");
-    cancel_all(&mut reg);
+    cancel_all_shared(&registry);
 }
 
 // ---- workspace role command (#12048) ----------------------------------------
 
-/// The locked path uses the same candidate gate and re-arms its warning
-/// once the command resolves.
+/// Refusal precedes the local claim. The warning re-arms once the command resolves.
 #[test]
 #[serial]
 #[serial(loom_shared_tokens_dir_env)]
@@ -2396,14 +2422,16 @@ fn a_step_without_its_role_command_is_refused_before_any_lock() {
     let dir = tempdir().unwrap();
     let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
     let _runtime = EnvGuard::set("LOOM_RUNTIME_JUDGE", "claude");
-    let _profile = EnvGuard::set("CLAUDE_CONFIG_DIR", dir.path().join("empty-profile"));
+    let profile = dir.path().join("profile");
+    let _profile = EnvGuard::set("CLAUDE_CONFIG_DIR", &profile);
     let (gh, calls) = fake_ci_gh(dir.path());
-    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    let (reg, record) = judge_spawn_registry(dir.path(), gh);
     let command = reg.config.role_command_path(StepRole::Judge);
     std::fs::remove_file(&command).unwrap();
+    let registry = Arc::new(Mutex::new(reg));
     let request = StepSpawnRequest::new(7, StepRole::Judge);
     for _ in 0..2 {
-        let (result, signals) = capture(|| reg.spawn_step(&request));
+        let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
         assert_eq!(
             result
                 .unwrap_err()
@@ -2413,22 +2441,26 @@ fn a_step_without_its_role_command_is_refused_before_any_lock() {
             UNRESOLVED
         );
         assert_eq!(step_span_reason(&signals.spans), [("refused".into(), UNRESOLVED.into())]);
+        let reg = registry.lock().unwrap();
         assert!(reg.missing_command_warned.contains("judge"));
         assert_eq!(reg.missing_command_warned.len(), 1);
         assert!(!reg.config.locks_dir().join("pr-7").exists());
         assert!(reg.entries.is_empty() && !calls.exists() && !record.exists());
     }
-    std::fs::write(command, "# judge").unwrap();
+    // Installing the command in user scope alone must let the step reach CI.
+    let commands = profile.join("commands/loom");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("judge.md"), "# judge").unwrap();
     set_ci(dir.path(), "in_progress", 1);
     assert_eq!(
-        reg.spawn_step(&request)
+        SweepRegistry::spawn_step_unlocked(&registry, &request)
             .unwrap_err()
             .downcast::<StepRefusal>()
             .unwrap()
             .reason,
         CI_PENDING_REASON
     );
-    assert!(reg.missing_command_warned.is_empty());
+    assert!(registry.lock().unwrap().missing_command_warned.is_empty());
 }
 
 #[test]
@@ -2823,10 +2855,8 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
                     ws.path(),
                     LaunchSeatRequest {
                         model: None,
-                        role: Some("builder"),
                         pin_account: Some(pin),
                         auto_unpin: true,
-                        probe: false,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
@@ -2981,10 +3011,9 @@ const BUILDER_ITEM: u32 = 12133;
 const PEER_LEASE: &str = "<!-- loom:lease host=peer-host sweep=sweep-peer -->";
 
 fn builder_claim(reg: &mut SweepRegistry, sweep: &str) -> std::result::Result<(), StepRefusal> {
-    // A Builder's claim is a label flip and a lease comment: it has no
-    // `lease pr claim` facts to carry (#12183).
-    reg.pre_claim_step(BUILDER_ITEM, StepRole::Builder, sweep, None)
-        .map(|claim| assert!(claim.is_none(), "a Builder claim carries no facts"))
+    // A Builder's claim is a label flip and a lease comment, not a
+    // `lease pr claim` run (#12133).
+    reg.pre_claim_builder_step(BUILDER_ITEM, sweep)
 }
 
 /// Make the fake `gh`'s `arm` (e.g. the comment read) exit 1 straight away.
@@ -3886,39 +3915,36 @@ mod captain {
     }
 
     /// A refused claim is a pass with ZERO forge calls: no landed check, no
-    /// label flip, no lease comment, no lock left behind. Both spawn paths.
+    /// label flip, no lease comment, no lock left behind.
     #[test]
     #[serial]
     fn a_captain_refusal_makes_no_forge_call() {
         crate::fleet_dispatch::worker::reset_for_test();
         let dir = tempdir().unwrap();
-        let (mut reg, gh_log) = forge_registry(dir.path(), &[]);
+        let (reg, gh_log) = forge_registry(dir.path(), &[]);
         let server = held();
         enable(dir.path(), &server.url());
         let request = StepSpawnRequest::new(BUILDER_ITEM, StepRole::Builder);
-        let (result, signals) = capture(|| reg.spawn_step(&request));
+        let registry = Arc::new(Mutex::new(reg));
+        let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
         let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
         assert_eq!(refusal.reason, "captain_held");
         assert_eq!(gh_calls(&gh_log), "", "a refusal makes no forge call");
-        assert!(reg.entries.is_empty());
-        assert!(!reg
-            .config
-            .locks_dir()
-            .join(format!("issue-{BUILDER_ITEM}"))
-            .exists());
+        {
+            let reg = registry.lock().unwrap();
+            assert!(reg.entries.is_empty());
+            assert!(!reg
+                .config
+                .locks_dir()
+                .join(format!("issue-{BUILDER_ITEM}"))
+                .exists());
+        }
         assert_eq!(
             step_span_reason(&signals.spans),
             vec![("refused".into(), "captain_held".into())]
         );
         assert_eq!(server.requests_to(CLAIM_PATH).len(), 1);
 
-        let registry = Arc::new(Mutex::new(reg));
-        let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
-            .unwrap_err()
-            .downcast::<StepRefusal>()
-            .unwrap();
-        assert_eq!(refusal.reason, "captain_held");
-        assert_eq!(gh_calls(&gh_log), "", "nor on the unlocked path");
         assert!(server.requests_to(REFUSE_PATH).is_empty(), "nothing was granted to give back");
     }
 
@@ -3931,7 +3957,7 @@ mod captain {
         crate::fleet_dispatch::worker::reset_for_test();
         let dir = tempdir().unwrap();
         // A peer's earlier lease: today's forge claim loses the race.
-        let (mut reg, gh_log) = forge_registry(dir.path(), &[PEER_LEASE]);
+        let (reg, gh_log) = forge_registry(dir.path(), &[PEER_LEASE]);
         // A per-repo credential pool, so the launch resolves on any host and
         // the step reaches the forge pre-claim (without one, a host with no
         // pool is refused `no_token_pool` before the claim is ever made).
@@ -3939,7 +3965,8 @@ mod captain {
         let server = granted();
         enable(dir.path(), &server.url());
         let request = StepSpawnRequest::new(BUILDER_ITEM, StepRole::Builder);
-        let (result, signals) = capture(|| reg.spawn_step(&request));
+        let registry = Arc::new(Mutex::new(reg));
+        let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
         let refusal = result.unwrap_err().downcast::<StepRefusal>().unwrap();
         assert_ne!(gh_calls(&gh_log), "", "a grant runs the forge path");
         assert_eq!(refusal.assignment_id.as_deref(), Some("a-12450"));
@@ -3958,6 +3985,50 @@ mod captain {
         assert_eq!(span.attributes["loom.assignment.id"], "a-12450");
     }
 
+    #[test]
+    #[serial]
+    fn a_refused_relaunch_returns_its_local_wait_to_the_captain() {
+        use crate::step_dispatch::step_end::record_refusal;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, record) = fixture_registry(dir.path());
+        let request = StepSpawnRequest::new(7, StepRole::Curator);
+        reg.step_ledger.arm_rate_limit_retry(
+            request.item,
+            request.role,
+            Some("claude"),
+            &crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+                key: "seat".into(),
+                resets_at: Some(0),
+            },
+            Utc::now(),
+        );
+        crate::sweep_registry::test_support::write_lock_owner(
+            &reg,
+            request.item,
+            "sweep-issue-7-1",
+            std::process::id(),
+        );
+        let server = granted();
+        enable(dir.path(), &server.url());
+        let registry = Arc::new(Mutex::new(reg));
+        let refused = SweepRegistry::spawn_step_with_refusal(
+            &registry,
+            &request,
+            &mut StepSpawnTimings::default(),
+            false,
+            |r| record_refusal(dir.path(), &registry, &request, r, false),
+        )
+        .unwrap_err()
+        .downcast::<StepRefusal>()
+        .unwrap();
+        assert_eq!(refused.reason, "claimed");
+        assert!(!record.exists());
+        let requests = server.wait_for(REFUSE_PATH, 1);
+        assert_eq!(requests[0]["reason"], "claimed");
+        assert!((590..=600).contains(&requests[0]["relaunch_in_s"].as_u64().unwrap()));
+    }
+
     /// A granted step that spawns carries the assignment on its span and
     /// releases it at its end.
     #[test]
@@ -3965,11 +4036,16 @@ mod captain {
     fn a_granted_step_names_its_assignment_and_releases_it() {
         crate::fleet_dispatch::worker::reset_for_test();
         let dir = tempdir().unwrap();
-        let (mut reg, _) = fixture_registry(dir.path());
+        let (reg, _) = fixture_registry(dir.path());
         let server = granted();
         enable(dir.path(), &server.url());
-        let (outcome, signals) =
-            capture(|| reg.spawn_step(&StepSpawnRequest::new(9_450, StepRole::Judge)));
+        let registry = Arc::new(Mutex::new(reg));
+        let (outcome, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(9_450, StepRole::Judge),
+            )
+        });
         let outcome = outcome.unwrap();
         let span = signals
             .spans
@@ -3978,6 +4054,7 @@ mod captain {
             .unwrap();
         assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
         assert_eq!(span.attributes["loom.assignment.id"], "a-12450");
+        let mut reg = registry.lock().unwrap();
         let _ = reg.end_step(
             &outcome.sweep_id,
             9_450,
@@ -4006,12 +4083,18 @@ mod captain {
         use crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
         crate::fleet_dispatch::worker::reset_for_test();
         let dir = tempdir().unwrap();
-        let (mut reg, _) = fixture_registry(dir.path());
+        let (reg, _) = fixture_registry(dir.path());
         let server = granted();
         enable(dir.path(), &server.url());
         const ITEM: u32 = 9_454;
-        let (outcome, _) =
-            capture(|| reg.spawn_step(&StepSpawnRequest::new(ITEM, StepRole::Builder)));
+        let registry = Arc::new(Mutex::new(reg));
+        let (outcome, _) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(ITEM, StepRole::Builder),
+            )
+        });
+        let mut reg = registry.lock().unwrap();
         let outcome = outcome.unwrap();
         let sweep_id = outcome.sweep_id.to_string();
         // The adapter's terminal record, in this dispatch's own section of
@@ -4054,7 +4137,7 @@ mod captain {
     fn the_host_tier_flag_reaches_a_step_in_another_repo() {
         crate::fleet_dispatch::worker::reset_for_test();
         let (host, dir) = (tempdir().unwrap(), tempdir().unwrap());
-        let (mut reg, _) = fixture_registry(dir.path());
+        let (reg, _) = fixture_registry(dir.path());
         let server = granted();
         let local = host.path().join(crate::config_resolver::LOCAL_CONFIG_REL);
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
@@ -4063,9 +4146,14 @@ mod captain {
             json!({"fleetDispatch": {"enabled": true, "url": server.url()}}).to_string(),
         )
         .unwrap();
+        let registry = Arc::new(Mutex::new(reg));
         crate::fleet_dispatch::worker::set_host_root(host.path());
-        let (outcome, signals) =
-            capture(|| reg.spawn_step(&StepSpawnRequest::new(9_452, StepRole::Judge)));
+        let (outcome, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(9_452, StepRole::Judge),
+            )
+        });
         outcome.unwrap();
         let claims = server.requests_to(CLAIM_PATH);
         assert_eq!(claims.len(), 1, "the host's flag must reach this repo's claim");
@@ -4076,18 +4164,22 @@ mod captain {
             .find(|s| s.name.as_str() == "loom.dispatch.step")
             .unwrap();
         assert_eq!(span.attributes["loom.assignment.id"], "a-12450");
-        cancel_all(&mut reg);
+        cancel_all_shared(&registry);
 
         std::fs::write(
             &local,
             json!({"fleetDispatch": {"enabled": false, "url": server.url()}}).to_string(),
         )
         .unwrap();
-        let (outcome, _) =
-            capture(|| reg.spawn_step(&StepSpawnRequest::new(9_453, StepRole::Judge)));
+        let (outcome, _) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(9_453, StepRole::Judge),
+            )
+        });
         outcome.unwrap();
         assert_eq!(server.requests_to(CLAIM_PATH).len(), 1, "host tier off: no new claim");
-        cancel_all(&mut reg);
+        cancel_all_shared(&registry);
         crate::fleet_dispatch::worker::reset_for_test();
     }
 
@@ -4097,14 +4189,19 @@ mod captain {
     fn with_the_flag_off_the_server_is_never_asked() {
         crate::fleet_dispatch::worker::reset_for_test();
         let dir = tempdir().unwrap();
-        let (mut reg, _) = fixture_registry(dir.path());
+        let (reg, _) = fixture_registry(dir.path());
         let server = held();
         write_config(
             dir.path(),
             &json!({"fleetDispatch": {"enabled": false, "url": server.url()}}).to_string(),
         );
-        let (outcome, signals) =
-            capture(|| reg.spawn_step(&StepSpawnRequest::new(9_451, StepRole::Judge)));
+        let registry = Arc::new(Mutex::new(reg));
+        let (outcome, signals) = capture(|| {
+            SweepRegistry::spawn_step_unlocked(
+                &registry,
+                &StepSpawnRequest::new(9_451, StepRole::Judge),
+            )
+        });
         outcome.unwrap();
         assert!(server.requests().is_empty());
         let span = signals
@@ -4113,7 +4210,7 @@ mod captain {
             .find(|s| s.name.as_str() == "loom.dispatch.step")
             .unwrap();
         assert!(!span.attributes.contains_key("loom.assignment.id"));
-        cancel_all(&mut reg);
+        cancel_all_shared(&registry);
     }
 }
 
@@ -4406,6 +4503,164 @@ fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
 }
 
+/// #13521: the length cap renames `step-no-outcome-line` alone — a PR known,
+/// a pushed branch and any other cause on record keep their class — and it
+/// is read off the step's own dispatch section, on OpenCode only.
+#[test]
+fn a_no_line_builder_whose_run_was_length_capped_has_its_own_step_class() {
+    use crate::observability::lifecycle::step;
+    let no_line = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
+    let capped = super::capture::no_outcome_line_length_capped(no_line.clone());
+    assert_eq!(
+        (capped.class(), capped.exit_code()),
+        (step::NO_OUTCOME_LINE_LENGTH_CAPPED.class, Some(0))
+    );
+    assert_eq!(capped.class(), "step-no-outcome-line-length-capped");
+    let opened = super::capture::no_outcome_line_with_pr(no_line);
+    assert_eq!(
+        super::capture::no_outcome_line_length_capped(opened).class(),
+        "step-no-outcome-line-pr-opened"
+    );
+    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
+    assert_eq!(
+        super::capture::no_outcome_line_length_capped(other).class(),
+        "step-exit-nonzero"
+    );
+
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step-builder-13521.log");
+    let header = |sweep: &str| {
+        format!("==== loom-daemon dispatch: t sweep_id={sweep} item=13521 step=builder ====\n")
+    };
+    let event = |kind: &str, reason: &str| {
+        format!(
+            r#"{{"type":"{kind}","timestamp":1797829400000,"sessionID":"ses_13521","part":{{"type":"step-finish","reason":"{reason}","tokens":{{"reasoning":31999,"output":1}}}}}}"#
+        )
+    };
+    let cut = format!(
+        "{}{}\n{}\n",
+        header("step-builder-13521-1"),
+        event("step_finish", "tool-calls"),
+        event("step_finish", "length")
+    );
+    std::fs::write(&log, &cut).unwrap();
+    assert!(super::capture::length_capped_in(&log, "step-builder-13521-1", Some("opencode")));
+    // Another runtime, an unknown runtime and another dispatch's section
+    // read no cap, even over the same events.
+    assert!(!super::capture::length_capped_in(&log, "step-builder-13521-1", Some("claude")));
+    assert!(!super::capture::length_capped_in(&log, "step-builder-13521-1", None));
+    assert!(!super::capture::length_capped_in(
+        &log,
+        "step-builder-13521-10",
+        Some("opencode")
+    ));
+    assert!(!super::capture::length_capped_in(
+        &dir.path().join("none.log"),
+        "step-builder-13521-1",
+        Some("opencode")
+    ));
+
+    // A run that went on past a cut, or stopped on its own, is no cap.
+    std::fs::write(&log, format!("{cut}{}\n", event("step_finish", "stop"))).unwrap();
+    assert!(!super::capture::length_capped_in(
+        &log,
+        "step-builder-13521-1",
+        Some("opencode")
+    ));
+    // The lease-renewal loop's own lines after the session's last event are
+    // not harness events: the cap still reads.
+    std::fs::write(&log, format!("{cut}lease renewed\n")).unwrap();
+    assert!(super::capture::length_capped_in(&log, "step-builder-13521-1", Some("opencode")));
+}
+
+/// #13521: the retained shape of a Builder step the harness cut on the
+/// model's output-length cap (sanitized; on `loom-crew-3`, 2026-12-08 to
+/// 2026-12-21, 46 of the 47 OpenCode Builder steps that exited 0 with no
+/// line ended this way, on `glm-5.4` with 31,866–32,000 reasoning tokens on
+/// the final message). Replayed through the step's own end, it closes under
+/// its own class and still records no outcome; the same events on another
+/// runtime, or a final that stopped on its own, keep `step-no-outcome-line`.
+#[test]
+#[serial]
+fn a_length_capped_builder_step_ends_under_its_own_class() {
+    const ITEM: u32 = 13_521;
+    for (runtime, final_reason, expected) in [
+        ("opencode", "length", "step-no-outcome-line-length-capped"),
+        ("opencode", "stop", "step-no-outcome-line"),
+        ("claude", "length", "step-no-outcome-line"),
+    ] {
+        let dir = tempdir().unwrap();
+        std::env::remove_var(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV);
+        let mut reg =
+            crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+        let id = format!("step-builder-{ITEM}-1");
+        let log = reg.compute_step_log_path(ITEM, StepRole::Builder);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // The session's own stream: a tool call, then a final message the
+        // cap ended with no text part (or, in the control, a `stop`).
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=builder ====\n\
+                 {{\"type\":\"step_start\",\"sessionID\":\"ses_13521\"}}\n\
+                 {{\"type\":\"tool_use\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"tool\",\"tool\":\"loom_read\"}}}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"step-finish\",\"reason\":\"tool-calls\"}}}}\n\
+                 {{\"type\":\"step_start\",\"sessionID\":\"ses_13521\"}}\n\
+                 {{\"type\":\"reasoning\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"reasoning\",\"text\":\"…\"}}}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"step-finish\",\"reason\":\"{final_reason}\",\"tokens\":{{\"reasoning\":31999,\"output\":1}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        reg.entries.insert(
+            id.clone(),
+            SweepInfo {
+                runtime: runtime.into(),
+                ..SweepInfo::test_fixture(
+                    id.clone(),
+                    SweepKind::Step {
+                        item: ITEM,
+                        role: StepRole::Builder,
+                    },
+                    2_147_483_640,
+                    log,
+                )
+            },
+        );
+        // A stand-in for `loom-daemon lease pr reap`, so the end's reap is a no-op.
+        let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+        std::fs::write(&fake_daemon, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_daemon, perms).unwrap();
+        let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+        let line =
+            reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)), None);
+        assert!(line.is_none(), "{runtime}/{final_reason}: the session wrote no line");
+
+        let journal =
+            crate::sweep_outcomes::default_role_tick_telemetry_path(&reg.config.workspace_root);
+        let named = |records: &[crate::telemetry::RoleTickOutcomeRecord]| {
+            records
+                .iter()
+                .find(|r| r.sweep_id.as_deref() == Some(id.as_str()))
+                .cloned()
+        };
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+                named(&crate::sweep_outcomes::read_all_role_tick_outcomes(&journal)).is_some()
+            }),
+            "{runtime}/{final_reason}: the step's record: {}",
+            journal.display()
+        );
+        let record = named(&crate::sweep_outcomes::read_all_role_tick_outcomes(&journal)).unwrap();
+        assert_eq!(record.result, crate::telemetry::RoleTickResult::Failure);
+        assert_eq!(record.failure_class.as_deref(), Some(expected), "{runtime}/{final_reason}");
+        assert_eq!(record.step_class.as_deref(), Some("none"));
+        let _ = super::ended::take(&reg.config.workspace_root);
+    }
+}
+
 /// #17036: a PR the daemon opened from the session's pushed branch is its
 /// own step class, and a recovery the adopt path refused names the branch —
 /// only where the end had said no more than "no PR": a cause on record that
@@ -4494,7 +4749,8 @@ fn a_recovered_pr_releases_as_a_verdict_to_the_captain() {
 #[serial]
 fn a_step_falls_back_a_model_rung_when_the_configured_class_is_exhausted() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
     write_config(
         dir.path(),
         r#"{"autonomous": {"roleRunner": {"roleModels": {"judge": "fable"}},
@@ -4516,7 +4772,7 @@ fn a_step_falls_back_a_model_rung_when_the_configured_class_is_exhausted() {
     std::fs::write(tokens.join(".bad_tokens"), marks).unwrap();
 
     let request = StepSpawnRequest::new(9_101, StepRole::Judge);
-    let (outcome, signals) = capture(|| reg.spawn_step(&request));
+    let (outcome, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
     let outcome = outcome.unwrap();
     let recorded = assert_child_wrote(&record, "--model");
     let lines: Vec<&str> = recorded.lines().collect();
@@ -4536,7 +4792,7 @@ fn a_step_falls_back_a_model_rung_when_the_configured_class_is_exhausted() {
     assert_eq!(span.attributes["loom.step.model_fallback_from"], "fable");
     assert_eq!(span.attributes["loom.step.model_fallback_reason"], "no-account-for-class");
     assert_eq!(span.attributes["loom.dispatch.admission_result"], "spawned");
-    cancel_all(&mut reg);
+    cancel_all_shared(&registry);
     let _ = outcome;
 }
 
@@ -4548,7 +4804,8 @@ fn a_step_falls_back_a_model_rung_when_the_configured_class_is_exhausted() {
 #[serial]
 fn a_step_without_the_fallback_block_launches_the_configured_model() {
     let dir = tempdir().unwrap();
-    let (mut reg, record) = fixture_registry(dir.path());
+    let (reg, record) = fixture_registry(dir.path());
+    let registry = Arc::new(Mutex::new(reg));
     write_config(
         dir.path(),
         r#"{"autonomous": {"roleRunner": {"roleModels": {"judge": "fable"}}}}"#,
@@ -4566,7 +4823,7 @@ fn a_step_without_the_fallback_block_launches_the_configured_model() {
     std::fs::write(tokens.join(".bad_tokens"), marks).unwrap();
 
     let request = StepSpawnRequest::new(9_102, StepRole::Judge);
-    let (outcome, signals) = capture(|| reg.spawn_step(&request));
+    let (outcome, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&registry, &request));
     outcome.unwrap();
     let recorded = assert_child_wrote(&record, "--model");
     let lines: Vec<&str> = recorded.lines().collect();
@@ -4584,7 +4841,7 @@ fn a_step_without_the_fallback_block_launches_the_configured_model() {
     assert!(!span
         .attributes
         .contains_key("loom.step.model_fallback_from"));
-    cancel_all(&mut reg);
+    cancel_all_shared(&registry);
 }
 
 /// #15413: the observed end maps onto the evidence the failed-Builder notice
@@ -4941,4 +5198,213 @@ fn managed_codex_settles_a_doctor_grant_at_the_worker_boundary() {
         grant_preflight("# LOOM_CLI_START runtime=codex transport=direct", false, false, nonce),
         Some(Ok(()))
     );
+}
+
+/// #16601: a Builder that edited its managed worktree and then died on the
+/// captured 1302 leaves the worktree and its uncommitted sentinel exactly as
+/// they are, and the pair's ledger entry takes the relaunch: pinned to the
+/// runtime the launch ran on, after the refused key's own cooldown, charged
+/// nothing (no fast-fail ladder, no repeat-cap run). Abandoned — no runtime
+/// that can see the worktree could take it — the retry ends, the window
+/// stands, and the worktree stays.
+#[test]
+#[serial]
+fn a_rate_limited_builder_keeps_its_worktree_and_arms_its_relaunch() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::step_dispatch::outcome_ledger::{self, CooldownCause, Effect};
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    const ITEM: u32 = 16_601;
+    let id = "step-builder-16601-1";
+    let dir = tempdir().unwrap();
+    let mut reg =
+        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+    let pool = paths::per_repo_api_keys_dir(&reg.config.workspace_root);
+    keys::add(&pool, "loomtest", "rate-seat", "LOOM_TEST_KEY_16601", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "rate-seat",
+    });
+    let step = [
+        r#"{"type":"text","text":"Editing capture.rs"}"#,
+        r#"{"type":"tool_use","tool":"loom_edit","input":{"path":"capture.rs"}}"#,
+        r#"{"type":"tool_result","tool":"loom_edit","output":"ok"}"#,
+        r#"{"type":"step_finish","tool":"loom_edit"}"#,
+    ]
+    .join("\n");
+    let log = reg.compute_step_log_path(ITEM, StepRole::Builder);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=builder ====\n\
+             {LAUNCH_RECORD_PREFIX}{launch}\n# LOOM_CLI_START runtime=opencode\n\
+             {step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"
+        ),
+    )
+    .unwrap();
+    reg.entries.insert(
+        id.to_string(),
+        SweepInfo {
+            token_name: UNKNOWN_TOKEN_NAME.to_string(),
+            runtime: "opencode".into(),
+            ..SweepInfo::test_fixture(
+                id.to_string(),
+                SweepKind::Step {
+                    item: ITEM,
+                    role: StepRole::Builder,
+                },
+                2_147_483_640,
+                log,
+            )
+        },
+    );
+    // The managed worktree the refused session edited: an uncommitted
+    // sentinel, nothing committed, no PR.
+    let worktree = crate::worktree_root::worktree_root_readable(&reg.config.workspace_root)
+        .join(format!("issue-{ITEM}"));
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    let sentinel = worktree.join("src").join("sentinel");
+    std::fs::write(&sentinel, "edited before the 1302").unwrap();
+    let read_sentinel = || std::fs::read_to_string(&sentinel).unwrap();
+
+    // The reaper's death pass: the exit-time provider feedback, then the end.
+    reg.apply_provider_health_feedback(&id.to_string(), Some(1));
+    let line =
+        reg.end_step(id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
+    assert!(line.is_none(), "the provider ended the session before it wrote a line");
+    assert_eq!(read_sentinel(), "edited before the 1302", "the end leaves the worktree alone");
+
+    // The ledger's input: the refusal with the mark's key and deadline, on
+    // the runtime the launch ran.
+    let queued = super::ended::take(&reg.config.workspace_root);
+    let [ended] = queued
+        .try_into()
+        .expect("one ended step queued for the ledger");
+    assert_eq!(ended.provider_refusal, Some(ProviderRefusal::RateLimited));
+    let cooldown = ended
+        .attempt
+        .rate_limit
+        .clone()
+        .expect("the rate limit's mark rides to the ledger (#16601)");
+    assert!(
+        cooldown
+            .resets_at
+            .is_some_and(|at| at > u64::try_from(Utc::now().timestamp()).unwrap()),
+        "the mark named the key's deadline: {cooldown:?}"
+    );
+    assert_eq!(ended.attempt.runtime.as_deref(), Some("opencode"));
+    let run = crate::step_dispatch::step_end::run_of(&ended, None, None);
+    assert_eq!(run.outcome.reason, outcome_ledger::RATE_LIMITED);
+
+    struct NoForge;
+    impl crate::step_dispatch::reeval_ladder::BodyForge for NoForge {
+        fn body(&mut self, _: u64) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn set_body(&mut self, _: u64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let rec = reg.record_step_outcome(&run, &mut NoForge);
+    assert_eq!(rec.effect, Effect::Uncharged, "no item-failure attempt is charged");
+    assert!(!rec.repeat_capped);
+    let now = Utc::now();
+    assert_eq!(
+        reg.step_relaunch(ITEM, StepRole::Builder),
+        Some(RelaunchPlan::Pinned {
+            runtime: "opencode".into()
+        }),
+        "the next draw of the pair on this host is the relaunch, on the runtime it ran on"
+    );
+    let cooldowns = reg.step_cooldowns(now);
+    assert!(
+        cooldowns.is_cooling(ITEM, StepRole::Builder, now),
+        "not before the key's deadline"
+    );
+    assert_eq!(cooldowns.cause(ITEM, StepRole::Builder), Some(CooldownCause::RateLimitRetry));
+    assert_eq!(
+        cooldowns.until(ITEM, StepRole::Builder),
+        chrono::DateTime::from_timestamp(i64::try_from(cooldown.resets_at.unwrap()).unwrap(), 0),
+        "the window is the refused key's own deadline"
+    );
+
+    // Abandoned: the retry ends, the window stands, and the worktree is left
+    // exactly as the refused session left it.
+    reg.abandon_rate_limit_retry(ITEM, StepRole::Builder);
+    assert_eq!(reg.step_relaunch(ITEM, StepRole::Builder), None);
+    assert!(
+        reg.step_cooldowns(now)
+            .is_cooling(ITEM, StepRole::Builder, now),
+        "no immediate retry: the window stands"
+    );
+    assert_eq!(read_sentinel(), "edited before the 1302");
+    assert!(worktree.is_dir());
+}
+
+/// #16601: a relaunch prepares no private clone — `contain` refuses with the
+/// relaunch's obligation, since a private-clone session cannot see the
+/// worktree the refused launch left its edits in — and the refusal stays the
+/// ordinary `runtime_rejected`, whose line the spawn reads the note off to
+/// abandon the retry.
+#[test]
+fn a_relaunch_refuses_containment_and_keeps_its_ordinary_refusal_token() {
+    use crate::runtime_admission::{RuntimeRejection, RuntimeSource, CONTAINMENT_SATISFIES};
+    use crate::runtime_preference::ContainmentPreparer;
+    use crate::step_dispatch::rate_limit_retry::CONTAINMENT_NOTE;
+    use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
+
+    let rejection = RuntimeRejection {
+        role: "builder".into(),
+        runtime: "codex".into(),
+        source: RuntimeSource::Preference,
+        unmet_capabilities: vec![CONTAINMENT_SATISFIES.into()],
+        reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
+    };
+    assert!(rejection.containment_eligible());
+    let mut preparer = Preparer::new(
+        Path::new("/ws"),
+        JobKind::Sweep,
+        Some(16_601),
+        "step-builder-x".into(),
+        Box::new(|_, _| None),
+    );
+    preparer.bar_containment(CONTAINMENT_NOTE);
+    let refused = preparer
+        .contain("builder", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(refused.refusal_line().contains(CONTAINMENT_NOTE), "{refused}");
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+}
+
+/// #16601: a fallback relaunch's given-up runtimes join the request's own
+/// exclusions once, and a pinned relaunch or an ordinary launch adds none
+/// without copying the request's list.
+#[test]
+fn a_fallback_relaunchs_given_up_runtimes_join_the_launch_exclusions() {
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    let mut request = StepSpawnRequest::new(16_601, StepRole::Judge);
+    assert!(matches!(launch_exclusions(&request, None), std::borrow::Cow::Borrowed(_)));
+    request.exclude_runtimes = vec!["claude".into()];
+    let fallback = RelaunchPlan::Fallback {
+        excluded: vec!["claude".to_string(), "codex".to_string()],
+    };
+    assert_eq!(
+        launch_exclusions(&request, Some(&fallback))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["claude", "codex"],
+        "each runtime once"
+    );
+    let pinned = RelaunchPlan::Pinned {
+        runtime: "codex".into(),
+    };
+    assert!(matches!(
+        launch_exclusions(&request, Some(&pinned)),
+        std::borrow::Cow::Borrowed(_)
+    ));
 }

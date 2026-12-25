@@ -926,8 +926,8 @@ write-scope probe on this route: it would consult the reader for a
 credential that never carries the write. The broker verifies the caller
 (`fleet-roles` profile), the repository (`curation-policy.json`) and the
 target server-side before its first mutation, performs the eligible issue's
-`loom:blocked` → `loom:curated` transition itself (label edit first; a
-failed edit posts no comment), and deduplicates the marker comment by
+unpark itself (label edit first; a failed edit posts no comment), and
+deduplicates the marker comment by
 loom's own `<!-- loom:blocker-cleared:#N -->` marker — so a comment posted
 locally and one posted through the broker suppress each other, under any
 idempotency key. Loom's idempotency keys are stable per projection: one
@@ -946,13 +946,53 @@ merge-queue status poster already uses (#12679): `GITHUB_WRITE_BROKER_URL`
 `Authorization` header. The key resolves before any forge read, so its
 absence is the actionable error.
 
+**Two unpark destinations (#17441).** The operator ruling of 2026-12-18
+authorizes the triage destination on both routes, inside the existing scoped
+operation: the request keeps its four fields and names no destination. The
+broker reads the dependent's own labels and applies the local route's rule
+(`notify_cleared_blockers.rs`): `loom:blocked` goes and exactly one stage
+label remains. An issue that still carries `loom:triage` keeps it — a
+`loom:curated` beside it is removed — so a park that preceded a finished
+curation pass, or a Champion send-back, returns to Curator with no points
+label or curation marker; with no `loom:triage`, `loom:curated` is kept when
+present and restored when lost. The notice says which happened.
+Under the repository lock, the local writer rechecks the issue body, comment
+thread and cited blockers. A change in the evidence defers the release. The
+writer also checks the split children before removing a finished tracker's
+queue label. It routes on the live stage labels, confirms the destination
+before clearing the hold and verifies it again before posting the notice.
+
+Before releasing the hold, the local writer saves the pending notice under
+the user's state directory, keyed by forge, repository and dependent issue.
+A repeated close event for a cited blocker, or `--resweep` on the same host
+and user account, can then find the notice after the issue leaves the
+blocked listing. Recovery checks trusted comments for the delivery marker
+and verifies the current park and stage before posting. It never edits labels.
+A notice whose issue has since moved past the stage it was to announce — a
+later stage label and no `loom:triage` after a return to Curator, or the
+queue label back on a finished split tracker — is retired with the reason
+reported instead of posted (#17728). A label mismatch alone keeps it, and a
+dry run retires nothing.
+
+The fleet client uses the writer's optional response field
+`unpark: {destination, added, removed}` for the report and label journal.
+`destination` is `loom:triage` or `loom:curated`, and `added` and `removed`
+list the confirmed label changes. A replay can report its destination but
+does not journal another edit. A legacy response with only `unblocked: true`
+reports the release without a destination or label journal. The server-side
+routing and response are tracked in [2am#9829](https://github.com/2AMLogic/2am/issues/9829).
+
+The same eligibility rules and notification deduplication continue to apply
+on each route. Releasing the hold never promotes work.
+
 Documented divergences from the local writer, all forced by the scoped op
-contract: the broker's comment carries the shared opening line and Unparked
-wording but not loom's per-reason bullets; the broker's transition gate
-(`loom:blocked` and none of `loom:operator`/`loom:frozen`/`external`) is
-looser than loom's `unpark_eligible`, so a fleet notification may unpark an
-issue a local run would leave held; and one comment lands per closed
-blocker rather than one comment carrying several markers.
+contract: the broker's comment carries the shared opening line and the
+Unparked wording of whichever destination it routed to, but not loom's
+per-reason bullets; the broker's transition gate (`loom:blocked` and none of
+`loom:operator`/`loom:frozen`/`external`) is looser than loom's
+`unpark_eligible`, so a fleet notification may unpark an issue a local run
+would leave held; and one comment lands per closed blocker rather than one
+comment carrying several markers.
 
 **Both binaries take the fleet route (#15254).** The fleet runs
 `loom-daemon curation-complete` (the Curator role) and `loom-daemon
@@ -1246,7 +1286,8 @@ The whole process chain stays on the binary that was selected:
 
 | Step | How it stays on that binary |
 | --- | --- |
-| `lease ensure` -> `sweep-lease-publish.sh`, `sweep-lease-renew.sh start` | `pin_running_binary` gives both scripts `LOOM_DAEMON_BIN=<current_exe>` unless the caller already exported one |
+| `lease ensure` -> `sweep-lease-publish.sh`, `sweep-lease-renew.sh start` | `pin_running_binary` gives both scripts `LOOM_DAEMON_BIN=<current_exe>` unless the caller already exported one; with neither script installed, the same binary's `lease publish` and `lease renewer start` run directly (#17628, #17629) |
+| `sweep-lease-publish.sh publish` and `sweep-lease-renew.sh start\|renew-once` | each `exec`s the verb on `${LOOM_DAEMON_BIN:-loom-daemon}` once its `--help` probe answers (§15.1.1, §15.1.3); the verb's exit status is final |
 | the scripts' `forge may-write`, `forge trusted-comments`, `forge token`, `forge check-branch`, `lease renewer ...` | read `${LOOM_DAEMON_BIN:-loom-daemon}`; `loom-tools` serves each of those verbs |
 | issue-state and lease-comment GETs in the scripts | when the selected `loom-tools` serves `lease read`, it routes those GETs through the mode gate and the forge facade; the daemon and older binaries retain the scripts' original read adapters |
 | the re-exec through `lease renewer sanitize-exec` and the detached renewal loop | inherit the exported variable |
@@ -1263,14 +1304,150 @@ the wrapper switch-over, #14398); (3) otherwise a `loom-tools` that answers
 binary the scripts keep their existing fail-open (publish, renew) and
 fail-closed (fence, exit 6) answers.
 
+#### 15.1.1 The native publisher behind `sweep-lease-publish.sh` (#17628)
+
+`sweep-lease-publish.sh publish` is now a thin `exec` stub over
+`lease publish` (`cli/lease_publish.rs`), served by `loom-daemon lease` and
+`loom-tools lease` alike. The script probes the binary `loom_select_lease_bin`
+selected with `lease publish --help`; when it answers, the invocation is
+handed over unchanged (`exec "$LOOM_DAEMON_BIN" lease publish "$@"` after
+`shift`) and the verb's exit status is final: a refused, failed or unconfirmed
+publish never falls back to a second POST. The Rust verb owns marker parsing
+(the parsers every other lease verb shares: `parse_lease_marker_line`,
+`parse_yield_marker_line`), host resolution, forge access (GitHub through `gh`,
+Gitea through its API with the credential's own login as the trust identity,
+#14941), the write through the shared comment writer (#14940), and the publish
+decision: the earlier-peer and yielded-identity refusals, claim-then-verify-
+order (#14376) and the one-line `<host> <sweep-id>` stdout.
+
+**Retirement condition for the shell publisher.** The shell publisher that
+follows the `exec` in `sweep-lease-publish.sh` is the compatibility path for a
+checkout with no compatible binary (operator ruling `keep-fallback`, #17628:
+an installed publisher may still post with `gh` alone). It may be deleted,
+leaving a plain `exec` stub, only when **both** hold:
+
+1. `REQUIRES_DAEMON` (`loom-daemon/src/install_compat.rs`) is at least the
+   first release that ships `lease publish`, and a `loom-tools` older than
+   that release is likewise unsupported, so an install cannot pair the new
+   script with an older binary; and
+2. every supported install mode that receives `sweep-lease-publish.sh` also
+   provisions a publish-capable `loom-daemon` or `loom-tools` (a version floor
+   alone does not cover a host with neither).
+
+Until both are shown true the fallback stays, and the behaviour it still
+implements is tested in shell against the fallback
+(`test-sweep-lease-publish.sh`, including its no-binary cases); the behaviour
+the native path owns is tested in Rust (`cli/lease_publish/tests.rs`,
+`cli/lease_ensure/tests.rs`) and through the `.sh` itself
+(`test-sweep-lease-publish-native.sh`, run by
+`loom-daemon/tests/lease_publish_cli.rs`). `lease ensure` and its deferred
+retry reach the native publisher in-process when the installed checkout
+carries no publish script at all.
+
+#### 15.1.2 The native fence behind `sweep-lease-fence.sh` (#17630)
+
+`sweep-lease-fence.sh check` is likewise a thin `exec` stub over
+`lease fence` (`cli/lease_fence.rs`), served by `loom-daemon lease` and
+`loom-tools lease` alike. The script probes the binary `loom_select_lease_bin`
+selected with `lease fence --help`; when it answers, the invocation is handed
+over unchanged (`exec "$LOOM_DAEMON_BIN" lease fence "$@"` after `shift`) and
+the verb's exit status is final: no result, `1`, `3`, `4`, `5` or `6`, falls
+back to the shell fence. The Rust verb owns marker parsing (the parsers every
+other lease verb shares: `parse_lease_marker_line`, `parse_yield_marker_line`),
+host resolution, the trusted comment read (the same `read_records` walk as the
+publisher and `co-occupancy`, so under `loom-tools` it goes through the same
+route as `lease read`), the renewer heartbeat read (#16969), the branch probe
+(`forge check-branch --closed-pr-head` run in-process, after the same
+own-upstream lookup the script made) and the verdict: the yield exclusion
+(#6485), the EXPIRED / SUPERSEDED answers (#6309, #6783, #15043), the exit
+precedence `5` > `3`/`4` > `6` > `0` and the one `VERDICT:` line. Both legs
+always run (#10027). A `mode` `loom-tools` cannot resolve fails the lease leg
+open, as on any unreadable listing, and lets the branch leg decide: neither a
+bare exit 0 nor the generic error exit may stand in for the fence's own code.
+
+**Retirement condition for the shell fence.** The shell fence that follows the
+`exec` in `sweep-lease-fence.sh` is the compatibility path for a checkout with
+no compatible binary (operator ruling `keep-fallback`, #17628, applied to the
+fence through the issue's own clause). It may be deleted, leaving a plain
+`exec` stub, only when **both** hold:
+
+1. `REQUIRES_DAEMON` (`loom-daemon/src/install_compat.rs`) is at least the
+   first release that ships `lease fence`, and a `loom-tools` older than that
+   release is likewise unsupported, so an install cannot pair the new script
+   with an older binary; and
+2. every supported install mode that receives `sweep-lease-fence.sh` also
+   provisions a fence-capable `loom-daemon` or `loom-tools` (a version floor
+   alone does not cover a host with neither).
+
+Until both are shown true the fallback stays with the behaviour it had at
+`b182a0ba2`: with no binary at all a branch never pushed answers `6`
+(BRANCH_PROBE_UNAVAILABLE) and this worktree's own upstream answers `0`, the
+lease check passing as unverifiable in both; a binary that predates the verb
+still serves `forge check-branch` and `forge trusted-comments`, so the script
+works in full against it. That behaviour is tested in shell against the
+fallback (`test-sweep-lease-fence.sh`, `test-sweep-lease-fence-race.sh`,
+`test-sweep-lease-convergence.sh`, whose stand-in daemon has no fence verb);
+the behaviour the native path owns is tested in Rust
+(`cli/lease_fence/tests.rs`) and through the `.sh` itself
+(`test-sweep-lease-fence-native.sh`, run by
+`loom-daemon/tests/lease_fence_cli.rs`).
+
+#### 15.1.3 The native renewal behind `sweep-lease-renew.sh` (#17629)
+
+`sweep-lease-renew.sh start` and `renew-once` are likewise thin `exec` stubs
+over `lease renewer start | renew-once` (`cli/lease_renew.rs`), served by
+`loom-daemon lease` and `loom-tools lease` alike. The script probes the
+selected binary with `lease renewer start --help` (and `renew-once --help`);
+when it answers, the invocation is handed over unchanged and the verb's exit
+status is final, so a failed or refused cycle never falls back to a second
+PATCH and no shell loop is forked after it. `stop`, `stop-issue` and
+`release` were already delegates. The Rust verbs own what the shell loop
+owned: the watched-process walk and its start-time identity (#4691, #7825),
+the age cap, the per-cycle gate and terminal receipt (#10229, #16947), the
+heartbeat `sweep-lease-fence.sh` reads (#16969), the one-cycle PATCH with its
+cached window and re-list fallbacks (#10021), the own-yield guard (#6485),
+both forges (GitHub through the `gh` facade on the shell's credential ladder
+— `forge token` per call, App-permission recovery, a mismatched
+`GH_CONFIG_DIR`, the personal rungs — and Gitea through its API, #14941),
+and the stderr diagnostics, `lease-credential-*` and `lease-cache=` included.
+
+**Retirement condition for the shell renewal path.** The shell loop and
+cycle that follow the `exec` in `sweep-lease-renew.sh` are the compatibility
+path for a checkout with no compatible binary (operator ruling
+`keep-fallback`, #17628, applied to the renewal as well). They may be deleted,
+leaving a plain `exec` stub, only when **both** hold:
+
+1. `REQUIRES_DAEMON` (`loom-daemon/src/install_compat.rs`) is at least the
+   first release that ships `lease renewer start`, `renew-once` and `loop`,
+   so an install cannot pair the new script with an older binary; and
+2. every supported install mode that receives `sweep-lease-renew.sh` also
+   provisions a renewal-capable `loom-daemon` or `loom-tools` (a version floor
+   alone does not cover a host with neither).
+
+Until both are shown true the fallback stays, tested in shell against a
+trust stub that models an older binary (`test-sweep-lease-renew.sh`,
+`test-sweep-lease-renew-lifecycle.sh`, `test-sweep-lease-convergence.sh`) and
+for fd hygiene against the built binary (`test-sweep-lease-renew-fd-hygiene.sh`,
+which samples the native loop, or the shell loop and its `sleep` child). The
+native path is tested in Rust (`cli/lease_renew/tests.rs`,
+`cli/lease_renew/forge.rs`) and through the `.sh` itself
+(`test-sweep-lease-renew-native.sh`, run by
+`loom-daemon/tests/lease_renew_cli.rs` for each binary); `lease ensure`, its
+deferred retry, the dispatch-time start and a roll's one-shot refresh reach
+the native verbs when the installed checkout carries no renew script.
+
 ### 15.2 Per-verb outcome by mode
 
 | Verb | `fleet` | `local-daemon` / `session` | Mode gate | A mode error |
 | --- | --- | --- | --- | --- |
 | `ensure` | reads on the exported gateway / reader pool and publishes on the scoped writer | reads and posts on the person's own credential; inherited fleet variables are dropped before any child sees them | yes, unless the environment settles it (no agent session, or already dispatched: the message prints and nothing starts) | printed, exit **0** (it "always exits 0"; a lease is evidence, never a precondition) |
 | `co-occupancy` | reads the lease comments | same, own credential | yes | printed, exit **0** (its exit 1 means "refuse the shared worktree" to `worktree.sh`, so a mode error must not alias it) |
+| `publish` (#17628) | reads the lease comments and posts the lease on the scoped writer | same operations on the person's own credential | yes | printed, exit **2**, empty stdout: nothing was posted, and exit 0 would report an identity the caller would start renewal on |
+| `fence` (#17630) | reads the lease comments on the gateway / reader pool; the branch probe is `git` | same read on the person's own credential | yes, unless the argv is a usage error | the lease leg fails **open** with the reason and the **branch leg decides** (`5` or `6` or `0`): never a bare "failing open" exit 0, whose branch was never asked |
 | `release` | reads on the gateway / reader pool, stops this host's renewers, posts the yield on the scoped writer (#9548) | same operations on the person's own credential | yes | exit **1** (it already exits 1 when the comments are unreadable) |
 | `renewer claim\|check\|release\|stop\|sanitize-exec` | local files and the process table only | same | no | n/a |
+| `renewer start` (#17629) | forks the detached loop, which reads on the gateway / reader pool and PATCHes on the scoped writer | same operations on the person's own credential | yes (nothing is forked on a mode error) | exit **1**: no loop is reported that could not renew |
+| `renewer renew-once` (#17629) | reads the lease comments, PATCHes the lease on the scoped writer | same operations on the person's own credential | yes | exit **1**, the cycle's own read-failure status |
 
 A session-mode `ensure` is the same code as the fleet one: the route only
 changes which credential the `gh` calls the scripts and handlers run on, and
@@ -1284,14 +1461,16 @@ pre-push fence reads comments through the same route.
 | Consumer | Call | Binary |
 | --- | --- | --- |
 | `worktree.sh` (Builder claim) | `lease ensure`, `lease co-occupancy` through `_WT_DAEMON_BIN` | unchanged: whichever `worktree.sh` resolved (#14397 owns its resolution) |
-| Builder pre-push / PR-open | `sweep-lease-fence.sh check` | `loom_select_lease_bin` |
-| `/loom:sweep` | `sweep-lease-publish.sh`, `sweep-lease-renew.sh start\|stop\|release`, `sweep-lease-fence.sh` | `loom_select_lease_bin`; unchanged on a host with a `loom-daemon` |
+| Builder pre-push / PR-open | `sweep-lease-fence.sh check` (an `exec` stub over `lease fence`, §15.1.2) | `loom_select_lease_bin` |
+| `/loom:sweep` | `sweep-lease-publish.sh` (an `exec` stub over `lease publish`, §15.1.1), `sweep-lease-renew.sh start\|renew-once\|stop\|release` (`start` and `renew-once` are `exec` stubs over `lease renewer`, §15.1.3), `sweep-lease-fence.sh` (an `exec` stub over `lease fence`, §15.1.2) | `loom_select_lease_bin`; unchanged on a host with a `loom-daemon` |
 
 ### 15.4 Served commands and tests
 
-`install_compat::TOOLS_COMMANDS` gains `lease ensure`, `lease co-occupancy`,
-`lease release`, the script delegate `lease read`, and `lease renewer`; the unit test in `bin/loom_tools.rs` fails
-if the list and the clap tree disagree. `loom_tools_slice.rs` checks the
+`install_compat::TOOLS_COMMANDS` gains `lease ensure`, `lease publish`,
+`lease fence`, `lease co-occupancy`, `lease release`, the script delegate
+`lease read`, and `lease renewer`; the unit test in `bin/loom_tools.rs` fails if the list and
+the clap tree disagree, and `lease_keeps_the_daemon_argv_and_classifies_by_effect`
+gates `publish` by effect. `loom_tools_slice.rs` checks the
 issue-lease capability entries and exercises both lease families.
 
 `defaults/scripts/tests/test-loom-tools-lease.sh` (run by
@@ -1310,7 +1489,20 @@ that valid data alone cannot pass the route assertions. A read-only
 credential is refused by `forge may-write` (no lease posted or yielded). The existing
 `test-sweep-lease-{publish,renew,renew-lifecycle,renew-fd-hygiene,fence,
 fence-race,convergence}.sh` and `test-worktree-lease-co-occupancy.sh` suites
-run unchanged.
+run unchanged; since #17628 the publish legs of this suite and of
+`test-sweep-lease-gitea.sh` run through the native publisher (the stub forge
+answers the shared comment writer's `--input` POST and the loser's DELETE).
+`test-sweep-lease-publish.sh` keeps the shell fallback under test through a
+trust stub that models an older binary, plus its explicit no-binary cases
+(ordinary write accepted: 0, identity, 1 POST; strict: 2, empty, 0 POSTs;
+write rejected: 2, empty, 0 POSTs). Since #17630 the fence legs of this suite
+run through the native fence, as does
+`test-sweep-lease-fence-native.sh` (run by
+`loom-daemon/tests/lease_fence_cli.rs` against both built binaries): every
+exit code, the pass and yield cases, the heartbeat warning, the own-upstream
+case and the `VERDICT` line through the `.sh`, plus the two no-binary rows
+and an older selected binary keeping the shell fence. The fence's branch
+probe is answered by `loom-tools` against a local origin.
 
 ## 16. Phase 3b: the remaining merge-queue actions (#14520)
 

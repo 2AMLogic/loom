@@ -32,6 +32,28 @@
 //!   else **ambient `gh` auth** when no GitHub App is configured at all (a
 //!   standalone install). That is the one place this file pins the writer on
 //!   a read (`tests/writer_read_guard.rs`).
+//! - **A gateway-only host** — no reader in the roster, a gateway profile
+//!   configured for the store's owner — is not such a host for a *cacheable*
+//!   read (2AMLogic/loom#17514, decided 2026-12-21): the gateway is its read
+//!   route, so a `fleet.json` read the gateway cannot answer (down,
+//!   withdrawn for an outage, refusing, missing after key refresh) is **shed**
+//!   and the caller keeps its last copy, never run on the writer. That is the break-glass decision of
+//!   2AMLogic/2am#4581 (drop the direct fallback; "a gateway outage stops
+//!   `fleet_store` until the gateway is back") and the #12394 ruling; the
+//!   store still never *depends* on the gateway, since it serves its last
+//!   copy, and the store-independent unset stays the host-local
+//!   `.loom-local/local.json` (`"forge": {"gateway": null}`). In the 24 h to
+//!   2026-12-21T04:57Z this fallback was 560 direct reads fleet-wide against
+//!   12,293 through the gateway.
+//! - **The fresh claim read stays on that no-pool leg** ([`GhTransport::get_fresh`]):
+//!   it never uses the gateway (2am#15098, a claim must not be answered from
+//!   a relay cache), so a gateway-only host has no reader route for it
+//!   either, and shedding it would stop the workspace resync on every fleet
+//!   host. It is the one store read that still reaches the writer there (at
+//!   most 119 charged requests per 24 h fleet-wide in the same window: the
+//!   72 failed and 47 charged direct rows, less any cacheable ones);
+//!   whether that is acceptable, or the claim should go through the relay
+//!   instead, is an operator call recorded on 2AMLogic/2am#4815.
 //! - **Writes** always run on the writer.
 //!
 //! Every call runs through [`crate::gh_invocation::GhInvocation`] (#10089),
@@ -64,8 +86,8 @@ const MAX_READERS_TRIED: usize = 8;
 /// The next usable reader for the transport's repo: `(GH_CONFIG_DIR, app id)`.
 type NextReader = dyn Fn() -> Option<(PathBuf, String)>;
 
-/// The live gateway profile directory for an owner, if any.
-type GatewayLookup = dyn Fn(&str) -> Option<PathBuf>;
+/// The gateway's configured policy and published profile for an owner.
+type GatewayLookup = dyn Fn(&str) -> crate::forge_gateway::ProfileStatus;
 
 /// `(app id, owner/repo, failure, why)` → withdraw that reader.
 type WithdrawReader = dyn Fn(&str, &str, Failure, &str);
@@ -138,8 +160,8 @@ pub struct GhTransport {
     bootstrap_error: RefCell<Option<String>>,
     writer: RefCell<Option<Credential>>,
     last_used: RefCell<Option<Credential>>,
-    /// The live gateway profile directory for an owner (2am#4367 P4);
-    /// [`crate::forge_gateway::profile_for`] in production.
+    /// Looked up for each cacheable read so a transport follows its owner's
+    /// configured policy and profile availability through refreshes.
     gateway: Box<GatewayLookup>,
 }
 
@@ -224,14 +246,13 @@ impl GhTransport {
             withdraw,
             writer: RefCell::new(None),
             last_used: RefCell::new(None),
-            gateway: Box::new(crate::forge_gateway::profile_for),
+            gateway: Box::new(crate::forge_gateway::profile_status),
         }
     }
 
     /// A transport whose reader pool is a test's (see
-    /// [`GhTransport::with_readers`]) and whose gateway lookup finds none:
-    /// a test must not route through whatever gateway profile the host
-    /// running it has live (2am#15098). The gateway tests inject their own.
+    /// [`GhTransport::with_readers`]) and which ignores host gateway profiles,
+    /// including withdrawn ones (2am#15098). The gateway tests inject their own.
     #[cfg(test)]
     pub(crate) fn with_test_readers(
         workspace_root: &Path,
@@ -241,7 +262,7 @@ impl GhTransport {
         withdraw: Box<WithdrawReader>,
     ) -> Self {
         let mut t = Self::with_readers(workspace_root, repo, pooled, next_reader, None, withdraw);
-        t.gateway = Box::new(|_| None);
+        t.gateway = Box::new(|_| crate::forge_gateway::ProfileStatus::Unconfigured);
         t
     }
 
@@ -380,17 +401,36 @@ impl GhTransport {
     /// it; any HTTP status is `Ok`.
     ///
     /// Never through the gateway: a claim read must not be answered from a
-    /// relay cache (2am#15098).
+    /// relay cache (2am#15098). So on a gateway-only host it keeps the
+    /// no-pool leg above (the writer): a shed here would stop the resync
+    /// claim on every fleet host (#17514, decided 2026-12-21).
     pub(crate) fn get_fresh(&self, api_path: &str) -> Result<Reply> {
         self.read_direct(api_path, None, None)
     }
 
     /// One cacheable store read (see the module docs): the github-read
     /// gateway first when one is live for the store's owner, else (or when it
-    /// cannot answer) [`Self::read_direct`].
+    /// cannot answer) [`Self::read_direct`]. On a gateway-only host there is
+    /// no direct route to fall back to: the read is shed (#17514).
     fn read(&self, api_path: &str, accept: Option<&str>, etag: Option<&str>) -> Result<Reply> {
-        if let Some(reply) = self.gateway_read(api_path, accept, etag) {
-            return Ok(reply);
+        let host = crate::forge_etag_store::effective_host(None);
+        let request = RouteRequest::gate(&self.repo, host.as_deref(), Resource::Core);
+        let now = SystemTime::now();
+        match crate::forge_gateway::gateway_decision(&request, now, &*self.gateway) {
+            RouteDecision::NoPool => return self.read_direct(api_path, accept, etag),
+            RouteDecision::Reader { dir, .. } => {
+                if let Some(reply) = self.gateway_read(dir, api_path, accept, etag, now) {
+                    return Ok(reply);
+                }
+            }
+            RouteDecision::Exhausted { .. } => {}
+        }
+        if !self.pooled {
+            anyhow::bail!(
+                "gh api {api_path} was shed: the gateway did not answer and no reader is behind \
+                 it for {} (the writer is never used for reads, #12394; 2am#4581)",
+                self.repo
+            );
         }
         self.read_direct(api_path, accept, etag)
     }
@@ -398,12 +438,9 @@ impl GhTransport {
     /// The cacheable read on the gateway profile, with its `If-None-Match`
     /// intact so the relay answers an unchanged file from its ETag cache.
     ///
-    /// `None` means "ask the readers instead": no live gateway for the owner,
-    /// or the gateway did not answer. A gateway that is down, slow, refuses
-    /// the credential or cannot see the repository never fails the read (the
-    /// store never *depends* on the gateway); a fault it signals itself
-    /// withdraws it, as for every other read. Only an answer (`2xx`/`304`)
-    /// is returned: a `404` is left to the readers, which judge coverage.
+    /// `None` leaves the read to any available readers. The gateway returns
+    /// an answer here for `2xx` or `304`. The readers judge coverage on a
+    /// `404`. A fault the gateway signals itself withdraws it.
     ///
     /// The serving route is the attempt's accounting row: `route=gateway`
     /// for this attempt, `route=direct_read` for a fallback's, each its own
@@ -411,18 +448,13 @@ impl GhTransport {
     /// withdraws the gateway, recorded with the withdrawal.
     fn gateway_read(
         &self,
+        dir: PathBuf,
         api_path: &str,
         accept: Option<&str>,
         etag: Option<&str>,
+        now: SystemTime,
     ) -> Option<Reply> {
         use crate::forge_gateway::{outage, GATEWAY_APP_ID};
-        let now = SystemTime::now();
-        let request = RouteRequest::gate(&self.repo, None, Resource::Core);
-        let Some(RouteDecision::Reader { dir, .. }) =
-            crate::forge_gateway::decide(&request, now, &*self.gateway)
-        else {
-            return None;
-        };
         let cred = Credential::ConfigDir {
             dir,
             label: format!("gateway app {GATEWAY_APP_ID}"),
@@ -436,7 +468,6 @@ impl GhTransport {
                 log::info!("fleet_store: gateway read of {api_path} failed ({e}); using readers");
                 if outage::escalate(outage::Fault::Rerun) == outage::Fault::Withdraw {
                     outage::withdraw_for_outage("fleet_store");
-                    crate::forge_gateway::note_outage_from_front();
                 }
                 return None;
             }
@@ -455,7 +486,6 @@ impl GhTransport {
         if fault.reruns() {
             if fault == outage::Fault::Withdraw {
                 outage::withdraw_for_outage("fleet_store");
-                crate::forge_gateway::note_outage_from_front();
             }
         } else if let Some(mut failure) = crate::forge_identity::classify_failure(
             &stderr,

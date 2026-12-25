@@ -619,6 +619,7 @@ fn refreshing_a_session_skips_unproved_mirrors_without_creating_anything() {
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     };
     refresh_session_mirrors(root.path(), &config);
     std::env::remove_var(MIRROR_ROOT_ENV);
@@ -653,6 +654,7 @@ fn planned_session() -> Config {
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     }
 }
 

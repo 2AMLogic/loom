@@ -660,7 +660,46 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
                 )
             })?,
     };
-    let response = if args.authorized.is_some() {
+    // #17593: an ordinary comment is offered to the github-write Worker
+    // first. A comment carrying a control marker, a Gitea checkout, and
+    // every install with the route off (the default) take the direct post
+    // below, unchanged.
+    if args.authorized_connection.is_none()
+        && args
+            .repo
+            .as_deref()
+            .is_none_or(crate::forge_slug::valid_slug)
+    {
+        use crate::forge_write_worker::{self as worker, Outcome};
+        let sent = append_dashboard_footer(&nwo, number, args.is_pr, &body);
+        match worker::try_comment(Path::new("."), &nwo, number, args.is_pr, &body, &sent) {
+            Outcome::Done(posted) => {
+                crate::telemetry::trace::journal::forge_output::record_ambient(
+                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+                );
+                println!("{}", posted.url);
+                return Ok(());
+            }
+            Outcome::Direct(why) => {
+                if let Some(note) = why.note() {
+                    eprintln!("loom-daemon forge comment: {note}");
+                }
+            }
+            Outcome::Retryable {
+                retry_after_s,
+                detail,
+                ..
+            } => {
+                eprintln!(
+                    "loom-daemon forge comment: {}",
+                    worker::retryable_message("the comment", retry_after_s, &detail)
+                );
+                std::process::exit(worker::EX_TEMPFAIL);
+            }
+            Outcome::MayExist(why) | Outcome::Failed(why) => anyhow::bail!("github-write: {why}"),
+        }
+    }
+    let posted = if args.authorized.is_some() {
         post_comment_authorized(
             crate::forge_cmd::gh_bin(),
             Some(Path::new(".")),
@@ -679,8 +718,17 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
             args.is_pr,
             &body,
         )
+    };
+    // #17578: the captain's budget said to wait — nothing was posted. Exit
+    // 75 (`EX_TEMPFAIL`), the callers' "retry later" (post-verdict.sh
+    // re-queues the verdict on it), never a failure.
+    if let Err(e) = &posted {
+        if crate::fleet_dispatch::write_permit::Settled::is_deferral(e) {
+            eprintln!("loom-daemon forge comment: {e}");
+            std::process::exit(crate::fleet_dispatch::write_permit::EXIT_DEFERRED);
+        }
     }
-    .map_err(anyhow::Error::msg)?;
+    let response = posted.map_err(anyhow::Error::msg)?;
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);

@@ -387,3 +387,54 @@ fn model_less_preflight_holds_when_every_account_is_marked_for_every_class() {
         "an account marked for every class has no class that could spawn"
     );
 }
+
+/// #17558: the burst overlay decides the fallback chain for new work above
+/// the per-repo fleet tier and below the host's own value, and its end
+/// restores the baseline. Every launch re-resolves, so nothing is sticky.
+#[test]
+#[serial(loom_config_env)]
+fn the_burst_overlay_decides_the_fallback_chain_between_fleet_and_host_local() {
+    let tmp = pool_with(&ACCOUNTS);
+    let tier = |rel: &str, body: &str| {
+        let path = tmp.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    tier(
+        ".loom-local/fleet-repo.json",
+        r#"{"autonomous": {"modelFallback": {"enabled": false, "chain": ["fable", "opus"]}}}"#,
+    );
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(tmp.path());
+    let overlay = crate::fleet_burst::overlay::BurstState {
+        interval: "20261221T090000Z-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::hours(1),
+        overlay: serde_json::json!({"autonomous": {"modelFallback": {
+            "enabled": true, "chain": ["fable", "opus", "sonnet", "haiku"]
+        }}}),
+    };
+
+    let baseline = read_model_fallback_config(tmp.path());
+    assert!(!baseline.enabled);
+    assert_eq!(baseline.chain, vec!["fable", "opus"]);
+
+    assert!(crate::fleet_burst::overlay::apply(tmp.path(), Some(overlay)));
+    let burst = read_model_fallback_config(tmp.path());
+    assert!(burst.enabled, "the burst turns the fallback on");
+    assert_eq!(burst.chain, vec!["fable", "opus", "sonnet", "haiku"]);
+
+    // The host's own chain wins over the burst's; what it leaves alone is
+    // still the burst's.
+    tier(
+        ".loom-local/local.json",
+        r#"{"autonomous": {"modelFallback": {"chain": ["fable"]}}}"#,
+    );
+    let host = read_model_fallback_config(tmp.path());
+    assert!(host.enabled);
+    assert_eq!(host.chain, vec!["fable"]);
+
+    // The burst ends: the baseline again, with nothing left over.
+    assert!(crate::fleet_burst::overlay::apply(tmp.path(), None));
+    let after = read_model_fallback_config(tmp.path());
+    assert!(!after.enabled);
+    assert_eq!(after.chain, vec!["fable"]);
+}

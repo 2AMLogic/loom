@@ -36,6 +36,7 @@ use super::{attributes, identity_gone, role_failure, Span};
 use crate::auto_update::pause_manifest::{
     self, Disposition, ItemStatus, LoadOutcome, ManifestItem,
 };
+use crate::observability::runtime_usage::missing::UsageMissing;
 use crate::telemetry::trace::{
     journal::{ActiveSpan, Journal},
     TraceAttributes,
@@ -269,7 +270,11 @@ pub fn matching<'a>(records: &'a [RollRecord], active: &[ActiveSpan]) -> Option<
 
 /// Close a journal whose owners and supervisors are all gone. A worker exit
 /// precedes authoritative reaping/verification, so the live supervisor still
-/// owns that gap even when every worker PID is gone.
+/// owns that gap even when every worker PID is gone. The runs it closes never
+/// reached a close pass, so each gets its `usage_missing` marker here, and so
+/// does every usage debt a dead close pass left owed (#15911): a journal with
+/// no open span but an unpaid debt is recovered too, under the same ownership
+/// check.
 pub(super) fn recover(journal: &Journal, records: &mut Records) {
     let abandoned = |span: &ActiveSpan| {
         identity_gone(span.owner_pid, span.owner_observed_at)
@@ -277,10 +282,10 @@ pub(super) fn recover(journal: &Journal, records: &mut Records) {
                 .supervisor_pid
                 .is_some_and(|pid| identity_gone(pid, span.supervisor_observed_at))
     };
-    let Ok(active) = journal.active() else {
+    let (Ok(active), Ok(owed)) = (journal.active(), journal.owed()) else {
         return;
     };
-    if active.is_empty() || !active.iter().all(abandoned) {
+    if (active.is_empty() && owed.is_empty()) || !active.iter().chain(&owed).all(abandoned) {
         return;
     }
     let mut close = attributes(&[
@@ -294,7 +299,18 @@ pub(super) fn recover(journal: &Journal, records: &mut Records) {
     if let Some(roll) = matching(records.get(), &active) {
         roll.apply(&mut close);
     }
-    let _ = journal.finish_abandoned(abandoned, close);
+    // #15911: the daemon that owned these spans exited before any close pass
+    // could read its runs' usage, so recovery — the only writer left — says
+    // so on each run's own trace. The markers are owed before the spans close
+    // and paid after, all in the one locked pass whose re-check keeps a root
+    // a live supervisor adopted meanwhile: that run is neither closed nor
+    // marked.
+    if let Err(error) = journal.recover_abandoned(abandoned, close, |closed| {
+        crate::observability::runtime_usage::unread_runs(closed, UsageMissing::RunInterrupted)
+    }) {
+        // A busy lock only defers this to the next backfill pass, as before.
+        log::debug!("observability: orphaned trace journal not recovered yet: {error}");
+    }
 }
 
 #[cfg(test)]

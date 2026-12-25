@@ -268,10 +268,33 @@ fn strict_upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// The `rjwalters/repo` source path of an installed Repo Skills path, per that
-/// installer's own copy lines (#13435). `None` when the path has none.
+/// The Repo Skills reference guides at the tag (`skills/repo/references/*.md`):
+/// the source of both installed reference directories.
+const REPO_GUIDES: &str = "skills/repo/references/";
+
+/// Whether an upstream path is a Repo Skills reference guide.
+fn repo_guide(upstream: &str) -> bool {
+    upstream.starts_with(REPO_GUIDES)
+}
+
+/// The `2AMLogic/repo` source path of an installed Repo Skills path, per that
+/// installer's own copy lines (#13435). `None` when the path has none: the
+/// files it generates ([`repo_skills_generated`]), and any other `.agents/`
+/// path. Upstream ships no `.agents/` tree; the installer renders one
+/// directory of it, the guides, from the source of its `.claude` twin
+/// (#17467), and leaves a legacy `.agents/` mirror of the `.claude/` tree
+/// alone.
 #[must_use]
 pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
+    // Both reference directories are one flat `*.md` loop over the tag's
+    // guides; a name with a directory or a leading dot is not one it writes.
+    let guide = installed
+        .strip_prefix(".claude/skills/repo/references/")
+        .or_else(|| installed.strip_prefix(".agents/skills/repo/references/"));
+    if let Some(name) = guide {
+        return (name.ends_with(".md") && !name.starts_with('.') && !name.contains('/'))
+            .then(|| format!("{REPO_GUIDES}{name}"));
+    }
     if let Some(rest) = installed.strip_prefix(".claude/skills/repo/hooks/") {
         return Some(format!("hooks/repo/{rest}"));
     }
@@ -286,8 +309,24 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
         .map(|rest| format!("commands/repo/{rest}"))
 }
 
+/// The Codex-side destinations the Repo Skills installer generates rather
+/// than copies, so no upstream blob can vouch for them: the entry points it
+/// renders with its ownership marker (`repo-skills:codex-managed`) — the
+/// umbrella `.agents/skills/repo/SKILL.md` and each per-command
+/// `.agents/skills/repo-<verb>/SKILL.md` — and that surface's
+/// `install-metadata.json` (#17467).
+fn repo_skills_generated(installed: &str) -> bool {
+    matches!(
+        installed,
+        ".agents/skills/repo/SKILL.md" | ".agents/skills/repo/install-metadata.json"
+    ) || installed
+        .strip_prefix(".agents/skills/repo-")
+        .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+        .is_some_and(|verb| !verb.is_empty() && !verb.contains('/'))
+}
+
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
-/// (#13435), which runs the same rule against the `rjwalters/repo` tag.
+/// (#13435), which runs the same rule against the `2AMLogic/repo` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Loom,
@@ -295,12 +334,17 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The repo whose tag and blobs the PR must byte-match.
+    /// The repo whose tag and blobs the PR must byte-match. Fixed by the
+    /// kind, so nothing the PR itself says — its title, its files, its
+    /// install metadata — can name another proof source. Repo Skills is read
+    /// from its canonical release repo alone (#17470): an older install may
+    /// still point at the previous owner's name, but a rollout's tag and
+    /// file evidence come from the one trusted upstream, consistently.
     #[must_use]
     pub fn upstream(self) -> &'static str {
         match self {
             Self::Loom => "2AMLogic/loom",
-            Self::RepoSkills => "rjwalters/repo",
+            Self::RepoSkills => "2AMLogic/repo",
         }
     }
 
@@ -378,8 +422,49 @@ pub struct File {
     pub status: String,
 }
 
+/// Public summaries of incomplete forge reads. These contain only known
+/// failure categories and numeric protocol details, never diagnostics from
+/// stderr, a gateway header, a decoder's input, or the local environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    Unavailable,
+    ReaderShed,
+    TimedOut,
+    IncompleteResponse,
+    MorePages,
+    GatewayRefused(u16),
+    Http(u16),
+    InvalidUtf8,
+    InvalidJson { line: usize, column: usize },
+    InvalidRef,
+    RefValidationFailed,
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("forge read unavailable"),
+            Self::ReaderShed => f.write_str("reader unavailable (loom-shed)"),
+            Self::TimedOut => f.write_str("forge read timed out"),
+            Self::IncompleteResponse => f.write_str("incomplete HTTP response"),
+            Self::MorePages => f.write_str("incomplete response (more pages)"),
+            Self::GatewayRefused(status) => {
+                write!(f, "gateway refused the request (HTTP {status})")
+            }
+            Self::Http(status) => write!(f, "HTTP {status}"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 in HTTP response"),
+            Self::InvalidJson { line, column } => {
+                write!(f, "invalid JSON at line {line} column {column}")
+            }
+            Self::InvalidRef => f.write_str("invalid ref in matching refs listing"),
+            Self::RefValidationFailed => f.write_str("cannot validate matching ref"),
+        }
+    }
+}
+
 /// Every read the proof makes. `Err` is any failure to read: the proof treats
-/// it as `NotEligible`.
+/// it as `NotEligible`. String errors are public proof summaries too; sources
+/// must construct them from known categories and safe details.
 pub trait Source {
     /// The PR: title, head SHA, `changed_files`.
     fn pr(&self, number: u32) -> Result<Pr, String>;
@@ -387,10 +472,17 @@ pub trait Source {
     fn files(&self, number: u32) -> Result<Vec<File>, String>;
     /// `kind.meta_path()` at `sha` in the PR's repo.
     fn metadata(&self, kind: Kind, sha: &str) -> Result<String, String>;
-    /// Whether `refs/tags/<tag>` exists in `kind.upstream()`.
-    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String>;
+    /// Whether `refs/tags/<tag>` exists in `kind.upstream()`. `Ok(false)` is
+    /// a confirmed absence: the upstream answered and has no ref of that
+    /// exact name. `Err` is a lookup that did not complete — a shed or
+    /// refused reader, a transport failure, or an incomplete or malformed
+    /// listing — and settles nothing either way (#17470). Its public reason
+    /// must be constructed from a sanitized failure category.
+    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure>;
     /// Whether `tag` in `kind.upstream()` is a published, non-draft release.
-    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
+    /// `Ok(false)` is the forge's answer that it is not; `Err` is a lookup
+    /// that did not complete and settles nothing either way (#17470).
+    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo
     /// (empty when the file does not exist). `Err` on any other failure.
     fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
@@ -1210,7 +1302,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     }
     match src.tag_exists(kind, &tag) {
         Ok(true) => {}
-        _ => return no(format!("tag {tag} not found upstream")),
+        // The upstream answered: it has no ref of that exact name.
+        Ok(false) => return no(format!("tag {tag} not found upstream")),
+        // Nothing was settled (#17470): a lookup that did not complete is
+        // never an absence, and must not read as one in Champion's hold.
+        Err(e) => return no(format!("tag {tag} lookup unresolved upstream: {e}")),
     }
     let Ok(files) = src.files(number) else {
         return no("files unreadable");
@@ -1366,6 +1462,15 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             record.push((f.filename.clone(), head_blob));
             continue;
         }
+        // A file the Repo Skills installer generates is no byte copy of
+        // anything upstream (#17467): it holds on that ground, not as a
+        // missing counterpart.
+        if kind == Kind::RepoSkills && repo_skills_generated(&f.filename) {
+            return no(format!(
+                "{} is generated at install time, not a byte copy of an upstream file",
+                f.filename
+            ));
+        }
         let Some(up) = kind.upstream_path(&f.filename) else {
             return no(format!("{} has no upstream counterpart", f.filename));
         };
@@ -1375,6 +1480,19 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                     if let Err(why) = mode_only_matches(src, kind, f, &at, &tag, &pr) {
                         return no(why);
                     }
+                }
+                // A reference guide is compared like any kept-set file, so a
+                // differing one holds on its bytes, but a matching one holds
+                // too: by the operator ruling on #17479 (2026-12-18) a new
+                // reference mapping may be waived only through a merge that
+                // enforces the base as well as the head, and none does yet.
+                if repo_guide(&up) {
+                    return no(format!(
+                        "{} is byte-identical to {tag}:{up}, but reference guides keep the \
+                         protected review until a merge operation enforces the base as well as \
+                         the head",
+                        f.filename
+                    ));
                 }
                 record.push((f.filename.clone(), head_blob));
             }
@@ -1394,10 +1512,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     if gate_paths_included {
         match src.release_published(kind, &tag) {
             Ok(true) => {}
-            _ => {
+            Ok(false) => {
                 return no(format!(
                     "tag {tag} is not a published release upstream; merge-gate files need one"
                 ));
+            }
+            Err(e) => {
+                return no(format!("tag {tag} release lookup unresolved upstream: {e}"));
             }
         }
     }

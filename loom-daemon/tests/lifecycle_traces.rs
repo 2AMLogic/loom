@@ -1528,11 +1528,11 @@ fn a_launcher_draw_failure_refuses_the_launch_at_the_credential_stage() {
 }
 
 /// #15975 AC 4: every gate of the adapter's own selection block, through the
-/// real launcher — the `--model` precedence, `--auto-unpin`, the `LOOM_ROLE`
-/// affinity key, and the stand-down for a non-`claude` account provider.
+/// real launcher — the `--model` precedence, `--auto-unpin`, and the
+/// stand-down for a non-`claude` account provider.
 #[test]
 fn the_launcher_draw_passes_the_adapter_gates_to_the_pool() {
-    use loom_daemon::tokens_pool::{affinity, bad_tokens};
+    use loom_daemon::tokens_pool::bad_tokens;
     let seats = ["agent-2", "agent-9"];
     let seat_of =
         |launch: &ClaudeLaunch, tag: &str, tune: &mut dyn FnMut(&mut Command)| -> String {
@@ -1620,63 +1620,6 @@ fn the_launcher_draw_passes_the_adapter_gates_to_the_pool() {
             !launch.pool().join(".failure_counts").exists(),
             "the failure counters were reset with it"
         );
-    }
-    // Gate 6: `LOOM_ROLE` is the prompt-cache affinity key — a role's launch
-    // lands on the account that last ran it, ahead of the rotation.
-    {
-        let launch = claude_launch(GATED_CLAUDE_ADAPTER, &seats);
-        fs::write(
-            launch.path().join(".loom/config.json"),
-            json!({
-                "observability": {"enabled": true, "exporter": "otlp", "endpoint": "http://127.0.0.1:4318"},
-                "tokens": {"cacheAffinity": {"enabled": true}},
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::create_dir_all(launch.path().join(".loom/roles")).unwrap();
-        fs::write(launch.path().join(".loom/roles/builder.json"), r#"{"runtimeRequirements":[]}"#)
-            .unwrap();
-        fs::write(
-            launch.pool().join(".ranking"),
-            "agent-9|available|0.10\nagent-2|available|0.10\n",
-        )
-        .unwrap();
-        fs::write(launch.pool().join(".rotation_cursor"), "0").unwrap();
-        let at = (chrono::Utc::now() - chrono::Duration::seconds(60))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        fs::write(
-            launch.pool().join(affinity::STATE_FILE),
-            json!({ affinity::affinity_key(launch.path(), "builder"): {"account": "agent-2", "at": at} }).to_string(),
-        )
-        .unwrap();
-        // The affinity switches are env > config, so the suite's own agent
-        // session must not carry one in.
-        fn as_role(role: Option<&str>) -> impl FnMut(&mut Command) + '_ {
-            move |cmd: &mut Command| {
-                cmd.env_remove("LOOM_TOKEN_CACHE_AFFINITY")
-                    .env_remove("LOOM_TOKEN_CACHE_AFFINITY_ROLES");
-                match role {
-                    Some(role) => cmd.env("LOOM_ROLE", role),
-                    None => cmd.env_remove("LOOM_ROLE"),
-                };
-            }
-        }
-        for tag in [
-            "claude-affinity-1",
-            "claude-affinity-2",
-            "claude-affinity-3",
-        ] {
-            assert_eq!(
-                seat_of(&launch, tag, &mut as_role(Some("builder"))),
-                "agent-2",
-                "{tag}: the role's warm account"
-            );
-        }
-        // An affine pick is no rotation: the cursor is untouched, so a launch
-        // with no role still gets the rotation's first account.
-        assert_eq!(seat_of(&launch, "claude-rotation", &mut as_role(None)), "agent-9");
     }
     // Gate 4: only the `claude` pool is launcher-drawn. Under any other
     // `accountProvider` the launcher pins nothing and the adapter's own

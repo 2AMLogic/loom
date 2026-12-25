@@ -3,16 +3,17 @@
 //! positively read is ever kept.
 
 use crate::champion_hold::ratification::{self, ChangedFile, Comment};
-use crate::role_runner::ratification_attempts::{lock, LaneMemory};
+use crate::role_runner::ratification_attempts::{lock, LaneMemory, DECISION_REFRESH_HOURS};
 use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
     run_lane_stats_with, tick_span, CommentSink, Config, Key, KeyPost, LanePass, LaneState, OpenPr,
-    Pin, PrSource, TickOutcome,
+    Pin, PrSource, TickOutcome, KEY_DECISION, KEY_DECISION_REASON,
 };
 use crate::role_runner::ratification_settled::{
     verdict_until, PrAt, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
 };
 use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+use crate::telemetry::trace::{SpanName, SpanRecord};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use std::cell::RefCell;
@@ -173,7 +174,7 @@ impl PrSource for Forge {
             .iter()
             .map(|(number, head, base)| OpenPr {
                 number: *number,
-                author: "alice".into(),
+                author: Some("alice".into()),
                 head_sha: head.clone(),
                 base_ref: base.clone(),
                 updated_at: Some(
@@ -186,11 +187,15 @@ impl PrSource for Forge {
             })
             .collect()
     }
-    fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        self.file_reads.borrow_mut().push(pr);
+    fn files(
+        &self,
+        at: PrAt<'_>,
+        _hold: &ratification::Config,
+    ) -> Result<Vec<ChangedFile>, String> {
+        self.file_reads.borrow_mut().push(at.pr);
         self.files
             .borrow()
-            .get(&pr)
+            .get(&at.pr)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
     }
@@ -338,6 +343,137 @@ fn a_second_tick_over_unchanged_prs_reads_nothing_per_pr() {
     assert!(r.calls.is_empty(), "no session for a complete or a clear PR");
 }
 
+/// #17492: a pass keeps a decision for every PR it looked at. The settled
+/// memory answers a PR whose keys are both marked with the same empty file
+/// list as a PR that declares nothing, and the decision still tells them
+/// apart. The `ratification_lane.select` span goes out when the recorded
+/// decision changes and again at a refresh — never once per PR per tick.
+#[test]
+fn decisions_name_every_pr_and_a_settled_complete_is_not_a_settled_clear() {
+    use crate::observability::ops::capture::capture;
+
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    forge.open(2, &"2".repeat(40), request(), both_keys(&"2".repeat(40)));
+    forge.open(3, &"3".repeat(40), request(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    let tokens = |pass: &LanePass| -> Vec<(u64, &'static str, Option<&'static str>)> {
+        pass.decisions
+            .iter()
+            .map(|d| (d.pr, d.token(), d.reason()))
+            .collect()
+    };
+    let select_spans = |spans: &[SpanRecord]| -> Vec<(u64, String, Option<String>)> {
+        spans
+            .iter()
+            .filter(|s| s.name == SpanName::RatificationLaneSelect)
+            .map(|s| {
+                (
+                    s.attributes["loom.pr_number"].parse().unwrap(),
+                    s.attributes[KEY_DECISION].clone(),
+                    s.attributes.get(KEY_DECISION_REASON).cloned(),
+                )
+            })
+            .collect()
+    };
+
+    // Every PR read, every decision recorded once.
+    let (first, emitted) = capture(|| bench.pass(&forge, &mut r, mins(0)));
+    assert_eq!(first.settled, 0, "nothing was settled yet");
+    assert_eq!(
+        tokens(&first),
+        [
+            (1, "clear", None),
+            (2, "complete", Some("marked")),
+            (3, "eligible", None)
+        ]
+    );
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), None),
+            (2, "complete".into(), Some("marked".into())),
+            (3, "eligible".into(), None)
+        ],
+        "{:?}",
+        emitted.spans
+    );
+
+    // The next tick answers PRs 1 and 2 from memory and says so — a settled
+    // Complete is `complete`, never `clear`. PR 3's own posted keys settle
+    // only once they are read back, which is this tick's one read.
+    let (second, emitted) = capture(|| bench.pass(&forge, &mut r, mins(5)));
+    assert_eq!((second.read, second.settled), (1, 2));
+    assert_eq!(
+        tokens(&second),
+        [
+            (1, "clear", Some("settled")),
+            (2, "complete", Some("settled")),
+            (3, "complete", Some("marked")),
+        ]
+    );
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), Some("settled".into())),
+            (2, "complete".into(), Some("settled".into())),
+            (3, "complete".into(), Some("marked".into()))
+        ],
+        "each change from the read answer is recorded once"
+    );
+
+    // The tick after that reads nothing per PR; PR 3's answer is now from
+    // memory too, and that one change is the only record.
+    let (third, emitted) = capture(|| bench.pass(&forge, &mut r, mins(10)));
+    assert_eq!((third.read, third.settled), (0, 3));
+    assert_eq!(
+        tokens(&third),
+        [
+            (1, "clear", Some("settled")),
+            (2, "complete", Some("settled")),
+            (3, "complete", Some("settled"))
+        ]
+    );
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("settled".into()))]);
+    // An unchanged decision is not recorded again.
+    let (same, emitted) = capture(|| bench.pass(&forge, &mut r, mins(15)));
+    assert_eq!(tokens(&same), tokens(&third));
+    assert!(select_spans(&emitted.spans).is_empty(), "{:?}", emitted.spans);
+
+    // A new head is a new decision, recorded at once; its keys posted and
+    // read back, then answered from memory — each a change, each recorded.
+    forge.open(3, &"4".repeat(40), request(), vec![]);
+    let (moved, emitted) = capture(|| bench.pass(&forge, &mut r, mins(20)));
+    assert_eq!(tokens(&moved)[2], (3, "eligible", None));
+    assert_eq!(select_spans(&emitted.spans), [(3, "eligible".into(), None)]);
+    let (read_back, emitted) = capture(|| bench.pass(&forge, &mut r, mins(25)));
+    assert_eq!(tokens(&read_back)[2], (3, "complete", Some("marked")));
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("marked".into()))]);
+    let (quiet, emitted) = capture(|| bench.pass(&forge, &mut r, mins(30)));
+    assert_eq!(tokens(&quiet)[2], (3, "complete", Some("settled")));
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("settled".into()))]);
+
+    // After the refresh interval every decision is recorded again, and
+    // until then none is.
+    let (unchanged, emitted) = capture(|| bench.pass(&forge, &mut r, mins(35)));
+    assert_eq!(tokens(&unchanged), tokens(&quiet));
+    assert!(select_spans(&emitted.spans).is_empty());
+    let refresh = mins(35 + 60 * DECISION_REFRESH_HOURS);
+    let (refreshed, emitted) = capture(|| bench.pass(&forge, &mut r, refresh));
+    assert_eq!(tokens(&refreshed)[0], (1, "clear", Some("settled")));
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), Some("settled".into())),
+            (2, "complete".into(), Some("marked".into())),
+            (3, "complete".into(), Some("marked".into()))
+        ],
+        "{:?}",
+        emitted.spans
+    );
+}
+
 #[test]
 fn a_failed_file_list_read_is_not_kept_and_is_retried() {
     let forge = Forge::default();
@@ -387,6 +523,30 @@ fn an_unreadable_candidate_file_is_not_kept_and_is_retried() {
     assert_eq!(forge.take_reads(), (vec![1], vec![1]));
     bench.pass(&forge, &mut r, mins(15));
     assert_eq!(forge.take_reads(), (vec![], vec![]));
+}
+
+#[test]
+fn a_partial_file_read_is_retried_at_the_same_head_on_the_next_tick() {
+    let forge = Forge::default();
+    let mut files = request();
+    let mut other = file("spec/other.md", "");
+    other.head_content = None;
+    files.push(other);
+    forge.open(7, HEAD, files.clone(), vec![]);
+    let bench = Bench::default();
+    let mut runner = Runner::reviewing();
+
+    let first = bench.pass(&forge, &mut runner, mins(0));
+    assert_eq!(first.decisions[0].reason(), Some("content"));
+    assert_eq!(forge.take_reads(), (vec![7], vec![]));
+    assert!(runner.calls.is_empty());
+
+    files.last_mut().unwrap().head_content = Some("A plain spec.".into());
+    forge.files.borrow_mut().insert(7, Ok(files));
+    let next = bench.pass(&forge, &mut runner, mins(5));
+    assert_eq!(forge.take_reads().0, [7]);
+    assert_eq!(next.decisions[0].token(), "eligible");
+    assert_eq!(runner.calls, ["ratification-ee", "ratification-market"]);
 }
 
 #[test]
@@ -643,6 +803,28 @@ fn a_complete_pr_is_checked_again_after_an_hour() {
 }
 
 #[test]
+fn a_touched_complete_head_rechecks_markers_against_its_declaring_files() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, request(), both_keys(HEAD));
+    let bench = Bench::default();
+    let mut runner = Runner::silent();
+    bench.pass(&forge, &mut runner, mins(0));
+    forge.take_reads();
+
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Ok(vec![marker("ee", HEAD)]));
+    forge.touch(1, &forge.touch_at(1));
+    for tick in 1..=2 {
+        let pass = bench.pass(&forge, &mut runner, mins(5 * tick));
+        assert_eq!(forge.take_reads(), (vec![], vec![1, 1]));
+        assert_eq!(pass.decisions[0].token(), "eligible");
+        assert_eq!(runner.calls.last().unwrap(), "ratification-market");
+    }
+}
+
+#[test]
 fn an_unreadable_comment_history_is_never_complete() {
     let forge = Forge::default();
     forge.open(1, HEAD, request(), vec![]);
@@ -767,7 +949,7 @@ fn the_memo_keeps_only_a_verdict() {
         "the kept files scan to the verdict the full list did"
     );
 
-    // Complete is a Hold with both keys, for an hour.
+    // Both keys complete a Hold for an hour.
     memo.complete(&at(1, HEAD, Some("main")), t0());
     assert_eq!(
         memo.recall(&at(1, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES - 1)),
@@ -778,11 +960,15 @@ fn the_memo_keeps_only_a_verdict() {
         Recall::Hold(kept)
     );
 
-    // A Clear PR cannot be complete, and an unknown one keeps nothing.
+    // Both keys also complete a Clear PR. An unknown one keeps nothing.
     assert!(memo.settle(&at(2, HEAD, Some("main")), &hold, &code(), t0()));
     memo.complete(&at(2, HEAD, Some("main")), t0());
     memo.complete(&at(3, HEAD, Some("main")), t0());
-    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Clear);
+    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Complete);
+    assert_eq!(
+        memo.recall(&at(2, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES)),
+        Recall::RefreshThread
+    );
     assert_eq!(memo.recall(&at(3, HEAD, Some("main")), &hold, t0()), Recall::Unknown);
     assert_eq!(memo.len(), 2);
 
@@ -950,6 +1136,34 @@ fn a_request_on_a_settled_pr_is_seen_on_the_next_tick_and_spent() {
     let pass = bench.pass(&forge, &mut r, mins(10));
     assert!(pass.results.is_empty() && pass.held == 0);
     assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("complete", Some("marked"))
+    );
+
+    // An unchanged code-only PR keeps the same outcome without another read.
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("complete", Some("settled"))
+    );
+
+    // Completion expires even when the file verdict and thread timestamp
+    // are unchanged. A lost marker is observed without re-reading the files.
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Ok(vec![marker("ee", HEAD)]));
+    let pass = bench.pass(&forge, &mut r, mins(10 + COMPLETE_MINUTES));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(pass.decisions[0].token(), "clear");
+    let pass = bench.pass(&forge, &mut r, mins(15 + COMPLETE_MINUTES));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("clear", Some("settled"))
+    );
 }
 
 /// #17493: a PR the lane settled as Clear whose thread is touched but cannot

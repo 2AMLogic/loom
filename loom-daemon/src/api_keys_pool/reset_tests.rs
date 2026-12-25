@@ -346,3 +346,29 @@ fn the_config_declared_window_is_the_one_an_exhaustion_is_held_for() {
         ConfiguredLimits::from_config(&serde_json::json!({ "runtimes": { "apiKeyLimits": 7 } }));
     assert_eq!(configured_window(tmp.path(), "zai", "alpha", &malformed), None);
 }
+
+/// #16600: the local backoff's ladder, both jitter endpoints, and the cap
+/// that no step ever exceeds.
+#[test]
+fn the_local_backoff_ladder_is_30_60_120_and_capped_at_fifteen_minutes() {
+    assert_eq!(local_backoff_secs(0, 0), 30);
+    assert_eq!((local_backoff_secs(0, -20), local_backoff_secs(0, 20)), (24, 36));
+    assert_eq!((local_backoff_secs(1, -20), local_backoff_secs(1, 20)), (48, 72));
+    assert_eq!((local_backoff_secs(3, -20), local_backoff_secs(3, 20)), (192, 288));
+    // 960 s nominal is the first step past the cap: jittered, then capped.
+    assert_eq!((local_backoff_secs(5, -20), local_backoff_secs(5, 20)), (768, 900));
+    // From there the hold is the cap itself, however long the streak.
+    for preceding in [6, 9, LOCAL_BACKOFF_LADDER_LEN + 40] {
+        assert_eq!(local_backoff_secs(preceding, -20), LOCAL_BACKOFF_CAP_SECS);
+        assert_eq!(local_backoff_secs(preceding, 20), LOCAL_BACKOFF_CAP_SECS);
+    }
+    for preceding in 0..64 {
+        for jitter in [
+            -LOCAL_BACKOFF_JITTER_PERCENT,
+            0,
+            LOCAL_BACKOFF_JITTER_PERCENT,
+        ] {
+            assert!(local_backoff_secs(preceding, jitter) <= LOCAL_BACKOFF_CAP_SECS);
+        }
+    }
+}

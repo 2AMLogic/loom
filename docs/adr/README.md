@@ -53,6 +53,11 @@ An Architecture Decision Record captures an important architectural decision mad
   - **Summary**: Records the #9105 decision that merge commits are Loom's default merge method across every Loom-managed repo — the `merge > rebase > squash` preference inversion, fail-open-to-merge (a repo that disallows merge commits then fails loudly instead of silently squashing history), the installer's degenerate fallback enabling merge-commit-only, and the `blame-issue.sh` merge-commit-subject join key — with squash-only repos still respected and migration an explicit operator action
   - **Key Decision**: Merge commits first (full commit/author/timestamp history preserved for blame and audit), rebase second, squash only when it is a repo's sole allowed strategy; the stacked-PR machinery (`reconcile-stack.sh`, the #3747 pre-merge ordering guard, the #3752 amend rebase) is merge-method-agnostic and unchanged
 
+- [ADR-0023: Combined-PR Consolidation Contract (Eligibility, Ownership, Failure Recovery)](0023-combined-pr-consolidation-contract.md)
+  - **Status**: Accepted
+  - **Summary**: The contract for automatically prepared combined PRs (design record for #9687, first stage of the #9063 epic): which groups of PRs are eligible, who owns each step, and how a failed or abandoned attempt recovers. Built on the existing `loom:sequenced` hold and the merge-sequencing pass rather than new primitives
+  - **Key Decision**: A consolidation attempt reserves each source PR with a `loom:sequenced` hold whose predecessor is the candidate PR; the ordering pass alone releases reservations when the candidate lands, and any push to the candidate or a source aborts the whole attempt
+
 - [ADR-0024: Dedupe Read-Only Forge Pollers Across Hosts With One Captain-Published Snapshot per Repo](0024-cross-host-read-poller-dedupe.md)
   - **Status**: Superseded by the GitHub state mirror's worklist (`forge.mirror`, #12311; 2AMLogic/2am#4367 P5)
   - **Summary**: Design note for the cross-host slice of #10512: the `fleet.captain` host (or the loom-ui mirror) publishes one snapshot per repo of the `star_liveness`, `stage_dwell` and `work_finder` listings; other hosts read it when fresh and fall back to their own conditional reads otherwise

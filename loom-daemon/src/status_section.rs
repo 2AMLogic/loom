@@ -76,6 +76,8 @@ pub enum StatusSection {
     RateLimitBreaker,
     ForgeCalls,
     Safehouse,
+    /// The fleet burst as this daemon applies it (#17560): `burst`.
+    Burst,
     Protection,
     AgentResidue,
     JournalAdoptedAtStartup,
@@ -158,6 +160,7 @@ impl StatusSection {
             S::RateLimitBreaker => ("rate_limit_breaker", &["rate_limit_breaker"]),
             S::ForgeCalls => ("forge_calls", &["forge_calls"]),
             S::Safehouse => ("safehouse", &["safehouse"]),
+            S::Burst => ("burst", &["burst"]),
             S::Protection => ("protection", &["protection"]),
             S::AgentResidue => ("agent_residue", &["agent_residue"]),
             S::JournalAdoptedAtStartup => {

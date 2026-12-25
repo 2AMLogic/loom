@@ -313,6 +313,37 @@ fn protected_second_review_prompts_require_a_newer_daemon_than_0_20_139() {
 }
 
 #[test]
+fn guide_plan_comparison_requires_a_newer_daemon_than_0_20_151() {
+    let installed = meta(Some(REQUIRES_DAEMON), Some(REQUIRES_DAEMON));
+    let released_daemon = DaemonCompat {
+        running: v("0.20.151"),
+        ..daemon()
+    };
+    assert_eq!(classify(&installed, &released_daemon), Compat::NeedsNewerDaemon);
+}
+
+/// #17754: `champion-protected-merge.md` calls `main-ci-watch register`, and
+/// the verb (#16776) reached `main` after v0.20.175 was cut. A daemon of
+/// 0.20.175 or older refuses it as unrecognized, so this payload's claim has
+/// to hold that host and ask it to roll.
+#[test]
+fn protected_merge_prompt_requires_a_newer_daemon_than_0_20_175() {
+    let installed = meta(Some(REQUIRES_DAEMON), Some(REQUIRES_DAEMON));
+    let released_daemon = DaemonCompat {
+        running: v("0.20.175"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    assert_eq!(classify(&installed, &released_daemon), Compat::NeedsNewerDaemon);
+    // A daemon at the claim carries the verb and is dispatched.
+    let capable = DaemonCompat {
+        running: v(REQUIRES_DAEMON),
+        ..released_daemon
+    };
+    assert_eq!(classify(&installed, &capable), Compat::Compatible);
+}
+
+#[test]
 fn requires_daemon_line_keeps_the_shape_the_installer_reads() {
     // scripts/install/loom-source-path.sh reads this line with sed.
     let line = format!("\npub const REQUIRES_DAEMON: &str = \"{REQUIRES_DAEMON}\";\n");

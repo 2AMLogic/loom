@@ -3,9 +3,9 @@
 
 use crate::sweep_registry::step_spawn::StepSpawnRequest;
 use crate::sweep_registry::test_support::*;
+use crate::sweep_registry::DispatchOrigin;
 use crate::sweep_registry::{DispatchModel, SweepRegistry};
 use crate::types::SweepKind;
-use crate::work_finder::{RegistryDispatcher, WorkDispatcher};
 use crate::worker_spawn::{profiles, LaunchStage, Options};
 use serde_json::{json, Value};
 // #9548: gate-reaching tests hold the default serial key; see `crate::write_scope_test_support`.
@@ -169,6 +169,23 @@ fn assert_native_profile(options: &Options, config: &Value) {
     );
 }
 
+/// The registry launch the work finder used before the step engine took
+/// over dispatch (#17567): the autonomous model, selected with the registry
+/// lock released (#6688), under the work finder's idempotency key.
+fn work_finder_launch(
+    registry: &Arc<Mutex<SweepRegistry>>,
+) -> anyhow::Result<crate::sweep_registry::DispatchOutcome> {
+    crate::sweep_registry::dispatch_model_releasing_poll_lock(
+        registry,
+        &SweepKind::Issue(8715),
+        Some("workfinder-8715".to_string()),
+        DispatchModel::Autonomous,
+        None,
+        None,
+        DispatchOrigin::Unknown,
+    )
+}
+
 #[test]
 #[serial_test::serial]
 fn work_finder_fallback_launch_uses_admitted_native_profile() {
@@ -179,7 +196,7 @@ fn work_finder_fallback_launch_uses_admitted_native_profile() {
     let (registry, record, _, _ws) = fixture(root, &config);
     // A one-slot backstop also catches accidentally admitting/reserving twice.
     let registry = Arc::new(Mutex::new(registry));
-    assert!(RegistryDispatcher::new(registry).dispatch(8715).unwrap());
+    assert!(work_finder_launch(&registry).unwrap().was_new);
     let options = captured_options(&record, "opencode");
     assert_native_profile(&options, &config);
     assert_eq!(options.model, None, "an implicit native model is left to its profile");
@@ -264,7 +281,7 @@ fn claude_launch_retains_cost_safe_defaults_aliases_and_experiment_body() {
             expected.into()
         };
         let registry = Arc::new(Mutex::new(registry));
-        assert!(RegistryDispatcher::new(registry).dispatch(8715).unwrap());
+        assert!(work_finder_launch(&registry).unwrap().was_new);
         assert_eq!(captured_options(&record, "claude").model.as_deref(), Some(expected.as_str()));
     }
 }
@@ -362,10 +379,10 @@ fn a_read_only_credential_refuses_the_dispatch() {
         Some(&root.join("fake-gh.sh")),
     );
     registry.config.gh_bin = Some(read_only.gh.clone());
-    let outcome = RegistryDispatcher::new(Arc::new(Mutex::new(registry))).dispatch(8715);
+    let outcome = work_finder_launch(&Arc::new(Mutex::new(registry)));
     match outcome {
         Err(e) => assert!(format!("{e:#}").contains("#9548"), "{e:#}"),
-        Ok(dispatched) => assert!(!dispatched, "a read-only root must not dispatch"),
+        Ok(outcome) => assert!(!outcome.was_new, "a read-only root must not dispatch"),
     }
     assert!(!record.exists(), "nothing may launch on a refused root");
 }

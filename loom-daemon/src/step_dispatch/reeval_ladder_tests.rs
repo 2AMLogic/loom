@@ -117,6 +117,59 @@ fn the_head_rides_the_marker() {
     assert_eq!(rec.head, None);
 }
 
+/// #17697: an ordinary merge's rung names the release it evaluated by the
+/// trusted thread around it. The field rides the marker; a marker written
+/// before it, and a thread not read, each settle nothing on their own.
+#[test]
+fn the_release_thread_rides_the_marker() {
+    let seen = HoldObservation {
+        release: 1,
+        reviews: None,
+        inputs: Some(3),
+        thread: Some(4),
+    };
+    let line = render(&Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 2,
+        next: t0(),
+        head: Some("a997bad5b1dd0aff89ab2f5b064ee26b376ea532".into()),
+        observation: Some(seen),
+    });
+    assert_eq!(
+        line,
+        format!(
+            "<!-- loom:reeval step=champion_merge rung=2 next=2026-10-14T12:00:00Z \
+             head=a997bad5b1dd0aff89ab2f5b064ee26b376ea532 \
+             release=0000000000000001 {INPUTS_KEY}=0000000000000003 \
+             thread=0000000000000004 -->"
+        )
+    );
+    assert_eq!(parse(&line)[0].observation, Some(seen));
+    // A marker written before #17697 reads as one whose thread was not read.
+    let before = parse(&line.replace(" thread=0000000000000004", ""))[0]
+        .observation
+        .unwrap();
+    assert_eq!(before.thread, None);
+    assert!(!seen.changed_since(Some(seen)), "the same release");
+    assert!(
+        seen.changed_since(Some(HoldObservation {
+            thread: Some(5),
+            ..seen
+        })),
+        "a new thread is a new release"
+    );
+    assert!(
+        !seen.changed_since(Some(before)),
+        "nothing is concluded from a thread one side did not read"
+    );
+    assert!(!before.changed_since(Some(seen)));
+    // A malformed value is left out, not read as another release.
+    let junk = parse(&line.replace("thread=0000000000000004", "thread=not-a-number"))[0]
+        .observation
+        .unwrap();
+    assert_eq!(junk, before);
+}
+
 /// #12513: a marker written under the old 6 h-doubling ladder (rung 3 was
 /// 48 h; a `next` 4 d away) is further off than the new rung 3 delay (2 h),
 /// so it is due now, and the Champion's next verdict writes one on the new
@@ -303,4 +356,102 @@ fn record_and_clear_go_through_the_forge() {
 
     forge.fail_read = true;
     assert!(record(&mut forge, 12, StepRole::ChampionPromote, t0(), None, None).is_err());
+}
+
+/// #17692: the `inputs` hash is only comparable between daemons that hash
+/// the same fields. It travels under [`INPUTS_KEY`], in the marker and on
+/// the wire, so a daemon on either side of a change to those fields reads no
+/// hash from the other and leaves the rung on its timer.
+#[test]
+fn the_inputs_hash_is_written_under_its_versioned_name() {
+    let seen = HoldObservation {
+        release: 0xa1,
+        reviews: Some(0xb2),
+        inputs: Some(0xc3),
+        thread: None,
+    };
+    let rung = Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 3,
+        next: t0() + chrono::Duration::hours(2),
+        head: Some("0123456789abcdef".into()),
+        observation: Some(seen),
+    };
+    let line = render(&rung);
+    assert!(line.contains(&format!(" {INPUTS_KEY}=00000000000000c3 ")), "{line}");
+    assert_eq!(parse(&line), vec![rung.clone()]);
+    // The marker and the wire use one name.
+    let wire = serde_json::to_value(seen).unwrap();
+    assert_eq!(wire[INPUTS_KEY], 0xc3);
+    assert_eq!(serde_json::from_value::<HoldObservation>(wire.clone()).unwrap(), seen);
+
+    // What a daemon from before the change reads of this: it looks for
+    // `inputs`, and finds none in the marker or in the claim.
+    assert!(!line.contains(" inputs="), "{line}");
+    assert!(wire.get("inputs").is_none(), "{wire}");
+
+    // What this daemon reads of one written before the change: the release
+    // and review evidence, and no hash.
+    let unhashed = HoldObservation {
+        inputs: None,
+        ..seen
+    };
+    let legacy = line.replace(&format!(" {INPUTS_KEY}="), " inputs=");
+    assert_eq!(parse(&legacy)[0].observation, Some(unhashed));
+    let legacy_wire = serde_json::json!({"release": 0xa1, "reviews": 0xb2, "inputs": 0xc3});
+    assert_eq!(serde_json::from_value::<HoldObservation>(legacy_wire).unwrap(), unhashed);
+}
+
+/// The other half of the rule above: with no hash on one side the rung is
+/// decided by the release and review evidence alone, in both directions. A
+/// rung written by another version therefore holds an unchanged PR until it
+/// is due, and still lifts for a new release or review.
+#[test]
+fn a_rung_without_a_comparable_inputs_hash_stays_on_its_timer() {
+    let head = "0123456789abcdef";
+    let rung = |observation| Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 9,
+        next: t0() + chrono::Duration::days(7),
+        head: Some(head.into()),
+        observation: Some(observation),
+    };
+    let hashed = HoldObservation {
+        release: 1,
+        reviews: Some(2),
+        inputs: Some(3),
+        thread: None,
+    };
+    let unhashed = HoldObservation {
+        inputs: None,
+        ..hashed
+    };
+    assert!(rung(unhashed).binds_for_draw(Some(head), Some(hashed)));
+    assert!(rung(hashed).binds_for_draw(Some(head), Some(unhashed)));
+    // Hashes of the same fields do decide.
+    assert!(rung(hashed).binds_for_draw(Some(head), Some(hashed)));
+    let moved = HoldObservation {
+        inputs: Some(4),
+        ..hashed
+    };
+    assert!(!rung(hashed).binds_for_draw(Some(head), Some(moved)));
+    for released in [
+        HoldObservation {
+            release: 5,
+            ..hashed
+        },
+        HoldObservation {
+            reviews: Some(6),
+            ..hashed
+        },
+    ] {
+        assert!(!rung(unhashed).binds_for_draw(Some(head), Some(released)));
+        assert!(!rung(hashed).binds_for_draw(
+            Some(head),
+            Some(HoldObservation {
+                inputs: None,
+                ..released
+            })
+        ));
+    }
 }

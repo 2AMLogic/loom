@@ -30,8 +30,12 @@
 #         `_auto_reconcile_stacked_children`, child derivation at the top of
 #         `_reconcile_one_stacked_child`); one copy is reproduced here because
 #         both copies were byte-identical.
-#       - `retired_building`'s `printf '%s\n' "$issue_labels" | grep -qx
-#         'loom:building'` — note `-qx`, i.e. whole-line, and case-SENSITIVE.
+#       - `retired_building`'s `grep -qx 'loom:building'` — note `-qx`, i.e.
+#         whole-line, and case-SENSITIVE. The retired pipe that fed it,
+#         `printf '%s\n' "$issue_labels" |`, is now a here-string: the same
+#         bytes, minus a SIGPIPE-under-`pipefail` race (#10838). The one
+#         departure from character-for-character in this list; see the
+#         helper's comment for why it changes no verdict.
 #       - `retired_count`'s `jq 'length'` and `retired_rows`' `jq -r '.[] |
 #         "\(.number)\t\(.headRefName)"'`, including both `2>/dev/null` and both
 #         `|| …` fallbacks (`|| echo 0` and `|| true`), which are the layers that
@@ -86,12 +90,25 @@ retired_rows() {
   echo "$1" | jq -r '.[] | "\(.number)\t\(.headRefName)"' 2>/dev/null || true
 }
 
-# VERBATIM: the `grep -qx` claim test. Exits 0 when the child issue is building.
-# The retired caller reached this only when $child_issue was non-empty; an empty
-# $issue_labels (a failed lookup) reached it as the empty string.
+# VERBATIM `grep -qx 'loom:building'`, the claim test. Exits 0 when the child
+# issue is building. The retired caller reached this only when $child_issue was
+# non-empty; an empty $issue_labels (a failed lookup) reached it as the empty
+# string.
+#
+# The retired line was `printf '%s\n' "$issue_labels" | grep -qx …`. The pipe
+# is replaced by a here-string for determinism (#10838). This is NOT a semantic
+# change to the retired decision: `<<<"$issue_labels"` hands grep the same
+# bytes — the text plus exactly one trailing newline — so every verdict is the
+# one the retired script gave. What goes away is a failure the harness's
+# `pipefail` turned into a wrong one: bash's `printf` writes the list one
+# `write(1, …)` per line, `grep -q` exits on the first matching one, a later
+# write then killed `printf` with SIGPIPE, and the pipeline reported 141 on a
+# match — a building child routed to `reconcile`, intermittently under load on
+# Linux. A here-string is written in full before grep is exec'd, so no writer
+# is left to die when grep exits early.
 retired_building() {
   local issue_labels="$1"
-  printf '%s\n' "$issue_labels" | grep -qx 'loom:building'
+  grep -qx 'loom:building' <<<"$issue_labels"
 }
 
 # VERBATIM heredoc body. Args mirror the retired locals in the order the text

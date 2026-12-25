@@ -202,11 +202,13 @@ impl PickSkipReason {
             Exclusion::PoolExhausted => Self::Quota,
             Exclusion::MergeInFlight => Self::InFlight,
             Exclusion::RedMainOnly => Self::Halted,
-            Exclusion::HostConstraint => Self::HostConstraint,
+            Exclusion::HostConstraint | Exclusion::InstallIncompatible => Self::HostConstraint,
             // #15971: a parked review lane is held for the operator — the
             // repo-level item the breaker files is what clears it by hand.
             Exclusion::ReviewLaneParked => Self::OperatorHold,
-            Exclusion::BuildBackoff | Exclusion::CoolingDown => Self::Backoff,
+            Exclusion::BuildBackoff | Exclusion::CoolingDown | Exclusion::RecheckInterval => {
+                Self::Backoff
+            }
             Exclusion::Pass(reason) => match reason {
                 P::Frozen | P::Operator | P::HardExclusion => Self::OperatorHold,
                 P::Claimed | P::Queued => Self::InFlight,
@@ -214,7 +216,13 @@ impl PickSkipReason {
                 P::Sequenced => Self::OverlapChain,
                 P::Blocked => Self::Blocked,
                 P::CapabilityMissing | P::HostSkipLabel => Self::HostConstraint,
-                P::Epic | P::Tracker | P::Proposal | P::NoStage | P::Draft => Self::NoStep,
+                P::Epic
+                | P::Tracker
+                | P::TrackingParent
+                | P::Digest
+                | P::Proposal
+                | P::NoStage
+                | P::Draft => Self::NoStep,
                 P::CiPending
                 | P::BackstopHeld
                 | P::HeldAtHead
@@ -631,11 +639,6 @@ pub struct PickDecisionRecord {
     /// nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub very_important_demoted: Vec<PickViDemotion>,
-    /// The per-repository lane computation behind a judge or doctor run
-    /// (#10630): one entry per observed repository, so "why only one Doctor?"
-    /// is one query. Empty for every other record.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lanes: Vec<PickLane>,
     /// The repository a role tick ran for (#11858): forge `owner/repo`, or
     /// `repo_unresolved`. Present on every role record, so a tick with an
     /// empty queue still names its repo; absent on work-finder records (their
@@ -651,9 +654,13 @@ pub struct PickDecisionRecord {
     /// [`crate::observability::ops::dispatch::tick_result`] classified from
     /// the tick's own report (`dispatched`, `halted_<cause>`, `halted`,
     /// `saturation_held`, `error`, `build_backoff_held`, `no_eligible_work`,
-    /// `capacity_full`, `all_skipped`). Repeats on every chunk. Absent on
-    /// role ticks and on older daemons' records: absence means unavailable,
-    /// never idle or ready. Additive beside the legacy `outcome`.
+    /// `rate_limit_held`, `write_held`, `capacity_full`, `spawn_wait`,
+    /// `draw_stopped`, `all_skipped`). A tick the rate-limit breaker skipped
+    /// whole (#12083) carries `rate_limit_held` on an empty record; since
+    /// #17721 a tick whose spawns the breaker stopped mid-tick carries it
+    /// too. Repeats on every chunk. Absent on role ticks and on older
+    /// daemons' records: absence means unavailable, never idle or ready.
+    /// Additive beside the legacy `outcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_result: Option<String>,
     /// The closed-vocabulary class of a failed role tick (#16179): exactly
@@ -813,19 +820,6 @@ impl PickReadError {
     }
 }
 
-/// One repository's lane computation (#10630): `lanes = clamp(ceil(debt / k),
-/// 1, cap)` before (`wanted`) and after (`lanes`) the host-capacity trim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PickLane {
-    pub repo: String,
-    /// The debt the formula read (last-known PRs on the role's axis).
-    pub debt: usize,
-    /// Lanes the formula wanted.
-    pub wanted: usize,
-    /// Lanes after the trim to the host capacity.
-    pub lanes: usize,
-}
-
 /// Identity of the tick a record describes.
 #[derive(Debug, Clone)]
 pub struct PickTick {
@@ -895,7 +889,6 @@ impl PickDecisionRecord {
             decisions_observed: false,
             workspace_draw: None,
             very_important_demoted: Vec::new(),
-            lanes: Vec::new(),
             repo: None,
             item_draw: None,
             dispatch_result: None,

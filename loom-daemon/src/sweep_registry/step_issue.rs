@@ -10,6 +10,7 @@
 //! without forge access: `None`, an unattributed issue rather than a wrong
 //! one.
 
+use super::step_spawn::failure_facts::{pr_read_of, PrRead, PR_READ_JQ};
 use super::*;
 use crate::observability::lifecycle::StepKeys;
 
@@ -45,12 +46,13 @@ impl SweepRegistry {
         }
     }
 
-    /// The PR a finished Builder step opened for `issue`: the newest PR on
-    /// its `feature/issue-N` branch, one REST read (#13169). The outcome line
-    /// carries no PR number, so the forge is the only record. `None` when
-    /// tracing is off (no read is made), the step opened no PR, or the read
-    /// fails.
-    pub(crate) fn builder_pr(&self, issue: u32) -> Option<u32> {
+    /// The newest PR on `feature/issue-N` for `issue` and whether it is open,
+    /// one REST read (#13169, #16734). The outcome line carries no PR number,
+    /// so the forge is the only record, and a number alone cannot say the PR
+    /// is open. `None` when the read is unavailable — tracing is off (no read
+    /// is made), or the read fails — which is not "no PR": that is
+    /// `Some(PrRead::None)`, the forge's own answer.
+    pub(crate) fn builder_pr_state(&self, issue: u32) -> Option<PrRead> {
         if self.config.skip_label_flip
             || !crate::observability::tracing::enabled(&self.config.workspace_root)
         {
@@ -60,11 +62,11 @@ impl SweepRegistry {
             "repos/{{owner}}/{{repo}}/pulls?head={{owner}}:feature/issue-{issue}&state=all&per_page=1"
         );
         let out = self
-            .gh_read("spawn.builder_pr", ["api", path.as_str(), "--jq", ".[0].number // empty"])
+            .gh_read("spawn.builder_pr", ["api", path.as_str(), "--jq", PR_READ_JQ])
             .ok()
             .flatten()
             .filter(|o| o.status.success())?;
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        pr_read_of(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// The single issue `pr`'s body closes and the PR's head SHA, read once

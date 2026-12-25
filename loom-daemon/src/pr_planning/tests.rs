@@ -399,6 +399,127 @@ fn a_park_newer_than_the_champion_hold_keeps_doctor_off_the_pr() {
     assert_eq!(superseded, (vec![], Ok(false)), "a newer human park");
 }
 
+/// #17778: a granted Doctor pass on a ratification hold the ee key's
+/// rejection released hands the PR back to Judge. The hold no longer stands
+/// and its park record is still in the body. Judge's queue serves the PR
+/// because the trusted thread shows the release after that record and the
+/// grant's receipt names the produced head; a park the grant does not lift,
+/// or a release notice with no time on record, keeps the PR out.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_granted_pass_handed_back_over_a_released_hold_is_served_to_judge() {
+    use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".loom/scripts")).unwrap();
+    let gh = root.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\nprintf 'HTTP/2 200 OK\\r\\n\\r\\n'\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n  *comments*) cat comments.json;;\n  *issues*) cat issues.json;;\n  *check-runs*|*status*) echo '{\"check_runs\":[],\"statuses\":[],\"state\":\"success\"}';;\n  *) cat pulls.json;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (granted, produced) = ("1".repeat(40), "2".repeat(40));
+    let maintainer = json!({"login": "maintainer", "type": "User"});
+    let stamped = |mut record: Value, at: &str| {
+        record["created_at"] = json!(at);
+        record
+    };
+    let comment = |id: u64, body: String| json!({"id": id, "body": body, "user": maintainer.clone(), "author_association": "OWNER"});
+    let routing = |released_at: Option<&str>| {
+        let mut notice = comment(
+            2,
+            format!("{RELEASED_MARKER}\n<!-- champion:ratification-doctor head={granted} -->"),
+        );
+        notice["created_at"] = json!(released_at);
+        notice
+    };
+    let receipt = || {
+        let mut record = comment(
+            5,
+            format!(
+                "<!-- loom:doctor-cycle-grant consumed head={granted} routing=kept \
+                 grant=4 result={produced} -->\nreserved"
+            ),
+        );
+        record["created_at"] = json!("2026-12-24T02:00:00Z");
+        record
+    };
+    let head = [
+        stamped(comment(1, format!("{HOLD_MARKER}\nheld")), "2026-12-22T15:11:22Z"),
+        comment(3, "<!-- loom:doctor-cycle-cap -->\nparked".to_string()),
+        comment(4, format!("<!-- loom:doctor-cycle-grant head={granted} -->\nthe ee findings")),
+    ];
+    let thread = |released_at: Option<&str>| {
+        json!([
+            head[0].clone(),
+            routing(released_at),
+            head[1].clone(),
+            head[2].clone(),
+            receipt()
+        ])
+    };
+    let leftover = crate::park_record::render_park(
+        &[],
+        Some(crate::champion_hold::HOLD_BY),
+        Some("2026-12-22T15:11:22Z"),
+        Some(crate::champion_hold::ratification::HOLD_REASON),
+    );
+    let human = r#"<!-- loom:park by=human at=2026-12-24T01:00:00Z reason="parked until after the tapeout" -->"#;
+    let stage = |records: &str, comments: &Value| {
+        let mut row = pr(554, "autonomous", &["loom:review-requested", "loom:blocked"]);
+        row["body"] = json!(format!("A change.\n\n{records}\n"));
+        row["head"] = json!({"sha": produced});
+        let mut issue = row.clone();
+        issue["pull_request"] = json!({"url": "x"});
+        let mut issue = row.clone();
+        issue["pull_request"] = json!({"url": "x"});
+        std::fs::write(root.join("pulls.json"), serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        std::fs::write(root.join("issues.json"), serde_json::to_vec(&vec![issue]).unwrap())
+            .unwrap();
+        std::fs::write(root.join("comments.json"), serde_json::to_vec(comments).unwrap()).unwrap();
+    };
+    let old = std::env::var_os("LOOM_GH_BIN");
+    std::env::set_var("LOOM_GH_BIN", &gh);
+    let served_by = || -> Vec<PrRole> {
+        [PrRole::Judge, PrRole::Doctor, PrRole::Champion]
+            .into_iter()
+            .filter(|r| ids(&fetch_queue(root, &gh, *r).unwrap()) == vec![554])
+            .collect()
+    };
+    let probe = crate::role_runner::concurrent_dispatch::forge_queue_probe();
+    stage(&leftover, &thread(Some("2026-12-22T15:21:18Z")));
+    let released = (served_by(), probe(root, "judge"));
+    stage(&format!("{leftover}\n\n{human}"), &thread(Some("2026-12-22T15:21:18Z")));
+    let parked = (served_by(), probe(root, "judge"));
+    stage(&leftover, &thread(None));
+    let unstamped = (served_by(), probe(root, "judge"));
+    // Before the pass hands back, Judge's queue stays shut: the hold is
+    // released and nothing else opens it.
+    stage(
+        &leftover,
+        &json!([
+            head[0].clone(),
+            routing(Some("2026-12-22T15:21:18Z")),
+            head[1].clone(),
+            head[2].clone()
+        ]),
+    );
+    let pending = (served_by(), probe(root, "judge"));
+    if let Some(old) = old {
+        std::env::set_var("LOOM_GH_BIN", old);
+    } else {
+        std::env::remove_var("LOOM_GH_BIN");
+    }
+
+    assert_eq!(released, (vec![PrRole::Judge], Ok(true)), "handed back over the released hold");
+    assert_eq!(parked, (vec![], Ok(false)), "a person's park beside the record");
+    assert_eq!(unstamped, (vec![], Ok(false)), "a release with no time on record");
+    assert_eq!(pending, (vec![], Ok(false)), "no receipt: the pass has not handed back");
+}
+
 /// #17037: a PR a Judge parked for a cancelled check leaves Judge's queue —
 /// `loom:blocked` with no Champion hold marker on its round trip — so the
 /// evidence that parked it cannot redraw Judge; unparked, it is review work.

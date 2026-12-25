@@ -327,14 +327,10 @@ impl AccountPool for HostPool {
     }
 
     fn select(&self) -> Result<Selected, String> {
-        // Role deliberately `None`: prompt-cache affinity names the account
-        // being rotated AWAY from (#8146 — the wrapper unsets LOOM_ROLE for the
-        // same reason).
-        crate::tokens_pool::select::select_token_for_model_and_role(
+        crate::tokens_pool::select::select_token_for_model(
             &self.workspace,
             None,
             self.model.as_deref(),
-            None,
         )
         .map(|sel| Selected::new(sel.name, sel.key))
         .map_err(|e| e.to_string())

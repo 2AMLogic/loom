@@ -19,12 +19,14 @@
 //! them would hide a real failure. Within a group of two or more runs:
 //!
 //! - a **replacement** run is one that is `completed` and concluded neither
-//!   `cancelled` nor `skipped` — neither conclusion is a verdict about the
-//!   commit;
+//!   `cancelled` nor `skipped`, excluding a failed run that owns no check-run
+//!   row when all rows can be attributed to suites;
 //! - a `completed` run X is **superseded** when some replacement run exists
 //!   that is newer (`created_at`, tie-break `id`) than X, or when X itself
 //!   concluded `cancelled` (then any replacement run counts, whatever its
-//!   age);
+//!   age). A jobless failure also gives way to the group's newest replacement
+//!   when that run concluded `success` and owns a settled `success` check-run
+//!   row (see "#17279" below);
 //! - a run that is not `completed` is never superseded and never a
 //!   replacement, so a still-running twin keeps the wait pending rather than
 //!   letting an older verdict settle it.
@@ -78,11 +80,40 @@
 //! `cancelled` or failed twin, and a later skipped run changes nothing for a
 //! name an earlier replacement already covered.
 //!
+//! # A failed run that started no job (#17279)
+//!
+//! A GitHub re-run keeps `created_at` and only advances `run_started_at`, so
+//! a run created BEFORE a twin can never out-order it by age, however often
+//! it is re-run. When the later-created twin is a `startup_failure` that
+//! registered no job, age alone made it the group's authority for good: it
+//! was never superseded, and the vanished-run fold (#13940) kept injecting it
+//! as a failing check beside the live run's green rows — a head pinned RED
+//! with every real check green. The age exception for a failed run that
+//! owns no check-run row requires positive evidence that its group actually
+//! succeeded: the newest eligible replacement must have concluded
+//! `success` and own at least one settled `success` check-run row.
+//! The head's check-run rows establish ownership (the runs payload carries
+//! no job count); a row without a resolvable suite id could belong to the
+//! failed run, so that doubt disables the jobless exception.
+//!
+//! A failed run that owns no row is excluded from the replacement candidates
+//! at every age. When all twins failed before registering a job, each
+//! remains in the vanished-run fold. A terminal run's `success` conclusion
+//! alone can come from a skipped-only workflow, and a green job row alone
+//! can belong to a failed workflow. Requiring success at both levels
+//! establishes that a job ran successfully in a successful workflow. Using
+//! the newest eligible replacement prevents an older success from
+//! authorizing the exception after a later failed run superseded it. A
+//! failed job row can be replaced by a later neutral row under the ordinary
+//! name-matching rule, so a failure row is insufficient evidence for the
+//! jobless exception.
+//!
 //! # Fail direction
 //!
-//! Dropping rows is the only way this module can make a rollup look better,
-//! so every doubt drops nothing: an unreadable or truncated runs payload, or
-//! a run record missing any field the rule reads, is an `Err`, and the caller
+//! Dropping rows, and withholding a run that owns none from the vanished-run
+//! fold, are the only ways this module can make a rollup look better, so
+//! every doubt drops nothing: an unreadable or truncated runs payload, or a
+//! run record missing any field the rule reads, is an `Err`, and the caller
 //! classifies the rollup exactly as before. A replacement run's row that is
 //! not a verdict row is the same kind of doubt. Nothing here cancels a run
 //! (`ci-principles.md`: a started run is never cancelled; this only reads).
@@ -150,6 +181,10 @@ struct Run {
     completed: bool,
     cancelled: bool,
     skipped: bool,
+    succeeded: bool,
+    /// A completed failure verdict about the head, by
+    /// [`super::check_runs_rollup::run_failed`].
+    failed: bool,
 }
 
 fn run_of(i: usize, v: &Value) -> Result<Run, String> {
@@ -184,6 +219,8 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
         completed: status == "completed",
         cancelled: conclusion == Some("cancelled"),
         skipped: conclusion == Some("skipped"),
+        succeeded: conclusion == Some("success"),
+        failed: super::check_runs_rollup::run_failed(v),
     })
 }
 
@@ -191,11 +228,20 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
 /// (see the module docs), for a `GET actions/runs?head_sha=` payload,
 /// considering only runs whose `head_sha` is exactly `sha`.
 ///
+/// `rows` are the head's check-run rows (before any twin drop): they say
+/// which run owns a row, so a failed run that owns none — it started no job
+/// — can give way regardless of age when the newest eligible replacement
+/// succeeded and owns a settled success row (#17279).
+///
 /// # Errors
 ///
 /// When the payload is unreadable or truncated, or any run on `sha` lacks a
 /// field the rule reads — the caller then drops nothing.
-pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec<u64>>, String> {
+pub fn superseded_suites(
+    payload: &Value,
+    sha: &str,
+    rows: &[Value],
+) -> Result<BTreeMap<u64, Vec<u64>>, String> {
     let arr = payload
         .get("workflow_runs")
         .and_then(Value::as_array)
@@ -213,13 +259,42 @@ pub fn superseded_suites(payload: &Value, sha: &str) -> Result<BTreeMap<u64, Vec
         let run = run_of(i, v)?;
         groups.entry(run.key.clone()).or_default().push(run);
     }
+    let owned: BTreeSet<u64> = rows.iter().filter_map(suite_of).collect();
+    let successful_suites: BTreeSet<u64> = rows
+        .iter()
+        .filter(|r| {
+            super::check_runs_rollup::is_settled(r)
+                && r.get("conclusion").and_then(Value::as_str) == Some("success")
+        })
+        .filter_map(suite_of)
+        .collect();
+    let jobless_doubt = rows.iter().any(|r| suite_of(r).is_none());
+    // A failed run that owns no check-run row on the head started no job.
+    // Under doubt (a row with no suite id) no run is jobless.
+    let jobless = |r: &Run| r.failed && !jobless_doubt && !owned.contains(&r.suite);
     let mut out = BTreeMap::new();
     for runs in groups.values().filter(|g| g.len() > 1) {
+        // Only runs eligible for ordinary supersession can authorize the
+        // jobless age exception. The newest such run must have succeeded
+        // both at workflow level and on at least one job.
+        let candidates: Vec<&Run> = runs
+            .iter()
+            .filter(|r| r.completed && !r.cancelled && !r.skipped && !jobless(r))
+            .collect();
+        let successful_twin = candidates
+            .iter()
+            .max_by(|a, b| a.order.cmp(&b.order))
+            .filter(|r| r.succeeded && successful_suites.contains(&r.suite))
+            .map(|r| r.suite);
         for run in runs.iter().filter(|r| r.completed) {
-            let replacements: Vec<u64> = runs
+            let replacements: Vec<u64> = candidates
                 .iter()
-                .filter(|r| r.completed && !r.cancelled && !r.skipped && r.suite != run.suite)
-                .filter(|r| run.cancelled || r.order > run.order)
+                .filter(|r| r.suite != run.suite)
+                .filter(|r| {
+                    run.cancelled
+                        || r.order > run.order
+                        || (jobless(run) && successful_twin == Some(r.suite))
+                })
                 .map(|r| r.suite)
                 .collect();
             if !replacements.is_empty() {

@@ -778,3 +778,107 @@ fn a_second_review_pass_is_owed_until_its_own_bound_approval_lands() {
         SecondReviewDebt::Unread("the PR's trusted comments could not be read".into())
     );
 }
+
+fn merge_risk_notice(sha: &str, protected: bool) -> Value {
+    json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={sha} -->{}",
+            if protected {
+                format!("\n<!-- champion:protected-merge state=waiting head={sha} -->")
+            } else {
+                String::new()
+            }
+        ),
+    })
+}
+
+fn merge_risk_recheck(state: &str, sha: &str) -> Value {
+    json!({
+        "id": 60,
+        "body": format!(
+            "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state={state} head={sha} -->\nChampion rechecked the merge-risk hold at `{sha}`."
+        ),
+    })
+}
+
+#[test]
+fn a_recheck_at_the_live_head_admits_the_second_review() {
+    let newer = "0000000000000000000000000000000000000001";
+    let held_labels = ["loom:pr", "loom:blocked"].map(String::from);
+    let eval = |cs: &[Value], live: &str, rt: &str| {
+        protected_second_review(
+            &ProtectedSecondReview {
+                repo: "owner/repo",
+                pr: 42,
+                pr_state: Some("open"),
+                comments: Some(cs),
+                live_head: Some(live),
+                expected_sha: None,
+                labels: Some(&held_labels),
+                extra_skip_labels: &[],
+                owns_judge_lease: false,
+                supports_independent_review: true,
+                pr_body: None,
+                for_runtime: Some(rt),
+                thrash_heads: 5,
+            },
+            || Ok(Default::default()),
+            || false,
+        )
+    };
+    let with_notice = |notice: Value, approved_by: &str| {
+        let first = verdict(10, HEAD, "approved", Some(approved_by), "step-judge-7-100");
+        let mut cs = dispatched(std::slice::from_ref(&first));
+        cs.push(notice);
+        cs
+    };
+    let thread = |notice: Value, approved_by: &str| {
+        let mut cs = with_notice(notice, approved_by);
+        cs.push(merge_risk_recheck("waiting", HEAD));
+        cs
+    };
+
+    let a = thread(merge_risk_notice(OLD, true), "codex");
+    let (line, rc) = eval(&a, HEAD, "claude");
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+    let (line, rc) = eval(&a, HEAD, "codex");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("runtime-already-counted"), "{line}");
+
+    let b = thread(merge_risk_notice(OLD, false), "claude");
+    let (line, rc) = eval(&b, HEAD, "codex");
+    assert_eq!(rc, 10, "{line}");
+    assert!(line.contains("awaiting-second-runtime"), "{line}");
+    let (line, rc) = eval(&b, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("runtime-already-counted"), "{line}");
+
+    let (line, rc) = eval(&a, newer, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("stale-hold-head"), "{line}");
+
+    let mispinned = json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={OLD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+        ),
+    });
+    let (line, rc) = eval(&with_notice(mispinned, "codex"), HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(!line.contains("stale-hold-head"), "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
+
+    let mut bound = with_notice(merge_risk_notice(OLD, true), "codex");
+    bound.push(merge_risk_recheck("operator", HEAD));
+    let (line, rc) = eval(&bound, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
+
+    let mut closed = with_notice(merge_risk_notice(OLD, false), "codex");
+    closed.insert(closed.len() - 1, merge_risk_recheck("waiting", HEAD));
+    let (line, rc) = eval(&closed, HEAD, "claude");
+    assert_eq!(rc, 0, "{line}");
+    assert!(line.contains("not-waiting-protected-hold"), "{line}");
+}

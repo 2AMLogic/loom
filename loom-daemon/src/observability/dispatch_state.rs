@@ -20,8 +20,9 @@
 //! # What is emitted
 //!
 //! One `eta.dispatch_state` log per classified item (pooled and weight-0) when:
-//! - it is first seen, or any of (`in_pool`, `exclusion`, `gate_until`,
-//!   re-evaluation rung) changed since its last emission (`changed`), or
+//! - it is first seen, or any of (`in_pool`, `exclusion`, `gate_until`, the
+//!   gate's source or arming step, re-evaluation rung) changed since its last
+//!   emission (`changed`), or
 //! - the reconciliation window elapsed (`refresh`), so every item is
 //!   re-stated periodically and a reader never depends on a single log.
 //!
@@ -79,6 +80,11 @@ pub struct StateRow {
     /// `Exclusion::as_str`.
     pub exclusion: Option<String>,
     pub gate_until: Option<DateTime<Utc>>,
+    /// `CooldownCause::as_str` of the window that ends at `gate_until`
+    /// (#17408): set exactly when `gate_until` is.
+    pub gate_source: Option<String>,
+    /// `Step::as_str` of the run that armed a captain hold, when known.
+    pub gate_arming_step: Option<String>,
     pub reeval_rung: Option<u32>,
     pub reeval_next: Option<DateTime<Utc>>,
     pub iw: Option<u64>,
@@ -103,13 +109,15 @@ pub struct ResolvedRow {
     pub row: StateRow,
 }
 
-/// What a change is detected on: (`in_pool`, `exclusion`, `gate_until`,
-/// re-evaluation rung).
+/// What a change is detected on: (`in_pool`, `exclusion`, `gate_until`, the
+/// gate's source and arming step, re-evaluation rung).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Signature {
     in_pool: bool,
     exclusion: Option<String>,
     gate_until: Option<DateTime<Utc>>,
+    gate_source: Option<String>,
+    gate_arming_step: Option<String>,
     rung: Option<u32>,
     operator_hold_issue: Option<u32>,
 }
@@ -120,6 +128,8 @@ impl Signature {
             in_pool: row.in_pool,
             exclusion: row.exclusion.clone(),
             gate_until: row.gate_until,
+            gate_source: row.gate_source.clone(),
+            gate_arming_step: row.gate_arming_step.clone(),
             rung: row.reeval_rung,
             operator_hold_issue: row.operator_hold_issue,
         }
@@ -276,6 +286,8 @@ pub fn build_record(
         exclusion: row.exclusion.clone(),
         operator_hold_issue: row.operator_hold_issue,
         gate_until: row.gate_until,
+        gate_source: row.gate_source.clone(),
+        gate_arming_step: row.gate_arming_step.clone(),
         reeval_rung: row.reeval_rung,
         reeval_next: row.reeval_next,
         iw: row.iw,

@@ -294,7 +294,8 @@ mod stranded {
             wrun(1, 9, "completed", Some("failure"), "2026-12-10T10:00:00Z"),
             wrun(2, 10, "completed", Some("skipped"), "2026-12-10T10:00:05Z"),
         ]);
-        assert_eq!(failed_runs(&payload, SHA).len(), 1);
+        let rows = d["check_runs"].as_array().unwrap().clone();
+        assert_eq!(failed_runs(&payload, SHA, &rows).len(), 1);
         assert_eq!(fail_stranded_rows(&mut d, &payload, SHA), 1);
         let r = rollup(&d);
         assert_eq!((r.failing.as_str(), r.pending.as_str()), ("build", ""));

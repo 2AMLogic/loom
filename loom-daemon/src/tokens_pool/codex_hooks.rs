@@ -203,6 +203,13 @@ impl Check {
     /// Evaluate readiness. Never fails: an unreadable input is a verdict.
     #[must_use]
     pub fn verify(&self) -> Verdict {
+        if let Some(request) = self
+            .sealed
+            .as_ref()
+            .filter(|request| request.replay_boundary)
+        {
+            return self.verify_replay(request);
+        }
         let profile = profile_label(&self.codex_home);
         let bridge_readable = self
             .bridge()
@@ -392,6 +399,38 @@ impl Check {
                 Some(Ok(_)) => "sealed".into(),
                 Some(Err(why)) => why,
             },
+        }
+    }
+
+    /// Replay requires the seal itself. Recorded trust cannot vouch for the
+    /// process, credential, or the protected hook sources at launch.
+    fn verify_replay(&self, request: &seal::Request) -> Verdict {
+        let profile = profile_label(&self.codex_home);
+        let runtime_home = self.runtime_home.as_deref().unwrap_or(&self.codex_home);
+        let result = seal::vet(&self.codex_home, runtime_home, request);
+        let ready = result.is_ok();
+        let (reason, seal_reason) = match result {
+            Ok(_) => (
+                "replay boundary and protected managed hook verified".to_owned(),
+                "sealed".to_owned(),
+            ),
+            Err(reason) => (reason.clone(), reason),
+        };
+        Verdict {
+            ready,
+            installed: ready,
+            trusted: ready,
+            trust_signal: if ready { "sealed-registration" } else { "none" },
+            stale: false,
+            bridge_readable: ready,
+            version: PINNED_VERSION,
+            registration: "pinned",
+            trust_location: format!("profile '{profile}' in the replay boundary"),
+            profile,
+            reason,
+            bypass_hook_trust: ready,
+            container_verified: false,
+            seal_reason,
         }
     }
 

@@ -43,12 +43,14 @@ fn candidate(item: u64) -> Candidate {
     let resp = proto::NextResponse {
         server_epoch: "e1".into(),
         queue_age_s: None,
+        burst: None,
         assignments: vec![proto::Assignment {
             assignment_id: format!("a-{item}"),
             repo: "acme/w".into(),
             item,
             step: "builder".into(),
             ttl_s: 1200,
+            lease_deferred: false,
         }],
     };
     let mut got = worker::candidates_for_test("http://c:1", &resp);

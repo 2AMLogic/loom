@@ -1009,7 +1009,9 @@ pub(super) fn plan_binds(
                 None => log::warn!(
                     "private session {}: mirror bind for {} not established and no proved store \
                      is retained; that clone stays fully private unless it already borrows, in \
-                     which case preparation is refused until the mirror is restored ({error})",
+                     which case preparation makes it self-owned from origin (#17459) or, when \
+                     origin no longer serves every object it references, refuses with the \
+                     remedy ({error})",
                     config.account,
                     id.key
                 ),

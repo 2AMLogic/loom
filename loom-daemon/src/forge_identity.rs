@@ -829,15 +829,15 @@ fn repo_withdrawals() -> &'static Mutex<std::collections::HashMap<(String, Strin
 pub const REPO_WITHDRAWAL: Duration = Duration::from_secs(3600);
 
 pub(crate) fn repo_withdrawn_at(app_id: &str, owner_repo: &str, now: SystemTime) -> bool {
-    let Ok(map) = repo_withdrawals().lock() else {
-        return false;
-    };
-    map.get(&(app_id.to_string(), owner_repo.to_ascii_lowercase()))
-        .is_some_and(|&until| now < until)
+    repo_withdrawn_until(app_id, owner_repo, now).is_some()
 }
 
 /// When reader `app_id`'s withdrawal from `owner_repo` ends, if live at `now`.
-fn repo_withdrawn_until(app_id: &str, owner_repo: &str, now: SystemTime) -> Option<SystemTime> {
+pub(crate) fn repo_withdrawn_until(
+    app_id: &str,
+    owner_repo: &str,
+    now: SystemTime,
+) -> Option<SystemTime> {
     let map = repo_withdrawals().lock().ok()?;
     map.get(&(app_id.to_string(), owner_repo.to_ascii_lowercase()))
         .copied()
@@ -860,6 +860,40 @@ pub fn withdraw_reader_for_repo_until(app_id: &str, owner_repo: &str, until: Sys
 #[must_use]
 pub fn reader_dir(workspace_root: &Path, owner: &str, reader: &Identity) -> PathBuf {
     forge_read_pool::gh_config_dir_for_owner_app(workspace_root, owner, &reader.app_id)
+}
+
+/// Find the fresh profile for this reader App and GitHub owner. Publication
+/// preserves the configured owner's spelling, including profiles on older hosts.
+pub(crate) fn fresh_reader_dir(
+    workspace_root: &Path,
+    owner: &str,
+    app_id: &str,
+    now: SystemTime,
+) -> Option<PathBuf> {
+    let owner_dir =
+        crate::credential_preflight::github_app_gh_config_dir_for_owner(workspace_root, owner);
+    let exact = owner_dir.join(app_id);
+    if dir_is_fresh(&exact, now) {
+        return Some(exact);
+    }
+    // Look only among real sibling owner directories, for the same App.
+    // A stale profile under one spelling must not hide a fresh one under another.
+    std::fs::read_dir(owner_dir.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(owner))
+                && entry.file_type().is_ok_and(|ty| ty.is_dir())
+        })
+        .map(|entry| entry.path().join(app_id))
+        .filter(|dir| {
+            dir != &exact
+                && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && dir_is_fresh(dir, now)
+        })
+        .min()
 }
 
 /// Whether `dir` holds a reader token usable at `now`.
@@ -1195,10 +1229,6 @@ pub fn refresh_reader_credentials(
 /// a cheap no-op, so the loop is safe to spawn on every host.
 pub fn spawn_reader_refresh(workspace_root: PathBuf, primary_owner_repo: Option<String>) {
     WORKSPACE_ROOT.get_or_init(|| workspace_root.clone());
-    // 2am#4367 P4: the gateway read profiles (a no-op while forge.gateway
-    // is unset). Its own loop: it re-reads the config every minute, so
-    // unsetting the key restores today's routing within one.
-    crate::forge_gateway::spawn_refresh(workspace_root.clone());
     tokio::spawn(async move {
         loop {
             let ws = workspace_root.clone();
@@ -1318,7 +1348,7 @@ pub(crate) fn provision_bootstrap_reader_at(
     if eligible.is_empty()
         || eligible
             .iter()
-            .any(|r| dir_is_fresh(&reader_dir(workspace_root, owner, r), now))
+            .any(|r| fresh_reader_dir(workspace_root, owner, &r.app_id, now).is_some())
     {
         return Ok(());
     }

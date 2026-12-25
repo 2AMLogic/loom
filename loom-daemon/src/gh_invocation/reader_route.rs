@@ -94,14 +94,6 @@ fn classify_gateway_fault(result: &GhCompletion) -> Fault {
     )
 }
 
-/// Withdraw the gateway after an outage
-/// ([`crate::forge_gateway::outage::withdraw_for_outage`]).
-pub(super) fn withdraw_gateway_outage(why: &str) {
-    crate::forge_gateway::outage::withdraw_for_outage(why);
-    // A CLI or front process: let the next one skip the gateway too.
-    crate::forge_gateway::note_outage_from_front();
-}
-
 /// A captured run that exited 0.
 fn succeeded(result: &GhCompletion) -> bool {
     matches!(result, GhCompletion::Captured(Completion::Exited(out)) if out.status.success())

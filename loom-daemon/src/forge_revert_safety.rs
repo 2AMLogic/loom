@@ -37,6 +37,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use serde_saphyr::granit_parser::Event;
 
 use crate::forge_pr_diff::{self, FileEntry, ListError, RepoError};
 
@@ -115,6 +116,45 @@ fn is_workflow(path: &str) -> bool {
     path.contains(".github/workflows/")
 }
 
+/// Keep node types, notation, tags, and anchor bindings when comparing workflow events.
+fn same_workflow_event(left: &Event<'_>, right: &Event<'_>) -> bool {
+    use Event::*;
+
+    if left.anchor_id() != right.anchor_id() || left.tag() != right.tag() {
+        return false;
+    }
+    match (left, right) {
+        (StreamStart { .. }, StreamStart { .. })
+        | (StreamEnd { .. }, StreamEnd { .. })
+        | (DocumentEnd { .. }, DocumentEnd { .. })
+        | (SequenceEnd { .. }, SequenceEnd { .. })
+        | (MappingEnd { .. }, MappingEnd { .. }) => true,
+        (
+            DocumentStart {
+                explicit, version, ..
+            },
+            DocumentStart {
+                explicit: other_explicit,
+                version: other_version,
+                ..
+            },
+        ) => explicit == other_explicit && version == other_version,
+        (Alias { anchor_id: a, .. }, Alias { anchor_id: b, .. }) => a == b,
+        (
+            Scalar { value, style, .. },
+            Scalar {
+                value: other_value,
+                style: other_style,
+                ..
+            },
+        ) => value == other_value && style.kind() == other_style.kind(),
+        (SequenceStart { style: a, .. }, SequenceStart { style: b, .. })
+        | (MappingStart { style: a, .. }, MappingStart { style: b, .. }) => a == b,
+        // A new or unexpected event cannot establish equivalence.
+        _ => false,
+    }
+}
+
 /// Compare the parsed definitions rather than looking for names of publishers.
 /// A comment in a `run: |` block is part of the shell scalar and remains in the comparison.
 fn same_workflow(base: &str, head: &str) -> Result<bool, String> {
@@ -133,7 +173,7 @@ fn same_workflow(base: &str, head: &str) -> Result<bool, String> {
             .transpose()
             .map_err(|_| "unparseable workflow at head")?;
         match (left, right) {
-            (Some((a, _)), Some((b, _))) if a == b => {}
+            (Some((a, _)), Some((b, _))) if same_workflow_event(&a, &b) => {}
             (None, None) => return Ok(true),
             _ => return Ok(false),
         }
@@ -476,6 +516,19 @@ mod tests {
         assert!(matches!(decide_files(&list, &[], plain, comment), Verdict::Safe(_)));
         assert!(matches!(decide_files(&list, &[], plain, no_read), Verdict::Unreadable(_)));
         assert!(matches!(decide_files(&list, &[], no_read, plain), Verdict::Unreadable(_)));
+    }
+
+    #[test]
+    fn workflow_comparison_preserves_yaml_node_properties() {
+        let workflow = "on: [push]\nenv: {A: &a first, B: &b second, PICK: *a, FLAG: true}\n";
+        assert!(same_workflow(workflow, &format!("# comment\n{workflow}")).unwrap());
+        for changed in [
+            workflow.replace("PICK: *a", "PICK: *b"),
+            workflow.replace("FLAG: true", "FLAG: 'true'"),
+            workflow.replace("FLAG: true", "FLAG: !!str true"),
+        ] {
+            assert!(!same_workflow(workflow, &changed).unwrap(), "{changed}");
+        }
     }
 
     #[test]

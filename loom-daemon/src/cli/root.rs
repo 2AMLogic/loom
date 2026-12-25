@@ -64,6 +64,8 @@ pub enum Commands {
     NativeMcp(crate::native_tools::mcp::McpArgs),
     /// Record or inspect non-blocking unattended harness/environment friction (#17334).
     ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Record or list runs of the no-caller operator scripts (#17622).
+    ScriptInvocation(crate::script_invocation::ScriptInvocationArgs),
     /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
     ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
@@ -794,6 +796,15 @@ pub enum Commands {
     /// ends or its PID is reused before the window closes.
     AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
 
+    /// Summarise a captured `allocator-probe` TSV by the daemon's age (issue
+    /// #16591): per-bucket medians and peaks of RSS, PSS and anonymous memory
+    /// in MiB beside the paired jemalloc counters, the change between the first
+    /// and the last post-warm-up bucket's RSS median against a tolerance, and
+    /// how much of the anonymous change sits in jemalloc's resident pages. The
+    /// warm-up is the daemon's first hour. Exits `6` over the tolerance, `3`
+    /// when the window is too short, interrupted or too thin to decide.
+    AllocatorReport(super::allocator_report::AllocatorReportArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -1083,6 +1094,12 @@ pub enum Commands {
     /// Fleet dispatch (#12449): `serve` runs the captain's claim arbiter.
     /// Args live in `super::fleet_dispatch_cmd`.
     FleetDispatch(super::fleet_dispatch_cmd::FleetDispatchArgs),
+
+    /// Captain-managed burst (#17557): `on` starts or extends a time-boxed
+    /// fleet config overlay, `off` ends it, `status` reports it. Run on the
+    /// fleet captain; the store only defines the burst. Args live in
+    /// `super::burst_cmd`.
+    Burst(super::burst_cmd::BurstArgs),
 
     /// Read the resolved effective config (#12591): `get <key>` prints the
     /// value and the tier it came from. Args live in `super::config_get`.
@@ -1858,22 +1875,13 @@ pub enum TokensAction {
         model: Option<String>,
 
         /// Spawning role name. Narrows guarded Codex roles to hook-ready seats.
-        /// For Claude this is the second half of the prompt-cache affinity
-        /// key (issue #8146). Read from the `LOOM_ROLE` env var (already in
-        /// every spawner's environment, no shell-side passing needed) rather
-        /// than requiring `--role` on the command line, so an older daemon
-        /// binary that predates this field simply never reads it — no
-        /// capability probe required on the caller's side. When affinity is
-        /// configured (`tokens.cacheAffinity.enabled`, off by default),
-        /// selection *prefers* the account that most recently ran this same
-        /// `(workspace, role)`, provided that account is still spawnable
-        /// under every existing exclusion rule, the record is inside the
-        /// TTL, and its 5h utilization is under the quota guard. Omitted —
-        /// or with affinity unconfigured — selection is unchanged.
-        /// `claude-wrapper.sh`'s post-failure rotation paths deliberately
-        /// run this subcommand under `env -u LOOM_ROLE`, so a retry after a
-        /// concurrent-session limit is never steered back onto the account
-        /// that just failed.
+        /// Read from the `LOOM_ROLE` env var (already in every spawner's
+        /// environment, no shell-side passing needed) rather than requiring
+        /// `--role` on the command line, so an older daemon binary that
+        /// predates this field simply never reads it — no capability probe
+        /// required on the caller's side. For Claude it selects exactly as
+        /// before: the prompt-cache account affinity it once keyed
+        /// (`tokens.cacheAffinity`, issue #8146) was removed by #17518.
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
 
@@ -2325,7 +2333,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             std::process::exit(script_helpers::claim::run(&cwd, command.as_deref(), &args));
         }
-        Commands::ScriptPorts(cmd) => cmd.run(),
+        Commands::ScriptPorts(cmd) => cmd.run().await,
         Commands::WorkflowLint(args) => args.run(),
         Commands::OverlapReplay { action } => action.run(),
         Commands::Lease { action } => action.run(),
@@ -2362,9 +2370,11 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
         Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ScriptInvocation(args) => crate::script_invocation::dispatch(args),
         Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
+        Commands::Burst(args) => super::burst_cmd::dispatch(args),
         Commands::Config(args) => super::config_get::dispatch(args),
         Commands::Stats {
             command,
@@ -2501,6 +2511,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
         Commands::AllocatorProbe(args) => args.run(),
+        Commands::AllocatorReport(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,

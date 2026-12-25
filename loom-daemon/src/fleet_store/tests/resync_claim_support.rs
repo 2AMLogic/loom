@@ -40,6 +40,9 @@ pub(crate) struct FakeRefForge {
     pub(crate) calls: RefCell<Vec<String>>,
     /// Pull requests opened through the fake: (head branch, reply body).
     pub(crate) pulls: RefCell<Vec<(String, Value)>>,
+    /// Pull requests closed on the forge, seeded by a test or closed through
+    /// it: (head branch, reply body). `state=closed` lists read these.
+    pub(crate) closed_pulls: RefCell<Vec<(String, Value)>>,
     /// Labels added to pull requests: (number, label).
     pub(crate) labels: RefCell<Vec<(u64, String)>>,
     /// Comments added to pull requests: (number, body).
@@ -231,48 +234,62 @@ impl FakeRefForge {
         if method == "PATCH" {
             let number: u64 = rest.strip_prefix('/')?.parse().ok()?;
             self.closed.borrow_mut().push(number);
-            self.pulls
-                .borrow_mut()
-                .retain(|(_, v)| v.get("number").and_then(Value::as_u64) != Some(number));
+            let mut open = self.pulls.borrow_mut();
+            let at = open
+                .iter()
+                .position(|(_, v)| v.get("number").and_then(Value::as_u64) == Some(number));
+            if let Some(at) = at {
+                // Closed, so it is history: a later list with `state=closed`
+                // finds it where a `state=open` one no longer does.
+                let (head, mut pr) = open.remove(at);
+                pr["state"] = json!("closed");
+                drop(open);
+                self.closed_pulls.borrow_mut().push((head, pr));
+            }
             return Some(reply(200, json!({"number": number, "state": "closed"})));
         }
-        if method == "GET" && !rest.contains("head=") {
+        if method == "GET" {
             let query = rest.trim_start_matches('?');
-            let param = |name| {
+            let param = |name: &str| {
                 query
                     .split('&')
                     .filter_map(|p| p.split_once('='))
                     .find(|(key, _)| *key == name)
-                    .and_then(|(_, v)| v.parse::<usize>().ok())
+                    .map(|(_, v)| v)
             };
-            let size = param("per_page").unwrap_or(30);
-            let page = param("page").unwrap_or(1);
-            let open = self
-                .pulls
+            let source = if param("state") == Some("closed") {
+                &self.closed_pulls
+            } else {
+                &self.pulls
+            };
+            let head = param("head").map(|h| h.rsplit(':').next().unwrap_or_default());
+            let base = param("base");
+            let size = param("per_page")
+                .and_then(|p| p.parse::<usize>().ok())
+                .unwrap_or(30);
+            let page = param("page")
+                .and_then(|p| p.parse::<usize>().ok())
+                .unwrap_or(1);
+            let found: Vec<Value> = source
                 .borrow()
                 .iter()
+                .filter(|(h, _)| head.is_none_or(|want| h == want))
+                .filter(|(_, v)| {
+                    base.is_none_or(|want| {
+                        v.pointer("/base/ref").and_then(Value::as_str) == Some(want)
+                    })
+                })
                 .skip((page - 1) * size)
                 .take(size)
                 .map(|(_, v)| v.clone())
                 .collect();
-            return Some(reply(200, Value::Array(open)));
-        }
-        if method == "GET" {
-            let head = rest.split("head=").nth(1)?.split('&').next()?;
-            let head = head.rsplit(':').next()?;
-            let open: Vec<Value> = self
-                .pulls
-                .borrow()
-                .iter()
-                .filter(|(h, _)| h == head)
-                .map(|(_, v)| v.clone())
-                .collect();
-            return Some(reply(200, Value::Array(open)));
+            return Some(reply(200, Value::Array(found)));
         }
         let head = body.get("head").and_then(Value::as_str)?.to_string();
         let number = self.pulls.borrow().len() as u64 + 1;
         let pr = json!({"number": number, "html_url": format!("https://forge.test/pull/{number}"),
-                        "title": body.get("title"), "base": body.get("base"),
+                        "title": body.get("title"), "state": "open",
+                        "base": {"ref": body.get("base")},
                         "body": body.get("body"), "head": {"ref": head}});
         self.pulls.borrow_mut().push((head, pr.clone()));
         Some(reply(201, pr))

@@ -217,6 +217,8 @@ fn gh_release_view(
         .forge_op(crate::forge_call_stats::ops::RELEASE_RESOLVE_AND_FETCH)
         // Reader-only (#12394, #12584): the reader route names the repo the
         // `release view -R` argv reads, which the facade does not derive.
+        // Off the gateway by its `release` argv, so with no reader pool it
+        // reads on the owner's writer (#17515, `release_resolve::resolve::gh_read`).
         .reader_repo(slug)
         .args(release_view_args(slug, tag, fields, jq))
         .run();

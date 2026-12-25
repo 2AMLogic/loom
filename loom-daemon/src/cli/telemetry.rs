@@ -54,6 +54,11 @@ pub(crate) enum TelemetryCommand {
     TelemetryFixture(telemetry_fixture::FixtureArgs),
     /// Measure what lifecycle instrumentation costs on a representative run.
     TelemetryOverhead(telemetry_overhead::OverheadArgs),
+    /// Convert a stopped exporter's journal and loss ledger for an older daemon.
+    TelemetryQueueRollback {
+        /// Path to the offline queue JSONL file.
+        journal: PathBuf,
+    },
     /// Send a bounded JSONL fixture to an explicit OTLP Collector endpoint.
     TelemetryExport(telemetry_export::TelemetryExportArgs),
     /// Provision this host's SigNoz identity and prove a probe lands under
@@ -182,6 +187,11 @@ impl TelemetryCommand {
             TelemetryCommand::TelemetryLiveCanary(args) => args.run(),
             TelemetryCommand::TelemetryFixture(args) => args.run(),
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
+            TelemetryCommand::TelemetryQueueRollback { journal } => {
+                crate::observability::queue::prepare_rollback(&journal)?;
+                println!("Prepared {} for rollback", journal.display());
+                Ok(())
+            }
             TelemetryCommand::TelemetryExport(args) => args.run().await,
             TelemetryCommand::TelemetryJoin(args) => args.run().await,
             TelemetryCommand::TelemetryHoldTransitions(args) => args.run(),

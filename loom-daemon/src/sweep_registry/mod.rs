@@ -392,9 +392,12 @@ impl SweepRegistryConfig {
 
     /// An old installed prompt may never pass the strict worktree argument.
     /// Refuse the Builder dispatch before its claim in such a workspace.
-    fn check_builder_worktree(
+    pub(crate) fn check_builder_worktree(
         &self,
     ) -> Result<(), crate::workspace_hold::WorkspaceHeldDispatchError> {
+        if self.skip_label_flip {
+            return Ok(());
+        }
         crate::install_compat::require_builder_worktree(
             &self.workspace_root.join(".loom/scripts/worktree.sh"),
         )
@@ -610,6 +613,12 @@ pub struct SweepRegistry {
     ///
     /// [`WorkspacePool`]: crate::workspace_pool::WorkspacePool
     detect_collisions: bool,
+    /// Whether a step-dispatch consumer (the work finder) runs on this host
+    /// and so will draw an open PR as a Judge/Doctor/Champion step (#11911).
+    /// Defaults to `true`; `daemon_service` sets it from the work-finder
+    /// enable resolution. Read by the review-stall watchdog only to choose
+    /// between "the finder will draw it" and an operator-actionable report.
+    step_consumer: bool,
     /// Cumulative count of cross-host dispatch collisions this registry has
     /// observed from the opt-in pre-flip forge-label read (Issue #4085:
     /// `loom:issue` already gone, or `loom:building` already present, before
@@ -1120,6 +1129,7 @@ impl SweepRegistry {
             #[cfg(test)]
             test_force_rate_limited: false,
             detect_collisions: false,
+            step_consumer: true,
             collision_count: 0,
             preflight_tripwire_config: PreflightTripwireConfig::default(),
             preflight_death_streak: 0,
@@ -1305,6 +1315,12 @@ impl SweepRegistry {
     #[must_use]
     pub fn preflight_death_streak(&self) -> u32 {
         self.preflight_death_streak
+    }
+
+    /// Record whether a step consumer (the work finder) runs on this host
+    /// (#11911). Called once at startup.
+    pub fn set_step_consumer(&mut self, present: bool) {
+        self.step_consumer = present;
     }
 
     /// Enable or disable cross-host dispatch-collision detection (Issue #4085).

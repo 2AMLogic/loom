@@ -323,6 +323,8 @@ esac"#,
         program,
     );
     let root = dir.path();
+    crate::test_git_helpers::run(root, &["init", "-q"]);
+    crate::test_git_helpers::run(root, &["remote", "add", "origin", "https://github.com/o/r.git"]);
     let run = || {
         std::fs::write(&calls, "").unwrap();
         status_report(root, "o/r", 9)

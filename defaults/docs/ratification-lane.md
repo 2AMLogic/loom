@@ -57,7 +57,7 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
 
 1. The Champion role tick calls the lane for the root when `enabled`.
 2. Selection finds open PRs that Champion's ratification hold would hold: the
-   same predicate (`champion_hold::ratification::scan` returns `Hold`), so every
+   same predicate (`champion_hold::ratification::scan_complete` returns `Hold`), so every
    spec/decision file declaring ratification-by-merge counts, not only status
    flips. A file list or a candidate file that cannot be read is not selected
    (logged, and counted `unreadable`). A PR whose current head already
@@ -95,11 +95,14 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
    echo never does; an output that is only the echo has no heading.
 4. For each attempted key whose session ends in success **and** whose output
    parses as that key's review (below) the daemon posts one comment. A key
-   that failed closed, whose session did not succeed, or whose output carries
-   no verdict posts nothing and the reason is logged; the other key is
-   unaffected. Right before a key's comment goes out the daemon reads the
-   PR's trusted comments once more, and a marker for that key already at the
-   head keeps this review off the PR
+   that failed closed, whose session did not succeed, or whose output does
+   not parse posts nothing and the reason is logged; the other key is
+   unaffected. A review that was written but gives no verdict is its own
+   outcome, `no_verdict`
+   ([below](#no-verdict-17687)): the PR gets one fixed notice and the key is
+   held at that head for the window. Right before a key's comment goes out
+   the daemon reads the PR's trusted comments once more, and a marker for
+   that key already at the head keeps this review off the PR
    ([below](#duplicate-mints-16859)). A withheld key posts no marker, so it
    is still missing on a later tick; whether it is dispatched again at the
    same head is the attempt bound's decision, below.
@@ -120,7 +123,7 @@ per `(repo, PR, head, base)`:
 |---|---|
 | **Clear**: no changed file declares ratification-by-merge | the comment history while a requested key is missing, or when the listing's `updated_at` changes (#17493) |
 | **Hold**, a key still missing | the comment history only; the scanned files are kept |
-| **Complete**: Hold, and both keys marked at this head | the comment history when the listing's `updated_at` changes |
+| **Complete**: both keys marked at this head, including on a detector-clear PR | the comment history when the listing's `updated_at` changes or completion expires |
 
 A PR is read from the forge again when it has a new head, when it is
 retargeted to another base (`pulls/{n}/files` is `base..head`, so a PR moved
@@ -138,13 +141,20 @@ A PR the listing shows **without a base ref** is never answered from memory.
 It is still reviewed — its head is known — but read fresh on every tick, and
 it keeps nothing and is never Complete (#15877).
 
+After reading a fresh file list and its head-pinned contents, the lane checks
+that the PR is still open at the listed head and base (when supplied). A
+failed check counts as an unreadable change list. The next tick retries it.
+A cached file verdict skips this check along with the file list.
+
 Only an answer that was positively read is kept, so the lane fails closed
 exactly as before:
 
 - a file list that fails to read, does not parse or carries a record without
   a filename or status is an error, never an empty list (an empty list would
   scan as Clear). The PR counts in `unreadable` and is read again next tick;
-- a candidate file whose head content cannot be read keeps nothing;
+- if any candidate's head content is unreadable, the next tick retries the
+  file list and contents, even if another file already declares ratification
+  at that head.
 - a comment history that cannot be read keeps nothing, so a PR is never
   Complete on an unread history; on a PR the predicate passed over it is not
   even counted `unreadable` — the request check is simply made again next
@@ -227,8 +237,10 @@ a candidate's dispatch withholds that PR's whole dispatch as `post_failed`,
 and a shed re-read right before a marker is posted withholds that key as
 `post_failed` ([below](#duplicate-mints-16859)), never reviewing or minting
 on an unread history. The next tick reads again.
-`ratification-lane status` reads the same endpoints as **Gate**: it is a
-report an operator acts on, not a pass, and takes any usable reader.
+`ratification-lane status` reads the same endpoints as **Gate** — and, for a
+head a key is missing at, the change list and head content its `LANE:` row is
+decided on: it is a report an operator acts on, not a pass, and takes any
+usable reader.
 
 The memory is per daemon. Every host that manages a repo still runs the lane
 over it, so each host reads a new head once.
@@ -241,8 +253,8 @@ every host. Selection does not change; the bound sits between selection and
 dispatch, and posts nothing to the PR.
 
 - **Counted attempts.** A session that ran and left no posted review —
-  `output_missing`, `verdict_invalid`, `verdict_placeholder` or
-  `verdict_too_long`, an
+  `output_missing`, `verdict_invalid`, `verdict_placeholder`,
+  `verdict_too_long` or `no_verdict`, an
   `invocation_failed` session that launched and failed with a class the PR
   may have caused (`timeout-ceiling`, an `exit-<n>`, `runtime-fatal`,
   `model-refusal`, `killed-by-signal`, unclassified), or `post_failed` (a
@@ -251,7 +263,10 @@ dispatch, and posts nothing to the PR.
   for its `(repo, PR, head, key)`. At most **3** are
   dispatched in any trailing **24 h**. At the cap the key is **capped**: not
   dispatched until the oldest of its last three attempts is 24 h old, or at
-  once when the PR gets a new head (attempts are recorded per head).
+  once when the PR gets a new head (attempts are recorded per head). A
+  `no_verdict` review holds the key on its own — **1** in any trailing 24 h
+  ([below](#no-verdict-17687)); the key is released when every record
+  holding it has aged out, so three other attempts never release it early.
 - **The ledger.** Counted attempts are recorded per host and workspace in
   `.loom/state/ratification-lane/attempts.json` (`{repo, pr, head_sha, key,
   class, at}` per attempt, `at` being when its session ended; written
@@ -363,6 +378,99 @@ A key with three of these spans at one head inside 24 hours is capped on the
 host that emitted them; add `loom.repo` and `loom.pr_number` to the `SELECT`
 and `GROUP BY` to find the PR, then `ratification-lane status <PR>` on that
 host for the release time.
+
+### No verdict (#17687)
+
+The lane's own output contract tells a reviewer who cannot reach a verdict to
+leave the verdict line out and say why. Until #17687 `parse_review` read that
+as malformed output: the key was counted `verdict_invalid`, the same as
+garbage, the reviewer's reason never left the host's log, and the same head
+was reviewed again — up to three times in 24 h. On crew-1 that was 171 of 264
+sessions over one day (v0.20.144 to v0.20.165). In the crew-3 sample behind
+the issue, 319 of 826 Codex sessions were reviews with a heading and no
+verdict line, 250 of them disclosure stops that the pinned EE instructions
+require.
+
+A review with a **real heading and no verdict line** is now its own outcome,
+`no_verdict`:
+
+- **What counts.** The reviewer's own text under the key's heading with no
+  verdict label anywhere in it: a disclosure stop, a PR no row of the sheet
+  is in scope for, a heading and nothing else. Malformed output stays
+  `verdict_invalid`: no heading, a verdict label in a shape the lane cannot
+  read (off the start of its line, behind a list bullet, in single-star
+  emphasis), an empty, unknown, ambiguous or conflicting verdict word. So
+  does an OpenCode `--format json` line, which holds the heading and the
+  verdict label with escaped newlines the lane does not decode (a dormant
+  bug, out of #17687's scope): a block that only looks verdict-less is never
+  `no_verdict`.
+- **No marker.** The key is withheld like any other: no review text is
+  posted, the key stays missing at the head and the gate holds. The
+  reviewer's reason stays in the host's log (`withheld:`).
+- **One notice.** The PR gets one comment per head and key, posted once. Its
+  first line is `<!-- loom:ratification-no-verdict key=<ee|market>
+  head=<40-hex head> -->`; under it is fixed text saying that the key's
+  review at that head ended without a verdict, that the lane holds the key
+  for 24 hours, and how to run it again. The words are the same for every
+  cause and the notice never quotes the review, because the reason may be
+  the disclosure the reviewer stopped for. It is not a key marker in either
+  grammar and completes no key. Before posting, the lane reads the trusted
+  thread again: a notice already there — this host's, another host's, or one
+  an earlier request left — stays the one; a key marked at the head since the
+  session ran gets none; a read that fails or is shed posts nothing blind.
+- **The hold.** A `no_verdict` session is one **counted attempt**, and it
+  holds its `(repo, PR, head, key)` on its own: **one** in any trailing
+  **24 h** caps the key, not three. A re-run of the same head mostly gives no
+  verdict again (71 of 100 in the #17687 sample), so the two retries were a
+  reviewer spent to learn nothing. The hold ends when the record ages out,
+  at once on a new head, and for one dispatch per key under an
+  [operator request](#operator-request-17493). Other outcomes keep the limit
+  of three. Like the rest of the bound the hold is per host, and a ledger
+  written before this change counts as it did: its `verdict_invalid` records
+  are not re-read as `no_verdict`.
+
+The tick span counts the outcome per key
+([below](#tick-outcome-counts)) and the key span carries it as
+`loom.ratification.outcome=no_verdict`. The after-rollout check of #17687
+reads the key spans, which are one per session a host dispatched:
+
+```sql
+-- Ratification sessions over 24 h, by outcome: `verdict_invalid` is the
+-- share of sessions whose outcome is `verdict_invalid`.
+SELECT attributes_string['loom.ratification.outcome'] AS outcome,
+       count() AS sessions
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.key'
+  AND attributes_string['loom.ratification.outcome'] NOT IN ('capped', 'deferred', 'superseded')
+  AND attributes_string['loom.daemon.revision'] = '<deployed-sha>'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY outcome
+ORDER BY sessions DESC
+```
+
+```sql
+-- Hosts that ran more than one no-verdict session for one repo, PR, head
+-- and key: a row is a hold that did not hold (an operator's request aside).
+SELECT resources_string['host.id'] AS host,
+       attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.head_sha'] AS head,
+       attributes_string['loom.ratification.key'] AS key,
+       count() AS no_verdict_sessions
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.key'
+  AND attributes_string['loom.ratification.outcome'] = 'no_verdict'
+  AND attributes_string['loom.daemon.revision'] = '<deployed-sha>'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY host, repo, pr, head, key
+HAVING no_verdict_sessions > 1
+ORDER BY no_verdict_sessions DESC
+```
+
+More than one host can appear for one head: each host that manages a repo
+runs its own lane and ledger, so each may hold the key with one session, and
+together they post one notice. The second query is grouped by host for that
+reason.
 
 ### Missing-key retry (#14797)
 
@@ -570,7 +678,7 @@ two blob SHAs. A failed read's reason stays off the span.
 
 The existing `ratification_lane.tick` span reports one final outcome per
 attempted key. Each entry below is a count at
-`loom.ratification.<ee|market>.<outcome>`. All eighteen fields are present,
+`loom.ratification.<ee|market>.<outcome>`. All twenty fields are present,
 including zeroes. Review content and diagnostic details stay off the span.
 
 | Outcome | When it is counted |
@@ -579,15 +687,16 @@ including zeroes. Review content and diagnostic details stay off the span.
 | `pre_launch_failed` | An instruction pin failed, the runner reported a known pre-launch refusal, or the launcher refused before the CLI ran (for example exit 78 with `# LOOM_LAUNCH_REJECTED` and no CLI-start marker). |
 | `invocation_failed` | An invocation did not succeed, including interruption or failure with an unknown launch stage. |
 | `output_missing` | The invocation succeeded without captured output. |
-| `verdict_invalid` | The captured output did not parse as a review for that key. |
+| `verdict_invalid` | The captured output is malformed: no heading for the key, a verdict label in a shape the lane cannot read (off the start of its line, behind a list bullet, in single-star emphasis), or an empty, unknown, ambiguous or conflicting verdict word. |
 | `verdict_placeholder` | The review's heading or verdict line is still the instruction template's placeholder (`<…>` or a `a \| b` list): the template was copied, not filled. |
+| `no_verdict` | The reviewer wrote a review under the key's heading and gave no verdict line ([No verdict](#no-verdict-17687)). No marker; one fixed notice on the PR; the key is held for the whole window. |
 | `post_failed` | The review parsed and the forge did not accept one of its comments (a continuation or the marker); or a re-read of the comments failed or was shed — right before posting (that key), or right before a candidate's dispatch (every key about to run for that PR; no session). One [counted attempt](#failed-posts-15329) each. |
 | `verdict_too_long` | The review needs more than 10 parts of 4000 characters ([below](#marker-format)): it is withheld whole, logged in full, and nothing is posted. |
 | `superseded` | A trusted marker for the key was already at the head when the lane re-read: right before the dispatch, so no session ran, or right before the post, after the session ran and its review parsed. Nothing was posted ([Duplicate mints](#duplicate-mints-16859)). Also a key an operator's request alone selected, when the re-read finds the request already spent by another host: left to that host, no session ran ([Operator request](#operator-request-17493)). |
 
 The two `posted` fields sum to `loom.ratification.posted`, the two
 `superseded` fields to `loom.ratification.superseded`, and the other
-fourteen to `loom.ratification.withheld`. A trusted marker for the current
+sixteen to `loom.ratification.withheld`. A trusted marker for the current
 head skips that key, and a PR whose file list, candidate file or comment
 history is unreadable counts once in `loom.ratification.unreadable`. Neither
 case adds a key outcome.
@@ -627,7 +736,7 @@ WITH
   ['ee', 'market'] AS review_keys,
   ['posted', 'pre_launch_failed', 'invocation_failed', 'output_missing',
    'verdict_invalid', 'verdict_placeholder', 'post_failed',
-   'verdict_too_long', 'superseded'] AS outcomes,
+   'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes,
   arrayConcat(
     ['loom.ratification.posted', 'loom.ratification.withheld',
      'loom.ratification.superseded'],
@@ -653,9 +762,9 @@ WITH
   )
 SELECT count() AS ticks,
        countIf(NOT complete) AS incomplete_ticks,
-       countIf(complete AND (n[1] != n[4] + n[13]
-         OR n[3] != n[12] + n[21]
-         OR n[2] != arraySum(arraySlice(n, 4, 18)) - n[4] - n[13] - n[12] - n[21])) AS unreconciled_ticks,
+       countIf(complete AND (n[1] != n[4] + n[14]
+         OR n[3] != n[13] + n[23]
+         OR n[2] != arraySum(arraySlice(n, 4, 20)) - n[4] - n[14] - n[13] - n[23])) AS unreconciled_ticks,
        mapFromArrays(fields,
          arrayResize(sumForEach(arrayMap(x -> if(complete, x, toUInt64(0)), n)),
                      length(fields), toUInt64(0))) AS totals
@@ -664,9 +773,9 @@ FROM decoded;
 
 The reconciliation reads the fields in `fields` order (ClickHouse arrays are
 1-based): `n[1]` is `posted`, `n[2]` `withheld`, `n[3]` `superseded`; each
-key's block is nine fields, `posted` at `n[4]` (ee) and `n[13]` (market),
-`superseded` at `n[12]` and `n[21]`, so the fourteen withheld columns are
-`n[4]..n[21]` less those four.
+key's block is ten fields, `posted` at `n[4]` (ee) and `n[14]` (market),
+`superseded` at `n[13]` and `n[23]`, so the sixteen withheld columns are
+`n[4]..n[23]` less those four.
 
 ### Per-key spans (#16859)
 
@@ -689,8 +798,9 @@ through the ops sink, carrying
 The outcome is `posted`, `superseded`, or a withheld class
 (`pre_launch_failed`, `invocation_failed`, `output_missing`,
 `verdict_invalid`, `verdict_placeholder`, `post_failed`,
-`verdict_too_long`) for a key the pass attempted, and `capped` or `deferred`
-for a missing key it did not dispatch. The host is the resource attributes
+`verdict_too_long`, `no_verdict`) for a key the pass attempted, and `capped`
+or `deferred` for a missing key it did not dispatch. The host is the
+resource attributes
 the ops sink stamps on every envelope. Review text, reasons and marker
 bodies never reach the span. The trace and span IDs are derived from the six
 inputs ([`trace-identity.md`](trace-identity.md)), and the span's own
@@ -779,6 +889,67 @@ here: `ratification_lane.post_failed`, with the same five attributes
 ([Failed posts](#failed-posts-15329)). The key span is the decision, one per
 key per tick; the post-failure span is the event the operator's `count`
 ruling is measured by, one per failure.
+
+### Selection spans (#17492)
+
+The key span exists only for a PR selection made a candidate. A PR the gate
+held for keys but selection passed over — a decision record whose status the
+detector did not know — produced no span of any kind, so telemetry could say
+that the lane ran and keyed other repositories, and nothing about why it never
+looked at that head. Every open PR a pass's selection decides is therefore
+one `ratification_lane.select` span: an instant, its own root, through the
+ops sink, carrying
+
+| Attribute | Value |
+|---|---|
+| `loom.repo` | the repo under review, `owner/name` |
+| `loom.pr_number` | the PR |
+| `loom.head_sha` | the head the decision was made at, lowercase |
+| `loom.ratification.decision` | `eligible`, `clear`, `reserved`, `complete`, `unreadable` or `refused` |
+| `loom.ratification.decision_reason` | what qualifies it, absent when nothing does |
+
+`eligible` means the detector or a standing operator request selects one or
+more missing keys. A request that lifts the attempt cap gives the reason
+`operator_request`. The per-key spans record dispatches, caps and backoffs.
+`clear` means the detector found no declaration and no request selects a key.
+`reserved` means every otherwise eligible key has an outstanding reservation.
+`complete` means both keys are marked. For an `unreadable` decision, the
+reason identifies the failed read. The values are `files`, `content`,
+`comments` and `request_comments` for a request check on a clear PR.
+`refused` is the independence rule (`builder_session`). A `clear` or
+`complete` answered from the settled memory rather than read this tick carries
+`settled`; a `complete` read this tick carries `marked`. Closed tokens only:
+never a file path, a read failure's text, a session id or a comment body —
+`ratification-lane status <PR>` names those. The two keys are registered in
+the daemon's export allowlist and in the gateway collector's span
+`keep_keys` (both contract-tested).
+
+A span goes out when the recorded decision for a `(repo, pr, head)` changes
+and again after six hours, never once per PR per tick: an unchanged open PR
+is answered from memory on every tick between, and one span per tick per
+open PR would be the tick's volume again. To see why a head is not being
+keyed:
+
+```sql
+SELECT attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.head_sha'] AS head,
+       attributes_string['loom.ratification.decision'] AS decision,
+       attributes_string['loom.ratification.decision_reason'] AS reason,
+       count() AS records,
+       max(timestamp) AS last_seen
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.select'
+  AND attributes_string['loom.daemon.revision'] = '<deployed-sha>'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY repo, pr, head, decision, reason
+ORDER BY last_seen DESC
+```
+
+A head whose latest row is `clear` while `ratification-lane status` prints
+`GATE: HOLD` is the shape of #17492: the detector does not read the record's
+declaration, and the record's wording belongs in a detector test. A row of
+`unreadable` names which read to look at on the host that emitted it.
 
 ## Marker format
 
@@ -873,9 +1044,13 @@ a verdict word (`approve | request-changes`), counted as
 `verdict_placeholder`; a comparison (`Vth < 0.4 V`) or a magnitude (`|S11|`)
 in the reasoning is not one — a first clause naming two allowed tokens
 (`approve or request-changes`), a `?` or any other unknown word, unbalanced
-emphasis, and two lines that normalize to different tokens. Anything else — the
-reviewer declined, authored the PR or reported a disclosure problem (all no
-verdict), or no heading — also posts no marker and is logged as withheld.
+emphasis, and two lines that normalize to different tokens. A review under a
+real heading with no verdict label at all — the reviewer declined, or
+stopped for a disclosure problem — is `no_verdict`
+([above](#no-verdict-17687)); output with no heading (a session that stopped
+without writing a review, as the PR's own author does), or with a verdict
+label in a shape the lane cannot read, is `verdict_invalid`. Either way
+nothing is posted and the reason is logged.
 
 **A long review is posted in parts** (#16143), never cut. Each comment
 carries at most 4000 characters of the review. The marker comment is part 1
@@ -912,8 +1087,10 @@ history (trusted authors only, `.loom/docs/comment-trust.md`), then prints the
 reviewed head, the author, and one row per key: the
 **effective** marker — the review to read first — with a link, its verdict and
 its reviewer, one indented `superseded` link for every other eligible marker
-at the same head, and an explicit `MISSING` line when a complete read finds no
-marker for a key. Then it reads [the gate](#the-gate) off them: `GATE: PASS`,
+at the same head, an explicit `MISSING` line when a complete read finds no
+marker for a key, and — under a key whose review at this head ended without a
+verdict (#17687) — one indented `no verdict at this head` line linking the
+lane's notice, whichever host posted it. Then it reads [the gate](#the-gate) off them: `GATE: PASS`,
 naming the [post-merge veto](#the-post-merge-veto), or `GATE: HOLD` with what
 it waits on. An on-demand report also works for historical PR threads where
 both keys are already present and the lane has stopped posting. The command
@@ -922,10 +1099,46 @@ anything, and it never releases a hold. If the PR head or the comment history
 cannot be read (including a torn later page or a malformed record), it reports
 the error and exits non-zero rather than guessing.
 
-Its two reads (`ratification.pr_head`, `ratification.pr_comments`) are
-**Gate** reads of the reader router, unlike the
-lane's own: the headroom reserve (`shedPct`) never sheds them, only a reader
-that is actually out of budget or withdrawn does (#15928).
+**What the lane would do** (#17492). The gate is the two keys' markers alone:
+an ordinary code PR with no key shows the same `GATE: HOLD` as a ratification
+PR, and a ratification PR can sit at that line for days when the lane's
+selection passes its head over. So while a key is missing the report also
+prints the lane's own decision for the head — `LANE:` — read by the rule a
+tick applies (the [flow](#flow) above). The report reads lane configuration,
+trust policy and attempt history from the requested repository's workspace.
+From a linked worktree it uses the primary checkout. When `--repo` names a
+different repository, it looks for a matching origin in the workspace registry.
+Use `--root` to point it at the target checkout directly. If it cannot locate
+that workspace, it reports the lane and attempt history as unknown. The marker
+and gate rows then use the forge's owner, member and collaborator associations
+and the default fleet Apps.
+
+```
+LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: ratification-by-merge is declared at this head; the lane's selection would dispatch: ee, market.
+```
+
+| `LANE:` | What it means |
+|---|---|
+| `ELIGIBLE` | A declaring file or a current-head operator request selects the listed keys. Any key whose request lifts the attempt cap is named. |
+| `not eligible` | The PR is closed or its open state is unconfirmed, or the detector is clear and no operator request selects a key. |
+| `reserved` | All otherwise eligible keys have outstanding request reservations. |
+| `settled` | Both keys are marked at this head, whatever their verdicts: nothing is left to dispatch. |
+| `unknown` | The change list or a candidate file could not be read, or the final PR read could not confirm the same open revision. If the trusted comment history cannot be read, the status command exits with an error. |
+| `off` | The lane is not enabled in this workspace's configuration: no lane dispatches a key from here. |
+
+`ELIGIBLE` states the **head's** eligibility and never promises a launch. A
+key this host's ledger holds — at the attempt cap, or held by a review that
+ended without a verdict (`held`, #17687) — is named on the row, and the hold
+prints in the attempt block below. What only the lane daemon holds is
+neither shown nor promised: a backoff and the settled verdicts live in its
+memory, and the independence rule reads its session id.
+
+The gate, requests and lane decision use one trusted comment history. For an
+open PR with a holding gate and an enabled lane, the report also reads the
+change list with each candidate file's head content. These are **Gate** reads
+of the reader router, unlike the lane's own: the headroom reserve (`shedPct`)
+never sheds them, only a reader that is actually out of budget or withdrawn
+does (#15928).
 
 After the gate it prints the operator's key requests on the thread
 ([Operator request](#operator-request-17493)) — read by the same rule the
@@ -933,7 +1146,7 @@ lane applies, so a request the report calls pending is one the lane honours:
 
 ```
 Operator key requests (#17493):
-  pending @alice https://github.com/example-org/part-repo/pull/98#issuecomment-3190010000 — ee,market: the lane dispatches them at this head and lifts the attempt cap for one dispatch per key
+  pending @alice https://github.com/example-org/part-repo/pull/98#issuecomment-3190010000 — ee,market: the request lifts the attempt cap for one eligible dispatch per key
 ```
 
 and then, once the lane has dispatched under it, the record in its place:
@@ -961,7 +1174,18 @@ Attempts on this host (/path/to/repo/.loom/state/ratification-lane/attempts.json
 ```
 
 A capped key is dispatched again at the printed time, or at once on a new
-head. An unreadable ledger is reported on that block (the lane treats it as
+head. A key held by a review that ended without a verdict (#17687) says
+`NO VERDICT` where a capped key says `CAPPED` — one such record is enough —
+and the printed time is that record's window:
+
+```
+Attempts on this host (/path/to/repo/.loom/state/ratification-lane/attempts.json):
+  ee: NO VERDICT — held until 2026-12-24T10:00:00Z (a new head or `ratification-lane request 98 --key ee` runs the key again) — 1/3 counted withheld at this head in the last 24h
+    2026-12-23T10:00:00Z no_verdict
+  market: 0/3 counted withheld at this head in the last 24h
+```
+
+An unreadable ledger is reported on that block (the lane treats it as
 empty) and does not make the command fail. Backoffs live in daemon memory
 and are not shown. Run it on the host whose lane you are asking about.
 
@@ -1035,7 +1259,7 @@ trusted markers at its **current head**:
 No operator sign-off is a gate fact (operator ruling 2026-12-03, #16708;
 #16711). The operator's control is the [post-merge veto](#the-post-merge-veto),
 not a review before the merge. `ratification-lane status` prints `GATE: PASS`
-when both keys approve, and `GATE: HOLD — waiting on: …` naming what is
+when both keys approve, or `GATE: HOLD — waiting on: …` naming what is
 missing, with a non-approving verdict quoted. The status command is a report:
 it exits non-zero only when something could not be read. The Champion
 ratification hold reads the same gate
@@ -1122,7 +1346,8 @@ Judge verdict; a marker from an untrusted author is prose.
 ## Independence rule
 
 The two keys are separate sessions, and neither is the session that built the
-PR. Author login is not the test: in a fleet the Builder opens the PR as the
+PR. An open PR with a known head still gets a selection decision when the
+forge omits its author. Author login is not the test: in a fleet the Builder opens the PR as the
 same identity that dispatches the lane. The builder's sweep id is read from the
 PR's `<!-- loom:pr-lease[-released] role=builder ... sweep=<id> -->` comment;
 a lane session (`LOOM_SWEEP_ID`) equal to it is refused before any session is

@@ -206,8 +206,49 @@ pub(crate) struct ReadFailure {
     pub unavailable: bool,
 }
 
-/// Run one read through the facade as a **read**: a reader's or the gateway's
-/// credential, never the writer's (#12394, #12584). `repo` scopes the route.
+/// Run one read through the facade as a **read**: a reader's credential,
+/// never the writer's (#12394, #12584) — except on a host with no reader
+/// pool, the route below. `repo` scopes the route.
+///
+/// # Credential route (#17515)
+///
+/// Every release read the daemon makes is a reader-only read
+/// (`GhInvocation::is_reader_only`) that never uses the forge gateway: a
+/// `gh release …` argv is exempt at the facade (#15158), and the two checksum
+/// reads opt out where they are built ([`checksum_read`], #15134). The route
+/// is therefore the direct-reader router's alone, and once the host-held
+/// reader keys are removed (2AMLogic/2am#4815) that router answers `NoPool` — the read chain's one exception, where the **writer** is
+/// the only credential there is (`gh_invocation::reader_route_v2`):
+///
+/// | operation | site | argv |
+/// |---|---|---|
+/// | `release.latest` | [`resolve`] | `gh release view --json tagName` |
+/// | `release.assets` | [`asset_names_detailed`] | `gh release view <tag> --json assets` |
+/// | `release.published_at` | [`fetch_published_at`] | `gh release view <tag> --json publishedAt` |
+/// | `release.checksum_lookup` | [`fetch_asset_sha256`] | `gh api repos/<owner>/<repo>/releases/tags/<tag>` |
+/// | `release.checksum` | [`fetch_asset_sha256`] | `gh api <relative asset path> --include` |
+/// | `release.list` | [`walk_releases`] | `gh release list --json …` |
+/// | `release.view` | `daemon_update::artifact::gh_release_view` | `gh release view <tag> --json …` |
+/// | `release.download` | `release_fetch::fetch::download` | `gh release download <tag> …` |
+///
+/// - **Role**: the **writer**, through the chain's explicit `writer_identity`
+///   marker — the credential a write for the same owner carries
+///   (`credential_preflight::gh_config_dir_for_call`: the writer registered
+///   for the checkout, else the one registered for the release repo's owner,
+///   else the process's own). Never a reader, never the gateway: no gateway
+///   request, so no gateway withdrawal (#15134).
+/// - **Owner**: the release repo's ([`resolve_repo`]) — the owner every one
+///   of these reads is routed for (`GhTarget::repo`, or `reader_repo` at the
+///   two untargeted sites). Nothing here adds a host-held reader key.
+/// - **While a host still has readers** they serve these reads as before. A
+///   roster that failed to load, or has no reader serving the owner, is an
+///   exhaustion: the read is shed, never sent to the writer. Only a roster
+///   that loaded and is empty takes the writer route.
+/// - **Policy**: the documented direct release route. 2AMLogic/2am
+///   `docs/github-access.md` ("Loom daemon and agents") places release
+///   commands on the writer profile because release-asset calls may bypass
+///   `api_host`; whether release reads use a reader or the gateway is an
+///   operator decision, not a routing change.
 fn gh_read<T, F>(op: &'static str, repo: &str, args: &[&str], root: &Path, is_empty: F) -> Query<T>
 where
     T: serde::de::DeserializeOwned,
@@ -912,9 +953,11 @@ fn fetch_published_at(tag: &str, repo: &str, root: &Path) -> Result<String, Read
 /// A checksum read (`release.checksum` / `release.checksum_lookup`).
 ///
 /// Gateway-exempt (#15134): releases never use the forge gateway, so these
-/// reads go straight to the reader pool. Offered to the gateway, the relay
-/// refuses them, the refusal classifies as `Failure::Credential`, and that
-/// withdraws the gateway for the whole owner for `CREDENTIAL_WITHDRAWAL`.
+/// reads go straight to the direct-reader router — a reader while the host
+/// has one, else the owner's writer, like every other release read
+/// ([`gh_read`]'s route, #17515). Offered to the gateway, the relay refuses
+/// them, the refusal classifies as `Failure::Credential`, and that withdraws
+/// the gateway for the whole owner for `CREDENTIAL_WITHDRAWAL`.
 fn checksum_read(op: &'static str, target: GhTarget, root: &Path) -> GhInvocation {
     GhInvocation::new(Operation::new(op), AccessIntent::Read, target, GH_TIMEOUT)
         .program(crate::gh_invocation::gh_bin())

@@ -8,6 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::path::Path;
 
+mod burst_line;
 mod capacity_line;
 mod drain_render;
 mod fleet_store_line;
@@ -199,7 +200,9 @@ pub(crate) fn autonomy_mismatch(
 /// The `role_agents` block of the `--json` status payload (#6102).
 ///
 /// `max_concurrent` is `null` only for a pre-#6102 daemon that never sent one
-/// — a consumer must read that as "unknown", not "unbounded".
+/// — a consumer must read that as "unknown", not "unbounded". Since #17548 it
+/// is the host's one budget, which the steps share (`bounded_by_work_finder_
+/// max_concurrent`); before, the role runner held a separate ceiling.
 /// `total_with_sweeps` is precomputed because the whole point of the block is
 /// that this host's agent load was previously only obtainable by adding a
 /// status field to a `pgrep` count.
@@ -208,7 +211,7 @@ fn role_agents_json(report: &DaemonStatusReport) -> serde_json::Value {
         "active": report.active_role_agents,
         "max_concurrent": report.role_agent_max_concurrent,
         "total_with_sweeps": report.in_flight.len() + report.active_role_agents,
-        "bounded_by_work_finder_max_concurrent": false,
+        "bounded_by_work_finder_max_concurrent": true,
     })
 }
 
@@ -282,15 +285,15 @@ pub(crate) fn build_status_json_value_for(
         // not any resource term, so scripted consumers don't misread the
         // token/CPU ceiling as a bottleneck at low occupancy.
         "capacity_bound": report.capacity_bound,
-        // Role-runner agent load + its own ceiling (#6102). Reported next to
-        // the sweep counts above because `capacity_bound` / `dynamic_cap` /
-        // `configured_max` all describe SWEEP dispatch only: role agents are
-        // spawned by the role runner's own interval/idle loops and never pass
-        // through work-finder admission. A scripted consumer sizing a host
-        // wants the sum, and before #6102 could only get the second term from
-        // `pgrep`. Grouped into one object (rather than three sibling keys)
-        // because this file's top-level `json!` literal is already at the
-        // macro recursion limit.
+        // Role-runner agent load + the host budget it shares with the steps
+        // (#6102, #17548). Reported next to the sweep counts above because
+        // `in_flight` alone leaves the steps out of the host's agent load: a
+        // scripted consumer sizing a host wants the sum, and before #6102
+        // could only get the second term from `pgrep`. `dynamic_cap` /
+        // `configured_max` are the same budget both populations draw from.
+        // Grouped into one object (rather than three sibling keys) because
+        // this file's top-level `json!` literal is already at the macro
+        // recursion limit.
         "role_agents": role_agents_json(report),
         // Claude-wrapper pre-flight-death workspace tripwire (#4386): `true`
         // means N consecutive dispatches, across different issues, died at
@@ -598,6 +601,11 @@ pub(crate) fn build_status_json_value_for(
         // one of "not_configured" / "unreachable" / "connected" /
         // "send_rejected" (#4464, carries `reason`).
         "safehouse": report.safehouse,
+        // The fleet burst as this daemon applies it (#17560): `active`, and
+        // while active the interval's id and the absolute deadline this host
+        // keeps — the instant exactly as `burst status` writes it. `null`
+        // only from a pre-#17560 daemon binary.
+        "burst": report.burst,
         // Watchdog protection state (#4354) — client-side, host-local, read-only.
         // `state` is one of "protected" / "no-marker" /
         // "watchdog-not-provisioned" / "unknown". `marker_present` and
@@ -1275,10 +1283,9 @@ fn render_in_flight_table(report: &DaemonStatusReport) -> String {
 ///
 /// Printed here, immediately under the sweeps, because "total agent load on
 /// this host" is one question and it had two answers in two places (the status
-/// report for sweeps, `pgrep` for role agents). The line always names that
-/// `maxConcurrent` does **not** cover this count — that misreading is the
-/// entire subject of #6102, and it cost a Mac Studio an overnight hard halt at
-/// a 1m load average of 126–136.
+/// report for sweeps, `pgrep` for role agents). Since #17548 the line names
+/// that both populations draw from one budget: `maxConcurrent` bounds the role
+/// agents together with the steps, and no slot is reserved for either.
 ///
 /// A daemon that reports no ceiling (`None` — pre-#6102 wire payload) is
 /// rendered as `unknown`, never as "unbounded": an older daemon genuinely has
@@ -1291,14 +1298,14 @@ fn render_role_agent_line(report: &DaemonStatusReport) -> String {
         .map_or_else(|| "unknown".to_string(), |c| c.to_string());
     let _ = writeln!(
         out,
-        "\nRole-runner agents in flight: {} (ceiling {ceiling})",
+        "\nRole-runner agents in flight: {} (host budget {ceiling}, shared with the steps)",
         report.active_role_agents
     );
     let _ = writeln!(
         out,
-        "  (a SEPARATE ceiling from the sweep cap below — autonomous.workFinder.maxConcurrent \
-         bounds sweep dispatch only; tune these agents with \
-         autonomous.roleRunner.maxConcurrent / LOOM_ROLE_RUNNER_MAX_CONCURRENT, #6102)"
+        "  (ONE budget for both: autonomous.workFinder.maxConcurrent bounds every agent on this \
+         host, steps and role runs alike, and neither keeps a reserved slot — tune it with \
+         autonomous.workFinder.maxConcurrent / LOOM_WORK_FINDER_MAX_CONCURRENT, #17548)"
     );
     let _ = writeln!(
         out,
@@ -1715,7 +1722,9 @@ pub(crate) fn print_status_human(
     // a fresh client-side probe when one succeeds and can disagree with what
     // the daemon itself used, which previously let "not capacity-bound" print
     // even while the daemon's real (lower) cap was already saturated.
-    let capacity_bound = report.in_flight.len() >= dispatch_cap;
+    // #17548: role runs hold slots of the same budget, so the cap binds once
+    // the steps and the role runs in flight together reach it.
+    let capacity_bound = report.in_flight.len() + report.active_role_agents >= dispatch_cap;
     // #4344, re-scoped by #5270/#5305: this used to mean "the token term is
     // starving *dispatch itself*" — true pre-#5270, when the token axis was
     // part of `dynamic_cap`. Since #5270 that is no longer possible on any
@@ -1916,6 +1925,12 @@ pub(crate) fn print_status_human(
             println!("Safehouse:     unknown (older daemon binary — restart to pick up #4345)")
         }
     }
+
+    // The fleet burst as this daemon applies it (#17560): live, from the
+    // overlay in force, so a deadline this host's clock has passed reads as
+    // baseline with no captain reply. The captain's own view of the interval
+    // (who, why, since when) is `loom-daemon burst status`, on the captain.
+    println!("{}", burst_line::render(report.burst.as_ref()));
 
     // Running-vs-disk build staleness (#5341): the answering daemon PROCESS's
     // own build, sourced over IPC, compared against THIS CLI invocation's own

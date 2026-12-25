@@ -135,3 +135,59 @@ pub fn run_observing_stdin(
     });
     Ok((child.wait()?, result.try_recv().unwrap_or(false)))
 }
+
+/// Run `program args…` as a child with stdin and stdout inherited and its
+/// stderr **tee'd** — relayed to this process's stderr as it arrives, so the
+/// caller sees gh's words live and byte for byte — while the last
+/// [`STDERR_TAIL_BYTES`] of it are kept, for a caller that must read what the
+/// forge said once the child is gone (#17578: the `gh` front answers a write
+/// permit with the content-creation block, which is only in stderr). Only
+/// `env` is added.
+///
+/// # Errors
+///
+/// When the child cannot be spawned or waited for.
+pub fn run_tee_stderr(
+    program: &Path,
+    args: &[OsString],
+    env: &[(&str, OsString)],
+) -> io::Result<(std::process::ExitStatus, String)> {
+    use io::{Read, Write};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args).stderr(std::process::Stdio::piped());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn()?;
+    let tail = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut ours = io::stderr();
+            loop {
+                let n = match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let _ = ours.write_all(&buf[..n]);
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > STDERR_TAIL_BYTES * 2 {
+                    let cut = kept.len() - STDERR_TAIL_BYTES;
+                    kept.drain(..cut);
+                }
+            }
+            kept
+        })
+    });
+    let status = child.wait()?;
+    let tail = match tail {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let start = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+    Ok((status, String::from_utf8_lossy(&tail[start..]).into_owned()))
+}
+
+/// How much of a tee'd stderr is kept for the caller.
+pub const STDERR_TAIL_BYTES: usize = 8192;

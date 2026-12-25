@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use serde_json::json;
 
 use super::*;
-use crate::forge_gateway::publish::GH_MARKER;
+use crate::forge_gateway::publish::{CONFIGURED_OWNERS, GH_MARKER};
 use crate::forge_gateway::{AwsAccess, GhVersion, KeyRef};
 
 const KEY: &str = "gp_0123456789abcdef0123456789abcdef";
@@ -92,6 +92,11 @@ fn refresh_publishes_each_owner_privately_and_picks_up_a_rotation() {
     assert_eq!(mode(&base.join("sess-a")), 0o700);
     assert_eq!(mode(&base.join("sess-a/hosts.yml")), 0o600);
     assert!(base.join(GH_MARKER).is_file());
+    let policy = base.join(CONFIGURED_OWNERS);
+    assert_eq!(mode(&policy), 0o600);
+    assert_eq!(std::fs::read_to_string(&policy).unwrap(), "sess-a\nsess-b");
+    assert_eq!(publish::owner_configured(&base, "sess-b"), Some(true));
+    assert_eq!(publish::owner_configured(&base, "unconfigured"), Some(false));
     assert_eq!(
         std::fs::read_to_string(base.join(GH_MARKER))
             .unwrap()
@@ -109,6 +114,8 @@ fn refresh_publishes_each_owner_privately_and_picks_up_a_rotation() {
     let hosts = std::fs::read_to_string(base.join("sess-a/hosts.yml")).unwrap();
     assert!(hosts.contains(OTHER_KEY) && !hosts.contains(KEY), "{hosts}");
     assert!(!base.join("sess-b").exists(), "the dropped owner stays withdrawn");
+    assert_eq!(std::fs::read_to_string(&policy).unwrap(), "sess-a");
+    assert_eq!(publish::owner_configured(&base, "sess-b"), Some(false));
 
     // An unset host tier withdraws everything.
     let fake = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));

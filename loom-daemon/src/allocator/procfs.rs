@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
+
 /// `smaps_rollup`/`status` figures for one process, in KiB as the kernel
 /// reports them. `pss_kb` is `None` when the rollup file is unreadable (older
 /// kernels); `Rss`/`Anonymous` then come from `status`.
@@ -239,4 +241,31 @@ pub fn parse_start_time_ticks(stat: &str) -> std::io::Result<u64> {
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "stat has no starttime")
         })
+}
+
+/// `/proc/stat`'s `btime`: this host's boot time in epoch seconds.
+pub fn boot_time_epoch_secs() -> Option<i64> {
+    parse_boot_time_epoch_secs(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+/// [`boot_time_epoch_secs`] over an already-read `/proc/stat`.
+#[must_use]
+pub fn parse_boot_time_epoch_secs(stat: &str) -> Option<i64> {
+    stat.lines()
+        .find_map(|line| line.strip_prefix("btime "))
+        .and_then(|secs| secs.trim().parse().ok())
+}
+
+/// Linux's fixed `CLK_TCK` for `/proc/<pid>/stat` field 22, the rate
+/// `starttime` is counted in (100 Hz on every architecture glibc supports).
+const CLK_TCK: i64 = 100;
+
+/// The wall-clock instant at which a process whose `starttime` is `ticks`
+/// clock ticks since boot began, on a host that booted at `boot_epoch_secs`.
+#[must_use]
+pub fn start_time_wallclock(boot_epoch_secs: i64, ticks: u64) -> Option<DateTime<Utc>> {
+    let ticks = i64::try_from(ticks).ok()?;
+    let secs = boot_epoch_secs.checked_add(ticks / CLK_TCK)?;
+    let nanos = (ticks % CLK_TCK) * (1_000_000_000 / CLK_TCK);
+    DateTime::<Utc>::from_timestamp(secs, nanos as u32)
 }

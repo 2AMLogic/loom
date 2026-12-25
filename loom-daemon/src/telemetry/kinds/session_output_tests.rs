@@ -44,6 +44,27 @@ fn output_text_is_always_scrubbed_and_the_policy_is_recorded() {
 }
 
 #[test]
+fn a_url_password_never_reaches_a_record_and_the_stamp_says_v3() {
+    // #17521: the producer is the boundary, so it is the record that must
+    // carry the redacted URL and the stamp of the policy that redacted it.
+    // #17544: that includes a password holding a literal `@`.
+    for (raw, expected) in [
+        (
+            "x postgres://u:pw123456@localhost:5432/db y",
+            "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+        ),
+        (
+            "x postgres://u:FA@KE@db.example.com:5432/db y",
+            "x postgres://u:[REDACTED:url-userinfo]@db.example.com:5432/db y",
+        ),
+    ] {
+        let record = SessionOutputRecord::new_output(identity(), "0f8b", 3, at(0), at(1), raw);
+        assert_eq!(record.text.as_deref(), Some(expected), "{raw}");
+        assert_eq!(record.redaction, "producer/v3");
+    }
+}
+
+#[test]
 fn a_tool_record_carries_a_name_and_an_outcome_and_nothing_else() {
     let start = SessionOutputRecord::tool(identity(), "0f8b", 4, at(0), at(0), "Bash", None);
     assert_eq!(start.category, OutputCategory::ToolStart);

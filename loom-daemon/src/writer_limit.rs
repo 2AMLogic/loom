@@ -37,6 +37,16 @@
 //!    finder stops drawing that writer's candidates until the reset instead
 //!    of drawing and refusing them. Reader depletion, a wrong owner, an
 //!    unknown ambient identity and a reset that already passed arm nothing.
+//!
+//! # The content-creation block (#17575)
+//!
+//! The one secondary limit that is about the writer identity as a whole —
+//! GitHub's "temporarily blocked from content creation" — has its own typed
+//! handoff ([`ContentBlock`]), so a refused lease comment names its cause
+//! (`content_creation_blocked`) and the captain is told: it holds every
+//! host's claim until the block lifts
+//! ([`crate::fleet_dispatch::write_hold`]). A plain secondary throttle keeps
+//! its `claim_unverified` diagnostic, as before.
 
 use std::path::{Path, PathBuf};
 
@@ -357,6 +367,108 @@ impl WriterLimited {
         };
         forge_bucket_book::arm_writer_hold(key, reset, now)
     }
+}
+
+/// The stable refusal token of a content-creation block (#17575), end to
+/// end: the `loom.dispatch.step` span's `loom.dispatch.reason`, the
+/// worker-to-captain `refuse` token (`fleet_dispatch::proto::REFUSE_REASONS`)
+/// and the tick pass counter's key.
+pub const CONTENT_BLOCK_OUTCOME: &str = "content_creation_blocked";
+
+/// The stdout line prefix of the content-block handoff. Vendor output never
+/// reaches the claim's stdout, so a line with this prefix is the claim's own.
+const CONTENT_BLOCK_PREFIX: &str = "loom-claim-content-blocked ";
+
+/// GitHub's refusal of content creation under a secondary limit
+/// ("You have exceeded a secondary rate limit and have been temporarily
+/// blocked from content creation", 2026-12-21). It is about the writer
+/// identity as a whole, not one host's route: the first host to see it tells
+/// the captain, which holds every host's claim until it lifts
+/// (`fleet_dispatch::write_hold`). Bounded facts only, like [`WriterLimited`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct ContentBlock {
+    /// Which writer call was refused.
+    pub stage: WriterStage,
+    /// `Retry-After` seconds, when the refusal named one; the captain's
+    /// configured default otherwise.
+    #[serde(default)]
+    pub retry_after_s: Option<u64>,
+}
+
+/// Whether `text` (gh's stderr) is GitHub's content-creation block. Pure.
+#[must_use]
+pub fn is_content_creation_block(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("blocked from content creation")
+}
+
+impl ContentBlock {
+    /// A refusal of `stage` confirmed by `text` (gh's stderr); `None` when
+    /// the text is not a content-creation block. Pure.
+    #[must_use]
+    pub fn classify(stage: WriterStage, text: &str) -> Option<Self> {
+        is_content_creation_block(text).then(|| Self {
+            stage,
+            retry_after_s: retry_after_secs(text),
+        })
+    }
+
+    /// The refusal's final stderr line: the stage and the retry hint when the
+    /// refusal carried one — bounded facts only. Pure.
+    #[must_use]
+    pub fn stderr_line(&self) -> String {
+        let mut line = format!("content creation blocked: stage={}", self.stage.as_str());
+        match self.retry_after_s {
+            Some(secs) => line.push_str(&format!(" retry_after={secs}s")),
+            None => line.push_str(" retry_after unknown"),
+        }
+        line.push_str(" — no claim taken; stand down");
+        line
+    }
+
+    /// The typed handoff line for stdout. Pure.
+    #[must_use]
+    pub fn handoff_line(&self) -> String {
+        format!("{CONTENT_BLOCK_PREFIX}{}", serde_json::to_string(self).unwrap_or_default())
+    }
+}
+
+/// `Retry-After` seconds in a refusal line (`retry-after: 60`, `retry after
+/// 60 seconds`), bounded to a day. Pure.
+fn retry_after_secs(text: &str) -> Option<u64> {
+    let lowered = text.to_ascii_lowercase();
+    let at = lowered
+        .find("retry-after")
+        .or_else(|| lowered.find("retry after"))?;
+    // Past the field name, only separators may precede the number, so a
+    // later status code ("after a few minutes, HTTP 403") is not read.
+    let digits: String = lowered[at + "retry-after".len()..]
+        .chars()
+        .skip_while(|c| matches!(c, ' ' | ':' | '=' | '"'))
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok().filter(|s| *s <= 86_400)
+}
+
+/// Parse the content-block handoff out of a claim child's stdout: the last
+/// line with [`CONTENT_BLOCK_PREFIX`], within the bound, decoding to exactly
+/// the known fields. Anything else parses as `None`. Pure.
+#[must_use]
+pub fn parse_content_block_handoff(stdout: &str) -> Option<ContentBlock> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with(CONTENT_BLOCK_PREFIX))?;
+    if line.len() > HANDOFF_MAX_BYTES {
+        return None;
+    }
+    let block: ContentBlock =
+        serde_json::from_str(line.strip_prefix(CONTENT_BLOCK_PREFIX)?).ok()?;
+    block
+        .retry_after_s
+        .is_none_or(|s| s <= 86_400)
+        .then_some(block)
 }
 
 /// `owner/repo`'s owner, lowercased.
@@ -983,5 +1095,67 @@ mod tests {
         assert_eq!(parse_http_status("boom"), None);
         assert_eq!(parse_http_status("HTTP 502 from the proxy"), Some(502));
         assert_eq!(parse_http_status("HTTP/2 502"), None);
+    }
+
+    const CONTENT_BLOCK: &str = "gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please wait a few minutes before you try again. (HTTP 403)";
+
+    /// #17575: the content-creation block is its own refusal — distinct from
+    /// a plain secondary throttle and from the primary writer limit — with
+    /// a typed handoff that round-trips and refuses everything else.
+    #[test]
+    fn a_content_creation_block_classifies_on_its_own_and_hands_over() {
+        for text in [
+            SECONDARY,
+            PRIMARY_403,
+            AUTH,
+            PERMISSION,
+            "gh: boom (HTTP 403)",
+        ] {
+            assert!(!is_content_creation_block(text), "{text}");
+            assert!(ContentBlock::classify(WriterStage::LeasePost, text).is_none(), "{text}");
+        }
+        assert!(WriterLimited::classify(WriterStage::LeasePost, None, CONTENT_BLOCK).is_none());
+        let block = ContentBlock::classify(WriterStage::LeasePost, CONTENT_BLOCK).unwrap();
+        assert_eq!(block.stage, WriterStage::LeasePost);
+        assert_eq!(block.retry_after_s, None, "no Retry-After in the line");
+        let line = block.stderr_line();
+        assert!(line.starts_with("content creation blocked: stage=comment_post"), "{line}");
+        assert!(line.contains("retry_after unknown"), "{line}");
+        assert!(line.ends_with("— no claim taken; stand down"), "{line}");
+        let parsed =
+            parse_content_block_handoff(&format!("noise\n{}\n", block.handoff_line())).unwrap();
+        assert_eq!(parsed, block);
+        assert!(parse_handoff(&block.handoff_line()).is_none(), "the two handoffs never mix");
+        assert!(parse_content_block_handoff(
+            &WriterLimited::classify(WriterStage::LeasePost, None, PRIMARY_403)
+                .unwrap()
+                .handoff_line()
+        )
+        .is_none());
+        // An unknown field, a bad stage and an over-long line are refused.
+        let bad = format!("{CONTENT_BLOCK_PREFIX}{{\"stage\":\"comment_post\",\"bogus\":1}}");
+        assert!(parse_content_block_handoff(&bad).is_none());
+        let bad_stage = format!("{CONTENT_BLOCK_PREFIX}{{\"stage\":\"nope\"}}");
+        assert!(parse_content_block_handoff(&bad_stage).is_none());
+        let long = format!("{CONTENT_BLOCK_PREFIX}{}", "x".repeat(HANDOFF_MAX_BYTES + 1));
+        assert!(parse_content_block_handoff(&long).is_none());
+        assert!(parse_content_block_handoff("no handoff here\n").is_none());
+    }
+
+    #[test]
+    fn a_retry_after_in_the_refusal_line_rides_the_handoff() {
+        let block = ContentBlock::classify(
+            WriterStage::LeasePost,
+            "gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation (HTTP 403; retry-after: 90)",
+        )
+        .unwrap();
+        assert_eq!(block.retry_after_s, Some(90));
+        assert_eq!(parse_content_block_handoff(&block.handoff_line()), Some(block.clone()));
+        assert!(block.stderr_line().contains("retry_after=90s"));
+        assert_eq!(retry_after_secs("retry after a few minutes"), None);
+        assert_eq!(retry_after_secs("retry after a few minutes, HTTP 403"), None);
+        assert_eq!(retry_after_secs("retry-after: 60"), Some(60));
+        assert_eq!(retry_after_secs("retry after 90000"), None, "bounded to a day");
+        assert_eq!(retry_after_secs("Retry After 30 seconds"), Some(30));
     }
 }

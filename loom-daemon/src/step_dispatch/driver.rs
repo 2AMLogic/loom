@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,14 +20,17 @@ use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
 };
-use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
+use super::item_draw::{weigh, DrawInput, Exclusion, ItemWeights, PoolKnobs, WeighContext};
+use super::spawn_wait::{SpawnWait, SpawnsInFlight, HOLD_SPAWN_WAIT};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
 use crate::step_role::StepRole;
+use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
+use crate::work_finder::affected_files::Surfaces;
 use crate::work_finder::halt_cause::HaltCause;
 use crate::work_finder::step_item::{Lane, Step};
 use crate::work_finder::{RedMainLane, RegistryDispatcher, TickReport};
@@ -57,6 +61,10 @@ pub struct TickInputs<'a> {
     /// The discovery tier chain that builds the tick's snapshot (#12311,
     /// `forge.mirror.discovery`).
     pub discovery: crate::discovery::Chain,
+    /// Called once the tick's listings are weighed and before its first
+    /// spawn, with the report as the draw then sees it (#14560): the loop
+    /// captures the queue count from it for publication during a slow draw.
+    pub on_listed: Option<&'a (dyn Fn(&TickReport) + Sync)>,
 }
 
 /// What a workspace's listing said beyond its items.
@@ -95,24 +103,53 @@ pub fn shape_pool(
         0
     };
     if listing.fixes_only {
-        weighing.pool.retain(|c| {
-            if c.item.lane == Lane::RedMain
-                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
-            {
-                return true;
-            }
-            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
-            weighing
-                .excluded_items
-                .push(super::item_draw::ExcludedItem {
-                    item: c.item.clone(),
-                    exclusion: Exclusion::RedMainOnly,
-                    gate_until: None,
-                });
-            false
+        weighing.exclude_where(Exclusion::RedMainOnly, |c| {
+            c.item.lane != Lane::RedMain && matches!(c.step, Step::Builder | Step::ChampionMerge)
         });
     }
     held
+}
+
+/// The same-tick file-overlap gate's view of a listed workspace (#9781,
+/// #17750): every item's `## Affected Files` paths, and the surface the
+/// repo's in-flight and `loom:building` items occupy. Pure.
+pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
+    let mut surfaces = Surfaces::default();
+    for input in inputs {
+        let Some(surface) = &input.surface else {
+            continue;
+        };
+        let Some(number) = input.item.issue.or(input.item.pr) else {
+            continue;
+        };
+        surfaces.surfaces.insert(number, surface.clone());
+        let occupying = claims.items.contains(&number)
+            || input
+                .labels
+                .iter()
+                .any(|l| l == crate::work_finder::BUILDING_LABEL);
+        if occupying {
+            surfaces.occupied.extend(surface.iter().cloned());
+        }
+    }
+    surfaces
+}
+
+/// Probe the installed helper once for this workspace's remaining Builders.
+/// A repair takes effect at the next draw. Spawn checks again before claiming.
+pub(super) fn exclude_incompatible_builders(
+    weighing: &mut super::item_draw::Weighing,
+    registry: &Mutex<SweepRegistry>,
+) {
+    if !weighing.pool.iter().any(|c| c.step == Step::Builder) {
+        return;
+    }
+    let config = lock(registry).config().clone();
+    if let Err(err) = config.check_builder_worktree() {
+        let held =
+            weighing.exclude_where(Exclusion::InstallIncompatible, |c| c.step == Step::Builder);
+        log::warn!("work_finder: {held} Builder step(s) excluded from the draw: {err}");
+    }
 }
 
 /// Record on `report` what workspace `idx`'s listings cost this tick
@@ -158,8 +195,13 @@ pub fn actionable_point(
 }
 
 /// The step tick's state across ticks: the stage-entry provider's cache,
-/// and where the next gather starts (#12074).
+/// where the next gather starts (#12074), and the host's one budget the
+/// tick shares with the role runner (#17548).
 pub struct StepDriver {
+    /// The host's one concurrency budget, shared with the role runner: the
+    /// tick counts the role runs against it and reserves each spawn's slot
+    /// on it.
+    budget: Arc<crate::host_budget::HostBudget>,
     discovery: crate::discovery::Discovery,
     provider: StageEntryProvider,
     next_start: usize,
@@ -173,11 +215,35 @@ pub struct StepDriver {
     /// pool or let back in, by `(repo, PR)` (#16798): a line is logged when
     /// that word changes, then the PR stays quiet.
     champion_gates: HashMap<(String, u32), String>,
+    /// How long a tick waits on its spawns, and the attempts that outlasted
+    /// the tick that started them (#14560).
+    spawn_wait: SpawnWait,
+    spawns: SpawnsInFlight,
+    /// The Curator intake reconcile pass (#10041), run once per root before
+    /// the tick's gather (#17750): `intake_reconcile::maybe_run`.
+    intake: fn(&Path, &Path) -> usize,
 }
 
-impl Default for StepDriver {
-    fn default() -> Self {
+impl StepDriver {
+    /// A driver drawing its slots from `budget`, the daemon's shared host
+    /// budget (#17548).
+    #[must_use]
+    pub fn new(budget: Arc<crate::host_budget::HostBudget>) -> Self {
+        Self::with_budget(budget)
+    }
+
+    /// A driver on its own unbounded budget: the tick's `maxConcurrent` and
+    /// the registries' occupancy alone bound it, as before #17548.
+    #[cfg(test)]
+    #[must_use]
+    pub fn unbounded() -> (Self, Arc<crate::host_budget::HostBudget>) {
+        let budget = Arc::new(crate::host_budget::HostBudget::new(usize::MAX));
+        (Self::with_budget(Arc::clone(&budget)), budget)
+    }
+
+    fn with_budget(budget: Arc<crate::host_budget::HostBudget>) -> Self {
         Self {
+            budget,
             discovery: crate::discovery::Discovery::default(),
             provider: StageEntryProvider::load(default_cache_path(), DEFAULT_EVENTS_BUDGET),
             next_start: 0,
@@ -185,17 +251,30 @@ impl Default for StepDriver {
             requests: None,
             recheck: crate::discovery::recheck::Shared::default(),
             champion_gates: HashMap::new(),
+            spawn_wait: SpawnWait::default(),
+            spawns: SpawnsInFlight::default(),
+            intake: crate::intake_reconcile::maybe_run,
         }
+    }
+}
+
+#[cfg(test)]
+impl Default for StepDriver {
+    /// [`StepDriver::unbounded`]. Tests of the shared budget build with
+    /// [`StepDriver::new`] instead.
+    fn default() -> Self {
+        Self::unbounded().0
     }
 }
 
 /// The registries' step spawn, with the lock released around containment,
 /// the pre-claim and the account-selection poll
 /// ([`SweepRegistry::spawn_step_unlocked`]). A round's spawns, one per repo,
-/// run on up to `concurrency` threads (#12298).
+/// each run on their own thread, `concurrency` at once (#12298), and the tick
+/// waits on them no longer than `wait` allows (#14560). With a `concurrency`
+/// of 1 they run inline, one at a time, and the tick waits for each.
 struct RegistrySpawner {
-    registries: Vec<Arc<Mutex<SweepRegistry>>>,
-    roots: Vec<PathBuf>,
+    ctx: Arc<SpawnContext>,
     /// Wall time spent inside spawns this tick (#12256).
     spent: Duration,
     attempts: usize,
@@ -203,6 +282,20 @@ struct RegistrySpawner {
     concurrency: usize,
     /// Where the spawns' time went, summed over attempts (#12298).
     parts: StepSpawnTimings,
+    wait: SpawnWait,
+    began: Instant,
+    spawns: SpawnsInFlight,
+    /// Attempts this tick stopped waiting for: each still has its slot.
+    left: usize,
+}
+
+/// What one attempt reads, shared with the attempts that outlast their tick.
+struct SpawnContext {
+    registries: Vec<Arc<Mutex<SweepRegistry>>>,
+    roots: Vec<PathBuf>,
+    /// The host's one budget (#17548): each attempt reserves its slot on it
+    /// before the claim and releases it once the claim landed or failed.
+    budget: Arc<crate::host_budget::HostBudget>,
     /// Mirror mode only (`forge.mirror.discovery = worklist`, #12318).
     recheck: Option<crate::discovery::recheck::Shared>,
     /// Evidence captured before applying the per-route draw gate.
@@ -219,14 +312,29 @@ fn refusal_reason(e: &anyhow::Error) -> String {
 impl StepSpawner for RegistrySpawner {
     fn held(&mut self) -> Option<&'static str> {
         let now = Utc::now();
-        crate::rate_limit_breaker::global()
+        if crate::rate_limit_breaker::global()
             .is_some_and(|rl| rl.skip_if_suppressed("work_finder", now))
-            .then_some("rate_limit_breaker")
+        {
+            return Some(tick::HOLD_RATE_LIMIT_BREAKER);
+        }
+        if self.concurrency > 1 && self.began.elapsed() >= self.wait.phase {
+            return Some(HOLD_SPAWN_WAIT);
+        }
+        // #17548: a role run (or a step this tick has not seen) filled the
+        // shared budget since the tick counted its slots. Every later spawn
+        // would be refused the same way, so the draws stop here.
+        self.ctx.budget.is_full().then_some(tick::HOLD_HOST_BUDGET)
     }
 
     fn spawn(&mut self, idx: usize, request: &StepSpawnRequest) -> SpawnResult {
+        if self.concurrency > 1 {
+            return self
+                .spawn_batch(&[(idx, request.clone())])
+                .pop()
+                .unwrap_or_else(|| SpawnResult::Refused("spawn_failed".to_string()));
+        }
         let started = Instant::now();
-        let (result, parts) = self.spawn_one(idx, request, self.concurrency > 1);
+        let (result, parts) = self.ctx.spawn_one(idx, request, false);
         self.spent += started.elapsed();
         self.attempts += 1;
         self.parts.add(&parts);
@@ -234,51 +342,82 @@ impl StepSpawner for RegistrySpawner {
     }
 
     fn spawn_batch(&mut self, batch: &[(usize, StepSpawnRequest)]) -> Vec<SpawnResult> {
-        if self.concurrency <= 1 || batch.len() <= 1 {
+        if self.concurrency <= 1 {
             return batch
                 .iter()
                 .map(|(idx, request)| self.spawn(*idx, request))
                 .collect();
         }
-        // Each worker carries the trace parent and the runtime context, as
+        // Each thread carries the trace parent and the runtime context, as
         // the gather's do; the draw's reads run outside the tick deadline,
         // so the (suspended) read scope goes along as it is.
         let started = Instant::now();
         let read_scope = crate::gh_invocation::read_deadline::snapshot();
         let parent = crate::gh_invocation::telemetry::thread_parent();
         let runtime = tokio::runtime::Handle::try_current().ok();
-        let this = &*self;
-        let answered = super::gather_budget::run_ordered(
-            batch.to_vec(),
-            self.concurrency,
-            || {
-                (
-                    crate::gh_invocation::read_deadline::install(read_scope),
-                    crate::gh_invocation::telemetry::enter_parent(parent.clone()),
-                    runtime.as_ref().map(tokio::runtime::Handle::enter),
-                )
-            },
-            |_, (idx, request)| Some(this.spawn_one(idx, &request, true)),
-        );
-        self.spent += started.elapsed();
-        self.attempts += batch.len();
-        // `run_ordered` answers in batch order; a missing answer (a worker
-        // that panicked) is a failed spawn.
-        let mut results = vec![None; batch.len()];
-        for (pos, (result, parts)) in answered {
-            self.parts.add(&parts);
-            if let Some(slot) = results.get_mut(pos) {
-                *slot = Some(result);
+        let (answer, answers) = std::sync::mpsc::channel();
+        let mut ids = Vec::with_capacity(batch.len());
+        for (pos, (idx, request)) in batch.iter().enumerate() {
+            let root = self.ctx.roots.get(*idx).cloned().unwrap_or_default();
+            let attempt = self.spawns.begin(&root, request);
+            ids.push(attempt.id);
+            let (ctx, idx, request) = (Arc::clone(&self.ctx), *idx, request.clone());
+            let (parent, runtime, answer) = (parent.clone(), runtime.clone(), answer.clone());
+            let thread = std::thread::Builder::new()
+                .name("loom-step-spawn".into())
+                .spawn(move || {
+                    let _scopes = (
+                        crate::gh_invocation::read_deadline::install(read_scope),
+                        crate::gh_invocation::telemetry::enter_parent(parent),
+                        runtime.as_ref().map(tokio::runtime::Handle::enter),
+                    );
+                    let (result, parts) = ctx.spawn_one(idx, &request, true);
+                    // Settled before it answers, so a tick that has the
+                    // answer never also counts the attempt as in flight.
+                    attempt.settle(&result);
+                    let _ = answer.send((pos, result, parts));
+                });
+            if let Err(e) = thread {
+                log::warn!("work_finder: could not start a step spawn thread: {e}");
             }
         }
+        drop(answer);
+        let until = (self.began + self.wait.phase).max(started + self.wait.round);
+        let mut results = vec![None; batch.len()];
+        let unanswered = loop {
+            match answers.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok((pos, result, parts)) => {
+                    self.parts.add(&parts);
+                    results[pos] = Some(result);
+                }
+                // Every thread is done: one that did not answer panicked, or
+                // never started, and is a failed spawn.
+                Err(RecvTimeoutError::Disconnected) => {
+                    break SpawnResult::Refused("spawn_failed".to_string());
+                }
+                Err(RecvTimeoutError::Timeout) => break SpawnResult::Pending,
+            }
+        };
+        self.spent += started.elapsed();
+        self.attempts += batch.len();
+        // In batch order, whatever order they finished in.
         results
             .into_iter()
-            .map(|r| r.unwrap_or_else(|| SpawnResult::Refused("spawn_failed".to_string())))
+            .zip(ids)
+            .map(|(result, id)| {
+                result.unwrap_or_else(|| {
+                    if unanswered == SpawnResult::Pending {
+                        self.spawns.leave(id);
+                        self.left += 1;
+                    }
+                    unanswered.clone()
+                })
+            })
             .collect()
     }
 }
 
-impl RegistrySpawner {
+impl SpawnContext {
     /// A refusal that means the drawn snapshot was stale tells the mirror to
     /// re-read the item (#12318). The only call site of the recheck.
     fn report_stale_draw(&self, idx: usize, item: u32, e: &anyhow::Error) {
@@ -297,8 +436,9 @@ impl RegistrySpawner {
     }
 
     /// One spawn. `host_gate`: the tick runs spawns concurrently, so the
-    /// launch keeps the host-wide stagger gap (#3887, #12298); a serial
-    /// tick (`spawnConcurrency` 1) launches exactly as before.
+    /// launch keeps the host-wide stagger gap (#3887, #12298), against an
+    /// earlier tick's attempts too; a serial tick (`spawnConcurrency` 1)
+    /// launches exactly as before.
     fn spawn_one(
         &self,
         idx: usize,
@@ -309,8 +449,25 @@ impl RegistrySpawner {
         let Some(registry) = self.registries.get(idx) else {
             return (SpawnResult::Refused("spawn_failed".to_string()), parts);
         };
-        let result = match SweepRegistry::spawn_step_unlocked_timed(
-            registry, request, &mut parts, host_gate,
+        // #17548: the spawn's final admission, under the shared budget's one
+        // lock, against the steps the registries run now, the spawns still
+        // pending and the role runs — never the tick's earlier count. The
+        // reservation covers this attempt until its claim lands in the
+        // registry or fails, so no role takes the slot meanwhile; a refusal
+        // or a failed pre-claim releases it.
+        let Some(_slot) = self.budget.reserve_step() else {
+            return (SpawnResult::Refused(tick::HOLD_HOST_BUDGET.to_string()), parts);
+        };
+        let on_refusal = |refusal: Option<&StepRefusal>| {
+            let root = self.roots.get(idx)?;
+            let retried_pool = self
+                .retried_roles
+                .get(&idx)
+                .is_some_and(|roles| roles.contains(request.role.role_name()));
+            super::step_end::record_refusal(root, registry, request, refusal, retried_pool)
+        };
+        let result = match SweepRegistry::spawn_step_with_refusal(
+            registry, request, &mut parts, host_gate, on_refusal,
         ) {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
@@ -328,6 +485,9 @@ impl RegistrySpawner {
                         request.role,
                         secs,
                         request.inputs.as_ref(),
+                        e.downcast_ref::<StepRefusal>()
+                            .and_then(|r| r.captain.as_ref())
+                            .and_then(|captain| captain.hold_kind),
                     );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
@@ -369,17 +529,6 @@ impl RegistrySpawner {
                             limited.installation.as_deref().unwrap_or("-")
                         );
                     }
-                }
-                if let Some(root) = self.roots.get(idx) {
-                    super::step_end::record_refusal(
-                        root,
-                        registry,
-                        request,
-                        e.downcast_ref::<StepRefusal>(),
-                        self.retried_roles
-                            .get(&idx)
-                            .is_some_and(|roles| roles.contains(request.role.role_name())),
-                    );
                 }
                 self.report_stale_draw(idx, request.item, &e);
                 SpawnResult::Refused(reason)
@@ -478,6 +627,16 @@ pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
     reg.occupied_issues().len()
 }
 
+/// The host budget's reading of the steps every provisioned registry runs
+/// now (#17548): the same [`occupancy`] the tick takes, summed across the
+/// pool. The daemon registers it on the role runner's guard
+/// ([`crate::host_budget::HostBudget::register_steps`]) so every role
+/// admission counts the live steps, an adopted run included, before any
+/// step tick has read them.
+pub fn step_sampler(pool: Arc<WorkspacePool>) -> crate::host_budget::StepSampler {
+    Arc::new(move || pool.provisioned_registries().iter().map(occupancy).sum())
+}
+
 /// Exclusions are known after shaping. For an off-head rung, the final
 /// queue row tells us whether Champion actually ran or which gate refused it.
 #[derive(Default)]
@@ -490,9 +649,9 @@ impl ChampionGates {
     fn from_weighing(
         now: DateTime<Utc>,
         gathered: &super::gather::Gathered,
-        cooldowns: &super::outcome_ledger::StepCooldowns,
         weighing: &super::item_draw::Weighing,
     ) -> Self {
+        use super::outcome_ledger::CooldownCause;
         use crate::work_finder::step_item::ItemState;
 
         let head_of = |pr: u32| gathered.heads.get(&pr).map_or("unknown", String::as_str);
@@ -511,30 +670,28 @@ impl ChampionGates {
             if !champion {
                 continue;
             }
-            let reason = if e.exclusion == Exclusion::CoolingDown {
-                let cause = match cooldowns.cause(pr, StepRole::ChampionMerge) {
-                    Some(cause) => format!("{} cooldown", cause.as_str()),
-                    None => gathered
+            // The gate the item's `eta.dispatch_state` row names (#17408).
+            let reason = match e.gate {
+                Some(gate) => {
+                    let name = gathered
                         .reevals
                         .get(&pr)
                         .filter(|r| {
-                            r.binds_at(gathered.heads.get(&pr).map(String::as_str))
-                                && Some(r.due_at(now)) == e.gate_until
+                            gate.source == CooldownCause::ForgeLadder
+                                && r.binds_at(gathered.heads.get(&pr).map(String::as_str))
+                                && r.due_at(now) == gate.until
                         })
                         .map_or_else(
-                            || "cooldown".into(),
+                            || format!("{} cooldown", gate.source.as_str()),
                             |r| format!("re-evaluation ladder rung {}", r.rung),
-                        ),
-                };
-                match e.gate_until {
-                    Some(until) => format!(
-                        "{cause} holds until {}",
-                        until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                    ),
-                    None => cause,
+                        );
+                    format!(
+                        "{name} holds until {}",
+                        gate.until
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    )
                 }
-            } else {
-                e.exclusion.as_str().to_owned()
+                None => e.exclusion.as_str().to_owned(),
             };
             messages.insert(
                 pr,
@@ -646,6 +803,19 @@ impl StepDriver {
             .iter()
             .map(|r| input.pool.get_or_provision(r))
             .collect();
+        // #14560: read before the registries, so an attempt that lands between
+        // the two reads is counted twice for this tick, never missed.
+        let spawning = self.spawns.running();
+        for run in &spawning {
+            log::warn!(
+                "work_finder: {} waits this tick: a {} step on #{} has been spawning for {}s \
+                 (#14560)",
+                run.root.display(),
+                run.role,
+                run.item,
+                run.started.elapsed().as_secs()
+            );
+        }
         let occupied: Vec<usize> = registries.iter().map(occupancy).collect();
         let held_capabilities = crate::capability::held_capabilities();
         let mut workspaces = Vec::new();
@@ -698,6 +868,9 @@ impl StepDriver {
                     merge_eligible: 0,
                     merges_in_flight: 0,
                     writer_hold: None,
+                    spawn_pending: false,
+                    halt_cause: input.halt_causes.get(idx).copied().flatten(),
+                    surfaces: Surfaces::default(),
                 });
                 continue;
             }
@@ -732,6 +905,17 @@ impl StepDriver {
         // parent and the runtime context; a repo past the deadline is
         // skipped as before. Results come back in walk order.
         let listing_started = Instant::now();
+        // Curator intake reconcile (#10041): gives every unlabeled issue
+        // `loom:triage` so Curator has one queue. The retired `loom:issue`
+        // tick ran it from its per-root listing (#17747); the step tick is
+        // that listing now (#17750). Cadence-gated, fail-soft, and gated by
+        // the write scope and the W7 singleton inside `maybe_run`. A label
+        // write, so it runs here — before the gather installs its read
+        // deadline — and the same tick's listing sees the labels it applied.
+        let gh_bin = crate::gh_invocation::gh_bin();
+        for root in input.roots {
+            (self.intake)(Path::new(&gh_bin), root);
+        }
         // One snapshot per tick (#12306): the Mirror backend makes its one
         // worklist request here; Direct lists each repo as the gather asks.
         let snapshot = self.discovery.begin_tick(input.discovery, now);
@@ -862,12 +1046,8 @@ impl StepDriver {
                 .iter()
                 .filter(|c| c.step == Step::ChampionMerge)
                 .count();
-            claims.merge_concurrency = effective_merge_limit(
-                gathered.queue_mode,
-                claims.merge_concurrency,
-                eligible,
-                crate::role_runner::demand::read_demand_config(root).lane_k,
-            );
+            claims.merge_concurrency =
+                effective_merge_limit(gathered.queue_mode, claims.merge_concurrency, eligible);
             let listing = ListingState {
                 pulls_complete: gathered.pulls_complete,
                 stale_listing: gathered.stale_listing,
@@ -878,12 +1058,10 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            exclude_incompatible_builders(&mut weighing, registry);
             champion_gates.insert(
                 idx,
-                (
-                    repo.clone(),
-                    ChampionGates::from_weighing(now, &gathered, &ctx.cooldowns, &weighing),
-                ),
+                (repo.clone(), ChampionGates::from_weighing(now, &gathered, &weighing)),
             );
             // #13029: the merge lane's per-PR waits, from what the shape just did.
             crate::observability::lane_wait::observe(&repo, &weighing, &claims);
@@ -918,6 +1096,9 @@ impl StepDriver {
                 writer_hold: crate::writer_limit::WriterLimited::claim_route_key(root, &repo)
                     .and_then(|key| writer_holds_before_draw.get(&key).copied())
                     .and_then(|until| tick::WriterHold::from_reset(until, now_ts)),
+                spawn_pending: spawning.iter().any(|run| run.root == *root),
+                halt_cause: None,
+                surfaces: surfaces_of(&gathered.inputs, &claims),
             });
         }
         let filter_ms = millis(filter_started.elapsed());
@@ -960,17 +1141,30 @@ impl StepDriver {
         if let Err(e) = self.provider.flush() {
             log::debug!("work_finder: stage-entry cache not written: {e}");
         }
-        let total: usize = occupied.iter().sum();
+        // The slots the tick may fill: the shared ceiling less every run on
+        // the host, steps and roles together (#17548). The role count is a
+        // snapshot for the fleet's capacity and the draw; each spawn's own
+        // reservation is the final check against a live count.
+        let step_total = occupied.iter().sum::<usize>() + spawning.len();
+        let total = step_total + self.budget.role_count();
+        self.budget.set_ceiling(input.max_concurrent);
         let mut spawner = RegistrySpawner {
-            registries,
-            roots: input.roots.to_vec(),
+            ctx: Arc::new(SpawnContext {
+                registries,
+                roots: input.roots.to_vec(),
+                budget: Arc::clone(&self.budget),
+                recheck: input.discovery.is_worklist().then(|| self.recheck.clone()),
+                writer_holds_before_draw,
+                retried_roles,
+            }),
             spent: Duration::ZERO,
             attempts: 0,
             concurrency: input.spawn_concurrency.max(1),
             parts: StepSpawnTimings::default(),
-            recheck: input.discovery.is_worklist().then(|| self.recheck.clone()),
-            writer_holds_before_draw,
-            retried_roles,
+            wait: self.spawn_wait,
+            began: Instant::now(),
+            spawns: self.spawns.clone(),
+            left: 0,
         };
         self.recheck.begin_tick();
         let minute = u64::try_from(now.timestamp() / 60).unwrap_or(0);
@@ -1010,6 +1204,24 @@ impl StepDriver {
             &mut spawner,
             &offers,
             &local_role_holds,
+            &mut |report| {
+                for (idx, failed, listing, held) in &notes {
+                    note_listing(report, *idx, failed.as_ref(), *listing, *held);
+                }
+                // #15182: a repo the gather deadline skipped was never listed this
+                // tick — its ready queue is unread, not empty. Recording the listing
+                // incomplete gives it the same #11139 treatment a partial listing
+                // already gets, so consumers that read a missing row as a departure
+                // (the disposition tracker, dwell, dispatch eligibility) preserve its
+                // rows instead of emitting false `left_queue` observations.
+                for idx in &deadline_skipped {
+                    report.note_listing(*idx, false);
+                }
+                report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+                if let Some(observe) = input.on_listed {
+                    observe(report);
+                }
+            },
         );
         // An offer the tick did not claim failed a gate or found no slot:
         // give it back so its row does not sit out the captain's TTL.
@@ -1062,20 +1274,11 @@ impl StepDriver {
             budget: result.budget,
             stop: Some(result.stop.as_str()),
         });
-        for (idx, failed, listing, held) in &notes {
-            note_listing(&mut report, *idx, failed.as_ref(), *listing, *held);
-        }
-        // #15182: a repo the gather deadline skipped was never listed this
-        // tick — its ready queue is unread, not empty. Recording the listing
-        // incomplete gives it the same #11139 treatment a partial listing
-        // already gets, so consumers that read a missing row as a departure
-        // (the disposition tracker, dwell, dispatch eligibility) preserve its
-        // rows instead of emitting false `left_queue` observations.
-        for idx in &deadline_skipped {
-            report.note_listing(*idx, false);
-        }
-        report.occupancy = Some(total + report.dispatched);
-        report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+        // Every slot in use when the tick finished, steps and roles together
+        // (#17548); the step-only count is the sweep pool's own reading.
+        report.step_occupancy = Some(step_total + report.dispatched + spawner.left);
+        report.occupancy =
+            Some(step_total + report.dispatched + spawner.left + self.budget.role_count());
         if !result.passes.is_empty() {
             log::info!(
                 "work_finder: step tick: {} draw(s), {} spawned of {} slot(s), stopped {}, \
@@ -1096,16 +1299,21 @@ impl StepDriver {
 /// hand-offs than a default queue builds at once (#13367).
 pub const DEFAULT_QUEUE_BUILD_CAP: usize = 5;
 
+/// Eligible merges per step of a queue-mode repo's merge limit (#13367): the
+/// default the retired role-runner lane rule (#10630) used, now a constant
+/// (#17748).
+pub const MERGE_LIMIT_K: usize = 10;
+
 /// The effective Champion merge limit of a queue-mode repo (#13367):
-/// `clamp(ceil(eligible / laneK), floor, DEFAULT_QUEUE_BUILD_CAP)`, with the
-/// configured `champion.mergeConcurrencyPerRepo` as the floor (an operator who
-/// sets it higher than the cap keeps it). `eligible` is the repo's
+/// `clamp(ceil(eligible / MERGE_LIMIT_K), floor, DEFAULT_QUEUE_BUILD_CAP)`, with
+/// the configured `champion.mergeConcurrencyPerRepo` as the floor (an operator
+/// who sets it higher than the cap keeps it). `eligible` is the repo's
 /// `champion_merge` pool, so a drained debt falls back to the floor. Pure.
 #[must_use]
-pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize {
+pub fn demand_merge_limit(floor: usize, eligible: usize) -> usize {
     let floor = floor.max(1);
     eligible
-        .div_ceil(lane_k.max(1))
+        .div_ceil(MERGE_LIMIT_K)
         .min(DEFAULT_QUEUE_BUILD_CAP)
         .max(floor)
 }
@@ -1114,14 +1322,9 @@ pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize
 /// rule on a queue-mode repo, the configured `champion.mergeConcurrencyPerRepo`
 /// untouched on a direct-mode one, whatever its eligible debt. Pure.
 #[must_use]
-pub fn effective_merge_limit(
-    queue_mode: bool,
-    configured: usize,
-    eligible: usize,
-    lane_k: usize,
-) -> usize {
+pub fn effective_merge_limit(queue_mode: bool, configured: usize, eligible: usize) -> usize {
     if queue_mode {
-        demand_merge_limit(configured, eligible, lane_k)
+        demand_merge_limit(configured, eligible)
     } else {
         configured
     }

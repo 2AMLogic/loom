@@ -252,7 +252,9 @@ pub fn download(
         .forge_op(crate::forge_call_stats::ops::RELEASE_RESOLVE_AND_FETCH)
         .current_dir(repo_root)
         // Reader-only (#12394, #12584): `release` argv is not one the facade
-        // derives a repo from, so the reader route names it.
+        // derives a repo from, so the reader route names it. Off the gateway
+        // by that argv, so with no reader pool it reads on the owner's writer
+        // (#17515, `release_resolve::resolve::gh_read`).
         .reader_repo(repo_slug)
         .args(["release", "download", tag, "-R", repo_slug]);
     for p in patterns {

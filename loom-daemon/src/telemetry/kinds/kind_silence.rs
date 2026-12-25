@@ -63,9 +63,12 @@ pub const KIND_SILENCE: &[(&str, Option<i64>)] = &[
     ("champion.run", None),
     ("merge.queue.observed", None),
     ("merge.queue.regime", None),
+    // Only when a protected merge lands, is reverted or cannot be concluded.
+    ("main_ci_watch.event", None),
     ("daemon.exit", None),
     ("daemon.run_state_request", None),
     ("scope.memory", None),
+    ("step.stderr", None),
     // Only while an alert holds (heartbeat) or on a transition.
     ("alert.transition", None),
 ];

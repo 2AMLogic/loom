@@ -244,6 +244,67 @@ fn a_listing_past_the_tick_deadline_is_shed_with_no_request() {
     assert!(calls(&log).is_empty(), "{:?}", calls(&log));
 }
 
+#[test]
+fn a_listing_page_shares_its_deadline_with_the_reader_fallback() {
+    use crate::forge_gateway::GATEWAY_APP_ID;
+
+    for (gateway_delay, expected) in [
+        ("5", &["gateway"][..]),
+        ("0.45", &["gateway", "reader"][..]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("gh");
+        let log = tmp.path().join("calls.log");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+who=${{GH_CONFIG_DIR##*/}}
+echo "$who" >> '{}'
+if [ "$who" = gateway ]; then
+    sleep {gateway_delay}
+    printf 'HTTP/2.0 502 Bad Gateway\r\nx-github-proxy-version: 1\r\n\r\n'
+    exit 1
+fi
+sleep 0.75
+printf 'HTTP/2.0 200 OK\r\n\r\n[]\n'
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gateway = tmp.path().join("gateway");
+        let reader = tmp.path().join("reader");
+        let first = Cell::new(true);
+        let _route = install_test_route(move |_| {
+            let (dir, app) = if first.replace(false) {
+                (&gateway, GATEWAY_APP_ID)
+            } else {
+                (&reader, "listing-deadline-reader")
+            };
+            RouteDecision::Reader {
+                dir: dir.clone(),
+                app_id: app.to_string(),
+                placement: Placement::Home,
+            }
+        });
+
+        let err = crate::forge_pull_listing::list_open_pulls_cached_within(
+            "test.deferrable",
+            &gh,
+            None,
+            Some("test-owner/listing-deadline"),
+            1,
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(err.downcast_ref::<FetchTimedOut>().is_some(), "{err:#}");
+        assert_eq!(calls(&log), expected);
+    }
+}
+
 /// A conditional read is shed for every cause (a mix of budget and
 /// non-budget withdrawals, a withdrawn gateway with no reader pool behind it,
 /// an unavailable pool), and the writer is never run.

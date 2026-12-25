@@ -966,6 +966,7 @@ fn publish_reap(repo_root: &Path, report: &ReapReport, class: &str) {
                 .iter()
                 .map(|(_, record)| record.ref_name.as_str())
                 .collect(),
+            incomplete: false,
         },
     );
 }
@@ -985,6 +986,7 @@ fn publish_reclaim(repo_root: &Path, report: &ReclaimReport, class: &str) {
             bytes: report.bytes_freed(),
             backed_up: 0,
             backup_refs: Vec::new(),
+            incomplete: false,
         },
     );
 }

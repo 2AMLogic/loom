@@ -352,6 +352,13 @@ pub mod step {
         class: "step-no-outcome-line-pr-opened",
         message: "step exited cleanly and opened a PR but wrote no outcome line",
     };
+    /// #13521: the same clean exit with no line and no PR, but the harness
+    /// ended the run on the model's output-length cap, so the session never
+    /// reached its turn's end.
+    pub const NO_OUTCOME_LINE_LENGTH_CAPPED: StepSite = StepSite {
+        class: "step-no-outcome-line-length-capped",
+        message: "step ended on the model's output-length cap and wrote no outcome line",
+    };
     /// #17036: the session pushed its branch and exited with no PR; before
     /// the claim was released, the daemon opened one from that branch.
     pub const PR_RECOVERED: StepSite = StepSite {
@@ -396,6 +403,7 @@ pub mod step {
         NO_PR,
         NO_OUTCOME_LINE,
         NO_OUTCOME_LINE_PR_OPENED,
+        NO_OUTCOME_LINE_LENGTH_CAPPED,
         PR_RECOVERED,
         NO_PR_PUSHED_BRANCH,
         PROVIDER_EXHAUSTED,

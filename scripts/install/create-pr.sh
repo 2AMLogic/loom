@@ -159,7 +159,7 @@ PUSH_OUTPUT=$(git push -u origin "$BRANCH_NAME" --force 2>&1) || PUSH_EXIT_CODE=
 
 if [[ $PUSH_EXIT_CODE -ne 0 ]]; then
   # Check if the error is due to missing workflow scope (GitHub-specific)
-  if [[ "$FORGE_TYPE" == "github" ]] && echo "$PUSH_OUTPUT" | grep -q "refusing to allow.*workflow"; then
+  if [[ "$FORGE_TYPE" == "github" ]] && grep -q "refusing to allow.*workflow" <<< "$PUSH_OUTPUT"; then
     echo "" >&2
     echo -e "${YELLOW}⚠ GitHub rejected push: missing 'workflow' scope${NC}" >&2
     echo "" >&2
@@ -327,7 +327,7 @@ if [[ "$FORGE_TYPE" == "github" ]]; then
     --label "loom:pr" 2>&1) || GH_PR_EXIT=$?
 
   if [[ $GH_PR_EXIT -ne 0 ]]; then
-    if echo "$GH_PR_OUTPUT" | grep -qi "already exists"; then
+    if grep -qi "already exists" <<< "$GH_PR_OUTPUT"; then
       warning "A pull request already exists for this branch"
       info "Looking up existing PR..."
 

@@ -212,12 +212,11 @@ _emit_installed_files_manifest() {
   local internal_skip_paths
   internal_skip_paths="$(_read_loom_internal_skip_list "$defaults_dir")"
 
-  # The manifest skips the vendored guard when the canonical guard satisfies
-  # the shipped dispatcher (#4041, #17473). This keeps metadata reconciliation
-  # and uninstall aligned with the installed files (#3287).
+  # The manifest skips the vendored guard when a copied canonical guard replaces
+  # it, by the installers' own rule (#4041, #17473, #17668). This keeps metadata
+  # reconciliation and uninstall aligned with the installed files (#3287).
   local _canonical_guard_present=false
-  local _canonical_guard="${TARGET_PATH:-}/.claude/skills/repo/hooks/guard-destructive.sh"
-  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_compatible "$_canonical_guard"; then
+  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_replaces_vendored "$TARGET_PATH"; then
     _canonical_guard_present=true
   fi
 
@@ -489,10 +488,17 @@ _verify_installed_tree() {
   # files it would check were already gone by the time anyone read it. Non-quiet
   # puts the '<file> -> <target>' list into the install log itself, while the
   # tree still exists. On the passing path it costs one extra summary line.
+  #
+  # Exit 6 is EXIT_DANGLING_LINKS in verify-install.sh. For other failures
+  # the status and the checker's output are the diagnostics available here.
   info "Checking intra-repo links in installed files..."
-  if ./.loom/scripts/verify-install.sh check-links; then
+  local links_status=0
+  ./.loom/scripts/verify-install.sh check-links || links_status=$?
+  if [[ "$links_status" -eq 0 ]]; then
     success "All intra-repo links resolve"
-  else
+  elif [[ "$links_status" -eq 6 ]]; then
     error "Some intra-repo links in installed files are dangling (listed above, as '<installed file> -> <unresolvable target>'). Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
+  else
+    error "Link checker failed (exit $links_status): see the checker output above. Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
   fi
 }

@@ -10,7 +10,8 @@
 //! - `--json`: one object per profile on stdout (JSONL under
 //!   `--all-profiles`). Human lines go to stderr, prefixed
 //!   `[provision-codex-hooks]` as they always were.
-//! - Only profile directory NAMES are printed. No credential is read.
+//! - Only profile directory names are printed. Replay admission reads the
+//!   reserved credential to verify its signed binding, without printing it.
 //!
 //! `--fallback-bridge` is the stub's own `../hooks/guard-codex-bridge.sh`,
 //! used as "this checkout's bridge" when no `--workspace` is named.
@@ -113,7 +114,7 @@ impl VerifyArgs {
         }
     }
 
-    fn check(&self, codex_home: PathBuf) -> i32 {
+    fn check(&self, codex_home: PathBuf, replay_boundary: bool) -> i32 {
         let verdict = Check {
             codex_home,
             workspace: self.workspace.clone(),
@@ -131,6 +132,7 @@ impl VerifyArgs {
                     name,
                 }),
                 command: None,
+                replay_boundary,
             }),
         }
         .verify();
@@ -153,6 +155,17 @@ impl VerifyArgs {
     }
 
     fn run(self) -> i32 {
+        let replay = std::env::var_os("LOOM_2AM_REPLAY").as_deref()
+            == Some(std::ffi::OsStr::new("admit-v1"));
+        if replay
+            && (!self.allow_sealed
+                || self.all_profiles
+                || self.container.is_some()
+                || self.bridge.is_some())
+        {
+            error("Replay admission requires sealed hook verification for the reserved launch profile.");
+            return 78;
+        }
         if !self.all_profiles {
             let Some(home) = self.codex_home.clone().or_else(|| {
                 std::env::var_os("CODEX_HOME")
@@ -162,7 +175,7 @@ impl VerifyArgs {
                 error("--codex-home (or --all-profiles, or a CODEX_HOME in the environment) is required.");
                 return 1;
             };
-            return self.check(home);
+            return self.check(home, replay);
         }
         let Some(root) = self
             .profile_root
@@ -187,7 +200,7 @@ impl VerifyArgs {
         }
         let worst = profiles
             .iter()
-            .map(|profile| self.check(profile.clone()))
+            .map(|profile| self.check(profile.clone(), false))
             .max()
             .unwrap_or(0);
         info(&format!(

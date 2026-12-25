@@ -3959,12 +3959,30 @@ fn capabilities_list_the_issue_lease_verbs() {
         .collect();
     for want in [
         "lease ensure",
+        "lease publish",
+        "lease fence",
         "lease co-occupancy",
         "lease release",
         "lease renewer",
     ] {
         assert!(cmds.contains(&want), "{want} missing from {cmds:?}");
     }
+}
+
+/// #17630: the `lease fence --help` probe `sweep-lease-fence.sh` uses to
+/// select the native fence answers identically from both binaries, with
+/// `mode` unset.
+#[test]
+fn lease_fence_probe_matches_loom_daemon_with_mode_unset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run_one = |bin: &str| {
+        let mut c = base(bin, tmp.path(), tmp.path());
+        c.env_remove("LOOM_MODE").args(["lease", "fence", "--help"]);
+        run(c, None)
+    };
+    let (t, d) = (run_one(TOOLS), run_one(DAEMON));
+    assert_eq!(t.status.code(), d.status.code());
+    assert_eq!(t.status.code(), Some(0));
 }
 
 /// #14488: the offline `lease renewer` probe the scripts use to select a binary
