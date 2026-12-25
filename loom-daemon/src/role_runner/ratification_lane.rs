@@ -83,7 +83,9 @@
 //! withheld count. A marker is posted only when the session's output parses
 //! as that key's review ([`parse_review`], #13762): a session that stops
 //! without a verdict posts nothing, so its head stays marker-less for that
-//! key and it is retried.
+//! key. A review that was written but gives no verdict is `no_verdict`
+//! (#17687): the PR gets one fixed notice, and the key is held at that head
+//! for the window rather than reviewed again.
 //!
 //! The lane's earlier `<!-- ratify:key=<k> sha=<sha> -->` line is **legacy**
 //! ([`MarkerFormat::Legacy`]): still read, never written. It completes its
@@ -854,8 +856,8 @@ pub struct ParsedReview {
 }
 
 /// Why a session's output did not parse as this key's review (#13762,
-/// #15315). Both variants withhold the marker; they differ only in the fixed
-/// class the tick counts them under.
+/// #15315). Every variant withholds the marker; they differ in the fixed
+/// class the tick counts them under, and so in how long the key is held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewError {
     /// The review block is the instruction template echoed back: its heading
@@ -863,8 +865,14 @@ pub enum ReviewError {
     /// the `<…>` placeholder or a `|` list of alternatives
     /// ([`WithheldClass::VerdictPlaceholder`]).
     Placeholder(String),
-    /// Anything else: no heading, no verdict line, or an empty, unknown,
-    /// ambiguous or conflicting token ([`WithheldClass::VerdictInvalid`]).
+    /// A review under the key's heading with no verdict line: the output
+    /// contract tells a reviewer who cannot reach a verdict to leave the
+    /// line out and say why (#17687, [`WithheldClass::NoVerdict`]). The
+    /// reviewer's why stays on this host.
+    NoVerdict(String),
+    /// Malformed output: no heading, a verdict label that is not on a line
+    /// of its own, or an empty, unknown, ambiguous or conflicting token
+    /// ([`WithheldClass::VerdictInvalid`]).
     Invalid(String),
 }
 
@@ -873,7 +881,7 @@ impl ReviewError {
     #[must_use]
     pub fn reason(&self) -> &str {
         match self {
-            Self::Placeholder(r) | Self::Invalid(r) => r,
+            Self::Placeholder(r) | Self::NoVerdict(r) | Self::Invalid(r) => r,
         }
     }
 }
@@ -914,19 +922,25 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 /// heading whose title starts with `<`, or a verdict line in one of the
 /// template's shapes ([`is_placeholder_verdict`]: the `<…>` placeholder or a
 /// `|` list of verdict words), is [`ReviewError::Placeholder`] whatever else
-/// the block says. Anything else that is not a verdict — no heading, no
-/// verdict line, an empty or unknown token, a first clause
-/// ([`verdict_clause`]) that names a second allowed token
-/// (`approve or request-changes`, `approve. request-changes`), or two lines
-/// whose normalized tokens differ — is [`ReviewError::Invalid`]. Text after
-/// the first comma is the template's "one sentence why" and is not read for
-/// a second verdict word.
+/// the block says. A block with no verdict line is [`ReviewError::NoVerdict`]
+/// when it is the reviewer's own text under a real heading (#17687): the
+/// contract tells a reviewer who cannot reach a verdict to leave the line
+/// out. Anything else that is not a verdict — no heading, an empty or
+/// unknown token, a first clause ([`verdict_clause`]) that names a second
+/// allowed token (`approve or request-changes`, `approve. request-changes`),
+/// or two lines whose normalized tokens differ — is [`ReviewError::Invalid`].
+/// So is a block that carries a verdict label no verdict line is read from
+/// ([`is_unreadable_verdict`]): a label off the start of its line, behind a
+/// list bullet or in single-star emphasis — the shape of an OpenCode JSON
+/// line, which holds the review with escaped line breaks the lane does not
+/// decode. Text after the first comma is the template's "one sentence why"
+/// and is not read for a second verdict word.
 ///
 /// # Errors
 ///
 /// The output is not a review for `key`; the reason is logged as withheld.
 pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError> {
-    use ReviewError::{Invalid, Placeholder};
+    use ReviewError::{Invalid, NoVerdict, Placeholder};
     let heading = key.review_heading();
     let Some(at) = output.rfind(heading) else {
         return Err(Invalid(format!("no {heading} heading in session output")));
@@ -988,8 +1002,18 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
             None => token = Some((normalized, raw)),
         }
     }
-    let (token, raw) =
-        token.ok_or_else(|| Invalid(format!("no {VERDICT_LINE} line after {heading}")))?;
+    // No line carried a verdict label the lane reads. That is a review
+    // written without a verdict (#17687), unless the block does carry one in
+    // a shape the lane cannot read.
+    let Some((token, raw)) = token else {
+        return Err(if is_unreadable_verdict(review) {
+            Invalid(format!(
+                "a {VERDICT_LINE} label after {heading} is in a shape the lane cannot read"
+            ))
+        } else {
+            NoVerdict(format!("no {VERDICT_LINE} line after {heading}"))
+        });
+    };
     if !key.allowed_tokens().contains(&token.as_str()) {
         return Err(Invalid(format!("unknown verdict token {raw:?}")));
     }
@@ -997,6 +1021,26 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
         token,
         text: review.to_string(),
     })
+}
+
+/// Whether a review block that holds no verdict line does carry a verdict
+/// label, in a shape [`verdict_label`] does not read. OpenCode's
+/// `--format json` log is one: the whole review as one line with escaped
+/// line breaks, which the lane does not decode (#17687), so the heading line
+/// runs on past the heading through a literal `\n` and the verdict label
+/// sits off the start of its line. A bulleted label, or one in single-star
+/// emphasis, is another. All are malformed output, never a verdict the
+/// reviewer withheld on purpose.
+fn is_unreadable_verdict(review: &str) -> bool {
+    static LABEL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let label = LABEL.get_or_init(|| {
+        Regex::new(r"(?i)(?:\*\*overall verdict(?:\*\*:|:\*\*)|overall verdict:)").expect("static")
+    });
+    review
+        .lines()
+        .next()
+        .is_some_and(|heading_line| heading_line.contains("\\n"))
+        || review.lines().any(|line| label.is_match(line))
 }
 
 /// The text after a verdict label at the start of `line` (leading
@@ -1512,6 +1556,12 @@ pub enum WithheldClass {
     /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
     /// is withheld whole, never posted in part.
     VerdictTooLong,
+    /// The reviewer wrote a review under the key's heading and gave no
+    /// verdict line (#17687, [`ReviewError::NoVerdict`]): a deliberate stop,
+    /// not malformed output. One such attempt holds the key for the whole
+    /// window ([`ratification_attempts::MAX_NO_VERDICT_PER_WINDOW`]) and the
+    /// PR gets one fixed notice; the reviewer's reason stays on the host.
+    NoVerdict,
 }
 
 impl WithheldClass {
@@ -1526,6 +1576,7 @@ impl WithheldClass {
             Self::VerdictPlaceholder => "verdict_placeholder",
             Self::PostFailed => "post_failed",
             Self::VerdictTooLong => "verdict_too_long",
+            Self::NoVerdict => "no_verdict",
         }
     }
 }
@@ -1540,7 +1591,9 @@ impl WithheldClass {
 /// result: no post and no withheld count. A parsed review is posted whole,
 /// across as many comments as it takes ([`post_review`], #16143), unless the
 /// post-time re-read finds the key already marked at this head
-/// ([`KeyPost::Superseded`], #16859).
+/// ([`KeyPost::Superseded`], #16859). A review that was written without a
+/// verdict is [`WithheldClass::NoVerdict`] (#17687): no marker, and the PR's
+/// one fixed notice ([`post_no_verdict_notice`]).
 ///
 /// `nwo` (`owner/name`) and `pr` are the marker's `block=`: the PR under
 /// review, so a reader can tell a marker for this PR from one copied over
@@ -1557,7 +1610,8 @@ pub fn post_markers(
     use super::ratification_dispatch::KeyOutcome;
     use super::RoleTickOutcome;
     use WithheldClass::{
-        InvocationFailed, OutputMissing, PreLaunchFailed, VerdictInvalid, VerdictPlaceholder,
+        InvocationFailed, NoVerdict, OutputMissing, PreLaunchFailed, VerdictInvalid,
+        VerdictPlaceholder,
     };
     let block = format!("{nwo}#{pr}");
     let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1576,6 +1630,13 @@ pub fn post_markers(
                         Some(Err(ReviewError::Invalid(reason))) => {
                             KeyPost::Withheld(VerdictInvalid, reason)
                         }
+                        Some(Err(ReviewError::NoVerdict(reason))) => KeyPost::Withheld(
+                            NoVerdict,
+                            format!(
+                                "{reason}; {}",
+                                post_no_verdict_notice(pr, key, head_sha, prs, sink)
+                            ),
+                        ),
                         None => {
                             KeyPost::Withheld(OutputMissing, "no session output captured".into())
                         }
@@ -1593,6 +1654,90 @@ pub fn post_markers(
             Some((key, result))
         })
         .collect()
+}
+
+/// The no-verdict notice's opening line (`<!-- loom:ratification-no-verdict
+/// key=<ee|market> head=<40-hex head> -->`): what the lane and
+/// `ratification-lane status` read back to find the notice a head carries.
+pub const NO_VERDICT_NOTICE_PREFIX: &str = "<!-- loom:ratification-no-verdict ";
+
+/// The notice a PR gets when `key`'s review at `head_sha` ended without a
+/// verdict (#17687): the marker line first, then fixed text — the same words
+/// whatever made the reviewer stop, and never a word of the review, which may
+/// be about the thing it stopped for. It is not a key marker and completes no
+/// key ([`scan_markers`] reads nothing in it).
+#[must_use]
+pub fn no_verdict_notice_body(key: Key, head_sha: &str, pr: u64) -> String {
+    let short: String = head_sha.chars().take(12).collect();
+    format!(
+        "{NO_VERDICT_NOTICE_PREFIX}key={} head={head_sha} -->\n\
+         The {} key review at head `{short}` ended without a verdict, so no key marker was \
+         posted. The lane holds this key at this head for 24 hours. A new head starts a fresh \
+         review, and `loom-daemon ratification-lane request {pr} --key {}` runs it again now.",
+        key.wire(),
+        key.wire(),
+        key.wire()
+    )
+}
+
+/// The key and the head a no-verdict notice names (the head, lowercase):
+/// `Some` only when the body's first line is the marker with a well-formed
+/// key and a full 40-hex head.
+#[must_use]
+pub fn no_verdict_notice(body: &str) -> Option<(Key, String)> {
+    let first = body.lines().next()?.trim();
+    let rest = first
+        .strip_prefix(NO_VERDICT_NOTICE_PREFIX)?
+        .strip_suffix(" -->")?;
+    let (key, head) = rest.split_once(' ')?;
+    let key = super::ratification_request::key_named(key.strip_prefix("key=")?)?;
+    let head = head.strip_prefix("head=")?;
+    is_full_sha(head).then(|| (key, head.to_ascii_lowercase()))
+}
+
+/// Whether the trusted thread already carries the no-verdict notice for `key`
+/// at `head_sha`: this host's, another host's, or one an earlier request
+/// left.
+fn no_verdict_notice_in(comments: &[Comment], key: Key, head_sha: &str) -> bool {
+    comments.iter().any(|c| {
+        no_verdict_notice(&c.body).is_some_and(|(at_key, at_head)| {
+            at_key == key && at_head.eq_ignore_ascii_case(head_sha)
+        })
+    })
+}
+
+/// Put the no-verdict notice for `key` at `head_sha` on the PR, at most once
+/// per head and key (#17687). The attempt ledger that holds the key is per
+/// host and fails open, so the thread is the one record every host shares:
+/// the PR's trusted comments are read first, and a notice already there is
+/// left as the one notice. A key marked at the head since the session ran
+/// (another writer's marker, found by [`marked_in`]) needs none — the key is
+/// complete. A re-read that fails or is shed posts nothing blind. Returns
+/// what became of the notice, for the withheld reason.
+fn post_no_verdict_notice(
+    pr: u64,
+    key: Key,
+    head_sha: &str,
+    prs: &dyn PrSource,
+    sink: &dyn CommentSink,
+) -> String {
+    let comments = match prs.trusted_comments(pr) {
+        Ok(comments) => comments,
+        Err(reason) => {
+            return format!("no notice posted, the re-read failed: {reason}");
+        }
+    };
+    let block_id = pr_block(prs.nwo(), pr);
+    if marked_in(&comments, key, head_sha, &block_id).is_some() {
+        return "no notice: the key was marked at this head while the session ran".into();
+    }
+    if no_verdict_notice_in(&comments, key, head_sha) {
+        return "the notice is already on the PR".into();
+    }
+    match sink.post(pr, &no_verdict_notice_body(key, head_sha, pr)) {
+        Ok(()) => "notice posted".into(),
+        Err(e) => format!("notice post failed: {e}"),
+    }
 }
 
 /// Log one key's outcome: a review kept off the PR because the key was
@@ -2252,8 +2397,9 @@ pub struct TickOutcome {
 }
 
 /// [`KeyPost::Superseded`]'s column among a key's counts: after `posted`
-/// (column 0) and each withheld class ([`WithheldClass`]'s discriminant).
-const SUPERSEDED_COLUMN: usize = 1 + WithheldClass::VerdictTooLong as usize;
+/// (column 0) and each withheld class ([`WithheldClass`]'s discriminant),
+/// the last of which must stay last: this is one past it.
+const SUPERSEDED_COLUMN: usize = 1 + WithheldClass::NoVerdict as usize;
 const CLASSES_PER_KEY: usize = SUPERSEDED_COLUMN + 1;
 
 impl TickOutcome {
@@ -2480,6 +2626,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.ee.verdict_placeholder",
     "loom.ratification.ee.post_failed",
     "loom.ratification.ee.verdict_too_long",
+    "loom.ratification.ee.no_verdict",
     "loom.ratification.ee.superseded",
     "loom.ratification.market.posted",
     "loom.ratification.market.pre_launch_failed",
@@ -2489,6 +2636,7 @@ pub const KEYS: [&str; KEY_COUNT_START + 2 * CLASSES_PER_KEY] = [
     "loom.ratification.market.verdict_placeholder",
     "loom.ratification.market.post_failed",
     "loom.ratification.market.verdict_too_long",
+    "loom.ratification.market.no_verdict",
     "loom.ratification.market.superseded",
 ];
 

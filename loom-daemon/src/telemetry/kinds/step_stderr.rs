@@ -213,13 +213,16 @@ fn json_error_summary(map: &serde_json::Map<String, serde_json::Value>) -> Optio
 /// `panic:` / `exception:` / `caused by:` (an optional `[code]` before the
 /// colon, as rustc writes `error[E0425]:`), Codex's own upper-case `ERROR`
 /// banner, a Rust panic, a Python traceback header, or a shell's report of a
-/// signal death.
+/// signal death. Plus the three shapes a failed Claude step leaves (#17686):
+/// `claude-wrapper.sh::log_error`'s `[<UTC timestamp>] [ERROR] …` (its
+/// `[INFO]` and `[WARN]` lines are progress, not a diagnostic), and the CLI's
+/// own `API Error: …` and bare `Execution error`.
 fn diagnostic_shape() -> &'static regex::Regex {
     static SHAPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     SHAPE.get_or_init(|| {
         #[allow(clippy::expect_used)]
         regex::Regex::new(
-            r"^(?:\[[^\]]{1,64}\]\s*)?(?:[A-Za-z0-9_./-]{1,64}:\s+)?(?:(?i:error|fatal|panic|exception|caused by)(?:\[[^\]]{0,32}\])?:|ERROR\b|thread '[^']*' panicked|(?i:traceback \(most recent call last\))|(?:Killed|Segmentation fault|Aborted|Terminated|Bus error)\b)",
+            r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\] \[ERROR\] |^API Error: |^Execution error$|^(?:\[[^\]]{1,64}\]\s*)?(?:[A-Za-z0-9_./-]{1,64}:\s+)?(?:(?i:error|fatal|panic|exception|caused by)(?:\[[^\]]{0,32}\])?:|ERROR\b|thread '[^']*' panicked|(?i:traceback \(most recent call last\))|(?:Killed|Segmentation fault|Aborted|Terminated|Bus error)\b)",
         )
         .expect("the diagnostic-shape pattern compiles")
     })

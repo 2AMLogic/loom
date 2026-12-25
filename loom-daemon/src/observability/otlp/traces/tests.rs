@@ -132,10 +132,22 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 ),
             ],
         )],
+        // #17687: a review written without a verdict is its own column.
+        vec![(
+            733,
+            vec![(
+                Key::Ee,
+                KeyPost::Withheld(WithheldClass::NoVerdict, "fixture private why".into()),
+            )],
+        )],
     ];
     let root = std::path::Path::new("/fixture/private-prompt-path");
     let now = Utc::now();
-    let times = [now, now + chrono::TimeDelta::seconds(1)];
+    let times = [
+        now,
+        now + chrono::TimeDelta::seconds(1),
+        now + chrono::TimeDelta::seconds(2),
+    ];
     let envelopes: Vec<_> = results
         .iter()
         .zip(times)
@@ -152,7 +164,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
     let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
         .as_array()
         .unwrap();
-    assert_eq!(spans.len(), 2);
+    assert_eq!(spans.len(), 3);
     let mut nonzero = BTreeMap::new();
     for span in spans {
         assert_eq!(span["name"], "ratification_lane.tick");
@@ -176,6 +188,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_placeholder",
                 "post_failed",
                 "verdict_too_long",
+                "no_verdict",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {
@@ -206,15 +219,33 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
             (("ee", "posted"), 1),
             (("market", "post_failed"), 1),
             (("market", "posted"), 1),
+            (("ee", "no_verdict"), 1),
         ])
     );
     let wire = json.to_string();
     for private in [
         "fixture private review",
         "fixture raw error",
+        "fixture private why",
         "/fixture/private-prompt-path",
     ] {
         assert!(!wire.contains(private));
+    }
+    // #17687: the tick's `no_verdict` columns are in the gateway collector's
+    // span allowlist too, or the store never sees them.
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for key in [
+        "loom.ratification.ee.no_verdict",
+        "loom.ratification.market.no_verdict",
+    ] {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
     }
 }
 

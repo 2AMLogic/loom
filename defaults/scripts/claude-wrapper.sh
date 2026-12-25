@@ -1934,7 +1934,7 @@ _proxy_rotate() {
 # exhausted (used as the .bad_tokens reason string).
 _exhaustion_phrase() {
     local output="$1"
-    if echo "${output}" | grep -q "RATE_LIMIT_ABORT"; then
+    if grep -q "RATE_LIMIT_ABORT" <<< "${output}"; then
         echo "usage/plan limit modal (RATE_LIMIT_ABORT)"
         return
     fi
@@ -2163,7 +2163,7 @@ start_output_monitor() {
                 # the distinctive prompt text.
                 local normalized
                 normalized=$(echo "${tail_content}" | LC_ALL=C tr -cd '[:alnum:]')
-                if echo "${normalized}" | grep -qi "Stopandwaitforlimittoreset" 2>/dev/null; then
+                if grep -qi "Stopandwaitforlimittoreset" <<< "${normalized}" 2>/dev/null; then
                     log_warn "Output monitor: CLI usage/plan limit prompt detected — killing claude"
                     echo "# RATE_LIMIT_ABORT" >&2
                     pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2177,7 +2177,7 @@ start_output_monitor() {
                 # keeps spinning indefinitely.  Kill immediately and write the
                 # RATE_LIMIT_ABORT sentinel, which `loom-daemon retry-classify`
                 # treats as non-retryable (same as the plan-limit case).
-                if echo "${normalized}" | grep -qi "Youveused100ofyourweeklylimit" 2>/dev/null; then
+                if grep -qi "Youveused100ofyourweeklylimit" <<< "${normalized}" 2>/dev/null; then
                     log_warn "Output monitor: Claude weekly usage limit exhausted (100%) — killing claude"
                     echo "# RATE_LIMIT_ABORT" >&2
                     pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2189,7 +2189,7 @@ start_output_monitor() {
                     "overloaded" "temporarily unavailable" "503 Service" \
                     "502 Bad Gateway" "No messages returned" \
                     "PreToolUse.*hook error"; do
-                    if echo "${tail_content}" | grep -qi "${pattern}" 2>/dev/null; then
+                    if grep -qi "${pattern}" <<< "${tail_content}" 2>/dev/null; then
                         found_error=true
                         break
                     fi
@@ -2280,14 +2280,14 @@ start_startup_monitor() {
             # The limit prompt often appears within seconds of startup.
             local head_normalized
             head_normalized=$(echo "${head_content}" | LC_ALL=C tr -cd '[:alnum:]')
-            if echo "${head_normalized}" | grep -qi "Stopandwaitforlimittoreset" 2>/dev/null; then
+            if grep -qi "Stopandwaitforlimittoreset" <<< "${head_normalized}" 2>/dev/null; then
                 log_warn "Startup monitor: CLI usage/plan limit prompt detected — killing claude"
                 echo "# RATE_LIMIT_ABORT" >&2
                 pkill -INT -P $$ -f "claude" 2>/dev/null || true
                 break
             fi
             # Check for 100% weekly usage limit in early output (see issue #2859).
-            if echo "${head_normalized}" | grep -qi "Youveused100ofyourweeklylimit" 2>/dev/null; then
+            if grep -qi "Youveused100ofyourweeklylimit" <<< "${head_normalized}" 2>/dev/null; then
                 log_warn "Startup monitor: Claude weekly usage limit exhausted (100%) — killing claude"
                 echo "# RATE_LIMIT_ABORT" >&2
                 pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2300,7 +2300,7 @@ start_startup_monitor() {
                 "MCP server failed" \
                 "MCP servers failed" \
                 "plugins failed"; do
-                if echo "${head_content}" | grep -qi "${pattern}" 2>/dev/null; then
+                if grep -qi "${pattern}" <<< "${head_content}" 2>/dev/null; then
                     found_failure=true
                     matched_pattern="${pattern}"
                     break
@@ -2548,9 +2548,9 @@ format_duration() {
 # calling-convention selection directly, without needing a real TTY on
 # stdin to reach it through run_with_retry's `[ -t 0 ]` branch.
 _run_via_script() {
-    local temp_output="$1"
+    local temp_output="$1" script_version
     shift
-    if script --version 2>/dev/null | grep -q util-linux; then
+    if script_version="$(script --version 2>/dev/null)" && grep -q util-linux <<< "${script_version}"; then
         # util-linux `script -c` exits 0 regardless of the child's exit
         # status unless `-e`/`--return` is passed, and the retry/error-
         # classification ladder in run_with_retry keys off `exit_code` --

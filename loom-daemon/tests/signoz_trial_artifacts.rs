@@ -1216,10 +1216,11 @@ fn github_shadow_queries_match_the_ratelimit_and_forge_calls_vocabulary() {
 // record, `shadow_span` for the Rust guard's) with verdicts that fire every
 // optional key, and never restated here.
 
-/// The attribute keys of one `guard.verdict` span and one `guard.shadow`
-/// span, from the emitting code.
+/// The attribute keys of one `guard.verdict` span, one completed
+/// `guard.shadow` span and one `guard.shadow` deadline record (#17568),
+/// from the emitting code.
 fn guard_span_attributes() -> (BTreeSet<String>, BTreeSet<String>) {
-    use loom_daemon::guard_shadow::{shadow_span, ShadowFacts};
+    use loom_daemon::guard_shadow::{deadline_span, shadow_span, Evaluation, ShadowFacts};
     use loom_daemon::guard_verdict::{verdict_span, Identity, Verdict as BashVerdict};
     use loom_daemon::telemetry::trace::TraceContext;
     use loom_guard::{Decision, ParseStatus, Verdict};
@@ -1258,15 +1259,27 @@ fn guard_span_attributes() -> (BTreeSet<String>, BTreeSet<String>) {
             bash: Decision::Deny,
             bash_rule: "rm-scope-outside-repo",
             eval_us: 42,
+            sampled: true,
+            sample_p: 0.01,
         },
         &identity,
         at,
         Some(&parent),
     );
-    (
-        verdict.attributes.into_keys().collect(),
-        shadow.attributes.into_keys().collect(),
-    )
+    // The record of an evaluation the shadow's deadline ended.
+    let deadline = deadline_span(
+        &Evaluation {
+            parent: parent.clone(),
+            file: "/trace/context.json".into(),
+            sha: "0123456789ab".into(),
+            sample_p: 0.01,
+        },
+        &identity,
+        at,
+    );
+    let mut shadow_keys: BTreeSet<String> = shadow.attributes.into_keys().collect();
+    shadow_keys.extend(deadline.attributes.into_keys());
+    (verdict.attributes.into_keys().collect(), shadow_keys)
 }
 
 #[test]
@@ -1329,6 +1342,25 @@ fn guard_soak_queries_read_only_what_the_guard_spans_carry_and_the_gateway_forwa
              parse sections and the agreement drift check all depend on it"
         );
     }
+    // #17568: the sample's membership and probability, and the deadline
+    // record's marker, are what sections 6, 7 and 11 select on. A query that
+    // could not name them would read every shadow row as unusual.
+    for key in [
+        loom_daemon::guard_shadow::ATTR_SAMPLED,
+        loom_daemon::guard_shadow::ATTR_SAMPLE_P,
+        loom_daemon::guard_shadow::ATTR_DEADLINE,
+    ] {
+        assert!(
+            shadow_keys.contains(key) && referenced.contains(key),
+            "guard-soak.sql must read the sample key {key}: the member sections and the \
+             population estimate select on it"
+        );
+    }
+    assert!(
+        !verdict_keys.contains(loom_daemon::guard_shadow::ATTR_SAMPLED)
+            && !verdict_keys.contains(loom_daemon::guard_shadow::ATTR_DEADLINE),
+        "only the shadow record carries the sample keys"
+    );
     // The identity keys both spans stamp, and the step close section 9 joins
     // them to.
     for key in [
@@ -1413,11 +1445,12 @@ fn guard_soak_documented_invocation_binds_exactly_the_parameters_used() {
     );
 }
 
-/// Sections 0–10 are the review the issue asks for, and the README carries a
-/// section for the file and a saved-view row citing it.
+/// Sections 0–10 are the review the issue asks for, section 11 the sample's
+/// coverage (#17568), and the README carries a section for the file and a
+/// saved-view row citing it.
 #[test]
 fn every_guard_soak_section_exists_and_the_readme_cites_the_file() {
-    for section in 0..=10 {
+    for section in 0..=11 {
         assert!(
             Regex::new(&format!(r"(?m)^-- {section}\. "))
                 .unwrap()

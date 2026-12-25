@@ -265,6 +265,7 @@ mod tests {
                 item("c", Disposition::Requeue, ItemStatus::Requeued, Some("young-agent-reset")),
             ],
             events: Vec::new(),
+            issue_sweeps_attended: true,
         };
         let out = render_summary(&m, Path::new("/s/roll-pause-manifest.json"), 210, true);
         assert!(out.contains("3 item(s): 2 paused for resume, 1 requeued (young-agent-reset: 1)"));

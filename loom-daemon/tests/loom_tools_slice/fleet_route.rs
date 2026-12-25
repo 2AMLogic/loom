@@ -247,10 +247,7 @@ fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
         let out = call_fleet(bin, &f, &gateway, &broker, NOTIFY);
         assert!(out.status.success(), "{bin}: {out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("notified issue #12") && stdout.contains("unparked to loom:curated"),
-            "{stdout}"
-        );
+        assert!(stdout.contains("notified issue #12 (cites #10, unparked)"), "{stdout}");
 
         let calls = broker.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -272,6 +269,89 @@ fn fleet_notification_posts_one_marker_comment_per_closed_blocker() {
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0].body["idempotency_key"], calls[1].body["idempotency_key"]);
         assert!(f.get("comments").is_empty());
+    }
+}
+
+#[test]
+fn fleet_notification_uses_the_brokers_confirmed_unpark() {
+    for bin in BINS {
+        for (unpark, replayed, report, journal) in [
+            // Legacy response on a discovery snapshot with both stage labels.
+            (serde_json::Value::Null, false, "unparked)", None),
+            // The labels changed between discovery and the broker's own read.
+            (
+                serde_json::json!({
+                    "destination": "loom:curated",
+                    "added": ["loom:curated"],
+                    "removed": ["loom:blocked"]
+                }),
+                false,
+                "unparked to loom:curated)",
+                Some("12:+loom:curated,-loom:blocked"),
+            ),
+            (
+                serde_json::json!({
+                    "destination": "loom:triage",
+                    "added": [],
+                    "removed": ["loom:blocked", "loom:curated"]
+                }),
+                false,
+                "unparked to loom:triage)",
+                Some("12:-loom:blocked,-loom:curated"),
+            ),
+            (
+                serde_json::json!({
+                    "destination": "loom:triage",
+                    "added": [],
+                    "removed": ["loom:blocked", "loom:curated"]
+                }),
+                true,
+                "unparked to loom:triage)",
+                None,
+            ),
+        ] {
+            let labels = r#"["loom:blocked","loom:triage","loom:curated"]"#;
+            let f = Forge::new();
+            let gateway = publish(&f);
+            f.set("body", PARK);
+            f.set("labels", labels);
+            let broker = BrokerFake::start(Arc::new(move |path, body| {
+                if path == "/v1/notify_cleared_blocker" {
+                    assert_eq!(
+                        body.as_object().map(|o| o.len()),
+                        Some(4),
+                        "repo, number, closed and idempotency_key, nothing more: {body}"
+                    );
+                    let (status, raw) = ok_notify(true, replayed);
+                    let mut response: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if !unpark.is_null() {
+                        response["unpark"] = unpark.clone();
+                    }
+                    (status, response.to_string())
+                } else {
+                    (404, r#"{"error":"unknown_op"}"#.to_owned())
+                }
+            }));
+            let env = fleet_env(&gateway, &broker, &[]);
+            let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &pairs);
+            assert!(out.status.success(), "{bin}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("notified issue #12") && stdout.contains(report),
+                "{report}: {stdout}"
+            );
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                journal,
+                "{report}: the journal uses only the broker's confirmed delta"
+            );
+            assert_eq!(broker.calls().len(), 1, "one call per (dependent, closed)");
+            // Only the broker wrote: no comment and no label reached a gh credential.
+            assert!(f.get("comments").is_empty());
+            assert_eq!(f.get("labels"), labels);
+            no_local_writes(&f);
+        }
     }
 }
 

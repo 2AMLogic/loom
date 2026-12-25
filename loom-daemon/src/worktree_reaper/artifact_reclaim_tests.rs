@@ -64,8 +64,14 @@ fn worktree(root: &Path, name: &str) -> PathBuf {
     fs::write(wt.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
     fs::write(wt.join("Cargo.lock"), "lock\n").unwrap();
     fs::write(wt.join(".loom-managed"), "").unwrap();
-    // The fixed-name path asks git whether anything under a directory is tracked.
-    crate::test_git_helpers::run(&wt, &["init", "-q"]);
+    git(&wt, &["init", "-q"]);
+    git(&wt, &["config", "core.excludesFile", "/dev/null"]);
+    // These fixtures model ordinary ignored build output.
+    fs::write(
+        wt.join(".gitignore"),
+        "/target/\n/node_modules/\n/.venv/\n/.pytest_cache/\n/.ruff_cache/\n/.mypy_cache/\n/__pycache__/\n/coverage/\n",
+    )
+    .unwrap();
     wt.canonicalize().unwrap()
 }
 
@@ -773,6 +779,69 @@ fn kept_reason<'r>(report: &'r ReclaimReport, name: &str) -> &'r str {
     let kept: Vec<_> = report.kept.iter().filter(|(a, _)| a.name == name).collect();
     assert_eq!(kept.len(), 1, "{name} is kept exactly once: {report:?}");
     &kept[0].1
+}
+
+#[test]
+#[serial]
+fn git_checks_the_directory_the_volume_resolves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-53");
+    let target = wt.join("target");
+    commit_file(&wt, ".gitignore", "", "no ignored files");
+    fs::create_dir(wt.join("Target")).unwrap();
+    fs::write(wt.join("Target/notes.md"), b"draft").unwrap();
+    if target.exists() {
+        assert!(git_files_keep_reason(&wt, "target")
+            .unwrap()
+            .contains("untracked"));
+    } else {
+        // Two spellings on a case-sensitive volume can be unrelated directories.
+        fs::create_dir(&target).unwrap();
+        assert_eq!(git_files_keep_reason(&wt, "target"), None);
+    }
+}
+
+#[test]
+#[serial]
+fn removal_rechecks_git_for_newly_reportable_files() {
+    let _root = crate::env_test_support::EnvGuard::clear(&["LOOM_WORKTREE_ROOT"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-52");
+    commit_file(&wt, ".gitignore", "/coverage/\n", "ignore coverage");
+    let notes = wt.join("coverage/notes.md");
+    fs::create_dir(wt.join("coverage")).unwrap();
+    fs::write(&notes, b"draft").unwrap();
+    let mut report = ReclaimReport::default();
+    let probes = free_probes();
+    let candidates = collect(
+        tmp.path(),
+        &issue_class(&open_issue),
+        SystemTime::now(),
+        Duration::ZERO,
+        probes.euid,
+        &mut report,
+    );
+    assert_eq!(candidates.len(), 1, "{report:?}");
+
+    // Only the ignore rule changes. The candidate's inode and ctime do not.
+    fs::write(wt.join(".gitignore"), "").unwrap();
+    for dry_run in [true, false] {
+        let mut report = ReclaimReport::default();
+        remove(candidates.clone(), dry_run, &probes, &never_stop, &mut report);
+        assert!(kept_reason(&report, "coverage").contains("untracked"));
+        assert!(report.removed.is_empty() && report.reclaimed.is_empty());
+        assert_eq!(fs::read(&notes).unwrap(), b"draft");
+    }
+
+    fs::write(wt.join(".git/index"), b"invalid index").unwrap();
+    let check_failure = |report: ReclaimReport| {
+        assert!(kept_reason(&report, "coverage").contains("git cannot"));
+        assert!(report.removed.is_empty() && report.reclaimed.is_empty());
+        assert_eq!(fs::read(&notes).unwrap(), b"draft");
+    };
+    remove(candidates, false, &probes, &never_stop, &mut report);
+    check_failure(report);
+    check_failure(run(tmp.path(), &open_issue));
 }
 
 #[test]

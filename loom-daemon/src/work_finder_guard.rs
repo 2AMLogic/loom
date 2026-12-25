@@ -134,6 +134,19 @@ pub fn read_and_check(root: &Path) -> WorkFinderConfig {
     config
 }
 
+/// Whether this process runs the work-finder step loop: the consumer that
+/// draws an open PR as a Judge, Doctor or Champion step (#11911). It is the
+/// verdict [`read_and_check`] recorded, once that has run. Before it has run,
+/// this is the same resolution read without reporting, so an earlier caller
+/// does not log the forced-off error or move the alert a second time.
+#[must_use]
+pub fn step_consumer_present(root: &Path) -> bool {
+    startup_verdict().map_or_else(
+        || work_finder::resolve_enabled(&work_finder::read_work_finder_config(root)),
+        |verdict| verdict.enabled,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

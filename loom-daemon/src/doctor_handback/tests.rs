@@ -1144,6 +1144,7 @@ fn doctor_record(
         sweep_id: "step-doctor-77-1".to_string(),
         step: crate::step_role::StepRole::Doctor,
         item: 77,
+        end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
         log_text: Some(
             "LOOM_STEP_OUTCOME role=doctor target=77 class=verdict reason=fixed\n".to_string(),
         ),

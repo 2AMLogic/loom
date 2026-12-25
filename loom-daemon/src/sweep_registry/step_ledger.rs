@@ -240,12 +240,14 @@ impl SweepRegistry {
     /// (#12704): arm the same window here, so the next ticks' draw drops the
     /// pair (`Exclusion::CoolingDown`) instead of asking the captain again.
     /// Host-local, not broadcast: the captain already answers every host.
+    /// `arming_step` is the step the captain says armed the hold (#17408).
     pub fn arm_captain_hold(
         &mut self,
         item: u32,
         step: StepRole,
         hold_secs: u32,
         inputs: Option<&crate::fleet_dispatch::table::Inputs>,
+        arming_step: Option<crate::work_finder::step_item::Step>,
     ) {
         let now = Utc::now();
         let secs = i64::from(hold_secs);
@@ -257,6 +259,7 @@ impl SweepRegistry {
             step,
             now + chrono::Duration::seconds(secs),
             inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
+            arming_step,
             now,
         );
         self.persist_step_ledger();

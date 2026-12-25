@@ -580,7 +580,7 @@ mod ladder_head_scope {
         let held = gate(&stamped_rows, &HashMap::new(), &at_home);
         assert!(held.pool.is_empty());
         assert_eq!(held.excluded.get(&Exclusion::CoolingDown), Some(&1));
-        assert_eq!(held.excluded_items[0].gate_until, Some(t(next)));
+        assert_eq!(held.excluded_items[0].gate.map(|g| g.until), Some(t(next)));
         // ... and at another head it is not.
         let gone = gate(&stamped_rows, &HashMap::new(), &moved);
         assert_eq!(gone.pool.iter().map(|c| c.target()).collect::<Vec<_>>(), vec![KLT_PR]);
@@ -1263,7 +1263,7 @@ mod held_at_head {
                     reviews: &mut |_| unreachable!(),
                 }
                 .fingerprint(Step::ChampionHoldReevaluate, &rows[0]);
-                assert_eq!(result, Err(StepInputSkip::Incomplete));
+                assert!(matches!(result, Err(StepInputSkip::Incomplete)), "{result:?}");
             }
             assert_eq!(
                 items[0].step() == Some(Step::ChampionHoldReevaluate),
@@ -1299,7 +1299,7 @@ mod held_at_head {
                     };
                     let mut ledger = OutcomeLedger::default();
                     ledger.mirror_ladder(5, &rung, held_at);
-                    ledger.arm_captain(5, StepRole::ChampionMerge, rung.next, None, held_at);
+                    ledger.arm_captain(5, StepRole::ChampionMerge, rung.next, None, None, held_at);
                     weigh_gathered(&gathered, &ledger, now)
                 };
                 assert!(weigh(items.clone()).pool.is_empty());
@@ -1415,6 +1415,70 @@ mod held_at_head {
             assert_eq!(held, 1, "{state}");
             assert_eq!(item.verdict, Verdict::Pass(PassReason::HeldAtHead), "{state}");
         }
+    }
+
+    /// #16710: a protected merge waiting at its live head needs a host
+    /// checkout. An ordinary merge, a hold of another class, a moved head and
+    /// an unknown one do not, so private seats keep taking those.
+    #[test]
+    fn only_a_protected_merge_at_its_live_head_needs_a_host_checkout() {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        use step_item::TrustedComments;
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            vec![],
+        );
+        let marked = |state: &str, sha: &str| {
+            let body = format!(
+                "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={sha} -->\n\
+                 <!-- champion:protected-merge state={state} head={sha} -->"
+            );
+            let record = serde_json::json!({"id": 1, "body": body, "created_at": RECORD_TIME,
+                "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+                "author_association": "MEMBER"});
+            TrustedComments::filtered(&policy, vec![record])
+        };
+        let placed = |labels: &[&str], markers: PullMarkers, live: &HashMap<u32, String>| {
+            let rows = vec![row(5, labels, "", true)];
+            let pulls = vec![pull_from_row(&rows[0], markers.clone())];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            let mut items = step_item::classify(&inputs);
+            items[0].second_review = None;
+            let by_pr = HashMap::from([(5, markers)]);
+            protected_merges_at_head(&mut items, &by_pr, live);
+            (items[0].step().map(StepRole::from), items[0].host_checkout)
+        };
+        let from = |state: &str| {
+            let mut m = PullMarkers::from_trusted(&marked(state, HEAD), "o/r", 5);
+            m.second_review = None;
+            m
+        };
+        let held = ["loom:pr", "loom:blocked"];
+        let merge = Some(StepRole::ChampionMerge);
+        assert_eq!(from("waiting").protected_waiting_head.as_deref(), Some(HEAD));
+        assert_eq!(placed(&held, from("waiting"), &map(HEAD)), (merge, true));
+        let moved = "f".repeat(40);
+        assert_eq!(placed(&held, from("waiting"), &map(&moved)), (merge, false));
+        assert_eq!(placed(&held, from("waiting"), &HashMap::new()), (merge, false));
+        for other in ["operator", "independent"] {
+            assert!(from(other).protected_waiting_head.is_none(), "{other}");
+            assert!(!placed(&held, from(other), &map(HEAD)).1, "{other}");
+        }
+        assert_eq!(placed(&["loom:pr"], PullMarkers::default(), &map(HEAD)), (merge, false));
+        // The Judge step of the same PR keeps every seat.
+        let mut review = from("waiting");
+        review.second_review = Some(step_item::SecondReview {
+            head: HEAD.to_string(),
+            exclude_runtimes: vec!["claude".to_string()],
+        });
+        assert_eq!(placed(&held, review, &map(HEAD)), (Some(StepRole::Judge), false));
     }
 
     /// #16709: the second-review Judge step stands only at the approved head.
@@ -1952,6 +2016,72 @@ mod held_at_head {
     fn a_hold_with_no_recorded_digest_stays_held_at_its_head() {
         // A merge-risk hold never records `auth=` (#13008).
         assert_eq!(run_auth(None, Some("bb22")), 1);
+    }
+
+    /// #17695: the comments a hold leaves, read as a daemon on any host reads
+    /// them, drawn or held against that daemon's own digest.
+    #[test]
+    fn a_hold_from_a_seat_is_redrawn_only_until_the_set_is_known_or_changes() {
+        use crate::champion_hold::{digest_of, standing_auth::UNRESOLVED_MARKER};
+        let set = |id: &str| serde_json::json!([{"id": id, "filePatterns": ["*"]}]);
+        let host = digest_of(Some(&set("fleet")));
+        // The seat digests the value its dispatcher serialized for it.
+        let passed: serde_json::Value = serde_json::from_str(&set("fleet").to_string()).unwrap();
+        let seat = digest_of(Some(&passed));
+        let held = |comments: &[&str], current: &str| {
+            let (_, auth) = crate::champion_hold::unreleased_hold(comments).unwrap();
+            run_auth(auth.as_deref(), Some(current)) == 1
+        };
+        let recorded = |digest: &str| {
+            format!(
+                "<!-- champion:merge-risk-hold -->\n\
+                 <!-- champion:hold-state head={HEAD} auth={digest} -->\nHolding"
+            )
+        };
+        let from_seat = recorded(&seat);
+        assert!(held(&[&from_seat], &host), "another host does not draw it again");
+        let changed = digest_of(Some(&set("new")));
+        assert!(!held(&[&from_seat], &changed), "a real change draws it");
+        assert!(held(&[&from_seat, &recorded(&changed)], &changed), "once");
+
+        // A run that did not know the set is not mistaken for a legacy hold.
+        let unknown = format!(
+            "<!-- champion:merge-risk-hold -->\n\
+             <!-- champion:hold-state head={HEAD} -->\n{UNRESOLVED_MARKER}\nHolding"
+        );
+        assert!(!held(&[&unknown], &host));
+        assert!(held(&[&unknown, &recorded(&host)], &host), "until a run records the digest");
+    }
+
+    /// Between those draws the ladder spaces the hold, and a policy change
+    /// lifts the rung once (#17695, #16798).
+    #[test]
+    fn an_unresolved_hold_waits_on_the_ladder_until_the_policy_changes() {
+        use crate::champion_hold::standing_auth::UNRESOLVED_DIGEST;
+        use crate::step_dispatch::reeval_ladder;
+        let observed = |current: &str| {
+            let mut items = held_pr();
+            let mut marker = markers(Some(HEAD));
+            marker.hold_auth = Some(UNRESOLVED_DIGEST.into());
+            hold_at_recorded_head(
+                &mut items,
+                &map(HEAD),
+                &HashMap::from([(5, marker)]),
+                Some(current),
+                &HashSet::new(),
+                |_| ReviewInputs::from_records(&[]),
+            );
+            items[0].hold_observation
+        };
+        let (_, rung) = reeval_ladder::advance(
+            "",
+            StepRole::ChampionMerge,
+            Utc::now(),
+            Some(HEAD),
+            observed("aa11"),
+        );
+        assert!(rung.binds_for_draw(Some(HEAD), observed("aa11")), "same policy: spaced");
+        assert!(!rung.binds_for_draw(Some(HEAD), observed("bb22")), "changed policy: drawn");
     }
 
     #[test]
@@ -3446,6 +3576,7 @@ mod held_at_head {
             role,
             rung.next,
             comment.fingerprint.claim_revision(&comment.kind),
+            None,
             kept_at,
         );
 
@@ -3896,6 +4027,8 @@ mod step_inputs {
         reviews: Option<Vec<Value>>,
         /// Every PR has its base branch's tip.
         base: bool,
+        /// The tip a PR's base branch is at, when it is not [`BASE`] (a move).
+        base_tip: Option<String>,
         /// Every PR has its head.
         head: bool,
     }
@@ -3920,7 +4053,12 @@ mod step_inputs {
         let mut source = InputSource {
             heads: &heads,
             checks: worklist(reads.summaries.as_ref()),
-            base: &mut |_| reads.base.then(|| BASE.to_string()),
+            base: &mut |_| {
+                reads
+                    .base_tip
+                    .clone()
+                    .or_else(|| reads.base.then(|| BASE.to_string()))
+            },
             auth: "auth-v1",
             time_only_holds: &HashSet::new(),
             listing: &mut |row: &RestIssue| {
@@ -4414,13 +4552,13 @@ esac"#,
             .clone()
     }
 
-    /// The Doctor and the two merge kinds read their base branch's tip too:
+    /// The Doctor and the ordinary merge read their base branch's tip too:
     /// with it each is complete for its kind; without it each sends nothing
-    /// and is asked for no listing, while the Judge, which reads no base, is
-    /// complete either way. The issue is no scoped step and is asked for
-    /// nothing.
+    /// and is asked for no listing. The Judge and the hold re-evaluation
+    /// (#17692) read no base, carry none, and are complete either way. The
+    /// issue is no scoped step and is asked for nothing.
     #[test]
-    fn the_doctor_and_the_merge_kinds_read_the_base_too() {
+    fn the_doctor_and_the_ordinary_merge_read_the_base_too() {
         let read = |base: bool| {
             fill_with(
                 all_items(),
@@ -4431,6 +4569,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base,
                     head: true,
+                    ..Reads::default()
                 },
             )
         };
@@ -4444,17 +4583,23 @@ esac"#,
         ] {
             let fp = inputs_of(&items, pr).unwrap_or_else(|| panic!("PR {pr} carries no inputs"));
             assert!(fp.is_complete_for(kind), "{kind}");
-            assert_eq!(fp.base.as_deref(), (kind != "judge").then_some(BASE), "{kind}");
+            let reads_base = matches!(kind, "doctor" | "champion_merge");
+            assert_eq!(fp.base.as_deref(), reads_base.then_some(BASE), "{kind}");
         }
         assert_eq!((asked_listing, asked_reviews), (vec![5, 6, 7, 8], vec![5, 6, 7, 8]));
+        let with_base = items;
 
         let (set, items, asked_listing, asked_reviews) = read(false);
-        assert_eq!(set, 1);
-        assert!(inputs_of(&items, 5).is_some_and(|fp| fp.is_complete_for("judge")));
-        for pr in [6, 7, 8] {
+        assert_eq!(set, 2);
+        for (pr, kind) in [(5, "judge"), (8, "champion_hold_reevaluate")] {
+            // The same inputs as beside a readable base: it is not one of them.
+            assert_eq!(inputs_of(&items, pr), inputs_of(&with_base, pr), "{kind}");
+            assert!(inputs_of(&items, pr).is_some_and(|fp| fp.is_complete_for(kind)), "{kind}");
+        }
+        for pr in [6, 7] {
             assert_eq!(inputs_of(&items, pr), None, "PR {pr}");
         }
-        assert_eq!((asked_listing, asked_reviews), (vec![5], vec![5]));
+        assert_eq!((asked_listing, asked_reviews), (vec![5, 8], vec![5, 8]));
     }
 
     #[test]
@@ -4472,6 +4617,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             )
             .1
@@ -4507,6 +4653,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             items
@@ -4546,6 +4693,7 @@ esac"#,
                 reviews: Some(reviews()),
                 base: true,
                 head: true,
+                ..Reads::default()
             },
         );
         assert_eq!(set, 3);
@@ -4568,6 +4716,7 @@ esac"#,
                     listing: Some(listing()),
                     reviews: formal,
                     summaries: Some(all_summaries()),
+                    ..Reads::default()
                 },
             );
             Gathered {
@@ -4587,6 +4736,7 @@ esac"#,
             role,
             now + chrono::Duration::hours(2),
             claim.fingerprint.revision(&claim.kind),
+            None,
             now,
         );
         let changed = draw(Some(reviews()));
@@ -4636,6 +4786,7 @@ esac"#,
                     listing: Some(vec![]),
                     reviews: Some(vec![]),
                     summaries: Some(all_summaries()),
+                    ..Reads::default()
                 },
             );
             let heads = if head {
@@ -4682,15 +4833,1108 @@ esac"#,
         assert!(draw(&body, true, &local).pool.is_empty());
     }
 
+    /// #17408: a Champion hold on PR 8 across two crews, driven through what
+    /// each really runs: the draw (`gather`, `weigh`, `state_rows`), the
+    /// captain's table, and the ledger each crew keeps between ticks. Times
+    /// are minutes after the first hold.
+    mod a_released_hold_across_two_crews {
+        use super::*;
+        use crate::fleet_dispatch::table::{ClaimDecision, Mono, Policy, Table, CHAMPION_HELD};
+        use crate::fleet_dispatch::worker::release_inputs;
+        use crate::observability::dispatch_state::StateRow;
+        use crate::step_dispatch::item_draw::{Candidate, PoolKnobs};
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
+        use crate::step_dispatch::reeval_ladder::{advance, Reeval};
+        use crate::step_dispatch::state_rows::state_rows;
+        use crate::step_dispatch::tick::{step_inputs, StepWorkspace};
+
+        const PR: u32 = 8;
+        const ROLE: StepRole = StepRole::ChampionMerge;
+
+        fn at(minute: i64) -> DateTime<Utc> {
+            now() + chrono::Duration::minutes(minute)
+        }
+
+        fn captain_clock(minute: i64) -> Mono {
+            // Offset past the captain's startup grace.
+            Mono(std::time::Duration::from_secs(120 + 60 * u64::try_from(minute).unwrap()))
+        }
+
+        /// The PR as the forge shows it to every crew.
+        #[derive(Clone)]
+        struct Pr {
+            body: String,
+            /// `loom:blocked` is on; the operator's release takes it off.
+            held: bool,
+            comments: Vec<Value>,
+        }
+
+        /// One crew's tick over `pr`: the PR drawn, or the row that says why not.
+        fn draw(pr: &Pr, ledger: &OutcomeLedger, minute: i64) -> Result<Candidate, Box<StateRow>> {
+            draw_reading(pr, ledger, minute, |reads| reads)
+        }
+
+        /// [`draw`] with the forge reads `reading` leaves the crew: every
+        /// read answers, unless it says otherwise.
+        fn draw_reading(
+            pr: &Pr,
+            ledger: &OutcomeLedger,
+            minute: i64,
+            reading: impl FnOnce(Reads) -> Reads,
+        ) -> Result<Candidate, Box<StateRow>> {
+            let labels: &[&str] = if pr.held {
+                &["loom:pr", "loom:blocked"]
+            } else {
+                &["loom:pr"]
+            };
+            let rows = [RestIssue {
+                comments: Some(u32::try_from(pr.comments.len()).unwrap()),
+                ..row(PR, labels, &pr.body, true)
+            }];
+            let markers = PullMarkers {
+                champion_hold: pr.held,
+                ..PullMarkers::default()
+            };
+            let items = step_item::classify(&build_inputs(
+                &rows,
+                vec![pull_from_row(&rows[0], markers)],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            ));
+            let (_, items, _, _) = fill_with(
+                items,
+                &rows,
+                reading(Reads {
+                    head: true,
+                    base: true,
+                    listing: Some(pr.comments.clone()),
+                    reviews: Some(vec![]),
+                    summaries: Some(all_summaries()),
+                    ..Reads::default()
+                }),
+            );
+            let heads = HashMap::from([(PR, HEAD.to_owned())]);
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, at(minute), &heads, &inputs),
+                heads,
+                inputs,
+                queue_mode: true,
+                ..Default::default()
+            };
+            let weighing = weigh_gathered(&gathered, ledger, at(minute));
+            if let Some(candidate) = weighing.pool.first() {
+                return Ok(candidate.clone());
+            }
+            let workspace = StepWorkspace {
+                idx: 0,
+                repo: "example/repo".into(),
+                weight: 1,
+                in_flight: 0,
+                weighing,
+                halted: false,
+                created_at: HashMap::new(),
+                merge_slots: 1,
+                merge_concurrency: 1,
+                merge_eligible: 0,
+                merges_in_flight: 0,
+                writer_hold: None,
+                spawn_pending: false,
+                halt_cause: None,
+                surfaces: Default::default(),
+            };
+            let reevals = HashMap::from([(0, gathered.reevals)]);
+            let mut rows = state_rows(&[workspace], &reevals, &PoolKnobs::default());
+            assert_eq!(rows.len(), 1);
+            Err(Box::new(rows.remove(0)))
+        }
+
+        /// The gate a row names: its source, arming step and end.
+        fn gate(row: &StateRow) -> (Option<&str>, Option<&str>, Option<DateTime<Utc>>) {
+            assert_eq!(row.exclusion.as_deref(), Some("cooling_down"), "{row:?}");
+            (row.gate_source.as_deref(), row.gate_arming_step.as_deref(), row.gate_until)
+        }
+
+        /// `crew` claims what it drew. A refusal arms its ledger, as the
+        /// registry's `arm_captain_hold` does from the captain's answer.
+        fn claim(
+            captain: &mut Table,
+            crew: &str,
+            ledger: &mut OutcomeLedger,
+            drawn: &Candidate,
+            minute: i64,
+        ) -> Option<String> {
+            let inputs = step_inputs(drawn.step, &drawn.item);
+            let (decision, hold) = captain.claim_with_inputs(
+                captain_clock(minute),
+                crew,
+                "example/repo",
+                u64::from(PR),
+                ROLE.as_str(),
+                inputs.as_ref(),
+            );
+            match decision {
+                ClaimDecision::Granted { assignment_id, .. } => {
+                    ledger.clear_captain(PR, ROLE);
+                    Some(assignment_id)
+                }
+                ClaimDecision::Refused { retry_after_s, .. } => {
+                    let kind = hold.and_then(|hold| hold.inputs).map(|inputs| inputs.kind);
+                    ledger.arm_captain(
+                        PR,
+                        ROLE,
+                        at(minute)
+                            + chrono::Duration::seconds(i64::try_from(retry_after_s).unwrap()),
+                        inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
+                        kind.map(|kind| serde_json::from_value(kind.into()).unwrap()),
+                        at(minute),
+                    );
+                    None
+                }
+            }
+        }
+
+        /// The granted run ends `held`: the PR is blocked, its next rung is
+        /// written and mirrored, and the captain takes the release.
+        fn end_held(
+            captain: &mut Table,
+            crew: &str,
+            ledger: &mut OutcomeLedger,
+            (drawn, assignment): (&Candidate, &str),
+            pr: &mut Pr,
+            minute: i64,
+        ) -> Reeval {
+            let evaluated = release_inputs(
+                step_inputs(drawn.step, &drawn.item).as_ref(),
+                "noop",
+                Some("held"),
+                None,
+            );
+            assert!(
+                captain
+                    .release_with_inputs(
+                        captain_clock(minute),
+                        crew,
+                        assignment,
+                        CHAMPION_HELD,
+                        evaluated
+                    )
+                    .known
+            );
+            let (body, rung) =
+                advance(&pr.body, ROLE, at(minute), Some(HEAD), drawn.item.hold_observation);
+            ledger.mirror_ladder(PR, &rung, at(minute));
+            pr.body = body;
+            pr.held = true;
+            rung
+        }
+
+        /// Crew A's re-evaluation kept the hold at minute 0. Its rung ended
+        /// at 60; at 61 both crews drew the unchanged PR and the captain
+        /// refused both until 181.
+        struct Held {
+            captain: Table,
+            pr: Pr,
+            a: OutcomeLedger,
+            b: OutcomeLedger,
+        }
+
+        const RUNG_ENDS: i64 = 60;
+        const CAPTAIN_ENDS: i64 = 181;
+
+        fn held() -> Held {
+            let mut captain = Table::new(
+                "epoch",
+                Policy::default(),
+                Mono(std::time::Duration::ZERO),
+                Default::default(),
+            );
+            let mut pr = Pr {
+                body: String::new(),
+                held: true,
+                comments: vec![],
+            };
+            let (mut a, mut b) = (OutcomeLedger::default(), OutcomeLedger::default());
+            let first = draw(&pr, &a, 0).unwrap();
+            assert_eq!(first.step, Step::ChampionHoldReevaluate);
+            let id = claim(&mut captain, "crew-a", &mut a, &first, 0).unwrap();
+            let rung = end_held(&mut captain, "crew-a", &mut a, (&first, &id), &mut pr, 0);
+            assert_eq!(rung.next, at(RUNG_ENDS));
+            let waiting = draw(&pr, &b, 30).unwrap_err();
+            assert_eq!(gate(&waiting), (Some("forge_ladder"), None, Some(at(RUNG_ENDS))));
+            for (crew, ledger) in [("crew-a", &mut a), ("crew-b", &mut b)] {
+                let again = draw(&pr, ledger, 61).unwrap();
+                assert_eq!(claim(&mut captain, crew, ledger, &again, 61), None);
+            }
+            Held { captain, pr, a, b }
+        }
+
+        fn restored(ledger: &OutcomeLedger, minute: i64) -> OutcomeLedger {
+            let file = serde_json::to_string(&ledger.persisted(at(minute))).unwrap();
+            let mut restored = OutcomeLedger::default();
+            restored.restore(serde_json::from_str(&file).unwrap(), at(minute));
+            restored
+        }
+
+        /// The rung is over, the captain's hold is not. Unreleased, both crews
+        /// stay held and say by what; released at the same head, the other
+        /// crew draws the merge past its cached refusal and is granted.
+        #[test]
+        fn a_release_is_granted_past_the_other_crews_cached_refusal() {
+            let Held { captain, pr, a, b } = held();
+            for ledger in [&a, &b, &restored(&a, 89), &restored(&b, 89)] {
+                let row = draw(&pr, ledger, 90).unwrap_err();
+                assert_eq!(row.step.as_deref(), Some("champion_hold_reevaluate"));
+                assert_eq!(
+                    gate(&row),
+                    (
+                        Some("captain_hold"),
+                        Some("champion_hold_reevaluate"),
+                        Some(at(CAPTAIN_ENDS))
+                    )
+                );
+                assert_eq!(row.reeval_next, Some(at(RUNG_ENDS)), "the rung is past");
+            }
+
+            let released = Pr { held: false, ..pr };
+            for mut ledger in [b.clone(), restored(&b, 89)] {
+                let mut captain = captain.clone();
+                let merge = draw(&released, &ledger, 90).unwrap();
+                assert_eq!(merge.step, Step::ChampionMerge);
+                assert!(claim(&mut captain, "crew-b", &mut ledger, &merge, 90).is_some());
+            }
+        }
+
+        /// A crew's own fast-fail brake is not the hold the operator released:
+        /// it keeps the released PR out, and the row says so.
+        #[test]
+        fn an_independent_fast_fail_still_holds_a_released_pr() {
+            let Held { pr, mut b, .. } = held();
+            b.arm(PR, ROLE, at(100), CooldownCause::FastFail, at(89));
+            let released = Pr { held: false, ..pr };
+            for ledger in [&b, &restored(&b, 89)] {
+                let row = draw(&released, ledger, 90).unwrap_err();
+                assert_eq!(row.step.as_deref(), Some("champion_merge"));
+                assert_eq!(gate(&row), (Some("fast_fail"), None, Some(at(100))));
+                assert!(draw(&released, ledger, 100).is_ok());
+            }
+        }
+
+        /// #17697: the run the first release bought ended `held` at minute
+        /// 92, so the captain holds `champion_merge` until 122 and the rung
+        /// stands until 152. The operator releases again at the same head:
+        /// the label is gone once more.
+        struct ReleasedAgain {
+            captain: Table,
+            pr: Pr,
+            b: OutcomeLedger,
+            other: OutcomeLedger,
+        }
+
+        /// One trusted comment posted since that run.
+        fn since_that_run(body: &str) -> Vec<Value> {
+            vec![json!({
+                "id": 3, "body": body, "updated_at": "2026-12-03T13:40:00Z",
+            })]
+        }
+
+        fn released_again() -> ReleasedAgain {
+            let Held {
+                mut captain,
+                mut pr,
+                mut b,
+                ..
+            } = held();
+            pr.held = false;
+            let merge = draw(&pr, &b, 90).unwrap();
+            let id = claim(&mut captain, "crew-b", &mut b, &merge, 90).unwrap();
+            let rung = end_held(&mut captain, "crew-b", &mut b, (&merge, &id), &mut pr, 92);
+            assert_eq!(rung.next, at(152));
+            let seen = rung.observation.expect("the run evaluated a release");
+            assert!(seen.thread.is_some(), "the rung names which release it was: {seen:?}");
+            pr.held = false;
+            ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other: OutcomeLedger::default(),
+            }
+        }
+
+        /// Nothing new on the PR: the second removal is the release that run
+        /// already evaluated. The rung holds every crew, and a crew whose
+        /// rung lifted for another reason (the base moved) is refused by the
+        /// captain as the same release until its timer ends. A base move
+        /// alone is not a release.
+        #[test]
+        fn a_second_release_with_nothing_new_waits_for_the_rung_and_the_timer() {
+            let ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other,
+            } = released_again();
+            for ledger in [&other, &restored(&other, 99)] {
+                let row = draw(&pr, ledger, 100).unwrap_err();
+                assert_eq!(gate(&row), (Some("forge_ladder"), None, Some(at(152))));
+            }
+            let moved = |reads| Reads {
+                base_tip: Some("moved".into()),
+                ..reads
+            };
+            let mut captain = captain;
+            for (crew, mut ledger) in [("crew-b", b), ("crew-c", other.clone())] {
+                let again = draw_reading(&pr, &ledger, 100, moved).unwrap();
+                assert_eq!(again.step, Step::ChampionMerge);
+                assert_eq!(claim(&mut captain, crew, &mut ledger, &again, 100), None);
+                let row = draw_reading(&pr, &ledger, 101, moved).unwrap_err();
+                assert_eq!(
+                    gate(&row),
+                    (Some("captain_hold"), Some("champion_merge"), Some(at(122))),
+                    "the same release keeps the timer"
+                );
+            }
+            // The timer, not the base move, is what lets it through.
+            let mut ledger = other;
+            let retry = draw_reading(&pr, &ledger, 122, moved).unwrap();
+            assert!(claim(&mut captain, "crew-c", &mut ledger, &retry, 122).is_some());
+        }
+
+        /// A release comment, or a new hold notice the operator then removes
+        /// the label under, is a new release: the rung lifts and the captain
+        /// grants before its timer, whichever crew asks. One release still
+        /// buys one run: once that run held the PR again with nothing newer,
+        /// the next removal waits.
+        #[test]
+        fn a_second_release_with_new_evidence_is_granted_before_the_captains_timer() {
+            let ReleasedAgain {
+                captain,
+                pr,
+                b,
+                other,
+            } = released_again();
+            let notice = format!(
+                "{}\n<!-- champion:hold-state head={HEAD} -->\nHolding\n\n*Automated by \
+                 Champion role*",
+                crate::champion_hold::CRITICAL_FILE_HOLD_MARKER
+            );
+            for comments in [since_that_run("Released again."), since_that_run(&notice)] {
+                let released = Pr {
+                    comments: comments.clone(),
+                    ..pr.clone()
+                };
+                for (crew, mut ledger) in [
+                    ("crew-b", b.clone()),
+                    ("crew-c", other.clone()),
+                    ("crew-c", restored(&other, 99)),
+                ] {
+                    let mut captain = captain.clone();
+                    let again = draw(&released, &ledger, 100).unwrap();
+                    assert_eq!(again.step, Step::ChampionMerge);
+                    let id = claim(&mut captain, crew, &mut ledger, &again, 100)
+                        .unwrap_or_else(|| panic!("{crew} is granted: {comments:?}"));
+                    // The run holds the PR again, posting nothing newer.
+                    let mut held = Pr {
+                        held: true,
+                        ..released.clone()
+                    };
+                    let rung =
+                        end_held(&mut captain, crew, &mut ledger, (&again, &id), &mut held, 102);
+                    // Rung 2 is an hour, like the two before it.
+                    assert_eq!(rung.next, at(162));
+                    held.held = false;
+                    let row = draw(&held, &ledger, 110).unwrap_err();
+                    assert_eq!(
+                        gate(&row),
+                        (Some("forge_ladder"), None, Some(at(162))),
+                        "the same release, seen again, stays held"
+                    );
+                }
+            }
+        }
+
+        /// The run's own acknowledgement of the release is not a new one. It
+        /// lifts the rung, since it is a new trusted comment, and the captain
+        /// then holds the PR as the same release until its timer ends.
+        #[test]
+        fn the_runs_own_release_acknowledgement_buys_no_second_run() {
+            let ReleasedAgain {
+                mut captain,
+                pr,
+                mut other,
+                ..
+            } = released_again();
+            let acknowledged = Pr {
+                comments: since_that_run(&format!(
+                    "{}\n<!-- champion:hold-state head={HEAD} -->\nReleased.\n\n*Automated by \
+                     Champion role*",
+                    crate::champion_hold::CRITICAL_FILE_RELEASED_MARKER
+                )),
+                ..pr
+            };
+            let again = draw(&acknowledged, &other, 100).unwrap();
+            assert_eq!(claim(&mut captain, "crew-c", &mut other, &again, 100), None);
+            let row = draw(&acknowledged, &other, 101).unwrap_err();
+            assert_eq!(gate(&row), (Some("captain_hold"), Some("champion_merge"), Some(at(122))));
+            let retry = draw(&acknowledged, &other, 122).unwrap();
+            assert!(claim(&mut captain, "crew-c", &mut other, &retry, 122).is_some());
+        }
+
+        /// A thread the draw could not read says nothing. A second release is
+        /// not seen as new (the comment it rests on may be there, unread).
+        /// A first release is still granted with CI or the base tip unread:
+        /// its evidence is the step and the head alone.
+        #[test]
+        fn an_unread_thread_is_not_a_new_release() {
+            let ReleasedAgain { pr, other, .. } = released_again();
+            let commented = Pr {
+                comments: since_that_run("Released again."),
+                ..pr
+            };
+            let row = draw_reading(&commented, &other, 100, |reads| Reads {
+                listing: None,
+                ..reads
+            })
+            .unwrap_err();
+            assert_eq!(gate(&row), (Some("forge_ladder"), None, Some(at(152))));
+            // Read on the next tick, the comment is the new release it is.
+            assert!(draw(&commented, &other, 100).is_ok());
+
+            let Held { captain, pr, b, .. } = held();
+            let released = Pr { held: false, ..pr };
+            fn first_release(
+                b: &OutcomeLedger,
+                captain: &Table,
+                released: &Pr,
+                unread: impl FnOnce(Reads) -> Reads,
+            ) {
+                let mut ledger = b.clone();
+                let mut captain = captain.clone();
+                let merge = draw_reading(released, &ledger, 90, unread).unwrap();
+                let inputs = step_inputs(merge.step, &merge.item).unwrap();
+                assert!(inputs.fingerprint.released_hold);
+                assert!(!inputs.fingerprint.is_complete_for(&inputs.kind));
+                assert_eq!(inputs.fingerprint.hold_observation.unwrap().thread, None);
+                assert!(
+                    claim(&mut captain, "crew-b", &mut ledger, &merge, 90).is_some(),
+                    "a first release is granted on the step and the head alone"
+                );
+            }
+            first_release(&b, &captain, &released, |reads| Reads {
+                summaries: None,
+                ..reads
+            });
+            first_release(&b, &captain, &released, |reads| Reads {
+                base: false,
+                ..reads
+            });
+        }
+
+        /// A crew's own fast-fail brake still holds a second release.
+        #[test]
+        fn an_independent_fast_fail_still_holds_a_second_release() {
+            let ReleasedAgain {
+                mut captain,
+                pr,
+                mut other,
+                ..
+            } = released_again();
+            other.arm(PR, ROLE, at(110), CooldownCause::FastFail, at(99));
+            let released = Pr {
+                comments: since_that_run("Released again."),
+                ..pr
+            };
+            for ledger in [&other, &restored(&other, 99)] {
+                let row = draw(&released, ledger, 100).unwrap_err();
+                assert_eq!(gate(&row), (Some("fast_fail"), None, Some(at(110))));
+            }
+            let again = draw(&released, &other, 110).unwrap();
+            assert!(claim(&mut captain, "crew-c", &mut other, &again, 110).is_some());
+        }
+    }
+
+    /// #17692: a merge to the base branch beside a Champion hold, across two
+    /// crews, driven through what each really runs: the hold markers read off
+    /// the PR's thread, the held-at-head check, the step's inputs, the
+    /// weighted draw, the captain's table and the ledger each crew keeps
+    /// between ticks. Times are minutes after the hold notice.
+    mod a_base_move_beside_a_hold {
+        use super::*;
+        use crate::champion_hold::ratification::{review_stamp, trusted_key_status, HOLD_MARKER};
+        use crate::fleet_dispatch::proto::RefusalReason;
+        use crate::fleet_dispatch::table::{
+            ClaimDecision, Cooldown, Mono, Policy, Table, CHAMPION_HELD,
+        };
+        use crate::fleet_dispatch::worker::release_inputs;
+        use crate::step_dispatch::item_draw::Candidate;
+        use crate::step_dispatch::outcome_ledger::{CooldownCause, OutcomeLedger};
+        use crate::step_dispatch::reeval_ladder::advance;
+        use crate::step_dispatch::tick::step_inputs;
+
+        const PR: u32 = 8;
+        const NWO: &str = "example-org/tool-repo";
+        const ROLE: StepRole = StepRole::ChampionMerge;
+        /// The base branch's tip before the merge to it, and after.
+        const OLD_BASE: &str = BASE;
+        const NEW_BASE: &str = "1111111111111111111111111111111111111111";
+        const PUSHED: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        /// The standing-authorization digest the notice recorded.
+        const AUTH: &str = "a11ce0";
+        const HELD: [&str; 2] = ["loom:pr", "loom:blocked"];
+
+        /// When the run that kept the hold wrote its rung, when that rung is
+        /// due, and when the captain's hold of that run (30 min) ends.
+        const KEPT: i64 = 11;
+        const RUNG_ENDS: i64 = KEPT + 60;
+        const CAPTAIN_ENDS: i64 = KEPT + 30;
+
+        fn at(minute: i64) -> DateTime<Utc> {
+            now() + chrono::Duration::minutes(minute)
+        }
+
+        fn captain_clock(minute: i64) -> Mono {
+            // Offset past the captain's startup grace.
+            Mono(std::time::Duration::from_secs(120 + 60 * u64::try_from(minute).unwrap()))
+        }
+
+        fn comment(id: u64, body: &str, minute: i64) -> Value {
+            let posted = at(minute).to_rfc3339();
+            json!({
+                "id": id, "body": body, "created_at": posted, "updated_at": posted,
+                "html_url": format!("https://example.org/comment/{id}"),
+                "user": {"login": "maintainer"}, "author_association": "MEMBER",
+            })
+        }
+
+        /// The PR as the forge shows it to every crew.
+        #[derive(Clone)]
+        struct Pr {
+            head: &'static str,
+            labels: Vec<&'static str>,
+            body: String,
+            comments: Vec<Value>,
+            reviews: Vec<Value>,
+        }
+
+        /// What is a crew's own: the tip its base cache holds
+        /// (`BASE_TIP_TTL`, so for ten minutes after a merge two crews can
+        /// disagree), its standing-authorization digest and its ledger.
+        #[derive(Clone)]
+        struct Crew {
+            name: &'static str,
+            base: &'static str,
+            auth: &'static str,
+            ledger: OutcomeLedger,
+        }
+
+        impl Crew {
+            fn new(name: &'static str) -> Self {
+                Self {
+                    name,
+                    base: OLD_BASE,
+                    auth: AUTH,
+                    ledger: OutcomeLedger::default(),
+                }
+            }
+
+            fn seeing(&self, base: &'static str) -> Self {
+                Self {
+                    base,
+                    ..self.clone()
+                }
+            }
+        }
+
+        /// One crew's tick over the PR.
+        struct Tick {
+            /// The candidate, when the draw's pool has the PR.
+            drawn: Option<Candidate>,
+            /// The PR's item as the gather left it, whatever the draw did.
+            item: Item,
+            /// The local gate that holds it: the forge rung or the ledger.
+            gate: Option<(CooldownCause, DateTime<Utc>)>,
+        }
+
+        fn tick(pr: &Pr, crew: &Crew, minute: i64) -> Tick {
+            let rows = [RestIssue {
+                comments: Some(u32::try_from(pr.comments.len()).unwrap()),
+                ..row(PR, &pr.labels, &pr.body, true)
+            }];
+            let trusted = TrustedComments::filtered(
+                &crate::comment_trust::TrustPolicy::default(),
+                pr.comments.clone(),
+            );
+            let marker = PullMarkers::from_trusted(&trusted, NWO, PR);
+            let heads = HashMap::from([(PR, pr.head.to_owned())]);
+            let mut items = step_item::classify(&build_inputs(
+                &rows,
+                vec![pull_from_row(&rows[0], marker.clone())],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            ));
+            let released: HashSet<u32> = pr
+                .labels
+                .contains(&"loom:auto-merge-ok")
+                .then_some(PR)
+                .into_iter()
+                .collect();
+            let reviews = ReviewInputs::from_records(&pr.reviews);
+            let hold = hold_at_recorded_head(
+                &mut items,
+                &heads,
+                &HashMap::from([(PR, marker)]),
+                Some(crew.auth),
+                &released,
+                |_| reviews.clone(),
+            );
+            let summaries = all_summaries();
+            fill_step_inputs(
+                &mut items,
+                &rows,
+                &mut InputSource {
+                    heads: &heads,
+                    checks: worklist(Some(&summaries)),
+                    base: &mut |_| Some(crew.base.to_owned()),
+                    auth: crew.auth,
+                    time_only_holds: &hold.time_only,
+                    listing: &mut |_| Ok(pr.comments.clone()),
+                    reviews: &mut |_| reviews.clone(),
+                },
+            );
+            let inputs = draw_inputs(items, &rows, |_, _| None);
+            let gathered = Gathered {
+                reevals: ladder_state_for_draw(&rows, at(minute), &heads, &inputs),
+                heads,
+                inputs,
+                queue_mode: true,
+                ..Default::default()
+            };
+            Tick {
+                drawn: weigh_gathered(&gathered, &crew.ledger, at(minute))
+                    .pool
+                    .first()
+                    .cloned(),
+                item: gathered.inputs[0].item.clone(),
+                gate: gathered
+                    .cooldowns(&crew.ledger, at(minute))
+                    .gate(PR, ROLE)
+                    .map(|gate| (gate.source, gate.until)),
+            }
+        }
+
+        /// `crew` claims `item`. A refusal arms its ledger, as the registry's
+        /// `arm_captain_hold` does from the captain's answer, and is
+        /// returned with the hold that refused.
+        fn claim(
+            captain: &mut Table,
+            crew: &mut Crew,
+            item: &Item,
+            minute: i64,
+        ) -> Result<String, (RefusalReason, Option<Box<Cooldown>>)> {
+            let inputs = step_inputs(item.step().unwrap(), item);
+            let (decision, hold) = captain.claim_with_inputs(
+                captain_clock(minute),
+                crew.name,
+                NWO,
+                u64::from(PR),
+                ROLE.as_str(),
+                inputs.as_ref(),
+            );
+            match decision {
+                ClaimDecision::Granted { assignment_id, .. } => {
+                    crew.ledger.clear_captain(PR, ROLE);
+                    Ok(assignment_id)
+                }
+                ClaimDecision::Refused {
+                    reason,
+                    retry_after_s,
+                    ..
+                } => {
+                    let kind = hold
+                        .as_ref()
+                        .and_then(|hold| hold.inputs.as_ref())
+                        .map(|inputs| inputs.kind.clone());
+                    crew.ledger.arm_captain(
+                        PR,
+                        ROLE,
+                        at(minute)
+                            + chrono::Duration::seconds(i64::try_from(retry_after_s).unwrap()),
+                        inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
+                        kind.map(|kind| serde_json::from_value(kind.into()).unwrap()),
+                        at(minute),
+                    );
+                    Err((reason, hold.map(Box::new)))
+                }
+            }
+        }
+
+        /// The granted run ends `held`: the hold label is on, the next rung
+        /// records what the run evaluated and is mirrored, and the captain
+        /// takes the release.
+        fn end_held(
+            captain: &mut Table,
+            crew: &mut Crew,
+            (item, assignment): (&Item, &str),
+            pr: &mut Pr,
+            minute: i64,
+        ) {
+            let evaluated = release_inputs(
+                step_inputs(item.step().unwrap(), item).as_ref(),
+                "noop",
+                Some("held"),
+                None,
+            );
+            assert!(
+                captain
+                    .release_with_inputs(
+                        captain_clock(minute),
+                        crew.name,
+                        assignment,
+                        CHAMPION_HELD,
+                        evaluated
+                    )
+                    .known
+            );
+            let (body, rung) =
+                advance(&pr.body, ROLE, at(minute), Some(pr.head), item.hold_observation);
+            crew.ledger.mirror_ladder(PR, &rung, at(minute));
+            pr.body = body;
+            pr.labels = HELD.to_vec();
+        }
+
+        /// 2AMLogic/sg13g2-stdcells#427, the PR #17692 measured. Champion
+        /// held it for ratification at minute 0. At 10 the operator answered
+        /// that it stays blocked until both keys post: a trusted comment
+        /// after the notice, so the PR is drawn for it, and one the hold
+        /// survives. Crew A's re-evaluation at 11 ended `held`.
+        struct Answered {
+            captain: Table,
+            pr: Pr,
+            a: Crew,
+            b: Crew,
+        }
+
+        fn answered() -> Answered {
+            let no_keys = trusted_key_status(NWO, u64::from(PR), HEAD, &[]).unwrap();
+            let notice = format!(
+                "{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} auth={AUTH} -->\n\
+                 <!-- champion:ratification-reviews {} -->",
+                review_stamp(Some(&no_keys))
+            );
+            let mut captain = Table::new(
+                "epoch",
+                Policy::default(),
+                Mono(std::time::Duration::ZERO),
+                Default::default(),
+            );
+            let (mut a, b) = (Crew::new("crew-a"), Crew::new("crew-b"));
+            // The merge step that placed the hold: no inputs, rung 0.
+            let ClaimDecision::Granted { assignment_id, .. } = captain
+                .claim_with_inputs(
+                    captain_clock(0),
+                    a.name,
+                    NWO,
+                    u64::from(PR),
+                    ROLE.as_str(),
+                    None,
+                )
+                .0
+            else {
+                panic!("the merge that places the hold");
+            };
+            assert!(
+                captain
+                    .release_with_inputs(
+                        captain_clock(0),
+                        a.name,
+                        &assignment_id,
+                        CHAMPION_HELD,
+                        None
+                    )
+                    .known
+            );
+            let (body, first) = advance("", ROLE, at(0), Some(HEAD), None);
+            a.ledger.mirror_ladder(PR, &first, at(0));
+            let mut pr = Pr {
+                head: HEAD,
+                labels: HELD.to_vec(),
+                body,
+                comments: vec![comment(1, &notice, 0)],
+                reviews: vec![],
+            };
+            // Nothing after the notice: every crew passes the PR undrawn.
+            for crew in [&a, &b] {
+                let quiet = tick(&pr, crew, 5);
+                assert!(quiet.drawn.is_none());
+                assert_eq!(quiet.item.verdict, Verdict::Pass(PassReason::HeldAtHead));
+            }
+
+            pr.comments
+                .push(comment(2, "It stays blocked until the EE and Market keys post.", 10));
+            let ruled = tick(&pr, &a, KEPT);
+            let drawn = ruled.drawn.expect("the operator's answer is drawn once");
+            assert_eq!(drawn.step, Step::ChampionHoldReevaluate);
+            assert!(drawn
+                .item
+                .inputs
+                .as_ref()
+                .unwrap()
+                .is_complete_for(drawn.step.as_str()));
+            let id = claim(&mut captain, &mut a, &drawn.item, KEPT).expect("and granted");
+            end_held(&mut captain, &mut a, (&drawn.item, &id), &mut pr, KEPT);
+            Answered { captain, pr, a, b }
+        }
+
+        /// The captain's hold of the run that kept the hold, read inside it.
+        fn captain_hold(captain: &Table, minute: i64) -> Cooldown {
+            captain
+                .cooldown(captain_clock(minute), NWO, u64::from(PR), ROLE.as_str())
+                .expect("the captain holds the triple")
+        }
+
+        /// The base moves at minute 20 and nothing else does. No crew draws
+        /// the PR, whichever tip it reads: the forge rung still binds. A
+        /// crew that asks the captain all the same is refused, and the hold
+        /// and its streak stand as they were. Once the rung is over the
+        /// captain's hold climbs to its next rung instead of starting over.
+        #[test]
+        fn a_base_move_alone_starts_no_session_and_resets_neither_timer() {
+            let Answered {
+                mut captain,
+                pr,
+                a,
+                b,
+            } = answered();
+            let before = captain_hold(&captain, 20);
+            assert_eq!(
+                (before.streak, before.until),
+                (1, captain_clock(CAPTAIN_ENDS)),
+                "{before:?}"
+            );
+            for crew in [&a, &b] {
+                for base in [OLD_BASE, NEW_BASE] {
+                    let mut crew = crew.seeing(base);
+                    let moved = tick(&pr, &crew, 20);
+                    assert!(moved.drawn.is_none(), "{} at {base}", crew.name);
+                    assert_eq!(
+                        moved.gate,
+                        Some((CooldownCause::ForgeLadder, at(RUNG_ENDS))),
+                        "{} at {base}",
+                        crew.name
+                    );
+                    let (reason, hold) = claim(&mut captain, &mut crew, &moved.item, 20)
+                        .expect_err("the captain's hold stands too");
+                    assert_eq!(reason, RefusalReason::Unchanged);
+                    assert_eq!(hold.as_deref(), Some(&before));
+                    assert_eq!(captain_hold(&captain, 20), before);
+                }
+            }
+
+            // The rung is over at 71 and the captain's hold at 41: the PR is
+            // drawn on time, and its unchanged inputs take the hold up the
+            // ladder (2 h) with no session.
+            let mut late = b.seeing(NEW_BASE);
+            let due = tick(&pr, &late, RUNG_ENDS + 1);
+            let drawn = due.drawn.expect("the rung's own timer draws it");
+            let (reason, hold) = claim(&mut captain, &mut late, &drawn.item, RUNG_ENDS + 1)
+                .expect_err("unchanged inputs are not granted");
+            let hold = hold.unwrap();
+            assert_eq!(reason, RefusalReason::Unchanged);
+            assert_eq!(
+                (hold.streak, hold.until),
+                (2, captain_clock(RUNG_ENDS + 1 + 120)),
+                "the streak climbed"
+            );
+        }
+
+        /// The ten minutes after the merge: crew A has read the new tip,
+        /// crew B still has the old one cached, and then they trade places.
+        /// Neither is granted the unchanged hold while the rung binds; when
+        /// it is over each draws the PR once, is refused, and holds the
+        /// captain's answer whichever tip its next tick reads.
+        #[test]
+        fn two_crews_with_different_base_tips_are_not_granted_the_unchanged_hold() {
+            let Answered {
+                mut captain,
+                pr,
+                mut a,
+                mut b,
+            } = answered();
+            (a.base, b.base) = (NEW_BASE, OLD_BASE);
+            for minute in [20, 25, 30, CAPTAIN_ENDS + 1, RUNG_ENDS - 1] {
+                for crew in [&a, &b] {
+                    let t = tick(&pr, crew, minute);
+                    assert!(t.drawn.is_none(), "{} at {minute}", crew.name);
+                    assert_eq!(t.gate, Some((CooldownCause::ForgeLadder, at(RUNG_ENDS))));
+                }
+                // Each cache turns over in its own time.
+                (a.base, b.base) = (b.base, a.base);
+            }
+            assert_ne!(a.base, b.base);
+
+            let ends = RUNG_ENDS + 1 + 120;
+            for (crew, minute) in [(&mut a, RUNG_ENDS + 1), (&mut b, RUNG_ENDS + 2)] {
+                let due = tick(&pr, crew, minute).drawn.expect("the rung is over");
+                let (reason, hold) =
+                    claim(&mut captain, crew, &due.item, minute).expect_err("nothing changed");
+                let hold = hold.unwrap();
+                assert_eq!(reason, RefusalReason::Unchanged, "{}", crew.name);
+                assert_eq!((hold.streak, hold.until), (2, captain_clock(ends)), "{}", crew.name);
+            }
+            for minute in [RUNG_ENDS + 3, ends - 1] {
+                (a.base, b.base) = (b.base, a.base);
+                for crew in [&a, &b] {
+                    let t = tick(&pr, crew, minute);
+                    assert!(t.drawn.is_none(), "{} at {minute}", crew.name);
+                    assert_eq!(t.gate, Some((CooldownCause::CaptainHold, at(ends))));
+                }
+            }
+            // A crew with no ledger (a restart) and a third tip asks, and
+            // gets the same answer.
+            let mut cold = Crew::new("crew-c").seeing(PUSHED);
+            let asked = tick(&pr, &cold, ends - 1).drawn.expect("no local gate");
+            let (reason, hold) =
+                claim(&mut captain, &mut cold, &asked.item, ends - 1).expect_err("still held");
+            assert_eq!(reason, RefusalReason::Unchanged);
+            assert_eq!(hold.unwrap().streak, 2);
+        }
+
+        /// What does release a hold lifts both timers on the next tick, well
+        /// inside them, for a crew that kept the hold and for one that did
+        /// not: a new head, a newer trusted comment, a newer trusted review,
+        /// an explicit release and a changed standing authorization.
+        #[test]
+        fn each_release_signal_still_makes_the_held_pr_eligible_at_once() {
+            let Answered { captain, pr, a, b } = answered();
+            let review = json!({
+                "id": 17, "state": "CHANGES_REQUESTED", "body": "One more finding.",
+                "submitted_at": at(15).to_rfc3339(), "last_edited_at": null,
+            });
+            let mut answered_again = pr.comments.clone();
+            answered_again.push(comment(3, "The EE key is on its way.", 15));
+            let changes: [(&str, Pr, &'static str); 5] = [
+                (
+                    "a new head",
+                    Pr {
+                        head: PUSHED,
+                        ..pr.clone()
+                    },
+                    AUTH,
+                ),
+                (
+                    "a newer trusted comment",
+                    Pr {
+                        comments: answered_again,
+                        ..pr.clone()
+                    },
+                    AUTH,
+                ),
+                (
+                    "a newer trusted review",
+                    Pr {
+                        reviews: vec![review],
+                        ..pr.clone()
+                    },
+                    AUTH,
+                ),
+                (
+                    "an explicit release",
+                    Pr {
+                        labels: vec!["loom:pr", "loom:blocked", "loom:auto-merge-ok"],
+                        ..pr.clone()
+                    },
+                    AUTH,
+                ),
+                ("a changed standing authorization", pr.clone(), "b0b0b0"),
+            ];
+            for crew in [&a, &b] {
+                assert!(tick(&pr, crew, 20).drawn.is_none(), "{}: nothing changed", crew.name);
+            }
+            for (what, changed, auth) in &changes {
+                for crew in [&a, &b] {
+                    let mut crew = Crew {
+                        auth,
+                        ..crew.seeing(NEW_BASE)
+                    };
+                    let mut captain = captain.clone();
+                    let t = tick(changed, &crew, 20);
+                    let drawn = t
+                        .drawn
+                        .unwrap_or_else(|| panic!("{what}: {} is held by {:?}", crew.name, t.gate));
+                    assert_eq!(drawn.step, Step::ChampionHoldReevaluate, "{what}");
+                    assert!(
+                        claim(&mut captain, &mut crew, &drawn.item, 20).is_ok(),
+                        "{what}: {} is refused inside the captain's hold",
+                        crew.name
+                    );
+                }
+            }
+        }
+
+        /// The operator takes `loom:blocked` off at minute 20, and the PR is
+        /// an ordinary merge again. That kind still reads the base: two
+        /// crews with different tips send different inputs, and once a merge
+        /// run has put the hold back and the label has come off a second
+        /// time, the rung that run wrote holds a crew at its tip and not a
+        /// crew at the new one.
+        #[test]
+        fn the_merge_drawn_after_the_hold_label_comes_off_still_reads_the_base() {
+            let Answered {
+                mut captain,
+                mut pr,
+                a,
+                mut b,
+            } = answered();
+            let kind = Step::ChampionMerge.as_str();
+            pr.labels = vec!["loom:pr"];
+            let old = tick(&pr, &b, 20).drawn.expect("a release is drawn at once");
+            let new = tick(&pr, &a.seeing(NEW_BASE), 20)
+                .drawn
+                .expect("on every crew");
+            for merge in [&old, &new] {
+                assert_eq!(merge.step, Step::ChampionMerge);
+                assert!(merge.item.inputs.as_ref().unwrap().released_hold);
+            }
+            let (old_fp, new_fp) =
+                (old.item.inputs.as_ref().unwrap(), new.item.inputs.as_ref().unwrap());
+            assert_eq!(
+                (old_fp.base.as_deref(), new_fp.base.as_deref()),
+                (Some(OLD_BASE), Some(NEW_BASE))
+            );
+            assert_eq!(old_fp.compare(new_fp, kind), Comparison::Changed);
+            let (seen_old, seen_new) =
+                (old.item.hold_observation.unwrap(), new.item.hold_observation.unwrap());
+            assert_eq!(seen_old.release, seen_new.release, "one release");
+            assert_ne!(seen_old.inputs, seen_new.inputs, "read at two bases");
+
+            let id = claim(&mut captain, &mut b, &old.item, 20).expect("the release is granted");
+            end_held(&mut captain, &mut b, (&old.item, &id), &mut pr, 22);
+            pr.labels = vec!["loom:pr"];
+            let cold = Crew::new("crew-c");
+            let same = tick(&pr, &cold, 30);
+            assert!(same.drawn.is_none());
+            assert_eq!(same.gate, Some((CooldownCause::ForgeLadder, at(22 + 60))));
+            let rebased = tick(&pr, &cold.seeing(NEW_BASE), 30)
+                .drawn
+                .expect("a new base lifts it");
+            assert_eq!(rebased.step, Step::ChampionMerge);
+        }
+    }
+
     #[test]
     fn both_rollout_orders_preserve_review_and_authorization_changes() {
         use crate::step_dispatch::input_fingerprint::{Comparison, InputFingerprint};
 
-        // The fields compared by the original captain for a merge kind.
+        // The fields compared by the original captain for a merge kind. A
+        // hold re-evaluation sends no base since #17692; a captain that
+        // still wants one reads the claim as incomplete and uses its timer.
         #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
         struct Legacy {
             head: String,
-            base: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            base: Option<String>,
             labels: String,
             checks: String,
             trusted: String,
@@ -4718,8 +5962,10 @@ esac"#,
             }
             .fingerprint(step, &pr)
             .unwrap()
+            .fingerprint
         };
         let held = observed("APPROVED", "auth-1");
+        assert_eq!(legacy(&held).base, None);
         assert_eq!(legacy(&held), legacy(&observed("APPROVED", "auth-1")));
         for changed in [
             observed("DISMISSED", "auth-1"),
@@ -4728,9 +5974,11 @@ esac"#,
             assert_eq!(held.compare(&changed, step.as_str()), Comparison::Changed);
             assert_ne!(legacy(&held), legacy(&changed));
         }
-        // An old worker knew only the comments. A new captain cannot treat
-        // even a pair of those releases and claims as a complete observation.
+        // An old worker knew only the comments, and named the base. A new
+        // captain cannot treat even a pair of those releases and claims as
+        // a complete observation.
         let old = Legacy {
+            base: Some(BASE.into()),
             trusted: crate::step_dispatch::input_fingerprint::trusted_from_comments(&listing())
                 .unwrap(),
             ..legacy(&held)
@@ -4777,6 +6025,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             let claim =
@@ -4849,6 +6098,7 @@ esac"#,
                     reviews: Some(reviews()),
                     base: true,
                     head: true,
+                    ..Reads::default()
                 },
             );
             assert_eq!(set, 4, "{state}");
@@ -5697,4 +6947,55 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     assert!(fetched, "the review listing is re-read under the new policy");
     assert_ne!(seen, unseen);
     assert_eq!(read(&wide), (seen, false));
+}
+
+/// #17750: the rows carry what the draw's gates read — the issue's own
+/// re-check window (#6685), its `## Affected Files` surface (#9781) and its
+/// open native sub-issues (#11483) — with no forge call beyond the listing.
+#[test]
+fn rows_carry_the_recheck_window_the_surface_and_the_sub_issue_count() {
+    use crate::work_finder::step_item::{PassReason, Step};
+    use std::collections::BTreeSet;
+
+    let marker = "<!-- loom:recheck-interval=6h -->";
+    let surface = "## Affected Files\n- `src/a.rs`\n- `docs/b.md`\n";
+    let mut within = row(1, &["loom:issue"], &format!("{surface}\n{marker}"), false);
+    within.updated_at = Some("2026-10-02T00:00:00Z".to_string());
+    let mut parent = row(2, &["loom:issue"], "", false);
+    parent.open_sub_issues = Some(3);
+    let mut over = row(3, &["loom:issue"], marker, false);
+    // A marker without a well-formed value declares nothing.
+    over.body = Some("<!-- loom:recheck-interval=5w -->".to_string());
+    let rows = vec![within, parent, over];
+
+    let pulls = Vec::new();
+    let inputs = build_inputs(
+        &rows,
+        pulls,
+        &IssueFacts::default(),
+        RepoInput::default(),
+        HostInput::default(),
+    );
+    assert_eq!(inputs.issues[0].open_sub_issues, None);
+    assert_eq!(inputs.issues[1].open_sub_issues_blocking(), Some(3));
+    assert_eq!(inputs.issues[2].open_sub_issues, None);
+
+    let items = step_item::classify(&inputs);
+    assert_eq!(items[1].verdict, Verdict::Pass(PassReason::TrackingParent));
+    assert_eq!(items[0].verdict, Verdict::Step(Step::Builder));
+
+    let draw = draw_inputs(items, &rows, |_, _| None);
+    let t = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    assert_eq!(draw[0].recheck_until, Some(t("2026-10-02T06:00:00Z")));
+    assert_eq!(
+        draw[0].surface,
+        Some(BTreeSet::from(["docs/b.md".to_string(), "src/a.rs".to_string()]))
+    );
+    assert_eq!(draw[1].recheck_until, None, "no marker");
+    assert_eq!(draw[1].surface, None, "no section");
+    assert_eq!(draw[2].recheck_until, None, "an unknown unit declares nothing");
 }

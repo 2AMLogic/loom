@@ -33,10 +33,12 @@
 //! The marker strings are a wire format: they live in comments on open PRs.
 
 pub mod calibration;
+pub mod capped_routing;
 pub mod classify;
 pub mod doctor_grant;
 pub mod ratification;
 pub mod review_thrash;
+pub mod standing_auth;
 
 use chrono::{DateTime, FixedOffset, Utc};
 
@@ -183,7 +185,9 @@ pub fn unreleased_hold_head<C: AsRef<str>>(trusted: &[C]) -> Option<String> {
 /// [`unreleased_hold_head`] plus the standing-authorization digest the same
 /// record carries (`auth=<digest>`, #12933): `Some((head, None))` is a legacy
 /// hold. Only trusted bodies are read, so an untrusted quote of the marker
-/// supplies neither.
+/// supplies neither. A hold whose run could not establish the set (#17695,
+/// [`standing_auth::UNRESOLVED_MARKER`]) reads as
+/// [`standing_auth::UNRESOLVED_DIGEST`], which no current digest equals.
 #[must_use]
 pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<String>)> {
     let at = trusted
@@ -198,7 +202,12 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     }
     let body = trusted[at].as_ref();
     let head = crate::merge_pr::hold_state::recorded_head(body)?;
-    Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
+    let auth = crate::merge_pr::hold_state::recorded_auth(body).or_else(|| {
+        body.lines()
+            .any(|line| line == standing_auth::UNRESOLVED_MARKER)
+            .then(|| standing_auth::UNRESOLVED_DIGEST.to_owned())
+    });
+    Some((head, auth))
 }
 
 /// Champion starts a notice with a marker or ends it with its signature.
@@ -223,6 +232,15 @@ pub(crate) fn is_champion_output(comment: &str) -> bool {
         }
         last => last == Some(SIGNATURE),
     }
+}
+
+/// Whether a trusted comment opens with one of Champion's hold notices
+/// ([`standing_hold`]'s `held` rows). The release acknowledgement of a hold
+/// carries the same `champion:hold-state` record but is no hold (#17697).
+pub(crate) fn is_hold_notice(body: &str) -> bool {
+    body.starts_with(MERGE_RISK_HOLD_MARKER)
+        || body.starts_with(CRITICAL_FILE_HOLD_MARKER)
+        || body.starts_with(ratification::HOLD_MARKER)
 }
 
 /// Whether the latest ratification notice is a hold whose Doctor handoff is
@@ -428,11 +446,13 @@ pub(crate) fn ratification_reviews(
 #[must_use]
 pub fn standing_auth_digest(root: &std::path::Path) -> String {
     let effective = crate::config_resolver::resolve_effective_config(root);
-    let set = crate::config_resolver::get_path(&effective, "champion.standingAuthorizations");
+    let set = crate::config_resolver::get_path(&effective, standing_auth::KEY);
     digest_of(set)
 }
 
-fn digest_of(set: Option<&serde_json::Value>) -> String {
+/// [`standing_auth_digest`] of a set already in hand.
+#[must_use]
+pub fn digest_of(set: Option<&serde_json::Value>) -> String {
     use sha2::{Digest, Sha256};
     fn canonical(v: &serde_json::Value) -> serde_json::Value {
         match v {
@@ -586,11 +606,17 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
             || c.starts_with(CRITICAL_FILE_HOLD_MARKER)
             || c.starts_with(ratification::HOLD_MARKER)
     });
-    trusted.iter().enumerate().any(|(i, c)| {
-        let c = c.as_ref();
-        hold.is_none_or(|h| i > h)
-            && (c.starts_with(DOCTOR_CYCLE_CAP_MARKER) || c.lines().any(legacy_doctor_cap_line))
-    })
+    trusted
+        .iter()
+        .enumerate()
+        .any(|(i, c)| hold.is_none_or(|h| i > h) && is_doctor_cap_record(c.as_ref()))
+}
+
+/// Whether one trusted comment is a cap record: it opens with
+/// [`DOCTOR_CYCLE_CAP_MARKER`], or carries a legacy terminal cap line
+/// ([`legacy_doctor_cap_line`]).
+pub(crate) fn is_doctor_cap_record(body: &str) -> bool {
+    body.starts_with(DOCTOR_CYCLE_CAP_MARKER) || body.lines().any(legacy_doctor_cap_line)
 }
 
 /// Whether Doctor must stop working a PR (#11861, #17167): the Doctor-cycle
@@ -611,10 +637,12 @@ pub fn doctor_stopped<C: AsRef<str>>(trusted: &[C], thrash_heads: usize) -> bool
 /// `loom:operator`, which routes the PR to the operator inbox (#11905).
 pub const CAPPED_HOLD_RECOMMENDATION_MARKER: &str = "<!-- champion:capped-hold-recommendation -->";
 
-/// Whether the capped-hold recommendation stands on a held PR (#11905): a
+/// Whether a capped-hold recommendation stands on a held PR (#11905): a
 /// trusted comment opening with [`CAPPED_HOLD_RECOMMENDATION_MARKER`] after
-/// the newest hold marker. Its `loom:operator` is a routing to a human, not
-/// the pre-#11861 hold label, so `labels migrate --holds` leaves it on.
+/// the newest hold marker. This is the step gather's body-only reading, which
+/// adds the grant close's restoration from the record times itself
+/// (`StepMarkers::with_cycle_grant`). Whether `loom:operator` is a routing or
+/// stray is [`capped_routing::routing_stands`], the rule the pass routes by.
 #[must_use]
 pub fn capped_hold_routed<C: AsRef<str>>(trusted: &[C]) -> bool {
     let hold = trusted.iter().rposition(|c| {
@@ -626,6 +654,45 @@ pub fn capped_hold_routed<C: AsRef<str>>(trusted: &[C]) -> bool {
     trusted.iter().enumerate().any(|(i, c)| {
         hold.is_none_or(|h| i > h) && c.as_ref().starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER)
     })
+}
+
+/// A trusted comment as the capped-routing rule reads it
+/// ([`capped_routing::routing_stands`]): its body and, when the caller holds
+/// the forge record ([`Record`]), when it was posted and last edited. A bare
+/// body has no times, so a restored grant receipt is placed where it was
+/// posted, before the cycle it closed.
+pub trait Comment: AsRef<str> {
+    /// When the comment was posted.
+    fn created(&self) -> Option<DateTime<Utc>> {
+        None
+    }
+    /// When the comment was last edited.
+    fn edited(&self) -> Option<DateTime<Utc>> {
+        None
+    }
+}
+
+impl Comment for String {}
+impl Comment for &str {}
+
+/// A trusted comment's forge record, with the times a restoration is placed by.
+#[derive(Debug, Clone, Copy)]
+pub struct Record<'a>(pub &'a serde_json::Value);
+
+impl AsRef<str> for Record<'_> {
+    fn as_ref(&self) -> &str {
+        self.0["body"].as_str().unwrap_or_default()
+    }
+}
+
+impl Comment for Record<'_> {
+    fn created(&self) -> Option<DateTime<Utc>> {
+        crate::comment_trust::records::created_at(self.0)
+    }
+
+    fn edited(&self) -> Option<DateTime<Utc>> {
+        self.0["updated_at"].as_str().and_then(|s| s.parse().ok())
+    }
 }
 
 /// The park record reasons the sweep's Doctor-cycle cap writes
@@ -1424,6 +1491,17 @@ mod tests {
         assert_eq!(
             unreleased_hold(&[with.as_str(), legacy.as_str()]),
             Some(("abc1234".into(), None))
+        );
+        // A run that could not establish the set says so (#17695); the record
+        // a later run posts at the same head supersedes it.
+        let unresolved = format!("{legacy}\n{}", standing_auth::UNRESOLVED_MARKER);
+        assert_eq!(
+            unreleased_hold(&[unresolved.as_str()]),
+            Some(("abc1234".into(), Some(standing_auth::UNRESOLVED_DIGEST.into())))
+        );
+        assert_eq!(
+            unreleased_hold(&[unresolved.as_str(), with.as_str()]),
+            Some(("abc1234".into(), Some("0123456789abcdef".into())))
         );
         // A release after the hold drops the digest with the head.
         assert_eq!(unreleased_hold(&[with.as_str(), "clear the hold"]), None);

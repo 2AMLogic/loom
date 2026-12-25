@@ -12,9 +12,8 @@ use std::cmp::Ordering;
 
 use crate::priority_pick::Level;
 
-/// A dispatch candidate tagged with its ordering keys and the workspace index
-/// used to route the eventual `dispatch()` back to the owning workspace.
-/// Built by [`super::ready_queue::key_of`].
+/// A listed item tagged with its ordering keys and its workspace index: the
+/// key of a [`super::ready_queue::TickQueueRow`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PriorityCandidate {
     /// The owning workspace's index in the `workspaces` slice (dispatch routing).

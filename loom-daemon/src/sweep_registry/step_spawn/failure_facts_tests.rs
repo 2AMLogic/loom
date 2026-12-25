@@ -640,6 +640,36 @@ fn usage_close_attributes_distinguishes_measured_zero_priced_unpriced_and_missin
     assert!(!missing.contains_key("loom.cost.usd_estimate"));
 }
 
+/// #17686: what a failed Claude step leaves. The wrapper's `[ERROR]` lines
+/// and the CLI's own two error shapes are diagnostics; the wrapper's `[INFO]`
+/// and `[WARN]` lines, and prose that only mentions an error, are not.
+#[test]
+fn a_claude_wrapper_error_line_is_a_diagnostic_and_its_progress_lines_are_not() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    let ant_key = concat!("sk-ant", "-api03-LOOMFIXTUREAAAAAAAAAAAA");
+    let progress = "# LOOM_CLI_START runtime=claude\n\
+                    [2026-12-22T19:18:15Z] [INFO] Attempt 1/5: Starting Claude CLI\n\
+                    [2026-12-22T19:18:16Z] [WARN] error: retrying in 60s\n\
+                    The step hit an Execution error earlier; API Error: is what it printed.\n";
+    assert_eq!(extract_stderr_tail(progress), None);
+
+    let failed = format!(
+        "{progress}\
+         API Error: 529 overloaded\n\
+         Execution error\n\
+         [2026-12-22T19:18:17Z] [ERROR] Non-transient error detected with {ant_key}\n"
+    );
+    let (tail, truncated) = extract_stderr_tail(&failed).expect("the wrapper named an error");
+    assert_eq!(
+        tail,
+        "API Error: 529 overloaded\nExecution error\n\
+         [2026-12-22T19:18:17Z] [ERROR] Non-transient error detected with \
+         [REDACTED:anthropic-key]"
+    );
+    assert_eq!(truncated, 0);
+}
+
 /// The shared log can only distinguish unframed plain text by its shape.
 #[test]
 fn ordinary_assistant_prose_is_dropped_outside_a_codex_block() {

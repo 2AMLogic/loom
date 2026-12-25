@@ -98,8 +98,10 @@ migrates `config.json` and `logs/` and refuses on pins or conflicts, but it also
 rewrites `CLAUDE.md` and `.claude/settings.json`, which the pull brings in
 tracked form.
 
-Linked worktrees created by Loom never had a copy install (the directories are
-ignored, so they are absent from a new worktree) and need no step.
+A new linked worktree has no copy install, because the directories are ignored.
+One may have been installed there later, though, and `git status` does not show
+it. Run the block above in every checkout and worktree created before the links
+were committed: it reports "nothing to save" where there is none.
 
 `--no-codex` is deliberate here: `.agents/skills` is a tracked symlink into
 `defaults/`, the template Loom ships, so the Codex link must not be created.

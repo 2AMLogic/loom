@@ -91,6 +91,7 @@ fn a_binding_needs_a_current_running_observation_of_the_recorded_private_seat() 
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
+        image_choice: None,
     };
     let state = dir.path().join(".private-sessions/alice");
     std::fs::create_dir_all(&state).unwrap();
@@ -701,6 +702,8 @@ fn fake_inputs<'a>(
         class: None,
         host_version: None,
         session_config: None,
+        // Each pass gets its own budget, as `run_tick` gives one.
+        pin_rolls: Box::leak(Box::new(std::cell::Cell::new(skew::PIN_ROLLS_PER_PASS))),
     }
 }
 

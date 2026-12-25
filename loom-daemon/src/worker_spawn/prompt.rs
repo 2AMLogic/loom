@@ -64,16 +64,35 @@ pub fn format_time_budget_header(
     }
 }
 
+/// The profile an unset `LOOM_PROMPT_PROFILE` and config resolve to (#17713).
+/// It only changes a launch that has a minimal contract to run; see
+/// [`has_minimal_contract`] for where `auto` applies.
+pub const DEFAULT_PROMPT_PROFILE: &str = "auto";
+
 /// Resolve the requested prompt profile (`"stock"`, `"minimal"`, `"freehand"`, or `"auto"`)
 /// with precedence: `env_override` (`LOOM_PROMPT_PROFILE`) > `runtimes.rolePromptProfiles.<role>`
-/// > `runtimes.promptProfile` > `"stock"` (issue #17331).
+/// > `runtimes.promptProfile` > [`DEFAULT_PROMPT_PROFILE`] (issues #17331, #17713).
+#[must_use]
 pub fn resolve_prompt_profile(
     config: &serde_json::Value,
     raw_role: Option<&str>,
     env_override: Option<&str>,
 ) -> String {
+    configured_prompt_profile(config, raw_role, env_override)
+        .unwrap_or_else(|| DEFAULT_PROMPT_PROFILE.to_string())
+}
+
+/// The profile the environment or config names, or `None` when neither does.
+/// A caller that hands a profile to another component forwards only these:
+/// the default is applied where the launch is, by whoever holds its prompt.
+#[must_use]
+pub fn configured_prompt_profile(
+    config: &serde_json::Value,
+    raw_role: Option<&str>,
+    env_override: Option<&str>,
+) -> Option<String> {
     if let Some(env_val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return normalize_profile_token(env_val);
+        return Some(normalize_profile_token(env_val));
     }
     let canonical = raw_role.and_then(crate::runtime_admission::canonical_role);
     if let Some(role) = canonical {
@@ -85,19 +104,60 @@ pub fn resolve_prompt_profile(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return normalize_profile_token(role_val);
+            return Some(normalize_profile_token(role_val));
         }
     }
-    if let Some(global_val) = config
+    config
         .get("runtimes")
         .and_then(|r| r.get("promptProfile"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return normalize_profile_token(global_val);
-    }
-    "stock".to_string()
+        .map(normalize_profile_token)
+}
+
+/// The `LOOM_PROMPT_PROFILE` a launch is handed on its way to a shell adapter
+/// (#17713): what the host configured, if it is not `stock`. The built-in
+/// default is not forwarded, so the adapter that holds the prompt applies it.
+#[must_use]
+pub fn forwarded_prompt_profile(
+    config: &serde_json::Value,
+    raw_role: Option<&str>,
+) -> Option<String> {
+    configured_prompt_profile(config, raw_role, None).filter(|profile| profile != "stock")
+}
+
+/// Where a role's minimal contract is looked up, most specific first. Every
+/// profile consumer shares this list so they agree on whether a role has one.
+#[must_use]
+pub fn minimal_role_candidates(root: &Path, file: &str) -> [PathBuf; 6] {
+    [
+        root.join(".loom-project/roles/minimal").join(file),
+        root.join(".loom-project/roles-minimal").join(file),
+        root.join(".loom/roles/minimal").join(file),
+        root.join(".loom/roles-minimal").join(file),
+        root.join("defaults/roles/minimal").join(file),
+        root.join("defaults/roles-minimal").join(file),
+    ]
+}
+
+/// Whether `prompt` is a `/loom:<role>` launch whose role has a minimal
+/// contract to run (#17713). `auto` is the default profile on evidence about
+/// short role prompts, so it applies only here: no prompt, a free-form prompt,
+/// `/loom:sweep*` and a role without a contract all keep `stock`.
+#[must_use]
+pub fn has_minimal_contract(root: &Path, prompt: Option<&str>) -> bool {
+    let Some((role, _)) = prompt.and_then(role_invocation) else {
+        return false;
+    };
+    let canonical = crate::runtime_admission::canonical_role(role)
+        .map(str::to_string)
+        .unwrap_or_else(|| role.trim().to_ascii_lowercase().replace('_', "-"));
+    canonical != "sweep-lifecycle"
+        && !canonical.starts_with("sweep")
+        && minimal_role_candidates(root, &format!("{canonical}.md"))
+            .into_iter()
+            .any(|path| path.is_file())
 }
 
 fn is_known_profile_token(raw: &str) -> bool {
@@ -203,27 +263,29 @@ pub fn expand_with_profile_and_budget(
     let minimal_mode = canonical != "sweep-lifecycle"
         && !role.starts_with("sweep")
         && matches!(normalized_profile.as_deref(), Some("minimal" | "freehand" | "auto"));
+    let file = format!("{canonical}.md");
+    let minimal_candidate = minimal_mode
+        .then(|| {
+            minimal_role_candidates(root, &file)
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+        .flatten();
+    // `auto` only swaps in a contract the role has. Without one it is `stock`,
+    // time-budget header included (#17713).
+    let auto_without_contract =
+        normalized_profile.as_deref() == Some("auto") && minimal_candidate.is_none();
+    let normalized_profile = if auto_without_contract {
+        Some("stock".to_string())
+    } else {
+        normalized_profile
+    };
     let (path, role_text) = if canonical == "sweep-lifecycle" {
         (
             std::path::PathBuf::from("bundled native-sweep.md"),
             include_str!("../../../defaults/docs/native-sweep.md").to_string(),
         )
     } else {
-        let file = format!("{canonical}.md");
-        let minimal_candidate = minimal_mode
-            .then(|| {
-                [
-                    root.join(".loom-project/roles/minimal").join(&file),
-                    root.join(".loom-project/roles-minimal").join(&file),
-                    root.join(".loom/roles/minimal").join(&file),
-                    root.join(".loom/roles-minimal").join(&file),
-                    root.join("defaults/roles/minimal").join(&file),
-                    root.join("defaults/roles-minimal").join(&file),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
-            })
-            .flatten();
         let path = minimal_candidate.unwrap_or_else(|| {
             crate::runtime_admission::role_file_candidates(root, &file)
                 .into_iter()
@@ -532,7 +594,134 @@ mod tests {
         assert_eq!(resolve_prompt_profile(&cfg, Some("champion"), None), "auto");
         assert_eq!(resolve_prompt_profile(&cfg, Some("code-review-specialist"), None), "freehand");
         assert_eq!(resolve_prompt_profile(&cfg, Some("champion"), Some("stock")), "stock");
-        assert_eq!(resolve_prompt_profile(&serde_json::json!({}), Some("builder"), None), "stock");
+        assert_eq!(resolve_prompt_profile(&serde_json::json!({}), Some("builder"), None), "auto");
+        assert_eq!(resolve_prompt_profile(&serde_json::json!({}), None, None), "auto");
+        assert_eq!(
+            resolve_prompt_profile(
+                &serde_json::json!({"runtimes": {"promptProfile": "stock"}}),
+                Some("builder"),
+                None
+            ),
+            "stock"
+        );
+        assert_eq!(
+            resolve_prompt_profile(
+                &serde_json::json!({"runtimes": {"rolePromptProfiles": {"builder": "stock"}}}),
+                Some("development-worker"),
+                None
+            ),
+            "stock"
+        );
+        // The default is not a configured value: nothing is handed to an adapter.
+        assert_eq!(configured_prompt_profile(&serde_json::json!({}), Some("builder"), None), None);
+        assert_eq!(configured_prompt_profile(&serde_json::json!({}), None, None), None);
+        assert_eq!(
+            configured_prompt_profile(
+                &serde_json::json!({"runtimes": {"promptProfile": " "}}),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(forwarded_prompt_profile(&serde_json::json!({}), Some("builder")), None);
+        assert_eq!(
+            forwarded_prompt_profile(
+                &serde_json::json!({"runtimes": {"promptProfile": "stock"}}),
+                Some("builder")
+            ),
+            None
+        );
+        assert_eq!(
+            forwarded_prompt_profile(
+                &serde_json::json!({"runtimes": {"promptProfile": "auto"}}),
+                None
+            )
+            .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            forwarded_prompt_profile(
+                &serde_json::json!({"runtimes": {"rolePromptProfiles": {"judge": "minimal"}}}),
+                Some("code-review-specialist")
+            )
+            .as_deref(),
+            Some("minimal")
+        );
+        assert_eq!(
+            configured_prompt_profile(&cfg, Some("champion"), None).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            configured_prompt_profile(&cfg, Some("builder"), Some(" Stock ")).as_deref(),
+            Some("stock")
+        );
+    }
+
+    #[test]
+    fn has_minimal_contract_requires_a_role_launch_with_a_contract() {
+        let repo = repo_with_role_instructions("builder");
+        let root = repo.path();
+        assert!(!has_minimal_contract(root, Some("/loom:builder 42")));
+        std::fs::create_dir_all(root.join("defaults/roles/minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles/minimal/builder.md"), "MINIMAL $ARGUMENTS")
+            .unwrap();
+        for qualifies in [
+            "/loom:builder 42",
+            "/loom:builder",
+            "/loom:development-worker 7",
+        ] {
+            assert!(has_minimal_contract(root, Some(qualifies)), "{qualifies}");
+        }
+        for keeps_stock in [
+            "fix the typo",
+            "/loom:driver 42",
+            "/loom:judge 42",
+            "/loom:site-local 42",
+            "/loom:sweep 42",
+            "/loom:Sweep 42",
+            "/loom:loom 42",
+        ] {
+            assert!(!has_minimal_contract(root, Some(keeps_stock)), "{keeps_stock}");
+        }
+        assert!(!has_minimal_contract(root, None));
+        assert!(!has_minimal_contract(root, Some("")));
+        // A repository may ship its own contract for a role of its own.
+        std::fs::write(root.join("defaults/roles/minimal/site-local.md"), "MINIMAL $ARGUMENTS")
+            .unwrap();
+        assert!(has_minimal_contract(root, Some("/loom:site-local 42")));
+        std::fs::remove_file(root.join("defaults/roles/minimal/builder.md")).unwrap();
+        assert!(!has_minimal_contract(root, Some("/loom:builder 42")));
+        std::fs::create_dir_all(root.join(".loom/roles/minimal")).unwrap();
+        std::fs::write(root.join(".loom/roles/minimal/builder.md"), "MINIMAL $ARGUMENTS").unwrap();
+        assert!(has_minimal_contract(root, Some("/loom:builder 42")));
+    }
+
+    #[test]
+    fn auto_without_a_minimal_contract_is_stock_byte_for_byte() {
+        let repo = repo_with_role_instructions("driver");
+        let root = repo.path();
+        let expand = |profile: &str| {
+            expand_with_profile_and_budget(
+                root,
+                "/loom:driver 5",
+                Some(profile),
+                Some("2026-12-09T18:00:00Z"),
+                Some("1800"),
+                Some("2026-12-09T18:30:00Z"),
+            )
+            .unwrap()
+        };
+        let stock = expand("stock");
+        assert!(stock.contains("\nROLE 5\n"), "{stock}");
+        assert!(!stock.contains("Time budget:"), "{stock}");
+        assert_eq!(expand("auto"), stock);
+        std::fs::create_dir_all(root.join("defaults/roles/minimal")).unwrap();
+        std::fs::write(root.join("defaults/roles/minimal/driver.md"), "MINIMAL $ARGUMENTS")
+            .unwrap();
+        let auto = expand("auto");
+        assert!(auto.contains("\nMINIMAL 5\n"), "{auto}");
+        assert!(auto.contains("Time budget: 1800s hard timeout"), "{auto}");
+        assert_eq!(expand("stock"), stock);
     }
 
     #[test]

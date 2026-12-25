@@ -70,6 +70,9 @@ use crate::step_role::StepRole;
 use crate::telemetry::kinds::pass::{PassMode, PassVerdictRecord, StepFacts};
 use crate::telemetry::provenance::Provenance;
 
+/// Every staged step names its end, so the type is reachable where they are.
+pub use crate::sweep_registry::step_spawn::capture::StepEnd;
+
 pub mod champion;
 pub mod curator;
 pub mod doctor;
@@ -126,6 +129,12 @@ pub struct Evidence {
     pub reason: Option<String>,
     /// A step end (always projected), not a role-runner tick.
     pub step_path: bool,
+    /// How the step's process ended (step path only, #17686).
+    pub end: Option<StepEnd>,
+    /// The step's own section of its log was read, so an absent `outcome` is
+    /// a line the session never wrote rather than one nobody could look for
+    /// (step path only, #17686).
+    pub section_read: bool,
     /// The item's labels as the run's listings served them.
     pub pre_labels: Vec<String>,
     /// The head a verdict was evaluated against, when the run said so at the
@@ -233,6 +242,8 @@ pub struct StepSource {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
+    /// How the step's process ended (#17686).
+    pub end: StepEnd,
     /// The session's own log tail or its terminal Champion status marker.
     pub log_text: Option<String>,
     /// The digest the item's hold recorded when it was drawn (#13029).
@@ -252,6 +263,8 @@ pub struct StagedStep {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
+    /// How the step's process ended (#17686).
+    pub end: StepEnd,
     pub log: PathBuf,
     /// The digest the item's hold recorded when it was drawn (#13029).
     pub hold_auth_before: Option<String>,
@@ -261,7 +274,9 @@ impl StagedStep {
     /// Read the step's own log evidence (#14874). Select the terminal
     /// Champion marker before bounding the log, since later JSON metadata
     /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail of
-    /// the dispatch section.
+    /// the dispatch section, reaching back to its last outcome line when
+    /// that sits above the bound: a line cut off here would be reported as
+    /// one the session never wrote (#17686).
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
@@ -275,6 +290,9 @@ impl StagedStep {
                 _ => return None,
             };
             let mut cut = section.len().saturating_sub(MAX_LOG_TAIL);
+            if let Some(at) = section.rfind(outcome_ledger::OUTCOME_LINE_PREFIX) {
+                cut = cut.min(section[..at].rfind('\n').map_or(0, |newline| newline + 1));
+            }
             while !section.is_char_boundary(cut) {
                 cut += 1;
             }
@@ -284,6 +302,7 @@ impl StagedStep {
             sweep_id: self.sweep_id,
             step: self.step,
             item: self.item,
+            end: self.end,
             log_text,
             hold_auth_before: self.hold_auth_before,
         }
@@ -467,6 +486,8 @@ fn step_evidence(projector: &Projector, step: &StepSource, journal: Option<&Jour
             step.item,
         ),
         step_path: true,
+        end: Some(step.end),
+        section_read: step.log_text.is_some(),
         pre_labels: labels.get(&step.item).cloned().unwrap_or_default(),
         reviewed_head: reviewed_head(&read.entries, step.item, None),
     }
@@ -577,7 +598,7 @@ pub fn records_for(
 /// The Judge verdict of record of one step, for its `loom.sweep` close
 /// (#14898): the same projection the detached drain's `pass.verdict` record
 /// will carry — a confirmed write's `approved` / `changes_requested` under
-/// `judge_v1`, or the line-only `reviewed` under `judge_step_v1` — with the
+/// `judge_v1`, or the line-only `reviewed` under `judge_step_v2` — with the
 /// head the verdict was evaluated against. Built from the same step-scoped
 /// evidence ([`step_evidence`]): the step's journal (read, not taken; the
 /// drain still consumes it) and the step's own dispatch's section of its

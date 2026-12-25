@@ -1707,10 +1707,12 @@ fn prepare_worker<'a>(
                     prompt::role_invocation(s).map(|(r, _)| r)
                 }
             });
-            let configured_profile =
-                prompt::resolve_prompt_profile(&config, env_role.as_deref().or(arg_role), None);
-            if configured_profile != "stock" {
-                command.env("LOOM_PROMPT_PROFILE", configured_profile);
+            // Forward what the host configured, never the built-in default
+            // (#17713): the adapter applies the default to the launch it holds.
+            if let Some(configured) =
+                prompt::forwarded_prompt_profile(&config, env_role.as_deref().or(arg_role))
+            {
+                command.env("LOOM_PROMPT_PROFILE", configured);
             }
         }
         if runtime == "agy" {

@@ -635,6 +635,78 @@ rc=0
 out=$(installed_lookup 2>&1) || rc=$?
 assert_eq "1|" "$rc|$out" "recorder returns a silent miss under set -u with HOME unset"
 
+# ---------- nounset with $HOME unset (#17626): every resolver skips the
+#            machine-level tier and goes on, instead of ending the caller's
+#            shell on `HOME: unbound variable`. worktree.sh runs under
+#            `set -euo pipefail` and reaches each of these. ----------
+# The library is copied out of the checkout so loom_resolve_self_daemon_bin's
+# script-relative tier cannot find a build of this repository.
+NOHOME="$WORKDIR/nohome"
+NOHOME_LIB="$NOHOME/payload/defaults/scripts/lib/locate-daemon-bin.sh"
+mkdir -p "$(dirname "$NOHOME_LIB")" "$NOHOME/empty-root"
+cp "$LIB" "$NOHOME_LIB"
+make_fake_bin "$NOHOME/repo/target/release/loom-daemon"
+make_fake_bin "$NOHOME/repo/target/release/loom-tools"
+make_fake_bin "$NOHOME/bin-dir/loom-daemon"
+make_fake_bin "$NOHOME/bin-dir/loom-tools"
+
+# nohome_call [VAR=value...] -- <function> [args...]: run one resolver under
+# `set -eu` with HOME unset and the minimal PATH, which carries neither
+# loom-daemon nor loom-tools. Prints
+# "<rc>|<stdout>|<stderr>". stdin is /dev/null: with a cleared environment bash
+# reads the system bashrc when stdin is a socket, and that would be the stderr.
+nohome_call() {
+    local envs=() rc=0 out
+    while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
+    shift
+    out="$(env -i PATH="$MINIMAL_PATH" LOOM_LOCATE_DAEMON_BIN_QUIET=1 \
+        ${envs[@]+"${envs[@]}"} "$BASH" -eu -c '
+            source "$1"; shift
+            "$@"
+        ' bash "$NOHOME_LIB" "$@" 2>"$NOHOME/stderr" </dev/null)" || rc=$?
+    printf '%s|%s|%s' "$rc" "$out" "$(cat "$NOHOME/stderr")"
+}
+
+assert_eq "0||" "$(nohome_call -- loom_locate_daemon_bin "$NOHOME/empty-root")" \
+    "HOME unset under set -u: loom_locate_daemon_bin reports nothing resolved instead of aborting"
+assert_eq "0|$NOHOME/repo/target/release/loom-daemon|" "$(nohome_call -- loom_locate_daemon_bin "$NOHOME/repo")" \
+    "HOME unset under set -u: loom_locate_daemon_bin still reaches the repo-local tier below the machine install"
+assert_eq "0|$NOHOME/bin-dir/loom-daemon|" \
+    "$(nohome_call LOOM_DAEMON_BIN_DIR="$NOHOME/bin-dir" -- loom_locate_daemon_bin "$NOHOME/empty-root")" \
+    "HOME unset under set -u: \$LOOM_DAEMON_BIN_DIR alone still names the machine install"
+assert_eq "0||" "$(nohome_call -- loom_locate_tools_bin "$NOHOME/empty-root")" \
+    "HOME unset under set -u: loom_locate_tools_bin reports nothing resolved instead of aborting"
+assert_eq "0|$NOHOME/repo/target/release/loom-tools|" "$(nohome_call -- loom_locate_tools_bin "$NOHOME/repo")" \
+    "HOME unset under set -u: loom_locate_tools_bin still reaches the repo-local tier below the machine install"
+assert_eq "0|$NOHOME/bin-dir/loom-tools|" \
+    "$(nohome_call LOOM_DAEMON_BIN_DIR="$NOHOME/bin-dir" -- loom_locate_tools_bin "$NOHOME/empty-root")" \
+    "HOME unset under set -u: \$LOOM_DAEMON_BIN_DIR alone still names the loom-tools install"
+assert_eq "0||" "$(nohome_call -- loom_resolve_self_daemon_bin)" \
+    "HOME unset under set -u: loom_resolve_self_daemon_bin reports nothing resolved instead of aborting"
+assert_eq "0|$NOHOME/bin-dir/loom-daemon|" \
+    "$(nohome_call LOOM_DAEMON_BIN_DIR="$NOHOME/bin-dir" -- loom_resolve_self_daemon_bin)" \
+    "HOME unset under set -u: loom_resolve_self_daemon_bin still finds the configured machine install"
+nohome_paths="$(nohome_call -- loom_daemon_bin_search_paths "$NOHOME/repo")"
+assert_eq "0|" "${nohome_paths%%|*}|${nohome_paths##*|}" \
+    "HOME unset under set -u: the search-paths summary renders without an error"
+assert_contains "$NOHOME/repo/target/release/loom-daemon" "$nohome_paths" \
+    "HOME unset under set -u: the search-paths summary still lists the tiers below the machine install"
+if [[ "$nohome_paths" == *".local/bin"* ]]; then
+    fail "HOME unset: the search-paths summary lists no home-relative location (got [$nohome_paths])"
+else
+    pass "HOME unset: the search-paths summary lists no home-relative location"
+fi
+# An EMPTY $HOME names no directory either: `/.local/bin` is never probed or listed.
+empty_home_paths="$(nohome_call HOME= -- loom_daemon_bin_search_paths "$NOHOME/empty-root")"
+if [[ "$empty_home_paths" == *".local/bin"* ]]; then
+    fail "an empty \$HOME is not rendered as /.local/bin (got [$empty_home_paths])"
+else
+    pass "an empty \$HOME is not rendered as /.local/bin"
+fi
+# ...and a set $HOME is unchanged: the default location is still the answer.
+assert_eq "0|$SSH_BIN|" "$(nohome_call HOME="$SSH_HOME" -- loom_locate_daemon_bin "$NOHOME/empty-root")" \
+    "a set \$HOME still resolves the default machine install through the shared helper"
+
 # ---------- summary ----------
 echo
 echo "Ran $TESTS_RUN tests: $TESTS_PASSED passed, $TESTS_FAILED failed"

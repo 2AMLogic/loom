@@ -128,6 +128,8 @@ pub(crate) mod lease_co_occupancy;
 pub(crate) mod linked_install;
 pub use lease_cli::{handle_lease_command, LeaseCli};
 pub(crate) mod lease_ensure;
+pub(crate) mod lease_fence;
+pub(crate) mod lease_publish;
 pub(crate) mod lease_release;
 pub(crate) mod lease_renewer;
 pub(crate) mod legacy_script_cmds;
@@ -136,6 +138,7 @@ pub use legacy_script_cmds::{
     handle_strip_ansi_command, ResolveModelArgs, ResolveRoleModelArgs,
 };
 pub(crate) mod ci_docs_only;
+mod main_ci_watch_cmd;
 pub(crate) mod merge_group_ci_cmd;
 mod merge_pr_cleanup_paths;
 mod merge_pr_closed_building;
@@ -164,6 +167,7 @@ mod merge_pr_remove_gate;
 mod merge_pr_required_checks;
 mod merge_pr_response;
 mod merge_pr_retarget_children;
+mod merge_pr_review_signal_guards;
 mod merge_pr_sequence;
 mod merge_pr_stacked_children;
 mod merge_pr_tree_checks;

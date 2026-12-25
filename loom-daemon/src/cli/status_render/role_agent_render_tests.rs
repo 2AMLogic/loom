@@ -36,7 +36,7 @@ fn human_line_reports_the_count_its_ceiling_and_the_total() {
     let report = report_with(9, Some(7));
     let line = render_role_agent_line(&report);
     assert!(
-        line.contains("Role-runner agents in flight: 9 (ceiling 7)"),
+        line.contains("Role-runner agents in flight: 9 (host budget 7"),
         "must report the live count and its ceiling: {line}"
     );
     // The whole point: an operator must not have to add these up mentally
@@ -48,19 +48,16 @@ fn human_line_reports_the_count_its_ceiling_and_the_total() {
     );
 }
 
-/// The misreading #6102 is about: `maxConcurrent` looks like the
-/// per-machine agent knob. The line must say, in band, that it is not.
+/// Since #17548 the line says both populations draw from one budget, so an
+/// operator reading "cap 8" knows it covers the role agents too.
 #[test]
-fn human_line_states_that_max_concurrent_does_not_bound_these() {
+fn human_line_states_that_one_budget_bounds_both() {
     let line = render_role_agent_line(&report_with(3, Some(7)));
     assert!(
-        line.contains("autonomous.workFinder.maxConcurrent bounds sweep dispatch only"),
-        "must disclaim the sweep knob: {line}"
+        line.contains("autonomous.workFinder.maxConcurrent bounds every agent on this host"),
+        "must state the shared budget: {line}"
     );
-    assert!(
-        line.contains("autonomous.roleRunner.maxConcurrent"),
-        "must name the knob that DOES bound role agents: {line}"
-    );
+    assert!(!line.contains("SEPARATE ceiling"), "the two ceilings are gone: {line}");
 }
 
 /// A pre-#6102 daemon sends no ceiling. Render it as `unknown`, never as
@@ -69,7 +66,7 @@ fn human_line_states_that_max_concurrent_does_not_bound_these() {
 #[test]
 fn human_line_renders_an_absent_ceiling_as_unknown() {
     let line = render_role_agent_line(&report_with(0, None));
-    assert!(line.contains("ceiling unknown"), "{line}");
+    assert!(line.contains("host budget unknown"), "{line}");
     assert!(!line.contains("unbounded"), "{line}");
 }
 
@@ -86,8 +83,8 @@ fn json_reports_the_count_ceiling_and_total() {
         "scripted consumers get the sum without re-deriving it"
     );
     assert_eq!(
-        ra["bounded_by_work_finder_max_concurrent"], false,
-        "the payload must state the #6102 fact machine-readably too"
+        ra["bounded_by_work_finder_max_concurrent"], true,
+        "the payload must state the #17548 fact machine-readably too"
     );
 }
 

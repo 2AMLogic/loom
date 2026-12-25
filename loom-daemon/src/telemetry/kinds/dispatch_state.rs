@@ -24,6 +24,10 @@
 //! An absent `gate_until`, `reeval_rung` or `reeval_next` means *no such gate
 //! is known*, never "now" or 0.
 //!
+//! `gate_source` (#17408) names the gate whose end `gate_until` is, so a reader
+//! can tell a captain hold from a ladder rung. A row written before #17408
+//! has a `gate_until` and no `gate_source`; one written since always has both.
+//!
 //! [`Exclusion`]: crate::step_dispatch::item_draw::Exclusion
 //! [`Weighing`]: crate::step_dispatch::item_draw::Weighing
 //! [`StepCooldowns`]: crate::step_dispatch::outcome_ledger::StepCooldowns
@@ -46,6 +50,8 @@ pub const DISPATCH_STATE_LOG_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.eta.dispatch_state.in_pool",
     "loom.eta.dispatch_state.exclusion",
     "loom.eta.dispatch_state.gate_until",
+    "loom.eta.dispatch_state.gate_source",
+    "loom.eta.dispatch_state.gate_arming_step",
     "loom.eta.dispatch_state.reeval_rung",
     "loom.eta.dispatch_state.reeval_next",
 ];
@@ -73,8 +79,8 @@ impl Artifact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateTransition {
-    /// First sight, or one of (`in_pool`, `exclusion`, `gate_until`, rung)
-    /// changed since the last emission.
+    /// First sight, or one of (`in_pool`, `exclusion`, `gate_until`, the
+    /// gate's source or arming step, rung) changed since the last emission.
     Changed,
     /// Unchanged, re-sent by the periodic full reconciliation.
     Refresh,
@@ -122,6 +128,18 @@ pub struct DispatchStateRecord {
     /// item's window, including a not-yet-due re-evaluation). Absent, never 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_until: Option<DateTime<Utc>>,
+    /// What armed the window that ends at `gate_until` (#17408):
+    /// [`CooldownCause::as_str`], a closed set. `unknown` when nothing
+    /// recorded a cause; absent when there is no `gate_until`.
+    ///
+    /// [`CooldownCause::as_str`]: crate::step_dispatch::outcome_ledger::CooldownCause::as_str
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_source: Option<String>,
+    /// The step (`Step::as_str`) whose run armed a `captain_hold`, when the
+    /// captain said. `step` is what the item needs now; the two differ once an
+    /// operator's release turns a hold re-evaluation into a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_arming_step: Option<String>,
     /// The Champion re-evaluation ladder rung from the item's body marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reeval_rung: Option<u32>,
@@ -177,6 +195,8 @@ mod tests {
             exclusion: Some("cooling_down".into()),
             operator_hold_issue: None,
             gate_until: Some(at),
+            gate_source: Some("captain_hold".into()),
+            gate_arming_step: Some("champion_merge".into()),
             reeval_rung: Some(2),
             reeval_next: Some(at),
             iw: None,
@@ -197,12 +217,16 @@ mod tests {
         assert_eq!(back, record);
         let bare = DispatchStateRecord {
             gate_until: None,
+            gate_source: None,
+            gate_arming_step: None,
             reeval_rung: None,
             reeval_next: None,
             ..record
         };
         let value = serde_json::to_value(&bare).unwrap();
         assert!(value.get("gate_until").is_none(), "{value}");
+        assert!(value.get("gate_source").is_none(), "{value}");
+        assert!(value.get("gate_arming_step").is_none(), "{value}");
         assert!(value.get("reeval_next").is_none(), "{value}");
     }
 

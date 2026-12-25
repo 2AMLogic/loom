@@ -230,24 +230,51 @@ pub(super) fn classify_exit(
     adapter: Option<TerminalClassification>,
     code: i32,
 ) -> String {
+    region_class(region, adapter, Some(code)).unwrap_or_else(|| format!("exit-{code}"))
+}
+
+/// The class of a `loom.runtime.run` whose child failed (#17686), from what
+/// its close holds: [`classify_exit`] over the launch's own log `region`, so
+/// the run and the `loom.role_attempt` above it name one cause. With no
+/// region the code alone speaks, as `exit-<code>`; with no code only a
+/// signature in the region does. `None` when neither names anything.
+///
+/// The run closes before the launch site reads the scope's memory facts, so a
+/// kill at the memory ceiling reads `exit-137` here and `memory-ceiling` on
+/// the attempt or step close.
+#[must_use]
+pub(crate) fn run_exit_class(region: Option<&str>, code: Option<i32>) -> Option<String> {
+    let Some(region) = region else {
+        return code.map(|code| format!("exit-{code}"));
+    };
+    let adapter = sweep_registry::parse_terminal_result_in(region).map(|result| result.category);
+    region_class(region, adapter, code)
+}
+
+/// [`classify_exit`]'s ladder, for a `code` that may not have been observed.
+fn region_class(
+    region: &str,
+    adapter: Option<TerminalClassification>,
+    code: Option<i32>,
+) -> Option<String> {
     if region.contains(AUTH_PREFLIGHT_SENTINEL) {
-        return "preflight-auth-failed".to_string();
+        return Some("preflight-auth-failed".to_string());
     }
     if let Some(class) = adapter.and_then(session_refusal_class) {
-        return class.to_string();
+        return Some(class.to_string());
     }
     if let PreflightOutcome::Preflight(label) =
         sweep_registry::classify_preflight_outcome(Some(region))
     {
-        return label.to_string();
+        return Some(label.to_string());
     }
     if region.contains(ACCOUNT_POOL_EXHAUSTED_SENTINEL) {
-        return "account-pool-exhausted".to_string();
+        return Some("account-pool-exhausted".to_string());
     }
     if let Some(class) = adapter.and_then(adapter_class) {
-        return class.to_string();
+        return Some(class.to_string());
     }
-    sweep_registry::classify_crash(region, Some(code)).unwrap_or_else(|| format!("exit-{code}"))
+    sweep_registry::classify_crash(region, code)
 }
 
 /// The class of a `session-exec` refusal category (#10455, #10364, #15397) —
