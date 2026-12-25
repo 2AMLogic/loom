@@ -576,9 +576,15 @@ jobs:
     timeout-minutes: 120
     # `continue-on-error` keeps a beta regression from turning the run red, and
     # the `(warn-only)` suffix in the name keeps the `report` job from filing a
-    # tracking issue for it. Both are needed: continue-on-error still reports a
-    # `failure` conclusion on the job itself. The suffix is the contract --
+    # tracking issue for it. The suffix is the contract --
     # see .loom/docs/ci-principles.md.
+    #
+    # Neither keeps the job's own check green: a job-level `continue-on-error`
+    # still concludes the job `failure`, and the exact-head all-CI gate refuses
+    # any red check, required or not (#10485), so a dispatch of this workflow on
+    # a PR head would block that head's approval for as long as the regression
+    # stands (#17812). The measurement is therefore tolerated at step level and
+    # the next step reports it as a warning.
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -601,12 +607,48 @@ jobs:
             echo "::error::expected a beta rustc; rust-toolchain.toml's pin appears to have won"
             exit 1
           }
+      # The step's failure is the finding, so it is tolerated HERE, not on the
+      # job: its outcome (`failure`) is what the report step below reads.
+      # `pipefail` keeps the step failing on cargo's exit status, not tee's.
       - name: Build and test on beta
+        id: beta
+        continue-on-error: true
         env:
           RUSTUP_TOOLCHAIN: beta
         run: |
-          cargo build --workspace --all-targets
-          cargo nextest run --workspace --profile ci
+          set -o pipefail
+          cargo build --workspace --all-targets 2>&1 | tee "${RUNNER_TEMP:-/tmp}/beta.log"
+          cargo nextest run --workspace --profile ci 2>&1 | tee -a "${RUNNER_TEMP:-/tmp}/beta.log"
+      - name: Report the beta result (warn-only)
+        if: always()
+        env:
+          RUSTUP_TOOLCHAIN: beta
+        run: |
+          outcome="${{ steps.beta.outcome }}"
+          version="$(rustc --version 2>/dev/null || echo 'an unknown rustc')"
+          log="${RUNNER_TEMP:-/tmp}/beta.log"
+          if [ "$outcome" = failure ]; then
+            echo "::warning::Upcoming Toolchain: Rust beta (warn-only): build or test failed on $version. Information only, not a defect in this repo -- the failing tests are in the run summary and in the Build and test on beta step log."
+          fi
+          {
+            echo "### Upcoming Toolchain: Rust beta (warn-only)"
+            echo
+            case "$outcome" in
+              success)
+                echo "Build and tests passed on $version."
+                ;;
+              failure)
+                echo "Build or test failed on $version. Information only: an upcoming-toolchain regression is not a defect in this repo, so this job stays green on purpose (#17812) and the Daily Failure Report files nothing. First failing lines:"
+                echo
+                echo '```'
+                [ -f "$log" ] && grep -aE '^\s*FAIL \[|^error(\[E[0-9]+\])?:|panicked at' "$log" | awk '{ k = ($1 == "FAIL") ? $NF : $0; if (!seen[k]++) print }' | head -n 25
+                echo '```'
+                ;;
+              *)
+                echo "Not measured: the Build and test on beta step was $outcome."
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ===========================================================================
   # Item 7 -- Docker smokes, with no path filter.

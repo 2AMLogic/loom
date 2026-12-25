@@ -7976,6 +7976,12 @@ let one of them be read as the sentinel:
 | `LOOM-CHECKS-HEAD-MOVED <old> <new>` | 4 | PR mode: the head changed mid-wait, so no verdict for `<old>` applies to `<new>` |
 | `LOOM-CHECKS-NO-RUN <sha>` | 5 | #11389: after a grace period (`LOOM_WAIT_CHECKS_NO_RUN_GRACE`, default 120s), with nothing observed still running, the head has zero `github-actions` check suites — no workflow run exists, usually because of a skip-CI marker in the head commit message (stderr hint). A queued Actions suite is a run: the wait continues. A failed suite lookup falls back to `TIMEOUT` |
 
+No check is exempt by name (#17812). A `(warn-only)` job of a dispatched
+`ci-daily` run is refused like any other red check — the suffix is that
+workflow's contract, not this reader's — so `ci-daily.yml` keeps the job's
+check green and reports the job's finding as a warning annotation
+([`ci-principles.md`](ci-principles.md), "The daily backstop").
+
 `--timeout 0` is one snapshot poll. Default mode settles on every observed check,
 and before `GREEN` also waits for a required context that has not registered yet
 (no check-run or status for it exists): that context is pending, not green. The
