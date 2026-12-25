@@ -1,5 +1,6 @@
 //! Harness-specific command construction. No provider HTTP client, shell parsing or retries.
 use super::{
+    agent_scope,
     credential::{Resolved, Source},
     opencode_version::Major,
     profiles::Selection,
@@ -67,6 +68,8 @@ impl Harness {
             Self::Kimi => "kimi",
         }
     }
+    /// Build the harness command with its per-launch containment scope. The
+    /// caller logs the scope decision alongside the launch record (#16272).
     pub fn command(
         self,
         options: &Options,
@@ -75,7 +78,7 @@ impl Harness {
         prompt: Option<&str>,
         root: &std::path::Path,
         guarded: bool,
-    ) -> Result<Command, LaunchError> {
+    ) -> Result<(Command, agent_scope::Scope), LaunchError> {
         let bin_key = match self {
             Self::Pi => "LOOM_PI_BIN",
             Self::OpenCode => "LOOM_OPENCODE_BIN",
@@ -85,7 +88,11 @@ impl Harness {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.name().into());
-        let mut command = Command::new(&bin);
+        let scope = agent_scope::Scope::resolve(root, &bin);
+        let mut command = scope.command(&bin);
+        // The assigned unit belongs to this launch; descendants inherit the scope
+        // or choose a fresh name if this launch is unscoped.
+        command.env_remove("LOOM_AGENT_SCOPE_UNIT");
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
         // #15455: this pid owns the session for as long as the launch lasts —
@@ -157,7 +164,7 @@ impl Harness {
             Self::OpenCode => {
                 // Probed before anything is provisioned: the launch `exec`s, so an
                 // unsupported CLI (or an unverified guard) can only be refused here.
-                let probed = super::opencode_version::detect(&bin, guarded)?;
+                let probed = super::opencode_version::detect(&bin, guarded, &scope)?;
                 let major = probed.major;
                 if prompt.is_some() {
                     command.args(["run", "--format", "json"]);
@@ -353,6 +360,6 @@ impl Harness {
             }
         }
         command.env("LOOM_MODEL", &selection.model);
-        Ok(command)
+        Ok((command, scope))
     }
 }
