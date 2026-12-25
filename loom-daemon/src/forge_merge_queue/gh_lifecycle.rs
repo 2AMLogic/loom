@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use super::authz::HandoffError;
 use super::events::FileEventSink;
-use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent};
+use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent, TrustedComment};
 use super::github::{safe_detail, GhQueueApi};
 use super::group_github::{group_transition_line, revoke_for_transition_groups};
 use super::lifecycle::{handoff, reconcile_pr, sweep, Ctx, HandoffFailure, Reconciled};
@@ -230,10 +230,61 @@ impl GhLifecycleForge {
             ))
         }
     }
+
+    /// The comments of `pr` by trusted authors only, oldest first, each with
+    /// the forge's own fields (`comment_trust` filters before any marker is
+    /// read). Shared by the body-only and the dated listing.
+    fn trusted_listing(&self, pr: u32) -> Result<Vec<serde_json::Value>, String> {
+        let root = self.trusted_root.as_deref().ok_or_else(|| {
+            format!("no verified checkout for the comment trust policy of {}", self.nwo())
+        })?;
+        let text = self.ok_in(
+            root,
+            "merge_queue.pr_comments",
+            AccessIntent::Read,
+            &[
+                s("api"),
+                format!("repos/{}/issues/{pr}/comments?per_page=100", self.nwo()),
+                s("--paginate"),
+            ],
+        )?;
+        crate::comment_trust::TrustPolicy::for_root(root)
+            .trusted_listing(text.as_bytes())
+            .ok_or_else(|| "comment listing could not be parsed".to_string())
+    }
 }
 
 fn s(v: &str) -> String {
     v.to_string()
+}
+
+/// Decode an already trusted comment listing into dated comments. A comment
+/// without a body is an error; one without a creation time keeps `None`, so
+/// its markers never count as newer than anything (#17709). Pure.
+///
+/// # Errors
+///
+/// A trusted record has no `body`.
+pub fn parse_dated_comments(
+    records: Vec<serde_json::Value>,
+) -> Result<Vec<TrustedComment>, String> {
+    records
+        .into_iter()
+        .map(|c| {
+            let body = c
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("trusted comment without a body")?
+                .to_string();
+            Ok(TrustedComment {
+                body,
+                created_at: c
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_str)
+                    .map(s),
+            })
+        })
+        .collect()
 }
 
 /// Decode `GET repos/<nwo>/pulls/<n>`. Pure.
@@ -310,22 +361,15 @@ impl LifecycleForge for GhLifecycleForge {
     }
 
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String> {
-        let root = self.trusted_root.as_deref().ok_or_else(|| {
-            format!("no verified checkout for the comment trust policy of {}", self.nwo())
-        })?;
-        let text = self.ok_in(
-            root,
-            "merge_queue.pr_comments",
-            AccessIntent::Read,
-            &[
-                s("api"),
-                format!("repos/{}/issues/{pr}/comments?per_page=100", self.nwo()),
-                s("--paginate"),
-            ],
-        )?;
-        crate::comment_trust::TrustPolicy::for_root(root)
-            .trusted_bodies(text.as_bytes())
-            .ok_or_else(|| "comment listing could not be parsed".to_string())
+        Ok(self
+            .trusted_listing(pr)?
+            .into_iter()
+            .filter_map(|c| c.get("body").and_then(serde_json::Value::as_str).map(s))
+            .collect())
+    }
+
+    fn trusted_comments_dated(&self, pr: u32) -> Result<Vec<TrustedComment>, String> {
+        parse_dated_comments(self.trusted_listing(pr)?)
     }
 
     fn post_comment(&self, pr: u32, body: &str) -> Result<(), String> {

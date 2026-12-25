@@ -61,7 +61,7 @@ fn with_the_flag_off_nothing_is_asked_or_sent() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), false);
-    assert_eq!(claim(dir.path(), 7, StepRole::Judge, None), Ask::Off);
+    assert_eq!(claim(dir.path(), 7, StepRole::Judge, None, false), Ask::Off);
     assert_eq!(tick_budget(dir.path(), 9, 2), (9, false));
     note_capacity(9, &roles_ok(&BTreeSet::new()));
     on_reaper_tick(dir.path(), &[("step-judge-7-1".into(), 7, StepRole::Judge, started())]);
@@ -77,7 +77,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None, false) else {
         panic!("granted");
     };
     assert_eq!(grant.assignment_id, "a-1");
@@ -99,7 +99,10 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
             retry_after_s: Some(30),
             hold_kind: None,
         };
-        assert_eq!(claim(dir.path(), 7, StepRole::Judge, None), Ask::Refused(reason, refusal));
+        assert_eq!(
+            claim(dir.path(), 7, StepRole::Judge, None, false),
+            Ask::Refused(reason, refusal)
+        );
     }
     assert_eq!(refusal_token(RefusalReason::Held), "captain_held");
     assert_eq!(refusal_token(RefusalReason::Cooldown), "captain_cooldown");
@@ -117,13 +120,13 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
     });
     enable(dir.path(), &bare.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge, None),
+        claim(dir.path(), 7, StepRole::Judge, None, false),
         Ask::Refused(RefusalReason::Cooldown, Refusal::default())
     );
     let timed = refusing("cooldown");
     enable(dir.path(), &timed.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge, None),
+        claim(dir.path(), 7, StepRole::Judge, None, false),
         Ask::Refused(
             RefusalReason::Cooldown,
             Refusal {
@@ -172,16 +175,16 @@ fn grace_fails_open_without_touching_the_hysteresis() {
     // Keep the failing endpoint bound so the grace server cannot reuse its port.
     let unavailable = TestServer::start(|_, _| (503, json!({})));
     enable(dir.path(), &unavailable.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     let grace = refusing("grace");
     enable(dir.path(), &grace.url(), true);
     for _ in 0..5 {
-        assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+        assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     }
     assert_eq!(mode(), Mode::Normal);
     enable(dir.path(), &unavailable.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     assert_eq!(unavailable.requests_to(proto::CLAIM_PATH).len(), 3);
     assert_eq!(grace.requests_to(proto::CLAIM_PATH).len(), 5);
     assert_eq!(mode(), Mode::Fallback, "the graces neither failed nor reset the run");
@@ -197,17 +200,17 @@ fn three_failures_enter_fallback_and_fallback_stops_asking() {
     let five = TestServer::start(|_, _| (503, json!({})));
     let forbidden = TestServer::start(|_, _| (403, json!({})));
     enable(dir.path(), &five.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     enable(dir.path(), &forbidden.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     assert_eq!(mode(), Mode::Normal);
     assert_eq!(tick_budget(dir.path(), 9, 2), (9, false));
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     assert_eq!(mode(), Mode::Fallback);
 
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     assert!(server.requests_to(proto::CLAIM_PATH).is_empty(), "fallback asks nobody");
     let (budget, signals) =
         crate::observability::ops::capture::capture(|| tick_budget(dir.path(), 9, 2));
@@ -234,7 +237,7 @@ fn the_heartbeat_and_the_release_reach_the_server() {
     on_reaper_tick(a.path(), &[]);
     assert!(server.requests().is_empty(), "no heartbeat before the tick noted capacity");
 
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -294,7 +297,7 @@ fn a_rate_limited_release_carries_the_relaunch_and_a_lost_host_frees_it() {
     let server = granting();
     enable(dir.path(), &server.url(), true);
     let granted = |sweep: &str| {
-        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None) else {
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None, false) else {
             panic!("granted")
         };
         note_spawned(dir.path(), sweep, grant);
@@ -354,7 +357,7 @@ fn an_unclaimed_relaunch_is_pruned_before_shutdown() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None, false) else {
         panic!("expected a grant");
     };
     refuse_for_relaunch(&grant, "claimed", None, Some(600));
@@ -382,7 +385,7 @@ fn a_deferred_release_is_sent_once_when_settled_overdue_or_lost() {
     let server = granting();
     enable(dir.path(), &server.url(), true);
     let ended = |sweep: &str| {
-        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None, false) else {
             panic!("granted")
         };
         note_spawned(dir.path(), sweep, grant);
@@ -414,7 +417,7 @@ fn a_deferred_release_is_sent_once_when_settled_overdue_or_lost() {
 
     // A step now running under the same assignment owns its row.
     ended("merge-4");
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None, false) else {
         panic!("granted")
     };
     note_spawned(dir.path(), "merge-5", grant);
@@ -433,7 +436,7 @@ fn a_vanished_step_is_released_and_a_refuse_names_its_reason() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     refuse(&grant, proto::REFUSE_CLAIM_LOST);
@@ -458,7 +461,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     refuse_with_retry(&grant, crate::writer_limit::CONTENT_BLOCK_OUTCOME, Some(120));
@@ -466,7 +469,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
     assert_eq!(refused[0]["reason"], "content_creation_blocked");
     assert_eq!(refused[0]["retry_after_s"], 120);
     // Any other refusal carries no retry.
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     refuse_with_retry(&grant, proto::REFUSE_CLAIM_LOST, None);
@@ -489,7 +492,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
     let dir = tempdir().unwrap();
     enable(dir.path(), &queued.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge, None),
+        claim(dir.path(), 7, StepRole::Judge, None, false),
         Ask::Refused(
             RefusalReason::WriteQueued,
             crate::fleet_dispatch::worker::Refusal {
@@ -511,7 +514,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
     let dir = tempdir().unwrap();
     enable(dir.path(), &holding.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge, None),
+        claim(dir.path(), 7, StepRole::Judge, None, false),
         Ask::Refused(
             RefusalReason::WriteHeld,
             crate::fleet_dispatch::worker::Refusal {
@@ -543,7 +546,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     enable(a.path(), &server.url(), true);
     enable(b.path(), &server.url(), true);
     note_capacity(5, &roles_ok(&BTreeSet::new()));
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -580,7 +583,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     }
 
     // A grant whose repo never recorded a live set ages out from its spawn.
-    let Ask::Granted(grant) = claim(a.path(), 8, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(a.path(), 8, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-8-1", grant);
@@ -614,7 +617,7 @@ fn a_long_reaper_interval_does_not_age_out_a_live_repo() {
     enable(a.path(), &server.url(), true);
     enable(b.path(), &server.url(), true);
     note_capacity(5, &roles_ok(&BTreeSet::new()));
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -660,6 +663,7 @@ fn offered_grant(url: &str, id: &str, item: u64, step: &str) -> Candidate {
             step: step.to_string(),
             lineage: None,
             inputs: None,
+            lease_deferred: false,
         },
     }
 }
@@ -676,13 +680,13 @@ fn a_claim_of_an_offered_item_uses_the_grant_and_asks_nothing() {
     let mut c = offered_grant(&server.url(), "n-1", 7, "judge");
     c.grant.repo = repo_of(dir.path());
     offer(&[c]);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     assert_eq!(grant.assignment_id, "n-1");
     assert!(server.requests_to(proto::CLAIM_PATH).is_empty());
     // Taken once: the same claim again asks the captain.
-    let Ask::Granted(again) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(again) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     assert_eq!(again.assignment_id, "a-1");
@@ -739,7 +743,7 @@ fn a_flag_in_the_host_tier_reaches_a_step_in_another_repo() {
     set_host_root(host.path());
     assert_eq!(host_endpoint(repo.path()).as_deref(), Some(server.url().as_str()));
 
-    let Ask::Granted(grant) = claim(repo.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(repo.path(), 7, StepRole::Judge, None, false) else {
         panic!("the host's flag must reach a repo with none of its own");
     };
     assert_eq!(grant.assignment_id, "a-1");
@@ -767,7 +771,7 @@ fn the_host_tier_flag_off_asks_nothing_whatever_the_repo_says() {
     enable_host_tier(host.path(), &server.url(), false);
     enable(repo.path(), &server.url(), true);
     set_host_root(host.path());
-    assert_eq!(claim(repo.path(), 7, StepRole::Judge, None), Ask::Off);
+    assert_eq!(claim(repo.path(), 7, StepRole::Judge, None, false), Ask::Off);
     assert_eq!(tick_budget(repo.path(), 9, 2), (9, false));
     note_capacity(9, &roles_ok(&BTreeSet::new()));
     on_reaper_tick(repo.path(), &[("step-judge-7-1".into(), 7, StepRole::Judge, started())]);
@@ -786,14 +790,14 @@ fn tick_budget_follows_the_host_tier_live() {
     set_host_root(host.path());
     enable_host_tier(host.path(), &TestServer::dead_url(), true);
     for _ in 0..fallback::ENTER_AFTER_FAILURES {
-        assert_eq!(claim(repo.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+        assert_eq!(claim(repo.path(), 1, StepRole::Judge, None, false), Ask::FailOpen);
     }
     assert_eq!(mode(), Mode::Fallback);
     assert_eq!(tick_budget(repo.path(), 9, 2), (2, true));
 
     enable_host_tier(host.path(), &TestServer::dead_url(), false);
     assert_eq!(tick_budget(repo.path(), 9, 2), (9, false));
-    assert_eq!(claim(repo.path(), 1, StepRole::Judge, None), Ask::Off);
+    assert_eq!(claim(repo.path(), 1, StepRole::Judge, None, false), Ask::Off);
 }
 
 /// The INFO announcement tracks the resolved answer: it changes when the
@@ -1273,7 +1277,8 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
         // The draw read CI still running, the state a `ci_pending` wait needs.
         let mut inputs = judge_inputs();
         inputs.fingerprint.ci = CiSeen::Pending;
-        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs), false)
+        else {
             panic!("granted");
         };
         let asked = server.requests_to(proto::CLAIM_PATH);
@@ -1317,11 +1322,12 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
                 Some(crate::step_dispatch::reeval_ladder::HoldObservation {
                     release: 1,
                     reviews: Some(2),
-                    inputs: None,
+                    inputs: Some(3),
+                    thread: Some(4),
                 });
         }
         let Ask::Granted(grant) =
-            claim(dir.path(), 7, StepRole::ChampionMerge, released_hold.map(|_| &inputs))
+            claim(dir.path(), 7, StepRole::ChampionMerge, released_hold.map(|_| &inputs), false)
         else {
             panic!("expected grant");
         };
@@ -1334,6 +1340,11 @@ fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
             assert_eq!(fp["head"], "abc123");
             assert_eq!(fp["hold_observation"]["release"], 1);
             assert_eq!(fp["hold_observation"]["reviews"], 2);
+            // #17697: which release it was rides beside the head; what else
+            // the run saw does not.
+            assert_eq!(fp["hold_observation"]["thread"], 4);
+            let hash_key = crate::step_dispatch::reeval_ladder::INPUTS_KEY;
+            assert!(fp["hold_observation"][hash_key].is_null());
             assert!(fp.get("checks").is_none());
         } else {
             assert!(release.get("fingerprint").is_none());
@@ -1350,7 +1361,7 @@ fn a_claim_without_inputs_sends_neither_field() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     let asked = server.requests_to(proto::CLAIM_PATH);
@@ -1391,7 +1402,7 @@ fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
         inputs.fingerprint.trusted = Some("v2/d0/r0:x".into());
         inputs.fingerprint.base = Some("base".into());
         inputs.fingerprint.ci = ci;
-        let Ask::Granted(grant) = claim(root, 7, StepRole::Doctor, Some(&inputs)) else {
+        let Ask::Granted(grant) = claim(root, 7, StepRole::Doctor, Some(&inputs), false) else {
             panic!("expected grant");
         };
         let sweep = "step-doctor-7-1";
@@ -1449,7 +1460,7 @@ fn an_offered_item_with_inputs_still_asks_the_captain() {
     offer(&[c]);
     let inputs = judge_inputs();
     assert!(matches!(
-        claim(dir.path(), 7, StepRole::Judge, Some(&inputs)),
+        claim(dir.path(), 7, StepRole::Judge, Some(&inputs), false),
         Ask::Refused(RefusalReason::Unchanged, _)
     ));
     assert_eq!(server.requests_to(proto::CLAIM_PATH)[0]["kind"], "judge");
@@ -1462,7 +1473,7 @@ fn an_offered_item_with_inputs_still_asks_the_captain() {
     let mut c = offered_grant(&server.url(), "a-1", 7, "judge");
     c.grant.repo = repo_of(dir.path());
     offer(&[c]);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs), false) else {
         panic!("granted");
     };
     assert_eq!(grant.assignment_id, "a-1");
@@ -1478,7 +1489,7 @@ fn an_offered_item_with_inputs_still_asks_the_captain() {
     let mut c = offered_grant(&dead.url(), "n-9", 7, "judge");
     c.grant.repo = repo_of(dir.path());
     offer(&[c]);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs), false) else {
         panic!("the offer stands in");
     };
     assert_eq!(grant.assignment_id, "n-9");
@@ -1701,7 +1712,7 @@ fn a_claim_answer_carries_the_burst_and_a_failed_contact_sets_it_aside() {
 
     let older = granting();
     enable(root, &older.url(), true);
-    assert!(matches!(claim(root, 7, StepRole::Judge, None), Ask::Granted(_)));
+    assert!(matches!(claim(root, 7, StepRole::Judge, None, false), Ask::Granted(_)));
     assert_eq!(in_force(root), None, "a captain from before #17558 carries none");
 
     let captain = TestServer::start(move |path, _| {
@@ -1720,7 +1731,7 @@ fn a_claim_answer_carries_the_burst_and_a_failed_contact_sets_it_aside() {
         (200, answer)
     });
     enable(root, &captain.url(), true);
-    let Ask::Granted(grant) = claim(root, 7, StepRole::Judge, None) else {
+    let Ask::Granted(grant) = claim(root, 7, StepRole::Judge, None, false) else {
         panic!("granted");
     };
     assert_eq!(in_force(root).as_ref().map(|s| s.overlay.clone()), Some(strong()));
@@ -1736,7 +1747,7 @@ fn a_claim_answer_carries_the_burst_and_a_failed_contact_sets_it_aside() {
 
     // No answer: baseline at once, whatever the hysteresis makes of it.
     enable(root, &TestServer::dead_url(), true);
-    assert_eq!(claim(root, 7, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(root, 7, StepRole::Judge, None, false), Ask::FailOpen);
     assert_eq!(in_force(root), None, "a missed response never keeps it active");
     assert_eq!(mode(), Mode::Normal, "the dispatch fallback is not this module's");
     drop(grant);
@@ -1758,7 +1769,7 @@ fn with_the_flag_off_no_burst_is_heard() {
         "overlay": strong()
     }));
     enable(root, &server.url(), false);
-    assert_eq!(claim(root, 7, StepRole::Judge, None), Ask::Off);
+    assert_eq!(claim(root, 7, StepRole::Judge, None, false), Ask::Off);
     assert_eq!(request_next(root, 2, &[]), NextOutcome::Off);
     note_capacity(5, &roles_ok(&BTreeSet::new()));
     on_reaper_tick(root, &[]);
@@ -1811,4 +1822,61 @@ fn host_dispatch_changes_revoke_a_confirmed_burst() {
     assert!(!overlay::apply_answer(root, captain, None));
     assert!(enabled(), "the new captain's confirmation stands");
     reset_for_test();
+}
+
+/// #17576: a merge, a review or a fix asks the captain to start without its
+/// lease comment, and the grant keeps the captain's deferral for the spawn;
+/// a caller that does not ask sends no `defer_lease`, and an offer keeps
+/// its own deferral.
+#[test]
+#[serial]
+fn a_deferring_claim_carries_the_captains_deferral_on_its_grant() {
+    reset_for_test();
+    let server = TestServer::start(|path, body| match path {
+        proto::CLAIM_PATH if body["defer_lease"] == json!(true) => (
+            200,
+            json!({"server_epoch":"e1","granted":true,"assignment_id":"a-1","ttl_s":1200,
+                   "lease_deferred":true}),
+        ),
+        proto::CLAIM_PATH => (
+            200,
+            json!({"server_epoch":"e1","granted":true,"assignment_id":"a-2","ttl_s":1200}),
+        ),
+        proto::HEARTBEAT_PATH => (200, json!({"server_epoch":"e1","grace":false})),
+        _ => (200, json!({"server_epoch":"e1"})),
+    });
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &server.url(), true);
+
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Doctor, None, true) else {
+        panic!("granted")
+    };
+    assert!(grant.lease_deferred());
+    assert_eq!(grant.assignment_id, "a-1");
+    let sent = server.requests_to(proto::CLAIM_PATH);
+    assert_eq!(sent[0]["defer_lease"], json!(true), "{sent:?}");
+    assert_eq!(sent[0]["step"], json!("doctor"));
+
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None, false) else {
+        panic!("granted")
+    };
+    assert!(!grant.lease_deferred());
+    let sent = server.requests_to(proto::CLAIM_PATH);
+    assert!(sent[1].get("defer_lease").is_none(), "{sent:?}");
+
+    let resp = proto::NextResponse {
+        server_epoch: "e1".into(),
+        queue_age_s: None,
+        burst: None,
+        assignments: vec![proto::Assignment {
+            assignment_id: "a-3".into(),
+            repo: "acme/w".into(),
+            item: 9,
+            step: "champion_merge".into(),
+            ttl_s: 1200,
+            lease_deferred: true,
+        }],
+    };
+    let offered = candidates_for_test(&server.url(), &resp).remove(0);
+    assert!(offered.grant.lease_deferred());
 }

@@ -5,7 +5,7 @@ use rustix::fs::{fcntl_get_seals, SealFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -63,18 +63,33 @@ impl Process {
     fn current() -> Check<Self> {
         let err = "cannot identify worker process";
         let pid = std::process::id();
+        let namespace = |kind: &str| -> Check<u64> {
+            namespace_id(kind, fs::read_link(format!("/proc/self/ns/{kind}")).map_err(|_| err)?)
+        };
         Ok(Self {
             boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .map_err(|_| err)?
                 .trim_end()
                 .into(),
-            pid_namespace: fs::metadata("/proc/self/ns/pid").map_err(|_| err)?.ino(),
-            mount_namespace: fs::metadata("/proc/self/ns/mnt").map_err(|_| err)?.ino(),
-            net_namespace: fs::metadata("/proc/self/ns/net").map_err(|_| err)?.ino(),
+            pid_namespace: namespace("pid")?,
+            mount_namespace: namespace("mnt")?,
+            net_namespace: namespace("net")?,
             pid,
             start_ticks: crate::allocator::procfs::start_time_ticks(pid).map_err(|_| err)?,
         })
     }
+}
+
+fn namespace_id(kind: &str, target: impl AsRef<OsStr>) -> Check<u64> {
+    let err = "cannot identify worker process";
+    let digits = std::str::from_utf8(target.as_ref().as_encoded_bytes())
+        .map_err(|_| err)?
+        .strip_prefix(kind)
+        .and_then(|rest| rest.strip_prefix(":["))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or(err)?;
+    digits.parse().map_err(|_| err)
 }
 
 /// Walk only as far as the signed worker. The supervisor above it may be

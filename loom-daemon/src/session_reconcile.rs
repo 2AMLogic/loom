@@ -17,6 +17,7 @@
 //! | held (operator `stop`) | nothing — skipped before any `docker` call |
 //! | running, mounts match the registry | nothing |
 //! | running, private-clone, on a stock image other than the daemon's release image | recreated from the release image against its own volume and profile once idle, deferred while a job uses it; the pass keeps recorded overrides and images outside the stock repositories ([`skew`], #14112) |
+//! | running, private-clone, recorded as following `accounts.session.image` and not on it | recreated from the configured pin against its own volume and profile once idle, at most [`skew::PIN_ROLLS_PER_PASS`] seats per pass host-wide; a seat recorded as started with `--image`, or one written before the record existed and not marked with `accounts session follow-pin`, is kept ([`skew`], #17632) |
 //! | running, mount drift, idle | stop + rm, then recreate ([`recreate_container`]) with the current registry roots (#10364; see [`drift`]) |
 //! | running, mount drift, in-flight exec | defer and re-check next pass — never killed |
 //! | running, mounts a positively denied path, idle, and no start would be accepted | stop + rm, not recreated, recorded on disk; never repeated (fails closed) |
@@ -128,6 +129,7 @@
 
 use crate::script_helpers::now_epoch_secs;
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -611,6 +613,20 @@ pub struct PassInputs<'a> {
     /// on; the CLI refuses the start outright, so nothing can be *created*
     /// with a broken override).
     pub session_config: Option<&'a SessionImageConfig>,
+    /// Rolls onto the configured `accounts.session.image` this pass may still
+    /// make, host-wide (#17632): one shared countdown, spent by each roll
+    /// that reaches its stop boundary, so a host with more seats due than
+    /// [`skew::PIN_ROLLS_PER_PASS`] keeps the rest in service for later passes.
+    pub pin_rolls: &'a Cell<usize>,
+}
+
+impl PassInputs<'_> {
+    /// A roll onto the configured pin reached its stop boundary: one fewer is
+    /// allowed this pass (#17632). A seat the roll never touched (busy, held,
+    /// its image unobtainable) spends nothing.
+    pub(super) fn spend_pin_roll(&self) {
+        self.pin_rolls.set(self.pin_rolls.get().saturating_sub(1));
+    }
 }
 
 /// The pass's single container read: one [`Snapshot`] from `take`, taken on
@@ -1194,6 +1210,9 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
     let mut take = read;
     let mut observe = PassSnapshot::new(&mut take);
     let dispatch_locks = session_dispatch_lock::lock_dir();
+    // One budget of rolls onto the configured pin for the whole pass, across
+    // every root and drift class (#17632).
+    let pin_rolls = Cell::new(skew::PIN_ROLLS_PER_PASS);
     let mut seen = HashSet::new();
     let roots: Vec<(PathBuf, Vec<AccountDescriptor>)> = inventories
         .into_iter()
@@ -1265,6 +1284,7 @@ pub fn run_tick(fallback_root: &Path, state: &mut ReconcileState, now: u64) -> V
                     crate::self_update::BUILD_IDENTITY,
                 ),
                 session_config: session_config.as_ref(),
+                pin_rolls: &pin_rolls,
             };
             let outcomes =
                 reconcile_accounts(&mut lifecycle, &accounts, &inputs, &mut observe, state, now);

@@ -20,8 +20,7 @@ pub(super) fn derive(kind: &str, key: &[&str]) -> String {
 }
 
 /// The fact id of a record, or `None` for a kind with no natural key. No key
-/// part is a host or an emission time. Only `stage.work_started` carries one now
-/// (#12094 retired `pr.resolved` and `eta.stage_outcome`).
+/// part is a host or an emission time.
 pub(super) fn of(record: &TelemetryRecord) -> Option<String> {
     match record {
         // #11641: one agent start. Only the emitting host emits it, so the id
@@ -39,6 +38,10 @@ pub(super) fn of(record: &TelemetryRecord) -> Option<String> {
                 &r.stage_attempt.to_string(),
                 &instant(r.started_at),
             ],
+        )),
+        TelemetryRecord::MainCiWatch(r) => Some(derive(
+            "main_ci_watch.event",
+            &[&r.repo, &r.pr.to_string(), &r.head, &r.landed_sha, &r.event],
         )),
         _ => None,
     }

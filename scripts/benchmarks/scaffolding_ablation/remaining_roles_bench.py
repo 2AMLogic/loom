@@ -42,6 +42,7 @@ from run_ablation import (  # noqa: E402
     SPAWN_CLAUDE,
     _next_claude_seat,
     _next_codex_home,
+    prompt_digest,
 )
 from tasks import _git, _populate_heavy_loom_scaffolding  # noqa: E402
 
@@ -344,6 +345,9 @@ def handle_gh(st: dict, argv: list[str]) -> int:
         print("2AMLogic/mock")
         return 0
     if top == "api":
+        if argv[1:2] == ["graphql"] and any("rateLimit" in a for a in argv[2:]):
+            save_state(st)
+            return _emit_json({"data": {"rateLimit": {"limit": 5000, "remaining": 4900, "cost": 1, "resetAt": "2026-12-08T02:00:00Z"}}}, argv[1:])
         if any(a.strip("/") == "rate_limit" for a in argv[1:] if not a.startswith("-")):
             save_state(st)
             return _emit_json(
@@ -917,6 +921,7 @@ def _run_trial(
         in_cr = int(u.get("cache_read_input_tokens") or 0)
         return {
             "status": "error" if result_obj.get("is_error") else "ok",
+            "model_usage": sorted((result_obj.get("modelUsage") or {}).keys()),
             "num_turns": int(result_obj.get("num_turns") or 0),
             "wall_s": round(wall_s, 2),
             "total_context_input_tokens": in_u + in_cw + in_cr,
@@ -1015,6 +1020,7 @@ def execute_one(spec: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         "tier": tier,
         "arm": arm,
         "prompt_bytes": len(prompt.encode("utf-8")),
+        "prompt_digest": prompt_digest(prompt),
         "telemetry": tel,
         "grade": grade,
     }

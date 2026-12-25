@@ -13,7 +13,11 @@
 //!   and the ETag-cached open-PR listing), the Mirror backend reads one
 //!   worklist for every repo. The last good copy of either stands in on a
 //!   failure (#12074), so the Builder branch links as it does in the open-PR
-//!   guard. When the PRs cannot be read, a PR row links by its body alone;
+//!   guard. When the PRs cannot be read, a PR row links by its body alone.
+//!   The rows also give the build back-off its debt (#17748,
+//!   `work_finder::build_backoff`): `review + changes + merge` open PRs,
+//!   counted here and recorded for the work finder's next tick — no read of
+//!   its own, and none from a stale listing;
 //! - **hold and replacement markers** on blocked PRs and stacked conflict
 //!   repairs: their trusted comments, cached
 //!   per `(repo, PR, updated_at, comment count)`, at most [`MAX_MARKER_READS`] per tick;
@@ -51,7 +55,8 @@
 //!   reads above plus three budgeted ones of its own, each only for a step
 //!   the other inputs could complete: the PR's trusted comments when they
 //!   were not read above, its trusted formal reviews, and for the kinds that
-//!   read the base, the base branch's tip (one read per base, reused for
+//!   read the base (the Doctor and the ordinary merge; a hold re-evaluation
+//!   does not, #17692), the base branch's tip (one read per base, reused for
 //!   [`BASE_TIP_TTL`]). At most [`MAX_INPUT_READS`] fresh reads per repo per
 //!   tick; anything missing or stale sends none, and the captain decides by
 //!   time. A step already passed for this tick reads nothing.
@@ -127,7 +132,10 @@ pub const MAX_INPUT_READS: usize = 6;
 /// [`BASE_KINDS`]): one read per base for the window, however many steps
 /// draw, so a busy repo pays six an hour and a quiet tick none. A base that
 /// moves inside the window is seen at the next read after it, so it delays a
-/// held merge step by at most this, never holds it.
+/// refused merge or a Doctor step by at most this, never holds it. Each host
+/// keeps its own copy, so for the window after a merge two hosts can name
+/// different tips for one base; a kind that does not read the base
+/// (a hold re-evaluation, #17692) is not affected.
 ///
 /// [`BASE_KINDS`]: super::input_fingerprint::BASE_KINDS
 pub const BASE_TIP_TTL: Duration = Duration::from_secs(10 * 60);
@@ -425,6 +433,7 @@ pub fn build_inputs(
                 red_fix: facts.red_fix.contains(&r.number),
                 tracker: has_tracker_marker(r.body.as_deref()),
                 digest: facts.digests.contains(&r.number),
+                open_sub_issues: r.open_sub_issues,
             }
         })
         .collect();
@@ -480,6 +489,18 @@ pub fn draw_inputs(
                     crate::host_affinity::host_constraint(&r.labels, r.body.as_deref())
                 }),
                 created_at: own.and_then(|r| parse_time(r.created_at.as_deref())),
+                // #6685: the issue's own `loom:recheck-interval` window, from
+                // the body and `updatedAt` the listing already carries.
+                recheck_until: own.and_then(|r| {
+                    crate::work_finder::recheck_interval::recheck_interval_until(
+                        r.body.as_deref(),
+                        r.updated_at.as_deref(),
+                    )
+                }),
+                // #9781: the issue's `## Affected Files` paths.
+                surface: own
+                    .and_then(|r| r.body.as_deref())
+                    .and_then(crate::work_finder::affected_files::affected_surface),
                 stage_entry,
                 item,
             }
@@ -766,12 +787,18 @@ fn champion_hold_label_matches(step: Step, row: &RestIssue) -> bool {
     crate::work_finder::is_blocked_hold(&row.labels) == (step == Step::ChampionHoldReevaluate)
 }
 
+/// What one read of a scoped step's inputs gave (#16722): its fingerprint,
+/// and for an ordinary merge the identity of the trusted thread around the
+/// release it would evaluate (#17697) — `None` for every other kind, and
+/// when the listing was not read.
+#[derive(Debug)]
+struct Observed {
+    fingerprint: super::input_fingerprint::InputFingerprint,
+    release_thread: Option<u64>,
+}
+
 impl InputSource<'_> {
-    fn fingerprint(
-        &mut self,
-        step: Step,
-        row: &RestIssue,
-    ) -> Result<super::input_fingerprint::InputFingerprint, StepInputSkip> {
+    fn fingerprint(&mut self, step: Step, row: &RestIssue) -> Result<Observed, StepInputSkip> {
         use super::input_fingerprint::{
             labels_field, needs_base, trusted_from_comments, CiSeen, InputFingerprint,
         };
@@ -825,23 +852,31 @@ impl InputSource<'_> {
             _ => trusted_from_comments(&listing),
         }
         .ok_or(StepInputSkip::UntrustedListing)?;
+        // #17697: which release an ordinary merge answers. Read from the
+        // listing this fingerprint already read; an unread one supplies none.
+        let release_thread = (step == Step::ChampionMerge)
+            .then(|| super::input_fingerprint::release_thread(&listing))
+            .flatten();
         let reviews = (self.reviews)(row).ok_or(StepInputSkip::Incomplete)?;
         let hold_auth = (step == Step::ChampionHoldReevaluate).then_some(self.auth);
         let trusted =
             super::input_fingerprint::trusted_inputs(&comments, &reviews.fingerprint, hold_auth);
-        Ok(InputFingerprint {
-            head: Some(head.clone()),
-            base,
-            labels: Some(labels_field(row.labels.iter().map(String::as_str))),
-            sequenced: row
-                .labels
-                .iter()
-                .any(|label| label == crate::merge_pr::labels::SEQUENCED),
-            checks: Some(checks),
-            trusted: Some(trusted),
-            released_hold: false,
-            hold_observation: None,
-            ci,
+        Ok(Observed {
+            fingerprint: InputFingerprint {
+                head: Some(head.clone()),
+                base,
+                labels: Some(labels_field(row.labels.iter().map(String::as_str))),
+                sequenced: row
+                    .labels
+                    .iter()
+                    .any(|label| label == crate::merge_pr::labels::SEQUENCED),
+                checks: Some(checks),
+                trusted: Some(trusted),
+                released_hold: false,
+                hold_observation: None,
+                ci,
+            },
+            release_thread,
         })
     }
 }
@@ -884,10 +919,12 @@ fn fill_step_inputs<'a>(
         };
         let stats = counts.entry(step.as_str()).or_default();
         match built {
-            Ok(mut fp) => {
+            Ok(observed) => {
+                let mut fp = observed.fingerprint;
                 fp.released_hold = release_head.is_some();
                 if let Some(seen) = &mut item.hold_observation {
                     seen.inputs = fp.revision(step.as_str());
+                    seen.thread = observed.release_thread;
                 }
                 fp.hold_observation = item.hold_observation;
                 item.inputs = Some(fp);
@@ -895,8 +932,10 @@ fn fill_step_inputs<'a>(
             }
             Err(reason) => {
                 // A new verified release can lift a Champion hold even
-                // when CI, the base tip or a protected safeguard is unread.
-                // The partial claim cannot establish input equality.
+                // when CI, a protected safeguard or (for the ordinary merge
+                // after a release) the base tip is unread.
+                // The partial claim cannot establish input equality, nor
+                // which release this is beyond its head (#17697).
                 item.inputs = release_head.map(|head| super::input_fingerprint::InputFingerprint {
                     head: Some(head.clone()),
                     released_hold: true,
@@ -913,6 +952,10 @@ fn fill_step_inputs<'a>(
 /// An approved PR classified for ordinary merge, with the hold label gone
 /// and the previous hold's rung still in its body. The rung distinguishes
 /// the operator's release from the unblocked draw that first placed the hold.
+/// The evidence is the step and the head alone, so it is complete even when
+/// nothing else could be read; which of several releases at that head it is
+/// ([`HoldObservation::thread`]) joins it from the listing, when one was
+/// read (#17697).
 fn unblocked_merge_observation(
     row: &RestIssue,
     head: &str,
@@ -933,6 +976,7 @@ fn unblocked_merge_observation(
         release: super::input_fingerprint::revision(&(Step::ChampionMerge.as_str(), head))?,
         reviews: None,
         inputs: None,
+        thread: None,
     })
 }
 
@@ -959,6 +1003,32 @@ pub fn second_review_at_head(items: &mut [Item], heads: &HashMap<u32, String>) -
         }
     }
     turned
+}
+
+/// #16710: a Champion merge step on a protected merge needs a host checkout
+/// ([`Item::host_checkout`]) while the PR's live head is the head its waiting
+/// assessment named. At a moved or unknown head the assessment says nothing
+/// about the diff, so any seat may take the step: a private one that meets a
+/// protected merge refuses by name and leaves the assessment for the next
+/// draw. Pure.
+pub fn protected_merges_at_head(
+    items: &mut [Item],
+    markers: &HashMap<u32, PullMarkers>,
+    heads: &HashMap<u32, String>,
+) {
+    for item in items.iter_mut() {
+        item.host_checkout = item
+            .step()
+            .is_some_and(|step| StepRole::from(step) == StepRole::ChampionMerge)
+            && item.pr.is_some_and(|pr| {
+                let waiting = markers
+                    .get(&pr)
+                    .and_then(|m| m.protected_waiting_head.as_deref());
+                waiting
+                    .zip(heads.get(&pr))
+                    .is_some_and(|(at, live)| crate::verdict_gate::same_sha(live, at))
+            });
+    }
 }
 
 /// Only positive evidence that the hold still stands can suppress a draw.
@@ -1054,6 +1124,8 @@ fn hold_at_recorded_head<'a>(
                 .filter(|_| predates != Some(true))
                 .and_then(|r| super::input_fingerprint::revision(&r.fingerprint)),
             inputs: None,
+            // The thread here is already part of `release`.
+            thread: None,
         });
     }
     result
@@ -1225,6 +1297,7 @@ fn pull_markers(
                         hold_thread: last.hold_thread,
                         doctor_cycle_capped: last.doctor_cycle_capped,
                         explicit_cycle_cap: last.explicit_cycle_cap,
+                        protected_waiting_head: last.protected_waiting_head,
                         hold_thread_stale: true,
                         ..PullMarkers::default()
                     },
@@ -1500,6 +1573,16 @@ pub fn list(
                 .map_err(|e| anyhow::anyhow!("{e:#}")),
         )?,
     };
+    // #17748: the build back-off's debt, from this same listing — the step
+    // tick's, since no role-runner role lists these queues any more. A stale
+    // listing records nothing, so a repo whose listing keeps failing fails
+    // open once its last reading ages out.
+    if !stale_listing {
+        crate::work_finder::build_backoff::record_debt(
+            root,
+            crate::role_runner::demand::listing_debt(&rows),
+        );
+    }
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     // #12317: a worklist repo's per-PR check summaries.
     let summaries = repo_snapshot
@@ -1572,6 +1655,13 @@ pub fn list(
         .filter(|r| !r.is_pull_request && has(&r.labels, ISSUE))
         .map(|r| r.number)
         .collect();
+    // #11901: a listed `loom:issue` under this host's landed cooldown whose
+    // landing no longer holds (reopened, or kept by Curator) has the cooldown
+    // lifted here, before the draw. Asked before the detection pass below:
+    // that one refreshes every stale verdict, and a fresh one is not asked
+    // about again. Costs a forge read only when a ready issue is under one; a
+    // failure-ladder window is never touched.
+    let (_, lift_reads) = crate::work_finder::landed_prefilter::lift_in(registry, &ready);
     let (landed, landed_reads) =
         crate::work_finder::landed_prefilter::landed_in_counted(registry, &ready, &linked_by_pr);
     let facts = IssueFacts {
@@ -1647,6 +1737,7 @@ pub fn list(
              head moved off the approved one"
         );
     }
+    protected_merges_at_head(&mut items, &markers, &heads);
     // #12317: on a worklist repo the snapshot's check summary answers; a
     // head with none is read once (conditionally) and counted.
     let verdicts = summaries
@@ -1851,7 +1942,7 @@ pub fn list(
     );
     snapshot.note_step_inputs(&counts);
     snapshot.note_live_reads(
-        landed_reads,
+        landed_reads + lift_reads,
         marker_reads
             + (MAX_MARKER_READS - backstop_budget.get()) as u64
             + u64::try_from(hold_reads).unwrap_or(u64::MAX)

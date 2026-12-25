@@ -67,15 +67,20 @@ jq -r --arg fp1 "git push --for" --arg fp2 "ce origin " --arg fs1 "git push -" -
     # with a -r/-f flag cluster wherever it sits (by absolute path too, and
     # right after a token: `}` is a word boundary), DROP TABLE/DATABASE (any
     # case), mkfs, dd onto a device, a DELETE on the repos API, every find
-    # with -delete, and a force push whose refspec is HEAD or that names no
-    # refspec. The argument-list rules run on one command line at a time
-    # ({{NL}} ends an argument list) and repeat until nothing changes: encoding
-    # one rm can expose the next.
+    # with -delete, a force push whose refspec is HEAD or that names no
+    # refspec, and since #17809 a '+' refspec naming HEAD, main or master and
+    # f inside a short-option cluster before a main/master refspec (both
+    # split right after the character that makes them a force op). The
+    # argument-list rules run on one command line at a time ({{NL}} ends an
+    # argument list) and repeat until nothing changes: encoding one rm can
+    # expose the next.
     def fix(f): (f) as $x | if $x == . then . else $x | fix(f) end;
     def line:
         fix(gsub("(?<a>^|[^A-Za-z0-9_{.-])r" + "m(?<b>( +[^ ;|&]+)* +(-[A-Za-z]*[rRf][A-Za-z]*|--force|--recursive))"; "\(.a)r{{}}m\(.b)"))
         | fix(gsub("(?<a>(^|[^A-Za-z0-9_{.-])find( +[^ ;|&]+)* +)-del(?<b>ete([ ;|&)\"\($sq)]|$))"; "\(.a)-del{{}}\(.b)"))
-        | fix(gsub("(?<a>git( +-C +[^ ;|&]+)* +push( +-[A-Za-z-]+)* +)(?<x>--for|-)(?<y>ce|f)(?<b>-with-lease|)(?<c>( +-[A-Za-z-]+)*( +[^ ;|&-][^ ;|&]*)?( +HEAD([[:space:];|&)\"\($sq)]|$)|( *$| *[^ A-Za-z0-9_./=-])))"; "\(.a)\(.x){{}}\(.y)\(.b)\(.c)"));
+        | fix(gsub("(?<a>git( +-C +[^ ;|&]+)* +push( +-[A-Za-z-]+)* +)(?<x>--for|-)(?<y>ce|f)(?<b>-with-lease|)(?<c>( +-[A-Za-z-]+)*( +[^ ;|&-][^ ;|&]*)?( +HEAD([[:space:];|&)\"\($sq)]|$)|( *$| *[^ A-Za-z0-9_./=-])))"; "\(.a)\(.x){{}}\(.y)\(.b)\(.c)"))
+        | fix(gsub("(?<a>git( +-C +[^ ;|&]+)* +push( +[^ ;|&]+)* +)(?<x>[\"\($sq)\\\\]*\\+)(?<y>HEAD|main|master)(?<z>[ ;|&)\"\($sq)]|$)"; "\(.a)\(.x){{}}\(.y)\(.z)"))
+        | fix(gsub("(?<a>git( +-C +[^ ;|&]+)* +push( +-[A-Za-z0-9-]+)* +)(?<x>-)(?<y>[A-NP-Za-np-z0-9]*f[A-Za-z0-9]*)(?<z>( +-[A-Za-z0-9-]+)*( +[^ ;|&]+)? +(main|master)([ ;|&)\"\($sq)]|$))"; "\(.a)\(.x){{}}\(.y)\(.z)"));
     def enc:
         gsub("\n"; "{{NL}}") | gsub("\t"; "{{TAB}}")
         | brk($fp1; $fp2) | brk($fs1; $fs2) | brk($fp1; $fl1) | brk($fp1; $fl2)

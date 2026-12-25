@@ -1035,7 +1035,7 @@ fn a_hosts_own_fleet_observation_does_not_outlast_its_shortened_local_hold() {
     // The admission the provider gave at T-5 is recorded only now, the way
     // the proxy records it once its response has streamed.
     let _ = recovered(&a.site, PROVIDER, "alpha", Some(CLASS), T0 - 5).unwrap();
-    backoff::recover(&a.site.root, "alpha", (T0 - 5) * 1000).unwrap();
+    backoff::recover(&a.site.root, "alpha", Some(CLASS), (T0 - 5) * 1000).unwrap();
     let short = a.active("alpha", Some(CLASS)).unwrap();
     assert_eq!(short.resets_at, Some(T0 - 3 + 30), "the late admission shortened the hold");
 

@@ -345,6 +345,10 @@ audit.
       "stopped_at": null
     }
   ],
+  // #17746: the writer starts an Issue sweep only for an attended caller.
+  // Absent on a manifest a binary that still started them wrote; H5 requeues
+  // its Issue items.
+  "issue_sweeps_attended": true,
   "events": [                                // append-only audit trail; both processes append
     { "at": "…", "by_version": "0.19.831", "item": "…", "event": "safe_point", "detail": "parked Bash" }
   ]
@@ -484,7 +488,9 @@ matching the other `autoUpdate` knobs).
      `roll.pause_started_at`) exceeds `roll.max_age_secs`, the outcome is `Stale`: downgrade every `resume` item
      to `requeue` with reason `manifest-stale`. If `phase = pausing`, finish H4
      first: no agent is running any more, so every `stopping` item without a
-     safe-point record becomes `requeue` with `pause-budget-missed`.
+     safe-point record becomes `requeue` with `pause-budget-missed`. An
+     `Issue` sweep from a manifest without `issue_sweeps_attended` becomes
+     `requeue` with `legacy-issue-sweep` before any of that (#17746, §9).
   2. Verify the teardown and reap any residue (§5).
   3. Startup health, owned by #9735: the running version equals
      `roll.to_version`, IPC is responsive, and the heartbeat is sustained for
@@ -656,6 +662,7 @@ Reasons are a closed set:
 | `role-disabled` | the role is no longer enabled for its root in the new config |
 | `guard-refused:<step>` | a dispatch guard refused the resume; `<step>` names it |
 | `resume-timeout` | the item was still unresumed when `resumeBudgetSecs` ran out |
+| `legacy-issue-sweep` | (#17746) an `Issue` sweep from a manifest written without `issue_sweeps_attended`, by a binary that still started `Issue` sweeps itself. H5 never resumes it; a `failed` one is requeued too, and only a failed forge write sends it to restart recovery |
 | `unknown-<field>-<value>` | the reader did not recognise an enum value (§6) |
 
 ## 10. Survey: existing machinery, reuse vs new

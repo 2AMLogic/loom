@@ -160,6 +160,16 @@ const STEP_VERIFY_BACKOFF: &[Duration] = &[Duration::from_secs(2), Duration::fro
 /// Per-call deadline for every `gh` call here.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a deferred lease comment's writer (#17576) waits at the captain
+/// for its permit in one attempt: two renewals' worth, so a hold's default
+/// length is sat out by one attempt, and a longer one by a few. The daemon's
+/// writer runs each attempt under [`DEFERRED_WRITE_TIMEOUT`] and asks again.
+pub(crate) const DEFERRED_PERMIT_WAIT: Duration = Duration::from_secs(120);
+
+/// The deadline of one deferred write attempt: the permit's wait, then the
+/// bounded reads and the post ([`GH_TIMEOUT`] each).
+pub(crate) const DEFERRED_WRITE_TIMEOUT: Duration = Duration::from_secs(120 + 150);
+
 /// The role a lease is keyed by: the PR-phase roles (#9401), and the step
 /// claims that have no issue-path lease (#11898): Curator on an issue, and
 /// Champion (promotion on an issue, merge on a PR).
@@ -789,6 +799,8 @@ pub(crate) fn with_doctor_reconciliation_lease<T>(
             sweep_id: Some(sweep),
             runtime: None,
             workspace: gh.root.clone(),
+            lease_deferred: false,
+            write_deferred: false,
         },
         me,
         gh: gh.clone(),
@@ -1285,6 +1297,19 @@ pub(crate) struct Common {
     /// it; a session never does. Ignored without `--step`.
     #[arg(long, hide = true, value_name = "RUNTIME")]
     pub(crate) runtime: Option<String>,
+    /// Internal (#17576): the step engine's pre-claim for a step that starts
+    /// on the captain's grant with its lease comment **deferred** — the
+    /// captain's write gate stood. Every check of a claim runs (write scope,
+    /// the role's live leases, the Judge backstop, the Doctor activity
+    /// guard); nothing is written: exit 0 says the PR is free for this role.
+    #[arg(long, hide = true)]
+    pub(crate) lease_deferred: bool,
+    /// Internal (#17576): write a deferred step's lease comment. The step
+    /// already runs; this asks the captain for the write's permit first,
+    /// waiting for the fleet's gate, and posts nothing once the step it
+    /// names (`--watch-pid`) has ended.
+    #[arg(long, hide = true)]
+    pub(crate) write_deferred: bool,
     /// Repo checkout to operate in.
     #[arg(long, default_value = ".")]
     pub(crate) workspace: PathBuf,
@@ -1301,7 +1326,10 @@ pub(crate) enum PrLeaseAction {
     /// (#11855), nothing written; 7 = a Doctor refused because another
     /// actor is active on the PR (a live lease of any other kind, or a
     /// recent push by another login, #12105), nothing written. Stand down
-    /// on 4, 5, 6 or 7.
+    /// on 4, 5, 6 or 7. Internal (#17576): with `--lease-deferred` every
+    /// check runs and nothing is written (exit 0: the PR is free for the
+    /// role); with `--write-deferred` the post waits for the captain's write
+    /// gate first (5: still closed, or 3: the step it is for has ended).
     Claim(Common),
     /// Pre-push / pre-verdict fence. Exit 0 = proceed; 3 = this claimant's
     /// lease is no longer live; 4 = a peer holds this role's lease.
@@ -1312,8 +1340,9 @@ pub(crate) enum PrLeaseAction {
     /// sweep id (the claim's `--watch-pid`/`--sweep-id` was omitted; the
     /// output names it), nothing released (#13132).
     Release(ReleaseArgs),
-    /// Print `PR_LEASE_STATE=free|held-self|held-peer|held-backstop|unknown`.
-    /// Exit 0 free/held-self, 4 held-peer (+ holder), 5 unknown, 6 held-backstop.
+    /// Print `PR_LEASE_STATE=free|held-self|held-peer|held-backstop|unknown|deferred`.
+    /// Exit 0 free/held-self/deferred, 4 held-peer (+ holder), 5 unknown, 6 held-backstop.
+    /// `deferred` (#17576): this step's lease comment is the daemon's to write.
     /// A Judge backstop hold includes `PR_LEASE_BACKSTOP_UNTIL=<RFC3339>` and,
     /// for a gate-refusal cooldown, `PR_LEASE_BACKSTOP_REFUSED=<token>`.
     Check(Common),
@@ -1471,6 +1500,10 @@ impl PrLeaseAction {
                     step: None,
                     // The released marker keeps the row's own `runtime=`.
                     runtime: None,
+                    // A reap acts on another session's lease; no comment is
+                    // deferred for it.
+                    lease_deferred: false,
+                    write_deferred: false,
                 };
                 with_context_as(&common, Some(&r.host), EXIT_HELD, true, |ctx| ctx.reap(&r.reason))
             }
@@ -1651,6 +1684,27 @@ impl Ctx {
             }
             ClaimState::Free => {}
         }
+        // #17576: this session's step started on the captain's grant with its
+        // lease comment deferred, and the daemon has not written the comment
+        // yet. The claim is the captain's, so this claimant stands down for
+        // nobody and posts nothing: it proceeds, and fences before a write.
+        // The daemon's own pre-claim and deferred write never take this path.
+        if !self.common.lease_deferred
+            && !self.common.write_deferred
+            && crate::pr_lease_reap::deferred_for(
+                self.lease_file.as_deref(),
+                self.pr(),
+                self.me.role.as_str(),
+            )
+        {
+            self.say(
+                "the step's lease comment is deferred (#17576): the claim is the captain's, and \
+                 the daemon writes the comment once the fleet's write gate admits it — nothing \
+                 posted here",
+            );
+            println!("{} {}", self.me.host, self.me.sweep);
+            return EXIT_HELD;
+        }
         // The Judge's backstop check and lease use the same head snapshot.
         // The daemon pre-claims before launching the session; re-attach and
         // renewal preserve this head even if the PR moves (#17488).
@@ -1665,6 +1719,17 @@ impl Ctx {
         }
         if let Some(code) = rows.as_deref().and_then(|r| self.activity_refusal(r)) {
             return code;
+        }
+        // #17576: the pre-claim of a step whose lease comment is deferred.
+        // Every check above ran; the comment itself is written after the
+        // step starts (`--write-deferred`), so nothing is posted here.
+        if self.common.lease_deferred {
+            self.say(&format!(
+                "free for the {} lease; the comment is deferred (#17576) — nothing written",
+                self.me.role.as_str()
+            ));
+            println!("{} {}", self.me.host, self.me.sweep);
+            return EXIT_HELD;
         }
         // #15967: a Doctor's claim similarly records the head it found.
         let state = match self.me.role {
@@ -1693,7 +1758,27 @@ impl Ctx {
         // Before the post, so the renewer's guard never overestimates the
         // lease's remaining life.
         let leased_at = (self.now)();
-        let own_id = match self.gh.post_claim_detail(self.pr(), &body) {
+        // #17576: a deferred comment spent no permit on its claim, so it asks
+        // for its own here and waits for the fleet's gate.
+        let permit = match self.deferred_permit() {
+            Ok(permit) => permit,
+            Err((line, code)) => {
+                self.say(&line);
+                return code;
+            }
+        };
+        let posted = self.gh.post_claim_detail(self.pr(), &body);
+        if let Some(permit) = permit {
+            use crate::fleet_dispatch::write_permit::Settled;
+            let settled = match &posted {
+                Err(PostFailure::ContentBlocked(block)) => Settled::Blocked {
+                    retry_after_s: block.retry_after_s,
+                },
+                _ => Settled::Landed,
+            };
+            crate::fleet_dispatch::write_permit::settle(&Some(permit), settled);
+        }
+        let own_id = match posted {
             Ok(id) => id,
             Err(PostFailure::WriterLimited(mut limited)) => {
                 // The POST named the writer rate-limited: say so, hand the
@@ -1722,6 +1807,9 @@ impl Ctx {
                 EXIT_UNVERIFIED
             }
             Ordering::Lost(winner) => {
+                // #17576: the deferred comment lost the order; the step it
+                // was written for stands down at its fence.
+                self.clear_deferred();
                 let yield_body = format!(
                     "{}\nThis {role}'s PR lease (sweep `{sweep}`, host `{host}`) was not the \
                      earliest live `{role}` lease on this PR: sweep `{ws}` on host `{wh}` has an \
@@ -1745,6 +1833,8 @@ impl Ctx {
                 EXIT_PEER
             }
             Ordering::Won | Ordering::Unverified => {
+                // #17576: the deferred comment landed; the record is spent.
+                self.clear_deferred();
                 self.prune_dead(rows.as_deref());
                 self.start_renewal(own_id, leased_at, head.as_deref(), None);
                 self.say(&format!(
@@ -1782,6 +1872,67 @@ impl Ctx {
         let gone = ids.iter().filter(|id| self.gh.delete(**id)).count();
         if gone > 0 {
             self.say(&format!("pruned {gone} dead lease record(s)"));
+        }
+    }
+
+    /// #17576: the permit of a deferred lease comment ([`Common::write_deferred`]).
+    /// The claim spent none, so the comment asks for its own through the
+    /// gate a direct write passes, waiting for the fleet's hold or budget.
+    /// `Err` is the stand-down line and exit: the gate did not open within
+    /// the wait (`EXIT_UNVERIFIED`: the daemon's writer asks again), or the
+    /// step the comment is for ended while it waited (`EXIT_EXPIRED`), in
+    /// which case nothing is written and a granted probe is left to lapse.
+    /// `Ok(None)`: nothing to ask (fleet mode off, the captain could not be
+    /// asked, a grant that named no permit); the post is then unasked.
+    fn deferred_permit(
+        &self,
+    ) -> std::result::Result<Option<crate::fleet_dispatch::write_permit::Permit>, (String, i32)>
+    {
+        use crate::fleet_dispatch::write_permit::{self, Answer};
+        if !self.common.write_deferred || !write_permit::asking_enabled() {
+            return Ok(None);
+        }
+        let answer = write_permit::acquire(
+            &self.gh.root,
+            crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
+            crate::fleet_dispatch::write_budget::Class::Verdict,
+            DEFERRED_PERMIT_WAIT,
+        );
+        let permit = match answer {
+            Answer::Granted { permit } => permit,
+            Answer::Off | Answer::FailOpen { .. } => return Ok(None),
+            Answer::Wait {
+                reason,
+                retry_after_s,
+            } => {
+                let retry = retry_after_s.map_or_else(String::new, |s| format!(" (retry in {s}s)"));
+                return Err((
+                    format!(
+                        "the fleet's write gate still stands ({reason}{retry}): the deferred lease \
+                         comment was not written — the daemon asks again"
+                    ),
+                    EXIT_UNVERIFIED,
+                ));
+            }
+        };
+        if let Some(pid) = self.common.watch_pid {
+            if !crate::daemon_install_state::pid_alive(pid) {
+                return Err((
+                    "the step this lease is for ended while its comment waited for the fleet's \
+                     write gate — nothing written"
+                        .to_string(),
+                    EXIT_EXPIRED,
+                ));
+            }
+        }
+        Ok(permit)
+    }
+
+    /// Forget the deferred record beside this verb's lease file (#17576): the
+    /// comment landed or lost, or the claimant released.
+    fn clear_deferred(&self) {
+        if let Some(file) = &self.lease_file {
+            crate::pr_lease_reap::clear_deferred_at(file);
         }
     }
 
@@ -1983,6 +2134,8 @@ impl Ctx {
     ) -> i32 {
         if let Some(path) = &self.lease_file {
             crate::pr_lease_reap::forget_in(path, &self.held());
+            // #17576: a deferred comment still waiting is no longer wanted.
+            crate::pr_lease_reap::clear_deferred_at(path);
         }
         let (code, released) = self.release_with(None, skip_reason, outcome, stop_reason);
         if released > 0 || code != EXIT_HELD {
@@ -2294,33 +2447,60 @@ impl Ctx {
             Ok(rows) => (Some(rows), None),
             Err(why) => (None, Some(why)),
         };
-        let state = self.state_of(rows.as_deref());
-        if state == ClaimState::Unknown {
+        if self.state_of(rows.as_deref()) == ClaimState::Unknown {
             // stderr only: stdout stays exactly `PR_LEASE_STATE=unknown`.
             self.say(&unreadable_check_line(why.as_deref()));
         }
+        let (lines, code) = self.check_report(rows.as_deref());
+        for line in lines {
+            println!("{line}");
+        }
+        code
+    }
+
+    /// [`check`](Self::check)'s stdout lines and exit code for a read of
+    /// `rows` (`None`: unreadable). Pure.
+    fn check_report(&self, rows: Option<&[RoleLeaseRow]>) -> (Vec<String>, i32) {
+        let state = self.state_of(rows);
+        // #17576: the step's lease comment is deferred and not written yet.
+        // The claim is the captain's but the forge holds no record of this
+        // claimant, so the state is neither `free` nor `held-self`: a reader
+        // that needs the live lease (`post-verdict.sh`'s approval gate,
+        // #13055) waits for it rather than mistaking this for a claim that
+        // never was.
+        if state == ClaimState::Free
+            && crate::pr_lease_reap::deferred_for(
+                self.lease_file.as_deref(),
+                self.pr(),
+                self.me.role.as_str(),
+            )
+        {
+            return (vec!["PR_LEASE_STATE=deferred".to_string()], EXIT_HELD);
+        }
         if let Some((until, refused)) = rows
-            .as_deref()
             .filter(|_| state == ClaimState::Free)
             .and_then(|rows| self.backstop_hold(rows))
         {
-            println!("PR_LEASE_STATE=held-backstop");
-            println!("PR_LEASE_BACKSTOP_UNTIL={}", until.to_rfc3339());
+            let mut lines = vec![
+                "PR_LEASE_STATE=held-backstop".to_string(),
+                format!("PR_LEASE_BACKSTOP_UNTIL={}", until.to_rfc3339()),
+            ];
             if let Some(token) = refused {
-                println!("PR_LEASE_BACKSTOP_REFUSED={token}");
+                lines.push(format!("PR_LEASE_BACKSTOP_REFUSED={token}"));
             }
-            return backstop::EXIT_BACKSTOP;
+            return (lines, backstop::EXIT_BACKSTOP);
         }
-        println!("PR_LEASE_STATE={}", state.as_str());
-        match state {
+        let mut lines = vec![format!("PR_LEASE_STATE={}", state.as_str())];
+        let code = match state {
             ClaimState::HeldByPeer { holder, .. } => {
-                println!("PR_LEASE_HOLDER_HOST={}", holder.host);
-                println!("PR_LEASE_HOLDER_SWEEP={}", holder.sweep);
+                lines.push(format!("PR_LEASE_HOLDER_HOST={}", holder.host));
+                lines.push(format!("PR_LEASE_HOLDER_SWEEP={}", holder.sweep));
                 EXIT_PEER
             }
             ClaimState::Unknown => EXIT_UNVERIFIED,
             ClaimState::Free | ClaimState::HeldBySelf { .. } => EXIT_HELD,
-        }
+        };
+        (lines, code)
     }
 }
 

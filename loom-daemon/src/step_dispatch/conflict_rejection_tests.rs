@@ -321,7 +321,7 @@ impl Fleet {
         self.ran.set(n);
         let sweep_id = format!("step-{MERGE}-{PR}-{n}");
         let worker::Ask::Granted(grant) =
-            worker::claim(&self.root, PR, StepRole::ChampionMerge, None)
+            worker::claim(&self.root, PR, StepRole::ChampionMerge, None, false)
         else {
             panic!("crew A is granted the PR");
         };

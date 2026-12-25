@@ -50,7 +50,8 @@ pub const PER_PAGE: usize = 100;
 /// An issue (or PR — see [`Self::is_pull_request`]) as returned by the REST
 /// `/repos/{owner}/{repo}/issues` listing, reduced to the union of fields the
 /// daemon's polling loops actually consume.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(from = "RawIssue")]
 pub struct RestIssue {
     pub number: u32,
     /// Issue/PR title. Added for the agent-facing cached-listing surface
@@ -932,49 +933,52 @@ pub fn parse_http_response(raw: &str) -> Option<HttpResponse> {
 /// Parse a REST issues-listing body into [`RestIssue`]s.
 #[must_use = "parse failures must surface as listing errors"]
 pub fn parse_rest_issues(body: &str) -> Result<Vec<RestIssue>> {
-    #[derive(serde::Deserialize)]
-    struct RawLabel {
-        name: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct RawUser {
-        #[serde(default)]
-        login: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RawIssue {
-        number: u32,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        labels: Vec<RawLabel>,
-        #[serde(default)]
-        created_at: Option<String>,
-        #[serde(default)]
-        updated_at: Option<String>,
-        #[serde(default)]
-        closed_at: Option<String>,
-        #[serde(default)]
-        state: String,
-        #[serde(default)]
-        body: Option<String>,
-        #[serde(default)]
-        user: Option<RawUser>,
-        #[serde(default)]
-        author_association: Option<String>,
-        #[serde(default)]
-        pull_request: Option<serde_json::Value>,
-        #[serde(default)]
-        comments: Option<u32>,
-        #[serde(default)]
-        sub_issues_summary: Option<serde_json::Value>,
-        #[serde(default)]
-        draft: bool,
-    }
-    let rows: Vec<RawIssue> = serde_json::from_str(body.trim())?;
-    Ok(rows
-        .into_iter()
-        .map(|r| RestIssue {
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+#[derive(serde::Deserialize)]
+struct RawLabel {
+    name: String,
+}
+#[derive(serde::Deserialize)]
+struct RawUser {
+    #[serde(default)]
+    login: Option<String>,
+}
+#[derive(serde::Deserialize)]
+struct RawIssue {
+    number: u32,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    labels: Vec<RawLabel>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    user: Option<RawUser>,
+    #[serde(default)]
+    author_association: Option<String>,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+    #[serde(default)]
+    comments: Option<u32>,
+    #[serde(default)]
+    sub_issues_summary: Option<serde_json::Value>,
+    #[serde(default)]
+    draft: bool,
+}
+
+impl From<RawIssue> for RestIssue {
+    fn from(r: RawIssue) -> Self {
+        Self {
             comments: r.comments,
             number: r.number,
             title: r.title,
@@ -990,8 +994,8 @@ pub fn parse_rest_issues(body: &str) -> Result<Vec<RestIssue>> {
             open_sub_issues: r.sub_issues_summary.as_ref().and_then(open_sub_issues),
             labels_at: None,
             draft: r.draft,
-        })
-        .collect())
+        }
+    }
 }
 
 /// Open children in a REST `sub_issues_summary` (#11483): `total - completed`,

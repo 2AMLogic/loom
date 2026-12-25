@@ -78,12 +78,19 @@ struct Capabilities {
     /// in-container and passes Codex the trust waiver, so a host may admit
     /// `Trust::Sealed` for a guarded role on this image.
     sealed_trust: bool,
+    /// `config get champion.standingAuthorizations` answers with the set the
+    /// dispatching host passed, never the clone's own tiers (#17695), so a
+    /// host may run Champion on this image.
+    dispatched_standing_auth: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
 /// the answer is a property of the code the container is already running.
 fn capabilities() -> Capabilities {
-    Capabilities { sealed_trust: true }
+    Capabilities {
+        sealed_trust: true,
+        dispatched_standing_auth: true,
+    }
 }
 
 #[derive(clap::Args)]
@@ -341,8 +348,19 @@ fn git_envs(
     git_output(&mut command, args)
 }
 
+/// Git on `root`, with none of this process's own `GIT_*` variables (#17694).
+/// Any of them can point Git at another repository, tree, index or object
+/// store, or set configuration that hides files, and the seat pass deletes a
+/// clone Git reports as clean. None is kept: the forwarded commit identity is
+/// for commits, and no caller here makes one. A caller that needs a `GIT_*`
+/// variable sets it on the returned command.
 fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
     command
         .arg("-C")
         .arg(root)
@@ -1596,8 +1614,8 @@ fn is_null_object_id(token: &[u8]) -> bool {
     token.iter().all(|&byte| byte == b'0')
 }
 
-/// A bounded read of one regular file, through no symlink and no FIFO.
-fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+/// Read at most `limit` bytes of a regular file, through no symlink or FIFO.
+fn read_admin_prefix(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
     let kind = std::fs::symlink_metadata(path)
         .map_err(|_| "unreadable")?
         .file_type();
@@ -1613,9 +1631,14 @@ fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
         return Err("not a regular file");
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    file.take(limit)
         .read_to_end(&mut bytes)
         .map_err(|_| "unreadable")?;
+    Ok(bytes)
+}
+
+fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let bytes = read_admin_prefix(path, limit + 1)?;
     if bytes.len() as u64 > limit {
         return Err("too large");
     }
@@ -2235,18 +2258,27 @@ fn copy_origin_objects(from: &Path, to: &Path) -> Result<()> {
 
 /// Worktree HEADs (the main checkout included) whose detached HEAD carries
 /// commits no ref of `origin` reaches: preparation could leave them unnamed.
+/// Read from the registrations, never inside the checkouts (#17224): one that
+/// can no longer be entered still reports the HEAD it records.
 pub(super) fn stranded_heads(repo: &Path) -> Result<Vec<DetachedWork>> {
     let mut stranded = Vec::new();
-    for worktree in worktrees(repo)? {
-        // `current_branch` answers `None` only when detached.
-        if current_branch(&worktree)?.is_some() {
+    for WorktreeEntry {
+        path, branch, head, ..
+    } in worktree_entries(repo)?
+    {
+        // A branch names the commits; only a detached HEAD strands them, and
+        // an unborn one has none to strand.
+        if branch.is_some() {
             continue;
         }
-        let ahead = ahead_of_origin(&worktree, "HEAD")?;
+        let Some(revision) = head.as_deref() else {
+            continue;
+        };
+        let ahead = in_checkout(&path, || ahead_of_origin(repo, revision))?;
         if ahead > 0 {
             stranded.push(DetachedWork {
-                path: worktree.display().to_string(),
-                revision: git(&worktree, &["rev-parse", "HEAD"])?.trim().to_owned(),
+                path: path.display().to_string(),
+                revision: revision.to_owned(),
                 ahead,
             });
         }
@@ -2254,18 +2286,75 @@ pub(super) fn stranded_heads(repo: &Path) -> Result<Vec<DetachedWork>> {
     Ok(stranded)
 }
 
+/// The registered checkouts of `repo` that can no longer be read (#17224),
+/// in Git's listing order. Nothing is read inside them: each is reported with
+/// the branch its registration records.
+pub(super) fn broken_worktrees(repo: &Path) -> Result<Vec<BrokenWorktree>> {
+    let main = repo.canonicalize()?;
+    Ok(worktree_entries(repo)?
+        .into_iter()
+        .filter_map(|entry| {
+            let reason = entry.breakage(&main)?;
+            Some(BrokenWorktree {
+                path: entry.path.display().to_string(),
+                reason: reason.to_owned(),
+                branch: entry.branch,
+            })
+        })
+        .collect())
+}
+
+/// A Git read that failed inside one registered checkout (#17224): the bare
+/// failure, beside the checkout it stopped. A report that already names the
+/// checkout reads `source`; one that does not displays the whole, path first.
+#[derive(Debug)]
+pub(super) struct CheckoutFailure {
+    pub(super) path: PathBuf,
+    pub(super) source: anyhow::Error,
+}
+
+impl std::fmt::Display for CheckoutFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display().to_string().escape_debug(), self.source)
+    }
+}
+
+impl std::error::Error for CheckoutFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// A read scoped to one registered checkout: a Git failure it raises names
+/// that checkout, so a refusal says which entry stopped it (#17224, as
+/// `seat-reclaim` does since #17485).
+fn in_checkout<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    read().map_err(|source| {
+        anyhow::Error::new(CheckoutFailure {
+            path: path.to_path_buf(),
+            source,
+        })
+    })
+}
+
 /// The first linked worktree whose checkout holds `branch`, if any. At most
 /// one exists: Git never checks a branch out in two worktrees. The main
 /// checkout is skipped — holding the branch there is what preparation itself
-/// establishes, and switching to it is a no-op, not a refusal.
+/// establishes, and switching to it is a no-op, not a refusal. A checkout that
+/// can no longer be read is skipped too (#17224): the cures this names remove
+/// a worktree, which recover refuses for a broken one.
 pub(super) fn holding_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let main = repo.canonicalize()?;
-    for worktree in worktrees(repo)? {
+    for entry in worktree_entries(repo)? {
+        if entry.breakage(&main).is_some() {
+            continue;
+        }
+        let worktree = &entry.path;
         if worktree.canonicalize()? == main {
             continue;
         }
-        if current_branch(&worktree)?.as_deref() == Some(branch) {
-            return Ok(Some(worktree));
+        if current_branch(worktree)?.as_deref() == Some(branch) {
+            return Ok(Some(worktree.clone()));
         }
     }
     Ok(None)
@@ -2398,6 +2487,7 @@ fn empty_outcome(repository: &str) -> RecoverOutcome {
         ignored: Vec::new(),
         detached: Vec::new(),
         dirty_worktrees: Vec::new(),
+        broken_worktrees: Vec::new(),
         removed_worktrees: Vec::new(),
     }
 }
@@ -2440,10 +2530,12 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         ignored: Vec::new(),
         detached: stranded_heads(&repo)?,
         dirty_worktrees: Vec::new(),
+        broken_worktrees: broken_worktrees(&repo)?,
         removed_worktrees: Vec::new(),
     };
     if !args.worktree.is_empty() {
-        let targets = named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored)?;
+        let targets =
+            named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored, &args.account)?;
         if args.validate_worktrees {
             return Ok(outcome);
         }
@@ -2511,7 +2603,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         // Validate every holding checkout and resolve the discard base
         // before mutating any of them, so a dirty worktree or an
         // unresolvable base cannot leave a half-done discard behind.
-        let holds = holds_of(&repo, &targets)?;
+        let holds = holds_of(&repo, &targets, &args.account)?;
         let main_target = if holds.main.is_empty() {
             None
         } else {
@@ -2526,6 +2618,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     outcome.branches = remaining.branches;
     outcome.detached = remaining.detached;
     outcome.dirty_worktrees = remaining.dirty_worktrees;
+    outcome.broken_worktrees = remaining.broken_worktrees;
     Ok(outcome)
 }
 
@@ -2536,6 +2629,7 @@ pub(super) struct CloneRecoverableWork {
     pub(super) branches: Vec<UnpublishedBranch>,
     pub(super) detached: Vec<DetachedWork>,
     pub(super) dirty_worktrees: Vec<DirtyWorktree>,
+    pub(super) broken_worktrees: Vec<BrokenWorktree>,
 }
 
 pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<CloneRecoverableWork> {
@@ -2543,6 +2637,7 @@ pub(super) fn inspect_recoverable_work(root: &Path, repo: &Path) -> Result<Clone
         branches: unpublished_branches(repo)?,
         detached: stranded_heads(repo)?,
         dirty_worktrees: dirty_worktrees(root, repo)?,
+        broken_worktrees: broken_worktrees(repo)?,
     })
 }
 
@@ -3062,22 +3157,42 @@ struct Holds {
     main: Vec<String>,
 }
 
-fn holds_of(repo: &Path, branches: &[String]) -> Result<Holds> {
+/// Every holder of `branches`, resolved from the registrations before any
+/// discard mutates one of them.
+fn holds_of(repo: &Path, branches: &[String], account: &str) -> Result<Holds> {
     let main = repo.canonicalize()?;
+    let entries = worktree_entries(repo)?;
     let mut holds = Holds {
         worktrees: Vec::new(),
         main: Vec::new(),
     };
     for name in branches {
-        for worktree in worktrees(repo)? {
-            if current_branch(&worktree)?.as_deref() != Some(name.as_str()) {
+        for entry in &entries {
+            let worktree = &entry.path;
+            if entry.branch.as_deref() != Some(name.as_str()) {
                 continue;
+            }
+            // The registration holds its branch while nothing can be read
+            // inside it: Git refuses to delete a branch a registered checkout
+            // is on, and a broken checkout can be neither dirty-checked nor
+            // removed (#17224).
+            if let Some(why) = entry.breakage(&main) {
+                bail!(
+                    "worktree {} on discarded branch {name} can no longer be read ({why}); Git \
+                     refuses to delete a branch a registered worktree is on, and recover neither \
+                     repairs nor removes a broken checkout: {} before retrying",
+                    worktree.display(),
+                    repair_hint(why, worktree, account)
+                );
             }
             let is_main = worktree.canonicalize()? == main;
             // Every holding checkout is dirty-checked — the main checkout
             // included, since `prepare` leaves it on the requested branch:
             // a dirty holder of any kind refuses the whole discard.
-            if !git(&worktree, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty() {
+            let status = in_checkout(worktree, || {
+                git(worktree, &["status", "--porcelain=v1", "--untracked-files=all"])
+            })?;
+            if !status.is_empty() {
                 bail!(
                     "{} {} on discarded branch {} has uncommitted changes; resolve them by hand first",
                     if is_main { "main checkout" } else { "worktree" },
@@ -3088,7 +3203,7 @@ fn holds_of(repo: &Path, branches: &[String]) -> Result<Holds> {
             if is_main {
                 holds.main.push(name.clone());
             } else {
-                holds.worktrees.push((name.clone(), worktree));
+                holds.worktrees.push((name.clone(), worktree.clone()));
             }
         }
     }
@@ -3224,6 +3339,54 @@ pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
     head: Option<String>,
+    /// The branch the registration records; `None` on a detached HEAD.
+    branch: Option<String>,
+}
+
+/// Why a registered checkout cannot be read (#17224): its directory is gone.
+pub(super) const CHECKOUT_MISSING: &str = "its directory is missing";
+/// Why a registered checkout cannot be read (#17224): Git will not resolve
+/// it to this clone's registration of it, whether the `.git` link is lost or
+/// invalid, another repository answers in its place, or the registration
+/// itself is damaged.
+pub(super) const CHECKOUT_UNREADABLE: &str = "it can no longer be entered as this clone's checkout";
+
+/// The by-hand cure for a checkout recover refuses to touch (#17224): Git
+/// repairs a checkout that is still there, and only unregisters one that is
+/// not.
+fn repair_hint(why: &'static str, path: &Path, account: &str) -> String {
+    let path = crate::shell_quote::shell_quote(&path.display().to_string());
+    let account = crate::shell_quote::shell_quote(account);
+    if why == CHECKOUT_MISSING {
+        format!(
+            "remove its registration by hand (`accounts session attach {account}`, then \
+             `git worktree remove --force {path}`)"
+        )
+    } else {
+        format!(
+            "repair it by hand (`accounts session attach {account}`, then `git worktree repair \
+             {path}`)"
+        )
+    }
+}
+
+impl WorktreeEntry {
+    /// `Some(why)` when nothing can be read inside this checkout (#17224);
+    /// `repo` is the clone as Git names it. The main checkout answered the
+    /// listing itself. A linked one is readable only while Git still resolves
+    /// it to this clone's own registration of it; past that, Git fails
+    /// outright inside it — or, for a directory within the clone, walks up
+    /// and silently answers for the enclosing checkout.
+    pub(super) fn breakage(&self, repo: &Path) -> Option<&'static str> {
+        if self.path.canonicalize().is_ok_and(|path| path == repo) {
+            return None;
+        }
+        match linked_admin_dir(repo, &self.path) {
+            Ok(Some(_)) => None,
+            Err(_) if !self.path.is_dir() => Some(CHECKOUT_MISSING),
+            _ => Some(CHECKOUT_UNREADABLE),
+        }
+    }
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
@@ -3242,14 +3405,23 @@ fn parse_worktree_entries(listing: &str) -> Vec<WorktreeEntry> {
             let mut fields = record.split('\0');
             let path = PathBuf::from(fields.next()?.strip_prefix("worktree ")?);
             let mut head = None;
+            let mut branch = None;
             let mut locked = false;
             for field in fields {
                 if let Some(oid) = field.strip_prefix("HEAD ") {
                     head = oid.bytes().any(|byte| byte != b'0').then(|| oid.to_owned());
                 }
+                if let Some(r#ref) = field.strip_prefix("branch ") {
+                    branch = r#ref.strip_prefix("refs/heads/").map(str::to_owned);
+                }
                 locked |= field == "locked" || field.starts_with("locked ");
             }
-            Some(WorktreeEntry { path, locked, head })
+            Some(WorktreeEntry {
+                path,
+                locked,
+                head,
+                branch,
+            })
         })
         .collect()
 }
@@ -3289,6 +3461,115 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A Git repository inside a checkout that the checkout's own status never
+/// reports (#17651), or where the search for one stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NestedRepository {
+    /// A repository, by its bounded path relative to the checkout.
+    Found(String),
+    /// The bounded relative path where inspection failed, and the error.
+    Unreadable { path: String, error: String },
+}
+
+/// Search `checkout` for a Git repository that removing the checkout would
+/// delete (#17651). [`worktree_status`] cannot see one: status lists nothing
+/// under an ignored directory and never a `.git` entry, so a repository
+/// initialized under an ignored `target/` — or inside a tracked directory —
+/// leaves the checkout clean while its commits and edits exist nowhere else.
+///
+/// These shapes count, anywhere below the checkout's own `.git`:
+///
+/// - an entry named `.git`, whatever its type: a repository's directory, the
+///   gitfile of a checkout whose Git directory is elsewhere, or a link to
+///   one. Git tracks no path of that name, so nothing vouches for it;
+/// - a bare repository, including one with linked or separate storage. Both
+///   storage directories (`objects` and `refs`) also protect a repository
+///   with a damaged `HEAD`. With only one directory or with storage links,
+///   look for a Git `HEAD` to distinguish the layout from build output;
+/// - `HEAD` beside `commondir`, whose objects and refs live in the Git
+///   directory that file names. Neither file is read.
+///
+/// Committed bare fixtures count too: no parent commit vouches for what a
+/// repository can reach, so their checkouts are never reclaimed.
+pub(super) fn nested_repository(checkout: &Path) -> Option<NestedRepository> {
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let shown = || {
+            bounded_entry_name(if relative.as_os_str().is_empty() {
+                OsStr::new(".")
+            } else {
+                relative.as_os_str()
+            })
+        };
+        match directory_holds_repository(checkout, &relative, &mut pending) {
+            Ok(true) => return Some(NestedRepository::Found(shown())),
+            Ok(false) => {}
+            Err(error) => {
+                return Some(NestedRepository::Unreadable {
+                    path: shown(),
+                    error: error.to_string(),
+                })
+            }
+        }
+    }
+    None
+}
+
+fn directory_holds_repository(
+    checkout: &Path,
+    relative: &Path,
+    pending: &mut Vec<PathBuf>,
+) -> Result<bool> {
+    let dir = checkout.join(relative);
+    let nested = !relative.as_os_str().is_empty();
+    let mut head = None;
+    let mut common_dir = false;
+    let mut storage_dirs = 0;
+    let mut linked_storage = false;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" {
+            if nested {
+                return Ok(true);
+            }
+            continue;
+        }
+        let kind = entry.file_type()?;
+        match name.to_str() {
+            Some("HEAD") => head = Some(kind),
+            Some("commondir") => common_dir = true,
+            Some("objects" | "refs") if kind.is_symlink() => linked_storage = true,
+            Some("objects" | "refs") if kind.is_dir() => storage_dirs += 1,
+            _ => {}
+        }
+        if kind.is_dir() {
+            pending.push(relative.join(name));
+        }
+    }
+    Ok(nested
+        && (storage_dirs == 2
+            || common_dir && head.is_some()
+            || (storage_dirs > 0 || linked_storage) && has_git_head(&dir, head)?))
+}
+
+/// Git writes HEAD as a symbolic ref or a detached object ID. Older Git
+/// layouts can use a symlink. Recognize the link without opening its target.
+fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<bool> {
+    let Some(kind) = kind else { return Ok(false) };
+    if !kind.is_file() {
+        return Ok(kind.is_symlink());
+    }
+    // A symbolic HEAD starts with its ref prefix. Bound the read because a
+    // candidate named HEAD may instead be a large build artifact.
+    let bytes = read_admin_prefix(&dir.join("HEAD"), 256).map_err(std::io::Error::other)?;
+    let head = bytes.trim_ascii_end();
+    Ok(is_object_id(head)
+        || head
+            .strip_prefix(b"ref:")
+            .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
+}
+
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
     for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;
@@ -3324,29 +3605,34 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
 }
 
 /// Every worktree of the clone (the main checkout included) that
-/// [`worktree_status`] calls dirty, with its counts (#14458).
+/// [`worktree_status`] calls dirty, with its counts (#14458). A checkout that
+/// can no longer be read is neither: nothing is run inside it, and the
+/// listing reports it apart (#17224).
 fn dirty_worktrees(root: &Path, repo: &Path) -> Result<Vec<DirtyWorktree>> {
     let root = root.canonicalize()?;
     let main = repo.canonicalize()?;
     let mut dirty = Vec::new();
-    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
-        let status = worktree_status(&path)?;
+    for entry in worktree_entries(repo)? {
+        if entry.breakage(&main).is_some() {
+            continue;
+        }
+        let path = &entry.path;
+        let status = in_checkout(path, || worktree_status(path))?;
         if status.is_empty() {
             continue;
         }
         let untracked = status.iter().filter(|line| line.starts_with("?? ")).count();
-        let branch = current_branch(&path)?;
         let canonical = path.canonicalize()?;
-        let unpublished = ahead_of_origin(&path, "HEAD")?;
+        let unpublished = in_checkout(path, || ahead_of_origin(path, "HEAD"))?;
         dirty.push(DirtyWorktree {
             path: path.display().to_string(),
-            branch,
+            branch: entry.branch.clone(),
             tracked: status.len() - untracked,
             untracked,
             unpublished,
             discardable: canonical != main
                 && canonical.starts_with(&root)
-                && !locked
+                && !entry.locked
                 && unpublished == 0,
         });
     }
@@ -3361,6 +3647,7 @@ fn named_worktrees(
     repo: &Path,
     named: &[PathBuf],
     ignored: &mut Vec<String>,
+    account: &str,
 ) -> Result<Vec<PathBuf>> {
     let root = root.canonicalize()?;
     let main = repo.canonicalize()?;
@@ -3395,7 +3682,17 @@ fn named_worktrees(
         if !canonical.starts_with(&root) {
             bail!("worktree points outside the private volume; refuse removal");
         }
-        let unpublished = ahead_of_origin(path, "HEAD")?;
+        // Git cannot remove a checkout it can no longer enter, and nothing
+        // read inside this one would be its own state (#17224).
+        if let Some(why) = entry.breakage(&main) {
+            bail!(
+                "worktree {} can no longer be read ({why}); recover cannot tell what it holds, so \
+                 it removes neither it nor its registration: {} before retrying",
+                path.display(),
+                repair_hint(why, path, account)
+            );
+        }
+        let unpublished = in_checkout(path, || ahead_of_origin(path, "HEAD"))?;
         if unpublished > 0 {
             bail!(
                 "worktree {} carries {unpublished} unpublished commit(s); save or publish them before removing the worktree",
@@ -3661,6 +3958,106 @@ mod git_failure_cause_tests {
     }
 }
 
+/// #17694: which `GIT_*` variables a workspace Git child sees.
+#[cfg(test)]
+mod inherited_environment_tests {
+    use super::*;
+
+    const REPO_ENV: &str = "LOOM_TEST_INHERITED_GIT_REPO";
+
+    /// Run by [`git_sees_only_the_variables_its_caller_set`] in its own
+    /// process, which inherited an `inherited` value for each variable a
+    /// caller sets, and for some no caller does.
+    #[test]
+    #[ignore = "run in a child process by git_sees_only_the_variables_its_caller_set"]
+    fn environment_child() {
+        let Some(repo) = std::env::var_os(REPO_ENV).map(PathBuf::from) else {
+            return;
+        };
+        // An alias prints the environment Git itself was given.
+        let print = ["-c", "alias.print-env=!env", "print-env"];
+        let git_variables = |printed: String| -> Vec<String> {
+            printed
+                .lines()
+                .filter(|line| line.starts_with("GIT_"))
+                .map(str::to_owned)
+                .collect()
+        };
+        let plain = git_variables(git(&repo, &print).unwrap());
+        assert!(plain.iter().any(|line| line == "GIT_TERMINAL_PROMPT=0"), "{plain:?}");
+        assert!(!plain.iter().any(|line| line.contains("inherited")), "{plain:?}");
+
+        let canonical = "https://github.com/o/r.git";
+        let relay = RelayRead::from_env_for(canonical, &|name| match name {
+            "LOOM_PRIVATE_GIT_RELAY_URL" => Some("https://relay.example.invalid/o/r.git".into()),
+            "LOOM_PRIVATE_GIT_RELAY_HEADER" => Some("Authorization: Bearer k".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let mut set = relay.git_env(canonical);
+        let objects = repo.join(".git/objects").to_str().unwrap().to_owned();
+        set.extend([
+            ("GIT_OBJECT_DIRECTORY".to_owned(), objects),
+            ("GIT_NO_REPLACE_OBJECTS".to_owned(), "1".to_owned()),
+            ("GIT_GRAFT_FILE".to_owned(), "/dev/null".to_owned()),
+        ]);
+        let routed = git_variables(git_envs(&repo, &print, &set, &[]).unwrap());
+        for (name, value) in &set {
+            let line = format!("{name}={value}");
+            assert!(routed.contains(&line), "missing {line} in {routed:?}");
+        }
+        assert!(!routed.iter().any(|line| line.contains("inherited")), "{routed:?}");
+        // And Git acts on the route.
+        let url = git_envs(&repo, &["ls-remote", "--get-url", canonical], &set, &[]).unwrap();
+        assert_eq!(url.trim(), "https://relay.example.invalid/o/r.git");
+    }
+
+    #[test]
+    fn git_sees_only_the_variables_its_caller_set() {
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        crate::test_git_helpers::run(temp.path(), &["init", "-b", "main"]);
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                &format!("{module}::environment_child"),
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(REPO_ENV, temp.path())
+            // One pair more than the relay's route sets.
+            .env("GIT_CONFIG_COUNT", "4");
+        for index in 0..4 {
+            child
+                .env(format!("GIT_CONFIG_KEY_{index}"), "loom.inherited")
+                .env(format!("GIT_CONFIG_VALUE_{index}"), "inherited");
+        }
+        for name in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_AUTHOR_NAME",
+            "GIT_GRAFT_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_TERMINAL_PROMPT",
+        ] {
+            child.env(name, "inherited");
+        }
+        let output = child
+            .env("GIT_CONFIG_PARAMETERS", "'loom.inherited'='inherited'")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// #15397: the capabilities report is read-only JSON a host parses with
 /// serde, so its shape is pinned here — including that it is NOT part of
 /// `bundle::Report` (whose `deny_unknown_fields` an older host would reject).
@@ -3671,7 +4068,10 @@ mod capabilities_tests {
     #[test]
     fn the_report_names_sealed_trust_and_the_control_version_is_unchanged() {
         let report = serde_json::to_value(capabilities()).unwrap();
-        assert_eq!(report, serde_json::json!({"sealed_trust": true}));
+        assert_eq!(
+            report,
+            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+        );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.
         let control: serde_json::Value = serde_json::to_value(bundle::Report {

@@ -212,12 +212,11 @@ _emit_installed_files_manifest() {
   local internal_skip_paths
   internal_skip_paths="$(_read_loom_internal_skip_list "$defaults_dir")"
 
-  # The manifest skips the vendored guard when the canonical guard satisfies
-  # the shipped dispatcher (#4041, #17473). This keeps metadata reconciliation
-  # and uninstall aligned with the installed files (#3287).
+  # The manifest skips the vendored guard when a copied canonical guard replaces
+  # it, by the installers' own rule (#4041, #17473, #17668). This keeps metadata
+  # reconciliation and uninstall aligned with the installed files (#3287).
   local _canonical_guard_present=false
-  local _canonical_guard="${TARGET_PATH:-}/.claude/skills/repo/hooks/guard-destructive.sh"
-  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_compatible "$_canonical_guard"; then
+  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_replaces_vendored "$TARGET_PATH"; then
     _canonical_guard_present=true
   fi
 

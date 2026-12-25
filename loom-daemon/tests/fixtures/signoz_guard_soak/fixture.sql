@@ -73,6 +73,27 @@
 --
 -- T9  outside the window entirely: V_pre (bash) and S_pre (Rust) on
 --     2026-12-06, the day before `since` -- in no section.
+--
+-- The sample (#17568, header note 3 of the query). Three rows above are
+-- marked as sample members, so the review sections' figures do not move:
+--   S10 sampled=true sample_p=0.1   (an unusual call the draw also selected)
+--   S22 sampled=true sample_p=0.1   (a member with no timing)
+--   S17 sampled=true sample_p=0.02  (a member of an earlier cohort)
+-- and one as recorded by the rule alone:
+--   S21 sampled=false sample_p=0.1  (unusual, not selected)
+-- Every other row above predates the sample: no `loom.guard.sampled`, no
+-- `loom.guard.sample_p`, unusual by the rule.
+--
+-- T10 step-builder-107-1, org/one, builder -- sampled CLEAN allows at p = 0.1:
+--   C1..C5 verdict=allow bash=allow agree=true parse=understood, eval_us
+--       20, 40, 60, 80, 100. Nothing but the draw records them.
+--   D1 a DEADLINE RECORD: loom.guard.deadline=true, sample_p=0.1, a command
+--       hash, the identity, and no verdict, rule, parse or timing.
+--
+-- T11 step-builder-108-1, org/three, builder -- a second cohort at p = 0.02,
+--     so the window mixes two probabilities:
+--   C6..C8 sampled clean allows, eval_us 1000, 2000, 3000.
+--   D2 a deadline record at p = 0.02.
 
 CREATE DATABASE IF NOT EXISTS signoz_traces;
 
@@ -167,9 +188,9 @@ INSERT INTO signoz_traces.signoz_index_v3
      status_code_string, attributes_string)
 VALUES
 ('2026-12-15 14:00:00.000000000', 'T5', 'S10', '', 'guard.shadow', 0, 'Ok',
- {'loom.guard.verdict': 'deny', 'loom.guard.rule': 'catastrophic:rm-root', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000010', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '110', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
+ {'loom.guard.verdict': 'deny', 'loom.guard.rule': 'catastrophic:rm-root', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000010', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '110', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
 ('2026-12-15 14:00:00.000000000', 'T5', 'S10', '', 'guard.shadow', 0, 'Ok',
- {'loom.guard.verdict': 'deny', 'loom.guard.rule': 'catastrophic:rm-root', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000010', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '110', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
+ {'loom.guard.verdict': 'deny', 'loom.guard.rule': 'catastrophic:rm-root', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000010', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '110', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
 ('2026-12-15 14:05:00.000000000', 'T5', 'S11', '', 'guard.shadow', 0, 'Ok',
  {'loom.guard.verdict': 'ask', 'loom.guard.rule': 'catastrophic:force-push-default-implicit', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000011', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '95', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
 ('2026-12-15 14:10:00.000000000', 'T5', 'S12', '', 'guard.shadow', 0, 'Ok',
@@ -183,7 +204,7 @@ VALUES
 ('2026-12-15 14:21:00.000000000', 'T5', 'S16', '', 'guard.shadow', 0, 'Ok',
  {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'unresolved', 'loom.guard.unresolved': 'rm-target', 'loom.guard.command_sha': 'c00000000016', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '300', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
 ('2026-12-15 14:22:00.000000000', 'T5', 'S17', '', 'guard.shadow', 0, 'Ok',
- {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'failed', 'loom.guard.unresolved': 'parse-error', 'loom.guard.command_sha': 'c00000000017', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '5000', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'failed', 'loom.guard.unresolved': 'parse-error', 'loom.guard.command_sha': 'c00000000017', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '5000', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.02', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'}),
 ('2026-12-15 14:30:00.000000000', 'T5', 'S18', '', 'guard.shadow', 0, 'Ok',
  {'loom.guard.verdict': 'deny', 'loom.guard.rule': 'catastrophic:gh-repo-delete', 'loom.guard.category': 'catastrophic', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000018', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '85', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-105-1'});
 
@@ -211,9 +232,9 @@ INSERT INTO signoz_traces.signoz_index_v3
      status_code_string, attributes_string)
 VALUES
 ('2026-12-15 15:00:00.000000000', 'T8', 'S21', '', 'guard.shadow', 0, 'Ok',
- {'loom.guard.verdict': 'allow', 'loom.guard.rule': 'catastrophic:fork-bomb', 'loom.guard.category': 'catastrophic', 'loom.guard.would': 'deny', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000021', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '100', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one'}),
+ {'loom.guard.verdict': 'allow', 'loom.guard.rule': 'catastrophic:fork-bomb', 'loom.guard.category': 'catastrophic', 'loom.guard.would': 'deny', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000021', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '100', 'loom.guard.sampled': 'false', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one'}),
 ('2026-12-15 15:01:00.000000000', 'T8', 'S22', '', 'guard.shadow', 0, 'Ok',
- {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'unresolved', 'loom.guard.unresolved': 'interpreter-payload', 'loom.guard.command_sha': 'c00000000022', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one'});
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'unresolved', 'loom.guard.unresolved': 'interpreter-payload', 'loom.guard.command_sha': 'c00000000022', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one'});
 
 -- T9: the day before the window.
 INSERT INTO signoz_traces.signoz_index_v3
@@ -224,3 +245,35 @@ VALUES
  {'loom.guard.verdict': 'deny', 'loom.guard.category': 'catastrophic', 'loom.guard.rule': 'catastrophic:rm:h999999999999', 'loom.guard.command_sha': 'c00000000099', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-100-1'}),
 ('2026-12-06 23:00:00.100000000', 'T9', 'Spre', '', 'guard.shadow', 0, 'Ok',
  {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000099', 'loom.guard.bash_verdict': 'deny', 'loom.guard.bash_rule': 'catastrophic:rm:h999999999999', 'loom.guard.agree': 'false', 'loom.guard.eval_us': '1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-100-1'});
+
+-- T10: sampled clean allows at p = 0.1, and a deadline record.
+INSERT INTO signoz_traces.signoz_index_v3
+    (timestamp, trace_id, span_id, parent_span_id, name, duration_nano,
+     status_code_string, attributes_string)
+VALUES
+('2026-12-16 10:00:00.000000000', 'T10', 'C1', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000051', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '20', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'}),
+('2026-12-16 10:00:01.000000000', 'T10', 'C2', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000052', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '40', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'}),
+('2026-12-16 10:00:02.000000000', 'T10', 'C3', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000053', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '60', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'}),
+('2026-12-16 10:00:03.000000000', 'T10', 'C4', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000054', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '80', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'}),
+('2026-12-16 10:00:04.000000000', 'T10', 'C5', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000055', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '100', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.1', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'}),
+('2026-12-16 10:00:05.000000000', 'T10', 'D1', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.deadline': 'true', 'loom.guard.sample_p': '0.1', 'loom.guard.command_sha': 'c00000000031', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/one', 'loom.sweep_id': 'step-builder-107-1'});
+
+-- T11: a second cohort at p = 0.02, and its deadline record.
+INSERT INTO signoz_traces.signoz_index_v3
+    (timestamp, trace_id, span_id, parent_span_id, name, duration_nano,
+     status_code_string, attributes_string)
+VALUES
+('2026-12-18 10:00:00.000000000', 'T11', 'C6', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000061', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '1000', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.02', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-108-1'}),
+('2026-12-18 10:00:01.000000000', 'T11', 'C7', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000062', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '2000', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.02', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-108-1'}),
+('2026-12-18 10:00:02.000000000', 'T11', 'C8', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.verdict': 'allow', 'loom.guard.parse': 'understood', 'loom.guard.command_sha': 'c00000000063', 'loom.guard.bash_verdict': 'allow', 'loom.guard.agree': 'true', 'loom.guard.eval_us': '3000', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '0.02', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-108-1'}),
+('2026-12-18 10:00:03.000000000', 'T11', 'D2', '', 'guard.shadow', 0, 'Ok',
+ {'loom.guard.deadline': 'true', 'loom.guard.sample_p': '0.02', 'loom.guard.command_sha': 'c00000000041', 'loom.role': 'builder', 'loom.runtime': 'claude', 'loom.repo': 'org/three', 'loom.sweep_id': 'step-builder-108-1'});

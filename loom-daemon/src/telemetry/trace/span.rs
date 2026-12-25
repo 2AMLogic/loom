@@ -126,9 +126,11 @@ pub enum SpanName {
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
     /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
-    /// the enforcing bash guard (epic #17177): recorded only when the Rust
-    /// guard would act, could not fully read the command, or disagrees with
-    /// bash. Never the command, its paths or a reason text.
+    /// the enforcing bash guard (epic #17177): recorded when the Rust guard
+    /// would act, could not fully read the command, disagrees with bash, or
+    /// the evaluation was drawn into the fixed-probability sample (#17568);
+    /// the same span, marked, records an evaluation the deadline ended.
+    /// Never the command, its paths or a reason text.
     #[serde(rename = "guard.shadow")]
     GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's
@@ -233,6 +235,11 @@ pub enum SpanName {
     /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
     #[serde(rename = "doctor_grant.expired")]
     DoctorGrantExpired,
+    /// A cycle grant standing at the PR's head that the draw refused (Issue
+    /// #17778): an instant span, its own root, as `doctor_grant.issued`,
+    /// naming the reason it admits no Doctor step.
+    #[serde(rename = "doctor_grant.refused")]
+    DoctorGrantRefused,
 }
 
 impl SpanName {
@@ -288,6 +295,7 @@ impl SpanName {
             Self::DoctorGrantIssued => "doctor_grant.issued",
             Self::DoctorGrantConsumed => "doctor_grant.consumed",
             Self::DoctorGrantExpired => "doctor_grant.expired",
+            Self::DoctorGrantRefused => "doctor_grant.refused",
         }
     }
 }
@@ -456,7 +464,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 || crate::role_runner::ratification_lane::DECISION_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
-                && value.len() <= 256
+                && value.len() <= super::MAX_ATTRIBUTE_VALUE_BYTES
                 && !value.chars().any(char::is_control)
         })
         .map(|(key, value)| (key.clone(), value.clone()))

@@ -17,7 +17,11 @@
 //! the tick's dispatch plan, labelled `shard_count`. It is emitted only when
 //! sharding is configured and the index is known: an unsharded host, a tick
 //! without a plan, or an unknown index exports no point (absent stays absent,
-//! never a `0` that would read as "shard 0").
+//! never a `0` that would read as "shard 0"). The batch also carries
+//! `loom.queue.seen` and `loom.dispatch.candidates` (the listed backlog) and,
+//! beside them, `loom.dispatch.eligible` (#17721): the backlog that passed
+//! every per-item skip reason, so it is runnable work however the tick then
+//! deferred it.
 //!
 //! Every disposition is emitted every tick, **zeros included**, so an empty
 //! queue reads as `0` and not as a missing series. A missing series then
@@ -33,6 +37,18 @@ use crate::work_finder::TickReport;
 
 fn int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Whether a row's item is eligible (#17721): it passed every per-item skip
+/// reason, so only a capacity-style limit can still hold it. An undrawn row
+/// (the listed snapshot) is one, since the weighing's exclusions keep every
+/// skipped item out of the pool; a refusal the spawn makes later lowers the
+/// count at completion. A row already running elsewhere is not.
+fn eligible(disposition: Option<QueueDisposition>) -> bool {
+    match disposition {
+        None | Some(QueueDisposition::Dispatched) => true,
+        Some(d) => d.state() == "ready",
+    }
 }
 
 /// The `already_landed` evidence tokens `loom.queue.already_landed` names
@@ -98,6 +114,14 @@ fn batch_points<'a>(
     // count. Publish it in the same envelope as the queue it describes,
     // including the pre-draw snapshot.
     points.push(MetricPoint::int(MetricName::DispatchCandidates, int(seen)));
+    // #17721: the runnable part of that backlog, on the same clock.
+    points.push(MetricPoint::int(
+        MetricName::DispatchEligible,
+        int(rows
+            .clone()
+            .filter(|(disposition, _)| eligible(*disposition))
+            .count()),
+    ));
     points.extend(already_landed_points(rows));
     points
 }

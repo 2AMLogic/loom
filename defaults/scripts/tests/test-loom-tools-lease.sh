@@ -86,16 +86,18 @@ mkdir -p "$BIN" "$T/home" "$T/forge"
 ln -s "$TOOLS_SRC" "$BIN/loom-tools"
 FORGE="$T/forge"
 
-# A stateful stub forge: comments live in $FORGE/comments.json. POST appends
-# a comment authored by the fleet App family (trusted by the real predicate),
-# PATCH refreshes updated_at (the lease's liveness signal), GET filters with
-# the caller's own jq program.
+# A stateful stub forge: comments live in $FORGE/comments.json. POST (the
+# scripts' `-F body=@-`, or the native publisher's `--input <json>`, #17628)
+# appends a comment authored by the fleet App family (trusted by the real
+# predicate), PATCH refreshes updated_at (the lease's liveness signal), DELETE
+# removes one comment (a losing strict publisher's own), GET filters with the
+# caller's own jq program.
 cat > "$BIN/gh" <<'STUB'
 #!/usr/bin/env bash
 D="${LOOM_TEST_FORGE:?stub gh: LOOM_TEST_FORGE not set}"
 [[ "$1" == "api" ]] || { echo "stub gh: unhandled: $*" >&2; exit 3; }
 shift
-method="GET"; path=""; jq_filter=""; body=""; have_body=""; include=0
+method="GET"; path=""; jq_filter=""; body=""; have_body=""; include=0; input_file=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --method|-X) method="$2"; shift 2 ;;
@@ -104,10 +106,18 @@ while [[ $# -gt 0 ]]; do
     --jq) jq_filter="$2"; shift 2 ;;
     -f|-F) [[ "${2:-}" == body=* ]] && { body="${2#body=}"; have_body=1; }; shift 2 ;;
     -H|--header|--hostname) shift 2 ;;
+    --input) input_file="$2"; shift 2 ;;
     *) [[ -n "$path" ]] || path="$1"; shift ;;
   esac
 done
 [[ "$body" == "@-" ]] && body="$(cat)"
+# #17628: the native publisher writes through the shared comment writer,
+# `gh api <path> --input <file>` with a JSON body and no explicit method,
+# which gh sends as POST.
+if [[ -n "$input_file" ]]; then
+  body="$(jq -r .body "$input_file")"; have_body=1
+  [[ "$method" != GET ]] || method=POST
+fi
 echo "$method $path" >> "$D/calls.log"
 echo "gateway=${LOOM_GH_GATEWAY_DIR-<unset>}" >> "$D/env.log"
 printf '%s %s %s\n' "$method" "$path" "${GH_CONFIG_DIR-<unset>}" >> "$D/routes.log"
@@ -157,6 +167,7 @@ if [[ -n "${LOOM_TEST_PROFILES:-}" ]]; then
   esac
   printf '%s %s\n' "$identity" "${operation:-unexpected}" >> "$D/identity-routes.log"
 fi
+[[ -n "$operation" ]] || echo "${identity:-unknown} $method $path" >> "$D/unclassified.log"
 if [[ "$operation" == permissions ]]; then
   echo '{"push":true}'; exit 0
 fi
@@ -181,6 +192,13 @@ if [[ "$method" == "POST" && "$path" == repos/*/issues/*/comments ]]; then
     "$D/comments.json" > "$D/c.tmp" && mv "$D/c.tmp" "$D/comments.json"
   echo "POST $path" >> "$D/posts.log"
   echo "{\"id\": $n}"; exit 0
+fi
+if [[ "$method" == "DELETE" && "$path" == repos/*/issues/comments/* ]]; then
+  id="${path##*/}"
+  jq --argjson id "$id" 'map(select(.id != $id))' "$D/comments.json" > "$D/c.tmp" \
+    && mv "$D/c.tmp" "$D/comments.json"
+  echo "DELETE $path" >> "$D/deletes.log"
+  exit 0
 fi
 if [[ "$method" == "PATCH" && "$path" == repos/*/issues/comments/* ]]; then
   id="${path##*/}"
@@ -230,7 +248,8 @@ reset_forge() {
     rm -f "$FORGE"/comments.json "$FORGE"/comments-fail "$FORGE"/posts.log "$FORGE"/patches.log \
         "$FORGE"/calls.log "$FORGE"/env.log "$FORGE"/renew-bins.log "$FORGE"/issue-state \
         "$FORGE"/[a-z]*-pulls.json "$FORGE"/routes.log "$FORGE"/wrong-repo \
-        "$FORGE"/pulls-fail "$FORGE"/timeline.json "$FORGE"/identity-routes.log
+        "$FORGE"/pulls-fail "$FORGE"/timeline.json "$FORGE"/identity-routes.log \
+        "$FORGE"/deletes.log "$FORGE"/unclassified.log
     rm -rf "$LOOM_LEASE_RENEW_STATE_DIR" "$CO/.loom/logs" 2> /dev/null || true
 }
 count_lines() { if [[ -f "$1" ]]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
@@ -463,7 +482,7 @@ check_routes() {
         case "$op" in
             comments|state) expected="$reader" ;;
             permissions|publish|renew|yield) expected="$writer" ;;
-            *) echo "unexpected forge operation: $actual $op"; failed=1; continue ;;
+            *) echo "unexpected forge operation: $actual $op ($(grep "^$actual " "$FORGE/unclassified.log" 2> /dev/null | sort -u | tr '\n' ';'))"; failed=1; continue ;;
         esac
         if [[ "$actual" != "$expected" ]]; then
             echo "$op used $actual, expected $expected"

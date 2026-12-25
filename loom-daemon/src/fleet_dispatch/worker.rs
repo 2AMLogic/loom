@@ -46,6 +46,15 @@
 //! one probe write lands; this host leaves the draw for the rest of the tick
 //! either way.
 //!
+//! A **deferred lease comment** (#17576, the operator's `defer-write`
+//! ruling): a merge, a review or a fix starts on the captain's grant while
+//! that gate stands. [`claim`] asks with `defer_lease` for such a step, and
+//! the grant comes back with [`Grant::lease_deferred`]: the step engine then
+//! runs the claim's checks without the comment and spawns, and writes the
+//! comment afterwards through the gate a direct write passes
+//! ([`super::write_permit`]). An older captain never defers: it refuses
+//! `write_held` as before, and the step waits.
+//!
 //! A step compared by input (#16722) sends its kind and the fingerprint its
 //! draw computed with the claim, the grant keeps them, and [`release`] sends
 //! them again when the run ended in one of the no-progress outcomes
@@ -249,6 +258,18 @@ pub struct Grant {
     /// The kind and inputs the claim sent (#16722), for the release. Boxed:
     /// most grants have none, and [`Ask`] carries a grant by value.
     inputs: Option<Box<Inputs>>,
+    /// #17576: the captain granted this claim through a closed write gate,
+    /// so the step starts without its lease comment and the worker writes
+    /// the comment afterwards.
+    lease_deferred: bool,
+}
+
+impl Grant {
+    /// #17576: this grant deferred its lease comment.
+    #[must_use]
+    pub fn lease_deferred(&self) -> bool {
+        self.lease_deferred
+    }
 }
 
 /// What a grant says about the attempt it replaces (#12875): the
@@ -451,7 +472,7 @@ fn repo_of(root: &Path) -> String {
 /// A claim answer, typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    Granted(String, Option<GrantLineage>),
+    Granted(String, Option<GrantLineage>, bool),
     Refused(RefusalReason, Refusal),
 }
 
@@ -470,7 +491,7 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
             }),
             _ => None,
         };
-        Some(Decision::Granted(id, lineage))
+        Some(Decision::Granted(id, lineage, r.lease_deferred))
     } else {
         Some(Decision::Refused(
             r.reason.unwrap_or(RefusalReason::Other),
@@ -488,9 +509,12 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
 
 /// Ask the captain whether this host may claim `item` for `role` in `root`
 /// (module docs), sending `inputs` when the step has them (#16722). Blocks
-/// for at most about [`client::CALL_TIMEOUT`].
+/// for at most about [`client::CALL_TIMEOUT`]. With `defer`, the host asks to
+/// start the step without its lease comment if the captain's write gate
+/// stands (#17576): the caller sends it only for a step that can
+/// ([`proto::defers_lease`]) and needs no lease comment before it starts.
 #[must_use]
-pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>) -> Ask {
+pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, defer: bool) -> Ask {
     let Some(url) = host_endpoint(root) else {
         return Ask::Off;
     };
@@ -502,6 +526,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>) ->
         repo: repo_of(root),
         item: u64::from(item),
         step: role.as_str().to_string(),
+        defer_lease: defer.then_some(true),
         fingerprint: inputs.map(|i| i.fingerprint.clone()),
         kind: inputs.map(|i| i.kind.clone()),
     };
@@ -556,12 +581,19 @@ fn ask(
             // #17558: a grant, a refusal and `grace` are all answers.
             overlay::apply_answer(&dispatch_root(root), &url, burst);
             match decision {
-                Decision::Granted(assignment_id, lineage) => {
+                Decision::Granted(assignment_id, lineage, lease_deferred) => {
                     observe(true, None);
                     facts.status = Some(200);
                     facts.result = client::RESULT_GRANTED;
                     facts.server_epoch = Some(epoch);
                     facts.assignment_id = Some(assignment_id.clone());
+                    if lease_deferred {
+                        log::info!(
+                            "fleet_dispatch: claim of {} #{item} granted with its lease comment \
+                             deferred (#17576)",
+                            request.repo
+                        );
+                    }
                     Ask::Granted(Grant {
                         assignment_id,
                         url,
@@ -570,6 +602,7 @@ fn ask(
                         step: request.step,
                         lineage,
                         inputs: inputs.cloned().map(Box::new),
+                        lease_deferred,
                     })
                 }
                 Decision::Refused(reason, refusal) => {
@@ -1351,6 +1384,9 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         host_id: host_id(),
         free_slots,
         roles_ok: roles_ok.to_vec(),
+        // #17576: this build starts a merge, a review or a fix without its
+        // lease comment; the captain offers only those while the gate stands.
+        defer_lease: Some(true),
     };
     let started = Instant::now();
     let answer = client::post_blocking::<_, NextResponse>(&url, proto::NEXT_PATH, &request);
@@ -1422,6 +1458,7 @@ fn candidates_of(url: &str, resp: &NextResponse) -> Vec<Candidate> {
             step: a.step.clone(),
             lineage: None,
             inputs: None,
+            lease_deferred: a.lease_deferred,
         };
         match (a.step.parse::<StepRole>(), a.assignment_id.is_empty()) {
             (Ok(step), false) if u32::try_from(a.item).is_ok() => out.push(Candidate {

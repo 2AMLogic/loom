@@ -20,15 +20,17 @@ use super::gather_budget::{
     deadline_passed, millis, GatherWalk, SpawnParts, Starvation, TickPasses, TickPhases,
     GUARANTEED_FLOOR,
 };
-use super::item_draw::{weigh, Exclusion, ItemWeights, PoolKnobs, WeighContext};
+use super::item_draw::{weigh, DrawInput, Exclusion, ItemWeights, PoolKnobs, WeighContext};
 use super::spawn_wait::{SpawnWait, SpawnsInFlight, HOLD_SPAWN_WAIT};
 use super::stage_entry::{default_cache_path, StageEntryProvider, DEFAULT_EVENTS_BUDGET};
 use super::tick::{self, SeedBase, SpawnResult, StepSpawner, StepTickLimits, StepWorkspace};
 use crate::forge_bucket_book::{self, BucketKey};
 use crate::step_role::StepRole;
+use crate::sweep_registry::step_spawn::draw_claims::DrawClaims;
 use crate::sweep_registry::step_spawn::{StepRefusal, StepSpawnRequest, StepSpawnTimings};
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::ops::{MetricName, MetricPoint};
+use crate::work_finder::affected_files::Surfaces;
 use crate::work_finder::halt_cause::HaltCause;
 use crate::work_finder::step_item::{Lane, Step};
 use crate::work_finder::{RedMainLane, RegistryDispatcher, TickReport};
@@ -108,6 +110,31 @@ pub fn shape_pool(
     held
 }
 
+/// The same-tick file-overlap gate's view of a listed workspace (#9781,
+/// #17750): every item's `## Affected Files` paths, and the surface the
+/// repo's in-flight and `loom:building` items occupy. Pure.
+pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
+    let mut surfaces = Surfaces::default();
+    for input in inputs {
+        let Some(surface) = &input.surface else {
+            continue;
+        };
+        let Some(number) = input.item.issue.or(input.item.pr) else {
+            continue;
+        };
+        surfaces.surfaces.insert(number, surface.clone());
+        let occupying = claims.items.contains(&number)
+            || input
+                .labels
+                .iter()
+                .any(|l| l == crate::work_finder::BUILDING_LABEL);
+        if occupying {
+            surfaces.occupied.extend(surface.iter().cloned());
+        }
+    }
+    surfaces
+}
+
 /// Probe the installed helper once for this workspace's remaining Builders.
 /// A repair takes effect at the next draw. Spawn checks again before claiming.
 pub(super) fn exclude_incompatible_builders(
@@ -168,8 +195,13 @@ pub fn actionable_point(
 }
 
 /// The step tick's state across ticks: the stage-entry provider's cache,
-/// and where the next gather starts (#12074).
+/// where the next gather starts (#12074), and the host's one budget the
+/// tick shares with the role runner (#17548).
 pub struct StepDriver {
+    /// The host's one concurrency budget, shared with the role runner: the
+    /// tick counts the role runs against it and reserves each spawn's slot
+    /// on it.
+    budget: Arc<crate::host_budget::HostBudget>,
     discovery: crate::discovery::Discovery,
     provider: StageEntryProvider,
     next_start: usize,
@@ -187,11 +219,31 @@ pub struct StepDriver {
     /// the tick that started them (#14560).
     spawn_wait: SpawnWait,
     spawns: SpawnsInFlight,
+    /// The Curator intake reconcile pass (#10041), run once per root before
+    /// the tick's gather (#17750): `intake_reconcile::maybe_run`.
+    intake: fn(&Path, &Path) -> usize,
 }
 
-impl Default for StepDriver {
-    fn default() -> Self {
+impl StepDriver {
+    /// A driver drawing its slots from `budget`, the daemon's shared host
+    /// budget (#17548).
+    #[must_use]
+    pub fn new(budget: Arc<crate::host_budget::HostBudget>) -> Self {
+        Self::with_budget(budget)
+    }
+
+    /// A driver on its own unbounded budget: the tick's `maxConcurrent` and
+    /// the registries' occupancy alone bound it, as before #17548.
+    #[cfg(test)]
+    #[must_use]
+    pub fn unbounded() -> (Self, Arc<crate::host_budget::HostBudget>) {
+        let budget = Arc::new(crate::host_budget::HostBudget::new(usize::MAX));
+        (Self::with_budget(Arc::clone(&budget)), budget)
+    }
+
+    fn with_budget(budget: Arc<crate::host_budget::HostBudget>) -> Self {
         Self {
+            budget,
             discovery: crate::discovery::Discovery::default(),
             provider: StageEntryProvider::load(default_cache_path(), DEFAULT_EVENTS_BUDGET),
             next_start: 0,
@@ -201,7 +253,17 @@ impl Default for StepDriver {
             champion_gates: HashMap::new(),
             spawn_wait: SpawnWait::default(),
             spawns: SpawnsInFlight::default(),
+            intake: crate::intake_reconcile::maybe_run,
         }
+    }
+}
+
+#[cfg(test)]
+impl Default for StepDriver {
+    /// [`StepDriver::unbounded`]. Tests of the shared budget build with
+    /// [`StepDriver::new`] instead.
+    fn default() -> Self {
+        Self::unbounded().0
     }
 }
 
@@ -231,6 +293,9 @@ struct RegistrySpawner {
 struct SpawnContext {
     registries: Vec<Arc<Mutex<SweepRegistry>>>,
     roots: Vec<PathBuf>,
+    /// The host's one budget (#17548): each attempt reserves its slot on it
+    /// before the claim and releases it once the claim landed or failed.
+    budget: Arc<crate::host_budget::HostBudget>,
     /// Mirror mode only (`forge.mirror.discovery = worklist`, #12318).
     recheck: Option<crate::discovery::recheck::Shared>,
     /// Evidence captured before applying the per-route draw gate.
@@ -250,9 +315,15 @@ impl StepSpawner for RegistrySpawner {
         if crate::rate_limit_breaker::global()
             .is_some_and(|rl| rl.skip_if_suppressed("work_finder", now))
         {
-            return Some("rate_limit_breaker");
+            return Some(tick::HOLD_RATE_LIMIT_BREAKER);
         }
-        (self.concurrency > 1 && self.began.elapsed() >= self.wait.phase).then_some(HOLD_SPAWN_WAIT)
+        if self.concurrency > 1 && self.began.elapsed() >= self.wait.phase {
+            return Some(HOLD_SPAWN_WAIT);
+        }
+        // #17548: a role run (or a step this tick has not seen) filled the
+        // shared budget since the tick counted its slots. Every later spawn
+        // would be refused the same way, so the draws stop here.
+        self.ctx.budget.is_full().then_some(tick::HOLD_HOST_BUDGET)
     }
 
     fn spawn(&mut self, idx: usize, request: &StepSpawnRequest) -> SpawnResult {
@@ -377,6 +448,15 @@ impl SpawnContext {
         let mut parts = StepSpawnTimings::default();
         let Some(registry) = self.registries.get(idx) else {
             return (SpawnResult::Refused("spawn_failed".to_string()), parts);
+        };
+        // #17548: the spawn's final admission, under the shared budget's one
+        // lock, against the steps the registries run now, the spawns still
+        // pending and the role runs — never the tick's earlier count. The
+        // reservation covers this attempt until its claim lands in the
+        // registry or fails, so no role takes the slot meanwhile; a refusal
+        // or a failed pre-claim releases it.
+        let Some(_slot) = self.budget.reserve_step() else {
+            return (SpawnResult::Refused(tick::HOLD_HOST_BUDGET.to_string()), parts);
         };
         let on_refusal = |refusal: Option<&StepRefusal>| {
             let root = self.roots.get(idx)?;
@@ -545,6 +625,16 @@ pub(crate) fn occupancy(registry: &Arc<Mutex<SweepRegistry>>) -> usize {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.reap_liveness();
     reg.occupied_issues().len()
+}
+
+/// The host budget's reading of the steps every provisioned registry runs
+/// now (#17548): the same [`occupancy`] the tick takes, summed across the
+/// pool. The daemon registers it on the role runner's guard
+/// ([`crate::host_budget::HostBudget::register_steps`]) so every role
+/// admission counts the live steps, an adopted run included, before any
+/// step tick has read them.
+pub fn step_sampler(pool: Arc<WorkspacePool>) -> crate::host_budget::StepSampler {
+    Arc::new(move || pool.provisioned_registries().iter().map(occupancy).sum())
 }
 
 /// Exclusions are known after shaping. For an off-head rung, the final
@@ -779,6 +869,8 @@ impl StepDriver {
                     merges_in_flight: 0,
                     writer_hold: None,
                     spawn_pending: false,
+                    halt_cause: input.halt_causes.get(idx).copied().flatten(),
+                    surfaces: Surfaces::default(),
                 });
                 continue;
             }
@@ -813,6 +905,17 @@ impl StepDriver {
         // parent and the runtime context; a repo past the deadline is
         // skipped as before. Results come back in walk order.
         let listing_started = Instant::now();
+        // Curator intake reconcile (#10041): gives every unlabeled issue
+        // `loom:triage` so Curator has one queue. The retired `loom:issue`
+        // tick ran it from its per-root listing (#17747); the step tick is
+        // that listing now (#17750). Cadence-gated, fail-soft, and gated by
+        // the write scope and the W7 singleton inside `maybe_run`. A label
+        // write, so it runs here — before the gather installs its read
+        // deadline — and the same tick's listing sees the labels it applied.
+        let gh_bin = crate::gh_invocation::gh_bin();
+        for root in input.roots {
+            (self.intake)(Path::new(&gh_bin), root);
+        }
         // One snapshot per tick (#12306): the Mirror backend makes its one
         // worklist request here; Direct lists each repo as the gather asks.
         let snapshot = self.discovery.begin_tick(input.discovery, now);
@@ -943,12 +1046,8 @@ impl StepDriver {
                 .iter()
                 .filter(|c| c.step == Step::ChampionMerge)
                 .count();
-            claims.merge_concurrency = effective_merge_limit(
-                gathered.queue_mode,
-                claims.merge_concurrency,
-                eligible,
-                crate::role_runner::demand::read_demand_config(root).lane_k,
-            );
+            claims.merge_concurrency =
+                effective_merge_limit(gathered.queue_mode, claims.merge_concurrency, eligible);
             let listing = ListingState {
                 pulls_complete: gathered.pulls_complete,
                 stale_listing: gathered.stale_listing,
@@ -998,6 +1097,8 @@ impl StepDriver {
                     .and_then(|key| writer_holds_before_draw.get(&key).copied())
                     .and_then(|until| tick::WriterHold::from_reset(until, now_ts)),
                 spawn_pending: spawning.iter().any(|run| run.root == *root),
+                halt_cause: None,
+                surfaces: surfaces_of(&gathered.inputs, &claims),
             });
         }
         let filter_ms = millis(filter_started.elapsed());
@@ -1040,11 +1141,18 @@ impl StepDriver {
         if let Err(e) = self.provider.flush() {
             log::debug!("work_finder: stage-entry cache not written: {e}");
         }
-        let total = occupied.iter().sum::<usize>() + spawning.len();
+        // The slots the tick may fill: the shared ceiling less every run on
+        // the host, steps and roles together (#17548). The role count is a
+        // snapshot for the fleet's capacity and the draw; each spawn's own
+        // reservation is the final check against a live count.
+        let step_total = occupied.iter().sum::<usize>() + spawning.len();
+        let total = step_total + self.budget.role_count();
+        self.budget.set_ceiling(input.max_concurrent);
         let mut spawner = RegistrySpawner {
             ctx: Arc::new(SpawnContext {
                 registries,
                 roots: input.roots.to_vec(),
+                budget: Arc::clone(&self.budget),
                 recheck: input.discovery.is_worklist().then(|| self.recheck.clone()),
                 writer_holds_before_draw,
                 retried_roles,
@@ -1166,7 +1274,11 @@ impl StepDriver {
             budget: result.budget,
             stop: Some(result.stop.as_str()),
         });
-        report.occupancy = Some(total + report.dispatched + spawner.left);
+        // Every slot in use when the tick finished, steps and roles together
+        // (#17548); the step-only count is the sweep pool's own reading.
+        report.step_occupancy = Some(step_total + report.dispatched + spawner.left);
+        report.occupancy =
+            Some(step_total + report.dispatched + spawner.left + self.budget.role_count());
         if !result.passes.is_empty() {
             log::info!(
                 "work_finder: step tick: {} draw(s), {} spawned of {} slot(s), stopped {}, \
@@ -1187,16 +1299,21 @@ impl StepDriver {
 /// hand-offs than a default queue builds at once (#13367).
 pub const DEFAULT_QUEUE_BUILD_CAP: usize = 5;
 
+/// Eligible merges per step of a queue-mode repo's merge limit (#13367): the
+/// default the retired role-runner lane rule (#10630) used, now a constant
+/// (#17748).
+pub const MERGE_LIMIT_K: usize = 10;
+
 /// The effective Champion merge limit of a queue-mode repo (#13367):
-/// `clamp(ceil(eligible / laneK), floor, DEFAULT_QUEUE_BUILD_CAP)`, with the
-/// configured `champion.mergeConcurrencyPerRepo` as the floor (an operator who
-/// sets it higher than the cap keeps it). `eligible` is the repo's
+/// `clamp(ceil(eligible / MERGE_LIMIT_K), floor, DEFAULT_QUEUE_BUILD_CAP)`, with
+/// the configured `champion.mergeConcurrencyPerRepo` as the floor (an operator
+/// who sets it higher than the cap keeps it). `eligible` is the repo's
 /// `champion_merge` pool, so a drained debt falls back to the floor. Pure.
 #[must_use]
-pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize {
+pub fn demand_merge_limit(floor: usize, eligible: usize) -> usize {
     let floor = floor.max(1);
     eligible
-        .div_ceil(lane_k.max(1))
+        .div_ceil(MERGE_LIMIT_K)
         .min(DEFAULT_QUEUE_BUILD_CAP)
         .max(floor)
 }
@@ -1205,14 +1322,9 @@ pub fn demand_merge_limit(floor: usize, eligible: usize, lane_k: usize) -> usize
 /// rule on a queue-mode repo, the configured `champion.mergeConcurrencyPerRepo`
 /// untouched on a direct-mode one, whatever its eligible debt. Pure.
 #[must_use]
-pub fn effective_merge_limit(
-    queue_mode: bool,
-    configured: usize,
-    eligible: usize,
-    lane_k: usize,
-) -> usize {
+pub fn effective_merge_limit(queue_mode: bool, configured: usize, eligible: usize) -> usize {
     if queue_mode {
-        demand_merge_limit(configured, eligible, lane_k)
+        demand_merge_limit(configured, eligible)
     } else {
         configured
     }
