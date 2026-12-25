@@ -9,8 +9,8 @@
 
 use super::*;
 use crate::generated_artifact::build_tree::tests::{
-    build_script_output, cargo_tree, handwritten_files, host_triple, mixed_tree, real_cargo_tree,
-    real_quiet_tree, rustdoc_output, seeded_repo, write, Saved,
+    build_script_output, cargo_tree, host_triple, mixed_tree, real_cargo_tree, real_quiet_tree,
+    real_toolchains, rustdoc_output, seeded_repo, write, Layout, Saved, Toolchain,
 };
 use crate::test_git_helpers::run as git;
 use crate::worktree_ops::clean::{classify_pr_worktree, production_pr_probes, PrWorktreeProbes};
@@ -715,115 +715,116 @@ fn reportable_notes_survive_scheduled_and_below_floor_reclaim() {
 
 /// Each file a person might save into a cargo target root, in a tree of its
 /// own that would go whole without it: it stays byte for byte, cargo's files
-/// around it go, and a second pass has nothing left to take.
+/// around it go, and a second pass has nothing left to take. In either
+/// layout a cargo writes (#17762).
 #[test]
 #[serial]
 fn a_saved_file_survives_the_host_pass_while_cargos_files_go() {
-    for (name, saved) in handwritten_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = managed_worktree(tmp.path(), "issue-18");
-        let folder = wt.join(".loom-target");
-        cargo_tree(&folder);
-        let file = saved(&folder);
-        let note = fs::read(folder.join(&file)).unwrap();
-        assert!(
-            git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
-                .contains(&file.display().to_string()),
-            "{name}: not ignored"
-        );
+    for layout in Layout::ALL {
+        for (name, saved) in layout.handwritten() {
+            let name = format!("{}: {name}", layout.name());
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = managed_worktree(tmp.path(), "issue-18");
+            let folder = wt.join(".loom-target");
+            layout.tree(&folder);
+            let file = saved(&folder);
+            let note = fs::read(folder.join(&file)).unwrap();
+            assert!(
+                git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
+                    .contains(&file.display().to_string()),
+                "{name}: not ignored"
+            );
 
-        let report = reclaim(tmp.path(), false);
-        let case = format!("{name}: {report:?}");
-        assert_eq!(fs::read(folder.join(&file)).unwrap(), note, "{case}");
-        assert!(
-            !folder.join("debug/deps/libx.rlib").exists(),
-            "{case}: cargo's library is freed"
-        );
-        assert!(!folder.join("CACHEDIR.TAG").exists(), "{case}");
-        assert!(
-            reasons(&report)[".loom-target"].contains("cargo's records do not account for"),
-            "{case}"
-        );
-        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
-        let removed: Vec<&str> = report.removed.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(removed, [".loom-target"], "{case}");
+            let report = reclaim(tmp.path(), false);
+            let case = format!("{name}: {report:?}");
+            assert_eq!(fs::read(folder.join(&file)).unwrap(), note, "{case}");
+            assert!(!folder.join(layout.library()).exists(), "{case}: cargo's library is freed");
+            assert!(!folder.join("CACHEDIR.TAG").exists(), "{case}");
+            assert!(
+                reasons(&report)[".loom-target"].contains("cargo's records do not account for"),
+                "{case}"
+            );
+            assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
+            let removed: Vec<&str> = report.removed.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(removed, [".loom-target"], "{case}");
 
-        let again = reclaim(tmp.path(), false);
-        assert!(again.removed.is_empty() && again.failed.is_empty(), "{name}: {again:?}");
-        assert_eq!(fs::read(folder.join(&file)).unwrap(), note, "{name}");
+            let again = reclaim(tmp.path(), false);
+            assert!(again.removed.is_empty() && again.failed.is_empty(), "{name}: {again:?}");
+            assert_eq!(fs::read(folder.join(&file)).unwrap(), note, "{name}");
+        }
     }
 }
 
 /// The `pr-<N>` classifier's share: for a past-grace merged PR, each saved
-/// file on its own keeps the worktree.
+/// file on its own keeps the worktree, in either layout.
 #[test]
 fn the_pr_classifier_keeps_a_worktree_for_a_file_saved_into_a_proven_tree() {
-    for (name, saved) in handwritten_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = tmp.path();
-        seeded_repo(wt);
-        write(&wt.join(".loom-managed"), b"");
-        let folder = wt.join(".loom/target-doctor-1");
-        cargo_tree(&folder);
-        saved(&folder);
-        assert_eq!(decide(wt, &Gates::default()), WorktreeDecision::SkipUncommitted, "{name}");
+    for layout in Layout::ALL {
+        for (name, saved) in layout.handwritten() {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = tmp.path();
+            seeded_repo(wt);
+            write(&wt.join(".loom-managed"), b"");
+            let folder = wt.join(".loom/target-doctor-1");
+            layout.tree(&folder);
+            saved(&folder);
+            let decision = decide(wt, &Gates::default());
+            assert_eq!(decision, WorktreeDecision::SkipUncommitted, "{}: {name}", layout.name());
+        }
     }
 }
 
 /// A tree cargo built whole but whose build script and rustdoc left files no
 /// record lists: the library is freed, those stay, and the report says so
-/// with the bytes of each half.
+/// with the bytes of each half. In either layout, by the records that layout
+/// keeps.
 #[test]
 #[serial]
 fn cargo_output_no_record_lists_stays_while_the_rest_of_the_tree_is_freed() {
-    for dry_run in [true, false] {
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = managed_worktree(tmp.path(), "issue-19");
-        let folder = wt.join(".loom-target");
-        cargo_tree(&folder);
-        rustdoc_output(&folder);
-        build_script_output(&folder);
-        let ownership = build_tree::cargo_owned(&folder).unwrap();
-        let total = tree_size_bytes(&folder);
+    for layout in Layout::ALL {
+        for dry_run in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = managed_worktree(tmp.path(), "issue-19");
+            let folder = wt.join(".loom-target");
+            layout.tree(&folder);
+            rustdoc_output(&folder);
+            build_script_output(&folder, layout);
+            let ownership = build_tree::cargo_owned(&folder).unwrap();
+            let total = tree_size_bytes(&folder);
 
-        let report = reclaim(tmp.path(), dry_run);
-        let case = format!("dry_run={dry_run}: {report:?}");
-        assert_eq!(report.reclaimed, [(19, vec![".loom-target".to_string()])], "{case}");
-        assert!(report.failed.is_empty(), "{case}");
-        let [removed] = &report.removed[..] else {
-            panic!("{case}")
-        };
-        assert_eq!(removed.bytes, ownership.cargo_bytes(), "{case}");
-        assert_eq!(report.bytes_kept(), total - ownership.cargo_bytes(), "{case}");
-        assert!(reasons(&report)[".loom-target"].contains("2 other file(s)"), "{case}");
-        for kept in [
-            "debug/build/x-66ef0570d22b05ac/out/generated.rs",
-            "doc/x/index.html",
-            "debug/incremental",
-        ] {
-            assert!(folder.join(kept).exists(), "{case}: {kept}");
-        }
-        for gone in [
-            "debug/deps",
-            "debug/examples",
-            "debug/.fingerprint",
-            "debug/build/x-66ef0570d22b05ac/output",
-            "debug/build/x-b5932237ad4dbba9",
-        ] {
-            assert_eq!(folder.join(gone).exists(), dry_run, "{case}: {gone}");
+            let report = reclaim(tmp.path(), dry_run);
+            let case = format!("{} dry_run={dry_run}: {report:?}", layout.name());
+            assert_eq!(report.reclaimed, [(19, vec![".loom-target".to_string()])], "{case}");
+            assert!(report.failed.is_empty(), "{case}");
+            let [removed] = &report.removed[..] else {
+                panic!("{case}")
+            };
+            assert_eq!(removed.bytes, ownership.cargo_bytes(), "{case}");
+            assert_eq!(report.bytes_kept(), total - ownership.cargo_bytes(), "{case}");
+            assert!(reasons(&report)[".loom-target"].contains("2 other file(s)"), "{case}");
+            for kept in [
+                layout.script_output(&folder),
+                folder.join("doc/x/index.html"),
+                folder.join("debug/incremental"),
+            ] {
+                assert!(kept.exists(), "{case}: {}", kept.display());
+            }
+            for gone in layout.freed() {
+                assert_eq!(folder.join(gone).exists(), dry_run, "{case}: {gone}");
+            }
         }
     }
 }
 
-/// The first file below `dir`, at any depth.
-fn first_file_below(dir: &Path) -> Option<PathBuf> {
+/// The first file below `dir`, at any depth, that `is_one` names.
+fn first_file_below(dir: &Path, is_one: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
         for entry in fs::read_dir(&next).ok()?.flatten() {
             let path = entry.path();
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push(path);
-            } else {
+            } else if is_one(&path) {
                 return Some(path);
             }
         }
@@ -831,41 +832,57 @@ fn first_file_below(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The library a target root's `debug/deps/` holds.
+/// The first file below a target root's `debug/` that `is_one` names,
+/// wherever its layout put it.
+fn in_debug(folder: &Path, is_one: &dyn Fn(&Path) -> bool) -> PathBuf {
+    first_file_below(&folder.join("debug"), is_one).unwrap()
+}
+
+/// The library a target root's `debug/` holds: in `deps/` of the pinned
+/// layout, in a unit's `out/` of cargo 1.100's.
 fn library_of(folder: &Path) -> PathBuf {
-    fs::read_dir(folder.join("debug/deps"))
-        .unwrap()
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "rlib"))
-        .unwrap()
+    in_debug(folder, &|path| path.extension().is_some_and(|ext| ext == "rlib"))
 }
 
-/// The build script's `OUT_DIR` of a target root: the one directory below
-/// `debug/build/` that holds an `out/`.
+/// The build script's `OUT_DIR` of a target root: the directory holding the
+/// file the script wrote.
 fn out_dir_of(folder: &Path) -> PathBuf {
-    fs::read_dir(folder.join("debug/build"))
+    in_debug(folder, &|path| path.file_name().is_some_and(|name| name == "generated.rs"))
+        .parent()
         .unwrap()
-        .flatten()
-        .map(|entry| entry.path().join("out"))
-        .find(|out| out.is_dir())
-        .unwrap()
+        .to_path_buf()
 }
 
-/// #17652, on trees the real cargo built. The control and every tree with a
-/// saved file are built by the same commands, so no file is kept for a
-/// difference between the trees.
+/// The directory holding a build script's run record in a target root.
+fn run_record_of(folder: &Path) -> PathBuf {
+    in_debug(folder, &|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("run-build-script-"))
+            && path.extension().is_some_and(|ext| ext == "json")
+    })
+}
+
+/// The directory holding a build script's run records in a target root:
+/// `build/<unit>/` of the pinned layout, a unit's `run/` in cargo 1.100's.
+fn run_dir_of(folder: &Path) -> PathBuf {
+    in_debug(folder, &|path| path.file_name().is_some_and(|name| name == "root-output"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+/// #17652, on trees the real cargo built, in whichever layout the toolchain
+/// writes (#17762). The control and every tree with a saved file are built
+/// by the same commands, so no file is kept for a difference between the
+/// trees.
 #[test]
 #[serial]
 fn real_cargo_trees_keep_a_saved_file_and_free_cargos_output() {
-    fn build(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    fn build(root: &Path, toolchain: Toolchain) -> (PathBuf, PathBuf, Layout) {
         let wt = managed_worktree(root, "pr-8");
         let folder = wt.join(".loom-target");
-        match real_cargo_tree(&folder) {
-            Ok(true) => Some((wt, folder)),
-            Ok(false) => None,
-            Err(why) => panic!("{why}"),
-        }
+        let layout = real_cargo_tree(&folder, toolchain).unwrap();
+        (wt, folder, layout)
     }
     let merged = |wt: &Path, _: u32| decide(wt, &Gates::default());
     let pass = |root: &Path| {
@@ -879,109 +896,126 @@ fn real_cargo_trees_keep_a_saved_file_and_free_cargos_output() {
         )
     };
 
-    // The control: nothing saved in it. Cargo's records account for every
-    // file but the output no record lists, and that alone keeps the
-    // classifier out; with it gone, the records carry the whole tree.
-    let tmp = tempfile::tempdir().unwrap();
-    let Some((wt, folder)) = build(tmp.path()) else {
-        return;
-    };
-    let rlib = library_of(&folder);
-    let generated = first_file_below(&out_dir_of(&folder)).unwrap();
-    assert!(rlib.is_file() && generated.is_file());
-    for dir in [
-        "doc",
-        "tmp",
-        "debug/examples",
-        "debug/incremental",
-        "debug/.fingerprint",
-    ] {
-        assert!(folder.join(dir).is_dir(), "{dir}");
-    }
-    assert!(
-        git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
-            .contains(".loom-target"),
-        "not ignored"
-    );
-    assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted);
-    assert!(!build_tree::cargo_owned(&folder)
-        .unwrap()
-        .everything_is_cargo());
-    for dir in ["debug/build", "doc", "tmp", "debug/incremental"] {
-        fs::remove_dir_all(folder.join(dir)).unwrap();
-    }
-    assert_eq!(merged(&wt, 8), WorktreeDecision::Remove, "real records account for the rest");
-
-    // The control again, as built, through the host pass: the library is
-    // freed, the script's own file and rustdoc's stay.
-    let tmp = tempfile::tempdir().unwrap();
-    let Some((wt, folder)) = build(tmp.path()) else {
-        return;
-    };
-    let rlib = library_of(&folder);
-    let generated = first_file_below(&out_dir_of(&folder)).unwrap();
-    let report = pass(tmp.path());
-    assert!(report.failed.is_empty() && report.skipped.is_empty(), "{report:?}");
-    assert_eq!(report.reclaimed, [(8, vec![".loom-target".to_string()])], "{report:?}");
-    assert!(!rlib.exists(), "the .rlib is freed");
-    assert!(generated.is_file(), "the script's OUT_DIR file stays");
-    assert!(wt.join(".loom-target/doc").is_dir());
-    assert!(
-        reasons(&report)[".loom-target"].contains("cargo's records do not account for"),
-        "{report:?}"
-    );
-
-    fn save(folder: &Path, rel: &str) -> PathBuf {
-        write(&folder.join(rel), b"handwritten note\n");
-        PathBuf::from(rel)
-    }
-    fn out_note(folder: &Path) -> PathBuf {
-        let notes = out_dir_of(folder).join("NOTES.md");
-        save(folder, &notes.strip_prefix(folder).unwrap().display().to_string())
-    }
-    let cases: [(&str, Saved); 8] = [
-        ("doc/notes.md", |folder| save(folder, "doc/notes.md")),
-        ("debug/calibration.a", |folder| save(folder, "debug/calibration.a")),
-        ("debug/deps/NOTES.md", |folder| save(folder, "debug/deps/NOTES.md")),
-        ("debug/build/<pkg>/out/NOTES.md", |folder| out_note(folder)),
-        ("debug/.fingerprint/NOTES.md", |folder| {
-            save(folder, "debug/.fingerprint/NOTES.md")
-        }),
-        ("debug/incremental/NOTES.md", |folder| {
-            save(folder, "debug/incremental/NOTES.md")
-        }),
-        ("debug/examples/NOTES.md", |folder| save(folder, "debug/examples/NOTES.md")),
-        ("tmp/NOTES.md", |folder| save(folder, "tmp/NOTES.md")),
-    ];
-    for (name, saved) in cases {
+    for toolchain in real_toolchains() {
+        // The control: nothing saved in it. Cargo's records account for
+        // every file but the output no record lists, and that alone keeps
+        // the classifier out; with it gone, the records carry the whole tree.
+        // The build script's `OUT_DIR` goes by name, not `debug/build` with
+        // it: in cargo 1.100's layout that is where the records are.
         let tmp = tempfile::tempdir().unwrap();
-        let Some((wt, folder)) = build(tmp.path()) else {
-            return;
-        };
+        let (wt, folder, layout) = build(tmp.path(), toolchain);
+        let said = format!("{} ({layout:?})", toolchain.name());
         let rlib = library_of(&folder);
-        let file = saved(&folder);
+        let out_dir = out_dir_of(&folder);
+        let generated = first_file_below(&out_dir, &|_| true).unwrap();
+        assert!(rlib.is_file() && generated.is_file(), "{said}");
+        for dir in ["doc", "tmp", "debug/examples", "debug/incremental"] {
+            assert!(folder.join(dir).is_dir(), "{said}: {dir}");
+        }
         assert!(
             git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
-                .contains(&file.display().to_string()),
-            "{name}: not ignored"
+                .contains(".loom-target"),
+            "{said}: not ignored"
         );
-        assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{name}");
+        assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{said}");
+        assert!(
+            !build_tree::cargo_owned(&folder)
+                .unwrap()
+                .everything_is_cargo(),
+            "{said}"
+        );
+        for dir in ["doc", "tmp", "debug/incremental"] {
+            fs::remove_dir_all(folder.join(dir)).unwrap();
+        }
+        fs::remove_dir_all(&out_dir).unwrap();
+        assert_eq!(
+            merged(&wt, 8),
+            WorktreeDecision::Remove,
+            "{said}: real records account for the rest"
+        );
 
+        // The control again, as built, through the host pass: the library is
+        // freed, the script's own file and rustdoc's stay.
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, folder, _) = build(tmp.path(), toolchain);
+        let rlib = library_of(&folder);
+        let generated = first_file_below(&out_dir_of(&folder), &|_| true).unwrap();
         let report = pass(tmp.path());
-        let case = format!("{name}: {report:?}");
-        assert_eq!(fs::read(folder.join(&file)).unwrap(), b"handwritten note\n", "{case}");
-        assert!(!rlib.exists(), "{case}: the .rlib is freed");
-        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
-        assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{name}: after the pass");
+        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{said}: {report:?}");
+        assert_eq!(report.reclaimed, [(8, vec![".loom-target".to_string()])], "{said}: {report:?}");
+        assert!(!rlib.exists(), "{said}: the .rlib is freed");
+        assert!(generated.is_file(), "{said}: the script's OUT_DIR file stays");
+        assert!(wt.join(".loom-target/doc").is_dir(), "{said}");
+        assert!(
+            reasons(&report)[".loom-target"].contains("cargo's records do not account for"),
+            "{said}: {report:?}"
+        );
+
+        fn save(folder: &Path, rel: &str) -> PathBuf {
+            write(&folder.join(rel), b"handwritten note\n");
+            PathBuf::from(rel)
+        }
+        fn out_note(folder: &Path) -> PathBuf {
+            let notes = out_dir_of(folder).join("NOTES.md");
+            save(folder, &notes.strip_prefix(folder).unwrap().display().to_string())
+        }
+        fn beside_run_record(folder: &Path) -> PathBuf {
+            let notes = run_record_of(folder).with_file_name("NOTES.md");
+            save(folder, &notes.strip_prefix(folder).unwrap().display().to_string())
+        }
+        fn in_run_dir(folder: &Path) -> PathBuf {
+            let notes = run_dir_of(folder).join("NOTES.md");
+            save(folder, &notes.strip_prefix(folder).unwrap().display().to_string())
+        }
+        let cases: [(&str, Saved); 10] = [
+            ("doc/notes.md", |folder| save(folder, "doc/notes.md")),
+            ("debug/calibration.a", |folder| save(folder, "debug/calibration.a")),
+            ("debug/deps/NOTES.md", |folder| save(folder, "debug/deps/NOTES.md")),
+            ("debug/build/<pkg>/out/NOTES.md", |folder| out_note(folder)),
+            ("beside the run unit's record", |folder| beside_run_record(folder)),
+            ("in the run records' directory", |folder| in_run_dir(folder)),
+            ("debug/incremental/NOTES.md", |folder| {
+                save(folder, "debug/incremental/NOTES.md")
+            }),
+            ("debug/examples/NOTES.md", |folder| save(folder, "debug/examples/NOTES.md")),
+            ("tmp/NOTES.md", |folder| save(folder, "tmp/NOTES.md")),
+            ("a fingerprint that is not one", |folder| {
+                let json = run_record_of(folder).with_file_name("notes.json");
+                write(&json, b"{}");
+                PathBuf::from(json.strip_prefix(folder).unwrap())
+            }),
+        ];
+        for (name, saved) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (wt, folder, _) = build(tmp.path(), toolchain);
+            let rlib = library_of(&folder);
+            let file = saved(&folder);
+            let note = fs::read(folder.join(&file)).unwrap();
+            let case = format!("{said}: {name}");
+            assert!(
+                git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
+                    .contains(&file.display().to_string()),
+                "{case}: not ignored"
+            );
+            assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{case}");
+
+            let report = pass(tmp.path());
+            let case = format!("{case}: {report:?}");
+            assert_eq!(fs::read(folder.join(&file)).unwrap(), note, "{case}");
+            assert!(!rlib.exists(), "{case}: the .rlib is freed");
+            assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
+            assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{case}: after the pass");
+        }
     }
 }
 
-/// #17655: a root the pinned cargo built with nothing in it that no record
-/// lists is cargo's whole, for the host triple and without one alike. The
-/// host pass takes it whole out of a kept worktree, and it does not keep a
-/// merged `pr-<N>` worktree in place. Before, the proof rejected the lock
-/// file cargo takes in a profile and the cache tag it writes into a triple
-/// directory.
+/// #17655, #17762: a root a real cargo built with nothing in it that no
+/// record lists is cargo's whole, for the host triple and without one alike,
+/// in either layout. The host pass takes it whole out of a kept worktree,
+/// and it does not keep a merged `pr-<N>` worktree in place. Before #17655,
+/// the proof rejected the lock file cargo takes in a profile and the cache
+/// tag it writes into a triple directory; before #17762 it rejected every
+/// profile cargo 1.100 built.
 #[test]
 #[serial]
 fn real_cargo_trees_with_nothing_unlisted_go_whole() {
@@ -1000,54 +1034,54 @@ fn real_cargo_trees_with_nothing_unlisted_go_whole() {
             &never_stop,
         )
     };
-    for target in [None, Some(triple.as_str())] {
-        let case = format!("--target {target:?}");
+    for toolchain in real_toolchains() {
+        for target in [None, Some(triple.as_str())] {
+            let case = format!("{} --target {target:?}", toolchain.name());
 
-        // Unignored, and still not user work: a merged PR's worktree that
-        // holds it is removable.
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = managed_worktree(tmp.path(), "pr-8");
-        if !real_quiet_tree(&wt.join(".loom-target"), target) {
-            return;
-        }
-        assert!(
-            git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
-                .contains(".loom-target"),
-            "{case}: not ignored"
-        );
-        assert!(!build_tree::has_untracked_user_work(&wt), "{case}");
-        assert_eq!(merged(&wt, 8), WorktreeDecision::Remove, "{case}");
+            // Unignored, and still not user work: a merged PR's worktree that
+            // holds it is removable.
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = managed_worktree(tmp.path(), "pr-8");
+            real_quiet_tree(&wt.join(".loom-target"), target, toolchain).unwrap();
+            assert!(
+                git(&wt, &["status", "--porcelain", "-uall", "--", ".loom-target"])
+                    .contains(".loom-target"),
+                "{case}: not ignored"
+            );
+            assert!(!build_tree::has_untracked_user_work(&wt), "{case}");
+            assert_eq!(merged(&wt, 8), WorktreeDecision::Remove, "{case}");
 
-        // Out of a kept worktree the host pass takes the whole root.
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = managed_worktree(tmp.path(), "pr-8");
-        let folder = wt.join(".loom-target");
-        if !real_quiet_tree(&folder, target) {
-            return;
-        }
-        let report = pass(tmp.path());
-        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
-        assert!(report.kept.is_empty(), "{case}: {report:?}");
-        assert_eq!(report.reclaimed, [(8, vec![".loom-target".to_string()])], "{case}: {report:?}");
-        assert!(!folder.exists(), "{case}: the whole root goes");
+            // Out of a kept worktree the host pass takes the whole root.
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = managed_worktree(tmp.path(), "pr-8");
+            let folder = wt.join(".loom-target");
+            real_quiet_tree(&folder, target, toolchain).unwrap();
+            let report = pass(tmp.path());
+            assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
+            assert!(report.kept.is_empty(), "{case}: {report:?}");
+            assert_eq!(
+                report.reclaimed,
+                [(8, vec![".loom-target".to_string()])],
+                "{case}: {report:?}"
+            );
+            assert!(!folder.exists(), "{case}: the whole root goes");
 
-        // One file of a person's in the same kind of tree: the root is kept
-        // whole with its reason, and a merged PR's worktree with it.
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = managed_worktree(tmp.path(), "pr-8");
-        let folder = wt.join(".loom-target");
-        if !real_quiet_tree(&folder, target) {
-            return;
+            // One file of a person's in the same kind of tree: the root is
+            // kept whole with its reason, and a merged PR's worktree with it.
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = managed_worktree(tmp.path(), "pr-8");
+            let folder = wt.join(".loom-target");
+            real_quiet_tree(&folder, target, toolchain).unwrap();
+            let note = folder.join("debug/TODO");
+            write(&note, b"handwritten note\n");
+            assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{case}");
+            let report = pass(tmp.path());
+            assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
+            assert!(
+                reasons(&report)[".loom-target"].contains("not a proven cargo build tree"),
+                "{case}: {report:?}"
+            );
+            assert_eq!(fs::read(&note).unwrap(), b"handwritten note\n", "{case}");
         }
-        let note = folder.join("debug/TODO");
-        write(&note, b"handwritten note\n");
-        assert_eq!(merged(&wt, 8), WorktreeDecision::SkipUncommitted, "{case}");
-        let report = pass(tmp.path());
-        assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}: {report:?}");
-        assert!(
-            reasons(&report)[".loom-target"].contains("not a proven cargo build tree"),
-            "{case}: {report:?}"
-        );
-        assert_eq!(fs::read(&note).unwrap(), b"handwritten note\n", "{case}");
     }
 }
