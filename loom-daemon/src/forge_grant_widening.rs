@@ -35,6 +35,35 @@
 //!   of scopes keyed by where it sits in the document; `repository_selection: all` is wider than
 //!   `selected`; repository and scope lists are resources. A map whose values are not levels
 //!   (Claude Code's `permissions.allow` lists, file modes) is not a grant and is not read.
+//! - **AWS IAM policy documents** (#17763), wherever a JSON / YAML file holds one: the file
+//!   itself, a CloudFormation or SAM template, a document nested under any key, a statement or
+//!   a list of statements with no document around it, or a document written as a JSON string.
+//!   A policy is **recognized** whatever the case of its element names and **read** only as AWS
+//!   spells them (`Effect` of exactly `Allow` or `Deny`): a name this verb does not read makes
+//!   the file unreadable, never empty. A statement is the requests it matches: its principals,
+//!   actions and resources (each a list of patterns, or all but one) and its `Condition`. Action
+//!   names and condition key names ignore case; everything else is compared as written. The
+//!   head widens when an `Allow`
+//!   statement matches a request no base `Allow` matched (a new statement, an added action,
+//!   resource or principal, a `NotAction` / `NotResource` entry removed, a `Condition` removed
+//!   or admitting more), or a base `Deny` matches a request no head `Deny` matches (a removed
+//!   `Deny`, an entry added to its `NotAction` / `NotResource`, a tightened `Condition`).
+//!   Reordered statements and lists are the same document, as are a `Deny` added, an `Allow`
+//!   removed, an action or resource removed, and a `Condition` tightened. **Not evaluated**: the
+//!   value an intrinsic function (`!Ref`, `!Sub`, `Fn::GetAtt`), a variable or a template
+//!   computes, which is compared only as written; since that value is read from the rest of the
+//!   file, any other change to the file is **unreadable** (exit 3). So are a condition operator
+//!   this verb does not know or one that orders by a value that changed, a statement that
+//!   starts or stops naming a `Principal` or a `Resource` or that switches between naming and
+//!   excluding its actions or resources, and a document that does not parse. Statements are
+//!   compared one at a time, so an `Allow` only the union of two base statements covers is
+//!   reported as widened. Policy text held in a string that is no document (`run:` blocks,
+//!   templates) is not evaluated either: adding, editing or removing it is unreadable.
+//!   **IAM elsewhere** (HCL, CDK, a template, code) is read line by line from the changed
+//!   lines: an added `Effect` of `Allow` where none was removed widens, as does a removed
+//!   `Effect` of `Deny` where none was added; any other changed line of a statement is
+//!   unreadable. A statement is known by one of its own lines, or, in an HCL file, by the file.
+//!   **Not read**: a managed policy attached by name or ARN, and IAM in a test or fixture path.
 //! - **Any other text file** (code, scripts, HCL), by diff pattern: an added line that grants a
 //!   level of `write` or `admin` on a GitHub permission scope, `write-all`,
 //!   `repository_selection: all`, a `gh auth login|refresh` with `--scopes`, or an OAuth/token
@@ -141,6 +170,16 @@ pub struct Grants {
     mints: BTreeMap<(String, String), Mint>,
     /// App or token repository selection by enclosing configuration object.
     config_repos: BTreeMap<String, ConfigRepos>,
+    /// AWS IAM policy documents by location in a structural file (#17763).
+    iam: BTreeMap<String, IamPolicy>,
+    /// IAM policy text held in a string no document was read from, and how often: unchanged
+    /// text grants nothing, a change to it is unreadable.
+    iam_text: BTreeMap<String, usize>,
+    /// A document's value is read from the rest of the file (an intrinsic function, a variable,
+    /// or a YAML tag the reader does not keep), which is then compared as `skeleton`.
+    iam_dependent: bool,
+    /// The file with its policy documents blanked, once it holds one.
+    skeleton: Option<String>,
     /// Set when a grant-keyword-free config did not parse. Harmless when the other side declares
     /// nothing, but it cannot show that a restriction the other side declared survived.
     unparsed: Option<String>,
@@ -178,6 +217,8 @@ impl Grants {
             || !self.resources.is_empty()
             || !self.restrictions.is_empty()
             || !self.config_repos.is_empty()
+            || !self.iam.is_empty()
+            || !self.iam_text.is_empty()
     }
 
     fn raise(&mut self, scope: String, level: Level) {
@@ -412,7 +453,7 @@ fn compare(base: &[Grants; 2], head: &[Grants; 2]) -> Cmp {
                 .into(),
         );
     }
-    Cmp::Same
+    iam_cmp(&base[0], &head[0])
 }
 
 // ---------------------------------------------------------------- YAML
@@ -517,6 +558,27 @@ fn parse_yaml(text: &str) -> Result<Y, String> {
         reject_unsupported_tags: true,
         // An uppercase radix prefix (`0X10`) does not make a number: the scalar keeps its text,
         // so a name spelled that way is not read as the integer it happens to spell.
+        lowercase_radix_prefixes_only: true,
+        budget: serde_saphyr::budget! {
+            max_reader_input_bytes: Some(MAX_BYTES),
+            max_documents: 1,
+        },
+    };
+    let root: Option<Y> = serde_saphyr::from_str_with_options(text, options)
+        .map_err(|_| "unparseable YAML/JSON".to_string())?;
+    root.ok_or_else(|| "empty document".to_string())
+}
+
+/// [`parse_yaml`] keeping a tagged node (`!Ref`, `!Sub`) as the value under the tag, so a
+/// CloudFormation template's IAM is read where it is written. The value an intrinsic function
+/// computes is not: a statement holding one is compared only as written (see [`IamStatement`]).
+fn parse_tagged_yaml(text: &str) -> Result<Y, String> {
+    if text.len() > MAX_BYTES {
+        return Err("file exceeds the size limit".into());
+    }
+    let options = serde_saphyr::options! {
+        with_snippet: false,
+        reject_unsupported_tags: false,
         lowercase_radix_prefixes_only: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_BYTES),
@@ -683,6 +745,10 @@ pub fn workflow_grants_under(text: &str, default: RepoDefault) -> Result<Grants,
         }
     }
     collect_secret_refs(&root, &mut grants.resources);
+    // The IAM policy a workflow holds: a document under any key, or policy text in a `run:`
+    // block.
+    walk_at(&root, "", &mut grants, EMBEDDED)?;
+    finish_iam(&root, text, &mut grants);
     Ok(grants)
 }
 
@@ -907,10 +973,13 @@ const CONFIG_KEYWORDS: &[&str] = &[
 ///
 /// # Errors
 ///
-/// A one-line reason when a file that mentions a grant key cannot be parsed.
+/// A one-line reason when a file that mentions a grant key or an IAM element cannot be parsed,
+/// or holds an IAM policy this verb does not read.
 pub fn config_grants(text: &str) -> Result<Grants, String> {
     let mut grants = Grants::default();
-    if !CONFIG_KEYWORDS.iter().any(|k| text.contains(k)) {
+    let (iam, keywords) =
+        (iam_key().is_match(text), CONFIG_KEYWORDS.iter().any(|k| text.contains(k)));
+    if !iam && !keywords {
         // No grant key, so nothing to grant, but the maps still exist: a removed restriction is
         // only read as one when its enclosing map survives, which parsing (not the keyword gate)
         // decides. An unparseable keyword-free file declares nothing, but the failure is
@@ -921,8 +990,29 @@ pub fn config_grants(text: &str) -> Result<Grants, String> {
         }
         return Ok(grants);
     }
-    let root = parse_yaml(text)?;
+    let root = match parse_yaml(text) {
+        Ok(root) => root,
+        Err(why) => {
+            // A CloudFormation template states its IAM in YAML that carries intrinsic tags. A
+            // file without an IAM key is read as strictly as before.
+            let tagged = if iam && short_tag().is_match(text) {
+                parse_tagged_yaml(text)
+            } else {
+                Err(why.clone())
+            };
+            match tagged {
+                Ok(root) => root,
+                // Too large to read is the same for an IAM file as for any other.
+                Err(_) if iam && !keywords && text.len() > MAX_BYTES => {
+                    grants.unparsed = Some(why);
+                    return Ok(grants);
+                }
+                Err(why) => return Err(why),
+            }
+        }
+    };
     walk_config(&root, "", &mut grants)?;
+    finish_iam(&root, text, &mut grants);
     Ok(grants)
 }
 
@@ -945,9 +1035,30 @@ fn element_id(node: &Y, index: usize) -> String {
 }
 
 fn walk_config(node: &Y, path: &str, grants: &mut Grants) -> Result<(), String> {
+    walk_at(node, path, grants, CONFIG)
+}
+
+/// The grants a node names, and those of the nodes below it, each under `walk`: the GitHub
+/// grant keys only when `walk.github`, the IAM ones always.
+fn walk_at(node: &Y, path: &str, grants: &mut Grants, walk: Walk) -> Result<(), String> {
+    let mut inside = walk;
+    if !walk.statement {
+        let document = match node {
+            Y::Map(_) => iam_policy(node, path)?,
+            Y::Seq(items) => statement_list(items, path)?,
+            _ => None,
+        };
+        if let Some(document) = document {
+            grants.iam_dependent |= walk.intrinsic || depends_on_file(&document);
+            grants.iam.insert(path.to_string(), document);
+            inside.statement = true;
+        }
+    }
     match node {
         Y::Map(pairs) => {
-            grants.containers.insert(path.to_string());
+            if walk.github {
+                grants.containers.insert(path.to_string());
+            }
             let mut repo_names = BTreeSet::new();
             let mut has_repo_list = false;
             let mut selection = None;
@@ -955,52 +1066,56 @@ fn walk_config(node: &Y, path: &str, grants: &mut Grants) -> Result<(), String> 
             for (k, v) in pairs {
                 let key = scalar(k).unwrap_or_else(|| "?".into());
                 let here = format!("{path}/{key}");
-                match key.to_ascii_lowercase().as_str() {
-                    "permissions" | "default_permissions" => {
-                        let before = grants.scopes.len();
-                        grant_map(v, &here, grants);
-                        if grants.scopes.len() > before
-                            || matches!(v, Y::Map(entries) if entries.is_empty())
-                        {
-                            has_permissions = true;
+                if walk.github {
+                    match key.to_ascii_lowercase().as_str() {
+                        "permissions" | "default_permissions" => {
+                            let before = grants.scopes.len();
+                            grant_map(v, &here, grants);
+                            if grants.scopes.len() > before
+                                || matches!(v, Y::Map(entries) if entries.is_empty())
+                            {
+                                has_permissions = true;
+                                grants.restrictions.insert(here.clone(), path.to_string());
+                            }
+                        }
+                        "repository_selection" => {
+                            let value = scalar(v)
+                                .ok_or("invalid repository_selection")?
+                                .to_ascii_lowercase();
+                            if !matches!(value.as_str(), "all" | "selected" | "none") {
+                                return Err(format!("unknown repository_selection at {here}"));
+                            }
+                            selection = Some(value);
+                        }
+                        "repositories" | "repository_ids" | "repository_names" => {
+                            has_repo_list = true;
+                            let canonical = if key.eq_ignore_ascii_case("repository_ids") {
+                                "repository_ids"
+                            } else {
+                                "repositories"
+                            };
+                            if !matches!(v, Y::Str(_) | Y::Seq(_))
+                                || matches!(v, Y::Seq(items) if items.iter().any(|i| scalar(i).is_none()))
+                            {
+                                return Err(format!("unreadable repository list at {here}"));
+                            }
+                            for value in list_values(v) {
+                                repo_names
+                                    .insert(format!("{canonical}:{}", value.to_ascii_lowercase()));
+                            }
+                        }
+                        "scopes" | "oauth_scopes" | "token_scopes" => {
+                            list_resources(v, &here, grants);
                             grants.restrictions.insert(here.clone(), path.to_string());
                         }
+                        _ => {}
                     }
-                    "repository_selection" => {
-                        let value = scalar(v)
-                            .ok_or("invalid repository_selection")?
-                            .to_ascii_lowercase();
-                        if !matches!(value.as_str(), "all" | "selected" | "none") {
-                            return Err(format!("unknown repository_selection at {here}"));
-                        }
-                        selection = Some(value);
-                    }
-                    "repositories" | "repository_ids" | "repository_names" => {
-                        has_repo_list = true;
-                        let canonical = if key.eq_ignore_ascii_case("repository_ids") {
-                            "repository_ids"
-                        } else {
-                            "repositories"
-                        };
-                        if !matches!(v, Y::Str(_) | Y::Seq(_))
-                            || matches!(v, Y::Seq(items) if items.iter().any(|i| scalar(i).is_none()))
-                        {
-                            return Err(format!("unreadable repository list at {here}"));
-                        }
-                        for value in list_values(v) {
-                            repo_names
-                                .insert(format!("{canonical}:{}", value.to_ascii_lowercase()));
-                        }
-                    }
-                    "scopes" | "oauth_scopes" | "token_scopes" => {
-                        list_resources(v, &here, grants);
-                        grants.restrictions.insert(here.clone(), path.to_string());
-                    }
-                    _ => {}
                 }
-                walk_config(v, &here, grants)?;
+                let mut child = inside;
+                child.intrinsic |= matches!(k, Y::Str(s) if s.starts_with("Fn::"));
+                walk_at(v, &here, grants, child)?;
             }
-            if has_permissions || has_repo_list || selection.is_some() {
+            if walk.github && (has_permissions || has_repo_list || selection.is_some()) {
                 let all =
                     selection.as_deref() == Some("all") || (!has_repo_list && selection.is_none());
                 let owner = node
@@ -1029,9 +1144,10 @@ fn walk_config(node: &Y, path: &str, grants: &mut Grants) -> Result<(), String> 
         }
         Y::Seq(items) => {
             for (i, item) in items.iter().enumerate() {
-                walk_config(item, &format!("{path}[{}]", element_id(item, i)), grants)?;
+                walk_at(item, &format!("{path}[{}]", element_id(item, i)), grants, inside)?;
             }
         }
+        Y::Str(text) if !walk.statement => string_iam(text, path, grants)?,
         _ => {}
     }
     Ok(())
@@ -1138,6 +1254,984 @@ fn list_resources(node: &Y, path: &str, grants: &mut Grants) {
     }
 }
 
+// ---------------------------------------------------------------- IAM policies
+
+/// The sign of an AWS IAM statement: `Allow` grants, `Deny` restricts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IamEffect {
+    Allow,
+    Deny,
+}
+
+impl IamEffect {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+        }
+    }
+}
+
+/// A `Condition` block: operator -> condition key -> values.
+type IamCondition = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+/// One IAM statement's request set (#17763). A policy grants every request its `Allow`
+/// statements match and no `Deny` does, so a head statement widens when it matches a request no
+/// base `Allow` matched, and a base `Deny` widens when it matches a request no head `Deny`
+/// matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IamStatement {
+    effect: IamEffect,
+    /// `None`: an identity policy, which names no principal.
+    principal: Option<BTreeSet<String>>,
+    not_principal: Option<BTreeSet<String>>,
+    /// Exactly one of `action` / `not_action` is set.
+    action: Option<BTreeSet<String>>,
+    not_action: Option<BTreeSet<String>>,
+    /// Neither: a trust policy, whose resource is the role itself.
+    resource: Option<BTreeSet<String>>,
+    not_resource: Option<BTreeSet<String>>,
+    condition: Option<IamCondition>,
+    /// A value this verb cannot read as written: an intrinsic function's mapping, a list where
+    /// a string was expected. Beside one, only an identical statement is proven to cover.
+    opaque: BTreeSet<String>,
+    /// A value written with a variable or a template (`arn:aws:s3:::${Bucket}/*`): what it
+    /// evaluates to is read from the rest of the file.
+    templated: bool,
+}
+
+/// The statements of one policy document, in document order (which the comparison ignores).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IamPolicy {
+    statements: Vec<IamStatement>,
+}
+
+/// The element names of an IAM statement, as AWS spells them.
+const IAM_ELEMENTS: &[&str] = &[
+    "Sid",
+    "Effect",
+    "Principal",
+    "NotPrincipal",
+    "Action",
+    "NotAction",
+    "Resource",
+    "NotResource",
+    "Condition",
+];
+
+/// The kinds of principal a `Principal` element names.
+const PRINCIPAL_KINDS: &[&str] = &["AWS", "Service", "Federated", "CanonicalUser"];
+
+/// A scalar as written: a string, or a boolean (`"Bool": {"aws:SecureTransport": true}`).
+fn value(node: &Y) -> Option<String> {
+    match node {
+        Y::Str(s) => Some(s.clone()),
+        Y::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether a mapping key is the element `name`, wherever the case of its letters falls.
+fn is_key(key: &Y, name: &str) -> bool {
+    matches!(key, Y::Str(s) if s.trim().eq_ignore_ascii_case(name))
+}
+
+/// Whether the mapping names element `name`, wherever the case of its letters falls.
+fn names(node: &Y, name: &str) -> bool {
+    matches!(node, Y::Map(pairs) if pairs.iter().any(|(k, _)| is_key(k, name)))
+}
+
+/// The value of the element AWS spells `name` in a statement.
+fn element<'a>(node: &'a Y, name: &str) -> Option<&'a Y> {
+    match node {
+        Y::Map(pairs) => pairs
+            .iter()
+            .find(|(k, _)| matches!(k, Y::Str(s) if s == name))
+            .map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+/// Whether a mapping is a statement by shape: an `Effect` beside an element naming what the
+/// statement is about. A policy is recognized by this whatever the case of its names, and read
+/// only as AWS spells them, so a name this verb does not read makes the file unreadable, never
+/// empty.
+fn is_statement(node: &Y) -> bool {
+    names(node, "Effect")
+        && [
+            "Action",
+            "NotAction",
+            "Resource",
+            "NotResource",
+            "Principal",
+            "NotPrincipal",
+        ]
+        .iter()
+        .any(|element| names(node, element))
+}
+
+/// A stable text for a node this verb cannot read as a value.
+fn render(node: &Y) -> String {
+    match node {
+        Y::Str(s) => s.clone(),
+        Y::Bool(b) => b.to_string(),
+        Y::Other => "null".to_string(),
+        Y::Seq(items) => format!("[{}]", items.iter().map(render).collect::<Vec<_>>().join(",")),
+        Y::Map(pairs) => {
+            let mut parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", render(k), render(v)))
+                .collect();
+            parts.sort();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+/// Whether a value is written with a variable or a template rather than as itself.
+fn is_templated(text: &str) -> bool {
+    ["${", "{{", "<%"].iter().any(|mark| text.contains(mark))
+}
+
+/// The strings of a list element (`Action`, `Resource`, a principal list): the element itself
+/// when it is a scalar, else each of its items. Anything else in its place is opaque.
+fn pattern_set(node: &Y, fold_case: bool, st: &mut IamStatement) -> BTreeSet<String> {
+    let items: Vec<&Y> = match node {
+        Y::Seq(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = BTreeSet::new();
+    for item in items {
+        match value(item) {
+            Some(s) => {
+                st.templated |= is_templated(&s);
+                out.insert(if fold_case { s.to_ascii_lowercase() } else { s });
+            }
+            None => {
+                st.opaque.insert(render(item));
+            }
+        }
+    }
+    out
+}
+
+/// `Principal` / `NotPrincipal`: `*`, a list, or a map of principal kinds to their principals,
+/// kept apart as `<kind>:<principal>`: `*` covers every kind, a kind's `*` does not cover the
+/// other kinds.
+fn principal_set(node: &Y, path: &str, st: &mut IamStatement) -> Result<BTreeSet<String>, String> {
+    let Y::Map(pairs) = node else {
+        return Ok(pattern_set(node, false, st));
+    };
+    let mut out = BTreeSet::new();
+    for (kind, principals) in pairs {
+        let Some(kind) = (match kind {
+            Y::Str(s) if PRINCIPAL_KINDS.contains(&s.as_str()) => Some(s.as_str()),
+            _ => None,
+        }) else {
+            return Err(format!(
+                "IAM statement {path} names a kind of principal this verb does not read"
+            ));
+        };
+        out.extend(
+            pattern_set(principals, false, st)
+                .into_iter()
+                .map(|principal| format!("{kind}:{principal}")),
+        );
+    }
+    Ok(out)
+}
+
+/// `Condition`: operator -> condition key -> value(s). Operator names are kept as written; key
+/// names ignore case.
+fn condition_map(node: &Y, path: &str, st: &mut IamStatement) -> Result<IamCondition, String> {
+    let Y::Map(operators) = node else {
+        return Err(format!("IAM statement {path} has a `Condition` that is not a mapping"));
+    };
+    let mut out = IamCondition::new();
+    for (operator, keys) in operators {
+        let operator = match operator {
+            Y::Str(s) => s.as_str(),
+            _ => {
+                return Err(format!(
+                    "IAM statement {path} has a `Condition` operator that is not a name"
+                ))
+            }
+        };
+        let Y::Map(pairs) = keys else {
+            return Err(format!(
+                "IAM statement {path} has a `Condition` operator that is not a mapping of keys"
+            ));
+        };
+        let entry = out.entry(operator.to_string()).or_default();
+        for (key, values) in pairs {
+            let key = match key {
+                Y::Str(s) => s.to_ascii_lowercase(),
+                _ => {
+                    return Err(format!(
+                        "IAM statement {path} has a `Condition` key that is not a name"
+                    ))
+                }
+            };
+            entry.insert(key, pattern_set(values, false, st));
+        }
+    }
+    Ok(out)
+}
+
+/// One statement, read only as AWS spells its elements. An element this verb does not know, a
+/// missing or misspelled `Effect`, or a statement that names neither its actions nor its
+/// resources is unreadable: a policy AWS would reject grants nothing, which this verb cannot
+/// weigh.
+fn iam_statement(node: &Y, path: &str) -> Result<IamStatement, String> {
+    let Y::Map(pairs) = node else {
+        return Err(format!("IAM statement {path} is not a mapping"));
+    };
+    if let Some(written) = pairs.iter().find_map(|(k, _)| match k {
+        Y::Str(s) if !IAM_ELEMENTS.contains(&s.as_str()) => Some(s.as_str()),
+        _ => None,
+    }) {
+        return Err(format!(
+            "IAM statement {path} has an element `{written}` this verb does not read"
+        ));
+    }
+    let effect = match element(node, "Effect") {
+        Some(Y::Str(s)) if s == "Allow" => IamEffect::Allow,
+        Some(Y::Str(s)) if s == "Deny" => IamEffect::Deny,
+        _ => return Err(format!("IAM statement {path} has no `Effect` of `Allow` or `Deny`")),
+    };
+    let mut st = IamStatement {
+        effect,
+        principal: None,
+        not_principal: None,
+        action: None,
+        not_action: None,
+        resource: None,
+        not_resource: None,
+        condition: None,
+        opaque: BTreeSet::new(),
+        templated: false,
+    };
+    for (k, v) in pairs {
+        let Y::Str(k) = k else {
+            continue;
+        };
+        match k.as_str() {
+            "Principal" => st.principal = Some(principal_set(v, path, &mut st)?),
+            "NotPrincipal" => st.not_principal = Some(principal_set(v, path, &mut st)?),
+            // Action names ignore case; resources and principals keep theirs.
+            "Action" => st.action = Some(pattern_set(v, true, &mut st)),
+            "NotAction" => st.not_action = Some(pattern_set(v, true, &mut st)),
+            "Resource" => st.resource = Some(pattern_set(v, false, &mut st)),
+            "NotResource" => st.not_resource = Some(pattern_set(v, false, &mut st)),
+            "Condition" => st.condition = Some(condition_map(v, path, &mut st)?),
+            _ => {}
+        }
+    }
+    if st.action.is_some() == st.not_action.is_some() {
+        return Err(format!(
+            "IAM statement {path} names neither `Action` nor `NotAction`, or both"
+        ));
+    }
+    for (named, excluded, a, b) in [
+        (&st.resource, &st.not_resource, "Resource", "NotResource"),
+        (&st.principal, &st.not_principal, "Principal", "NotPrincipal"),
+    ] {
+        if named.is_some() && excluded.is_some() {
+            return Err(format!("IAM statement {path} names both `{a}` and `{b}`"));
+        }
+    }
+    Ok(st)
+}
+
+fn read_statements(statements: &[&Y], path: &str) -> Result<IamPolicy, String> {
+    let statements = statements
+        .iter()
+        .enumerate()
+        .map(|(i, s)| iam_statement(s, &format!("{path}[{i}]")))
+        .collect::<Result<_, _>>()?;
+    Ok(IamPolicy { statements })
+}
+
+/// The policy document at `node`: a mapping with a `Statement` element (a statement, or a list
+/// holding at least one), or a statement on its own. Every element of the list is then read as
+/// a statement. A `Statement` that is text, or a list of names, is not IAM and is not read.
+fn iam_policy(node: &Y, path: &str) -> Result<Option<IamPolicy>, String> {
+    let Y::Map(pairs) = node else {
+        return Ok(None);
+    };
+    let stated = pairs
+        .iter()
+        .find(|(k, _)| is_key(k, "Statement"))
+        .map(|(_, v)| v);
+    let statements = match stated {
+        Some(single @ Y::Map(_)) if is_statement(single) => vec![single],
+        Some(Y::Seq(items)) if items.iter().any(|item| is_statement(item)) => {
+            items.iter().collect()
+        }
+        _ if is_statement(node) => vec![node],
+        _ => return Ok(None),
+    };
+    read_statements(&statements, path).map(Some)
+}
+
+/// A list whose every element is a statement (a role's statement list with no document around
+/// it): one document, so reordered statements compare equal.
+fn statement_list(items: &[Y], path: &str) -> Result<Option<IamPolicy>, String> {
+    if items.is_empty() || !items.iter().all(is_statement) {
+        return Ok(None);
+    }
+    let items: Vec<&Y> = items.iter().collect();
+    read_statements(&items, path).map(Some)
+}
+
+/// Whether a statement's value is read from the rest of the file: an intrinsic function, a
+/// variable or a template.
+fn depends_on_file(policy: &IamPolicy) -> bool {
+    policy
+        .statements
+        .iter()
+        .any(|s| !s.opaque.is_empty() || s.templated)
+}
+
+/// Where a node sits in its file.
+#[derive(Clone, Copy)]
+struct Walk {
+    /// Read the GitHub grant keys; a workflow reads its own grants by other rules.
+    github: bool,
+    /// Inside a policy document already read, so its statements are not read twice.
+    statement: bool,
+    /// Inside an intrinsic function (`Fn::If`): a document there takes its shape from the rest
+    /// of the file.
+    intrinsic: bool,
+}
+
+const CONFIG: Walk = Walk {
+    github: true,
+    statement: false,
+    intrinsic: false,
+};
+
+const EMBEDDED: Walk = Walk {
+    github: false,
+    statement: false,
+    intrinsic: false,
+};
+
+/// A string that holds a JSON policy document is read like the document it holds. Any other
+/// string that holds IAM policy text (a `run:` block, a template) is recorded as it stands: this
+/// verb cannot place the text, so a change to it is unreadable.
+fn string_iam(text: &str, path: &str, grants: &mut Grants) -> Result<(), String> {
+    if text.trim_start().starts_with('{') && iam_key().is_match(text) {
+        // JSON only: the same text read as YAML would turn a template's braces into a mapping.
+        let root: Y = serde_json::from_str(text)
+            .map_err(|_| format!("the JSON document held as a string at {path} does not parse"))?;
+        return walk_at(&root, &format!("{path}/#json"), grants, EMBEDDED);
+    }
+    if text.lines().any(iam_text) {
+        *grants.iam_text.entry(text.to_string()).or_insert(0) += 1;
+    }
+    Ok(())
+}
+
+/// The file with its policy documents blanked: what else it holds is where their intrinsic
+/// functions and variables are read from.
+fn skeleton(node: &Y, path: &str, documents: &BTreeMap<String, IamPolicy>) -> String {
+    if documents.contains_key(&format!("{path}/#json")) || documents.contains_key(path) {
+        return "#policy".into();
+    }
+    match node {
+        Y::Seq(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    skeleton(item, &format!("{path}[{}]", element_id(item, i)), documents)
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Y::Map(pairs) => {
+            let mut parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let key = scalar(k).unwrap_or_else(|| "?".into());
+                    format!("{}={}", render(k), skeleton(v, &format!("{path}/{key}"), documents))
+                })
+                .collect();
+            parts.sort();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => render(other),
+    }
+}
+
+/// Record what a file's IAM documents are read from. YAML tags are not kept by the reader, so
+/// in a file that carries an intrinsic tag (`!Ref`, `!Sub`) a document may hold one unseen.
+fn finish_iam(root: &Y, text: &str, grants: &mut Grants) {
+    if grants.iam.is_empty() {
+        return;
+    }
+    grants.iam_dependent |= short_tag().is_match(text);
+    grants.skeleton = Some(skeleton(root, "", &grants.iam));
+}
+
+/// How the values of a condition operator combine. A request satisfies a positive operator
+/// when it matches any value, a negative one when it matches none, and an ordering one by its
+/// place relative to a single value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpKind {
+    Positive,
+    Negative,
+    Ordering,
+}
+
+/// How `operator` compares its values: its kind, and whether the values are patterns (`*`, `?`)
+/// rather than exact text.
+fn operator(operator: &str) -> Option<(OpKind, bool)> {
+    let patterns = matches!(
+        operator,
+        "StringLike" | "StringNotLike" | "ArnLike" | "ArnEquals" | "ArnNotLike" | "ArnNotEquals"
+    );
+    let kind = match operator.strip_suffix("IfExists").unwrap_or(operator) {
+        "StringEquals"
+        | "StringEqualsIgnoreCase"
+        | "StringLike"
+        | "NumericEquals"
+        | "DateEquals"
+        | "Bool"
+        | "BinaryEquals"
+        | "IpAddress"
+        | "ArnEquals"
+        | "ArnLike"
+        | "Null" => OpKind::Positive,
+        "StringNotEquals"
+        | "StringNotEqualsIgnoreCase"
+        | "StringNotLike"
+        | "NumericNotEquals"
+        | "DateNotEquals"
+        | "NotIpAddress"
+        | "ArnNotEquals"
+        | "ArnNotLike" => OpKind::Negative,
+        "NumericLessThan"
+        | "NumericLessThanEquals"
+        | "NumericGreaterThan"
+        | "NumericGreaterThanEquals"
+        | "DateLessThan"
+        | "DateLessThanEquals"
+        | "DateGreaterThan"
+        | "DateGreaterThanEquals" => OpKind::Ordering,
+        _ => return None,
+    };
+    Some((kind, patterns))
+}
+
+/// Whether pattern `hay` covers pattern `needle`: the same text, `*`, or a prefix pattern
+/// (`s3:Get*`, `arn:aws:s3:::b-*`) over a pattern that starts with that prefix. Anything else is
+/// not proven, which reads as a widening.
+fn pattern_covers(hay: &str, needle: &str) -> bool {
+    if hay == needle || hay == "*" {
+        return true;
+    }
+    let Some(prefix) = hay.strip_suffix('*') else {
+        return false;
+    };
+    !hay.contains('?')
+        && !needle.contains('?')
+        && !prefix.contains('*')
+        && needle.starts_with(prefix)
+}
+
+/// The first pattern of `needles` that no value of `hay` covers. Values that are not patterns
+/// cover only the same text.
+fn uncovered<'a>(
+    needles: &'a BTreeSet<String>,
+    hay: &BTreeSet<String>,
+    patterns: bool,
+) -> Option<&'a str> {
+    needles
+        .iter()
+        .find(|n| {
+            !hay.iter().any(|h| {
+                if patterns {
+                    pattern_covers(h, n)
+                } else {
+                    h == *n
+                }
+            })
+        })
+        .map(String::as_str)
+}
+
+/// Why `a` does not cover `b`, said of `b`: the head statement of an `Allow`, or the base
+/// statement of a `Deny` (whose place the head statement took).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gap {
+    Principal(String),
+    /// One statement names principals and the other does not.
+    PrincipalKind,
+    /// `b` names a pattern `a` does not (`Action`, `Resource`).
+    Named {
+        element: &'static str,
+        pattern: String,
+    },
+    /// `b` excludes less (`NotPrincipal`, `NotAction`, `NotResource`).
+    Excludes {
+        element: &'static str,
+        pattern: String,
+    },
+    /// `b` has no exclusion element `a` has.
+    ExclusionRemoved(&'static str),
+    /// One statement names what the other excludes.
+    Switched {
+        named: &'static str,
+        excluded: &'static str,
+    },
+    /// One statement names its resources and the other does not.
+    ResourceKind,
+    ConditionRemoved,
+    /// `b` lacks the constraint `operator key`.
+    ConditionLost(String),
+    /// A positive operator: `b` admits a value `a` does not.
+    ConditionAdmits {
+        at: String,
+        value: String,
+    },
+    /// A negative operator: `b` excludes a value `a` does not.
+    ConditionExcludes {
+        at: String,
+        value: String,
+    },
+    /// An ordering operator whose value differs: which is wider is not known.
+    ConditionOrdering(String),
+    ConditionOperator(String),
+    /// A value this verb cannot read as written differs.
+    Opaque,
+}
+
+/// Whether every request `b` matches, `a` matches too.
+#[derive(Debug, PartialEq, Eq)]
+enum Cover {
+    Yes,
+    No(Gap),
+    Unknown(Gap),
+}
+
+impl Cover {
+    fn is_yes(&self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+impl Gap {
+    /// The difference as a sentence about the head, for an `Allow` (where `b` is the head
+    /// statement) or a `Deny` (where `b` is the base one).
+    fn explain(&self, effect: IamEffect) -> String {
+        let (subject, other) = match effect {
+            IamEffect::Allow => ("the head", "the base"),
+            IamEffect::Deny => ("the base", "the head"),
+        };
+        match self {
+            Self::Principal(p) => format!("{subject} names principal `{p}` {other} does not"),
+            Self::PrincipalKind => format!(
+                "one side names a `Principal` and the other does not ({subject} versus {other})"
+            ),
+            Self::Named { element, pattern } => {
+                format!("{subject} names `{element}` `{pattern}` {other} does not")
+            }
+            Self::Excludes { element, pattern } => {
+                format!("{subject} does not exclude `{pattern}` under `{element}`, {other} does")
+            }
+            Self::ExclusionRemoved(element) => {
+                format!("{subject} has no `{element}`, {other} does")
+            }
+            Self::Switched { named, excluded } => {
+                format!("one side names `{named}` where the other excludes `{excluded}`")
+            }
+            Self::ResourceKind => "one side names a `Resource` and the other does not".to_string(),
+            Self::ConditionRemoved => format!("{subject} has no `Condition`, {other} does"),
+            Self::ConditionLost(at) => {
+                format!("{subject}'s `Condition` lacks `{at}`, which {other} has")
+            }
+            Self::ConditionAdmits { at, value } => {
+                format!("{subject}'s `Condition` `{at}` admits `{value}`, {other}'s does not")
+            }
+            Self::ConditionExcludes { at, value } => {
+                format!("{other}'s `Condition` `{at}` excludes `{value}`, {subject}'s does not")
+            }
+            Self::ConditionOrdering(at) => format!(
+                "the value of `Condition` `{at}` changed, and which value is wider is not read"
+            ),
+            Self::ConditionOperator(op) => format!("condition operator `{op}` is not evaluated"),
+            Self::Opaque => "a value this verb cannot read as written differs".to_string(),
+        }
+    }
+}
+
+fn condition_covers(a: &IamCondition, b: &IamCondition) -> Cover {
+    for (op, keys) in a {
+        let Some((kind, patterns)) = operator(op) else {
+            return Cover::Unknown(Gap::ConditionOperator(op.clone()));
+        };
+        for (key, values) in keys {
+            let at = format!("{op} {key}");
+            let Some(theirs) = b.get(op).and_then(|k| k.get(key)) else {
+                return Cover::No(Gap::ConditionLost(at));
+            };
+            match kind {
+                OpKind::Positive => {
+                    if let Some(v) = uncovered(theirs, values, patterns) {
+                        return Cover::No(Gap::ConditionAdmits {
+                            at,
+                            value: v.to_owned(),
+                        });
+                    }
+                }
+                OpKind::Negative => {
+                    if let Some(v) = uncovered(values, theirs, patterns) {
+                        return Cover::No(Gap::ConditionExcludes {
+                            at,
+                            value: v.to_owned(),
+                        });
+                    }
+                }
+                OpKind::Ordering if theirs != values => {
+                    return Cover::Unknown(Gap::ConditionOrdering(at));
+                }
+                OpKind::Ordering => {}
+            }
+        }
+    }
+    Cover::Yes
+}
+
+/// An element naming what is excluded (`NotPrincipal`, `NotAction`, `NotResource`): `b` is
+/// within `a` when it excludes at least all `a` excludes.
+fn exclusions(
+    a: Option<&BTreeSet<String>>,
+    b: Option<&BTreeSet<String>>,
+    element: &'static str,
+) -> Option<Cover> {
+    match (a, b) {
+        (None, _) => None,
+        (Some(_), None) => Some(Cover::No(Gap::ExclusionRemoved(element))),
+        (Some(wide), Some(narrow)) => uncovered(wide, narrow, true).map(|p| {
+            Cover::No(Gap::Excludes {
+                element,
+                pattern: p.to_owned(),
+            })
+        }),
+    }
+}
+
+/// A pair of `Action` / `NotAction` or `Resource` / `NotResource`: what a statement names
+/// (`pos`) or all but what it names (`neg`). `b` is within `a` when both name, or both exclude;
+/// a statement that starts or stops naming its resources is neither proven nor excluded.
+fn targets(
+    a_pos: Option<&BTreeSet<String>>,
+    a_neg: Option<&BTreeSet<String>>,
+    b_pos: Option<&BTreeSet<String>>,
+    b_neg: Option<&BTreeSet<String>>,
+    pos: &'static str,
+    neg: &'static str,
+) -> Option<Cover> {
+    Some(match (a_pos, a_neg, b_pos, b_neg) {
+        (Some(wide), _, Some(narrow), _) => uncovered(narrow, wide, true)
+            .map(|p| {
+                Cover::No(Gap::Named {
+                    element: pos,
+                    pattern: p.to_owned(),
+                })
+            })
+            .unwrap_or(Cover::Yes),
+        (_, Some(wide), _, Some(narrow)) => uncovered(wide, narrow, true)
+            .map(|p| {
+                Cover::No(Gap::Excludes {
+                    element: neg,
+                    pattern: p.to_owned(),
+                })
+            })
+            .unwrap_or(Cover::Yes),
+        // What `a` names covers all but `b_neg` only when `a` names everything.
+        (Some(wide), _, _, Some(_)) => {
+            if wide.contains("*") {
+                Cover::Yes
+            } else {
+                Cover::Unknown(Gap::Switched {
+                    named: pos,
+                    excluded: neg,
+                })
+            }
+        }
+        (_, Some(_), Some(_), _) => Cover::Unknown(Gap::Switched {
+            named: pos,
+            excluded: neg,
+        }),
+        (None, None, None, None) => Cover::Yes,
+        _ => Cover::Unknown(Gap::ResourceKind),
+    })
+}
+
+/// Whether `a` covers `b`: every request `b` matches, `a` matches too, so replacing `a` by `b`
+/// grants nothing new and forbids nothing less. Both have the same `Effect`.
+fn statement_covers(a: &IamStatement, b: &IamStatement) -> Cover {
+    if a == b {
+        return Cover::Yes;
+    }
+    if !a.opaque.is_empty() || !b.opaque.is_empty() {
+        return Cover::Unknown(Gap::Opaque);
+    }
+    match (&a.principal, &b.principal) {
+        (None, None) => {}
+        (Some(wide), Some(narrow)) => {
+            if let Some(p) = uncovered(narrow, wide, true) {
+                return Cover::No(Gap::Principal(p.to_owned()));
+            }
+        }
+        _ => return Cover::Unknown(Gap::PrincipalKind),
+    }
+    // Each element is checked on its own: one that covers says nothing about the others.
+    for gap in [
+        exclusions(a.not_principal.as_ref(), b.not_principal.as_ref(), "NotPrincipal"),
+        targets(
+            a.action.as_ref(),
+            a.not_action.as_ref(),
+            b.action.as_ref(),
+            b.not_action.as_ref(),
+            "Action",
+            "NotAction",
+        ),
+        targets(
+            a.resource.as_ref(),
+            a.not_resource.as_ref(),
+            b.resource.as_ref(),
+            b.not_resource.as_ref(),
+            "Resource",
+            "NotResource",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !gap.is_yes() {
+            return gap;
+        }
+    }
+    match (&a.condition, &b.condition) {
+        (None, _) => {}
+        (Some(_), None) => return Cover::No(Gap::ConditionRemoved),
+        (Some(wide), Some(narrow)) => match condition_covers(wide, narrow) {
+            Cover::Yes => {}
+            other => return other,
+        },
+    }
+    Cover::Yes
+}
+
+fn listed(set: &BTreeSet<String>) -> String {
+    let mut it = set.iter();
+    match (it.next(), it.next()) {
+        (None, _) => "nothing".to_string(),
+        (Some(first), None) => format!("`{first}`"),
+        (Some(first), Some(_)) => format!("`{first}` and {} more", set.len() - 1),
+    }
+}
+
+impl IamStatement {
+    /// What the statement covers, shortly, for a reason line.
+    fn describe(&self) -> String {
+        let actions = match (&self.action, &self.not_action) {
+            (Some(a), _) => listed(a),
+            (None, Some(n)) => format!("all actions but {}", listed(n)),
+            (None, None) => "no action".to_string(),
+        };
+        let resources = match (&self.resource, &self.not_resource) {
+            (Some(r), _) => listed(r),
+            (None, Some(n)) => format!("all resources but {}", listed(n)),
+            (None, None) => "its own resource".to_string(),
+        };
+        let principal = self
+            .principal
+            .as_ref()
+            .map(|p| format!(" for {}", listed(p)))
+            .unwrap_or_default();
+        format!("{} {actions} on {resources}{principal}", self.effect.name())
+    }
+}
+
+/// A finding on one statement: a widening, or a difference this verb cannot place.
+enum Finding {
+    Widens(String),
+    Unknown(String),
+}
+
+/// Whether `target` is covered by some statement of `candidates`; else the finding it makes.
+/// With no candidate at all, the statement is new (an `Allow`) or has no successor (a `Deny`).
+fn judge(
+    candidates: &[&IamStatement],
+    target: &IamStatement,
+    effect: IamEffect,
+    alone: String,
+) -> Result<(), Finding> {
+    if candidates.is_empty() {
+        return Err(Finding::Widens(alone));
+    }
+    let (mut proven, mut unknown) = (None, None);
+    for candidate in candidates {
+        match statement_covers(candidate, target) {
+            Cover::Yes => return Ok(()),
+            Cover::No(gap) => {
+                proven.get_or_insert(gap);
+            }
+            Cover::Unknown(gap) => {
+                unknown.get_or_insert(gap);
+            }
+        }
+    }
+    Err(match (unknown, proven) {
+        (Some(gap), _) => Finding::Unknown(gap.explain(effect)),
+        (None, Some(gap)) => Finding::Widens(gap.explain(effect)),
+        (None, None) => Finding::Widens(alone),
+    })
+}
+
+/// The statements of one sign, which only ever cover statements of that sign.
+fn statements_of(policy: &IamPolicy, effect: IamEffect) -> Vec<&IamStatement> {
+    policy
+        .statements
+        .iter()
+        .filter(|s| s.effect == effect)
+        .collect()
+}
+
+/// Every way the statements of one sign at the head grant more than at the base.
+fn compare_statements(
+    before: &[&IamStatement],
+    after: &[&IamStatement],
+    effect: IamEffect,
+    path: &str,
+    found: &mut Vec<String>,
+    unknown: &mut Option<String>,
+) {
+    // A head `Allow` must be within a base one; a base `Deny` within a head one.
+    let (checked, others) = match effect {
+        IamEffect::Allow => (after, before),
+        IamEffect::Deny => (before, after),
+    };
+    let (verb, alone) = match effect {
+        IamEffect::Allow => ("widened", "a new statement"),
+        IamEffect::Deny => ("narrowed", "no head statement covers"),
+    };
+    let name = effect.name();
+    for statement in checked {
+        let alone = format!("{alone} ({})", statement.describe());
+        match judge(others, statement, effect, alone) {
+            Ok(()) => {}
+            Err(Finding::Widens(why)) => {
+                found.push(format!("IAM {name} statement at {path} {verb}: {why}"));
+            }
+            Err(Finding::Unknown(why)) => {
+                unknown.get_or_insert_with(|| {
+                    format!("an IAM {name} statement at {path} cannot be compared: {why}")
+                });
+            }
+        }
+    }
+}
+
+fn policy_widenings(
+    before: &IamPolicy,
+    after: &IamPolicy,
+    path: &str,
+    found: &mut Vec<String>,
+    unknown: &mut Option<String>,
+) {
+    // The file's own document sits at the root path.
+    let path = if path.is_empty() { "/" } else { path };
+    for effect in [IamEffect::Allow, IamEffect::Deny] {
+        compare_statements(
+            &statements_of(before, effect),
+            &statements_of(after, effect),
+            effect,
+            path,
+            found,
+            unknown,
+        );
+    }
+}
+
+/// The IAM policy documents of `base` and `head`, each by its location in the file. A document
+/// that left a location and one that arrived at another are paired in path order, so a renamed
+/// container reads as the same document; what is left was removed or added.
+fn iam_cmp(base: &Grants, head: &Grants) -> Cmp {
+    let mut found = Vec::new();
+    let mut unknown = None;
+    let (mut left, mut arrived) = (Vec::new(), Vec::new());
+    for (path, before) in &base.iam {
+        match head.iam.get(path) {
+            Some(after) => policy_widenings(before, after, path, &mut found, &mut unknown),
+            None => left.push(before),
+        }
+    }
+    arrived.extend(
+        head.iam
+            .iter()
+            .filter(|(path, _)| !base.iam.contains_key(*path))
+            .map(|(_, after)| after),
+    );
+    let paired = left.len().min(arrived.len());
+    for (before, after) in left[..paired].iter().zip(&arrived[..paired]) {
+        policy_widenings(before, after, "a moved document", &mut found, &mut unknown);
+    }
+    for before in &left[paired..] {
+        found.extend(
+            statements_of(before, IamEffect::Deny)
+                .into_iter()
+                .map(|s| format!("IAM Deny statement removed ({})", s.describe())),
+        );
+    }
+    for after in &arrived[paired..] {
+        found.extend(
+            statements_of(after, IamEffect::Allow)
+                .into_iter()
+                .map(|s| format!("new IAM Allow statement ({})", s.describe())),
+        );
+    }
+    if found.is_empty() && unknown.is_none() {
+        // The value of an intrinsic function or a variable is read from the rest of the file.
+        // A side that holds no document is judged by the statements added or removed.
+        if let (Some(before), Some(after)) = (&base.skeleton, &head.skeleton) {
+            if (base.iam_dependent || head.iam_dependent) && before != after {
+                return Cmp::Unknown(
+                    "an IAM statement names an intrinsic function or a variable whose value is \
+                     read from the rest of the file, which changed"
+                        .into(),
+                );
+            }
+        }
+        // Both directions: a removed text may have held a `Deny`.
+        let more = |a: &'_ Grants, b: &Grants| {
+            a.iam_text
+                .iter()
+                .find(|(text, n)| **n > b.iam_text.get(*text).copied().unwrap_or(0))
+                .map(|(text, _)| text.clone())
+        };
+        if let Some(text) = more(head, base).or_else(|| more(base, head)) {
+            return Cmp::Unknown(format!(
+                "IAM policy text this verb does not evaluate changed: {}",
+                short(&text)
+            ));
+        }
+    }
+    if !found.is_empty() {
+        Cmp::Widens(found)
+    } else if let Some(why) = unknown {
+        Cmp::Unknown(why)
+    } else {
+        Cmp::Same
+    }
+}
+
 // ---------------------------------------------------------------- diff lines
 
 const SCOPE_NAMES: &str = "actions|administration|attestations|checks|codespaces[a-z_-]*|contents|\
@@ -1176,6 +2270,101 @@ fn restrict_patterns() -> &'static [Regex] {
         .filter_map(|p| Regex::new(p).ok())
         .collect()
     })
+}
+
+/// AWS service prefixes whose action names (`<service>:<Action>`) are recognized on a line.
+const IAM_SERVICES: &str = "s3|ec2|iam|sts|sqs|sns|kms|lambda|dynamodb|logs|cloudwatch|events|\
+states|stepfunctions|ecs|eks|ecr|elasticloadbalancing|rds|glue|athena|redshift|kinesis|\
+firehose|cloudfront|route53|apigateway|execute-api|es|opensearchservice|ses|secretsmanager|\
+ssm|cloudformation|codebuild|codecommit|codepipeline|codedeploy|batch|emr|emr-serverless|efs|\
+elasticfilesystem|elasticache|mq|iot|cognito-idp|cognito-identity|organizations|\
+servicequotas|ebs|backup|lakeformation|timestream|qldb|amplify|appsync|cloudtrail|guardduty|\
+securityhub|wafv2|shield|sagemaker|bedrock|elasticbeanstalk|workspaces|rolesanywhere|\
+verifiedaccess|vpc-lattice|apprunner|s3control|kendra|memorydb|neptune|imagebuilder";
+
+/// The `Effect` element of an IAM statement on a line: the sign of a statement written where
+/// this verb cannot read structure (HCL, CDK, a template).
+fn iam_effect(line: &str) -> Option<IamEffect> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\beffect[\\"']*\s*(?:[:=]>?|\.)\s*[\\"']*\s*(?:[a-z_]\w*\.)*(allow|deny)\b"#,
+        )
+        .expect("valid IAM Effect pattern")
+    });
+    let effect = re.captures(line)?.get(1)?;
+    Some(if effect.as_str().eq_ignore_ascii_case("allow") {
+        IamEffect::Allow
+    } else {
+        IamEffect::Deny
+    })
+}
+
+/// An IAM element key as text (`"Statement":`, `- Effect:`, `{"Effect":`), wherever the case
+/// of its letters falls: a JSON / YAML file or string that may hold a policy document. A key is
+/// the start of a line or follows a flow bracket, so a name that merely ends in `effect` is not.
+fn iam_key() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?im)^[\s-]*["']?(?:statement|effect)["']?\s*:|[,{\[]\s*[\\"']*(?:statement|effect)[\\"']*\s*:"#,
+        )
+        .expect("valid IAM key pattern")
+    })
+}
+
+/// A CloudFormation intrinsic function in its short form (`!Ref Name`, `!Sub "…"`).
+fn short_tag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"![A-Z][A-Za-z0-9]*(?:\s|\[|$)").expect("valid intrinsic tag pattern")
+    })
+}
+
+/// The lines that open an IAM statement or policy document where this verb cannot read
+/// structure: a `Statement` element, a policy document, an exclusion element, or a condition's
+/// operator.
+fn iam_structure(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\bstatement[\\"']*\s*[:=]>?\s*(?:[\[{|]|$)|\bpolicy_?document\b[\\"']*\s*[:=(]|\bpolicy_?statement\b|\bassume_?role_?policy\b|\bnot_?(?:action|resource|principal)s?[\\"']*\s*[:=]>?\s*(?:["'{\[]|$)|\btest\s*=\s*["'](?:string|numeric|date|bool|binary|ipaddress|arn|null)[a-z]*["']"#,
+        )
+        .expect("valid IAM element pattern")
+    });
+    iam_effect(line).is_some() || re.is_match(line)
+}
+
+/// The action of a known AWS service (a wildcard, or a name of two words or more, as
+/// `s3:GetObject`: `logs: Log` names a type), or a principal's ARN, on a line: policy text that
+/// also appears where the statement around it did not change.
+fn iam_value(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(&format!(
+            r#"\b(?:{IAM_SERVICES}):(?:[A-Z][A-Za-z0-9.*-]*\*|(?:[A-Z]+[a-z0-9]*){{2,}}[A-Za-z0-9.*-]*|\*)|\barn:aws(?:-[a-z]+)?:(?:iam|sts)::\d*:(?:role|user|group|policy|assumed-role|root)\b"#
+        ))
+        .expect("valid IAM value pattern")
+    });
+    re.is_match(line)
+}
+
+/// IAM policy text on a line.
+fn iam_text(line: &str) -> bool {
+    iam_structure(line) || iam_value(line)
+}
+
+/// A line that states a statement's actions, resources, principals or condition without naming
+/// IAM (`resources = [`). In an HCL file, whether it is IAM's is read from the file.
+fn iam_weak(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)^\s*(?:(?:not_)?(?:actions|resources|principals)\b\s*[={\[]|condition\s*[={]|(?:test|variable|values)\s*=)|["'](?:not)?(?:action|resource|principal|condition)["']\s*:"#,
+        )
+        .expect("valid HCL element pattern")
+    });
+    re.is_match(line)
 }
 
 /// A whole-line comment. `--` and `*` count only as a comment marker followed by a space (SQL,
@@ -1340,6 +2529,9 @@ fn is_pattern_definition(line: &str) -> bool {
 enum Candidate<'a> {
     Addition(EditLine<'a>),
     Removal(EditLine<'a>),
+    /// A changed line of IAM policy text this verb reads only line by line, and whether it was
+    /// added.
+    Iam(EditLine<'a>, bool),
 }
 
 /// An unreadable edit also needs a move check: identical bytes on the other
@@ -1348,7 +2540,9 @@ fn candidate_removal(change: &str) -> bool {
     change == "removed restriction"
 }
 
-fn line_candidates<'a>(edits: &EditLines<'a>) -> Vec<Candidate<'a>> {
+/// The lines that may grant or restrict. `iam_file`: an HCL file that holds an IAM statement,
+/// whose every changed line may then be one of the statement's.
+fn line_candidates<'a>(edits: &EditLines<'a>, iam_file: bool) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     for &line in &edits.added {
         if line.readable().is_none_or(|s| {
@@ -1377,6 +2571,27 @@ fn line_candidates<'a>(edits: &EditLines<'a>) -> Vec<Candidate<'a>> {
             }
         }
     }
+    // IAM policy text is read line by line. A statement's own lines mark the file: once one
+    // changes, every other changed line of it may be the statement's actions, resources or
+    // condition. The lines that are IAM text themselves come first, to name the reason.
+    let structured = iam_file
+        || edits
+            .added
+            .iter()
+            .chain(&edits.removed)
+            .any(|line| line.readable().is_some_and(iam_structure));
+    let mut later = Vec::new();
+    for (lines, added) in [(&edits.added, true), (&edits.removed, false)] {
+        for &line in lines {
+            match line.readable() {
+                Some(text) if iam_text(text) => out.push(Candidate::Iam(line, added)),
+                Some(_) if structured => later.push(Candidate::Iam(line, added)),
+                None if structured => later.push(Candidate::Iam(line, added)),
+                _ => {}
+            }
+        }
+    }
+    out.extend(later);
     out
 }
 
@@ -1578,6 +2793,9 @@ struct ExaminedFile<'a> {
     base_kind: Kind,
     head_kind: Kind,
     patch: Patch<'a>,
+    /// An HCL file that holds an IAM statement, so each of its changed lines may be one of the
+    /// statement's even when none of the statement's own lines changed.
+    iam_file: bool,
 }
 
 impl ExaminedFile<'_> {
@@ -1643,7 +2861,45 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
         let Some(edits) = edits else {
             continue;
         };
-        for candidate in line_candidates(&edits) {
+        for candidate in line_candidates(&edits, file.iam_file) {
+            if let Candidate::Iam(line, added) = candidate {
+                let counterparts = if added { &removed_all } else { &added_all };
+                if counterparts.contains_exact(line) {
+                    continue; // the line moved
+                }
+                let Some(text) = line.readable() else {
+                    scan.unreadable.get_or_insert_with(|| {
+                        format!("{path}: IAM policy text contains non-UTF-8 changed lines")
+                    });
+                    continue;
+                };
+                let effect = iam_effect(text);
+                // An `Effect` line that left too may be the same statement written again.
+                let opposite = if added { &edits.removed } else { &edits.added };
+                let rewritten = effect.is_some()
+                    && opposite
+                        .iter()
+                        .any(|other| other.readable().and_then(iam_effect) == effect);
+                match (added, effect, rewritten) {
+                    (true, Some(IamEffect::Allow), false) => {
+                        scan.found
+                            .push(format!("{path}: added IAM Allow statement ({})", short(text)));
+                    }
+                    (false, Some(IamEffect::Deny), false) => {
+                        scan.found
+                            .push(format!("{path}: removed IAM Deny statement ({})", short(text)));
+                    }
+                    _ => {
+                        scan.unreadable.get_or_insert_with(|| {
+                            format!(
+                                "{path}: IAM policy text is not evaluated here: {}",
+                                short(text)
+                            )
+                        });
+                    }
+                }
+                continue;
+            }
             let (line, change, counterparts, missing) = match candidate {
                 Candidate::Addition(line) => {
                     (line, "added grant", &removed_all, &mut missing_removals)
@@ -1651,6 +2907,7 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
                 Candidate::Removal(line) => {
                     (line, "removed restriction", &added_all, &mut missing_additions)
                 }
+                Candidate::Iam(..) => continue,
             };
             if counterparts.contains_exact(line) {
                 continue;
@@ -1721,6 +2978,7 @@ where
             entry,
             base_kind,
             head_kind,
+            iam_file: false,
             patch: match entry.patch.as_deref() {
                 Some(patch) => Patch::Inline(patch),
                 None if has_line_scan => match read_patch(entry) {
@@ -1731,6 +2989,48 @@ where
             },
         })
         .collect();
+    // An HCL file states a statement's actions, resources and condition on lines that name them
+    // alone, so whether they are IAM's is read from the file. Only a diff that touches such a
+    // line reads it.
+    let mut iam_read_error = None;
+    for file in evidence.iter_mut().filter(|file| !file.structural()) {
+        let e = file.entry;
+        if ![base_path(e), e.filename.as_str()]
+            .iter()
+            .any(|p| matches!(extension(p).as_str(), "tf" | "tfvars" | "hcl"))
+        {
+            continue;
+        }
+        let edits = match &file.patch {
+            Patch::Inline(text) => EditLines::read(text.as_bytes(), true),
+            Patch::Recovered(bytes) => EditLines::read(bytes, false),
+            Patch::Missing(_) => continue, // already unreadable
+        };
+        if !edits
+            .added
+            .iter()
+            .chain(&edits.removed)
+            .any(|line| line.readable().is_some_and(iam_weak))
+        {
+            continue;
+        }
+        let base = (e.status != "added")
+            .then(|| read_base(base_path(e)))
+            .transpose();
+        let head = (e.status != "removed")
+            .then(|| read_head(&e.filename))
+            .transpose();
+        let texts = match (base, head) {
+            (Ok(base), Ok(head)) => Ok([base.unwrap_or_default(), head.unwrap_or_default()]),
+            (Err(why), _) | (_, Err(why)) => Err(why),
+        };
+        match texts {
+            Ok(texts) => file.iam_file = texts.iter().any(|text| text.lines().any(iam_structure)),
+            Err(why) => {
+                iam_read_error.get_or_insert_with(|| format!("{}: {why}", e.filename));
+            }
+        }
+    }
     let mut scan = scan_lines(&evidence);
     if scan.unreadable.is_some() && scan.found.is_empty() {
         let mut recovery_error = None;
@@ -1764,6 +3064,16 @@ where
         }
         if let (Some(reason), Some(why)) = (&mut scan.unreadable, recovery_error) {
             reason.push_str(&format!("; {why}"));
+        }
+    }
+    // A file whose IAM text could not be read for the line scan.
+    if scan.found.is_empty() {
+        if let Some(why) = iam_read_error {
+            if let Some(reason) = &mut scan.unreadable {
+                reason.push_str(&format!("; {why}"));
+            } else {
+                scan.unreadable = Some(why);
+            }
         }
     }
     let LineScan {

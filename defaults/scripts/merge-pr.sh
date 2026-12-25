@@ -1698,6 +1698,119 @@ _post_merge_follow_up() {
 # unneeded round trip, so read it live via the uncached helper immediately
 # before either merge path runs. A lookup failure falls back to the
 # already-known $PR_HEAD_SHA rather than merging with no precondition at all.
+#
+# (#8191 orchestrator slice) No longer from HERE: `_run_merge_precondition`
+# below dispatches this read, the `--expected-head` pin, the
+# required-context gate (_check_required_checks), the deferred --release-hold
+# write (_apply_champion_hold_release), the parent re-pin and the --dry-run
+# exit, in this order, in one process — `loom-daemon merge-pr
+# merge-precondition` (loom-daemon/src/merge_pr/merge_precondition.rs). The
+# steps after the dispatch are unchanged and are the fallback. Several suites
+# extract them by their exact text (test-merge-pr-expected-head.sh Part 3,
+# test-merge-pr-required-checks.sh wiring); keep that text.
+#
+# Records come back one per line, replayed through this script's own logging:
+# `WARNING<TAB>text`, `STDERR-WARNING<TAB>text`, `INFO<TAB>text`,
+# `SUCCESS<TAB>text`, `PLAIN<TAB>text` (a bare echo, the
+# LOOM-EXPECTED-HEAD-MISMATCH line), `STDERR-ERROR<TAB>text` (the exit-8
+# error line) and `PRECONDITION<TAB>text` (MERGE_PRECONDITION_SHA). A text
+# with a newline in it is announced instead: `LEVEL-LINES<TAB>n` followed by
+# n verbatim lines that are ONE call. A count, not a delimiter: a line a count
+# covers is never parsed, so no forge-controlled check name or SHA can spell
+# a record or a terminator. `BYPASS-COMMENT` and `HOLD-RELEASE` are write
+# claims, written and flushed BEFORE the write they name is sent. The run ends
+# in `LOOM-MERGE-PRECONDITION DONE` (exit 0, the merge goes on),
+# `... DRY-RUN` (exit 0), `... BLOCK` and the refusal, which error prints
+# (exit 1), `... HOLD` (exit 5) or `... HEAD-MISMATCH` (exit 8).
+#
+# Fallback: a daemon whose `merge-pr --help` does not list the verb takes the
+# retained steps, silently. A run that ends without a terminator is said out
+# loud and takes them too: every read is repeatable and nothing was written.
+# UNLESS the run claimed a forge write: the daemon may then have posted the
+# required-context audit comment or half-applied the hold release, and
+# re-running would either duplicate the comment or merge past the
+# half-applied release. That run stops (exit 1) without a second write;
+# re-running the merge is the operator's call, as it was for a shell that
+# died in the same place.
+_run_merge_precondition() {
+  local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" tab=$'\t'
+  local base_ref; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"
+  local base=(merge-pr merge-precondition --repo="$REPO_NWO" --pr="$PR_NUMBER" --head-sha="$PR_HEAD_SHA" --expected-head-sha="$EXPECTED_HEAD_SHA" --base-ref="${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" --forge-type="${FORGE_TYPE:-github}" --forge-helpers="$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --gh-cmd="${GH:-gh}" --repo-root="$REPO_ROOT" --branch="$PR_BRANCH" --merge-method="$REPO_MERGE_METHOD")
+  local a
+  for a in ${ALLOW_RED_REQUIRED[@]+"${ALLOW_RED_REQUIRED[@]}"}; do base+=(--allow-red-required="$a"); done
+  for a in ${ALLOW_MISSING_REQUIRED[@]+"${ALLOW_MISSING_REQUIRED[@]}"}; do base+=(--allow-missing-required="$a"); done
+  [[ "$DRY_RUN" != "true" ]] || base+=(--dry-run)
+  [[ "$RELEASE_HOLD" != "true" ]] || base+=(--release-hold)
+  [[ "${STACKED_CHILDREN_PIN_WRITTEN:-}" != "true" ]] || base+=(--pin-written)
+  [[ "$CLEANUP_WORKTREE" == "true" ]] || base+=(--no-cleanup-worktree)
+  local help out="" rc=0 line level text entry n i verdict="" payload="" payload_started=false
+  if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+merge-precondition([[:blank:]]|$)' <<<"$help"; then
+    return 1
+  fi
+  if [[ "${_HOLD_RELEASE_PENDING:-}" == "true" ]]; then
+    out="$(printf '%s' "$_HOLD_RELEASE_COMMENT" | "$bin" "${base[@]}" --release-hold-pending --release-operator="$_HOLD_RELEASE_OP")" || rc=$?
+  else
+    out="$("$bin" "${base[@]}")" || rc=$?
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ -n "$verdict" ]]; then
+      if [[ "$payload_started" == "true" ]]; then payload+=$'\n'"$line"; else payload="$line"; payload_started=true; fi
+      continue
+    fi
+    case "$line" in
+      "LOOM-MERGE-PRECONDITION DONE") verdict="DONE" ;;
+      "LOOM-MERGE-PRECONDITION DRY-RUN") verdict="DRY-RUN" ;;
+      "LOOM-MERGE-PRECONDITION BLOCK") verdict="BLOCK" ;;
+      "LOOM-MERGE-PRECONDITION HOLD") verdict="HOLD" ;;
+      "LOOM-MERGE-PRECONDITION HEAD-MISMATCH") verdict="HEAD-MISMATCH" ;;
+      BYPASS-COMMENT) _MP_WRITE_CLAIMED=true ;;
+      HOLD-RELEASE) _MP_WRITE_CLAIMED=true; _HOLD_RELEASE_PENDING=false ;;
+      *"$tab"*)
+        level="${line%%"$tab"*}"; text="${line#*"$tab"}"
+        if [[ "$level" == *-LINES ]]; then
+          [[ "$text" =~ ^[0-9]+$ ]] || break
+          n="$text"; text=""
+          for (( i = 0; i < n; i++ )); do
+            IFS= read -r entry || break
+            [[ "$i" == 0 ]] || text+=$'\n'
+            text+="$entry"
+          done
+          level="${level%-LINES}"
+        fi
+        case "$level" in
+          WARNING) warning "$text" ;;
+          STDERR-WARNING) warning "$text" >&2 ;;
+          INFO) info "$text" ;;
+          SUCCESS) success "$text" ;;
+          PLAIN) echo "$text" ;;
+          STDERR-ERROR) echo -e "${RED}Error: $text${NC}" >&2 ;;
+          PRECONDITION) MERGE_PRECONDITION_SHA="$text" ;;
+          *) break ;;
+        esac ;;
+      *) break ;;
+    esac
+  done <<<"$out"
+  case "$rc:$verdict" in
+    0:DONE|0:DRY-RUN|5:HOLD|8:HEAD-MISMATCH) [[ "$payload_started" == "false" ]] || return 2 ;;
+    1:BLOCK) [[ "$payload_started" == "true" ]] || return 2 ;;
+    *) return 2 ;;
+  esac
+  [[ "$verdict" != "BLOCK" ]] || error "$payload"
+  [[ "$verdict" != "HOLD" ]] || exit 5
+  [[ "$verdict" != "HEAD-MISMATCH" ]] || exit 8
+  [[ "$verdict" != "DRY-RUN" ]] || exit 0
+  return 0
+}
+# 1 = the daemon predates the verb (the same steps run in shell, as before);
+# 2 = it started and gave no result (said out loud, then the same -- unless it
+# claimed a forge write, which stops the merge instead).
+_MP_WRITE_CLAIMED=false; _MP_RC=0
+_run_merge_precondition || _MP_RC=$?
+if [[ "$_MP_RC" -eq 2 && "$_MP_WRITE_CLAIMED" == "true" ]]; then
+  error "The merge-precondition gate (#8191) stopped after '${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}' claimed a forge write and ended without its LOOM-MERGE-PRECONDITION terminator. Nothing was merged, and whether that write landed is unknown, so no step is re-run: a second attempt could post the audit comment twice or merge past a half-applied --release-hold. Re-run this merge."
+fi
+if [[ "$_MP_RC" -ne 0 ]]; then
+  [[ "$_MP_RC" -ne 2 ]] || warning "The merge-precondition gate (#8191) gave no result — '${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}' merge-pr merge-precondition' ended without its LOOM-MERGE-PRECONDITION terminator. Re-running the head re-read, the required-context gate and the hold release in shell: every read is repeatable and no forge write was claimed, so nothing is done twice."
 MERGE_PRECONDITION_SHA="$PR_HEAD_SHA"
 _MPS_JSON="$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH" 2>/dev/null || echo '{}')"
 _MPS_FRESH_SHA="$(echo "$_MPS_JSON" | jq -r '.head.sha // empty' 2>/dev/null || echo '')"
@@ -1742,6 +1855,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
   fi
   exit 0
 fi
+fi
+unset _MP_RC _MP_WRITE_CLAIMED
 
 # Synchronous merge-retry loop and post-merge verification, ported to Rust
 # (#8191 orchestrator slice; loom-daemon/src/merge_pr/merge_exec.rs): executes

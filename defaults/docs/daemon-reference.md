@@ -5227,7 +5227,10 @@ they were the largest GitHub read cost a host made on its own initiative.
   daemon task removes `loom:blocked` any more. A blocked issue or PR stays
   blocked until a role (Guide's unblock sweep, Champion's post-merge
   dependent check or targeted step) or a human clears it. The
-  `release-stale-blocked` verb is gone. `LOOM_RELEASE_STALE_BLOCKED`,
+  `release-stale-blocked` verb is gone. The queue label
+  `loom:blocked-unnamed` is retired with it (#12094): nothing applies or
+  drains it, the registry lists it under `retired` with no replacement, and
+  `labels migrate` deletes it. `LOOM_RELEASE_STALE_BLOCKED`,
   `LOOM_RELEASE_STALE_BLOCKED_INTERVAL_SECS` and
   `LOOM_RELEASE_STALE_BLOCKED_MAX_WRITES` are no longer read.
   `host.health.managed_repos[].stale_blocked_release` is no longer sent.
@@ -6587,7 +6590,7 @@ knobs not yet audited here.
 | `forge.writeWorker.createLabels` | — | `["loom:important", "loom:very-important"]` | The `loom:` labels the Worker's policy sets at create for this fleet's caller (#17593). A filing that asks for any other `loom:` label is filed direct without asking the Worker. The list replaces the default. Proposal and intake stage labels always keep a filing direct until the Worker can provide provenance accepted by the promotion gate |
 | `autonomous.workFinder.landedPrefilter` | — | `false` | The landed pre-filter (#11853): before a `loom:issue` candidate without an open PR is dispatched, one batched GraphQL closes-graph query per workspace asks whether a PR that closes it has merged while it stays open, and routes such an issue to Curator (`loom:triage`) instead of a Builder. **Off by default since #12205** (it cost about 1.5k dispatch-App GraphQL calls an hour fleet-wide). Off, it makes no forge call and every candidate is dispatched as before #11853: a landed-but-open issue can reach a Builder again, bounded by the #11429 journal check, the 2.5 closed-issue guard and the no-op cooldown. On, the query asks only candidates without an open linked PR, at most once per half `LANDED_RECHECK` (15 min) per workspace, backs off 5 min after an unanswered query, and is a repo-targeted Hygiene read (reader pool or gateway; shed, never moved to the writer, when the readers are out of budget). `true` turns it on; anything else is off. **Hot-applies** (read on every call) |
 | `fleetDispatch.writeBudgetPerHour` | — | `1800` | **Fleet key** (`config.defaults` alone; the host tiers do not overlay it), read by the captain on every roster reload (#17578, sized by #17602): content-creating writes an hour it grants the fleet's writer identity. A positive whole number `1..=10000` (a larger value is clamped with a warning); `false` or `"off"` switches pacing off while the fleet-wide hold stands. Absent is the default; a zero, a non-integer or any other malformed value falls to the default with a warning and can never switch pacing off. The default allows about 50% headroom over the 2026-12-21 21:00Z replay workload (1,209 writes, an estimate from spawn counts, command counts and assumed merges, not a count of accepted writes). It is not derived from a known GitHub limit, and the App's own limit is unspecified. A claim spends a permit on its lease comment and is refused `write_queued` (with `retry_after_s`) when the identity has none; a direct write asks on `/v1/write-permit` (`loom-daemon fleet-dispatch write-permit acquire --class verdict|proposal`). Details and evidence: [content-creation-budget.md](content-creation-budget.md). **Hot-applies** (roster reload) |
-| `fleetDispatch.enabled` / `fleetDispatch.url` | — | `false` / unset | Captain-assigned dispatch, Phase 1 (#12450): with both set (normally in the per-host tier the fleet state store renders), each step claim first asks the captain's fleet-dispatch server at `url`. A refusal (`held`, `not_eligible`, `cap`, `write_held`, `write_queued`) is a pass with no forge call; a grant runs today's pre-claim unchanged; `grace`, or no answer within 2 s (unreachable, a non-2xx, `403` included, logged at ERROR), claims as today. Three failed calls in a row enter fallback (no captain calls, one round per tick, no free `claim_lost`) until the heartbeat, which rides the reaper's 30 s tick, has succeeded for 5 minutes. If a repo's reaper stops refreshing its live steps, another repo's reaper tick drops them from the heartbeat once they exceed the stale window (three reaper intervals, at least 90 s) and releases their grants as `failed`. Off, nothing is called and dispatch is unchanged. **Hot-applies** (read on every use) |
+| `fleetDispatch.enabled` / `fleetDispatch.url` | — | `false` / unset | Captain-assigned dispatch, Phase 1 (#12450): with both set (normally in the per-host tier the fleet state store renders), each step claim first asks the captain's fleet-dispatch server at `url`. A refusal (`held`, `not_eligible`, `cap`, `write_held`, `write_queued`) is a pass with no forge call; a grant runs today's pre-claim unchanged, except one that deferred the claim's lease comment (`lease_deferred`, #17576: a merge, a review or a fix granted while the captain's write gate stood), whose pre-claim writes nothing, whose step starts at once and whose comment the daemon writes once the gate admits it ([lease-record](lease-record.md)); `grace`, or no answer within 2 s (unreachable, a non-2xx, `403` included, logged at ERROR), claims as today. Three failed calls in a row enter fallback (no captain calls, one round per tick, no free `claim_lost`) until the heartbeat, which rides the reaper's 30 s tick, has succeeded for 5 minutes. If a repo's reaper stops refreshing its live steps, another repo's reaper tick drops them from the heartbeat once they exceed the stale window (three reaper intervals, at least 90 s) and releases their grants as `failed`. Off, nothing is called and dispatch is unchanged. **Hot-applies** (read on every use) |
 | `fleetDispatch.request.initialBackoffSecs` / `.maxBackoffSecs` / `.jitter` / `.startupSecs` | — | `30` / `120` / `0.5` / `30` | Captain work requests (#12817): a fleet-mode host asks the captain's `POST /v1/next` for work when capacity becomes available, with **no fixed polling interval**. One request in flight at a time; capacity notifications coalesce. An **empty** answer (not an error) schedules the next request after `min(initial·2ⁿ, max)` seconds (30, 60, 120, 120, …) × `(1 − jitter·u)`, `u` uniform in `[0,1)` drawn per host and per delay: so the actual delay never exceeds `maxBackoffSecs` and keeps its spread at the cap (defaults: 15–30, 30–60, then 60–120 s). Receiving work resets the streak and asks again at once while capacity remains; repeated capacity checks do not reset it; no free slots stops requests. A *rise* in free slots wakes the pending request early, never closer than `initial·(1 − jitter)` (15 s) to the previous request, so a storm of slots freeing and filling cannot defeat the herd protection. The first request after start waits a random `[0, startupSecs)`. A failed call (no answer, non-2xx) is not an empty answer: the streak is kept, the retry waits the current delay, and the fallback hysteresis above applies unchanged. Validation: `initialBackoffSecs` > 0 and finite, `maxBackoffSecs` ≥ initial, `jitter` in `0..=1`, `startupSecs` in `0..=maxBackoffSecs`; an invalid block is logged and the last good one stays. A reload keeps the streak and the scheduled instant (pulled in to at most the new max from now) and applies the new values to the next delay drawn. Local capacity scheduling; it is not a dashboard or event-wake mechanism (the captain's queue follows the Cloudflare mirror, #12816). An assignment is a candidate: it still passes the worker's gates, live pre-check and forge pre-claim. The step tick is the wake: it reports its free slots every tick and a request goes out at the first tick on or after the schedule's due time. An offered item that is in the tick's gated pool spawns first (it holds a slot, is not a draw, and uses the `next` grant as its claim); one the gates left out is never spawned and is refused back to the captain (`not_eligible`) at the end of the tick. **Hot-applies** (read on every use) |
 | *(env only)* | `LOOM_OPEN_PR_MEMO` | `true` | Verified-open-PR memo for the #4123 open-PR dispatch guard (#6788). Falsy (`0`/`false`/`no`/`off`) disables; anything else (including unset) enables. When on, the guard (a) reuses a verified "issue #N has open linked PR #M" answer for 15 minutes instead of re-running the closes-graph query on every work-finder tick, and (b) when **both** the GraphQL probe and its #5911 REST fallback fail, re-verifies that one known PR over a single `GET repos/{owner}/{repo}/pulls/{M}` before conceding. The documented fail-open contract is unchanged: with no memo, or if that recheck also cannot answer, the guard still proceeds. In-memory only — a daemon restart clears it. Disable only to restore the exact pre-#6788 probe |
 | *(env only)* | `LOOM_GUARD_ISSUE_SNAPSHOT` | `true` | Conditional (ETag) issue reads for the 2.5 closed-issue and 2.7 park-label dispatch guards (W9). Falsy (`0`/`false`/`no`/`off`) restores the unconditional `guard.issue_state` / `guard.issue_labels` reads. When on, 2.5 reads `repos/{owner}/{repo}/issues/{N}` reader-first (`guard.issue_view`) and 2.7 reads it on the writer (`guard.issue_labels_view`), each with `If-None-Match` from its own store entry, so a re-attempted, unchanged candidate costs a free `304`. The verdict is always taken from the body the read serves. For 10 minutes after this daemon writes issue N of the repo (keyed by repo and number; a write whose repo is unknown, including a `{owner}/{repo}` placeholder path with no explicit target, is a wildcard that pins N in every repo; the parse is deliberately loose, so any numeric argument of a `gh issue|pr` write may be pinned, and a mis-parse can only add a pin, never drop one), both reads of N are sent without an ETag and keep their identity: 2.5 stays reader-first, 2.7 stays on the writer. Any failure falls back to the unconditional read |
@@ -7972,6 +7975,12 @@ let one of them be read as the sentinel:
 | `LOOM-CHECKS-ERROR <reason>` | 3 | unreadable or truncated rollup, a classified refusal (see below) or 404, repeated read failures, a required-context lookup still failing after 3 attempts when the wait would otherwise settle (`required-lookup-failed: …`), or Gitea |
 | `LOOM-CHECKS-HEAD-MOVED <old> <new>` | 4 | PR mode: the head changed mid-wait, so no verdict for `<old>` applies to `<new>` |
 | `LOOM-CHECKS-NO-RUN <sha>` | 5 | #11389: after a grace period (`LOOM_WAIT_CHECKS_NO_RUN_GRACE`, default 120s), with nothing observed still running, the head has zero `github-actions` check suites — no workflow run exists, usually because of a skip-CI marker in the head commit message (stderr hint). A queued Actions suite is a run: the wait continues. A failed suite lookup falls back to `TIMEOUT` |
+
+No check is exempt by name (#17812). A `(warn-only)` job of a dispatched
+`ci-daily` run is refused like any other red check — the suffix is that
+workflow's contract, not this reader's — so `ci-daily.yml` keeps the job's
+check green and reports the job's finding as a warning annotation
+([`ci-principles.md`](ci-principles.md), "The daily backstop").
 
 `--timeout 0` is one snapshot poll. Default mode settles on every observed check,
 and before `GREEN` also waits for a required context that has not registered yet
@@ -11460,7 +11469,7 @@ through `.loom-local/local.json`):
 
 | Config key | Tier | Value |
 |---|---|---|
-| — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. |
+| — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. A private-clone seat created from it without `--image` **follows the pin**: an idle seat is moved onto the pin whenever it changes (#17632). A seat whose record predates that is marked once with `accounts session follow-pin`. |
 | — | `accounts.session.extraMounts` | A list of `{ "host": …, "container": … }` bind mounts, **always read-only**. An entry carrying any other key (`rw`/`mode`/…) is refused at parse. A container target must lie outside the mounted workspace (the `--mount-workspace` path, not only the registered repositories beneath it); one inside it is refused at `create`. |
 | — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session — unless the host still holds a store that repository was proved for once: a seat created at that moment binds that store read-only as it stands (#17218), so a clone that already borrows keeps preparing instead of being refused. Objects are immutable and a refresh only adds, so the retained store serves every object such a clone already shed into it; newer ones come from the seat's own fetch until a refresh succeeds. When a seat has no bind and the clone's sole alternate names its own canonical mirror path, worker preparation can make the clone self-owned under the account lease (#17459). It stages objects advertised by origin over the verified direct or Git relay route, including pull request refs. It checks local refs, saved stashes, each worktree's HEAD and index, and Git state such as pending merge parents. Restore any offline registered worktrees and finish any rebase, bisect, or multi-step cherry-pick or revert before retrying. The proof uses origin's current branch tips in place of obsolete tracking tips. After validation, preparation stages and applies the tracking ref transaction under Git-compatible locks, installs the proven objects before updating the live refs, and removes the alternate last. A retry can discard an interrupted recovery's scratch transaction and reclaim only its own locks. Other reflog entries stay in place, and a plain `git fsck --full` can report objects reachable only through those entries. **When a required object is unavailable**, preparation refuses and keeps the clone borrowing. Restore the bind if the host mirror still holds the missing objects. When that store is unavailable, use `loom-daemon accounts session attach <account>` to inspect the affected local branches, tags, worktrees, and stashes before dropping references or replacing the clone. A wrong-repository alternate, multiple entries, or another object path still triggers the existing refusal. |
 
@@ -11485,12 +11494,14 @@ The refusal names the offending asset or field.
 **A daemon roll has a defined behaviour: refuse.** The enforced constants
 are the running daemon's, so a roll that bumps the control boundary fails a
 not-yet-rebuilt override image closed at the next create; and the
-version-skew reconciler never recreates an override seat at all — not from
-its own digest pin (it would reproduce the same skew) and never from the
-stock tag. The seat stays on its running container with a WARN that says
-to rebuild the derived image on the new base, update the digest pin, then
-stop and start the seat. It never silently runs a stale bundle and never
-silently falls back to the stock image.
+version-skew reconciler never recreates a host-mounted override seat at all
+— not from its own digest pin (it would reproduce the same skew) and never
+from the stock tag. The seat stays on its running container with a WARN that
+says to rebuild the derived image on the new base, update the digest pin,
+then stop and start the seat. It never silently runs a stale bundle and never
+silently falls back to the stock image. (A private-clone seat recorded as
+following the pin moves onto the rebuilt pin instead — see *A seat follows
+the configured pin* below.)
 
 **Denials for the extra mounts** extend the one session mount denylist
 (`session_mount_gate`), enforced at every create:
@@ -11518,8 +11529,12 @@ order explicit `--image` > `accounts.session.image` > the daemon's release
 image (`ghcr.io/2amlogic/loom-worker-session:<daemon version>`, #14112 —
 never the mutable `:latest`), and records the
 configured image and the mounts in the seat's `workspace.json`
-(`session_image`, `extra_mounts`; absent state reads as unset). The **host
-tier** decides for a seat that serves several repositories: the keys are read
+(`session_image`, `extra_mounts`; absent state reads as unset), and — since
+#17632 — how the image was chosen (`image_choice`): `pin` for one inherited
+from `accounts.session.image`, `explicit` for one named with `--image`, even
+when that equalled the pin, and nothing for a stock seat or for state written
+before the record existed. The **host tier** decides for a seat that serves
+several repositories: the keys are read
 from the daemon's primary workspace root, never per repository, because a
 seat is one container. A configured image gets the same digest pin and sealed
 bundle verification as host mode, before the throwaway profile container or
@@ -11534,8 +11549,8 @@ never the config as edited since and never the stock image, re-running the
 bundle verification: a daemon roll that leaves the derived image not yet
 rebuilt refuses with a WARN. A configuration edit applies to a seat after
 `accounts session stop` and a new `start`. `accounts session status` reports
-the image and the extra mounts of a private-clone seat, and `expected_image`
-beside `image` when the two differ.
+the image, the extra mounts and whether it follows the pin
+(`follows_pin`) of a private-clone seat, and `expected_image` beside `image`.
 
 **A private seat's image follows the daemon's release (#14112).** The
 reconcile pass compares each running private-clone seat's image with the
@@ -11558,8 +11573,49 @@ A replacement that reached the stop is attempted once per image pair.
 
 An explicit `--image` selects the starting image. Tags and digests in the
 current or legacy stock repository follow the daemon's release even when
-selected explicitly. The reconciler keeps newer releases, images from other
-repositories, and any recorded `accounts.session.image` digest pin.
+selected explicitly. The reconciler keeps newer releases and images from
+other repositories.
+
+**A seat follows the configured pin once its record says so (#17632).** A new
+seat's record says how its image was chosen: a seat created without
+`--image` while `accounts.session.image` is set **follows the pin**; one
+created with `--image` is **explicitly chosen**, even when the flag named the
+pin's own digest. A following seat is expected on the configured pin whatever
+it runs, and the pass moves it there — from the previous digest of the same
+repository, or from a stock image — by the same roll as above, with one more
+check: the pin is pulled **and its sealed control bundle is proven against
+this daemon before the old container is stopped**. A failed pull backs off; a
+pin that is refused leaves the seat running on its image and is not retried
+until the pin changes (rebuild it `FROM` this release's session image); a
+failed replacement restores the previous container, and the record keeps
+naming the previous image. After a roll the record names the pin, so `status`
+reports running and expected as the pin and a later loss of the container is
+recovered on it. A busy seat defers, never interrupted. Rolls onto the pin
+are bounded per host: at most **two** seats move per pass
+(`PIN_ROLLS_PER_PASS`), and the seats past the limit keep serving until a
+later pass takes their turn.
+
+A seat whose record was written before this provenance existed — every seat
+created before #17632 — cannot say whether its recorded pin was inherited or
+named with `--image`, so it is never moved onto the pin: it keeps the rules
+above (a recorded pin is kept, a stock seat follows the release). To make
+those seats follow the pin, run once:
+
+```
+loom-daemon accounts session follow-pin [--json]
+```
+
+It marks every private seat on the host whose record has no provenance, and
+reports each seat: `marked`, `already_followed`, `explicit` (started with
+`--image`; never converted), `busy` (a job or command holds the account
+lease; nothing written, rerun once idle) or `unreadable` (its record could
+not be read; nothing written). The command fails when any seat was left
+unmarked, so a script notices to rerun. Each record is rewritten under the
+seat's account lease — the lease every other writer of `workspace.json`
+holds — so a concurrent write loses neither the mark nor its own change. It
+stops, starts and asks nothing of any container; the reconcile pass does the
+roll once the seat is idle. `accounts session status` reports `follows_pin`
+with `image` and `expected_image`.
 
 The pass makes no extra Docker call for an unset config, and a malformed
 `accounts.session` block refuses an operator `start` outright (the
@@ -11592,6 +11648,7 @@ across the registered roots:
 | held (operator stop) | none, and no `docker` call |
 | running | none |
 | running, private-clone, on a stock image other than the daemon's release image | recreated from the release image against its own volume and profile once idle (#14112); deferred while a job uses the seat. The pass keeps recorded overrides, images outside the stock repositories and newer releases |
+| running, private-clone, recorded as following `accounts.session.image` and not on it | recreated from the configured pin against its own volume and profile once idle, after the pin's sealed bundle is proven against this daemon, at most two seats per pass host-wide (#17632); deferred while a job uses the seat. A seat recorded as started with `--image`, or one written before #17632 and not marked with `accounts session follow-pin`, is kept |
 | restarting, first pass | none (Docker's `unless-stopped` policy is retrying) |
 | restarting, 2+ consecutive passes | one WARN `crash loop`; never reused or stopped |
 | stopped, host-mounted | `docker start`, via the `accounts session start` path |
@@ -13067,13 +13124,14 @@ It never runs automatically and nothing else in this repo invokes it — a bare
 leave in-flight work running exactly as documented above; this is the
 opt-in "actually drain the host" tool an operator reaches for when the ordinary
 stop is not enough (host maintenance, cost, or — the incident's own trigger —
-stopping a host from continuing to draw on an exhausted token pool). Its two
-enumeration mechanisms:
-- **Linux systemd --user**: every active `loom-agent-*.scope` unit — the
-  predictable per-spawn naming (`loom-agent-<pid>-<rand>.scope`, grouped under
-  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129,
-  replacing the opaque `run-r<hex>.scope` name systemd generates by default —
-  via `systemctl --user stop`.
+stopping a host from continuing to draw on an exhausted token pool). Quiesce
+finds workers in two ways.
+
+- **On Linux with systemd**, quiesce calls `systemctl --user stop` on active
+  scopes named `loom-agent-*.scope` or carrying the exact description `Loom agent`.
+  Claude, Codex, tier-3 and native launchers (OpenCode, Pi and Kimi) set this
+  description even when the manager rejects an explicit name or slice and assigns
+  a name such as `run-r<hex>.scope`. The name check also covers older workers.
 - **Every platform** (the *only* mechanism on launchd, which has no
   scope/unit construct): any process whose command line names a
   `claude`/`claude-wrapper.sh` binary AND a `-p /loom:` prompt flag — SIGTERM
@@ -14663,6 +14721,18 @@ loom-daemon restart --abort-drain                 # cancel an in-progress drain,
     ended by itself during the pause is released as completed, with no forge
     write. A requeue whose forge write fails is handed to ordinary restart
     recovery.
+  - **Legacy `Issue` sweeps (#17746).** The daemon no longer starts an
+    `Issue` sweep itself (#17567); one an attended caller asks for is kept.
+    Every pause manifest a binary with that change writes says so
+    (`issue_sweeps_attended: true`). A manifest without the field was written
+    by a binary that still could start them, and nothing in it says whether
+    an `Issue` item was asked for: H5 requeues each with `legacy-issue-sweep`
+    instead of resuming it, a `failed` one too (a failed forge write still
+    goes to restart recovery). An item H4 already requeued keeps its own
+    reason. The field is read, not the version: `v0.20.174` has the
+    retirement without the field, and a build of `main` reports the same
+    version until the next release. One-release shim: removed once the fleet
+    floor is past the first release that writes the field.
   - **An unhealthy binary resumes nothing.** A failed health sample restarts
     probation (`daemon.roll.health_failed`, ERROR) and dispatch stays held.
     Once the manifest is older than the lease TTL the paused agents are

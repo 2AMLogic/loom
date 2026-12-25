@@ -17,13 +17,13 @@
 //!    directory; it does not prove every sibling is disposable. The proof is
 //!    an allow-list of shapes: every top-level entry must be a cargo root
 //!    file, a cargo/tool-owned output directory, a profile directory (carries
-//!    a `.fingerprint/` and only profile-shaped entries), or a target-triple
-//!    directory holding only profile directories and the files cargo writes
-//!    beside them. Anything else — a `.rs`
-//!    file, a `src/`, a symlink, a stray note — fails the proof and the
-//!    directory is kept as user work. The proof stops at cargo-owned
-//!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...)
-//!    and says nothing about what is inside them.
+//!    the directory cargo keeps a unit's fingerprint in, in either layout
+//!    below, and only profile-shaped entries), or a target-triple directory
+//!    holding only profile directories and the files cargo writes beside
+//!    them. Anything else — a `.rs` file, a `src/`, a symlink, a stray note
+//!    — fails the proof and the directory is kept as user work. The proof
+//!    stops at cargo-owned namespaces (`deps/`, `build/`, `.fingerprint/`,
+//!    `incremental/`, ...) and says nothing about what is inside them.
 //! 3. **Ownership** ([`cargo_owned`]): which files inside a proven root are
 //!    cargo's. A shape is not a provenance: a person can save a file into
 //!    `deps/`, `doc/` or `build/<pkg>/out/` as easily as anywhere else, and
@@ -34,6 +34,13 @@
 //!    file is kept, wherever it lies. Output no record lists (a build
 //!    script's `OUT_DIR` files, `incremental/`, `doc/`, `tmp/`) stays on disk
 //!    for that reason.
+//!
+//! Two layouts of a profile are read, told one from the other by where a
+//! unit's fingerprint record lies ([`Layout`]). The pinned toolchain puts
+//! every unit's records in `.fingerprint/<unit>/` and what it built in
+//! `deps/`. Cargo 1.100, the default `stable` on a worker, gives each unit
+//! a directory of its own, `build/<pkg>/<unit>/`, holding its `fingerprint/`
+//! and, in `out/`, what it built (#17762). A tree built by both holds both.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop cargo's own files
@@ -226,14 +233,45 @@ fn profile_entry_ok(entry: &DirEntry) -> bool {
     }
 }
 
-/// A cargo profile directory: a real `.fingerprint/` and nothing but
-/// profile-shaped entries.
-fn is_profile_dir(dir: &Path) -> bool {
-    if !fs::symlink_metadata(dir.join(".fingerprint")).is_ok_and(|m| m.is_dir()) {
-        return false;
-    }
+/// The real directories directly below `dir`: a symlink is not one, and a
+/// directory that cannot be listed has none.
+fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir)
-        .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|entry| entry.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `dir` carries the directory cargo keeps a unit's fingerprint in,
+/// where either layout puts it ([`Layout`]): `.fingerprint/` in `dir` itself,
+/// or `build/<pkg>/<unit>/fingerprint/` below it. Every level must be a real
+/// directory, so a symlink by any of these names proves nothing.
+fn holds_fingerprint_dir(dir: &Path) -> bool {
+    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if real_dir(&dir.join(".fingerprint")) {
+        return true;
+    }
+    let build = dir.join("build");
+    real_dir(&build)
+        && subdirectories(&build).into_iter().any(|package| {
+            subdirectories(&package)
+                .into_iter()
+                .any(|unit| real_dir(&unit.join("fingerprint")))
+        })
+}
+
+/// A cargo profile directory: it carries the directory cargo keeps a unit's
+/// fingerprint in ([`holds_fingerprint_dir`]) and nothing but profile-shaped
+/// entries.
+fn is_profile_dir(dir: &Path) -> bool {
+    holds_fingerprint_dir(dir)
+        && fs::read_dir(dir)
+            .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
 }
 
 /// A target-triple directory (`x86_64-unknown-linux-gnu/`): non-empty, and
@@ -427,13 +465,14 @@ fn walk(root: &Path) -> Result<Walk, String> {
 
 /// The profile directories of a proven root: `debug/`, `release/`, a custom
 /// one, and each of those below a target-triple directory. A directory that
-/// carries a `.fingerprint/` no deeper than that is one.
-fn profile_directories(directories: &BTreeSet<PathBuf>) -> Vec<&Path> {
+/// carries the fingerprint directory of a unit no deeper than that is one,
+/// in either layout ([`holds_fingerprint_dir`]).
+fn profile_directories<'a>(root: &Path, directories: &'a BTreeSet<PathBuf>) -> Vec<&'a Path> {
     directories
         .iter()
         .map(PathBuf::as_path)
         .filter(|dir| dir.components().count() <= 2)
-        .filter(|dir| directories.contains(&dir.join(".fingerprint")))
+        .filter(|dir| holds_fingerprint_dir(&root.join(dir)))
         .collect()
 }
 
@@ -507,15 +546,17 @@ fn dep_info_outputs(path: &Path) -> Vec<String> {
 ///
 /// Ask it of a root that passed [`prove_build_tree`]. The shape says where
 /// cargo's output may lie; it does not say which files there are cargo's
-/// (#17652). Only cargo's own records in the same tree say that:
+/// (#17652). Only cargo's own records in the same tree say that, in either
+/// layout a profile is written in ([`Layout`]):
 ///
 /// - the root files, the profile lock files and the files beside a triple's
 ///   profiles, by name;
-/// - in `.fingerprint/<unit>/`, the files of each `<stem>.json` fingerprint:
-///   the record and its hash, its dep-info, output and link companions, the
-///   unit's `invoked.timestamp`, and the files its `local` entries name;
-/// - a build script's run directory `build/<unit>/` when the same unit has
-///   a `run-build-script-*` fingerprint: its four files of cargo's own;
+/// - in a unit's fingerprint directory, the files of each `<stem>.json`
+///   fingerprint: the record and its hash, its dep-info, output and link
+///   companions, the unit's `invoked.timestamp`, and the files its `local`
+///   entries name;
+/// - a build script's run directory when the same unit has a
+///   `run-build-script-*` fingerprint: its four files of cargo's own;
 /// - a dep-info record (a `.d` file where cargo puts compiler output): the
 ///   rule targets it names that are files in this tree;
 /// - a hard link to any of those in a directory cargo uplifts into.
@@ -544,7 +585,7 @@ pub fn cargo_owned(dir: &Path) -> Result<Ownership, String> {
     for name in ROOT_FILES {
         claimed.insert(PathBuf::from(*name));
     }
-    let profiles = profile_directories(&walk.directories);
+    let profiles = profile_directories(&root, &walk.directories);
     for profile in &profiles {
         claim_profile(&root, profile, &walk, &mut claimed);
     }
@@ -574,9 +615,15 @@ pub fn cargo_owned(dir: &Path) -> Result<Ownership, String> {
 }
 
 /// Where cargo puts a profile's compiler output and where it uplifts copies
-/// to: the profile directory, `deps/`, `examples/`, and each directory
-/// directly below `build/`. The `out/` below one of those is not included.
-fn artifact_directories(profile: &Path, directories: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+/// to: the profile directory, `deps/`, `examples/`, each directory directly
+/// below `build/`, and the `out/` of each unit cargo 1.100 built in this
+/// profile (`built`). An `out/` below one of the others is a build script's
+/// `OUT_DIR`, which is not included.
+fn artifact_directories(
+    profile: &Path,
+    directories: &BTreeSet<PathBuf>,
+    built: &BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
     let build = profile.join("build");
     [
         profile.to_path_buf(),
@@ -590,6 +637,7 @@ fn artifact_directories(profile: &Path, directories: &BTreeSet<PathBuf>) -> Vec<
             .filter(|dir| dir.parent() == Some(build.as_path()))
             .cloned(),
     )
+    .chain(built.iter().map(|unit| unit.join("out")))
     .collect()
 }
 
@@ -607,12 +655,66 @@ fn resolves_to(root: &Path, walk: &Walk, target: &str) -> Option<PathBuf> {
     walk.files.contains_key(&rel).then_some(rel)
 }
 
+/// Which of its two layouts cargo laid a unit out in, told from where below
+/// the profile its fingerprint record lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// The pinned toolchain's: every unit's fingerprint files in
+    /// `.fingerprint/<unit>/`, what it built in `deps/`, and a build script's
+    /// run records in `build/<unit>/`, the script's output log among them.
+    Pinned,
+    /// Cargo 1.100's (#17762): a unit's whole directory is `build/<pkg>/<unit>/`,
+    /// holding its `fingerprint/`, what it built in `out/`, and a build
+    /// script's run records in `run/`, where the log is its `stdout`.
+    PerUnit,
+}
+
+impl Layout {
+    /// Which layout the fingerprint record `rel` was read from, when it lies
+    /// where either puts one below `profile`.
+    fn of(profile: &Path, rel: &Path) -> Option<Self> {
+        let fingerprints = rel.parent()?;
+        if fingerprints.parent() == Some(profile.join(".fingerprint").as_path()) {
+            return Some(Self::Pinned);
+        }
+        // `build/<pkg>/<unit>/fingerprint`
+        let build = profile.join("build");
+        let depth = profile.components().count() + 4;
+        (fingerprints
+            .file_name()
+            .is_some_and(|name| name == "fingerprint")
+            && fingerprints.components().count() == depth
+            && fingerprints.starts_with(build))
+        .then_some(Self::PerUnit)
+    }
+
+    /// The directory a build script's run records sit in for a unit whose
+    /// fingerprint files are in `fingerprints`, and the name cargo gives the
+    /// script's output log there.
+    fn run_directory(self, profile: &Path, fingerprints: &Path) -> (PathBuf, &'static str) {
+        match self {
+            Self::Pinned => (
+                profile
+                    .join("build")
+                    .join(fingerprints.file_name().unwrap_or_default()),
+                "output",
+            ),
+            Self::PerUnit => (fingerprints.parent().unwrap_or(Path::new("")).join("run"), "stdout"),
+        }
+    }
+
+    /// The unit's own directory, whose `out/` holds what the unit built:
+    /// cargo 1.100's layout only.
+    fn directory(self, fingerprints: &Path) -> Option<&Path> {
+        if self == Self::PerUnit {
+            fingerprints.parent()
+        } else {
+            None
+        }
+    }
+}
+
 fn claim_profile(root: &Path, profile: &Path, walk: &Walk, claimed: &mut BTreeSet<PathBuf>) {
-    let artifacts = artifact_directories(profile, &walk.directories);
-    let in_artifact_directory = |rel: &Path| {
-        rel.parent()
-            .is_some_and(|parent| artifacts.iter().any(|dir| dir == parent))
-    };
     let mut claim = |rel: PathBuf| {
         if walk.files.contains_key(&rel) {
             claimed.insert(rel);
@@ -623,39 +725,56 @@ fn claim_profile(root: &Path, profile: &Path, walk: &Walk, claimed: &mut BTreeSe
         claim(profile.join(name));
     }
 
-    let fingerprints = profile.join(".fingerprint");
-    let build = profile.join("build");
-    let records: Vec<(PathBuf, serde_json::Value)> = walk
+    // Each unit's fingerprint record, the layout its place says, and the
+    // record itself.
+    let records: Vec<(PathBuf, Layout, serde_json::Value)> = walk
         .files
         .keys()
-        .filter(|rel| {
-            rel.extension().is_some_and(|ext| ext == "json")
-                && rel
-                    .parent()
-                    .is_some_and(|parent| parent.parent() == Some(fingerprints.as_path()))
+        .filter(|rel| rel.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|rel| {
+            Some((rel.clone(), Layout::of(profile, rel)?, fingerprint(&root.join(rel))?))
         })
-        .filter_map(|rel| Some((rel.clone(), fingerprint(&root.join(rel))?)))
         .collect();
-    for (rel, json) in &records {
-        let unit = rel.parent().unwrap_or(Path::new(""));
+
+    // The units cargo 1.100 built in this profile, and those of them that
+    // are a build script's run, whose `out/` is the script's `OUT_DIR`.
+    let mut built: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut runs_script: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for (rel, layout, json) in &records {
+        let fingerprints = rel.parent().unwrap_or(Path::new(""));
         let stem = rel.file_stem().unwrap_or_default().to_string_lossy();
-        claim(unit.join("invoked.timestamp"));
+        claim(fingerprints.join("invoked.timestamp"));
         for name in [stem.to_string(), format!("{stem}.json")] {
-            claim(unit.join(name));
+            claim(fingerprints.join(name));
         }
         for prefix in ["dep-", "output-", "link-"] {
-            claim(unit.join(format!("{prefix}{stem}")));
+            claim(fingerprints.join(format!("{prefix}{stem}")));
         }
         for named in fingerprint_paths(json) {
             claim(named.to_path_buf());
         }
-        if stem.starts_with("run-build-script-") {
-            let run = build.join(unit.file_name().unwrap_or_default());
-            for name in ["invoked.timestamp", "output", "stderr", "root-output"] {
+        let runs = stem.starts_with("run-build-script-");
+        if runs {
+            let (run, log) = layout.run_directory(profile, fingerprints);
+            for name in ["invoked.timestamp", log, "stderr", "root-output"] {
                 claim(run.join(name));
             }
         }
+        if let Some(unit) = layout.directory(fingerprints) {
+            built.insert(unit.to_path_buf());
+            if runs {
+                runs_script.insert(unit.to_path_buf());
+            }
+        }
     }
+    built.retain(|unit| !runs_script.contains(unit));
+
+    let artifacts = artifact_directories(profile, &walk.directories, &built);
+    let in_artifact_directory = |rel: &Path| {
+        rel.parent()
+            .is_some_and(|parent| artifacts.iter().any(|dir| dir == parent))
+    };
 
     let records: Vec<PathBuf> = walk
         .files

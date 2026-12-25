@@ -20,7 +20,7 @@
 
 mod keychain_write;
 
-use keychain_write::{keychain_write_command, run_keychain_write};
+use keychain_write::{delete_keychain_item, keychain_write_command, run_keychain_write};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -88,9 +88,42 @@ fn keychain_service_name(config_dir: &Path) -> String {
     format!("Claude Code-credentials-{}", &hash[..8])
 }
 
+/// The keychain account the clone is stored under.
+fn keychain_account() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "claude-code-user".to_string())
+}
+
+/// Whether this process may touch the operator's login keychain.
+///
+/// Unit tests never may: each one uses a fresh temp dir, so each run left a
+/// new credential clone behind for good (over 10,000 on one Mac).  The
+/// integration harness, whose daemon is a real build, sets
+/// `LOOM_NO_KEYCHAIN_CLONE`.
+fn keychain_allowed() -> bool {
+    !cfg!(test) && std::env::var_os("LOOM_NO_KEYCHAIN_CLONE").is_none()
+}
+
+/// Delete the credential clone made for `config_dir`, if there is one.
+///
+/// Only the hashed per-config-dir item is ever named here, never the
+/// operator's own unsuffixed `Claude Code-credentials`.
+fn delete_keychain_clone(config_dir: &Path) {
+    if !keychain_allowed() {
+        return;
+    }
+    let service = keychain_service_name(config_dir);
+    if delete_keychain_item(&keychain_account(), &service) {
+        log::debug!("Deleted keychain credential clone {service}");
+    }
+}
+
 /// Clone macOS Keychain credentials to the per-config-dir service name.
+/// [`delete_keychain_clone`] is the matching removal.
 fn clone_keychain_credentials(config_dir: &Path) {
-    let account = std::env::var("USER").unwrap_or_else(|_| "claude-code-user".to_string());
+    if !keychain_allowed() {
+        return;
+    }
+    let account = keychain_account();
     let target_service = keychain_service_name(config_dir);
 
     // Always re-clone so an expired token in the hashed entry gets refreshed.
@@ -424,12 +457,18 @@ pub fn setup_agent_config_dir(agent_name: &str, repo_root: &Path) -> Option<Path
     Some(config_dir)
 }
 
-/// Remove one agent's config directory.
+/// Remove one agent's config directory and its keychain credential clone.
+///
+/// The clone is deleted even when the directory is already gone, so a
+/// directory removed by other means does not strand its credential.
+/// Returns whether the directory was removed.
 pub fn cleanup_agent_config_dir(agent_name: &str, repo_root: &Path) -> bool {
     let config_dir = repo_root
         .join(".loom")
         .join("claude-config")
         .join(agent_name);
+
+    delete_keychain_clone(&config_dir);
 
     if config_dir.is_dir() {
         if let Err(e) = fs::remove_dir_all(&config_dir) {
@@ -725,6 +764,21 @@ mod tests {
         let removed = cleanup_agent_config_dir("terminal-5", repo_root);
         assert!(removed);
         assert!(!config_dir.exists());
+    }
+
+    #[test]
+    fn test_unit_tests_never_touch_the_login_keychain() {
+        assert!(!keychain_allowed());
+    }
+
+    #[test]
+    fn test_keychain_service_name_is_always_suffixed() {
+        // Cleanup deletes by this name: it must never be the bare item
+        // that holds the operator's own login.
+        let name = keychain_service_name(Path::new("/repo/.loom/claude-config/builder-1"));
+        let suffix = name.strip_prefix("Claude Code-credentials-").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

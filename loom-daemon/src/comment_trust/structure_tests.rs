@@ -28,7 +28,6 @@ const MARKERS: &[&str] = &[
     "UNESCALATE_MARKER_PREFIX",
     "ROSTER_MARKER_PREFIX",
     "loom:premise-check",
-    "loom:unnamed-block-review",
     "closedByPullRequestsReferences",
     "loom:landed-route",
 ];
@@ -70,6 +69,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "lease + lease-yield reader over `read_records` (the filtered fetch in \
          cli/lease_co_occupancy.rs, FETCH_SITES, #17630); names the lease prefix only to split \
          lease rows from yield rows",
+    ),
+    (
+        "cli/lease_renew.rs",
+        "lease + lease-yield reader over the rows its RenewForge already \
+         filtered (cli/lease_renew/forge.rs, FETCH_SITES, #17629); pure parsers \
+         and the renewed-trailer writer otherwise",
     ),
     ("comment_trust/records.rs", "the H14 filter itself"),
     ("dep_classify/cli.rs", "reads IssueView from dep_classify/forge.rs (trusted)"),
@@ -258,6 +263,13 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     // #14938: Gitea claim-probe lease reader; every marker row must pass the
     // Gitea trusted-author check before it can block a claim.
     ("gitea_builder.rs", "lease", "trust.contains("),
+    // #17629: the native renewal's listings are filtered before a lease or
+    // yield marker is parsed (GitHub and Gitea); the two PATCHes are writes,
+    // vetted by `write_target` (`may_write_from_with_connection`).
+    ("cli/lease_renew/forge.rs", "comments", "self.policy().filter(batch)"),
+    ("cli/lease_renew/forge.rs", "gitea_comments", ".filter(rows)"),
+    ("cli/lease_renew/forge.rs", "patch", ""),
+    ("cli/lease_renew/forge.rs", "gitea_patch", ""),
 ];
 
 /// Production code of a source file: inline test modules cut off, comment

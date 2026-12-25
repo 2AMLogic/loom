@@ -69,7 +69,20 @@
 //! comment makes the next removal a new release; Champion's acknowledgement
 //! of a release does not, so one release buys one run. A side that did not
 //! read the thread has no `thread`, and nothing is concluded from it: the
-//! release is then decided by `release` and `inputs` alone, as before.
+//! release is then decided by `release` and the input hash alone, as
+//! before.
+//!
+//! # A held PR's rung does not read the base (#17692)
+//!
+//! The evidence a rung records ([`HoldObservation`]) ends with a hash of
+//! every input the step's kind compares. For a hold re-evaluation that no
+//! longer includes the base SHA: a merge to the base branch is not a release
+//! of a Champion hold, and while it counted, each one lifted the rung of a
+//! held PR whose thread had ever been answered, however long the rung. The
+//! ordinary merge drawn after an operator takes the hold label off still
+//! hashes the base. The hash is written under a name that changes with its
+//! fields ([`INPUTS_KEY`]), so a daemon from before this and one from after
+//! it never compare hashes of different fields.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -109,14 +122,28 @@ pub fn rung_delay(rung: u32) -> Duration {
         .map_or(LAST_RUNG, |h| Duration::from_secs(h * 3600))
 }
 
+/// The name `HoldObservation::inputs` travels under, in the marker and on
+/// the wire (#17692). The hash is only comparable between daemons that hash
+/// the same fields, and the marker is shared through the PR body, so the name
+/// changes whenever the fields a kind compares do
+/// ([`super::input_fingerprint::InputFingerprint::revision`]). A daemon
+/// reading another version's name reads no hash at all, which leaves the
+/// rung on its timer; under one name the two would read each other's hash as
+/// a change and lift each other's rungs for as long as both ran. `inputs`
+/// was the name while a hold re-evaluation hashed the base SHA.
+pub const INPUTS_KEY: &str = "inputs2";
+
 /// The release evidence a hold re-evaluation saw when it was drawn. It can
-/// observe an operator release even when CI or the base tip is unavailable.
+/// observe an operator release even when CI is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct HoldObservation {
     pub release: u64,
     /// A trusted formal review that may postdate the hold, independently of
     /// comments or a label release. A failed read supplies no revision.
     pub reviews: Option<u64>,
+    /// The revision of every input the step's kind compares, when all were
+    /// read. Spelled [`INPUTS_KEY`] outside this process.
+    #[serde(rename = "inputs2")]
     pub inputs: Option<u64>,
     /// Which release of the hold an ordinary merge saw: the identity of the
     /// trusted thread around it (#17697). `None` when the thread was not
@@ -129,7 +156,9 @@ pub struct HoldObservation {
 impl HoldObservation {
     /// A head-only rung predates input-aware evaluations. A verified release
     /// gets one look, after which the new rung carries what that run saw.
-    /// An unread thread on either side settles nothing.
+    /// An `inputs` hash missing on either side (inputs unread, or a marker
+    /// under another version's [`INPUTS_KEY`]) decides nothing, and so does
+    /// an unread thread on either side.
     #[must_use]
     pub fn changed_since(self, previous: Option<Self>) -> bool {
         previous.is_none_or(|old| {
@@ -235,7 +264,7 @@ fn parse_inner(inner: &str) -> Option<Reeval> {
             }
             Some(("release", v)) => release = u64::from_str_radix(v, 16).ok(),
             Some(("reviews", v)) => reviews = u64::from_str_radix(v, 16).ok(),
-            Some(("inputs", v)) => inputs = u64::from_str_radix(v, 16).ok(),
+            Some((INPUTS_KEY, v)) => inputs = u64::from_str_radix(v, 16).ok(),
             Some(("thread", v)) => thread = u64::from_str_radix(v, 16).ok(),
             Some(("head", v)) => head = valid_sha(v).then(|| v.to_string()),
             _ => {}
@@ -293,7 +322,7 @@ pub fn render(r: &Reeval) -> String {
             let _ = write!(observation, " reviews={reviews:016x}");
         }
         if let Some(inputs) = seen.inputs {
-            let _ = write!(observation, " inputs={inputs:016x}");
+            let _ = write!(observation, " {INPUTS_KEY}={inputs:016x}");
         }
         if let Some(thread) = seen.thread {
             let _ = write!(observation, " thread={thread:016x}");

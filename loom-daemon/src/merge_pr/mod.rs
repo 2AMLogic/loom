@@ -273,6 +273,7 @@ pub(crate) mod kept_set;
 pub mod labels;
 pub mod loom_pr_guard;
 pub mod merge_exec;
+pub mod merge_precondition;
 pub mod merge_route;
 pub mod partial_comment;
 pub mod partial_conflict;

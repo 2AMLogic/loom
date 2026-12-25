@@ -174,26 +174,74 @@ fn each_input_changes_the_comparison_on_its_own() {
 }
 
 #[test]
-fn the_base_sha_counts_for_the_merge_kinds_and_the_doctor() {
+fn the_base_sha_counts_for_the_ordinary_merge_and_the_doctor() {
     let a = full();
     let rebased = InputFingerprint {
         base: Some("new-base".into()),
         ..full()
     };
     assert_eq!(a.compare(&rebased, "champion_merge"), Comparison::Changed);
-    assert_eq!(a.compare(&rebased, "champion_hold_reevaluate"), Comparison::Changed);
     // A Doctor no-op on an inherited-red base sees the fix land there.
     assert_eq!(a.compare(&rebased, "doctor"), Comparison::Changed);
     assert_eq!(a.compare(&rebased, "judge"), Comparison::Equal);
-    // A Judge fingerprint need not carry a base at all; the others must.
+    // A Judge fingerprint need not carry a base at all; those two must.
     let no_base = InputFingerprint {
         base: None,
         ..full()
     };
     assert_eq!(no_base.compare(&a, "judge"), Comparison::Equal);
+    assert_eq!(BASE_KINDS[..], ["doctor", "champion_merge"][..]);
     for kind in BASE_KINDS {
         assert!(needs_base(kind));
         assert_eq!(no_base.compare(&a, kind), Comparison::Incomparable, "{kind}");
+        // The worker's cooldown and the forge rung hash what the captain
+        // compares, so a new base moves them too.
+        assert_ne!(a.revision(kind), rebased.revision(kind), "{kind}");
+        assert_eq!(no_base.revision(kind), None, "{kind}");
+    }
+}
+
+/// #17692: a merge to the base branch is not a release of a Champion hold.
+/// Two observations of a held PR that differ only in the base they name
+/// (one host read the new tip, another still has the old one cached, a third
+/// read none) are one observation: equal for the captain, and one revision
+/// for the forge rung and the worker's cached refusal.
+#[test]
+fn the_base_sha_is_no_input_of_a_hold_reevaluation() {
+    let kind = "champion_hold_reevaluate";
+    assert!(!needs_base(kind));
+    let a = full();
+    let rebased = InputFingerprint {
+        base: Some("new-base".into()),
+        ..full()
+    };
+    let no_base = InputFingerprint {
+        base: None,
+        ..full()
+    };
+    assert!(no_base.is_complete_for(kind));
+    for other in [&rebased, &no_base] {
+        assert_eq!(a.compare(other, kind), Comparison::Equal);
+        assert_eq!(other.compare(&a, kind), Comparison::Equal);
+        assert!(a.revision(kind).is_some());
+        assert_eq!(a.revision(kind), other.revision(kind));
+    }
+    // The inputs a hold does turn on still move it, base or no base.
+    let authorized = InputFingerprint {
+        trusted: Some(trusted_inputs(
+            &trusted_field([("c1", "LGTM")]),
+            &reviews_field([("r9", "APPROVED")]),
+            Some("auth-2"),
+        )),
+        ..no_base.clone()
+    };
+    let pushed = InputFingerprint {
+        head: Some("fed987".into()),
+        ..no_base.clone()
+    };
+    for changed in [&authorized, &pushed] {
+        assert_eq!(a.compare(changed, kind), Comparison::Changed, "{changed:?}");
+        assert_ne!(a.revision(kind), changed.revision(kind), "{changed:?}");
     }
 }
 

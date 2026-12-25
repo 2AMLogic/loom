@@ -127,6 +127,7 @@ fn manifest(id: &str, phase: Phase, items: Vec<ManifestItem>) -> PauseManifest {
         },
         items,
         events: Vec::new(),
+        issue_sweeps_attended: true,
     }
 }
 
@@ -958,4 +959,6 @@ mod fake_host;
 mod host_maintenance;
 #[path = "tests/integration.rs"]
 mod integration;
+#[path = "tests/legacy_issue_sweeps.rs"]
+mod legacy_issue_sweeps;
 use fake_host::{refusal, FakeHost};

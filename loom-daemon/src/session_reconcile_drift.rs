@@ -144,6 +144,9 @@ pub enum DeferReason {
     /// A removal record stands beside a running container, and the
     /// registry or roster needed to judge its mounts cannot be read.
     InputsUnreadable,
+    /// This pass's per-host budget of rolls onto the configured
+    /// `accounts.session.image` is spent (#17632).
+    HostLimit,
 }
 
 /// What the pass remembers about one account's drift between passes.

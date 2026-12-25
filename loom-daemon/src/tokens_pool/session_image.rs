@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use super::private_workspace::bundle::{
     self, Manifest, CONTROL_PROTOCOL, CONTROL_ROOT, CONTROL_VERSION,
 };
-use super::session_lifecycle::{image_reference, is_release_image};
+use super::session_lifecycle::{is_release_image, same_image};
 use crate::config_resolver;
 
 /// One configured extra read-only bind mount (`accounts.session.extraMounts`).
@@ -337,9 +337,7 @@ pub fn image_version(image: &str) -> &str {
 #[must_use]
 pub fn image_kind(image: &str, recorded_override: Option<&str>) -> ImageKind {
     if !is_release_image(image) {
-        return if recorded_override
-            .is_some_and(|recorded| image_reference(recorded) == image_reference(image))
-        {
+        return if recorded_override.is_some_and(|recorded| same_image(recorded, image)) {
             ImageKind::Override
         } else {
             ImageKind::Explicit
@@ -361,7 +359,9 @@ pub fn image_kind(image: &str, recorded_override: Option<&str>) -> ImageKind {
 /// it (#14112): a recorded override takes precedence (#14451); otherwise a
 /// seat in either stock repository expects `release`, even if started with an
 /// explicit tag or digest; a seat in another repository expects its running
-/// image. `None` with neither a recorded override nor a container.
+/// image. `None` with neither a recorded override nor a container. A seat
+/// that follows the configured pin is expected on that pin instead, which
+/// its callers decide before asking (#17632).
 #[must_use]
 pub fn expected_image(
     recorded_override: Option<&str>,
@@ -381,13 +381,14 @@ pub fn expected_image(
 
 /// Whether `running` is the image `expected` names. Two stock images are
 /// compared by version (the legacy repository at the same version counts);
-/// anything else, by reference without the digest.
+/// anything else by digest when both carry one, else by reference without
+/// the digest ([`same_image`]).
 #[must_use]
 pub fn on_expected_image(running: &str, expected: &str) -> bool {
     if is_release_image(running) && is_release_image(expected) {
         return image_version(running) == image_version(expected);
     }
-    image_reference(running) == image_reference(expected)
+    same_image(running, expected)
 }
 
 /// The absence marker `cat` leaves when the manifest is missing entirely.

@@ -1960,18 +1960,33 @@ fn run_lease_renewal_start(
     workspace_root: &Path,
     host: &str,
 ) -> Option<u32> {
+    // The installed script keeps the contract's name and `exec`s the native
+    // verb; an installed tree that carries none of it reaches this binary's
+    // own loop directly (#17629). Neither being available leaves the lease to
+    // age out, as before this hand-off existed.
     let script = workspace_root.join(LEASE_RENEW_SCRIPT_REL);
-    if !script.is_file() {
-        log::debug!(
-            "sweep_registry: no {LEASE_RENEW_SCRIPT_REL} in {} — skipping the dispatch-time \
-             lease-renewal start for issue #{issue} (#7672); the lease will age out as it \
-             did before this hand-off existed",
-            workspace_root.display()
-        );
-        return None;
-    }
-    let mut cmd =
-        lease_renewal_start_command(&script, issue, sweep_id, child_pid, host, workspace_root);
+    let mut cmd = if script.is_file() {
+        lease_renewal_start_command(&script, issue, sweep_id, child_pid, host, workspace_root)
+    } else {
+        match lease_renewal_start::lease_renewal_native_start_command(
+            issue,
+            sweep_id,
+            child_pid,
+            host,
+            workspace_root,
+        ) {
+            Some(cmd) => cmd,
+            None => {
+                log::debug!(
+                    "sweep_registry: no {LEASE_RENEW_SCRIPT_REL} in {} and no renewal binary — \
+                    skipping the dispatch-time lease-renewal start for issue #{issue} (#7672); \
+                    the lease will age out as it did before this hand-off existed",
+                    workspace_root.display()
+                );
+                return None;
+            }
+        }
+    };
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)

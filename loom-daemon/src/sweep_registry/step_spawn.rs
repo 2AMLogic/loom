@@ -101,6 +101,22 @@
 //! is sent back as `refuse` with its token, and the step's end as `release`.
 //! With the flag off the call is never made.
 //!
+//! # A deferred lease comment (#17576)
+//!
+//! A merge, a review or a fix may start on the captain's grant while the
+//! captain's write gate stands (GitHub blocked content creation, or the
+//! fleet's budget is out), by the operator's `defer-write` ruling of
+//! 2026-12-22. Such a step asks with `defer_lease`, and a grant answered
+//! `lease_deferred` changes two things here and nothing else: the pre-claim
+//! runs every check of `lease pr claim` and writes nothing
+//! (`--lease-deferred`), and after the spawn the daemon writes the comment
+//! itself ([`lease`]) once the gate admits it. Until then the step's claim
+//! is the captain's table alone; the session's own `lease pr` reads the
+//! deferral beside its lease file. A Builder's claim is never deferred: its
+//! label flip is idempotent, so its lease comment's forge order is its only
+//! cross-host mutex. Nor is a granted Doctor's: the cycle grant is consumed
+//! only once the step holds its lease.
+//!
 //! # After the spawn
 //!
 //! Every step's lease is renewed while it runs ([`lease`]); every step has
@@ -365,9 +381,10 @@ pub(crate) fn captain_claim(
     item: u32,
     role: StepRole,
     inputs: Option<&crate::fleet_dispatch::table::Inputs>,
+    defer_lease: bool,
 ) -> std::result::Result<Option<crate::fleet_dispatch::worker::Grant>, StepRefusal> {
     use crate::fleet_dispatch::worker::Ask;
-    match crate::fleet_dispatch::worker::claim(root, item, role, inputs) {
+    match crate::fleet_dispatch::worker::claim(root, item, role, inputs, defer_lease) {
         Ask::Off | Ask::FailOpen => Ok(None),
         Ask::Granted(grant) => Ok(Some(grant)),
         Ask::Refused(reason, refusal) => Err(StepRefusal::captain(reason, refusal)),
@@ -958,6 +975,9 @@ impl SweepRegistry {
     /// Undo a step's claim: the forge claim when one was taken (`claimed`), and
     /// the lock.
     fn unwind_step_claim(&mut self, item: u32, role: StepRole, sweep_id: &str, claimed: bool) {
+        // #17576: no step runs under a spawn that did not happen, so nothing
+        // writes its deferred lease comment.
+        crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
         if claimed && !self.config.skip_label_flip {
             match role {
                 StepRole::Builder => {

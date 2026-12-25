@@ -27,6 +27,55 @@ enum Reason {
     NoLease,
 }
 
+impl Reason {
+    /// The reason a token names: an exit line's, or a gate's receipt.
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token {
+            "watch-ended" => Self::WatchEnded,
+            "age-cap" => Self::AgeCap,
+            "closed" => Self::Closed,
+            "released" => Self::Released,
+            "superseded" => Self::Superseded,
+            "yielded" => Self::Yielded,
+            "no-lease" => Self::NoLease,
+            _ => return None,
+        })
+    }
+}
+
+/// Record the terminal receipt of the loop that owned `key`: the in-process
+/// form of `lease renewer terminal-receipt` the native detached loop takes
+/// (#17629). A duplicate may stop before it ever owns the key, so the receipt
+/// is written only for a loop that saw its own ownership.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record(
+    store: &Store,
+    key: &Key,
+    token: &str,
+    reason: &str,
+    seen_owner: bool,
+    last_success: Option<DateTime<Utc>>,
+    renewal_failed: bool,
+    cwd: &Path,
+) {
+    let Some(reason) = Reason::parse(reason) else {
+        return;
+    };
+    let args = TerminalReceiptArgs {
+        key: KeyArgs {
+            issue: key.issue,
+            host: Some(key.host.clone()),
+            sweep_id: Some(key.sweep.clone()),
+        },
+        token: token.to_string(),
+        reason,
+        seen_owner,
+        last_success,
+        renewal_failed,
+    };
+    args.record(store, key, cwd);
+}
+
 #[derive(clap::Args)]
 pub(crate) struct TerminalReceiptArgs {
     #[command(flatten)]

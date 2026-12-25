@@ -1140,7 +1140,14 @@ fn gateway_collector_keeps_every_ops_label_and_span_attribute() {
 #[test]
 fn gateway_collector_keeps_the_session_image_label_keys() {
     let datapoint = keep_keys("datapoint");
-    for key in ["version", "expected", "volume", "profile", "credential"] {
+    for key in [
+        "version",
+        "expected",
+        "volume",
+        "profile",
+        "credential",
+        "follows",
+    ] {
         assert!(OPS_METRIC_LABEL_KEYS.contains(&key), "OPS_METRIC_LABEL_KEYS lacks {key}");
         assert!(datapoint.contains(key), "collector datapoint keep_keys lacks {key}");
     }
