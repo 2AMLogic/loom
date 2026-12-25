@@ -1991,6 +1991,65 @@ unset _wf_masker_out
 echo ""
 
 # =========================================================================
+# Disk-wide find (#17847)
+# =========================================================================
+# The rule is answered by `loom-daemon command-analysis disk-wide-find`. With
+# no daemon that knows the verb it is inert (it guards against slowness, not
+# damage), so the denied rows are pinned to each mode's exact verdict.
+echo "--- disk-wide find (#17847) ---"
+
+DWF_RC=0
+"$MERGE_DAEMON_BIN" command-analysis disk-wide-find --command 'find /' >/dev/null 2>&1 || DWF_RC=$?
+if [[ $DWF_RC -ne 0 && "${LOOM_REQUIRE_NATIVE_DAEMON:-0}" == "1" ]]; then
+    echo -e "${RED}LOOM_REQUIRE_NATIVE_DAEMON=1 but '$MERGE_DAEMON_BIN command-analysis disk-wide-find' does not answer${NC}" >&2
+    exit 2
+fi
+
+assert_disk_wide() {
+    local description="$1"
+    local cmd="$2"
+    if [[ $DWF_RC -eq 0 ]]; then
+        assert_deny_reason_matches "$description" "$cmd" 'disk-wide-find.*-maxdepth'
+    else
+        assert_allow "inert without the daemon verb, so allowed: $cmd" "$cmd"
+    fi
+}
+
+assert_disk_wide "find / is denied" 'find / -name x'
+assert_disk_wide "find ~ is denied" 'find ~ -name x'
+assert_disk_wide "find \$HOME is denied" 'find $HOME -name x'
+assert_disk_wide "find \"\${HOME}\" is denied" 'find "${HOME}" -name x'
+assert_disk_wide "find <literal home> is denied" "find $HOME -maxdepth 40 -name x"
+assert_disk_wide "find -L / is denied" 'find -L / -name x'
+assert_disk_wide "a later start path of / is denied" 'find . / -name x'
+assert_disk_wide "find / under sudo and a pipe is denied" 'sudo find / -name x 2>/dev/null | head -1'
+assert_disk_wide "find ~ inside bash -c is denied" "bash -c 'find ~ -name x'"
+
+assert_allow "find . from the repo cwd" 'find . -name x'
+assert_allow "find under the repository" "find $REPO_ROOT -name x"
+assert_allow "find under a repository below home" 'find ~/GitHub/repo -name x'
+assert_allow "find / limited by -maxdepth" 'find / -maxdepth 3 -name x'
+assert_allow "find ~ that prunes" 'find ~ -path ~/.cache -prune -o -name x -print'
+assert_allow "find under a substituted root" 'find "$(git rev-parse --show-toplevel)/" -name x'
+assert_allow "echo only mentioning a disk-wide find" 'echo "find / -name x"'
+assert_allow "commit message only mentioning a disk-wide find" 'git commit -m "do not run find ~ -name x"'
+
+# The generic guard's read-only fast path (on by default) admits a plain find
+# before any of its deny rules, which is why the rule lives in this hook: pin
+# that the fast path still admits it there while this hook denies it (above).
+TOTAL=$((TOTAL + 1))
+_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
+if [[ -z "$_dwf_generic" ]]; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the generic guard alone admits find / (fast path)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: the generic guard alone admits find / (fast path)"
+    echo -e "       Got: $_dwf_generic"
+fi
+unset _dwf_generic
+
+echo ""
+
+# =========================================================================
 # Summary
 # =========================================================================
 
