@@ -5416,7 +5416,9 @@ newest status is never guessed into it.
 
 The JSON body holds `commit`, `reason`, `pr` (the entry the group was built
 for), `members`, `status_write` (`posted` / `unchanged` / `failed`),
-`status_confirmed` (true for `posted` and `unchanged`), `other_total` /
+`status_confirmed` (true for `posted` and `unchanged`; on a pending evaluation
+`unchanged` means the commit already shows `pending`, whatever its description,
+#17850), `other_total` /
 `other_success` / `other_pending` / `other_failure` (only when the context read
 succeeded), `at` and `loom` build provenance (there is no policy-version
 constant; a record whose provenance does not validate is not exported). A field
