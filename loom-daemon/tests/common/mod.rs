@@ -290,6 +290,10 @@ impl TestDaemon {
             // Disable restore_from_tmux() to prevent cross-test-binary contamination
             // via the shared tmux server. Each test manages its own terminals.
             .env("LOOM_NO_RESTORE", "1")
+            // Every terminal these tests create has a fresh temp-dir path,
+            // so each would leave a new copy of the developer's Claude
+            // credential in their login keychain.
+            .env("LOOM_NO_KEYCHAIN_CLONE", "1")
             // Fail-closed autonomy toggles (#4573): without these, a spawned
             // test daemon inherits this repo's real `.loom/config.json`
             // (`autonomous.roleRunner.enabled: true`) and can dispatch real
