@@ -2325,7 +2325,10 @@ root and a config-tier root.
 
 By default `guard-destructive.sh` **asks** for confirmation on every `git push
 --force` / `-f` / `--force-with-lease` and `git reset --hard`, regardless of
-which branch is targeted. For an autonomous/background agent that cannot answer
+which branch is targeted — and, since #17809, on the forced pushes that carry
+no force flag at all: a `+` refspec, `f` inside a short-option cluster, and
+`--mirror` (see "What counts as a force op" below). For an
+autonomous/background agent that cannot answer
 an interactive prompt, that stalls the agent on *routine* work — force-pushing or
 hard-resetting its own single-owner working branch is a normal part of the
 rebase/amend/reset workflow. The genuinely dangerous case is a force op against a
@@ -2363,12 +2366,37 @@ this session's traffic, not a host-wide constant.
 Setting it in `.loom/config.json` closes the gap for every session shape at
 once. It changes nothing about the protected set: **no protected-branch force
 op moves from deny or ask to allow.** Note the precise tiers, since "still
-denies" would overstate it — only the six literal
-`git push --force|-f|--force-with-lease origin main|master` forms are
-`ALWAYS_BLOCK` hard denies; every other default-branch-targeting form
-(`HEAD:main`, `+main`, a flag after the refspec, `--force-with-lease=…`, and
-`git reset --hard` on `main`) **asks** via `force-op:protected`, in this mode
-as before.
+denies" would overstate it — the `ALWAYS_BLOCK` hard denies are the six
+literal `git push --force|-f|--force-with-lease origin main|master` forms,
+the same push with another option in the way or with `f` inside a
+short-option cluster (`git push -uf origin main`), and a `+` refspec that
+names `main`/`master` itself (`git push origin +main`, in any refspec
+position) (#17809); every other default-branch-targeting form
+(`HEAD:main`, `+HEAD:main`, `refs/heads/main`, a flag after the refspec, a
+protected branch in a later refspec, and `git reset --hard` on `main`)
+**asks** via `force-op:protected`, in this mode as before.
+
+**What counts as a force op** (#17809). Besides `--force`, `-f` and
+`--force-with-lease[=…]`, all of these are a forced push:
+
+- a refspec that starts with `+`, quoted or not — for that refspec only, so
+  `git push origin main +feature/x` forces `feature/x` and leaves `main`
+  alone. Each `+` refspec gets exactly the decision
+  `git push --force origin <same refspec>` gets in the mode in force:
+  `+feature/x` asks in `"all"` and passes in `"protected"`, `+HEAD` resolves
+  to the checked-out branch, `+HEAD:main` asks. The exception is `+main` /
+  `+master`, a hard deny in every mode including `"off"`.
+- `f` anywhere in a combined short-option cluster (`-uf`, `-fu`), which is
+  `-f`. It follows `-f` all the way: `git push -uf origin main` is the
+  literal force-push-to-main and denies.
+- `--mirror`, which force-updates and prunes every remote ref at once. It
+  asks in `"all"`, and in `"protected"` it asks from an own working branch
+  too because it can never be scoped to one. It is not one of the literal
+  `main`/`master` denies, so `"off"` still allows it.
+
+One neighbour is **not** a force op and is unchanged in every mode, as a
+stated decision: a delete (`git push origin :main`, `-d`, `--delete`) removes
+a ref without a non-fast-forward update, and the guard does not gate it.
 
 **Protected set & branch resolution**:
 - Protected branches = the repo default branch (detected offline via
@@ -2376,8 +2404,10 @@ as before.
   `LOOM_DEFAULT_BRANCH` override) plus the literals `main` and `master`.
 - The target branch is resolved from the push refspec — `<src>:<dst>` → `<dst>`,
   a bare ref → the ref with a leading `+` stripped, and `HEAD` / no refspec → the
-  **checked-out branch**. `git reset --hard` always resolves to the checked-out
-  branch. The checked-out branch is read at the command's effective cwd, honoring
+  **checked-out branch**. A leading `refs/heads/` is dropped first, so
+  `refs/heads/main` is judged as `main` in both the flagged and the `+` form
+  (#17809). `git reset --hard` always resolves to the checked-out branch. The
+  checked-out branch is read at the command's effective cwd, honoring
   a `git -C <path>` prefix, else the hook's `cwd`.
 - **Detached HEAD** (or any unresolved branch identity) is treated as ambiguous
   and **asks** — it is never silently allowed.
