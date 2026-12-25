@@ -1,0 +1,5 @@
+{
+  "defaults/roles/minimal": { "max_bytes": 25736, "reason": "Size on main when the check was added (#17715)." },
+  "defaults/.claude/commands": { "max_bytes": 2339325, "reason": "Size on main when the check was added (#17715)." },
+  "defaults/.agents/skills": { "max_bytes": 2509133, "reason": "Size on main when the check was added (#17715)." }
+}
