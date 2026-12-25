@@ -131,6 +131,7 @@ pub(crate) mod lease_ensure;
 pub(crate) mod lease_fence;
 pub(crate) mod lease_publish;
 pub(crate) mod lease_release;
+pub(crate) mod lease_renew;
 pub(crate) mod lease_renewer;
 pub(crate) mod legacy_script_cmds;
 pub use legacy_script_cmds::{

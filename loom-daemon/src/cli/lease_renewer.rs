@@ -36,13 +36,14 @@
 //!   leaves a tombstone the loop's next `check` honours even if the signal
 //!   could not be delivered. Idempotent; a peer's key is never touched.
 //!
-//! ## Why the forge read stays in shell
+//! ## Where the forge calls live
 //!
-//! The state read goes through `forge_gh_perm_safe`, whose credential
-//! escalation ladder (App 403 recovery, wrong-repo `GH_CONFIG_DIR`, personal
-//! fallback) exists only in `lib/forge-helpers.sh`. Reading it there keeps the
-//! state read on exactly the credentials and gh-shim attribution the
-//! comments read and PATCH already use. This module only interprets it.
+//! Since #17629 the renewal loop is native (`cli::lease_renew`): the state
+//! read, the comments read and the PATCH run there, on the same credential
+//! ladder the shell loop used (App 403 recovery, wrong-repo `GH_CONFIG_DIR`,
+//! personal fallback), and this module only interprets the state it is
+//! handed. An installed tree with no compatible binary still runs the shell
+//! loop through `sweep-lease-renew.sh`, which reaches the same three verbs.
 //!
 //! ## Fail-open
 //!
@@ -56,7 +57,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod terminal;
+pub(super) mod terminal;
 
 /// Overrides the ownership-record directory (tests, unusual `HOME`s).
 pub(crate) const STATE_DIR_ENV: &str = "LOOM_LEASE_RENEW_STATE_DIR";
@@ -117,6 +118,17 @@ pub(crate) enum RenewerAction {
     },
     #[command(hide = true)]
     TerminalReceipt(terminal::TerminalReceiptArgs),
+    /// The detached renewal loop behind `sweep-lease-renew.sh start`
+    /// (#17629): `<issue> [--interval SECS] [--watch-pid PID] [--watch-ident
+    /// TOKEN] [--max-age SECS] [--host HOST] [--sweep-id ID]`. Prints the
+    /// owning pid; a usage error exits 1 with no loop started.
+    Start(super::lease_renew::VerbArgs),
+    /// One renewal cycle, `sweep-lease-renew.sh renew-once` (#17629):
+    /// `<issue> [--host HOST] [--sweep-id ID] [--cached-lease ID@SINCE]`.
+    /// Exit 0 renewed, 1 failed, 2 no lease, 4 the owner yielded.
+    RenewOnce(super::lease_renew::VerbArgs),
+    #[command(hide = true)]
+    Loop(super::lease_renew::LoopArgs),
     /// End this key's renewer now. Without `--sweep-id`, the sweep is taken
     /// from `$LOOM_TERMINAL_ID` (`daemon-<id>`), else empty; without
     /// `--host`, any host on this machine matches.
@@ -328,7 +340,10 @@ pub(crate) fn check(
     (code, why)
 }
 
-fn check_with_receipt(
+/// `check`, also naming the bounded context token the attended terminal
+/// receipt is written under: `owned` while this loop holds the key, else the
+/// gate's own answer where it has one.
+pub(crate) fn check_with_receipt(
     store: &Store,
     key: &Key,
     token: &str,
@@ -466,7 +481,7 @@ pub(crate) fn is_renewer_argv(argv: &[String]) -> bool {
 }
 
 mod process_args;
-use process_args::process_argv;
+pub(crate) use process_args::process_argv;
 
 /// Result of [`verify_renewer`].
 #[derive(Debug, PartialEq, Eq)]
@@ -638,6 +653,16 @@ impl RenewerAction {
             );
             anyhow::bail!("sanitize-exec: cannot exec {program}: {err}");
         }
+        // The renewal itself (#17629) owns its own store, forge and exit codes.
+        match &self {
+            Self::Loop(args) => {
+                super::lease_renew::run_loop(args);
+                return Ok(());
+            }
+            Self::Start(args) => return super::lease_renew::run_start(&args.args),
+            Self::RenewOnce(args) => return super::lease_renew::run_renew_once(&args.args),
+            _ => {}
+        }
         let store = Store::from_env();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let repo = repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), &cwd);
@@ -681,7 +706,9 @@ impl RenewerAction {
                 receipt.record(&store, &key_of(&receipt.key), &cwd);
                 Ok(())
             }
-            Self::SanitizeExec { .. } => unreachable!("handled before the store is opened"),
+            Self::SanitizeExec { .. } | Self::Start(_) | Self::RenewOnce(_) | Self::Loop(_) => {
+                unreachable!("handled before the store is opened")
+            }
             Self::Stop {
                 pid,
                 issue,

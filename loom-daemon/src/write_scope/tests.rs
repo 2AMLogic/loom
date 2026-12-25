@@ -1218,6 +1218,11 @@ fn daemon_write_paths_are_scoped() {
         // own comment runs only once that answered Allow, against the same
         // repository.
         ("cli/lease_publish.rs", Gated),
+        // #17629: the native renewal's one write, the PATCH that rewrites a
+        // trusted lease comment in place. It asks
+        // `may_write_from_with_connection` and keeps the repository (and the
+        // Gitea connection) that answered.
+        ("cli/lease_renew/forge.rs", Gated),
         (
             "fleet/drain_reset.rs",
             OperatorOnly("`fleet drain`: the operator's own worker, by name (the claim resetter, split out of fleet/drain.rs by #10089)"),

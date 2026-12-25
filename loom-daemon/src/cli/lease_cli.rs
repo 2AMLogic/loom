@@ -115,7 +115,16 @@ impl LeaseCli {
                 })
             }
             LeaseCommand::CoOccupancy(_) | LeaseCommand::Release(_) | LeaseCommand::Read(_) => true,
+            // The renewal verbs (#17629) reach the forge; a usage error of
+            // `start`/`renew-once` reaches nothing and keeps the script's exit 1.
             LeaseCommand::Renewer(action) => match action {
+                RenewerAction::Start(args) => {
+                    super::lease_renew::StartRequest::parse(&args.args).is_ok()
+                }
+                RenewerAction::RenewOnce(args) => {
+                    super::lease_renew::OnceRequest::parse(&args.args).is_ok()
+                }
+                RenewerAction::Loop(_) => true,
                 RenewerAction::Claim { .. }
                 | RenewerAction::Check { .. }
                 | RenewerAction::Release { .. }
@@ -179,6 +188,21 @@ impl LeaseCli {
                 args: args.args.clone(),
             };
             args.run_lease_unavailable(format!("{error:#}"));
+        }
+        // A renewal that cannot resolve `mode` renews nothing. `start` must
+        // not report a loop that would die on its first cycle (#7876), and the
+        // loop itself keeps its exit on the log `start` handed it (its stdout).
+        if matches!(&self.command, LeaseCommand::Renewer(action) if matches!(action, RenewerAction::Start(_) | RenewerAction::RenewOnce(_) | RenewerAction::Loop(_)))
+        {
+            let line = format!(
+                "sweep-lease-renew: {error:#} -- nothing renewed, no loop started (exit 1)"
+            );
+            if matches!(&self.command, LeaseCommand::Renewer(RenewerAction::Loop(_))) {
+                println!("{line}");
+            } else {
+                eprintln!("{line}");
+            }
+            std::process::exit(super::lease_renew::EX_FAILED);
         }
         if self.fails_open_on_mode_error() {
             eprintln!(
@@ -275,6 +299,55 @@ mod tests {
                 (&["renewer", "sanitize-exec", "--check"], false, false),
                 (&["renewer", "claim", "7", "--pid", "1", "--token", "t"], false, false),
                 (&["renewer", "check", "7", "--token", "t"], false, false),
+                (
+                    &[
+                        "renewer",
+                        "terminal-receipt",
+                        "7",
+                        "--token",
+                        "t",
+                        "--reason",
+                        "yielded",
+                    ],
+                    false,
+                    false,
+                ),
+                // The renewal verbs reach the forge (#17629); a usage error
+                // of either keeps the script's exit 1 without resolving mode.
+                (&["renewer", "start", "7"], true, false),
+                (&["renewer", "start", "7", "--host", "h", "--sweep-id", "s"], true, false),
+                (&["renewer", "start"], false, false),
+                (&["renewer", "start", "bogus", "--watch-pid", "1"], false, false),
+                (&["renewer", "renew-once", "7"], true, false),
+                (
+                    &[
+                        "renewer",
+                        "renew-once",
+                        "7",
+                        "--cached-lease",
+                        "42@2026-01-01T00:00:00Z",
+                    ],
+                    true,
+                    false,
+                ),
+                (&["renewer", "renew-once", "bogus"], false, false),
+                (
+                    &[
+                        "renewer",
+                        "loop",
+                        "7",
+                        "--interval",
+                        "1",
+                        "--watch-pid",
+                        "1",
+                        "--max-age",
+                        "1",
+                        "--token",
+                        "t",
+                    ],
+                    true,
+                    false,
+                ),
                 // A forced ensure always reaches the publish script.
                 (&["ensure", "7", "--watch-pid", "1", "--force"], true, true),
                 // #17630: the fence reads the lease comments on the route; a
