@@ -113,9 +113,8 @@ is `Part of #8191`; only the last closes it.
    loop, in-process response classification/routing, head-moved (exit 3) and
    required-status-check (exit 5) handling, and two-attempt post-merge
    verification landed as `merge-pr merge-exec`.
-4. **Pre-merge guard sequence** — **PARTLY DONE** (see "Slice 6 status" and
-   "Slice 7 status" below): the merge-ordering pin, version-policy and
-   workflow-scope guards landed as `merge-pr pre-merge-guards`; the `loom:pr`
+4. **Pre-merge guard sequence** — **DONE** (slices 6 through 9). The merge-ordering
+   pin, version-policy and workflow-scope guards landed as `merge-pr pre-merge-guards`; the `loom:pr`
    review-signal guard (with its hold-state warning and override comment),
    the `--release-hold` decision (which rewrites the label set the
    contradiction guard reads, so the two moved together) and the verdict-label
@@ -123,8 +122,8 @@ is `Part of #8191`; only the last closes it.
    read, the merge-time head pin (exit 8), the required-context gate (exit 5),
    the deferred `--release-hold` write (`_apply_champion_hold_release`), the
    parent re-pin and the `--dry-run` exit landed as
-   `merge-pr merge-precondition`. Still shell: `merge.treeChecks` and the
-   partial-increment close-conflict preflight, which run before that block.
+   `merge-pr merge-precondition`. Before that block, `merge-pr tree-preflight`
+   runs the merge-tree checks and records partial-increment conflicts.
 5. **Front end** (arg parsing, forge/`gh` resolution, PR fetch,
    `--expected-head`) and the stub, with `LOOM_SCRIPT_HELPER_MISSING_RC`.
    This slice removes the last source-text dependency and closes #8191.
@@ -533,3 +532,35 @@ every scenario also asserts its own exit and output. The skew matrix drives
 the real wrapper with a missing, lacking, muted, crashed, truncated and
 inconsistent binary, a terminator spelled inside an announced payload, and a
 daemon that claims a write and dies.
+
+## Slice 9 covers tree checks and partial increments
+
+After the review guards pass, `merge-pr.sh` sends the fetched PR JSON on stdin
+to `loom-daemon merge-pr tree-preflight`. The callable driver lives in
+[`tree_preflight.rs`](../../loom-daemon/src/merge_pr/tree_preflight.rs).
+It retains the shell's opt-in rule for `merge.treeChecks` (a missing, false or
+zero-length value skips the check). Invalid JSON reaches the same evaluator
+as `merge-pr tree-checks`. An unreadable existing file stops the preflight,
+since the driver cannot tell which checks were configured.
+A refusal stops before any partial-issue reads. A dry run reports the refusal
+and continues without posting. An override applies only to an actual check
+failure. The fresh head pin and required-context checks still follow.
+
+On GitHub the two trailer advisories run even when there are no declarations.
+Only declared partial increments trigger the paginated commit read, the
+sidebar query through the selected `gh` or `gh-cached`, and the uncached issue
+reads. The driver passes these facts directly to `partial_conflict::plan`.
+The open and conflicted issue lists travel as decimal strings so jq preserves
+large issue numbers.
+
+The shell probes `merge-pr --help` and retains the previous steps for older
+binaries. After dispatch it requires one complete JSON result with a matching
+exit status. A failed or interrupted call may have posted a refusal or
+override comment. Replaying the check could post twice, so the wrapper stops
+the merge. JSON also keeps lines in check output from acting as verdicts.
+
+`merge_pr_tree_preflight_differential` compares the frozen block with the live
+wrapper and its older-daemon fallback. It checks the streams, exit status,
+forge calls, comment bodies and both issue lists. The retained tree-check
+and partial-increment suites still exercise the fallback functions.
+The remaining step is the front end and thin entry point described above.

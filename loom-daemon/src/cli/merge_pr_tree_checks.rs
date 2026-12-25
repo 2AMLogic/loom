@@ -12,9 +12,7 @@
 //! that cannot run is not a pass. Callers only invoke this when the config
 //! declares checks, so an older binary never affects repos that do not opt in.
 
-use crate::merge_pr::tree_checks::{
-    bypass_comment, evaluate, failure_comment, refusal, Outcome, BYPASSED, CLEAN,
-};
+use crate::merge_pr::tree_checks::{self, Report, CLEAN};
 use anyhow::Result;
 
 #[derive(clap::Args)]
@@ -52,15 +50,6 @@ pub(crate) struct TreeChecksArgs {
     dry_run: bool,
 }
 
-/// Post the audit/refusal comment through the one counted comment POST
-/// (`forge_comment::post_comment`, #10089): `gh api --input <file>` under the
-/// `gh` facade, booked as `comment.post` / `comment.create`.
-fn post_comment(repo: &str, pr: &str, body: &str) {
-    if let Err(e) = crate::forge_comment::post_comment("gh", None, repo, pr, true, body) {
-        eprintln!("Warning: could not post the tree-check comment on PR #{pr}: {e}");
-    }
-}
-
 impl TreeChecksArgs {
     pub(crate) fn run(self) -> Result<()> {
         let root = crate::repo_root::find_repo_root_from_cwd()
@@ -71,30 +60,28 @@ impl TreeChecksArgs {
             .clone()
             .unwrap_or_else(|| root.join(".loom/config.json"));
         let json = std::fs::read_to_string(&cfg_path).ok();
-        match evaluate(
+        let outcome = tree_checks::evaluate(
             &root,
             json.as_deref(),
             &self.remote,
             &self.pr,
             &self.base_ref,
             &self.head_sha,
-        ) {
-            Outcome::Clean => println!("{CLEAN}"),
-            Outcome::Failed { check, output } if self.allow_red_tree => {
-                println!("{BYPASSED} PR #{}: tree check `{check}` failed; proceeding under --allow-red-tree.\n{output}", self.pr);
-                if !self.dry_run {
-                    post_comment(&self.repo, &self.pr, &bypass_comment(&self.head_sha, &check));
-                }
+        );
+        let report = outcome.report(&self.pr, &self.head_sha, self.allow_red_tree, |body| {
+            if !self.dry_run {
+                tree_checks::post_comment(&self.repo, &self.pr, body);
             }
-            Outcome::Failed { check, output } => {
-                println!("{}", refusal(&self.pr, &check, &output));
-                if !self.dry_run {
-                    post_comment(&self.repo, &self.pr, &failure_comment(&check, &output));
-                }
+        });
+        match report {
+            Report::Clean => println!("{CLEAN}"),
+            Report::Bypassed(msg) => println!("{msg}"),
+            Report::Refused(msg) => {
+                println!("{msg}");
                 std::process::exit(1);
             }
-            Outcome::Unknown(why) => {
-                println!("tree-checks could not run: {why}");
+            Report::Unavailable(msg) => {
+                println!("{msg}");
                 std::process::exit(2);
             }
         }

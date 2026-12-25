@@ -294,6 +294,7 @@ pub mod stale_checks;
 mod strict_base;
 pub mod superseded_runs;
 pub mod tree_checks;
+pub mod tree_preflight;
 pub mod usage;
 pub mod version_policy;
 pub mod workflow_scope;

@@ -1127,7 +1127,6 @@ _apply_champion_hold_release() { [[ "$_HOLD_RELEASE_PENDING" == "true" ]] || ret
 # a semantic conflict that lands is main CI's to catch and revert.
 # #10026: repo-declared merge.treeChecks run on the merge tree (base + PR head) by `loom-daemon merge-pr tree-checks`. Strict no-op (no daemon call) unless .loom/config.json declares checks; once declared it fails CLOSED, so a missing/older daemon refuses (deliberately no requires-daemon floor: repos that do not opt in are unaffected). --allow-red-tree warns; the daemon records the audit comment. See defaults/docs/merge-tree-checks.md.
 _check_tree_checks() { local n msg rc=0 base_ref flags=(); n="$(jq -r '(.merge.treeChecks // []) | length' "${REPO_ROOT:-.}/.loom/config.json" 2>/dev/null)" || true; [[ -f "${REPO_ROOT:-.}/.loom/config.json" && "$n" != "0" ]] || return 0; base_ref="$(echo "$PR_JSON" | jq -r '.base.ref // empty')"; [[ "$DRY_RUN" != "true" ]] || flags+=(--dry-run); [[ "$ALLOW_RED_TREE" != "true" ]] || flags+=(--allow-red-tree); msg="$("${LOOM_DAEMON_BIN:-loom-daemon}" merge-pr tree-checks --pr "$PR_NUMBER" --repo "$REPO_NWO" --head-sha "$PR_HEAD_SHA" --base-ref "${base_ref:-${DEFAULT_BRANCH_NAME:-main}}" --config "${REPO_ROOT:-.}/.loom/config.json" ${flags[@]+"${flags[@]}"})" || rc=$?; [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-CLEAN" ]] && return 0; [[ $rc -eq 0 && "$msg" == "LOOM-TREE-CHECKS-BYPASSED"* ]] && { warning "$msg"; return 0; }; [[ $rc -eq 1 ]] || msg="Merge blocked: PR #$PR_NUMBER's merge.treeChecks gate (#10026) could not run (exit $rc): $msg. A gate that cannot run refuses the merge; fix the cause (build/roll loom-daemon, config, fetch); --allow-red-tree overrides only a failing check, not a gate that cannot run."; [[ "$DRY_RUN" != "true" ]] || { warning "[dry-run] Would BLOCK merge of PR #$PR_NUMBER: $msg"; return 0; }; error "$msg"; }
-_check_tree_checks
 # #10688: no required context may be red, missing or pending on the PLAIN path (called below, after the
 # merge-precondition read; --auto's wait loop already refuses red required checks via checks-failure),
 # where branch protection is the only other guard and a bypass-capable (admin) token walks through it.
@@ -1196,6 +1195,39 @@ _check_required_checks() { [[ "$FORGE_TYPE" == "github" ]] || return 0; local ms
 # Kept deliberately (#14905): this is the pre-merge evidence the guard's own
 # suite asserts through.
 PARTIAL_OPEN_BEFORE_MERGE=""; PARTIAL_CONFLICT_ISSUES=""
+
+# The two preflight steps run in one process when available. Only an
+# older/missing binary selects the fallback. A dispatched tree check may
+# already have posted its refusal or override, so never replay it.
+_run_tree_preflight() {
+  local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" help out rc=0 msg
+  local base=(merge-pr tree-preflight --repo="$REPO_NWO" --pr="$PR_NUMBER" --head-sha="$PR_HEAD_SHA" --repo-root="$REPO_ROOT" --default-branch="${DEFAULT_BRANCH_NAME:-main}" --forge-type="$FORGE_TYPE" --gh-cmd="$GH")
+  if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+tree-preflight([[:blank:]]|$)' <<<"$help"; then
+    return 1
+  fi
+  [[ "$DRY_RUN" != "true" ]] || base+=(--dry-run)
+  [[ "$ALLOW_RED_TREE" != "true" ]] || base+=(--allow-red-tree)
+  out="$(printf '%s' "$PR_JSON" | "$bin" "${base[@]}")" || rc=$?
+  if [[ "$rc" == 1 ]] && msg="$(jq -ser 'select(length == 1) | .[0] | select(.status == "LOOM-TREE-PREFLIGHT BLOCK") | .reason | strings | select(length > 0)' <<<"$out")"; then
+    error "$msg"
+  fi
+  if [[ "$rc" != 0 ]] || ! jq -se '
+      def ids: type == "string" and test("^(?:[0-9]+(?: [0-9]+)*)?\\z");
+      length == 1 and (.[0] | .status == "LOOM-TREE-PREFLIGHT DONE" and
+        (.open | ids) and (.conflicts | ids) and
+        (.warnings | type == "array" and all(.[]; type == "string")))
+    ' <<<"$out" >/dev/null; then
+    error "Merge blocked: tree-preflight for PR #$PR_NUMBER returned no valid result (exit $rc). A tree check may have posted a comment. Refusing without replaying the gate."
+  fi
+  PARTIAL_OPEN_BEFORE_MERGE="$(jq -r .open <<<"$out")" || error "Could not read tree-preflight open issues"
+  PARTIAL_CONFLICT_ISSUES="$(jq -r .conflicts <<<"$out")" || error "Could not read tree-preflight conflicts"
+  # Replay one call per warning, including multi-line untrusted check output.
+  while IFS= read -r -d '' msg; do warning "$msg"; done < <(jq -j '.warnings[] | ., "\u0000"' <<<"$out")
+  return 0
+}
+
+if ! _run_tree_preflight; then
+_check_tree_checks
 
 # Closing-reference / partial-increment analysis, ported to Rust (#8191).
 #
@@ -1386,6 +1418,7 @@ _check_partial_increment_close_conflict() {
 _mp_refs closing-refs </dev/null >/dev/null
 
 _check_partial_increment_close_conflict || true
+fi
 
 info "Merging PR #$PR_NUMBER: $PR_TITLE"
 info "Branch: $PR_BRANCH"

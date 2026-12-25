@@ -596,6 +596,35 @@ impl SystemHost {
     }
 }
 
+/// Extract messages from the complete pages returned by the commits API.
+pub(super) fn commit_messages_from_pages(raw: &str) -> String {
+    // `--paginate` concatenates one JSON array per page.
+    let mut msgs = Vec::new();
+    for doc in serde_json::Deserializer::from_str(raw).into_iter::<Value>() {
+        let Ok(Value::Array(items)) = doc else { break };
+        for c in items {
+            if let Some(m) = c.pointer("/commit/message").and_then(Value::as_str) {
+                msgs.push(m.to_string());
+            }
+        }
+    }
+    msgs.join("\n")
+}
+
+/// Preserve the shell's captured response, including any error body.
+pub(super) fn issue_json(o: Option<std::process::Output>) -> String {
+    // `$(gh api … 2>/dev/null || echo '{}')`: on failure the (possibly
+    // error-body) stdout is followed by `{}`.
+    let mut s = match &o {
+        Some(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        None => String::new(),
+    };
+    if !matches!(&o, Some(o) if o.status.success()) {
+        s.push_str("{}\n");
+    }
+    s.trim_end_matches('\n').to_string()
+}
+
 impl Host for SystemHost {
     fn read_issue(&self, repo: &str, issue: &str) -> String {
         let path = format!("repos/{repo}/issues/{issue}");
@@ -605,16 +634,7 @@ impl Host for SystemHost {
             repo,
             &["api", &path],
         ));
-        // `$(gh api … 2>/dev/null || echo '{}')`: on failure the (possibly
-        // error-body) stdout is followed by `{}`.
-        let mut s = match &o {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-            Err(_) => String::new(),
-        };
-        if !matches!(&o, Ok(o) if o.status.success()) {
-            s.push_str("{}\n");
-        }
-        s.trim_end_matches('\n').to_string()
+        issue_json(o.ok())
     }
 
     fn commit_messages(&self, repo: &str, pr: &str) -> String {
@@ -623,17 +643,7 @@ impl Host for SystemHost {
         else {
             return String::new();
         };
-        // `--paginate` concatenates one JSON array per page.
-        let mut msgs = Vec::new();
-        for doc in serde_json::Deserializer::from_str(&raw).into_iter::<Value>() {
-            let Ok(Value::Array(items)) = doc else { break };
-            for c in items {
-                if let Some(m) = c.pointer("/commit/message").and_then(Value::as_str) {
-                    msgs.push(m.to_string());
-                }
-            }
-        }
-        msgs.join("\n")
+        commit_messages_from_pages(&raw)
     }
 
     fn issue_kind(&self, repo: &str, issue: &str) -> String {

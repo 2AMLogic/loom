@@ -14,9 +14,8 @@
 //!
 //! # Contract
 //!
-//! * `merge.treeChecks` unset, `[]` or not an array of non-empty strings with
-//!   at least one entry means NO checks: [`Outcome::Clean`] before any git or
-//!   network call is made.
+//! * An absent, null or empty `merge.treeChecks` array requires no git or
+//!   network call. Malformed checks produce [`Outcome::Unknown`].
 //! * Otherwise the merge tree is built WITHOUT touching the primary checkout
 //!   or any issue worktree: `git fetch` the base and the PR head, verify the
 //!   fetched head is the head being merged, `git merge-tree --write-tree`, and
@@ -387,6 +386,47 @@ pub fn bypass_comment(head_sha: &str, check: &str) -> String {
     format!(
         "## Red Merge Tree Override Recorded\n\nThis PR is being merged via `merge-pr.sh --allow-red-tree` (later merge stages may still refuse) although the merge tree fails the pre-merge check `{check}` (`merge.treeChecks`).\n\n- **Head SHA**: `{head_sha}`\n\nThe operator running this merge explicitly asserted responsibility for this override (#10026)."
     )
+}
+
+/// Post the audit/refusal comment through the one counted comment POST
+/// (`forge_comment::post_comment`, #10089): `gh api --input <file>` under the
+/// `gh` facade, booked as `comment.post` / `comment.create`.
+pub(crate) fn post_comment(repo: &str, pr: &str, body: &str) {
+    if let Err(e) = crate::forge_comment::post_comment("gh", None, repo, pr, true, body) {
+        eprintln!("Warning: could not post the tree-check comment on PR #{pr}: {e}");
+    }
+}
+
+/// Shared by the standalone gate and the preflight. An unavailable check
+/// cannot be overridden, even when the caller allows a red tree.
+pub(crate) enum Report {
+    Clean,
+    Bypassed(String),
+    Refused(String),
+    Unavailable(String),
+}
+
+impl Outcome {
+    pub(crate) fn report(
+        self,
+        pr: &str,
+        head_sha: &str,
+        allow_red: bool,
+        comment: impl FnOnce(&str),
+    ) -> Report {
+        match self {
+            Self::Clean => Report::Clean,
+            Self::Failed { check, output } if allow_red => {
+                comment(&bypass_comment(head_sha, &check));
+                Report::Bypassed(format!("{BYPASSED} PR #{pr}: tree check `{check}` failed; proceeding under --allow-red-tree.\n{output}"))
+            }
+            Self::Failed { check, output } => {
+                comment(&failure_comment(&check, &output));
+                Report::Refused(refusal(pr, &check, &output))
+            }
+            Self::Unknown(why) => Report::Unavailable(format!("tree-checks could not run: {why}")),
+        }
+    }
 }
 
 #[cfg(test)]

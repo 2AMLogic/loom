@@ -175,6 +175,7 @@ mod merge_pr_review_signal_guards;
 mod merge_pr_sequence;
 mod merge_pr_stacked_children;
 mod merge_pr_tree_checks;
+mod merge_pr_tree_preflight;
 mod merge_pr_usage;
 mod merge_pr_version_policy;
 mod merge_pr_workflow_scope;
