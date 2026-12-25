@@ -1079,9 +1079,7 @@ declaration, and the record's wording belongs in a detector test. A row of
 ## Marker format
 
 The first line of the comment is the marker, in the one grammar every reader
-parses — `ratification/protocol.md` §1 in 2AMLogic/2am, which the central
-`2am/ratification` status check
-(`infra/cloudflare/github-write/src/ratification.js`) and
+parses — `ratification/protocol.md` §1 in 2AMLogic/2am, which Loom and
 `scripts/ratify-key.sh release` both read (#15870):
 
 ```
@@ -1100,11 +1098,10 @@ Reviewed head: <40-hex head>
 
 Fields appear in exactly that order, each a single token, and the whole line
 is one HTML comment. That is the grammar, not a style: a line that drifts from
-it is "no key posted" to the central check and to `release`, and Loom reads it
-the same way, so the readers never disagree about whether a key is in or what
-it concluded. Before #15870 the lane wrote `<!-- ratify:key=<k> sha=<head> -->`
-with no verdict: `ratification-lane status` saw both keys and the central check
-saw none.
+it is "no key posted" to `release`, and Loom reads it the same way, so the
+readers never disagree about whether a key is in or what it
+concluded. Before #15870 the lane wrote `<!-- ratify:key=<k> sha=<head> -->`
+with no verdict, and `ratification-lane status` saw both keys.
 
 **Legacy markers.** A daemon older than #15870 posted
 `<!-- ratify:key=<ee|market> sha=<40-hex head> -->` as the first line. Loom
@@ -1184,9 +1181,9 @@ and, when there is more, says so on a `Review part 1/n` line under
 opening `Review part i/n: continuation of the <reviewer> review.` and
 repeating the `reviewer=` and `Reviewed head:` lines, with no marker line —
 a key is in exactly when its marker comment says so, and
-`ratification-lane status` and the central check read it as before. A part
-ends at the last line break in its second half when there is one, so lines
-stay whole. The review's `<!--` and `-->` are escaped before it is split, so
+`ratification-lane status` reads it as before. A part ends at the last line
+break in its second half when there is one, so lines stay whole.
+The review's `<!--` and `-->` are escaped before it is split, so
 no part can form or alter a marker, and the parts concatenated are the
 escaped review exactly. A continuation the forge refuses leaves no marker:
 the key is `post_failed`, the attempt counts toward the cap
@@ -1351,8 +1348,8 @@ shown. Run it on the host whose lane you are asking about.
 - A canonical marker is read only in the full grammar of the table above, in
   its field order, with a lowercase `sha=`. A hand-applied marker that drifts
   from it — a missing `reviewer=`, a reordered field, an uppercase SHA — is
-  "no key posted" here exactly as it is to the central check, so the key
-  reads as missing and the lane applies it again.
+  "no key posted" here exactly as it is to `release`, so the key reads as
+  missing and the lane applies it again.
 
 Both wire formats are recognized:
 
@@ -1425,16 +1422,12 @@ leaving it held for an operator who cannot release it
 - **Another standing hold is not waived.** The keys release the ratification
   hold only. A merge-risk or critical-file hold on the same PR (for example a
   permission increase) governs the merge on its own terms.
-
-### The central `2am/ratification` check
-
-The `2am/ratification` commit status that 2AMLogic/2am's `github-write`
-broker computes (`infra/cloudflare/github-write/src/ratification.js`,
-separately owned) still requires an operator `APPROVED` review besides the two
-keys. Where a repository's ruleset makes that status **required**, a two-key PR
-still waits on it until its owner aligns the evaluator with #16708; Loom does
-not bypass a required check. On 2026-12-03 no enrolled repository
-(`2AMLogic/loom`, `loom-ui`, `gf180-cryo-char`) required it on `main`.
+- **A required check is not bypassed.** A two-key PR waits on any check its
+  repository's ruleset makes **required**. The `2am/ratification` commit status
+  is gone: 2AMLogic/2am#10320 removed it on 2026-12-25. It turned `success`
+  only on an operator approval besides the two keys, and the operator is no
+  longer an approver (#16708); no enrolled repository (`2AMLogic/loom`,
+  `loom-ui`, `gf180-cryo-char`) required it on `main`.
 
 ## The post-merge veto
 
