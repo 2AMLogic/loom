@@ -30,9 +30,11 @@
 //!
 //! One `doctor_grant.issued` span per grant a daemon first sees at the PR's
 //! head, one `doctor_grant.expired` per grant it first sees unconsumed at
-//! another verified head or superseded by a newer grant, and one
+//! another verified head or superseded by a newer grant, one
 //! `doctor_grant.consumed` per consumption, emitted by
-//! the dispatcher that consumed. A process-wide ledger keeps a repeated tick
+//! the dispatcher that consumed, and one `doctor_grant.refused` per grant
+//! and reason for a grant that stands at the PR's head and admits no Doctor
+//! step (#17778). A process-wide ledger keeps a repeated tick
 //! from emitting a transition twice; it resets with the daemon, as the
 //! thrash ledger does.
 //!
@@ -79,11 +81,14 @@ const TREATING: &str = "loom:treating";
 struct Ledger {
     emitted: HashMap<(String, u32, u64), u8>,
     closed: HashMap<(String, u32), u64>,
+    /// The refusal reason last reported for a grant.
+    refused: HashMap<(String, u32, u64), String>,
 }
 
 const ISSUED: u8 = 1;
 const EXPIRED: u8 = 2;
 const CONSUMED: u8 = 4;
+const REFUSED: u8 = 8;
 
 /// In memory only: it resets with the daemon, and the records on the thread
 /// are what hold after that.
@@ -106,12 +111,29 @@ fn claim(slug: &str, pr: u32, id: u64, bit: u8) -> bool {
     true
 }
 
+/// Whether this caller is the one to report `reason` for grant `id` on `pr`:
+/// the first in this process to see that reason. A grant refused for a new
+/// reason is reported again.
+fn claim_refusal(slug: &str, pr: u32, id: u64, reason: &str) -> bool {
+    let mut ledger = ledger()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (slug.to_string(), pr, id);
+    if ledger.refused.get(&key).is_some_and(|seen| seen == reason) {
+        return false;
+    }
+    ledger.refused.insert(key, reason.to_string());
+    true
+}
+
 /// The lifecycle transitions, as span attributes name them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transition {
     Issued,
     Expired,
     Consumed,
+    /// A grant standing at the PR's head that the draw refused (#17778).
+    Refused,
 }
 
 impl Transition {
@@ -120,6 +142,7 @@ impl Transition {
             Transition::Issued => ISSUED,
             Transition::Expired => EXPIRED,
             Transition::Consumed => CONSUMED,
+            Transition::Refused => REFUSED,
         }
     }
 
@@ -129,6 +152,7 @@ impl Transition {
             Transition::Issued => S::DoctorGrantIssued,
             Transition::Expired => S::DoctorGrantExpired,
             Transition::Consumed => S::DoctorGrantConsumed,
+            Transition::Refused => S::DoctorGrantRefused,
         }
     }
 
@@ -137,13 +161,22 @@ impl Transition {
             Transition::Issued => "issued",
             Transition::Expired => "expired",
             Transition::Consumed => "consumed",
+            Transition::Refused => "refused",
         }
     }
 }
 
 /// One `doctor_grant.<transition>` span: an instant span, its own root,
-/// naming the repo, PR, the granted head and the grant comment.
-fn emit(slug: &str, pr: u32, grant: &Grant, cap: &'static str, transition: Transition) {
+/// naming the repo, PR, the granted head and the grant comment. A refusal
+/// carries its reason.
+fn emit(
+    slug: &str,
+    pr: u32,
+    grant: &Grant,
+    cap: &'static str,
+    transition: Transition,
+    refusal: Option<&str>,
+) {
     use crate::telemetry::trace::{SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     if !crate::observability::ops::spans_exported() {
         return;
@@ -168,6 +201,9 @@ fn emit(slug: &str, pr: u32, grant: &Grant, cap: &'static str, transition: Trans
     .collect();
     attributes.insert("loom.repo".to_string(), slug.to_string());
     attributes.insert("loom.pr_number".to_string(), pr_text);
+    if let Some(reason) = refusal {
+        attributes.insert("loom.doctor_grant.refusal".to_string(), reason.to_string());
+    }
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     crate::observability::ops::emit_span(SpanRecord {
         context,
@@ -198,7 +234,7 @@ fn cap_of(markers: &PullMarkers) -> &'static str {
 pub fn observe(slug: &str, pr: u32, markers: &PullMarkers, head: Option<&str>) {
     let report = |grant: &Grant, transition: Transition| {
         if claim(slug, pr, grant.id, transition.bit()) {
-            emit(slug, pr, grant, cap_of(markers), transition);
+            emit(slug, pr, grant, cap_of(markers), transition, None);
         }
     };
     for grant in &markers.superseded_grants {
@@ -219,8 +255,49 @@ pub fn observe(slug: &str, pr: u32, markers: &PullMarkers, head: Option<&str>) {
 /// Record the consumption of `grant` on `pr`: its one `consumed` span.
 pub(crate) fn note_consumed(slug: &str, pr: u32, grant: &Grant) {
     if claim(slug, pr, grant.id, CONSUMED) {
-        emit(slug, pr, grant, "consumed", Transition::Consumed);
+        emit(slug, pr, grant, "consumed", Transition::Consumed, None);
     }
+}
+
+/// The draw's reason that the grant standing on `row` admits no Doctor step,
+/// as the gather classified it: `None` when the grant is admitted, or when
+/// the cap no longer stops the PR (an ordinary step consults no grant).
+fn draw_refusal(row: &RestIssue, markers: &PullMarkers) -> Option<String> {
+    let pull = super::gather::pull_from_row(row, markers.clone());
+    pull.grant_refusal(&canonical_labels(&row.labels))
+        .filter(|reason| *reason != "cap_lifted")
+        .map(str::to_string)
+}
+
+/// #17778: a grant that stands at the PR's head and admits no Doctor step
+/// is reported, not passed over as `blocked`. One `doctor_grant.refused`
+/// span with the reason, and one warning, per grant and reason per daemon.
+fn note_refusal(
+    slug: &str,
+    pr: u32,
+    markers: &PullMarkers,
+    head: Option<&str>,
+    rows: &[RestIssue],
+) {
+    let Some(grant) = markers.cycle_grant.as_ref().filter(|g| g.is_at(head)) else {
+        return;
+    };
+    let Some(row) = rows.iter().find(|r| r.is_pull_request && r.number == pr) else {
+        return;
+    };
+    let Some(reason) = draw_refusal(row, markers) else {
+        return;
+    };
+    if !claim_refusal(slug, pr, grant.id, &reason) {
+        return;
+    }
+    log::warn!(
+        "work_finder: {slug}: PR #{pr}: the Doctor cycle grant (comment {}) at {} stands but \
+         admits no Doctor step: {reason}",
+        grant.id,
+        grant.head
+    );
+    emit(slug, pr, grant, cap_of(markers), Transition::Refused, Some(&reason));
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,7 +1116,9 @@ pub fn tick(
         return 0;
     }
     for (pr, m) in markers {
-        observe(slug, *pr, m, heads.get(pr).map(String::as_str));
+        let head = heads.get(pr).map(String::as_str);
+        observe(slug, *pr, m, head);
+        note_refusal(slug, *pr, m, head, rows);
     }
     let owed = due(rows, markers, heads, Some(root));
     if owed.is_empty() {
