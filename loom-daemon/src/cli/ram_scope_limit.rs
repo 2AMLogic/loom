@@ -75,8 +75,8 @@ const MIB: u64 = 1024 * 1024;
 
 #[derive(clap::Args)]
 pub(crate) struct RamScopeLimitArgs {
-    /// Workspace the agent runs in; its directory name is the history key
-    /// (the same key the daemon records under). Defaults to `$WORKSPACE`,
+    /// Workspace the agent runs in; linked worktrees use their owning
+    /// checkout's configuration and history key. Defaults to `$WORKSPACE`,
     /// then the current directory.
     #[arg(long, value_name = "PATH")]
     pub workspace: Option<PathBuf>,
@@ -118,24 +118,28 @@ fn observed_peak(workspace: &Path) -> Option<u64> {
 }
 
 /// Whether systemd accepts a single property on a throwaway `--user` scope.
-/// The unit name carries `spawn-claude.sh`'s probe prefix so the daemon's
-/// scope discovery skips it.
+/// Try a probe unit the daemon's scope discovery skips. If the manager
+/// rejects explicit unit names, the unnamed scope can still enforce the property.
 fn systemd_accepts(property: &str) -> bool {
-    let unit = format!(
-        "loom-agent-probe-{}-{}.scope",
+    let unit_arg = format!(
+        "--unit=loom-agent-probe-{}-{}.scope",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())
     );
-    Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", &format!("--unit={unit}")])
-        .args(["-p", property, "--", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let accepts = |unit: Option<&str>| {
+        Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet"])
+            .args(unit)
+            .args(["-p", property, "--", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    accepts(Some(&unit_arg)) || accepts(None)
 }
 
 /// The one-line account of the decision and the source that made it.
@@ -161,6 +165,50 @@ fn describe(s: &Resolved, limit: Option<u64>, total_mb: u64, peak: Option<u64>) 
     format!("{what}; agentMemoryMax from {}", s.max.source)
 }
 
+/// What `ram-scope-limit` answers for `workspace`, independent of how the
+/// caller receives it: the CLI below turns it into the exit-code contract in
+/// the module docs, and an in-process caller
+/// (`worker_spawn::agent_scope`, #16272) reads the fields directly rather
+/// than paying a self-exec for the same answer.
+pub(crate) struct Decision {
+    /// The limit in MiB — printed on exit 0 and exit 3 alike.
+    pub limit_mb: Option<u64>,
+    /// systemd rejected the property on the throwaway probe scope (exit 3).
+    pub probe_rejected: bool,
+    /// The one-line account of the decision and the source that made it,
+    /// exactly as the CLI writes it to stderr.
+    pub description: String,
+}
+
+/// Resolve the scope limit for `workspace`; `probe` asks whether systemd
+/// accepts it on this host (see [`Decision::probe_rejected`]).
+pub(crate) fn decide(workspace: &Path, probe: bool) -> Decision {
+    // Policy and history are repository-wide, including the gitignored host-local
+    // override in the primary checkout. Keep manifest/CLI resolution worktree
+    // local, and normalize the workspace here for every launcher.
+    let common =
+        crate::git_utils::git_common_dir_bounded(workspace, crate::cmd_out::DEFAULT_TIMEOUT);
+    let workspace = common
+        .as_deref()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
+        .and_then(Path::parent)
+        .unwrap_or(workspace);
+    let settings = policy::resolve_process(workspace);
+    // Only `auto` reads history; `backstop` does not even look at it.
+    let peak = matches!(settings.max.value, MaxMode::Auto)
+        .then(|| observed_peak(workspace))
+        .flatten();
+    let total_mb = policy::host_total_mb();
+    let limit = scope_limit_mb(&settings, peak, total_mb);
+    let probe_rejected =
+        probe && limit.is_some_and(|mb| !systemd_accepts(&format!("MemoryMax={mb}M")));
+    Decision {
+        limit_mb: limit,
+        probe_rejected,
+        description: describe(&settings, limit, total_mb, peak),
+    }
+}
+
 impl RamScopeLimitArgs {
     pub(crate) fn run(self) -> Result<()> {
         let workspace = self
@@ -172,19 +220,17 @@ impl RamScopeLimitArgs {
             })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        let settings = policy::resolve_process(&workspace);
-        // Only `auto` reads history; `backstop` does not even look at it.
-        let peak = matches!(settings.max.value, MaxMode::Auto)
-            .then(|| observed_peak(&workspace))
-            .flatten();
-        let total_mb = policy::host_total_mb();
-        let limit = scope_limit_mb(&settings, peak, total_mb);
-        eprintln!("ram-scope-limit: {}", describe(&settings, limit, total_mb, peak));
+        let Decision {
+            limit_mb: limit,
+            probe_rejected,
+            description,
+        } = decide(&workspace, self.probe);
+        eprintln!("ram-scope-limit: {description}");
         let Some(mb) = limit else {
             std::process::exit(EX_NO_LIMIT);
         };
         println!("{mb}");
-        if self.probe && !systemd_accepts(&format!("MemoryMax={mb}M")) {
+        if probe_rejected {
             std::process::exit(EX_PROBE_REJECTED);
         }
         Ok(())

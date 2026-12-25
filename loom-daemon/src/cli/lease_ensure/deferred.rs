@@ -301,9 +301,6 @@ pub(crate) fn run_with(
             if let Some(outcome) = owned.settled_early(env) {
                 return Err(outcome);
             }
-            if let Some(outcome) = super::renewal_script_missing(&root) {
-                return Err(outcome);
-            }
             let _deadline = Instant::now()
                 .checked_add(Duration::from_secs(remaining))
                 .map(crate::gh_invocation::read_deadline::enter);

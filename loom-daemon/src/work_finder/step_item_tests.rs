@@ -1285,6 +1285,7 @@ fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
 mod cycle_grant {
     use super::*;
     use crate::champion_hold::doctor_grant::{Grant, CONSUMED_PREFIX};
+    use crate::champion_hold::ratification::{HOLD_MARKER, RELEASED_MARKER};
     use crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER;
     use crate::comment_trust::TrustPolicy;
     use serde_json::{json, Value};
@@ -1603,6 +1604,329 @@ mod cycle_grant {
             let it = item(&shape, m.clone(), None);
             assert_ne!(it.verdict, Verdict::Step(Step::Doctor), "{shape:?}");
             assert!(it.cycle_grant.is_none(), "{shape:?}");
+        }
+    }
+
+    /// The thread of a ratification PR the ee key kept rejecting, as
+    /// gf180-comparator#554 and sky130-charge-pump#7 carried it on 2026-12-24
+    /// (#17778). Every routing notice opens with the release marker (#16715),
+    /// so the newest one ends the hold's episode, while the park record
+    /// written under the first hold stays in the body. `cap`: the sweep's
+    /// Doctor-cycle cap records; else the thrash bound's five blocked heads
+    /// before the gather posts their record (#17167). Neither needs a sweep
+    /// park in the body.
+    fn routed_hold(cap: bool) -> Vec<Value> {
+        let stamped = |id: u64, body: String, at: &str| {
+            let mut record = bot(id, body);
+            record["created_at"] = json!(at);
+            record
+        };
+        let notice = format!("{HOLD_MARKER}\n<!-- champion:hold-state head={H1} -->");
+        let routing = format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head={H1} -->\n\
+             <!-- champion:ratification-doctor head={H1} -->"
+        );
+        let cap_record = || format!("{DOCTOR_CYCLE_CAP_MARKER}\nparked");
+        if cap {
+            let day = "2026-12-22";
+            vec![
+                stamped(1, notice.clone(), &format!("{day}T15:11:22Z")),
+                stamped(2, routing.clone(), &format!("{day}T15:21:18Z")),
+                // A push re-arms the hold; the cap lands under it.
+                stamped(3, notice, &format!("{day}T15:44:08Z")),
+                stamped(4, cap_record(), &format!("{day}T15:45:38Z")),
+                stamped(5, key("request-changes", 9), &format!("{day}T15:53:28Z")),
+                stamped(6, cap_record(), &format!("{day}T15:53:34Z")),
+                stamped(7, routing, &format!("{day}T15:55:21Z")),
+                stamped(8, cap_record(), &format!("{day}T15:55:36Z")),
+                stamped(
+                    9,
+                    CAPPED_HOLD_RECOMMENDATION_MARKER.to_string(),
+                    &format!("{day}T17:14:23Z"),
+                ),
+            ]
+        } else {
+            let mut thread = vec![stamped(1, notice, "2026-12-20T20:27:15Z")];
+            for head in 0..5 {
+                thread.push(stamped(
+                    2 + head as u64,
+                    key("request-changes", head),
+                    "2026-12-23T20:35:19Z",
+                ));
+            }
+            thread.push(stamped(7, routing, "2026-12-23T20:36:41Z"));
+            thread
+        }
+    }
+
+    /// The cap alone, with no hold notice and no release anywhere on it.
+    fn bare_cap(cap: bool) -> Vec<Value> {
+        if cap {
+            vec![bot(3, format!("{DOCTOR_CYCLE_CAP_MARKER}\nparked"))]
+        } else {
+            (0..5)
+                .map(|head| bot(3 + head as u64, key("request-changes", head)))
+                .collect()
+        }
+    }
+
+    /// A PR `markers` describe, carrying `ls`.
+    fn pull(markers: PullMarkers, ls: &[&str]) -> PullInput {
+        PullInput {
+            number: 21,
+            labels: labels(ls),
+            markers,
+            ..PullInput::default()
+        }
+    }
+
+    /// The hold's own park record, as `park-record apply` writes it.
+    fn leftover_hold(at: Option<&str>) -> String {
+        crate::park_record::render_park(
+            &[],
+            Some(crate::champion_hold::HOLD_BY),
+            at,
+            Some(crate::champion_hold::ratification::HOLD_REASON),
+        )
+    }
+
+    const LEFTOVER_AT: &str = "2026-12-22T15:11:22Z";
+
+    /// A body carrying each park record in `records`.
+    fn parked(records: &[String]) -> String {
+        let mut body = String::from("A change.");
+        for record in records {
+            body.push_str("\n\n");
+            body.push_str(record);
+        }
+        body.push('\n');
+        body
+    }
+
+    fn leftover() -> String {
+        leftover_hold(Some(LEFTOVER_AT))
+    }
+
+    #[test]
+    fn a_released_hold_s_leftover_park_record_does_not_refuse_a_standing_grant() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        let body = parked(&[leftover()]);
+        for (name, cap) in [("cycle cap", true), ("thrash", false)] {
+            let thread = routed_hold(cap);
+            let capped = markers(&thread);
+            assert!(!capped.champion_hold && capped.doctor_cycle_capped, "{name}");
+            assert_eq!(capped.grant_park_refusal(&body), None, "{name}: the record is retired");
+            // Without the grant the cap holds, as before.
+            assert_eq!(
+                item(&shape, capped, Some(&body)).verdict,
+                Verdict::Pass(PassReason::Blocked),
+                "{name}"
+            );
+            let mut granted = thread.clone();
+            granted.push(operator(30, grant(H1, "EE findings F1-F3")));
+            let mut m = markers(&granted);
+            m.bind_cycle_grant(Some(H1));
+            // The draw's reason the grant on `m` is refused, on a PR with
+            // this body.
+            let refusal = |m: &PullMarkers, ls: &[&str]| {
+                PullInput {
+                    body: Some(body.clone()),
+                    ..pull(m.clone(), ls)
+                }
+                .grant_refusal(&labels(ls))
+            };
+            assert_eq!(refusal(&m, &shape), None, "{name}");
+            // Exactly one Doctor step, carrying the grant to the spawn.
+            let items = classify(&Inputs {
+                pulls: vec![PullInput {
+                    body: Some(body.clone()),
+                    ..pull(m.clone(), &shape)
+                }],
+                ..Inputs::default()
+            });
+            assert_eq!(items.len(), 1, "{name}");
+            assert_eq!(items[0].verdict, Verdict::Step(Step::Doctor), "{name}");
+            assert_eq!(items[0].state, ItemState::Held, "{name}");
+            assert_eq!(items[0].cycle_grant.as_ref().map(|g| g.id), Some(30), "{name}");
+
+            // The record is retired by the trusted thread and by nothing
+            // else: with no trusted notice or release, with only an
+            // outsider's, or with no date, it stays a park.
+            let notice = format!("{HOLD_MARKER}\nheld");
+            let routing =
+                format!("{RELEASED_MARKER}\n<!-- champion:ratification-doctor head={H1} -->");
+            let outsider = |body: String| comment(40, body, "drive-by", "User", "NONE");
+            let mut only_outsider = bare_cap(cap);
+            only_outsider.extend([outsider(notice), outsider(routing)]);
+            for (why, record, thread) in [
+                ("no trusted marker", leftover(), bare_cap(cap)),
+                ("only an outsider's", leftover(), only_outsider),
+                ("no date on the record", leftover_hold(None), thread.clone()),
+            ] {
+                let body = parked(&[record]);
+                let mut thread = thread;
+                thread.push(operator(30, grant(H1, "x")));
+                let refused = PullInput {
+                    body: Some(body),
+                    ..pull(markers(&thread), &shape)
+                };
+                assert_eq!(
+                    refused.grant_refusal(&labels(&shape)),
+                    Some("unreleased_hold_record"),
+                    "{name}: {why}"
+                );
+                assert_eq!(
+                    item(&shape, refused.markers, refused.body.as_deref()).verdict,
+                    Verdict::Pass(PassReason::Blocked),
+                    "{name}: {why}"
+                );
+            }
+            // No record at all: `loom:blocked` is not the sweep's park to lift.
+            let mut bare = bare_cap(cap);
+            bare.push(operator(30, grant(H1, "x")));
+            let bare = PullInput {
+                body: Some(parked(&[])),
+                ..pull(markers(&bare), &shape)
+            };
+            assert_eq!(bare.grant_refusal(&labels(&shape)), Some("no_sweep_park"), "{name}");
+
+            // Independent parks beside the leftover still refuse the grant.
+            for (why, independent) in [
+                (
+                    "human",
+                    r#"<!-- loom:park by=human at=2026-12-23T04:27:21Z reason="parked until after the tapeout" -->"#,
+                ),
+                (
+                    "blocker",
+                    r#"<!-- loom:park Blocked by: #81 by=human at=2026-12-23T04:27:21Z reason="waiting for data" -->"#,
+                ),
+                (
+                    "transient",
+                    r#"<!-- loom:park by=builder at=2026-12-23T04:27:21Z transient="capacity:batch" attempt=1 until=2026-12-24T00:00:00Z" -->"#,
+                ),
+            ] {
+                let parked = parked(&[leftover(), independent.to_string()]);
+                let it = item(&shape, m.clone(), Some(&parked));
+                assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked), "{name}: {why}");
+                assert!(it.cycle_grant.is_none(), "{name}: {why}");
+                assert_eq!(
+                    PullInput {
+                        body: Some(parked),
+                        ..pull(m.clone(), &shape)
+                    }
+                    .grant_refusal(&labels(&shape)),
+                    Some("independent_park"),
+                    "{name}: {why}"
+                );
+            }
+
+            // An operator label with no recommendation on record, a frozen PR
+            // and a label shape the grant does not cover each name their
+            // reason, and the step engine passes each as before.
+            let held = [CHANGES_REQUESTED, "loom:blocked", OPERATOR];
+            let over = |m: PullMarkers| {
+                let it = item(&held, m.clone(), Some(&body));
+                (refusal(&m, &held), it.verdict, it.cycle_grant.is_none())
+            };
+            // With the recovery pass's recommendation on record, the grant
+            // supersedes the routing, as before.
+            if cap {
+                assert_eq!(over(m.clone()), (None, Verdict::Step(Step::Doctor), false), "{name}");
+            }
+            // An operator label with no recommendation on record is an
+            // independent hold.
+            let mut independent = thread.clone();
+            if cap {
+                independent.pop();
+            }
+            independent.push(operator(30, grant(H1, "x")));
+            assert_eq!(
+                over(markers(&independent)),
+                (Some("operator_hold"), Verdict::Pass(PassReason::Operator), true),
+                "{name}"
+            );
+            let frozen = [CHANGES_REQUESTED, "loom:blocked", "loom:frozen"];
+            assert_eq!(refusal(&m, &frozen), Some("frozen_label"), "{name}");
+            let it = item(&frozen, m.clone(), Some(&body));
+            assert_eq!(it.verdict, Verdict::Pass(PassReason::Frozen), "{name}");
+            assert!(it.cycle_grant.is_none(), "{name}");
+            assert_eq!(
+                refusal(&m, &[REVIEW_REQUESTED, "loom:blocked"]),
+                Some("labels_not_grantable"),
+                "{name}"
+            );
+            // A grant for another head, and a PR the cap no longer stops.
+            let mut moved = m.clone();
+            moved.bind_cycle_grant(Some(H2));
+            assert!(moved.cycle_grant.is_none(), "{name}: the grant names another head");
+            assert_eq!(
+                item(&shape, moved, Some(&body)).verdict,
+                Verdict::Pass(PassReason::Blocked),
+                "{name}"
+            );
+            let uncapped = markers(&[
+                bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),
+                operator(30, grant(H1, "x")),
+            ]);
+            assert_eq!(refusal(&uncapped, &shape), Some("cap_lifted"), "{name}");
+        }
+    }
+
+    /// The handback of that pass puts the PR on Judge with the same leftover
+    /// record: the step engine and Judge's queue both admit the review.
+    #[test]
+    fn a_granted_pass_hands_back_to_judge_over_a_released_hold_s_leftover_record() {
+        let shape = [REVIEW_REQUESTED, "loom:blocked"];
+        let body = parked(&[leftover()]);
+        for (name, cap) in [("cycle cap", true), ("thrash", false)] {
+            let mut thread = routed_hold(cap);
+            thread.push(operator(30, grant(H1, "EE findings F1-F3")));
+            // Still at the granted head: Doctor's pass is not Judge's.
+            let mut pending = markers(&thread);
+            pending.bind_cycle_grant(Some(H1));
+            assert_eq!(
+                item(&shape, pending, Some(&body)).verdict,
+                Verdict::Pass(PassReason::Blocked),
+                "{name}"
+            );
+            thread.push(bot(
+                31,
+                format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=30 result={H2} -->"),
+            ));
+            let mut handed_back = markers(&thread);
+            handed_back.bind_cycle_grant(Some(H2));
+            assert!(handed_back.grant_review && !handed_back.champion_hold, "{name}");
+            let it = item(&shape, handed_back.clone(), Some(&body));
+            assert_eq!(it.verdict, Verdict::Step(Step::Judge), "{name}");
+            assert!(it.cycle_grant.is_none(), "{name}");
+            // An independent park, or a record no release covers, keeps it
+            // blocked.
+            let human = r#"<!-- loom:park by=human at=2026-12-23T04:27:21Z reason="parked until after the tapeout" -->"#;
+            for (why, records) in [
+                ("a person's park", vec![leftover(), human.to_string()]),
+                ("an undated record", vec![leftover_hold(None)]),
+            ] {
+                assert_eq!(
+                    item(&shape, handed_back.clone(), Some(&parked(&records))).verdict,
+                    Verdict::Pass(PassReason::Blocked),
+                    "{name}: {why}"
+                );
+            }
+            // Judge's queue reads the same rule (`pr_planning::listing`).
+            let release = crate::champion_hold::hold_releases(
+                TrustedComments::filtered(&policy(), thread.clone()).records(),
+            );
+            let queue = |body: &str| {
+                crate::champion_hold::grantable_park(
+                    body,
+                    handed_back.champion_hold,
+                    handed_back.blocked_release_at,
+                    &release,
+                )
+            };
+            assert!(queue(&body), "{name}");
+            assert!(!queue(&parked(&[leftover(), human.to_string()])), "{name}");
+            assert!(!queue(&parked(&[leftover_hold(None)])), "{name}");
         }
     }
 }

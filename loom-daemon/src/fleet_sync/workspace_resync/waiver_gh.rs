@@ -4,14 +4,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
-use crate::cmd_out::CmdOutcome;
+use super::waiver::{self, Checks, File, Kind, Landing, Pr, ReadFailure, Source, Waived};
+use crate::cmd_out::Unavailable;
+use crate::forge_listing::parse_http_response;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
 
@@ -21,8 +22,40 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The `mode` the tree API gives a symlink.
 const SYMLINK_MODE: &str = "120000";
 
+const ACCEPT_RAW: &str = "Accept: application/vnd.github.raw";
+
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct MatchingRef {
+    #[serde(rename = "ref")]
+    name: String,
+    // The API returns objects. Ignore their other fields and reject positional arrays.
+    #[serde(flatten)]
+    _metadata: serde::de::IgnoredAny,
+}
+
 /// One upstream tree at a tag: path -> (`mode`, blob SHA).
 type Tree = Result<HashMap<String, (String, String)>, String>;
+
+fn unavailable(error: Unavailable) -> ReadFailure {
+    match error {
+        Unavailable::Shed { .. } => ReadFailure::ReaderShed,
+        Unavailable::TimedOut { .. } => ReadFailure::TimedOut,
+        _ => ReadFailure::Unavailable,
+    }
+}
+
+fn invalid_json(error: serde_json::Error) -> ReadFailure {
+    ReadFailure::InvalidJson {
+        line: error.line(),
+        column: error.column(),
+    }
+}
 
 /// `gh` reads and writes for one repo's resync PR.
 pub struct Gh<'a> {
@@ -82,7 +115,12 @@ impl<'a> Gh<'a> {
 impl Gh<'_> {
     /// One `gh` call through the facade (counted, bounded, credentialed),
     /// accounted under `op`. A read is reader-only, as every daemon read is.
-    fn gh(&self, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<String, String> {
+    fn output(
+        &self,
+        op: &'static str,
+        intent: AccessIntent,
+        args: &[&str],
+    ) -> Result<Output, Unavailable> {
         let inv = GhInvocation::new(Operation::new(op), intent, GhTarget::None, GH_TIMEOUT)
             .args(args)
             .current_dir(self.root);
@@ -91,18 +129,66 @@ impl Gh<'_> {
         } else {
             inv
         };
-        match inv.run() {
-            CmdOutcome::Ran(out) if out.status.success() => {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        inv.run().into_result()
+    }
+
+    fn gh(&self, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<String, String> {
+        let out = self.output(op, intent, args).map_err(|e| {
+            if intent == AccessIntent::Read {
+                unavailable(e).to_string()
+            } else {
+                format!("gh ({op}): {e}")
             }
-            CmdOutcome::Ran(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-            CmdOutcome::Unavailable(u) => Err(format!("gh ({op}): {u}")),
+        })?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else if intent == AccessIntent::Read {
+            Err(ReadFailure::Unavailable.to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
+    }
+
+    /// Read one complete response using the HTTP status emitted by `gh api --include`.
+    /// Only the forge's 404 establishes absence. Routing and decoding errors propagate.
+    fn optional_get(
+        &self,
+        op: &'static str,
+        path: &str,
+        accept: &str,
+    ) -> Result<Option<String>, ReadFailure> {
+        let out = self
+            .output(op, AccessIntent::Read, &["api", "--include", "-H", accept, path])
+            .map_err(unavailable)?;
+        let raw = std::str::from_utf8(&out.stdout).map_err(|_| ReadFailure::InvalidUtf8)?;
+        let response = parse_http_response(raw)
+            .filter(|_| raw.contains("\r\n\r\n") || raw.contains("\n\n"))
+            .ok_or(ReadFailure::IncompleteResponse)?;
+        if response.gateway.refusal.is_some() {
+            return Err(ReadFailure::GatewayRefused(response.status));
+        }
+        match (out.status.code(), response.status) {
+            (Some(1), 404) => Ok(None),
+            (Some(0), 200) if response.next_page => Err(ReadFailure::MorePages),
+            (Some(0), 200) => Ok(Some(response.body)),
+            _ => Err(ReadFailure::Http(response.status)),
+        }
+    }
+
+    fn optional_json<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &'static str,
+        path: &str,
+    ) -> Result<Option<T>, ReadFailure> {
+        self.optional_get(op, path, "Accept: application/vnd.github+json")?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()
+            .map_err(invalid_json)
     }
 
     fn json(&self, op: &'static str, path: &str) -> Result<Value, String> {
         serde_json::from_str(&self.gh(op, AccessIntent::Read, &["api", path])?)
-            .map_err(|e| e.to_string())
+            .map_err(|e| invalid_json(e).to_string())
     }
 }
 
@@ -153,7 +239,7 @@ impl Source for Gh<'_> {
         let files: Vec<Value> = serde_json::Deserializer::from_str(&raw)
             .into_iter::<Value>()
             .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| invalid_json(e).to_string())?;
         Ok(files
             .into_iter()
             .map(|f| File {
@@ -172,24 +258,45 @@ impl Source for Gh<'_> {
             &[
                 "api",
                 "-H",
-                "Accept: application/vnd.github.raw",
+                ACCEPT_RAW,
                 &format!("repos/{}/contents/{}?ref={sha}", self.nwo, kind.meta_path()),
             ],
         )
     }
 
-    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let v = self
-            .json("resync_waiver.tag", &format!("repos/{}/git/ref/tags/{tag}", kind.upstream()))?;
-        Ok(v["ref"].as_str() == Some(&format!("refs/tags/{tag}")))
+    /// A fresh reader can prove absence from a successful matching-refs list.
+    /// An exact-ref 404 would require prior evidence that the reader can see
+    /// the upstream git API. Both annotated and lightweight tags have a ref.
+    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure> {
+        let path = format!("repos/{}/git/matching-refs/tags/{tag}", kind.upstream());
+        let refs: Vec<MatchingRef> = self
+            .optional_json("resync_waiver.tag", &path)?
+            .ok_or(ReadFailure::Http(404))?;
+        let exact = format!("refs/tags/{tag}");
+        let mut found = false;
+        for MatchingRef { name, .. } in refs {
+            if !name.starts_with(&exact) {
+                return Err(ReadFailure::InvalidRef);
+            }
+            // Use Git's full ref syntax. The exact prefix check above
+            // ensures the argument is a fully qualified refs/tags/ name.
+            let checked = crate::git_utils::git_run(self.root, &["check-ref-format", &name])
+                .map_err(|_| ReadFailure::RefValidationFailed)?;
+            if !checked.status.success() {
+                return Err(ReadFailure::InvalidRef);
+            }
+            found |= name == exact;
+        }
+        Ok(found)
     }
 
-    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let v = self.json(
-            "resync_waiver.release",
-            &format!("repos/{}/releases/tags/{tag}", kind.upstream()),
-        )?;
-        Ok(v["tag_name"].as_str() == Some(tag) && v["draft"].as_bool() == Some(false))
+    /// The forge's 404 means no published release carries the tag. A reader
+    /// the facade cannot take at its word on that 404 sheds the read, which
+    /// is unresolved, as is a reply without the release's fields.
+    fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure> {
+        let path = format!("repos/{}/releases/tags/{tag}", kind.upstream());
+        let release: Option<Release> = self.optional_json("resync_waiver.release", &path)?;
+        Ok(release.is_some_and(|r| r.tag_name == tag && !r.draft))
     }
 
     fn upstream_blob(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
@@ -273,22 +380,12 @@ impl Source for Gh<'_> {
     }
 
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
-        let got = self.gh(
+        self.optional_get(
             "resync_waiver.upstream_text",
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(Some(raw)),
-            // Absent, as a tag that ships no such file; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+            &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ACCEPT_RAW,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
@@ -297,36 +394,23 @@ impl Source for Gh<'_> {
         } else {
             "resync_waiver.repo_text"
         };
-        let got = self.gh(
+        self.optional_get(
             op,
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(Some(raw)),
-            // Absent, as a file the PR adds is at its base; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            ACCEPT_RAW,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
-        let got = self.json(
-            "resync_waiver.repo_blob",
-            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
-        );
-        match got {
-            Ok(v) => Ok((v["type"].as_str() == Some("file"))
-                .then(|| v["sha"].as_str().map(str::to_string))
-                .flatten()),
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+        let v: Option<Value> = self
+            .optional_json(
+                "resync_waiver.repo_blob",
+                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(v.filter(|v| v["type"].as_str() == Some("file"))
+            .and_then(|v| v["sha"].as_str().map(str::to_owned)))
     }
 
     /// Read from `git/trees`, never from `contents`: the latter follows a
@@ -371,7 +455,7 @@ fn tree_mode(
             return Err("empty tree path component".into());
         }
         let listing: Listing =
-            serde_json::from_value(read_tree(&tree)?).map_err(|e| e.to_string())?;
+            serde_json::from_value(read_tree(&tree)?).map_err(|e| invalid_json(e).to_string())?;
         if listing.truncated {
             return Err("incomplete git tree listing".into());
         }
@@ -516,8 +600,10 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
 /// `RESYNC_WAIVER=ELIGIBLE`, `RESYNC_WAIVER_TAG=<tag>` and one
 /// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file; any other
-/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
-/// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
+/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and a public
+/// `RESYNC_WAIVER_REASON=` line. The reason is also printed on stderr for
+/// CLI users; comment writers consume only the explicit stdout field.
+/// Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
 /// comment or merge is written. A removal the strict proof admits
 /// (#16535) is printed as `RESYNC_WAIVER_REMOVED=<path>`, never as a record
@@ -543,6 +629,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
                 Ok(out) if out.trim().contains('/') => out.trim().to_string(),
                 _ => {
                     println!("RESYNC_WAIVER=NOT_ELIGIBLE");
+                    println!("RESYNC_WAIVER_REASON=repo unreadable");
                     eprintln!("repo unreadable");
                     return 1;
                 }
@@ -576,6 +663,8 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
         }
         waiver::Verdict::NotEligible(why) => {
             println!("RESYNC_WAIVER=NOT_ELIGIBLE");
+            // One line of proof evidence for the consumer hold comment.
+            println!("RESYNC_WAIVER_REASON={}", why.lines().next().unwrap_or_default());
             eprintln!("{why}");
             1
         }

@@ -55,7 +55,8 @@
 //!   reads above plus three budgeted ones of its own, each only for a step
 //!   the other inputs could complete: the PR's trusted comments when they
 //!   were not read above, its trusted formal reviews, and for the kinds that
-//!   read the base, the base branch's tip (one read per base, reused for
+//!   read the base (the Doctor and the ordinary merge; a hold re-evaluation
+//!   does not, #17692), the base branch's tip (one read per base, reused for
 //!   [`BASE_TIP_TTL`]). At most [`MAX_INPUT_READS`] fresh reads per repo per
 //!   tick; anything missing or stale sends none, and the captain decides by
 //!   time. A step already passed for this tick reads nothing.
@@ -131,7 +132,10 @@ pub const MAX_INPUT_READS: usize = 6;
 /// [`BASE_KINDS`]): one read per base for the window, however many steps
 /// draw, so a busy repo pays six an hour and a quiet tick none. A base that
 /// moves inside the window is seen at the next read after it, so it delays a
-/// held merge step by at most this, never holds it.
+/// refused merge or a Doctor step by at most this, never holds it. Each host
+/// keeps its own copy, so for the window after a merge two hosts can name
+/// different tips for one base; a kind that does not read the base
+/// (a hold re-evaluation, #17692) is not affected.
 ///
 /// [`BASE_KINDS`]: super::input_fingerprint::BASE_KINDS
 pub const BASE_TIP_TTL: Duration = Duration::from_secs(10 * 60);
@@ -928,7 +932,8 @@ fn fill_step_inputs<'a>(
             }
             Err(reason) => {
                 // A new verified release can lift a Champion hold even
-                // when CI, the base tip or a protected safeguard is unread.
+                // when CI, a protected safeguard or (for the ordinary merge
+                // after a release) the base tip is unread.
                 // The partial claim cannot establish input equality, nor
                 // which release this is beyond its head (#17697).
                 item.inputs = release_head.map(|head| super::input_fingerprint::InputFingerprint {

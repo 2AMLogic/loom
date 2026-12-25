@@ -360,6 +360,7 @@ pub struct EnvEntry {
 struct SiteCredential {
     config_dir: Option<PathBuf>,
     strip_token_env: bool,
+    site_token: Option<OsString>,
     role: Option<crate::forge_identity::IdentityRole>,
 }
 
@@ -426,6 +427,9 @@ pub struct GhInvocation {
     /// Further variables removed from the child, applied last
     /// ([`GhInvocation::strip_env`]).
     stripped_env: Vec<&'static str>,
+    /// Further variables the site sets on the child, applied last
+    /// ([`GhInvocation::child_env`]).
+    extra_env: Vec<EnvEntry>,
     /// The [`OutputContract::CredentialHelper`] request written to stdin.
     stdin_input: Vec<u8>,
     inherit_stdin: bool,
@@ -442,6 +446,9 @@ pub struct GhInvocation {
     /// [`GhInvocation::route_site_credential`]); restored only on a host
     /// with no reader pool, where it is the only credential there is.
     site_credential: Option<SiteCredential>,
+    /// A token the site chose for this call ([`GhInvocation::token`], #10229):
+    /// the child's `GH_TOKEN`, and the only credential it can see.
+    site_token: Option<OsString>,
     /// The identity role the accounting row records; `None` = writer.
     role: Option<crate::forge_identity::IdentityRole>,
     /// The #9777 call identity this execution is accounted under (#9831).
@@ -506,12 +513,14 @@ impl GhInvocation {
             path: None,
             strip_token_env: false,
             stripped_env: Vec::new(),
+            extra_env: Vec::new(),
             stdin_input: Vec::new(),
             inherit_stdin: false,
             writer_only: false,
             reader_only: false,
             single_attempt: false,
             site_credential: None,
+            site_token: None,
             role: None,
             identity: crate::forge_call_stats::CallIdentity::default(),
             route_slug: None,
@@ -642,6 +651,18 @@ impl GhInvocation {
         self
     }
 
+    /// Authenticate with a token the site chose itself (#10229): the child's
+    /// `GH_TOKEN`, and — as [`GhInvocation::without_token_env`] — the only
+    /// credential `gh` can see. A site-chosen credential like
+    /// [`GhInvocation::gh_config_dir`]: a read carrying it is still routed to
+    /// a reader on a host with a reader pool (#12584).
+    #[must_use]
+    pub fn token(mut self, token: impl AsRef<OsStr>) -> Self {
+        self.site_token = Some(token.as_ref().to_os_string());
+        self.strip_token_env = true;
+        self
+    }
+
     /// Remove `key` from the child's environment, after everything else the
     /// facade sets — so `strip_env("GH_REPO")` wins over the `LOOM_REPO`
     /// mapping. For a site that must reproduce a `gh` command which itself
@@ -650,6 +671,16 @@ impl GhInvocation {
     #[must_use]
     pub fn strip_env(mut self, key: &'static str) -> Self {
         self.stripped_env.push(key);
+        self
+    }
+
+    /// Set one more variable on the child, after everything else the facade
+    /// sets ([`GhInvocation::child_env`]); `None` removes it. For a site that
+    /// tags each of its own attempts with a variable `gh`'s front reads
+    /// (`LOOM_LEASE_CREDENTIAL`, #10229): attribution only, never routing.
+    #[must_use]
+    pub fn child_env(mut self, key: &'static str, value: Option<OsString>) -> Self {
+        self.extra_env.push(EnvEntry { key, value });
         self
     }
 
@@ -770,7 +801,10 @@ impl GhInvocation {
     /// [`IdentityRole::Reader`]: crate::forge_identity::IdentityRole::Reader
     #[must_use]
     pub(crate) fn route_site_credential(mut self) -> Self {
-        let chosen = self.config_dir.is_some() || self.strip_token_env || self.role.is_some();
+        let chosen = self.config_dir.is_some()
+            || self.strip_token_env
+            || self.role.is_some()
+            || self.site_token.is_some();
         if chosen
             && self.site_credential.is_none()
             && self.role != Some(crate::forge_identity::IdentityRole::Reader)
@@ -785,6 +819,7 @@ impl GhInvocation {
             self.site_credential = Some(SiteCredential {
                 config_dir: self.config_dir.take(),
                 strip_token_env: std::mem::take(&mut self.strip_token_env),
+                site_token: self.site_token.take(),
                 role: self.role.take(),
             });
         }
@@ -797,6 +832,7 @@ impl GhInvocation {
         if let Some(c) = self.site_credential.take() {
             self.config_dir = c.config_dir;
             self.strip_token_env = c.strip_token_env;
+            self.site_token = c.site_token;
             self.role = c.role;
         }
     }
@@ -1035,6 +1071,12 @@ impl GhInvocation {
                 plan.push(EnvEntry { key, value: None });
             }
         }
+        if let Some(token) = &self.site_token {
+            plan.push(EnvEntry {
+                key: "GH_TOKEN",
+                value: Some(token.clone()),
+            });
+        }
         if let Some(path) = &self.path {
             plan.push(EnvEntry {
                 key: "PATH",
@@ -1044,6 +1086,7 @@ impl GhInvocation {
         for key in &self.stripped_env {
             plan.push(EnvEntry { key, value: None });
         }
+        plan.extend(self.extra_env.iter().cloned());
         plan
     }
 
