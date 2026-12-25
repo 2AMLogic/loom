@@ -923,7 +923,7 @@ fi
 # naming THIS step's role and target, in the reply being stopped on.
 STEP_LINE=""
 # (The sweep id is matched last: its capture is what BASH_REMATCH must hold.)
-if [[ "${LOOM_ROLE:-}" =~ ^[a-z_]+$ && "${LOOM_SWEEP_ID:-}" =~ ^step-[a-z_]+-([0-9]+)-[0-9]+$ ]]; then
+if [[ "${LOOM_ROLE:-}" =~ ^[a-z_]+$ && "${LOOM_SWEEP_ID:-}" =~ ^step-[a-z_]+-([0-9]+)-[0-9]+(-r[0-9]+)?$ ]]; then
     STEP_LINE_RE="^[[:space:]]*\`?LOOM_STEP_OUTCOME role=${LOOM_ROLE} target=${BASH_REMATCH[1]} class=(verdict|noop|refused|failed) reason=[A-Za-z0-9_-]+\`?[[:space:]]*\$"
     LAST_REPLY=$(printf '%s' "$INPUT" | jq -r '.last_assistant_message // empty' 2>/dev/null) || LAST_REPLY=""
     # A harness that sends no `last_assistant_message`: the transcript's last

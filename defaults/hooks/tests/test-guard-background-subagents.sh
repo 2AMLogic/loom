@@ -1415,6 +1415,11 @@ write_transcript "$F17837" "$MON_USE_UNRESOLVED" "$MON_ACK_UNRESOLVED" "$(reply_
 result=$(run_hook "$F17837" false "${STEP_17837[@]}")
 assert_allow "(o17837c) outstanding Monitor + outcome line -> allow" "$result"
 
+# A roll-resumed step's id carries `-r<n>` (roll_resume.rs).
+write_transcript "$F17837" "$BG_USE_UNRESOLVED" "$BG_ACK_UNRESOLVED" "$(reply_17837 "$LINE_17837")"
+result=$(run_hook "$F17837" false "${STEP_17837[@]}" LOOM_SWEEP_ID=step-judge-17530-1797835484-r1)
+assert_allow "(o17837n) roll-resumed step id + outcome line -> allow" "$result"
+
 # The harness's `last_assistant_message` is read when the transcript lags.
 write_transcript "$F17837" "$BG_USE_UNRESOLVED" "$BG_ACK_UNRESOLVED"
 out=$(cd "$TMPROOT" && make_input "$F17837" false | jq -c --arg m "$LINE_17837" '. + {last_assistant_message:$m}' \
