@@ -67,6 +67,42 @@ for route in 'forge_merge_pr "$REPO_NWO"' 'merge-pr merge-exec'; do
     if [[ -n "$gate" && -n "$first" && "$gate" -lt "$first" ]]; then ok "the gate runs before '$route'"; else fail "the gate runs before '$route'" "gate=$gate route=$first"; fi
 done
 
+# The merge-precondition block is the shell fallback: a daemon that carries the
+# verb (_MP_RC=0) skips it whole, so a gate call inside it never runs. Run the
+# script's own top-level dispatch, with every step stubbed, on each path.
+DISPATCH="$WORK/dispatch.sh"
+awk '/^# #17672: a --dry-run exits inside the block below/ { on=1 }
+     on { print }
+     on && $0 == "_check_kept_set" { ok=1; exit }
+     END { if (!ok) exit 99 }' "$MERGE_PR_SRC" > "$DISPATCH" || { echo "FATAL: could not extract the gate's call site" >&2; exit 2; }
+block_end="$(line_of "unset _MP_RC _MP_WRITE_CLAIMED")"
+call="$(awk '$0 == "_check_kept_set" { print NR }' "$MERGE_PR_SRC")"
+if [[ -n "$block_end" && "$call" =~ ^[0-9]+$ && "$call" -gt "$block_end" ]]; then ok "the one real-run gate call is after the block _MP_RC guards"
+else fail "the one real-run gate call is after the block _MP_RC guards" "call=${call:-none} block ends=${block_end:-none}"; fi
+dispatch() { # <what _run_merge_precondition returns> <DRY_RUN>
+    (
+        DRY_RUN="$2"; PR_HEAD_SHA=deadbeef; EXPECTED_HEAD_SHA=""; REPO_NWO=o/r; PR_NUMBER=7
+        PR_BRANCH=b; REPO_ROOT=/repo; REPO_MERGE_METHOD=squash; CLEANUP_WORKTREE=false; GH=gh
+        rc_wanted="$1"
+        _check_kept_set() { echo "GATE $MERGE_PRECONDITION_SHA"; }
+        # As the real wrapper: a resolved --dry-run exits from inside it.
+        _run_merge_precondition() {
+            [[ "$rc_wanted" -eq 0 ]] || return "$rc_wanted"
+            [[ "$DRY_RUN" != true ]] || exit 0
+            MERGE_PRECONDITION_SHA=deadbeef
+        }
+        forge_get_pr_nocache() { echo '{"head":{"sha":"deadbeef"}}'; }
+        _check_expected_head() { :; }; _check_required_checks() { :; }; _apply_champion_hold_release() { :; }
+        # shellcheck disable=SC1090
+        source "$DISPATCH"
+    ) 2>&1
+}
+for rc in 0 1 2; do
+    for dry in false true; do
+        assert_eq 1 "$(dispatch "$rc" "$dry" | grep -c '^GATE deadbeef$' || true)" "_MP_RC=$rc dry-run=$dry -> the gate is asked once"
+    done
+done
+
 make_stub() {
     local path="$WORK/daemon-$1"
     {
@@ -137,7 +173,7 @@ for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1; do
                     assert_contains "$LAST_OUT" "changes protected files" "the refusal says why" ;;
         unreadable) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNREADABLE pr=7" "the unreadable sentinel names the PR" ;;
         moved)      assert_contains "$LAST_OUT" "stale=deadbeef now=cafef00d" "both heads are named" ;;
-        *)          assert_contains "$LAST_OUT" "first ships in 0.20.179. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
+        *)          assert_contains "$LAST_OUT" "first ships in 0.20.183. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
     esac
 done
 LOOM_DAEMON_BIN="$WORK/no-such-daemon" run_gate
