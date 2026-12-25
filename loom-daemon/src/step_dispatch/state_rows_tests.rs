@@ -37,11 +37,14 @@ fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
             operator_hold_issue: None,
             inputs: None,
             second_review: None,
+            host_checkout: false,
             cycle_grant: None,
         },
         labels: Vec::new(),
         host_constraint: crate::host_affinity::HostConstraint::default(),
         created_at: Some(t("2026-10-01T00:00:00Z")),
+        recheck_until: None,
+        surface: None,
         stage_entry: None,
     }
 }
@@ -70,6 +73,8 @@ fn workspace(idx: usize, inputs: &[DrawInput], cooldowns: StepCooldowns) -> Step
         merges_in_flight: 0,
         writer_hold: None,
         spawn_pending: false,
+        halt_cause: None,
+        surfaces: Default::default(),
     }
 }
 
@@ -268,6 +273,8 @@ fn held_review_pr_names_its_gate_and_actual_holding_issue_in_telemetry() {
             labels: Vec::new(),
             host_constraint: crate::host_affinity::HostConstraint::default(),
             created_at: None,
+            recheck_until: None,
+            surface: None,
             stage_entry: None,
         })
         .collect();

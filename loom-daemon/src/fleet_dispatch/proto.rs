@@ -39,6 +39,13 @@
 //! comment's permit through the same gate, so a claim can be refused
 //! [`RefusalReason::WriteQueued`] the same way.
 //!
+//! A claim that can start without its lease comment (#17576, the operator's
+//! `defer-write` ruling: a merge, a review or a fix — [`defers_lease`]) asks
+//! with `defer_lease`, and when that gate would refuse it the captain grants
+//! it anyway with `lease_deferred`: no permit spent, no write made. The
+//! worker writes the comment afterwards, through the gate a direct write
+//! passes. `next` offers such steps the same way while the gate stands.
+//!
 //! Readers are tolerant: unknown fields are ignored, so a later phase can add
 //! fields without breaking an older peer. `step` travels as the step wire
 //! name ([`crate::step_role::StepRole::as_str`]) in a plain string so a live
@@ -154,6 +161,9 @@ pub const REFUSE_REASONS: &[&str] = &[
     // for it cannot reach the status broker its target requires (#16588): a
     // placement miss, like an exhausted seat, not a fault of the item.
     crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON,
+    // The same miss for a protected merge, whose revert watch only a host
+    // checkout can register (#16710).
+    crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON,
     // A Builder draw escalated to Codex that no Codex seat could serve
     // (#16802): a wait for headroom, not a fault of the item.
     crate::step_dispatch::glm_escalation::WAIT_REASON,
@@ -297,6 +307,20 @@ pub struct HeartbeatResponse {
     pub burst: Option<BurstState>,
 }
 
+/// Whether `step`'s claim may start without its lease comment (#17576): a
+/// merge (`champion_merge`), a review (`judge`) or a fix (`doctor`), the
+/// three the operator's `defer-write` ruling of 2026-12-22 names. Not a
+/// Builder's: its label flip is idempotent, so the lease comment's forge
+/// order is its only cross-host mutex, and the step must not start without
+/// it. Not Curator's or a promotion's either: the ruling names three.
+#[must_use]
+pub fn defers_lease(step: &str) -> bool {
+    const JUDGE: &str = crate::step_role::StepRole::Judge.as_str();
+    const DOCTOR: &str = crate::step_role::StepRole::Doctor.as_str();
+    const MERGE: &str = crate::step_role::StepRole::ChampionMerge.as_str();
+    matches!(step, JUDGE | DOCTOR | MERGE)
+}
+
 /// `POST /v1/claim`: "may I claim this item I drew?"
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
@@ -304,6 +328,14 @@ pub struct ClaimRequest {
     pub repo: String,
     pub item: u64,
     pub step: String,
+    /// #17576: this worker starts the step on the grant alone when the write
+    /// gate would refuse the claim, and writes the lease comment afterwards
+    /// through [`WRITE_PERMIT_PATH`]. Sent only for a step [`defers_lease`]
+    /// names. Absent from an older worker and from a step that must hold its
+    /// lease comment before it starts; an older captain ignores it and gates
+    /// the claim as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_lease: Option<bool>,
     /// The inputs the draw sees for the item now (#16722). Absent from an
     /// older worker, and for a step not compared by input; the captain then
     /// decides by time alone.
@@ -419,6 +451,12 @@ pub struct ClaimResponse {
     /// every answer says, so a worker's overlay follows the latest one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst: Option<BurstState>,
+    /// #17576: the grant deferred its lease comment. The write gate stood, so
+    /// the claim spent no permit and made no write: the step starts on this
+    /// grant, and the worker writes the comment afterwards through the gate.
+    /// Absent on every other answer and from an older captain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_deferred: bool,
 }
 
 impl ClaimResponse {
@@ -438,7 +476,15 @@ impl ClaimResponse {
             prev_assignment_id: None,
             prev_end: None,
             burst: None,
+            lease_deferred: false,
         }
+    }
+
+    /// This grant, having deferred its lease comment (#17576).
+    #[must_use]
+    pub fn with_lease_deferred(mut self, lease_deferred: bool) -> Self {
+        self.lease_deferred = lease_deferred;
+        self
     }
 
     /// This answer, carrying the captain's burst state (#17558).
@@ -488,6 +534,7 @@ impl ClaimResponse {
             prev_assignment_id: None,
             prev_end: None,
             burst: None,
+            lease_deferred: false,
         }
     }
 }
@@ -838,6 +885,12 @@ pub struct NextRequest {
     pub free_slots: u32,
     /// Roles the host can run now.
     pub roles_ok: Vec<String>,
+    /// #17576: as [`ClaimRequest::defer_lease`] — while the write gate
+    /// stands, the captain offers only steps [`defers_lease`] names, each
+    /// with its lease comment deferred ([`Assignment::lease_deferred`]), and
+    /// answers empty to a worker that cannot start one without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_lease: Option<bool>,
 }
 
 /// One item the captain offers a host. A candidate, never a reason to skip
@@ -852,6 +905,10 @@ pub struct Assignment {
     pub step: String,
     /// Seconds the grant lives without a heartbeat renewing it.
     pub ttl_s: u64,
+    /// #17576: the offer deferred its lease comment, as
+    /// [`ClaimResponse::lease_deferred`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_deferred: bool,
 }
 
 /// The answer to `next`. An empty `assignments` is an answer, not an error:
@@ -1070,6 +1127,84 @@ mod tests {
         assert_eq!(r, RefusalReason::Other);
     }
 
+    /// #17576: `defer_lease` is additive both ways — an older worker's
+    /// request omits it, an older captain ignores it — and a grant carries
+    /// `lease_deferred` only when its lease comment was deferred.
+    #[test]
+    fn a_deferred_lease_rides_the_claim_and_the_offer_additively() {
+        let old: ClaimRequest = serde_json::from_value(
+            json!({"host_id": "h", "repo": "a/b", "item": 1, "step": "judge"}),
+        )
+        .unwrap();
+        assert_eq!(old.defer_lease, None, "an older worker asks for no deferral");
+        let new: ClaimRequest = serde_json::from_value(json!({
+            "host_id": "h", "repo": "a/b", "item": 1, "step": "judge", "defer_lease": true
+        }))
+        .unwrap();
+        assert_eq!(new.defer_lease, Some(true));
+        assert_eq!(
+            serde_json::to_value(&new).unwrap(),
+            json!({"host_id": "h", "repo": "a/b", "item": 1, "step": "judge", "defer_lease": true})
+        );
+        let deferred = serde_json::to_value(
+            ClaimResponse::granted("e1", "a-9".into(), 1200).with_lease_deferred(true),
+        )
+        .unwrap();
+        assert_eq!(
+            deferred,
+            json!({"server_epoch": "e1", "granted": true, "assignment_id": "a-9", "ttl_s": 1200,
+                   "lease_deferred": true})
+        );
+        let read: ClaimResponse = serde_json::from_value(deferred).unwrap();
+        assert!(read.lease_deferred);
+        let old: ClaimResponse = serde_json::from_value(
+            json!({"server_epoch": "e1", "granted": true, "assignment_id": "a"}),
+        )
+        .unwrap();
+        assert!(!old.lease_deferred, "an older captain deferred nothing");
+
+        let next: NextRequest =
+            serde_json::from_value(json!({"host_id": "h", "free_slots": 2, "roles_ok": []}))
+                .unwrap();
+        assert_eq!(next.defer_lease, None);
+        let offer = Assignment {
+            assignment_id: "a-1".into(),
+            repo: "a/b".into(),
+            item: 7,
+            step: "doctor".into(),
+            ttl_s: 1200,
+            lease_deferred: true,
+        };
+        assert_eq!(serde_json::to_value(&offer).unwrap()["lease_deferred"], json!(true));
+        let plain: Assignment = serde_json::from_value(json!({
+            "assignment_id": "a-2", "repo": "a/b", "item": 8, "step": "judge", "ttl_s": 1200
+        }))
+        .unwrap();
+        assert!(!plain.lease_deferred);
+        let plain = Assignment {
+            lease_deferred: false,
+            ..offer
+        };
+        assert!(!serde_json::to_value(&plain)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("lease_deferred"));
+    }
+
+    /// #17576: a merge, a review and a fix start on the captain's claim; a
+    /// Builder's label flip is idempotent, so its lease comment is its only
+    /// mutex, and Curator's and a promotion's are not named by the ruling.
+    #[test]
+    fn only_a_merge_a_review_and_a_fix_defers_its_lease() {
+        for step in ["judge", "doctor", "champion_merge"] {
+            assert!(defers_lease(step), "{step}");
+        }
+        for step in ["builder", "curator", "champion_promote", "judge ", ""] {
+            assert!(!defers_lease(step), "{step:?}");
+        }
+    }
+
     /// #17575: a content-creation block rides `/v1/refuse` as its own
     /// counted token, with the refusal's `Retry-After` when it named one.
     /// `retry_after_s` is additive both ways: an old worker's request omits
@@ -1162,6 +1297,7 @@ mod tests {
                 item: 7,
                 step: "builder".into(),
                 ttl_s: 1200,
+                lease_deferred: false,
             }],
         };
         let wire = serde_json::to_value(&resp).unwrap();

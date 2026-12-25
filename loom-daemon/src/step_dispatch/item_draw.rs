@@ -368,6 +368,14 @@ pub struct DrawInput {
     pub host_constraint: HostConstraint,
     /// The item's creation time (issue, or PR for a PR-only item).
     pub created_at: Option<DateTime<Utc>>,
+    /// When the issue's self-declared re-check interval stops holding it
+    /// (#6685, `work_finder::recheck_interval`): a Builder step before then
+    /// is [`Exclusion::RecheckInterval`]. `None` declares nothing.
+    pub recheck_until: Option<DateTime<Utc>>,
+    /// The issue's `## Affected Files` paths (#9781), for the same-tick
+    /// overlap gate (`work_finder::affected_files::Surfaces`). `None` is an
+    /// unknown surface: it neither blocks nor occupies.
+    pub surface: Option<std::collections::BTreeSet<String>>,
     /// The stage-entry provider's answer, when it had one.
     pub stage_entry: Option<StageEntry>,
 }
@@ -381,6 +389,9 @@ pub enum Exclusion {
     PoolExhausted,
     /// A Builder step in a repo whose build back-off is engaged.
     BuildBackoff,
+    /// A Builder step whose issue is still inside its self-declared
+    /// `loom:recheck-interval` window (#6685).
+    RecheckInterval,
     /// The installed worktree helper cannot enforce Builder ownership.
     InstallIncompatible,
     /// The outcome ledger has the `(item, step)` cooling down (#11900).
@@ -413,6 +424,7 @@ impl Exclusion {
             Self::Pass(reason) => reason.as_str(),
             Self::PoolExhausted => "pool_exhausted",
             Self::BuildBackoff => "build_backoff",
+            Self::RecheckInterval => "recheck_interval",
             Self::InstallIncompatible => super::tick::REFUSAL_INSTALL_INCOMPATIBLE,
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
@@ -631,6 +643,13 @@ pub fn weigh(inputs: &[DrawInput], ctx: &WeighContext, weights: &ItemWeights) ->
         }
         if step == Step::Builder && ctx.build_backoff_engaged && input.item.lane != Lane::RedMain {
             exclude(input, Exclusion::BuildBackoff, None);
+            continue;
+        }
+        // #6685: the issue says how rarely it needs re-checking; its own
+        // last forge activity is the clock. Independent of the ledger's
+        // cooldowns below, which it never reads.
+        if step == Step::Builder && input.recheck_until.is_some_and(|until| until > ctx.now) {
+            exclude(input, Exclusion::RecheckInterval, None);
             continue;
         }
         let target = input.item.target().unwrap_or_default();

@@ -211,6 +211,8 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
             labels: labels(&[READY]),
             host_constraint: crate::host_affinity::HostConstraint::default(),
             created_at: None,
+            recheck_until: None,
+            surface: None,
             stage_entry: None,
         }],
         &WeighContext {

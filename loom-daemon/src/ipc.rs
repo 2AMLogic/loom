@@ -541,7 +541,7 @@ impl IpcServer {
         // answered the probe above, i.e. the file is stale or absent).
         let _ = fs::remove_file(&self.socket_path).await;
 
-        let listener = UnixListener::bind(&self.socket_path)?;
+        let listener = bind_control_socket(&self.socket_path)?;
         log::info!("IPC server listening at {}", self.socket_path.display());
 
         // Claim the pid file (#4774). THIS is the correct choke point: the bind
@@ -667,6 +667,18 @@ fn log_client_error(e: &anyhow::Error, elapsed: Duration) {
     }
 }
 
+/// Bind the control socket owner-only. A bound socket takes the process
+/// umask, and a service manager's `0002` left it group-writable, which
+/// [`crate::issue_state_read::client::check_socket_trust`] refuses: no
+/// checkout on such a host could register a protected merge's revert watch
+/// (#16710) or read issue state through the daemon.
+fn bind_control_socket(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: UnixStream,
@@ -757,6 +769,24 @@ async fn handle_client(
             };
             let response_json = serde_json::to_string(&response)?;
             writer.write_all(response_json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
+        if let Request::RegisterMainCiWatch { repo, pr, head, by } = request {
+            let fallback = fallback_root.to_path_buf();
+            let response = tokio::task::spawn_blocking(move || {
+                crate::main_ci_watch::registration::register_on_daemon(
+                    &fallback, &repo, pr, &head, &by,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|reply| reply)
+            .unwrap_or_else(|message| Response::Error { message });
+            writer
+                .write_all(serde_json::to_string(&response)?.as_bytes())
+                .await?;
             writer.write_all(b"\n").await?;
             continue;
         }
@@ -1840,8 +1870,7 @@ pub fn build_daemon_status_for(
         // Host-level sharding posture (#6374), resolved once for the whole
         // report from the daemon's own workspace root — the index/count knobs
         // describe the HOST, so a single resolution is the right shape even
-        // though the config that carries them is read per-root (the same
-        // asymmetry `autonomous.roleRunner.maxConcurrent` already has). The
+        // though the config that carries them is read per-root. The
         // per-root `role_runner_shard` fields above carry the actual
         // per-workspace verdicts.
         role_runner_shard: status_scope::host_shard_posture(fallback_root, sections),
@@ -1964,18 +1993,15 @@ pub fn build_daemon_status_for(
         // #6201: the never-evicted last-tick-per-pair companion to the ring
         // above — see `RoleLastTick`'s doc comment for why both are needed.
         role_last_tick: crate::role_runner::last_role_tick_snapshot(),
-        // Live role-agent load + its ceiling (#6102). Same process-global
-        // read-back shape as the ring above, and reported for the same reason:
-        // `autonomous.workFinder.maxConcurrent` bounds sweep dispatch only, so
-        // an operator reading "1 in flight, cap 8" off this report while the
-        // host runs 11 agents had no in-band way to see the other ten. The
-        // count is process-global (the host is shared); the ceiling is resolved
-        // from the primary workspace's config, the same root every other
-        // dynamic-cap field on this report is resolved against.
+        // Live role-agent load + the ceiling it shares with the steps (#6102,
+        // #17548). Same process-global read-back shape as the ring above, and
+        // reported for the same reason: an operator reading "1 in flight, cap
+        // 8" off this report while the host runs 11 agents had no in-band way
+        // to see the other ten. The count is process-global (the host is
+        // shared); the ceiling is the shared budget's, which the step tick and
+        // the role loops publish from the primary workspace's config.
         active_role_agents: crate::role_runner::global_active_run_count(),
-        role_agent_max_concurrent: Some(crate::role_runner::resolve_max_concurrent_for(
-            workspace_root,
-        )),
+        role_agent_max_concurrent: crate::role_runner::global_host_ceiling(),
         // Restart-survivorship seed (#6262): how many still-running sweeps this
         // daemon had to adopt from the machine journal at startup because their
         // claim locks did not survive the restart. Process-global, set once by
@@ -2483,6 +2509,9 @@ fn handle_request(
 
         // Structurally unreachable: `handle_client` answers it from
         // `fallback_root` before dispatching here (#14534).
+        Request::RegisterMainCiWatch { .. } => Response::Error {
+            message: "RegisterMainCiWatch requires the daemon workspace registry".into(),
+        },
         Request::GetPrimaryWorkspaceRoot => Response::Error {
             message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
         },

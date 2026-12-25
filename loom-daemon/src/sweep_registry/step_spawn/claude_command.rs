@@ -186,7 +186,7 @@ helper="$root/.loom/scripts/lib/expand-role-prompt.sh"
 [[ -f "$helper" ]] || exit 1
 source "$helper" || exit 1
 configured=$(loom_read_configured_prompt_profile "$root" "$LOOM_ROLE") || exit 1
-profile=$(loom_resolve_effective_prompt_profile "$configured" claude "$model" "$prompt") || exit 1
+profile=$(loom_resolve_effective_prompt_profile "$configured" claude "$model" "$prompt" "$root") || exit 1
 case "$profile" in slim-tools|minimal|freehand) ;; *) exit 1 ;; esac
 expanded=$(loom_expand_role_prompt "$prompt" "$root" "$profile") || exit 1
 limit=${LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES:-100000}
@@ -217,10 +217,16 @@ fn seat_has_command(
         format!("LOOM_STEP_TIMEOUT_SECS={timeout}"),
     ];
     // spawn-worker forwards the host's configured non-stock profile, and
-    // otherwise lets the seat's adapter resolve its own default.
+    // otherwise lets the seat's adapter resolve its own default (#17713).
     let profile_override = std::env::var("LOOM_PROMPT_PROFILE").ok();
-    let profile = configured_profile(root, role, profile_override.as_deref());
-    if profile_override.is_some() || profile != "stock" {
+    let configured = configured_profile(root, role, profile_override.as_deref());
+    if profile_override.is_some() {
+        env.push(format!(
+            "LOOM_PROMPT_PROFILE={}",
+            configured
+                .unwrap_or_else(|| crate::worker_spawn::prompt::DEFAULT_PROMPT_PROFILE.to_string())
+        ));
+    } else if let Some(profile) = configured.filter(|profile| profile != "stock") {
         env.push(format!("LOOM_PROMPT_PROFILE={profile}"));
     }
     if let Ok(limit) = std::env::var("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES") {
@@ -347,6 +353,7 @@ fn adapter_inlines(
     use crate::expand_prompt_cli::{
         expand_adapter_role_prompt_with, resolve_effective_prompt_profile,
     };
+    use crate::worker_spawn::prompt::DEFAULT_PROMPT_PROFILE;
     if !adapter
         .parent()
         .is_some_and(|dir| backing(&dir.join("lib/expand-role-prompt.sh")).is_some())
@@ -354,8 +361,10 @@ fn adapter_inlines(
         return false;
     }
     let configured =
-        configured_profile(root, role, std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref());
-    let profile = resolve_effective_prompt_profile(&configured, "claude", model, Some(prompt));
+        configured_profile(root, role, std::env::var("LOOM_PROMPT_PROFILE").ok().as_deref())
+            .unwrap_or_else(|| DEFAULT_PROMPT_PROFILE.to_string());
+    let profile =
+        resolve_effective_prompt_profile(&configured, "claude", model, Some(prompt), root);
     if profile == "stock" {
         return false;
     }
@@ -380,8 +389,14 @@ fn adapter_inlines(
     expanded != prompt && expanded.len() <= limit
 }
 
-fn configured_profile(root: &Path, role: crate::step_role::StepRole, env: Option<&str>) -> String {
-    crate::worker_spawn::prompt::resolve_prompt_profile(
+/// The profile the environment or config names for `role`; `None` when
+/// neither does, leaving the adapter's own default in force.
+fn configured_profile(
+    root: &Path,
+    role: crate::step_role::StepRole,
+    env: Option<&str>,
+) -> Option<String> {
+    crate::worker_spawn::prompt::configured_prompt_profile(
         &crate::config_resolver::resolve_effective_config(root),
         Some(role.role_name()),
         env,

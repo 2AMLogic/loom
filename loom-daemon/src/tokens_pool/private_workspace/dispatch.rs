@@ -322,6 +322,7 @@ impl Selection {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         Selection {
             name: "fixture".into(),
@@ -1184,6 +1185,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         };
         save(&dir.join("workspace.json"), &config).unwrap();
         profile
@@ -1655,6 +1657,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         }
     }
     fn reservation(dir: &Path) -> Selection {

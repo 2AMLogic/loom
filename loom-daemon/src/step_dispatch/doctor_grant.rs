@@ -21,7 +21,10 @@
 //! record ([`close_cap_comment`]), so the cap stands after the verdict
 //! however the PR was capped. The operator routing the consumption took off
 //! goes back on, once (the record then reads `routing=restored`, so a human's
-//! later removal is never undone).
+//! later removal is never undone). A consumption that found the label
+//! already off (`routing=kept`) took nothing off, so this pass restores
+//! nothing: Champion's Capped-PR Recovery Pass routes that cap episode
+//! instead ([`crate::champion_hold::capped_routing`], #17616).
 //!
 //! # Telemetry
 //!

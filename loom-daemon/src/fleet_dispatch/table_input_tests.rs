@@ -149,6 +149,7 @@ fn progress_and_environment_releases_store_nothing() {
         RATE_LIMITED_OUTCOME,
         SANDBOX_UNAVAILABLE_OUTCOME,
         BROKER_UNAVAILABLE_OUTCOME,
+        HOST_CHECKOUT_REQUIRED_OUTCOME,
         crate::session_exec::refusal::SEAT_BUSY_REASON,
     ] {
         let mut t = table(100);
@@ -297,22 +298,117 @@ fn a_changed_input_grants_at_once_even_inside_the_hold_and_resets_the_streak() {
             },
         ),
     ];
-    for (what, changed) in changes {
+    // The Doctor compares the same fields, the base SHA included.
+    for kind in ["champion_merge", "doctor"] {
+        for (what, changed) in changes.clone() {
+            let mut t = table(100);
+            run(&mut t, 100, A, 9, kind, "noop", Some(inputs(kind, fp())));
+            run(&mut t, 100 + RUNGS[0], B, 9, kind, "noop", Some(inputs(kind, fp())));
+            assert_eq!(stored(&t, 9, kind).unwrap().streak, 2, "{kind}: {what}");
+            // Well inside the 2 h hold.
+            let id =
+                granted(&claim(&mut t, 2000, C, 9, kind, Some(&inputs(kind, changed.clone()))));
+            assert!(stored(&t, 9, kind).is_none(), "{kind}: {what}: hold and streak dropped");
+            // The next no-progress run starts again at the first rung.
+            assert!(
+                t.release_with_inputs(at(2000), C, &id, "noop", Some(inputs(kind, changed)))
+                    .known
+            );
+            let c = stored(&t, 9, kind).unwrap();
+            assert_eq!((c.streak, c.until), (1, at(2000 + RUNGS[0])), "{kind}: {what}");
+        }
+    }
+}
+
+/// The evidence a hold re-evaluation's claim carries beside its fingerprint:
+/// the release it saw, and the hash of its inputs under `hash_name` (the
+/// name a daemon from before #17692 used is `inputs`).
+fn hold_claim(base: Option<&str>, hash_name: &str, hash: u64) -> Inputs {
+    let observation = serde_json::json!({"release": 7, "reviews": null, hash_name: hash});
+    inputs(
+        "champion_hold_reevaluate",
+        InputFingerprint {
+            base: base.map(str::to_owned),
+            released_hold: true,
+            hold_observation: Some(serde_json::from_value(observation).unwrap()),
+            ..fp()
+        },
+    )
+}
+
+/// #17692: a merge to the base branch is not a release of a Champion hold.
+/// A hold re-evaluation that kept its hold is refused `unchanged` whatever
+/// base each host names, inside the hold and after it, and the hold climbs
+/// its ladder instead of starting again at the first rung. Before, each host
+/// that read a new tip (or still had the old one cached) dropped the hold
+/// and its streak and was granted.
+#[test]
+fn a_new_base_is_no_change_for_a_hold_reevaluation() {
+    use crate::step_dispatch::reeval_ladder::INPUTS_KEY;
+    let step = "champion_merge";
+    let seen = |base| hold_claim(base, INPUTS_KEY, 0xfeed);
+    let mut t = table(100);
+    run(&mut t, 100, A, 9, step, CHAMPION_HELD, Some(seen(Some("base-1"))));
+    let armed = stored(&t, 9, step).unwrap();
+    assert_eq!((armed.streak, armed.until), (1, at(100 + RUNGS[0])));
+    // Inside the hold: the tip moved for one host, not yet for another, and
+    // a third sends none (it no longer reads one).
+    for (host, base) in [(A, Some("base-2")), (B, Some("base-1")), (C, None)] {
+        let (reason, _) = refused_as(&claim(&mut t, 200, host, 9, step, Some(&seen(base))));
+        assert_eq!(reason, RefusalReason::Unchanged, "{host}");
+        assert_eq!(stored(&t, 9, step), Some(armed.clone()), "{host}: the hold is untouched");
+    }
+    // After it: the next rung, not a grant.
+    let later = 100 + RUNGS[0] + 1;
+    let (reason, retry) =
+        refused_as(&claim(&mut t, later, B, 9, step, Some(&seen(Some("base-3")))));
+    assert_eq!((reason, retry), (RefusalReason::Unchanged, RUNGS[1]));
+    assert_eq!(stored(&t, 9, step).unwrap().streak, 2);
+    // What does release a hold still lifts it at once.
+    let pushed = inputs(
+        "champion_hold_reevaluate",
+        InputFingerprint {
+            head: Some("head-2".into()),
+            ..seen(None).fingerprint
+        },
+    );
+    granted(&claim(&mut t, later + 1, C, 9, step, Some(&pushed)));
+    assert!(stored(&t, 9, step).is_none());
+}
+
+/// #17692, while old and new workers share this captain. An old worker
+/// hashes the base into the evidence it sends (under `inputs`) and names the
+/// base in its fingerprint; a new one does neither. This captain compares
+/// neither, so a hold either kind of worker set is lifted by neither kind's
+/// claim for a base move, and the two never read each other's hash as a
+/// change.
+#[test]
+fn old_and_new_workers_do_not_lift_each_others_hold_for_a_base_move() {
+    use crate::step_dispatch::reeval_ladder::INPUTS_KEY;
+    let step = "champion_merge";
+    let old = |base: &str, hash| hold_claim(Some(base), "inputs", hash);
+    let new = || hold_claim(None, INPUTS_KEY, 0xfeed);
+    assert_eq!(
+        old("base-1", 1)
+            .fingerprint
+            .hold_observation
+            .unwrap()
+            .inputs,
+        None
+    );
+    assert_eq!(new().fingerprint.hold_observation.unwrap().inputs, Some(0xfeed));
+    for (set_by, claims) in [
+        (old("base-1", 1), [old("base-2", 2), new()]),
+        (new(), [old("base-1", 1), old("base-2", 2)]),
+    ] {
         let mut t = table(100);
-        let kind = "champion_merge";
-        run(&mut t, 100, A, 9, kind, "noop", Some(inputs(kind, fp())));
-        run(&mut t, 100 + RUNGS[0], B, 9, kind, "noop", Some(inputs(kind, fp())));
-        assert_eq!(stored(&t, 9, kind).unwrap().streak, 2, "{what}");
-        // Well inside the 2 h hold.
-        let id = granted(&claim(&mut t, 2000, C, 9, kind, Some(&inputs(kind, changed.clone()))));
-        assert!(stored(&t, 9, kind).is_none(), "{what}: hold and streak dropped");
-        // The next no-progress run starts again at the first rung.
-        assert!(
-            t.release_with_inputs(at(2000), C, &id, "noop", Some(inputs(kind, changed)))
-                .known
-        );
-        let c = stored(&t, 9, kind).unwrap();
-        assert_eq!((c.streak, c.until), (1, at(2000 + RUNGS[0])), "{what}");
+        run(&mut t, 100, A, 9, step, CHAMPION_HELD, Some(set_by));
+        let armed = stored(&t, 9, step).unwrap();
+        for (host, claimed) in [B, C].into_iter().zip(&claims) {
+            let (reason, _) = refused_as(&claim(&mut t, 200, host, 9, step, Some(claimed)));
+            assert_eq!(reason, RefusalReason::Unchanged, "{claimed:?}");
+            assert_eq!(stored(&t, 9, step), Some(armed.clone()));
+        }
     }
 }
 

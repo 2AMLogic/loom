@@ -137,6 +137,8 @@ while [[ $# -gt 0 ]]; do
     --jq) jq_filter="$2"; shift 2 ;;
     -f|-F) [[ "${2:-}" == body=* ]] && { body="${2#body=}"; have_body=1; }; shift 2 ;;
     -H|--header|--hostname) shift 2 ;;
+    # The shared comment writer (#14940): `--input <json>`, which `gh` POSTs.
+    --input) method="POST"; body="$(jq -r '.body' "$2")"; have_body=1; shift 2 ;;
     *) [[ -n "$path" ]] || path="$1"; shift ;;
   esac
 done

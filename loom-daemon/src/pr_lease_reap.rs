@@ -279,6 +279,72 @@ pub fn file_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// #17576: the record that step `item` of `root` started on the captain's
+/// grant with its lease comment **deferred** — the captain's write gate stood,
+/// so the daemon writes the comment once the gate admits it, instead of
+/// before the step starts. Beside the step's lease file, under the same
+/// name, so the session (which inherits that file's path) reads it. It names
+/// the PR and role the deferral is for; a claim for anything else ignores
+/// it. Removed when the comment lands, when the session releases, and when
+/// the step ends.
+#[must_use]
+pub fn deferred_path_for(root: &Path, item: &str) -> PathBuf {
+    path_for(root, item).with_extension(DEFERRED_SUFFIX)
+}
+
+/// The deferred-record's file suffix.
+const DEFERRED_SUFFIX: &str = "deferred";
+
+/// The deferred-record's one line: `pr=<PR> role=<role>`.
+#[must_use]
+pub fn deferred_line(pr: u64, role: &str) -> String {
+    format!("pr={pr} role={role}")
+}
+
+/// The `(PR, role)` a deferred-record names; `None` for anything else. Pure.
+#[must_use]
+pub fn parse_deferred(text: &str) -> Option<(u64, &str)> {
+    let mut fields = text.trim().split(' ');
+    let pr = fields.next()?.strip_prefix("pr=")?.parse().ok()?;
+    let role = fields.next()?.strip_prefix("role=")?;
+    (fields.next().is_none() && !role.is_empty()).then_some((pr, role))
+}
+
+/// Record that step `item`'s lease comment on `pr` (as `role`) is deferred.
+pub fn mark_deferred(root: &Path, item: &str, pr: u64, role: &str) -> std::io::Result<()> {
+    let path = deferred_path_for(root, item);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, deferred_line(pr, role) + "\n")
+}
+
+/// Forget step `item`'s deferred record, whatever became of the comment.
+pub fn clear_deferred(root: &Path, item: &str) {
+    let _ = std::fs::remove_file(deferred_path_for(root, item));
+}
+
+/// [`clear_deferred`] through the lease file a `lease pr` verb inherited
+/// ([`file_from_env`]): a deferred step's own record.
+pub fn clear_deferred_at(lease_file: &Path) {
+    let _ = std::fs::remove_file(lease_file.with_extension(DEFERRED_SUFFIX));
+}
+
+/// Whether the lease file `lease_file`'s step has its lease comment deferred
+/// for `(pr, role)`: a session's `lease pr` reads its own inherited lease
+/// file's sibling. `false` without a lease file (no daemon-launched step).
+#[must_use]
+pub fn deferred_for(lease_file: Option<&Path>, pr: u64, role: &str) -> bool {
+    lease_file.is_some_and(|file| {
+        std::fs::read_to_string(file.with_extension(DEFERRED_SUFFIX))
+            .ok()
+            .is_some_and(|text| {
+                parse_deferred(&text)
+                    .is_some_and(|(marked_pr, marked_role)| marked_pr == pr && marked_role == role)
+            })
+    })
+}
+
 /// `lease pr claim`, on a won claim: list `held` in the run's lease file.
 /// Best-effort; never fails a claim.
 pub fn record_in(path: &Path, held: &Held) {

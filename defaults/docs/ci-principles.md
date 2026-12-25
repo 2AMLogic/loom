@@ -213,6 +213,14 @@ alias where it still appears), and the former PR-gate step for
 **A red daily run nobody reads is worse than none**, because it trains people
 to ignore red. So the `report` job is part of the mechanism, not a nicety:
 
+- **Only a run on the default branch writes tracking issues.** Every
+  scheduled run does. A manual `workflow_dispatch` does only when it was
+  dispatched on the default branch; on any other branch or tag it exercises
+  that one commit, not the backstop `main` runs, so its `report` job is
+  `skipped` and it neither opens, comments on nor closes a tracking issue
+  (#17817: a branch dispatch had opened an issue for a failure `main` had
+  already fixed, and closed a standing one on the strength of the branch's
+  green). The run's own job results are unaffected; read them on the run.
 - **One tracking issue per failing job**, never per run and never per failing
   step. Title is exactly `[ci-daily] <job name>`; the lookup is an exact
   title match against **all** open issues (not a label query), so a second

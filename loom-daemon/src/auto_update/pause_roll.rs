@@ -772,6 +772,7 @@ pub(crate) fn run_h4_with(
             },
             items: Vec::new(),
             events: Vec::new(),
+            issue_sweeps_attended: true,
         },
         work: Vec::new(),
         ledger,

@@ -1,14 +1,16 @@
-//! A work-finder tick over a maintain-only and a normal workspace (#11186).
+//! A maintain-only workspace beside a normal one (#11186).
 
 use super::*;
 use crate::workspace_hold::set_maintain_only_for_test;
 use crate::workspace_registry::{MaintainOnly, MaintainOnlySource};
 
 /// The production fold, end to end: the per-root pre-filter reads the
-/// maintain-only mark, `causes_per_root` folds it into `halted` with cause
-/// `maintain_only`, and the tick dispatches only into the normal workspace.
+/// maintain-only mark, and `causes_per_root` folds it into a hold with cause
+/// `maintain_only` for that root alone. The step tick then never draws the
+/// held workspace (`step_dispatch::tick::tests::
+/// a_halted_workspace_is_never_drawn`), so nothing starts in it.
 #[tokio::test]
-async fn a_tick_dispatches_only_into_the_normal_workspace() {
+async fn only_the_maintain_only_workspace_is_held() {
     let maintained = tempfile::tempdir().unwrap();
     let normal = tempfile::tempdir().unwrap();
     let roots = vec![maintained.path().to_path_buf(), normal.path().to_path_buf()];
@@ -33,22 +35,6 @@ async fn a_tick_dispatches_only_into_the_normal_workspace() {
     );
     assert_eq!(causes[0], Some(halt_cause::HaltCause::MaintainOnly));
     assert_ne!(causes[1], Some(halt_cause::HaltCause::MaintainOnly));
-    // The sibling's own holds (write scope on a temp dir with no remote, for
-    // one) are not under test: route it as the production loop would, minus
-    // those, so the maintain-only fold is what decides.
-    let halted = [causes[0].is_some(), false];
-
-    let mut workspaces = vec![
-        (FakeSource::once(vec![issue(1)]), RecordingDispatcher::default()),
-        (FakeSource::once(vec![issue(2)]), RecordingDispatcher::default()),
-    ];
-    let report = tick_multi(&mut workspaces, &[1, 1], 10, &halted);
-    assert_eq!(report.dispatched, 1);
-    assert!(
-        workspaces[0].1.dispatched.is_empty(),
-        "nothing into the maintain-only workspace"
-    );
-    assert_eq!(workspaces[1].1.dispatched, vec![2]);
 
     set_maintain_only_for_test(maintained.path(), None);
 }

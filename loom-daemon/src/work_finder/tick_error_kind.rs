@@ -69,29 +69,6 @@ impl DispatchErrorKind {
             Self::ForgeListing
         }
     }
-
-    /// The kind of a `dispatch()` failure no typed refusal matched. Typed
-    /// errors are matched by downcast; the spawn failure is an `anyhow`
-    /// context (`failed to spawn ... sweep child`) with no type of its own.
-    #[must_use]
-    pub fn of_dispatch(err: &anyhow::Error) -> Self {
-        let text = format!("{err:#}");
-        if crate::rate_limit_breaker::indicates_rate_limit(&text) {
-            Self::RateLimited
-        } else if err
-            .downcast_ref::<crate::runtime_admission::RuntimeRejection>()
-            .is_some()
-        {
-            Self::Config
-        } else if err
-            .chain()
-            .any(|cause| cause.to_string().starts_with("failed to spawn"))
-        {
-            Self::DispatchSpawn
-        } else {
-            Self::Other
-        }
-    }
 }
 
 /// The `loom.dispatch.error_kind` value for a tick that counted `errors`
@@ -135,18 +112,6 @@ mod tests {
         assert_eq!(DispatchErrorKind::of_listing(&limited), DispatchErrorKind::RateLimited);
         let down = anyhow!("gh: HTTP 502 Bad Gateway");
         assert_eq!(DispatchErrorKind::of_listing(&down), DispatchErrorKind::ForgeListing);
-    }
-
-    #[test]
-    fn untyped_dispatch_failures_are_classified() {
-        let spawn = anyhow!("No such file or directory").context("failed to spawn sweep child");
-        assert_eq!(DispatchErrorKind::of_dispatch(&spawn), DispatchErrorKind::DispatchSpawn);
-        let prset = anyhow!("EAGAIN").context("failed to spawn PrSet sweep child");
-        assert_eq!(DispatchErrorKind::of_dispatch(&prset), DispatchErrorKind::DispatchSpawn);
-        let limited = anyhow!("secondary rate limit").context("issue edit failed");
-        assert_eq!(DispatchErrorKind::of_dispatch(&limited), DispatchErrorKind::RateLimited);
-        let other = anyhow!("refusing to dispatch an empty PrSet");
-        assert_eq!(DispatchErrorKind::of_dispatch(&other), DispatchErrorKind::Other);
     }
 
     #[test]

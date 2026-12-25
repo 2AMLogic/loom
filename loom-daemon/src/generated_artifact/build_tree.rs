@@ -12,22 +12,34 @@
 //!    worktree carry a content-verified cargo marker ([`super::is_build_tree_marker`]).
 //!    The walk is bounded, never descends through a symlink, and only accepts
 //!    a marker that is a regular file.
-//! 2. **Proof** ([`prove_build_tree`]): whether such a directory holds nothing
-//!    but cargo's own layout. A marker proves cargo *wrote* in the directory;
-//!    it does not prove every sibling is disposable. The proof is an
-//!    allow-list: every top-level entry must be a cargo root file, a
-//!    cargo/tool-owned output directory, a profile directory (carries a
-//!    `.fingerprint/` and only profile-shaped entries), or a target-triple
-//!    directory holding only profile directories. Anything else — a `.rs`
+//! 2. **Proof** ([`prove_build_tree`]): whether such a directory is laid out
+//!    as a cargo target root at all. A marker proves cargo *wrote* in the
+//!    directory; it does not prove every sibling is disposable. The proof is
+//!    an allow-list of shapes: every top-level entry must be a cargo root
+//!    file, a cargo/tool-owned output directory, a profile directory (carries
+//!    a `.fingerprint/` and only profile-shaped entries), or a target-triple
+//!    directory holding only profile directories and the files cargo writes
+//!    beside them. Anything else — a `.rs`
 //!    file, a `src/`, a symlink, a stray note — fails the proof and the
 //!    directory is kept as user work. The proof stops at cargo-owned
-//!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...):
-//!    nothing a person writes lives there.
+//!    namespaces (`deps/`, `build/`, `.fingerprint/`, `incremental/`, ...)
+//!    and says nothing about what is inside them.
+//! 3. **Ownership** ([`cargo_owned`]): which files inside a proven root are
+//!    cargo's. A shape is not a provenance: a person can save a file into
+//!    `deps/`, `doc/` or `build/<pkg>/out/` as easily as anywhere else, and
+//!    the operator ruled that the host may not discard it (#17652). So a
+//!    file is cargo's only when one of cargo's own records in the same tree
+//!    accounts for it — a fingerprint, a dep-info rule, a build-script run
+//!    record, or a hard link to a file one of those names — and every other
+//!    file is kept, wherever it lies. Output no record lists (a build
+//!    script's `OUT_DIR` files, `incremental/`, `doc/`, `tmp/`) stays on disk
+//!    for that reason.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
-//! classifier uses [`has_untracked_user_work`] only to stop proven build
-//! output from *counting as* untracked user work; every other gate (sentinel,
-//! processes, editable installs, PR state, grace, tracked changes) still runs.
+//! classifier uses [`has_untracked_user_work`] only to stop cargo's own files
+//! in a proven build tree from *counting as* untracked user work; every other
+//! gate (sentinel, processes, editable installs, PR state, grace, tracked
+//! changes) still runs.
 //!
 //! Beside them sit the questions the reaper asks of any directory it is about
 //! to remove by name, cargo's or not: does the worktree's index track a file
@@ -37,10 +49,10 @@
 //! ([`repository_owning`], #17688): a submodule's `target/` is tracked by the
 //! submodule, and the worktree's index answers "nothing" for it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, DirEntry};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -56,16 +68,20 @@ const DISCOVERY_MAX_ENTRIES: usize = 50_000;
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 
-/// Regular files cargo writes at a target root.
+/// Regular files cargo writes at a target root; rustdoc's fingerprint only
+/// once something was documented without `--target`.
 const ROOT_FILES: &[&str] = &[
     "CACHEDIR.TAG",
     ".rustc_info.json",
     ".future-incompat-report.json",
     ".cargo-lock",
     ".package-cache",
+    ".rustdoc_fingerprint.json",
 ];
 
 /// Output directories cargo (or a cargo subcommand) owns at a target root.
+/// Their shape is never questioned; what is inside them is never cargo's
+/// ([`cargo_owned`]).
 const OPAQUE_ROOT_DIRS: &[&str] = &[
     "doc",
     "package",
@@ -78,8 +94,14 @@ const OPAQUE_ROOT_DIRS: &[&str] = &[
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
 
-/// Regular files inside a profile directory with no extension to judge by.
-const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock"];
+/// Regular files inside a profile directory with no extension to judge by:
+/// the locks cargo takes in a profile it builds in.
+const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"];
+
+/// Regular files cargo writes into a target-triple directory beside its
+/// profile directories: its cache tag once anything is built for the triple,
+/// and rustdoc's fingerprint once anything is documented for it.
+const TRIPLE_FILES: &[&str] = &["CACHEDIR.TAG", ".rustdoc_fingerprint.json"];
 
 /// Extensions of uplifted cargo outputs in a profile directory.
 const PROFILE_FILE_EXTS: &[&str] = &[
@@ -215,7 +237,9 @@ fn is_profile_dir(dir: &Path) -> bool {
 }
 
 /// A target-triple directory (`x86_64-unknown-linux-gnu/`): non-empty, and
-/// only profile directories or `doc/` inside it.
+/// only profile directories, `doc/`, and cargo's own regular files
+/// ([`TRIPLE_FILES`]) inside it. At least one of the directories must be
+/// there: the files alone are a folder cargo tagged and nothing more.
 fn is_triple_dir(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -225,8 +249,17 @@ fn is_triple_dir(dir: &Path) -> bool {
         let Ok(entry) = entry else {
             return false;
         };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if file_type.is_file() {
+            if !TRIPLE_FILES.contains(&entry.file_name().to_string_lossy().as_ref()) {
+                return false;
+            }
+            continue;
+        }
         any = true;
-        let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        let real_dir = file_type.is_dir();
         if !real_dir || !(entry.file_name() == "doc" || is_profile_dir(&entry.path())) {
             return false;
         }
@@ -280,6 +313,379 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What a file was when [`cargo_owned`] read it, checked again before the
+/// file is removed: one saved over a cargo output after that is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    links: u64,
+    len: u64,
+}
+
+impl FileIdentity {
+    /// Whether `path` is still that file: a regular file with the same
+    /// volume and inode as when it was read.
+    pub fn is_still(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.dev() == self.dev && meta.ino() == self.ino)
+    }
+}
+
+/// Which files below a build root are cargo's ([`cargo_owned`]).
+#[derive(Debug, Default)]
+pub struct Ownership {
+    /// The files cargo's records account for, root-relative.
+    cargo: BTreeMap<PathBuf, FileIdentity>,
+    /// Every other entry below the root: a file no record accounts for, a
+    /// symlink, a socket.
+    unclaimed: BTreeSet<PathBuf>,
+    /// The directories that held a cargo file, deepest first.
+    emptied: Vec<PathBuf>,
+}
+
+impl Ownership {
+    /// Whether nothing below the root is anyone else's, so the whole root
+    /// may go.
+    #[must_use]
+    pub fn everything_is_cargo(&self) -> bool {
+        self.unclaimed.is_empty()
+    }
+
+    /// Whether cargo's records account for the root-relative file `rel`.
+    #[must_use]
+    pub fn accounts_for(&self, rel: &Path) -> bool {
+        self.cargo.contains_key(rel)
+    }
+
+    /// The cargo files, root-relative, with what each was when read.
+    pub fn cargo_files(&self) -> impl Iterator<Item = (&Path, FileIdentity)> {
+        self.cargo.iter().map(|(path, id)| (path.as_path(), *id))
+    }
+
+    /// Bytes in the cargo files.
+    #[must_use]
+    pub fn cargo_bytes(&self) -> u64 {
+        self.cargo.values().map(|id| id.len).sum()
+    }
+
+    /// The entries no record accounts for, root-relative.
+    pub fn unclaimed(&self) -> impl Iterator<Item = &Path> {
+        self.unclaimed.iter().map(PathBuf::as_path)
+    }
+
+    /// The directories that held cargo files, deepest first: each is
+    /// cargo's own once nothing else is left in it.
+    pub fn emptied_directories(&self) -> &[PathBuf] {
+        &self.emptied
+    }
+}
+
+/// Every entry below a root, once, without following a symlink.
+#[derive(Debug, Default)]
+struct Walk {
+    files: BTreeMap<PathBuf, FileIdentity>,
+    directories: BTreeSet<PathBuf>,
+    others: BTreeSet<PathBuf>,
+}
+
+/// The walk sets no bound of its own, for the reason [`nested_repository`]
+/// gives: a bound would leave exactly the largest directories for good.
+fn walk(root: &Path) -> Result<Walk, String> {
+    let mut walk = Walk::default();
+    let mut stack = vec![(root.to_path_buf(), PathBuf::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let unlisted = |e: io::Error| format!("cannot list {}: {e}", rel.display());
+        for entry in fs::read_dir(&dir).map_err(unlisted)? {
+            let entry = entry.map_err(unlisted)?;
+            let child = rel.join(entry.file_name());
+            let unreadable = |e: io::Error| format!("cannot read {}: {e}", child.display());
+            let file_type = entry.file_type().map_err(unreadable)?;
+            if file_type.is_dir() {
+                stack.push((dir.join(entry.file_name()), child.clone()));
+                walk.directories.insert(child);
+            } else if file_type.is_file() {
+                let meta = entry.metadata().map_err(unreadable)?;
+                walk.files.insert(
+                    child,
+                    FileIdentity {
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        links: meta.nlink(),
+                        len: meta.len(),
+                    },
+                );
+            } else {
+                walk.others.insert(child);
+            }
+        }
+    }
+    Ok(walk)
+}
+
+/// The profile directories of a proven root: `debug/`, `release/`, a custom
+/// one, and each of those below a target-triple directory. A directory that
+/// carries a `.fingerprint/` no deeper than that is one.
+fn profile_directories(directories: &BTreeSet<PathBuf>) -> Vec<&Path> {
+    directories
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|dir| dir.components().count() <= 2)
+        .filter(|dir| directories.contains(&dir.join(".fingerprint")))
+        .collect()
+}
+
+/// The target-triple directories among `profiles`: the parents of the
+/// profile directories that lie below one.
+fn triple_directories<'a>(profiles: &[&'a Path]) -> BTreeSet<&'a Path> {
+    profiles
+        .iter()
+        .filter_map(|profile| profile.parent())
+        .filter(|triple| triple.components().count() == 1)
+        .collect()
+}
+
+/// Whether every component of `rel` is an ordinary name, so that joined to
+/// the root it stays inside it.
+fn is_enclosed(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && rel
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+/// A fingerprint record (`<stem>.json` in a unit's `.fingerprint/`
+/// directory): an object with cargo's `rustc` hash and its `local` list.
+fn fingerprint(path: &Path) -> Option<serde_json::Value> {
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (json.is_object() && json.get("rustc").is_some() && json.get("local").is_some()).then_some(json)
+}
+
+/// The root-relative paths a fingerprint names: a unit's dep-info copy
+/// (`CheckDepInfo`) or a build script's output log (`RerunIfChanged`).
+fn fingerprint_paths(json: &serde_json::Value) -> impl Iterator<Item = &Path> {
+    fn named(entry: &serde_json::Value) -> Option<&str> {
+        let (kind, value) = entry.as_object()?.iter().next()?;
+        let field = match kind.as_str() {
+            "CheckDepInfo" => "dep_info",
+            "RerunIfChanged" => "output",
+            _ => return None,
+        };
+        value.get(field)?.as_str()
+    }
+    json.get("local")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(named)
+        .map(Path::new)
+        .filter(|rel| is_enclosed(rel))
+}
+
+/// The files a dep-info record names as outputs: the targets of each rule
+/// that has prerequisites. A rule without any is a source file's own entry
+/// (`src/lib.rs:`), not an output.
+fn dep_info_outputs(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .map(|line| line.trim_end_matches('\r'))
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(_, prerequisites)| !prerequisites.trim().is_empty())
+                .flat_map(|(targets, _)| targets.split_whitespace())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Which files below the build root `dir` are cargo's, or why that cannot
+/// be said.
+///
+/// Ask it of a root that passed [`prove_build_tree`]. The shape says where
+/// cargo's output may lie; it does not say which files there are cargo's
+/// (#17652). Only cargo's own records in the same tree say that:
+///
+/// - the root files, the profile lock files and the files beside a triple's
+///   profiles, by name;
+/// - in `.fingerprint/<unit>/`, the files of each `<stem>.json` fingerprint:
+///   the record and its hash, its dep-info, output and link companions, the
+///   unit's `invoked.timestamp`, and the files its `local` entries name;
+/// - a build script's run directory `build/<unit>/` when the same unit has
+///   a `run-build-script-*` fingerprint: its four files of cargo's own;
+/// - a dep-info record (a `.d` file where cargo puts compiler output): the
+///   rule targets it names that are files in this tree;
+/// - a hard link to any of those in a directory cargo uplifts into.
+///
+/// Nothing else is cargo's. A build script's `OUT_DIR` files, `incremental/`,
+/// `doc/` and `tmp/` are output no record lists, and a file a person saved
+/// into any of cargo's directories looks exactly like those. All of them
+/// stay.
+///
+/// A target is followed to this tree and nowhere else: a path that is not
+/// absolute, leaves the root, is a symlink or names no file accounts for
+/// nothing, and a record that cannot be read accounts for nothing. An
+/// unreadable directory is an error, since what is in it is unknown.
+///
+/// # Errors
+///
+/// The root cannot be resolved or a directory below it cannot be listed or
+/// read. Callers keep the root: nothing was decided.
+pub fn cargo_owned(dir: &Path) -> Result<Ownership, String> {
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+    let walk = walk(&root)?;
+    let mut claimed = BTreeSet::new();
+
+    for name in ROOT_FILES {
+        claimed.insert(PathBuf::from(*name));
+    }
+    let profiles = profile_directories(&walk.directories);
+    for profile in &profiles {
+        claim_profile(&root, profile, &walk, &mut claimed);
+    }
+    for triple in triple_directories(&profiles) {
+        for name in TRIPLE_FILES {
+            claimed.insert(triple.join(name));
+        }
+    }
+
+    let mut ownership = Ownership::default();
+    let mut emptied = BTreeSet::new();
+    for (rel, id) in walk.files {
+        if claimed.contains(&rel) {
+            for dir in rel.ancestors().skip(1) {
+                emptied.insert(dir.to_path_buf());
+            }
+            ownership.cargo.insert(rel, id);
+        } else {
+            ownership.unclaimed.insert(rel);
+        }
+    }
+    ownership.unclaimed.extend(walk.others);
+    let mut emptied: Vec<PathBuf> = emptied.into_iter().collect();
+    emptied.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    ownership.emptied = emptied;
+    Ok(ownership)
+}
+
+/// Where cargo puts a profile's compiler output and where it uplifts copies
+/// to: the profile directory, `deps/`, `examples/`, and each directory
+/// directly below `build/`. The `out/` below one of those is not included.
+fn artifact_directories(profile: &Path, directories: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+    let build = profile.join("build");
+    [
+        profile.to_path_buf(),
+        profile.join("deps"),
+        profile.join("examples"),
+    ]
+    .into_iter()
+    .chain(
+        directories
+            .iter()
+            .filter(|dir| dir.parent() == Some(build.as_path()))
+            .cloned(),
+    )
+    .collect()
+}
+
+/// The file in this tree that a record's target names, if it is one.
+fn resolves_to(root: &Path, walk: &Walk, target: &str) -> Option<PathBuf> {
+    let path = Path::new(target);
+    if !path.is_absolute() || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let rel = fs::canonicalize(path)
+        .ok()?
+        .strip_prefix(root)
+        .ok()?
+        .to_path_buf();
+    walk.files.contains_key(&rel).then_some(rel)
+}
+
+fn claim_profile(root: &Path, profile: &Path, walk: &Walk, claimed: &mut BTreeSet<PathBuf>) {
+    let artifacts = artifact_directories(profile, &walk.directories);
+    let in_artifact_directory = |rel: &Path| {
+        rel.parent()
+            .is_some_and(|parent| artifacts.iter().any(|dir| dir == parent))
+    };
+    let mut claim = |rel: PathBuf| {
+        if walk.files.contains_key(&rel) {
+            claimed.insert(rel);
+        }
+    };
+
+    for name in PROFILE_FILES {
+        claim(profile.join(name));
+    }
+
+    let fingerprints = profile.join(".fingerprint");
+    let build = profile.join("build");
+    let records: Vec<(PathBuf, serde_json::Value)> = walk
+        .files
+        .keys()
+        .filter(|rel| {
+            rel.extension().is_some_and(|ext| ext == "json")
+                && rel
+                    .parent()
+                    .is_some_and(|parent| parent.parent() == Some(fingerprints.as_path()))
+        })
+        .filter_map(|rel| Some((rel.clone(), fingerprint(&root.join(rel))?)))
+        .collect();
+    for (rel, json) in &records {
+        let unit = rel.parent().unwrap_or(Path::new(""));
+        let stem = rel.file_stem().unwrap_or_default().to_string_lossy();
+        claim(unit.join("invoked.timestamp"));
+        for name in [stem.to_string(), format!("{stem}.json")] {
+            claim(unit.join(name));
+        }
+        for prefix in ["dep-", "output-", "link-"] {
+            claim(unit.join(format!("{prefix}{stem}")));
+        }
+        for named in fingerprint_paths(json) {
+            claim(named.to_path_buf());
+        }
+        if stem.starts_with("run-build-script-") {
+            let run = build.join(unit.file_name().unwrap_or_default());
+            for name in ["invoked.timestamp", "output", "stderr", "root-output"] {
+                claim(run.join(name));
+            }
+        }
+    }
+
+    let records: Vec<PathBuf> = walk
+        .files
+        .keys()
+        .filter(|rel| rel.extension().is_some_and(|ext| ext == "d") && in_artifact_directory(rel))
+        .cloned()
+        .collect();
+    for rel in records {
+        let named: Vec<PathBuf> = dep_info_outputs(&root.join(&rel))
+            .iter()
+            .filter_map(|target| resolves_to(root, walk, target))
+            .filter(|target| in_artifact_directory(target))
+            .collect();
+        if !named.is_empty() {
+            claimed.insert(rel);
+            claimed.extend(named);
+        }
+    }
+
+    let linked: BTreeSet<(u64, u64)> = walk
+        .files
+        .iter()
+        .filter(|(rel, id)| id.links >= 2 && claimed.contains(*rel) && in_artifact_directory(rel))
+        .map(|(_, id)| (id.dev, id.ino))
+        .collect();
+    for (rel, id) in &walk.files {
+        if id.links >= 2 && in_artifact_directory(rel) && linked.contains(&(id.dev, id.ino)) {
+            claimed.insert(rel.clone());
+        }
+    }
 }
 
 /// Run `git` so that it answers for the directory it was pointed at, not for
@@ -557,14 +963,17 @@ fn outermost_marked_ancestor<'p>(
 
 /// True if `worktree` holds untracked, non-ignored files that are neither
 /// Loom's own sentinels ([`crate::worktree_ops::safety::is_loom_own_untracked_path`])
-/// nor inside a proven, untracked-only cargo build tree ([`prove_build_tree`]).
+/// nor cargo's own files inside a proven, untracked-only cargo build tree
+/// ([`cargo_owned`]).
 ///
 /// The `pr-<N>` twin of [`crate::worktree_ops::safety::has_untracked_files`]
-/// (#11193). A file under a marked directory whose proof fails — a `.rs`
-/// beside a valid `CACHEDIR.TAG`, a truncated signature, a symlink — still
-/// counts as user work. A `git` failure reports `false`, the same
-/// fail-toward-proceed convention (and the same bounding gates) as
-/// `has_untracked_files`.
+/// (#11193). The marked directory a file lies in must pass [`prove_build_tree`]
+/// and be untracked, and the file itself must be one cargo's records account
+/// for (#17652): a `.rs` beside a valid `CACHEDIR.TAG`, a truncated
+/// signature, a symlink, or a note saved into `deps/`, `doc/` or
+/// `build/<pkg>/out/` each still counts as user work. A `git` failure reports
+/// `false`, the same fail-toward-proceed convention (and the same bounding
+/// gates) as `has_untracked_files`.
 #[must_use]
 pub fn has_untracked_user_work(worktree: &Path) -> bool {
     if !worktree.is_dir() {
@@ -584,6 +993,7 @@ pub fn has_untracked_user_work(worktree: &Path) -> bool {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut marked: HashMap<String, bool> = HashMap::new();
     let mut proven: HashMap<String, bool> = HashMap::new();
+    let mut owned: HashMap<String, Ownership> = HashMap::new();
     for path in stdout.split('\0').filter(|p| !p.is_empty()) {
         if crate::worktree_ops::safety::is_loom_own_untracked_path(path) {
             continue;
@@ -596,6 +1006,12 @@ pub fn has_untracked_user_work(worktree: &Path) -> bool {
                 && tracks_files_under(worktree, root) == Some(false)
         });
         if !ok {
+            return true;
+        }
+        let ownership = owned
+            .entry(root.to_string())
+            .or_insert_with(|| cargo_owned(&worktree.join(root)).unwrap_or_default());
+        if !ownership.accounts_for(Path::new(&path[root.len() + 1..])) {
             return true;
         }
     }

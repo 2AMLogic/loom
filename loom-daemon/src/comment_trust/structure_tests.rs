@@ -28,7 +28,6 @@ const MARKERS: &[&str] = &[
     "UNESCALATE_MARKER_PREFIX",
     "ROSTER_MARKER_PREFIX",
     "loom:premise-check",
-    "loom:unnamed-block-review",
     "closedByPullRequestsReferences",
     "loom:landed-route",
 ];
@@ -64,6 +63,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
     (
         "cli/lease_co_occupancy.rs",
         "lease + lease-yield reader in read_rows (FETCH_SITES, #9631)",
+    ),
+    (
+        "cli/lease_fence.rs",
+        "lease + lease-yield reader over `read_records` (the filtered fetch in \
+         cli/lease_co_occupancy.rs, FETCH_SITES, #17630); names the lease prefix only to split \
+         lease rows from yield rows",
     ),
     ("comment_trust/records.rs", "the H14 filter itself"),
     ("dep_classify/cli.rs", "reads IssueView from dep_classify/forge.rs (trusted)"),
@@ -172,7 +177,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "parse_label_events",
         "policy.trusts_json(",
     ),
-    ("cli/lease_co_occupancy.rs", "read_rows", "policy.filter("),
+    ("cli/lease_co_occupancy.rs", "read_records", "policy.filter("),
+    // #17628: projects `read_records`, so it inherits the trust call.
+    ("cli/lease_co_occupancy.rs", "read_rows", "read_records("),
     ("forge_check_claim.rs", "read_freshest_live_lease_for", "policy.trusted_ndjson("),
     ("sweep_registry/guards.rs", "issue_body_via_rest", "records::trusted_body("),
     (

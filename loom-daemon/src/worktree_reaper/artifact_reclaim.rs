@@ -20,11 +20,13 @@
 //! Besides the fixed names, [`collect`] reclaims agent-chosen cargo target
 //! directories at any name (`.loom-target/`, `.loom/target-doctor-<N>/`,
 //! #11193): discovered by content ([`build_tree::discover_build_roots`]) and
-//! removed only once [`build_tree::prove_build_tree`] shows they hold nothing
-//! but cargo output, they hold no repository of their own, the worktree's own
-//! repository owns them (#17688) and git tracks nothing under them. A
-//! symlinked, foreign, escaping, mixed-content or tracked root is kept with
-//! its reason.
+//! reclaimed only once [`build_tree::prove_build_tree`] shows they are laid
+//! out as a cargo target root, they hold no repository of their own, the
+//! worktree's own repository owns them (#17688) and git tracks nothing under
+//! them. A symlinked, foreign, escaping, mixed-content or tracked root is
+//! kept with its reason. What goes from one that passes is cargo's own files
+//! and nothing else (#17652): a file saved into the root that cargo's
+//! records do not account for stays, with the directories it is in.
 //!
 //! [`remove`] takes the candidates from any number of [`collect`] calls,
 //! largest first, and asks a stop condition before each one. The stop is
@@ -75,8 +77,10 @@
 //! operator finds one worth deleting by hand.
 //!
 //! Cargo targets outside fixed-name directories use [`build_tree::prove_build_tree`]
-//! to decide what may sit inside them (#17652). A discovered root gets the same
-//! walk as a fixed-name directory, in [`collect`] and again in [`remove`].
+//! to tell a cargo target root from anything else, and
+//! [`build_tree::cargo_owned`] to tell cargo's files in it from anyone else's
+//! (#17652). A discovered root gets the same walk as a fixed-name directory,
+//! in [`collect`] and again in [`remove`].
 //!
 //! # Another repository's directory (#17688)
 //!
@@ -340,11 +344,13 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     build_root_directory_keep_reason(worktree, &root.rel, euid)
 }
 
-/// Why the discovered build root `worktree/rel` must stay, or `None` when it
-/// may go: it must be a real directory (no symlink at any level) inside the
-/// worktree, owned by this user, proven to hold nothing but cargo output,
-/// free of a repository of its own, owned by the worktree's own repository,
-/// and untracked. [`remove`] asks again before it takes the directory.
+/// Why the discovered build root `worktree/rel` must stay whole, or `None`
+/// when the pass may take cargo's files from it: it must be a real directory
+/// (no symlink at any level) inside the worktree, owned by this user, laid
+/// out as a cargo target root, free of a repository of its own, owned by the
+/// worktree's own repository, and untracked. Which of its files are cargo's
+/// is decided at removal ([`check_removal`]), so a file saved meanwhile is
+/// seen. [`remove`] asks again before it takes anything.
 fn build_root_directory_keep_reason(worktree: &Path, rel: &str, euid: u32) -> Option<String> {
     let path = worktree.join(rel);
     if let Err(why) = vet_path_inside(worktree, &path) {
@@ -601,12 +607,14 @@ fn check_processes(
 /// A fixed-name directory and a discovered root are both asked the same
 /// questions here as in [`collect`], since either may have changed since:
 /// a repository may have appeared in either, and a discovered root may have
-/// become tracked, mixed or another repository's.
+/// become tracked, mixed or another repository's. A root something else is
+/// saved in yields only cargo's own files ([`Removal::CargoFiles`]), decided
+/// here rather than in [`collect`] so a file saved since is seen.
 fn check_removal(
     artifact: &ArtifactDir,
     path: &Path,
     probes: &ArtifactProbes<'_>,
-) -> Result<(), String> {
+) -> Result<Removal, String> {
     let fixed = fixed_artifact_names().any(|name| name == artifact.name);
     if !fixed {
         // A previously independent path may now pass through a link or
@@ -638,12 +646,87 @@ fn check_removal(
     if let Some(why) = keep_reason {
         return Err(why);
     }
+    let removal = if fixed {
+        Removal::Whole
+    } else {
+        let ownership = build_tree::cargo_owned(path).map_err(|why| {
+            format!("cannot say which of its files are cargo's ({why}): nothing reclaimed")
+        })?;
+        if ownership.everything_is_cargo() {
+            Removal::Whole
+        } else {
+            Removal::CargoFiles(ownership)
+        }
+    };
     check_processes(artifact, path, probes)?;
     let after = identity_and_ctime(fs::symlink_metadata(path).map_err(identity_error)?);
     if after != before {
         return Err("directory changed during the repository scan or process probes".into());
     }
-    Ok(())
+    Ok(removal)
+}
+
+/// What [`check_removal`] lets go of a discovered build root.
+enum Removal {
+    /// The whole directory.
+    Whole,
+    /// Cargo's own files only: something else is saved in the root
+    /// (#17652), and it stays where it is.
+    CargoFiles(build_tree::Ownership),
+}
+
+/// Take cargo's files out of a root something else is saved in, then the
+/// directories they alone filled. A file that is no longer the one the walk
+/// read is left alone. An empty directory is cargo's only once it held one
+/// of cargo's files; one a person made is never removed.
+fn remove_cargo_files(path: &Path, ownership: &build_tree::Ownership) -> Result<(), String> {
+    let mut first_error = None;
+    for (rel, id) in ownership.cargo_files() {
+        let file = path.join(rel);
+        if !id.is_still(&file) {
+            continue;
+        }
+        if let Err(e) = fs::remove_file(&file) {
+            if e.kind() != io::ErrorKind::NotFound {
+                first_error.get_or_insert_with(|| format!("cannot remove {}: {e}", rel.display()));
+            }
+        }
+    }
+    for rel in ownership.emptied_directories() {
+        let dir = path.join(rel);
+        if fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Record a partly reclaim: the bytes of cargo's files as removed, the rest
+/// as kept, with what is left so an operator can find it.
+fn record_partly_reclaimed(
+    report: &mut ReclaimReport,
+    mut artifact: ArtifactDir,
+    ownership: &build_tree::Ownership,
+) {
+    let total = ownership.unclaimed().count();
+    let left: Vec<String> = ownership
+        .unclaimed()
+        .take(3)
+        .map(|rel| rel.display().to_string())
+        .collect();
+    let kept = ArtifactDir {
+        bytes: artifact.bytes.saturating_sub(ownership.cargo_bytes()),
+        ..artifact.clone()
+    };
+    artifact.bytes = ownership.cargo_bytes();
+    record_removal(report, artifact);
+    report.kept.push((
+        kept,
+        format!(
+            "holds {total} other file(s) cargo's records do not account for ({}): kept in place",
+            left.join(", ")
+        ),
+    ));
 }
 
 /// Phase two: remove `candidates` largest first, asking `stop` before each.
@@ -679,17 +762,33 @@ pub fn remove(
             continue;
         }
         let path = artifact.path();
-        if let Err(why) = check_removal(&artifact, &path, probes) {
-            report.kept.push((artifact, why));
-            continue;
-        }
+        let removal = match check_removal(&artifact, &path, probes) {
+            Err(why) => {
+                report.kept.push((artifact, why));
+                continue;
+            }
+            Ok(removal) => removal,
+        };
+        let partly = match &removal {
+            Removal::CargoFiles(ownership) => Some(ownership),
+            Removal::Whole => None,
+        };
         if dry_run {
-            record_removal(report, artifact);
+            match partly {
+                Some(ownership) => record_partly_reclaimed(report, artifact, ownership),
+                None => record_removal(report, artifact),
+            }
             continue;
         }
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => record_removal(report, artifact),
-            Err(e) => report.failed.push((artifact, e.to_string())),
+        match removal {
+            Removal::Whole => match std::fs::remove_dir_all(&path) {
+                Ok(()) => record_removal(report, artifact),
+                Err(e) => report.failed.push((artifact, e.to_string())),
+            },
+            Removal::CargoFiles(ref ownership) => match remove_cargo_files(&path, ownership) {
+                Ok(()) => record_partly_reclaimed(report, artifact, ownership),
+                Err(why) => report.failed.push((artifact, why)),
+            },
         }
     }
 }

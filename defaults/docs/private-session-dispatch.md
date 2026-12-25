@@ -60,7 +60,10 @@ never written into exports.
 
 Private v1 refuses the SSH/host/Docker `run-job` executor. Run supported builds
 directly inside the clone. No host repository, Docker socket or daemon-control
-socket is mounted. Host executor and control-routing environment variables are
+socket is mounted. A protected merge needs that daemon socket to register its
+revert watch, so its Champion step is placed on a host checkout instead
+([`host_checkout_required`](daemon-reference.md#main-branch-ci-watch-for-protected-merges-16710));
+ordinary merges still run here. Host executor and control-routing environment variables are
 not forwarded. Host worktree reapers skip issues with private ownership records;
 a same-named host worktree is never evidence of private job ownership.
 
@@ -218,6 +221,31 @@ refusal above still applies. Every path the reap removes is reported to the
 host on both success and refusal. The host logs each removed path with its
 account and repository before returning the preparation result.
 
+### A worktree that can no longer be read (#17224)
+
+A linked worktree Git still registers can stop being readable: its directory
+is deleted, or it loses the `.git` link that makes it this clone's worktree.
+Git keeps the registration, and with it the branch the checkout was on, so
+that branch cannot be checked out or deleted elsewhere until the registration
+is gone. Every Git read inside such a checkout fails with exit 128 — or, for
+a directory inside the clone, quietly answers for the enclosing checkout.
+
+`accounts session recover <account>` neither aborts on such a checkout nor
+takes the enclosing checkout's state for its own. The listing names it as a
+broken worktree with its path, the cause and the branch it is registered on;
+nothing is read inside it, so it is neither dirty nor clean. The commits its
+registration records are still reported like any other, on their branch or as
+stranded detached work, and recover never prunes the registration or removes
+the directory. `--publish`, and a `--discard` of branches the broken checkout
+is not on, are unaffected. A discard of the branch it is on refuses and names
+the checkout, because Git refuses to delete a branch a registered worktree is
+on; so does `--discard --worktree` on its path. Repair it by hand
+(`accounts session attach <account>`, then `git worktree repair <path>`), or
+remove the registration of one whose directory is gone (`git worktree remove
+--force <path>`). Any other Git failure that stops the listing names the
+checkout it stopped at. Directories under `work/` that are not Git
+repositories — role scratch — are not worktrees and never affect the listing.
+
 ### An unwritable seat temp directory (`seat_temp_unwritable`)
 
 Preparation refuses with a message starting `seat_temp_unwritable:` when the
@@ -315,6 +343,26 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   submodule metadata also keeps the checkout. The pass preserves a
   checkout when its Git index marks a path
   `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
+  Status also lists nothing under an ignored directory, and never a `.git`
+  entry, so a repository initialized under an ignored `target/` leaves its
+  parent clean while `git worktree remove` deletes it with its commits and
+  edits (#17651). Once the merge and grace checks have passed, the pass
+  therefore searches the checkout itself. An entry named `.git` anywhere
+  below the checkout's own — a repository's directory, the gitfile of a
+  checkout whose Git directory is elsewhere, or a link — keeps the checkout
+  as `contains a nested Git repository (<path>)`. For a bare repository,
+  the search recognizes a symbolic or detached `HEAD` beside an `objects`
+  or `refs` directory. These entries may be symlinks. The search never
+  traverses their targets. A repository with both storage directories also
+  counts if its `HEAD` is damaged or missing. A build manifest named
+  `HEAD` beside a directory of object files can still be reclaimed.
+  A `HEAD` beside `commondir` counts too, even with no local `objects` or
+  `refs`. A committed bare fixture is not exempt, so a repository that
+  commits one never has its worktrees reclaimed.
+  If the search cannot read a directory or inspect a
+  candidate's `HEAD`, it keeps the checkout as `nested Git repository check
+  incomplete (<path>: <error>)`. The report shows up to 64 characters of
+  the path relative to the checkout.
   Before removing worktrees, the pass inventories their registrations across
   the seat. A missing, unreadable, or foreign-account identity for an existing
   clone stops that inspection, including Git metadata in directories with
@@ -416,8 +464,13 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `preserved.private_workspace` wording for what it now handles. It is
   scheduled from the eager-reclaim pass below the free-space floor and, since
   #15968, from the scheduled reaper's tick above it as well — at most one
-  walk per host per `scratchReclaim.minIntervalSecs` from both paths
-  together, under the same `scratchReclaim.enabled` gate. The walk's
+  walk in flight per host from both paths together, under the same
+  `scratchReclaim.enabled` gate. A walk is disk-heavy (Git's status over
+  every linked checkout of every seat volume, 351–1,178 s on a 14-seat crew
+  host), so since #17497 the eager pass waits for
+  `scratchReclaim.minIntervalSecs` (30 min) where the reaper's routine tick
+  waits for `scratchReclaim.seatWalkIntervalSecs` (6 h); a walk either path
+  started resets both. The walk's
   completion line names each skipped seat's class
   (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
   `not-idle` are the pass working as designed and stay at `debug`; any other
@@ -599,7 +652,7 @@ The host daemon, the seat image and the installed prompts can differ in age:
 | Host | Image | What happens |
 |---|---|---|
 | new | new | The seat uses the host's set. Prompts older than #17695 do too. |
-| new | old | The image would answer from the clone, so Champion is not started on the seat (`seat image too old for Champion`) and the draw moves on. Other roles still run there. A stock seat is rolled to the daemon's release once idle; a configured override image has to be rebuilt. |
+| new | old | The image would answer from the clone, so Champion is not started on the seat (`seat image too old for Champion`) and the draw moves on. Other roles still run there. A stock seat is rolled to the daemon's release once idle; a configured override image has to be rebuilt, and a seat recorded as following the pin — or marked once with `loom-daemon accounts session follow-pin` — is then rolled onto it once idle (#17632); any other override seat is stopped and started by hand. |
 | old | new | Nothing is passed, so the set is unresolved. Older prompts read the null value as no classes and record no digest and no marker; such a hold is re-read on a push, a newer trusted comment or review, or `loom:auto-merge-ok`. |
 | old | old | A current prompt treats the image's answer as unresolved. An older prompt still reads the committed set: update the host. |
 

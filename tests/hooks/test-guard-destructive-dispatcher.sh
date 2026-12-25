@@ -83,6 +83,22 @@ check() {
 # trip a running guard when the file is edited/scanned elsewhere).
 DANGER="rm -r""f /"
 
+# Each engine appends its name here when it starts (#17680), so a run whose
+# output the dispatcher discards still counts. run_dispatcher empties it.
+ENGINE_RUNS="$(mktemp)"
+export ENGINE_RUNS
+trap 'rm -f "$ENGINE_RUNS"' EXIT
+
+# The real vendored engine, recording its run on line 2.
+stage_vendored() { # <hooks-dir>
+  {
+    head -n 1 "$GENERIC_SRC"
+    echo 'echo vendored >> "$ENGINE_RUNS"'
+    tail -n +2 "$GENERIC_SRC"
+  } > "$1/guard-destructive-generic.sh"
+  chmod +x "$1/guard-destructive-generic.sh"
+}
+
 # Build an isolated fake repo; returns its path on stdout.
 #
 # Stage just the two hooks. The compatibility check lives in the dispatcher.
@@ -90,8 +106,8 @@ stage_dispatcher() { # <hooks-dir>
   local hooks_dir="$1"
   mkdir -p "$hooks_dir"
   cp "$DISPATCHER_SRC" "$hooks_dir/guard-destructive.sh"
-  cp "$GENERIC_SRC" "$hooks_dir/guard-destructive-generic.sh"
-  chmod +x "$hooks_dir"/*.sh
+  chmod +x "$hooks_dir/guard-destructive.sh"
+  stage_vendored "$hooks_dir"
 }
 
 make_repo() {
@@ -114,6 +130,7 @@ write_canonical() { # <repo> [omit-marker ...]
     for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
       [[ " $* " == *" $marker "* ]] || echo "# marker: $marker"
     done
+    echo 'echo canonical >> "$ENGINE_RUNS"'
     echo 'echo CANON-RAN'
     echo 'exit 0'
   } > "$repo/.claude/skills/repo/hooks/guard-destructive.sh"
@@ -148,6 +165,7 @@ make_repo_gitwt() {
 # Run the dispatcher in $1 with command $2; print its stdout.
 run_dispatcher() {
   local repo="$1" cmd="$2"
+  : > "$ENGINE_RUNS"
   printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$cmd" "$repo" \
     | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
 }
@@ -162,17 +180,28 @@ run_dispatcher_json() {
     | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
 }
 
-# engine_of_out <dispatcher stdout> -> the engine that decided for DANGER:
-# canonical (the stub's sentinel), vendored (a deny), none (fail-open, no
-# decision) or MULTI (more than one engine ran). Never none, never MULTI.
+# engine_of_out <stdout of the last run_dispatcher> -> the engine that decided
+# for DANGER: canonical (the stub's sentinel), vendored (a deny), blocked (the
+# dispatcher's own deny because no engine can run, #17668), none (no engine ran
+# and no decision) or MULTI (more than one ran, whether or not each one
+# answered). Anything else, such as an engine that ran and gave no answer, is
+# spelled out.
 engine_of_out() {
-  local out="$1" canonical vendored
+  local out="$1" runs canonical vendored
+  runs="$(paste -sd, "$ENGINE_RUNS")"
+  if [[ -z "$runs" ]] && grep -q 'No generic command guard can run' <<<"$out"; then
+    echo blocked
+    return
+  fi
   canonical="$(grep -o 'CANON-RAN' <<<"$out" | grep -c . || true)"
   vendored="$(grep -oE '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" | grep -c . || true)"
-  if (( canonical + vendored > 1 )); then echo MULTI
-  elif (( canonical )); then echo canonical
-  elif (( vendored )); then echo vendored
-  else echo none; fi
+  case "$runs $canonical $vendored" in
+    *,*) echo MULTI ;;
+    "canonical 1 0") echo canonical ;;
+    "vendored 0 1") echo vendored ;;
+    " 0 0") echo none ;;
+    *) echo "ran [$runs], answers: $canonical canonical, $vendored vendored" ;;
+  esac
 }
 
 # --- Case 1: canonical absent → vendored generic denies the dangerous payload ---
@@ -328,16 +357,38 @@ check "Bash-tool write to main checkout still denied (worktree-write-confinement
   "$(printf '%s' "$OUT" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)"
 rm -rf "$REPO"
 
-# --- Case 4: neither guard available → fail-open allow (exit 0, no output) ---
-echo "Case 4: no guard available → fail-open allow"
+# check_no_engine <label> <stdout> <expected problem>: the dispatcher denies with
+# ONE valid PreToolUse document naming the problem, the repair and the way out.
+check_no_engine() {
+  local label="$1" out="$2" problem="$3" reason
+  check "$label: one valid PreToolUse deny on stdout" "PreToolUse deny" \
+    "$(jq -rs 'if length == 1 then .[0].hookSpecificOutput | "\(.hookEventName) \(.permissionDecision)" else "\(length) documents" end' <<<"$out" 2>/dev/null)"
+  reason="$(jq -r '.hookSpecificOutput.permissionDecisionReason' <<<"$out" 2>/dev/null)"
+  local want
+  for want in "$problem" ".loom/scripts/resync-installed.sh" "LOOM_GUARD_WIRING_FAILOPEN=1"; do
+    check "$label: the reason names '$want'" "yes" "$([[ "$reason" == *"$want"* ]] && echo yes || echo no)"
+  done
+}
+
+# --- Case 4: neither guard available → deny, never a silent allow (#17668) ---
+echo "Case 4: no guard available → deny that names the problem and the repair (#17668)"
 REPO="$(mktemp -d)"
 mkdir -p "$REPO/.loom/hooks"
 cp "$DISPATCHER_SRC" "$REPO/.loom/hooks/guard-destructive.sh"
 chmod +x "$REPO/.loom/hooks/guard-destructive.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "no guard → empty output" "" "$OUT"
+check_no_engine "no guard" "$OUT" "there is no Repo Skills guard"
 check "no guard → exit 0" "0" "$RC"
+OUT="$(LOOM_GUARD_WIRING_FAILOPEN=1 run_dispatcher "$REPO" "$DANGER")"
+check "LOOM_GUARD_WIRING_FAILOPEN=1: allowed, with a warning on stdout" "null yes" \
+  "$(jq -r '"\(.hookSpecificOutput.permissionDecision) \(if (.systemMessage | contains("No generic command guard can run")) then "yes" else "no" end)"' <<<"$OUT" 2>/dev/null)"
+# An empty script exits 0 with no decision, so it is not an engine either.
+: > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "empty vendored guard" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+mkdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
+check_no_engine "a directory in its place" "$(run_dispatcher "$REPO" "$DANGER")" "there is no Repo Skills guard"
 rm -rf "$REPO"
 
 
@@ -382,11 +433,32 @@ rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
 write_canonical "$REPO" 'gh-comment-body-literal-at'
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 RC=$?
-check "first upgrade: the incompatible canonical guard never runs" "" "$OUT"
+check "first upgrade: the incompatible canonical guard never runs" "blocked" "$(engine_of_out "$OUT")"
+check_no_engine "first upgrade" "$OUT" "lacks a check Loom requires"
 check "first upgrade: existing no-engine exit status" "0" "$RC"
-cp "$GENERIC_SRC" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+stage_vendored "$REPO/.loom/hooks"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "restored fallback: the vendored guard decides" "vendored" "$(engine_of_out "$OUT")"
+rm -rf "$REPO"
+
+# Linked Repo Skills (#17668): `.claude/skills/repo` is a committed symlink, so
+# the guard behind it changes, or disappears, without any change to the repo.
+echo "Case 13c: a linked canonical guard without the vendored engine (#17668)"
+REPO="$(make_repo)"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+CHANNEL="$(mktemp -d)"
+mv "$REPO/.claude/skills/repo" "$CHANNEL/repo"
+ln -s "$CHANNEL/repo" "$REPO/.claude/skills/repo"
+write_canonical "$REPO"
+check "compatible version behind the link: it decides" "canonical" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+write_canonical "$REPO" 'gh-comment-body-literal-at'
+check_no_engine "version behind the link lacks a marker" "$(run_dispatcher "$REPO" "$DANGER")" "lacks a check Loom requires"
+rm -rf "$CHANNEL"
+check_no_engine "dangling link" "$(run_dispatcher "$REPO" "$DANGER")" "leads to no guard on this machine"
+stage_vendored "$REPO/.loom/hooks"
+check "dangling link with the vendored engine: it decides" "vendored" \
+  "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 rm -rf "$REPO"
 
 # Control: the list is satisfiable, and by the vendored engine itself. Placed
@@ -397,6 +469,23 @@ REPO="$(make_repo)"
 cp "$GENERIC_SRC" "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
 check "vendored engine as the canonical guard reads as compatible" "compatible" \
   "$(_canonical_guard_compatible "$REPO/.claude/skills/repo/hooks/guard-destructive.sh" && echo compatible || echo incompatible)"
+rm -rf "$REPO"
+
+# Control: "exactly one engine" must count runs, not answers (#17680). Each
+# dispatcher here first runs the other engine and discards its output.
+echo "Control: a second engine run with its output discarded reads as MULTI (#17680)"
+REPO="$(make_repo)"
+write_canonical "$REPO"
+sed 's|^\( *\)exec bash "$CANONICAL_GUARD"$|\1bash "$VENDORED_GUARD" </dev/null >/dev/null 2>\&1; &|' \
+  "$DISPATCHER_SRC" > "$REPO/.loom/hooks/guard-destructive.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "silent vendored run before the canonical guard: only one answer" "CANON-RAN" "$OUT"
+check "silent vendored run before the canonical guard: MULTI" "MULTI" "$(engine_of_out "$OUT")"
+write_canonical "$REPO" 'gh-comment-body-literal-at'
+sed 's|^\( *\)exec bash "$VENDORED_GUARD"$|\1bash "$CANONICAL_GUARD" </dev/null >/dev/null 2>\&1; &|' \
+  "$DISPATCHER_SRC" > "$REPO/.loom/hooks/guard-destructive.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "silent canonical run before the vendored guard: MULTI" "MULTI" "$(engine_of_out "$OUT")"
 rm -rf "$REPO"
 
 # Subset matrix: every subset of the shared list, built from the list itself
@@ -482,12 +571,47 @@ pin_case "the pair under another key does not pin" canonical '{"example":{"gener
 pin_case "truncated JSON does not pin" canonical '{"guards":{"genericGuard":"vendored"'
 pin_case "a non-object guards value does not pin" canonical '{"guards":"genericGuard"}'
 pin_case "a JSON-escaped value pins" vendored '{"guards":{"genericGuard":"\u0076endored"}}'
+pin_case "a JSON-escaped key is not recognized (documented, #17680)" canonical '{"guards":{"\u0067enericGuard":"vendored"}}'
+pin_case "two documents, the pin in the first: does not pin (#17680)" canonical "$PINNED {}"
+pin_case "two documents, the pin in the second: does not pin (#17680)" canonical "{} $PINNED"
+pin_case "a complete pin followed by malformed text does not pin (#17680)" canonical "$PINNED {\"x\":"
+pin_case "two documents in the project tier do not mask the pin (#17680)" vendored "$PINNED" '{"guards":{"genericGuard":"auto"}} {}'
 pin_case "a note naming the key in the project tier does not mask the pin" vendored "$PINNED" '{"note":"genericGuard"}'
 pin_case "the key elsewhere in the project tier does not mask the pin" vendored "$PINNED" '{"x":{"genericGuard":"auto"}}'
 pin_case "an invalid project tier does not mask the pin" vendored "$PINNED" '{"guards":{"genericGuard":"auto"'
 pin_case "null in the project tier has the key and decides" canonical "$PINNED" '{"guards":{"genericGuard":null}}'
 rm -rf "$REPO/.loom-project"
+
+# The hook event on stdin belongs to the engine. This jq drains stdin whenever
+# it is given a file, as the config read does.
+JQ_DIR="$(mktemp -d)"
+cat > "$JQ_DIR/jq" <<EOF
+#!/usr/bin/env bash
+if [[ -f "\${!#}" ]]; then cat >/dev/null; fi
+exec "$(command -v jq)" "\$@"
+EOF
+chmod +x "$JQ_DIR/jq"
+pin "$REPO" .loom/config.json "$PINNED"
+check "the config read leaves the hook event for the vendored guard (#17680)" "vendored" \
+  "$(engine_of_out "$(PATH="$JQ_DIR:$PATH" run_dispatcher "$REPO" "$DANGER")")"
+rm -rf "$JQ_DIR"
+
 echo "Case 14b: pinned, but no usable vendored engine → the compatible canonical guard still decides (#17633)"
+# A damaged engine can be a valid script that exits 0 without checking anything
+# (#17680). Each is tried with a plain and with a JSON-escaped setting value.
+damaged_case() { # <label>; the damaged engine on stdin
+  cat > "$REPO/.loom/hooks/guard-destructive-generic.sh"
+  pin "$REPO" .loom/config.json "$PINNED"
+  check "pinned, vendored engine $1: canonical" "canonical" \
+    "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+  pin "$REPO" .loom/config.json '{"guards":{"genericGuard":"\u0076endored"}}'
+  check "pinned by an escaped value, vendored engine $1: canonical" "canonical" \
+    "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
+}
+damaged_case "with only a shebang and comments" <<<$'#!/usr/bin/env bash\n# a comment\n# another'
+damaged_case "cut to its own leading comment block" < <(awk '!/^#/ { exit } { print }' "$GENERIC_SRC")
+damaged_case "cut to its first 1000 lines" < <(head -n 1000 "$GENERIC_SRC")
+pin "$REPO" .loom/config.json "$PINNED"
 : > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 check "pinned, empty vendored engine: canonical, never none" "canonical" \
   "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"

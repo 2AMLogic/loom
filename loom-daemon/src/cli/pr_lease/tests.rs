@@ -792,6 +792,8 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
             runtime: None,
+            lease_deferred: false,
+            write_deferred: false,
         },
         me,
         gh: Gh {
@@ -1162,6 +1164,25 @@ fn a_step_claim_whose_read_back_fails_is_refused_and_its_lease_released() {
     // Once reads recover, a peer finds the PR free at once, not after a TTL.
     fs::remove_file(dir.path().join("fail_reads")).unwrap();
     assert_eq!(ctx(dir.path(), stepped_judge("sweep-peer")).claim(), EXIT_HELD);
+}
+
+/// #17616: the capped-hold routing block writes under this claim, so it names
+/// the step. The same read-back failure lets a role-only claim through.
+#[test]
+fn only_a_stepped_champion_claim_refuses_an_unverified_order() {
+    for (step, exit) in [
+        (None, EXIT_HELD),
+        (Some(StepRole::ChampionMerge), EXIT_UNVERIFIED),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        fail_read_back(dir.path());
+        let me = who(Role::Champion, "sweep-c");
+        let mut claim = ctx(dir.path(), me);
+        claim.common.step = step;
+        assert_eq!(claim.claim(), exit, "{step:?}");
+        assert_eq!(dir.path().join("patched").exists(), step.is_some(), "withdrawn");
+    }
 }
 
 #[test]

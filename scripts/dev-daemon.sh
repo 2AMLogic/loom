@@ -2,11 +2,15 @@
 # Interactive daemon development mode
 # Starts daemon in background and monitors its activity
 
-set -e
+set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"
-DAEMON_SOCKET="$HOME/.loom/daemon.sock"
+# The socket is only reported here; the daemon resolves its own. A caller's
+# LOOM_SOCKET_PATH wins, as it does in the daemon, and an unset HOME leaves the
+# path unknown instead of ending the launcher before it starts anything.
+DAEMON_SOCKET="${LOOM_SOCKET_PATH:-${HOME:+$HOME/.loom/daemon.sock}}"
+DAEMON_SOCKET_LABEL="${DAEMON_SOCKET:-unknown (neither LOOM_SOCKET_PATH nor HOME is set)}"
 
 # Colors
 RED='\033[0;31m'
@@ -62,14 +66,20 @@ fi
 
 DAEMON_PID=$(cat "$DAEMON_PID_FILE")
 echo -e "${GREEN}✓ Daemon started (PID: $DAEMON_PID)${NC}"
-echo -e "${GRAY}  Socket: $DAEMON_SOCKET${NC}"
+echo -e "${GRAY}  Socket: $DAEMON_SOCKET_LABEL${NC}"
 echo -e "${GRAY}  Logs: $DAEMON_LOG_FILE${NC}"
 echo ""
 
 # Function to get connection count
 get_connection_count() {
   # Count number of connections to the socket
-  lsof "$DAEMON_SOCKET" 2>/dev/null | grep -v COMMAND | wc -l | tr -d ' ' || echo "0"
+  local count
+  if [ -z "$DAEMON_SOCKET" ]; then
+    echo "0"
+    return
+  fi
+  count="$(lsof "$DAEMON_SOCKET" 2>/dev/null | grep -v COMMAND | wc -l | tr -d ' ')" || count=0
+  echo "$count"
 }
 
 # Function to get terminal count from logs
@@ -80,13 +90,17 @@ get_terminal_count() {
 # Function to count recent errors
 get_recent_errors() {
   # Count ERROR lines in last 50 lines
-  tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "ERROR" || echo "0"
+  local count
+  count="$(tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "ERROR")" || count=0
+  echo "$count"
 }
 
 # Function to count recent warnings
 get_recent_warnings() {
   # Count WARN lines in last 50 lines
-  tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "WARN" || echo "0"
+  local count
+  count="$(tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "WARN")" || count=0
+  echo "$count"
 }
 
 # Show status bar
@@ -149,21 +163,21 @@ tail -f "$DAEMON_LOG_FILE" 2>/dev/null | while IFS= read -r line; do
   fi
 
   # Color code the log lines
-  if echo "$line" | grep -q "ERROR"; then
+  if grep -q "ERROR" <<< "$line"; then
     echo -e "${RED}${line}${NC}"
-  elif echo "$line" | grep -q "WARN"; then
+  elif grep -q "WARN" <<< "$line"; then
     echo -e "${YELLOW}${line}${NC}"
-  elif echo "$line" | grep -q "INFO.*Restored.*terminals"; then
+  elif grep -q "INFO.*Restored.*terminals" <<< "$line"; then
     echo -e "${GREEN}${line}${NC}"
-  elif echo "$line" | grep -q "INFO.*listening"; then
+  elif grep -q "INFO.*listening" <<< "$line"; then
     echo -e "${GREEN}${line}${NC}"
-  elif echo "$line" | grep -q "Client connected\|New client"; then
+  elif grep -q "Client connected\|New client" <<< "$line"; then
     echo -e "${CYAN}${line}${NC}"
-  elif echo "$line" | grep -q "Client disconnected"; then
+  elif grep -q "Client disconnected" <<< "$line"; then
     echo -e "${GRAY}${line}${NC}"
-  elif echo "$line" | grep -q "CreateTerminal\|DestroyTerminal"; then
+  elif grep -q "CreateTerminal\|DestroyTerminal" <<< "$line"; then
     echo -e "${BLUE}${line}${NC}"
-  elif echo "$line" | grep -q "SendInput"; then
+  elif grep -q "SendInput" <<< "$line"; then
     # Per-request traffic: show in gray
     echo -e "${GRAY}${line}${NC}"
   else
@@ -173,5 +187,5 @@ done &
 
 TAIL_PID=$!
 
-# Wait for Ctrl+C
-wait $TAIL_PID
+# An intentional stop exits through cleanup. Return the monitor's status otherwise.
+wait "$TAIL_PID"

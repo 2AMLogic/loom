@@ -626,6 +626,11 @@ if [[ "$VERDICT" == "approved" && "$REPAIR" != true ]]; then
       LEASE_CLAIM_HINT=""
       if [[ "$LEASE_STATE" == "free" ]]; then
         LEASE_CLAIM_HINT=" (if no lease was claimed before reviewing, a Judge session must claim one first: loom-daemon lease pr claim $PR --role judge --watch-pid \"\${LOOM_AGENT_SESSION_PID:-\${CLAUDE_PID:-\$PPID}}\")"
+      elif [[ "$LEASE_STATE" == "deferred" ]]; then
+        # #17576: a dispatched step that started on the captain's grant; its
+        # lease comment is the daemon's to write, once the fleet's write gate
+        # admits it. Nothing for this session to claim: wait for the record.
+        LEASE_CLAIM_HINT=" (#17576: this step's lease comment is still waiting at the fleet captain's write gate and the daemon writes it; retry once 'loom-daemon lease pr check $PR --role judge' reports held-self)"
       fi
       echo "post-verdict.sh: REFUSING to post an approval on PR #$PR — the caller does not hold a live Judge lease (PR_LEASE_STATE=${LEASE_STATE:-unknown}, exit $LEASE_RC) (#13055)${LEASE_CLAIM_HINT}. Nothing was posted. Stand down: do NOT retry; release the lease with the gate-refused reason so the no-verdict backstop holds the PR only briefly (loom-daemon lease pr release $PR --role judge --watch-pid ... --skip-reason gate-refused:lease)." >&2
       exit 10

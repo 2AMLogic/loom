@@ -34,7 +34,7 @@ fn the_callers_own_label_never_vetoes_its_removal() {
 
 #[test]
 fn matching_is_exact() {
-    assert_eq!(restore_veto(&owned(&["loom:epic-phase", "loom:blocked-unnamed"]), &[]), None);
+    assert_eq!(restore_veto(&owned(&["loom:epic-phase", "loom:blocked-ish"]), &[]), None);
 }
 
 #[test]

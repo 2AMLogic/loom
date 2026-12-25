@@ -221,3 +221,40 @@ fn a_reap_past_its_deadline_takes_its_grandchild_with_it() {
         "the reap child's grandchild outlived the deadline"
     );
 }
+
+// ---- a deferred lease comment (#17576) -------------------------------------
+
+/// The deferred record is one line for one `(PR, role)`, read back only for
+/// that pair, and lives beside the step's lease file, which a session
+/// inherits.
+#[test]
+fn a_deferred_record_names_its_pr_and_role_and_lives_beside_the_lease_file() {
+    assert_eq!(parse_deferred("pr=77 role=judge\n"), Some((77, "judge")));
+    for bad in [
+        "",
+        "pr=77",
+        "pr=x role=judge",
+        "role=judge pr=77",
+        "pr=77 role=",
+        "pr=77 role=judge extra",
+    ] {
+        assert_eq!(parse_deferred(bad), None, "{bad:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sweep = "step-judge-77-1760000000";
+    let lease_file = path_for(dir.path(), sweep);
+    assert_eq!(deferred_path_for(dir.path(), sweep), lease_file.with_extension("deferred"));
+    assert!(!deferred_for(Some(&lease_file), 77, "judge"), "no record yet");
+    mark_deferred(dir.path(), sweep, 77, "judge").unwrap();
+    assert!(deferred_for(Some(&lease_file), 77, "judge"));
+    assert!(!deferred_for(Some(&lease_file), 78, "judge"), "another PR");
+    assert!(!deferred_for(Some(&lease_file), 77, "doctor"), "another role");
+    assert!(!deferred_for(None, 77, "judge"), "no daemon-launched step");
+    clear_deferred_at(&lease_file);
+    assert!(!deferred_for(Some(&lease_file), 77, "judge"), "spent by the session");
+
+    mark_deferred(dir.path(), sweep, 77, "judge").unwrap();
+    clear_deferred(dir.path(), sweep);
+    assert!(!deferred_for(Some(&lease_file), 77, "judge"), "cleared by the daemon");
+    clear_deferred(dir.path(), sweep);
+}

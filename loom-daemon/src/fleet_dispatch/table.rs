@@ -115,6 +115,17 @@
 //!   trusted comment, never by Champion's own acknowledgement of the
 //!   release, and a thread one side did not read differs in nothing.
 //!
+//! Which inputs count is the kind's own ([`InputFingerprint::compare`]).
+//! The base SHA counts for the ordinary merge and the Doctor and not for a
+//! hold re-evaluation (#17692, [`input_fingerprint::BASE_KINDS`]): a merge
+//! to the base branch is not a release of a Champion hold, so it neither
+//! compares as changed nor reads as new release evidence (that evidence
+//! carries a hash of the same inputs), and a held PR's hold and streak stand
+//! whichever base tip each host names. A worker from before that change
+//! names a base and sends its hash under another name; both are ignored
+//! here. A captain from before it reads a claim that names no base as
+//! incomplete and decides it by time.
+//!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
 //! the worker's own claim of it shows nothing changed. A release with no
@@ -309,6 +320,12 @@ pub const SANDBOX_UNAVAILABLE_OUTCOME: &str = "sandbox_unavailable";
 /// it was.
 pub const BROKER_UNAVAILABLE_OUTCOME: &str =
     crate::step_dispatch::outcome_ledger::BROKER_UNAVAILABLE;
+
+/// The `release` outcome of a Champion merge step that met a protected merge
+/// in a private seat (#16710): the next attempt belongs on a host checkout.
+/// Ends the row and holds nothing, like [`BROKER_UNAVAILABLE_OUTCOME`].
+pub const HOST_CHECKOUT_REQUIRED_OUTCOME: &str =
+    crate::step_dispatch::outcome_ledger::HOST_CHECKOUT_REQUIRED;
 
 /// The no-progress `release` outcomes whose [`Inputs`] a hold stores
 /// (#16722): a run that ended cleanly without moving the item. A failure
@@ -1506,6 +1523,7 @@ impl Table {
             RATE_LIMITED_OUTCOME,
             SANDBOX_UNAVAILABLE_OUTCOME,
             BROKER_UNAVAILABLE_OUTCOME,
+            HOST_CHECKOUT_REQUIRED_OUTCOME,
             crate::session_exec::refusal::SEAT_BUSY_REASON,
         ]
         .contains(&outcome)
@@ -1580,11 +1598,13 @@ impl Table {
         // another worker can pick the item on its next draw: a lost host
         // (#12876), an exhausted seat (#13966), a rate-limited one (#16599),
         // a seat whose sandbox refused every tool call (#14506), or a Champion
-        // session placed where its status broker is unreachable (#16588).
+        // session placed where its status broker (#16588) or the revert
+        // watch of a protected merge (#16710) is unreachable.
         if host_lost
             || provider_refused
             || outcome == SANDBOX_UNAVAILABLE_OUTCOME
             || outcome == BROKER_UNAVAILABLE_OUTCOME
+            || outcome == HOST_CHECKOUT_REQUIRED_OUTCOME
             || outcome == crate::session_exec::refusal::SEAT_BUSY_REASON
         {
             return true;

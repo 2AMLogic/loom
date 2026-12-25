@@ -250,7 +250,7 @@ case "$PLATFORM" in
             # Look for any active sleep/idle inhibitor. The exact column layout
             # varies across systemd versions, so we just grep for the lock
             # types of interest in the listing text.
-            if printf '%s' "$inhibit_list" | grep -Eq '(idle:sleep|sleep:idle|^[^:]*sleep)'; then
+            if grep -Eq '(idle:sleep|sleep:idle|^[^:]*sleep)' <<< "$inhibit_list"; then
                 info_oneliner "${GREEN}[sleep-check] Linux: an idle/sleep inhibitor is active. Host should stay awake.${NC}"
                 return 0
             fi
