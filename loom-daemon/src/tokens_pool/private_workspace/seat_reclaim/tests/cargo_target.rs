@@ -515,7 +515,7 @@ fn an_incomplete_age_scan_keeps_the_target() {
     let fresh = put(&hidden.join("draft"), WORK);
     set_mtime(&fresh, later() - Duration::hours(2));
     let original = hidden.metadata().unwrap().permissions();
-    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable = std::fs::read_dir(&hidden).is_err();
     let outcome = pass(&volume, false);
     std::fs::set_permissions(&hidden, original).unwrap();
