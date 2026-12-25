@@ -1002,12 +1002,13 @@ same key and the same rules, so step duration and load can be read by size:
   and final picks differ, is unavailable for comparison. The skip list is
   also absent when the first roll won and nothing was skipped. **Not
   `loom.step.draw_attempt`**: that is the 1-based item redraw count within a
-  dispatch slot. Stage steps draw attempt 1 (no failure feed, #14235), so
-  `loom.role_draw.attempt` on this span stays `1` until one lands.
+  dispatch slot. Stage steps have no failure feed (declined, #14235), so
+  `loom.role_draw.attempt` on this span is `1`, except where the role also runs
+  ticks that have failed (#17838).
   **Escalation rate**: for role ticks, count `loom.role_attempt` spans with
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
-  stays flat at attempt 1 until #14235.
+  does not measure step escalation.
 - **GLM-to-Codex escalation** (#16802). After two Builder attempts on an issue
   ran on the GLM route (OpenCode) and failed, the issue's next Builder draw is
   pinned to Codex. That attempt's `loom.dispatch.step` span — refused or
