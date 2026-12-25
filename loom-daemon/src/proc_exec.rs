@@ -363,7 +363,7 @@ pub fn run_bounded_cancellable(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, cancelled, |_| {}, None)
+    run_bounded_inner(cmd, timeout, cancelled, |_| {}, None, usize::MAX)
 }
 
 /// [`run_bounded`], forwarding a signal the **caller** received to the
@@ -386,7 +386,7 @@ pub fn run_bounded_forwarding(
     pending: &dyn Fn() -> Option<i32>,
     spawned: impl FnOnce(u32),
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, || false, spawned, Some((pending, grace)))
+    run_bounded_inner(cmd, timeout, || false, spawned, Some((pending, grace)), usize::MAX)
 }
 
 /// Observe the actual child PID before waiting, while retaining the shared
@@ -397,7 +397,19 @@ pub fn run_bounded_observed(
     timeout: Duration,
     spawned: impl FnOnce(u32),
 ) -> Result<Completion, ExecError> {
-    run_bounded_inner(cmd, timeout, || false, spawned, None)
+    run_bounded_inner(cmd, timeout, || false, spawned, None, usize::MAX)
+}
+
+/// Like [`run_bounded`], but each stream retains at most `cap` bytes. The
+/// readers keep draining past the cap (the child never blocks on a full
+/// pipe) and discard the excess, so a verbose child cannot grow this
+/// process's memory without bound.
+pub fn run_bounded_capped(
+    cmd: Command,
+    timeout: Duration,
+    cap: usize,
+) -> Result<Completion, ExecError> {
+    run_bounded_inner(cmd, timeout, || false, |_| {}, None, cap)
 }
 
 /// A caller's pending-signal probe and how long to wait after forwarding it.
@@ -453,6 +465,7 @@ fn run_bounded_inner(
     cancelled: impl Fn() -> bool,
     spawned: impl FnOnce(u32),
     forward: Forward<'_>,
+    cap: usize,
 ) -> Result<Completion, ExecError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     place_in_own_process_group(&mut cmd);
@@ -464,8 +477,8 @@ fn run_bounded_inner(
     // Drain both pipes on their own threads, concurrently with the wait below.
     // This is the fix for the original's deadlock: the child can fill the pipe
     // to any size without blocking, because somebody is always reading.
-    let readers = spawn_reader(child.stdout.take())
-        .and_then(|stdout_rx| Ok((stdout_rx, spawn_reader(child.stderr.take())?)));
+    let readers = spawn_reader(child.stdout.take(), cap)
+        .and_then(|stdout_rx| Ok((stdout_rx, spawn_reader(child.stderr.take(), cap)?)));
     let (stdout_rx, stderr_rx) = match readers {
         Ok(readers) => readers,
         Err(e) => {
@@ -559,6 +572,7 @@ fn run_bounded_inner(
 /// (#17310).
 fn spawn_reader<R: io::Read + Send + 'static>(
     pipe: Option<R>,
+    cap: usize,
 ) -> io::Result<Option<mpsc::Receiver<Vec<u8>>>> {
     let mut pipe = match pipe {
         Some(pipe) => pipe,
@@ -576,7 +590,18 @@ fn spawn_reader<R: io::Read + Send + 'static>(
             // A read error yields whatever was read before it; the caller's job is
             // to report what the process produced, not to fail the whole execution
             // because the tail was unreadable.
-            let _ = io::Read::read_to_end(&mut pipe, &mut buf);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match io::Read::read(&mut pipe, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = cap.saturating_sub(buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..room]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
             let _ = tx.send(buf);
         })?;
     Ok(Some(rx))

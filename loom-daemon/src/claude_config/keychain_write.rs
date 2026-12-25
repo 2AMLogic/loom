@@ -115,9 +115,38 @@ pub(super) fn run_keychain_write(write: &KeychainWrite) -> bool {
     }
 }
 
+/// Arguments for the `security` call that deletes the keychain item
+/// (`account`, `service`).  No secret is involved.
+fn keychain_delete_args(account: &str, service: &str) -> [String; 5] {
+    ["delete-generic-password", "-a", account, "-s", service].map(str::to_string)
+}
+
+/// Delete the keychain item (`account`, `service`), returning whether one
+/// was deleted.  A missing item, or a host without `security`, is `false`.
+pub(super) fn delete_keychain_item(account: &str, service: &str) -> bool {
+    std::process::Command::new("security")
+        .args(keychain_delete_args(account, service))
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_keychain_delete_args_name_one_exact_item() {
+        assert_eq!(
+            keychain_delete_args("alice", "Claude Code-credentials-abcd1234"),
+            [
+                "delete-generic-password",
+                "-a",
+                "alice",
+                "-s",
+                "Claude Code-credentials-abcd1234"
+            ]
+        );
+    }
 
     /// A credential-shaped fake: JSON with quotes and spaces, as the
     /// real Claude Code keychain blob is.

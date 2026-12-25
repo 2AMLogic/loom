@@ -509,6 +509,10 @@ pub(crate) enum ScriptPortCommand {
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
 
+    /// Run a command under a wall-clock ceiling that ends its whole process
+    /// tree (#16272). Exit 124 = the ceiling was reached.
+    AgentDeadline(super::agent_deadline::AgentDeadlineArgs),
+
     /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
     TasksScopeLimit {
         /// Check that the user manager accepts TasksMax before returning it.
@@ -710,6 +714,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::AgentDeadline(args) => args.run(),
             ScriptPortCommand::TasksScopeLimit { probe } => {
                 super::ram_scope_limit::run_tasks(probe)
             }
@@ -1070,6 +1075,14 @@ pub(crate) enum MergePrCommand {
     /// `LOOM-REVIEW-SIGNAL-GUARDS ` terminator, exiting 0 (every guard
     /// passed), 1 (one refused) or 7 (held by a sequencing order).
     ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
+
+    /// The merge-precondition gate (#8191 slice): the fresh head read, the
+    /// `--expected-head` pin, the required-context conclusion gate, the
+    /// deferred `--release-hold` write and the parent re-pin, in that order
+    /// in one process. Emits records ending in a `LOOM-MERGE-PRECONDITION `
+    /// terminator, exiting 0 (passed, or `--dry-run`), 1 (refused), 5 (held)
+    /// or 8 (the head moved under `--expected-head`).
+    MergePrecondition(super::merge_pr_merge_precondition::MergePreconditionArgs),
 }
 
 impl MergePrCommand {
@@ -1119,6 +1132,7 @@ impl MergePrCommand {
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
             MergePrCommand::PreMergeGuards(args) => args.run(),
             MergePrCommand::ReviewSignalGuards(args) => args.run(),
+            MergePrCommand::MergePrecondition(args) => args.run(),
         }
     }
 }

@@ -94,6 +94,26 @@ fn urls(repo: &str, n: usize) -> Vec<String> {
 // ---- home placement ---------------------------------------------------------
 
 #[test]
+fn reader_route_uses_the_published_profile_across_owner_spellings() {
+    let r = roster(vec![reader("174701", None)]);
+    let cfg = RoutingConfig::default();
+    for published_owner in ["2amlogic", "2AmLogic"] {
+        let ws = workspace(&r, &[published_owner]);
+        let published = super::super::reader_dir(ws.path(), published_owner, &r.readers[0]);
+        let now = SystemTime::now();
+        let decision = route_read_in(ws.path(), &r, &req("2AMLogic/repo", None), &v2(&cfg), now);
+        let (dir, app) = decision
+            .into_credential()
+            .expect("fresh reader for the release repo");
+        assert_eq!(dir.canonicalize().unwrap(), published.canonicalize().unwrap());
+        assert_eq!(app, "174701");
+        assert!(route_read_in(ws.path(), &r, &req("another/repo", None), &v2(&cfg), now)
+            .into_credential()
+            .is_none());
+    }
+}
+
+#[test]
 fn without_split_or_readings_the_home_choice_is_the_pre_w4b_walk() {
     let r = roster(vec![reader("81001", None), reader("81002", None)]);
     let ws = workspace(&r, &["acme"]);

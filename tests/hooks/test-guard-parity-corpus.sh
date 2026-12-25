@@ -55,13 +55,17 @@ for shape in "$R -rf /" "$R -rf /*" "$R -rf /tmp/.." "$R -rf /var/../" \
              "/bin/$R -rf /" "$R -v -rf /" "$R / -rf" "cat <<EOF{{NL}}$R -rf /{{NL}}EOF" \
              "fin""d / -delete" "fin""d /tmp -type f -name x -delete" \
              "git push --for""ce-with-lease origin main" "git push --for""ce" \
-             "git push --for""ce origin HEAD" "git -C /r push -""f origin HEAD"; do
+             "git push --for""ce origin HEAD" "git -C /r push -""f origin HEAD" \
+             "git push origin +""main" "git push origin feature/x +""master" \
+             "git push -u""f origin main" "git push origin +""HEAD"; do
     printf 'deny\tcore\t%s\n' "$shape" >"$TMP/bad.tsv"
     enc="$(printf '%s' "$shape" | sed -e 's/r''m /r{{}}m /' -e 's/\([Dd][Rr]\)\([Oo][Pp]\)/\1{{}}\2/' \
         -e 's/mk''fs/mk{{}}fs/' -e 's/^d''d /d{{}}d /' -e 's/:|'':&/:|{{}}:\&/' \
         -e 's/repo de''lete/repo del{{}}ete/' -e 's/DE''LETE/DEL{{}}ETE/' \
         -e 's/-delete/-del{{}}ete/' -e 's/push --for\([^ ]*\)/push --for{{}}\1/' \
-        -e 's/push -''f /push -{{}}f /')"
+        -e 's/push -''f /push -{{}}f /' -e 's/+\(main\)/+{{}}\1/' \
+        -e 's/+\(master\)/+{{}}\1/' -e 's/+\(HEAD\)/+{{}}\1/' \
+        -e 's/push -\([a-z]*\)f /push -{{}}\1f /')"
     if "$RUNNER" --check --corpus "$TMP/bad.tsv" >/dev/null 2>&1; then
         no "validator accepted raw: $enc"
     else

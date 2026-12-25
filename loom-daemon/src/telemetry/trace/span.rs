@@ -235,6 +235,11 @@ pub enum SpanName {
     /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
     #[serde(rename = "doctor_grant.expired")]
     DoctorGrantExpired,
+    /// A cycle grant standing at the PR's head that the draw refused (Issue
+    /// #17778): an instant span, its own root, as `doctor_grant.issued`,
+    /// naming the reason it admits no Doctor step.
+    #[serde(rename = "doctor_grant.refused")]
+    DoctorGrantRefused,
 }
 
 impl SpanName {
@@ -290,6 +295,7 @@ impl SpanName {
             Self::DoctorGrantIssued => "doctor_grant.issued",
             Self::DoctorGrantConsumed => "doctor_grant.consumed",
             Self::DoctorGrantExpired => "doctor_grant.expired",
+            Self::DoctorGrantRefused => "doctor_grant.refused",
         }
     }
 }

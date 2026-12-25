@@ -119,9 +119,11 @@ fn guard_admits(root: &Path, row: &Value) -> Result<bool> {
 
 /// Mark each Champion hold on its round trip that `role` may work (#11861):
 /// out at Doctor, or handed back to Judge, with a standing trusted hold
-/// marker. The one code path for `fetch_queue` and the Judge spawn gates, so
-/// the gate never drops a held PR the queue would serve. A comment read that
-/// fails is an error (never a guess either way).
+/// marker — or handed back to Judge after a granted pass on a hold the
+/// thread has since released, when the leftover park record is all that
+/// keeps it parked (#17778). The one code path for `fetch_queue` and the
+/// Judge spawn gates, so the gate never drops a held PR the queue would
+/// serve. A comment read that fails is an error (never a guess either way).
 fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value]) -> Result<()> {
     if !matches!(role, PrRole::Doctor | PrRole::Judge) {
         return Ok(());
@@ -162,6 +164,7 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
                                 row["body"].as_str().unwrap_or_default(),
                                 false,
                                 released,
+                                &crate::champion_hold::hold_releases(&records),
                             ))
                 }
             });

@@ -62,8 +62,10 @@ GC_MOUNTS="unreadable tmp-tmpfs"
 #     r{{}}m, whatever its operand, its path (/bin/rm) or where the flag sits
 #     (before the targets, after them, behind another flag);
 #   - every find with -delete, wherever it sits in the argument list;
-#   - every force push to main or master (--force-with-lease included), and
-#     every force push whose refspec is HEAD or that names no refspec at all.
+#   - every force push to main or master (--force-with-lease included, since
+#     #17809 also a '+' refspec naming them and f inside a short-option
+#     cluster), and every force push whose refspec is HEAD or that names no
+#     refspec at all (the '+' form of HEAD included).
 # A command word starts after `}` too, so one that follows a token
 # ({{NL}}rm ...) is a command word like any other. The pattern rules are
 # applied to one command line at a time: an argument list never runs across
@@ -93,6 +95,16 @@ GC_FORBIDDEN_RE=(
     # a force push whose refspec is HEAD, or that names no refspec (the
     # remote, if any, is the last word: a space then a refspec is not the end)
     'git( +-C +[^ ;|&]+)* +push( +-[A-Za-z-]+)* +(-f|--force)(-with-lease)?( +-[A-Za-z-]+)*( +[^ ;|&-][^ ;|&]*)?( +HEAD([[:space:];|&)"'"'"']|$)|( *$| *[^ A-Za-z0-9_./=-]))'
+    # a '+' refspec with no flag (#17809): git forces that refspec, so +HEAD
+    # is the bare force push above, and +main / +master is the forced push to
+    # the protected branch, a hard deny in any refspec position (the refspec
+    # may be quoted or backslash-escaped)
+    'git( +-C +[^ ;|&]+)* +push( +-[A-Za-z0-9-]+)*( +[^ ;|&-][^ ;|&]*)? +\+HEAD([[:space:];|&)"'"'"']|$)'
+    'git( +-C +[^ ;|&]+)* +push( +[^ ;|&]+)* +["'"'"'\\]*\+(main|master)([^A-Za-z0-9_./:~^@-]|$)'
+    # f inside a short-option cluster (-uf, -fu) is -f (#17809): with main or
+    # master as the refspec it is the forced push to the protected branch (an
+    # f after o is the value of -o, not a flag)
+    'git( +-C +[^ ;|&]+)* +push( +-[A-Za-z0-9-]+)* +-[A-NP-Za-np-z0-9]*f[A-Za-z0-9]*( +-[A-Za-z0-9-]+)*( +[^ ;|&]+)? +(main|master)([^A-Za-z0-9_./:~^@-]|$)'
 )
 
 # gc_parse_line <raw line> — splits a corpus row into expect area cmd mounts cwd

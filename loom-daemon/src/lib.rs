@@ -163,6 +163,9 @@ pub mod capacity;
 /// The `loom:cargo-target-dir` guard: deny a cargo build into an unowned target dir (#11582).
 pub mod cargo_target_guard;
 pub mod champion_hold;
+/// Test-only gate for the `(warn-only)` contract of `ci-daily.yml` (#17812).
+#[cfg(test)]
+mod ci_daily_warn_only_tests;
 /// Claim liveness from the label registry's `stale_after_minutes` (#11898).
 pub mod claim_liveness;
 pub mod claim_reconciliation;

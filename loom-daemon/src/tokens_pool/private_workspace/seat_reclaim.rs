@@ -59,6 +59,10 @@
 //!   clone is never removed. Before the object store goes, the pass also
 //!   proves the clone's own root-level refs and reflogs published, by the
 //!   same rule as a worktree's (#17513). Each window resolves to `0` = off.
+//!   Both keep a clone that holds a Git repository of its own (#17657), by
+//!   the search the worktree path runs: either removal would delete the
+//!   repository with the clone, whether it was there all along or appeared
+//!   in an already evicted clone since.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -1338,16 +1342,7 @@ fn inspect_entry(
             // directory is deleted with the checkout and exists nowhere
             // else. The search reads every directory of the checkout, so it
             // runs last, for a checkout the size walk below reads anyway.
-            let nested = match repository::nested_repository(canonical) {
-                None => None,
-                Some(repository::NestedRepository::Found(path)) => {
-                    Some(format!("contains a nested Git repository ({path})"))
-                }
-                Some(repository::NestedRepository::Unreadable { path, error }) => {
-                    Some(format!("nested Git repository check incomplete ({path}: {error})"))
-                }
-            };
-            if let Some(reason) = nested {
+            if let Some(reason) = nested_repository_reason(canonical) {
                 preserve(outcome, id, &reason);
                 return Ok(false);
             }
@@ -1588,6 +1583,17 @@ fn unclean_reason(
     if repository::has_unpublished_refs(canonical, remove_whole)? {
         return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
+    // What status cannot see, at either window (#17657): the working tree
+    // an eviction removes, and the clone a removal removes with it, hold a
+    // repository under an ignored directory that exists nowhere else — one
+    // that was there all along, or one that appeared in an already evicted
+    // clone since. The search reads every directory of the clone, so it runs
+    // after the Git gates above, before the size walk below reads the clone
+    // again anyway, and inside the inspection the caller measures before it
+    // last reads its budget (#17653).
+    if let Some(reason) = nested_repository_reason(canonical) {
+        return Ok(Some(format!("{reason} ({rel})")));
+    }
     if !remove_whole {
         return Ok(None);
     }
@@ -1620,6 +1626,23 @@ fn unclean_reason(
         }
     };
     Ok(kept)
+}
+
+/// The preserve wording for a Git repository that removing `checkout` would
+/// delete, which the checkout's own status never reports (#17651), or for a
+/// search that could not finish; `None` when the checkout holds none. The
+/// worktree path reports it beside the checkout's name
+/// ([`SeatReclaimOutcome::checkouts`]); each clone window appends the clone.
+fn nested_repository_reason(checkout: &Path) -> Option<String> {
+    match repository::nested_repository(checkout) {
+        None => None,
+        Some(repository::NestedRepository::Found(path)) => {
+            Some(format!("contains a nested Git repository ({path})"))
+        }
+        Some(repository::NestedRepository::Unreadable { path, error }) => {
+            Some(format!("nested Git repository check incomplete ({path}: {error})"))
+        }
+    }
 }
 
 /// The idle gate both clone windows share: `None` when the clone's identity
@@ -9525,6 +9548,394 @@ mod tests {
             "a symlink is never followed or removed"
         );
         assert!(elsewhere.join("keep").is_file());
+    }
+
+    // ===================================================================
+    // Repositories nested in an idle clone (#17657)
+    // ===================================================================
+
+    /// The slugs of the nested-repository fixture, each named for the Git
+    /// form planted under its ignored `target/probe`: the control last.
+    const NESTED_FORMS: [&str; 4] = ["git-directory", "git-file", "bare", "build-output"];
+    const NESTED_REASON: &str = "contains a nested Git repository (target/probe)";
+
+    /// An additional clone of the fixture and what a pass must leave alone.
+    struct NestedClone {
+        form: &'static str,
+        clone: PathBuf,
+        record: PathBuf,
+        probe: PathBuf,
+        /// What the nested `main` resolved to when the fixture was planted.
+        tip: String,
+    }
+
+    /// Plant under `clone`'s ignored `target/probe` the Git form `form`
+    /// names: a repository with a `.git` directory, a checkout whose `.git`
+    /// file points at metadata outside the clone, a bare repository with a
+    /// local branch tip, or — the control — ordinary build output.
+    fn plant_nested_repository(
+        volume: &Volume,
+        form: &'static str,
+        clone: &Path,
+        record: &Path,
+        remote: &Path,
+    ) -> NestedClone {
+        ignore_locally(clone, "target/");
+        let target = clone.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let probe = target.join("probe");
+        match form {
+            "git-directory" => {
+                raw_git(&target, &["init", "-b", "main", "probe"]);
+            }
+            "git-file" => {
+                let external = volume._temp.path().join("external.git");
+                raw_git(
+                    &target,
+                    &[
+                        "init",
+                        "-b",
+                        "main",
+                        "--separate-git-dir",
+                        external.to_str().unwrap(),
+                        "probe",
+                    ],
+                );
+            }
+            "bare" => {
+                raw_git(&target, &["clone", "--bare", remote.to_str().unwrap(), "probe"]);
+            }
+            _ => {}
+        }
+        let tip = if form == "build-output" {
+            std::fs::create_dir_all(probe.join("debug")).unwrap();
+            std::fs::write(probe.join("debug/app.o"), "ordinary build output").unwrap();
+            String::new()
+        } else {
+            if form != "bare" {
+                // A commit and a later edit that exist nowhere else.
+                configure(&probe);
+                std::fs::write(probe.join("note.md"), "committed\n").unwrap();
+                raw_git(&probe, &["add", "."]);
+                raw_git(&probe, &["commit", "-m", "inner"]);
+                std::fs::write(probe.join("note.md"), "edited\n").unwrap();
+            }
+            raw_git(&probe, &["rev-parse", "refs/heads/main"])
+        };
+        NestedClone {
+            form,
+            clone: clone.to_path_buf(),
+            record: record.to_path_buf(),
+            probe,
+            tip,
+        }
+    }
+
+    impl NestedClone {
+        /// The clone and its identity record are still there, the nested
+        /// branch resolves to the tip it did, and each nested checkout keeps
+        /// its uncommitted edit.
+        fn assert_intact(&self) {
+            assert!(self.clone.join(".git").is_dir(), "{}: the clone stays", self.form);
+            assert!(self.record.is_file(), "{}: the identity record stays", self.form);
+            assert_eq!(
+                raw_git(&self.probe, &["rev-parse", "refs/heads/main"]),
+                self.tip,
+                "{}: the nested branch resolves to its original tip",
+                self.form
+            );
+            if self.form != "bare" {
+                assert_eq!(
+                    std::fs::read_to_string(self.probe.join("note.md")).unwrap(),
+                    "edited\n",
+                    "{}: the nested checkout keeps its uncommitted edit",
+                    self.form
+                );
+                assert_eq!(
+                    raw_git(&self.probe, &["status", "--porcelain"]),
+                    "M note.md",
+                    "{}",
+                    self.form
+                );
+            }
+        }
+
+        /// The clone's own working tree is still materialized.
+        fn assert_tree_materialized(&self) {
+            assert!(!repository::is_tree_evicted(&self.clone), "{}", self.form);
+            assert_eq!(
+                std::fs::read_to_string(self.clone.join("fixture")).unwrap(),
+                format!("payload-{}", self.form),
+                "{}: the outer tracked file stays",
+                self.form
+            );
+        }
+
+        /// The preserve wording naming this clone and the nested repository.
+        fn kept_as(&self, reason: &str) -> String {
+            format!("{reason} (work/{})", self.form)
+        }
+    }
+
+    /// What the pass reports for the nested forms of `clones` under
+    /// `reason`: which clone it meets first is the directory listing's
+    /// order, so the expected wording is sorted.
+    fn nested_preserved(clones: &[NestedClone], reason: &str) -> Vec<String> {
+        let mut expected: Vec<String> = clones
+            .iter()
+            .filter(|clone| clone.form != "build-output")
+            .map(|clone| clone.kept_as(reason))
+            .collect();
+        expected.sort();
+        expected
+    }
+
+    fn sorted(mut lines: Vec<String>) -> Vec<String> {
+        lines.sort();
+        lines
+    }
+
+    /// #17657: a tree eviction removed the working tree of an idle clone
+    /// together with any Git repository under an ignored directory — the
+    /// only copy of its commits and edits, which the clone's own status
+    /// never lists. Each nested form keeps the clone's working tree at the
+    /// first window, the report naming the clone and the repository; the
+    /// control, holding only ordinary ignored build output, is still
+    /// evicted, and the report records that too.
+    #[test]
+    fn a_nested_repository_keeps_an_idle_clones_working_tree() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let clones: Vec<NestedClone> = NESTED_FORMS
+            .into_iter()
+            .map(|form| {
+                let (clone, record, remote) = volume.additional_clone(form);
+                let planted = plant_nested_repository(&volume, form, &clone, &record, &remote);
+                assert!(clean_to_git(&clone), "{form}: the clone's status sees nothing");
+                set_mtime(&record, now - Duration::days(10));
+                planted
+            })
+            .collect();
+        assert!(clones[0].probe.join(".git").is_dir() && clones[1].probe.join(".git").is_file());
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (outcome.trees_scanned, outcome.trees_removed, outcome.trees_failed),
+            (4, 1, 0),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.clones_scanned, 0, "{outcome:?}");
+        let (control, nested) = clones.split_last().unwrap();
+        assert_eq!(
+            sorted(outcome.trees_preserved.clone()),
+            nested_preserved(nested, NESTED_REASON),
+            "{outcome:?}"
+        );
+        for kept in nested {
+            kept.assert_tree_materialized();
+            kept.assert_intact();
+        }
+        assert!(
+            repository::is_tree_evicted(&control.clone),
+            "ordinary ignored build output keeps nothing: {outcome:?}"
+        );
+        assert!(!control.probe.exists());
+        assert!(control.record.is_file(), "a tree eviction keeps the identity record");
+        assert_eq!(
+            outcome.removed,
+            vec![RemovedItem {
+                kind: "tree".into(),
+                path: "work/build-output".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(outcome.tree_bytes),
+            }]
+        );
+    }
+
+    /// #17657: a whole-clone removal did the same to a repository that
+    /// appeared in an already evicted clone, and took `.git` and the
+    /// identity record with it. Each nested form keeps the clone whole at
+    /// the second window, the report naming the clone and the repository;
+    /// the control's recreated build output keeps nothing, and the report
+    /// records that too.
+    #[test]
+    fn a_nested_repository_that_appeared_in_an_evicted_clone_keeps_the_clone_whole() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let prepared: Vec<(&'static str, PathBuf, PathBuf, PathBuf)> = NESTED_FORMS
+            .into_iter()
+            .map(|form| {
+                let (clone, record, remote) = volume.additional_clone(form);
+                set_mtime(&record, now - Duration::days(10));
+                (form, clone, record, remote)
+            })
+            .collect();
+        // Day 10: every working tree goes; nothing nested sits in them yet.
+        let first = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+        assert_eq!((first.trees_scanned, first.trees_removed), (4, 4), "{first:?}");
+        assert!(prepared
+            .iter()
+            .all(|(_, clone, _, _)| repository::is_tree_evicted(clone)));
+
+        // A repository appears in each evicted clone before the second window.
+        let clones: Vec<NestedClone> = prepared
+            .into_iter()
+            .map(|(form, clone, record, remote)| {
+                plant_nested_repository(&volume, form, &clone, &record, &remote)
+            })
+            .collect();
+        for clone in &clones {
+            assert!(
+                repository::worktree_status(&clone.clone)
+                    .unwrap()
+                    .is_empty(),
+                "{}: the clone's status sees nothing",
+                clone.form
+            );
+            set_mtime(&clone.record, now - Duration::days(31));
+        }
+
+        let second = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!((second.trees_scanned, second.trees_removed), (0, 0), "{second:?}");
+        assert_eq!(
+            (second.clones_scanned, second.clones_removed, second.clones_failed),
+            (4, 1, 0),
+            "{second:?}"
+        );
+        let (control, nested) = clones.split_last().unwrap();
+        assert_eq!(
+            sorted(second.clones_preserved.clone()),
+            nested_preserved(nested, NESTED_REASON),
+            "{second:?}"
+        );
+        for kept in nested {
+            kept.assert_intact();
+        }
+        assert!(
+            !control.clone.exists(),
+            "recreated ordinary build output keeps nothing, .git included: {second:?}"
+        );
+        assert!(!control.record.exists(), "the identity record goes with it");
+        assert_eq!(
+            second.removed,
+            vec![RemovedItem {
+                kind: "clone".into(),
+                path: "work/build-output".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(second.clone_bytes),
+            }]
+        );
+    }
+
+    /// #17657: a directory the search cannot read may hold a repository, so
+    /// the clone stays at both windows and the report says the check was
+    /// incomplete and where. A superuser lists any directory, finds the
+    /// repository, and keeps the clone for that instead.
+    #[test]
+    fn a_directory_the_nested_repository_search_cannot_read_keeps_the_clone_at_both_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        // Only a clone an earlier pass evicted is a candidate for whole
+        // removal; the other still has its working tree.
+        let (whole, whole_record, _) = volume.additional_clone("sealed-whole");
+        set_mtime(&whole_record, now - Duration::days(10));
+        let evicted = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+        assert_eq!((evicted.trees_scanned, evicted.trees_removed), (1, 1), "{evicted:?}");
+        let (tree, tree_record, _) = volume.additional_clone("sealed-tree");
+
+        let seal = |mode| {
+            for clone in [&tree, &whole] {
+                std::fs::set_permissions(
+                    clone.join("target/sealed"),
+                    std::fs::Permissions::from_mode(mode),
+                )
+                .unwrap();
+            }
+        };
+        for clone in [&tree, &whole] {
+            ignore_locally(clone, "target/");
+            raw_git(clone, &["init", "-b", "main", "target/sealed/probe"]);
+        }
+        seal(0o000);
+        let expected = if std::fs::read_dir(tree.join("target/sealed")).is_ok() {
+            "contains a nested Git repository (target/sealed/probe)"
+        } else {
+            "nested Git repository check incomplete (target/sealed: Permission denied (os error 13))"
+        };
+        set_mtime(&tree_record, now - Duration::days(10));
+        set_mtime(&whole_record, now - Duration::days(31));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        );
+        seal(0o755);
+        let outcome = outcome.unwrap();
+
+        // Only the clone with its working tree is a tree candidate; the
+        // evicted one is evaluated for whole removal alone.
+        assert_eq!((outcome.trees_scanned, outcome.trees_removed), (1, 0), "{outcome:?}");
+        assert_eq!((outcome.clones_scanned, outcome.clones_removed), (1, 0), "{outcome:?}");
+        assert!(outcome.removed.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.trees_preserved,
+            [format!("{expected} (work/sealed-tree)")],
+            "{outcome:?}"
+        );
+        assert_eq!(
+            outcome.clones_preserved,
+            [format!("{expected} (work/sealed-whole)")],
+            "{outcome:?}"
+        );
+        for (clone, record) in [(&tree, &tree_record), (&whole, &whole_record)] {
+            assert!(clone.join(".git").is_dir(), "{}: the clone stays", clone.display());
+            assert!(record.is_file(), "{}: the identity record stays", clone.display());
+            assert!(
+                clone.join("target/sealed/probe/.git/HEAD").is_file(),
+                "nothing under the sealed directory was touched"
+            );
+        }
+        assert!(tree.join("fixture").is_file(), "the outer tracked file stays");
     }
 
     // ===================================================================
