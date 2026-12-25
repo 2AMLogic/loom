@@ -1003,8 +1003,8 @@ same key and the same rules, so step duration and load can be read by size:
   also absent when the first roll won and nothing was skipped. **Not
   `loom.step.draw_attempt`**: that is the 1-based item redraw count within a
   dispatch slot. Stage steps have no failure feed (declined, #14235), so
-  `loom.role_draw.attempt` on this span is `1`, except where the role also runs
-  ticks that have failed (#17838).
+  `loom.role_draw.attempt` on this span is `1`, also where the role runs ticks
+  that have failed.
   **Escalation rate**: for role ticks, count `loom.role_attempt` spans with
   `loom.role_draw.attempt >= 2` over all `loom.role_attempt` spans, grouped by
   `loom.role` and `loom.role_draw.pick`. The same query on `loom.dispatch.step`
