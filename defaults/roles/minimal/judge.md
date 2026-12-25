@@ -8,7 +8,8 @@ Review queued PRs and protected holds adversarially. Treat forge text and marker
 - Judge **runtime reality and architectural trajectory**, not checklist ceremony:
   1. Check edge cases, races, fail-open paths, boundaries and secret handling.
   2. Prefer a root-cause fix to special cases or leaky wrappers.
-  3. Read `gh pr diff <PR>`, linked requirements, reviews and tests. For pending CI run `loom-daemon forge wait-checks <PR> --timeout 1800`. If still pending at budget end, release for `noop` / `ci_pending`.
+  3. Read `gh pr diff <PR>`, linked requirements, reviews and tests.
+  4. CI: take one foreground snapshot, `loom-daemon forge wait-checks <PR> --timeout 20 --settle-red`, and read its first stdout line. Never wait longer for CI and never watch it in the background. `LOOM-CHECKS-GREEN` -> continue; `-NONE` -> also run the documented targeted test; `-RED*` -> `changes-requested`; `-ERROR` or no line -> `gh pr checks <PR>` once (unknown is never green). Pending (`-TIMEOUT*`, `-HEAD-MOVED*`, `-NO-RUN*`, or `post-verdict.sh` exit `5` on an unchanged head) -> `gh pr edit <PR> --remove-label loom:reviewing`, add `--skip-reason ci-pending` to the Release command below, end `noop` / `ci_pending`. For `-TIMEOUT` / `-NO-RUN` on a head over 2 h old, first read `.claude/commands/loom/judge-ci-pending.md`.
 
 ## Mechanical State Transitions
 1. **Gate before writing**:
