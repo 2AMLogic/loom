@@ -7,7 +7,7 @@
 //! no later pass can take a dirty checkout for a clean one. Every question
 //! that cannot be answered keeps the folder.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
@@ -62,6 +62,10 @@ pub(super) fn free_idle_targets(
     rule: &IdleRule<'_>,
     outcome: &mut SeatReclaimOutcome,
 ) {
+    // A stale gitdir back-pointer can name a locked checkout through an
+    // unlocked row. Resolve every row before acting on any of them. Only a
+    // single unlocked registration can vouch for a directory.
+    let mut registrations = BTreeMap::new();
     for (clone, entry) in clones
         .iter()
         .flat_map(|clone| clone.entries.iter().map(move |entry| (clone, entry)))
@@ -73,8 +77,20 @@ pub(super) fn free_idle_targets(
         let Ok(checkout) = entry.path.canonicalize() else {
             continue;
         };
+        if checkout.starts_with(root) {
+            registrations
+                .entry(checkout)
+                .and_modify(|owner| *owner = None)
+                .or_insert((!entry.locked).then_some(clone));
+        }
+    }
+    for (checkout, owner) in registrations {
+        if rule.budget.exhausted() {
+            outcome.budget_exhausted = true;
+            return;
+        }
         let target = checkout.join("target");
-        if entry.locked || !checkout.starts_with(root) || !is_real_dir(&target) {
+        if !is_real_dir(&target) {
             continue;
         }
         let folders = generated_folders(&target);
@@ -83,14 +99,17 @@ pub(super) fn free_idle_targets(
         }
         let rel = relative(root, &target);
         outcome.scratch_scanned += 1;
-        let registered = checkout == clone.path
-            || gitfile_owner(&checkout, clones).is_some_and(|owner| owner.path == clone.path);
-        let kept = if !registered {
-            Some("checkout registration cannot be verified".to_owned())
-        } else if surviving.contains(&target) {
-            Some("contains a registered worktree".to_owned())
-        } else {
-            keep_reason(&checkout, rule)
+        let kept = match owner {
+            None => Some("checkout registration locked or ambiguous".to_owned()),
+            Some(clone)
+                if checkout != clone.path
+                    && gitfile_owner(&checkout, clones)
+                        .is_none_or(|owner| owner.path != clone.path) =>
+            {
+                Some("checkout registration cannot be verified".to_owned())
+            }
+            _ if surviving.contains(&target) => Some("contains a registered worktree".to_owned()),
+            _ => keep_reason(&checkout, rule),
         };
         if let Some(reason) = kept {
             log::debug!("seat_reclaim: kept {rel}: {reason}");
@@ -105,7 +124,22 @@ pub(super) fn free_idle_targets(
                 outcome.budget_exhausted = true;
                 break;
             }
-            let bytes = freed_bytes(&folder).unwrap_or(0);
+            let bytes = match freed_bytes(&folder) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    outcome
+                        .trees_preserved
+                        .push(format!("build output kept, cannot measure folder: {error} ({rel})"));
+                    break;
+                }
+            };
+            #[cfg(test)]
+            super::tests::removal_measured(rule.budget);
+            // Measuring can itself consume the remaining turn.
+            if rule.budget.exhausted() {
+                outcome.budget_exhausted = true;
+                break;
+            }
             if let Err(error) = std::fs::remove_dir_all(&folder) {
                 outcome
                     .trees_preserved
@@ -142,12 +176,10 @@ fn keep_reason(checkout: &Path, rule: &IdleRule<'_>) -> Option<String> {
     {
         return Some("checkout in use".into());
     }
-    let idle = crate::fs_util::newest_mtime_and_size(&target).is_ok_and(|(newest, _)| {
-        let age_secs = (rule.now - newest).num_seconds();
-        crate::scratch_reclaim::is_reclaimable_age(age_secs, rule.max_age_secs)
-    });
-    if !idle {
-        return Some("used recently".into());
+    match target_is_old(&target, rule) {
+        Ok(true) => {}
+        Ok(false) => return Some("used recently".into()),
+        Err(error) => return Some(format!("age scan incomplete: {error}")),
     }
     if let Err(reason) = git_ignores_target(checkout, rule.budget) {
         return Some(reason);
@@ -162,6 +194,25 @@ fn keep_reason(checkout: &Path, rule: &IdleRule<'_>) -> Option<String> {
         Some(true) => Some("a process uses it".into()),
         None => Some("a process using it cannot be ruled out".into()),
     }
+}
+
+/// Unlike the best-effort scratch size estimate, this gate needs an age
+/// for every entry. Keep only one directory open and never follow links.
+fn target_is_old(target: &Path, rule: &IdleRule<'_>) -> std::io::Result<bool> {
+    let mut newest = std::fs::symlink_metadata(target)?.modified()?;
+    let mut dirs = vec![target.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            newest = newest.max(meta.modified()?);
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    let age_secs = (rule.now - DateTime::<Utc>::from(newest)).num_seconds();
+    Ok(crate::scratch_reclaim::is_reclaimable_age(age_secs, rule.max_age_secs))
 }
 
 /// `Ok` only when Git, run in `checkout`, reports that directory as its top
@@ -232,7 +283,14 @@ fn git(checkout: &Path, args: &[&str], budget: &Budget) -> Result<Vec<u8>, Strin
         GIT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
     });
     match run_bounded(command, timeout) {
-        Ok(Completion::Exited(output)) if output.status.success() => Ok(output.stdout),
+        // Even a successful status can fall back to a lower-priority
+        // exclude rule when Git cannot read .gitignore.
+        Ok(Completion::Exited(output)) if output.status.success() => {
+            if !output.stderr.is_empty() {
+                return Err(format!("git {} reported a diagnostic", args[0]));
+            }
+            Ok(output.stdout)
+        }
         _ => Err(format!("git {} gave no answer", args[0])),
     }
 }

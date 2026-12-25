@@ -230,6 +230,16 @@ fn only_the_bytes_that_come_back_are_counted() {
 
 // --- What Git says ------------------------------------------------------
 
+/// Git still prints the expected ignored entry using info/exclude when it
+/// warns that it could not read the checkout's higher-priority rules.
+#[test]
+fn a_git_warning_keeps_the_target_even_on_success() {
+    keeps("git status reported a diagnostic", |path| {
+        symlink(".gitignore", path.join(".gitignore")).unwrap();
+        vec![put(&path.join("target/debug/deps/notes.txt"), WORK)]
+    });
+}
+
 #[test]
 fn a_target_git_does_not_ignore_as_a_whole_is_kept() {
     let _fork = super::super::super::tests::fork_guard();
@@ -486,10 +496,37 @@ fn nothing_is_removed_through_a_symlink() {
 #[test]
 fn a_recent_write_anywhere_in_target_keeps_it() {
     keeps("used recently", |path| {
-        let fresh = put(&path.join("target/debug/build/api-1/out/generated.rs"), WORK);
+        // A recursive walk that holds its parents open misses this file
+        // under a low descriptor limit.
+        let deep = path.join("target/debug/build").join("d/".repeat(48));
+        let fresh = put(&deep.join("generated.rs"), WORK);
         set_mtime(&fresh, later() - Duration::hours(2));
         vec![fresh]
     });
+}
+
+#[test]
+fn an_incomplete_age_scan_keeps_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let hidden = path.join("target/debug/build/hidden");
+    let fresh = put(&hidden.join("draft"), WORK);
+    set_mtime(&fresh, later() - Duration::hours(2));
+    let original = hidden.metadata().unwrap().permissions();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0)).unwrap();
+    let unreadable = std::fs::read_dir(&hidden).is_err();
+    let outcome = pass(&volume, false);
+    std::fs::set_permissions(&hidden, original).unwrap();
+    let reason = if unreadable {
+        "age scan incomplete"
+    } else {
+        "used recently"
+    };
+    assert!(outcome.trees_preserved.join("\n").contains(reason), "{outcome:?}");
+    assert_eq!(targets_freed(&outcome), 0);
+    assert_eq!(std::fs::read_to_string(fresh).unwrap(), WORK);
 }
 
 #[test]
@@ -507,6 +544,25 @@ fn a_locked_checkout_keeps_its_target() {
     let (volume, path) = ignored();
     raw_git(&path, &["worktree", "lock", &path.to_string_lossy()]);
     assert_kept(&volume, true, &[path.join("target/debug/deps/generated")], "");
+}
+
+#[test]
+fn a_stale_registration_cannot_bypass_a_checkout_lock() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    raw_git(&path, &["worktree", "lock", &path.to_string_lossy()]);
+    volume.worktree("stale", true);
+    // Both registrations now name the locked checkout. Its .git file
+    // still points back to the locked row.
+    put(
+        &volume.repo().join(".git/worktrees/stale/gitdir"),
+        &format!("{}/.git\n", path.display()),
+    );
+    let entries = repository::worktree_entries(&volume.repo()).unwrap();
+    let matching: Vec<_> = entries.iter().filter(|e| e.path == path).collect();
+    assert_eq!(matching.len(), 2);
+    assert_ne!(matching[0].locked, matching[1].locked);
+    assert_kept(&volume, false, &[path.join("target/debug/deps/generated")], "ambiguous");
 }
 
 #[test]
@@ -552,6 +608,20 @@ fn a_budget_spent_during_inspection_starts_no_removal() {
     assert_eq!(targets_freed(&outcome), 0, "{outcome:?}");
     assert!(outcome.trees_preserved.is_empty(), "every rule held: {outcome:?}");
     assert!(path.join("target/debug/.fingerprint/generated").exists());
+}
+
+#[test]
+fn a_budget_spent_measuring_a_folder_stops_before_its_removal() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    for nth in [1, 2] {
+        let outcome = pass_with(&volume, false, &spent_while_measuring(nth), &|_| Some(false));
+        assert!(outcome.budget_exhausted, "{outcome:?}");
+        assert_eq!(targets_freed(&outcome), nth - 1);
+        assert_eq!(outcome.scratch_bytes, ((nth - 1) * "output".len()) as u64);
+        assert_eq!(path.join("target/debug/.fingerprint/generated").exists(), nth == 1);
+        assert!(path.join("target/debug/build/generated").exists());
+    }
 }
 
 // --- Inherited Git settings ---------------------------------------------
