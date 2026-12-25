@@ -5212,9 +5212,10 @@ The JSON body contains:
   `(unattributed)`.
 - `repo` / `repo_visibility`: `owner/repo` and `public` / `private`, when the
   workspace's slug is already resolved (never fetched for this record).
-- `role`: the role the scope ran. This is the live role run's role, else
-  `sweep` for an issue-lock scope, else `unknown`. It is never parsed from the
-  unit name.
+- `role`: the issue step's role from its claim lock (for example, `builder`),
+  or the role of a live role run. An issue lock without a matching issue step
+  falls back to `sweep`. Other unidentified scopes use `unknown`. The daemon
+  never infers a role from a unit name.
 - `issue`: the claimed issue, for an issue-lock scope.
 - `limit_bytes`: the applied `MemoryMax` (the scope's `memory.max`); absent when
   the scope had none.

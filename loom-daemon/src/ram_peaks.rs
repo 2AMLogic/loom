@@ -61,7 +61,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// History key for a live agent scope that maps to no managed workspace.
 pub const UNATTRIBUTED_REPO: &str = "(unattributed)";
 
-/// Unit-name prefix every `spawn-claude.sh` agent scope carries (#6129).
+/// Unit-name prefix shared by Claude and native worker scopes (#6129, #16272).
 pub const AGENT_SCOPE_PREFIX: &str = "loom-agent-";
 
 /// Prefix of `spawn-claude.sh`'s throwaway probe scopes, which are not agents.
@@ -88,7 +88,7 @@ pub struct InFlight {
     pub issue: Option<u32>,
     pub peak_bytes: u64,
     pub current_bytes: u64,
-    /// The role of a role-agent scope, when known (`judge`, `doctor`, …).
+    /// The issue step's or role agent's role, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Consecutive ticks the scope's cgroup could not be read.
@@ -302,7 +302,7 @@ pub fn host_backstop_mb() -> Option<u64> {
     crate::ram_scope_limit::backstop_mb(crate::ram_scope_limit::host_total_mb())
 }
 
-/// The role an ended scope ran: the live role run's role
+/// The role from the issue step's claim lock or the live role run
 /// ([`attach_roles`]), else `sweep` for an issue-lock scope, else `unknown`.
 /// Never parsed from the unit name, so a label value is always a known role.
 #[must_use]
@@ -522,7 +522,7 @@ pub struct LiveScope {
     pub repo: String,
     /// `None` for a scope found only by [`discover_scopes`] (a role agent).
     pub issue: Option<u32>,
-    /// The role of a role-agent scope, when known ([`attach_roles`]).
+    /// The issue step's role from the lock, or a live role run's ([`attach_roles`]).
     pub role: Option<String>,
 }
 
@@ -610,25 +610,21 @@ pub fn observe_samples(
             }
             continue;
         };
-        let prev = store.inflight.get(&l.scope);
-        let prev_peak = prev.map_or(0, |f| f.peak_bytes);
+        let f = store.inflight.entry(l.scope.clone()).or_default();
+        // A step's lock can disappear before systemd collects its cgroup.
+        // Keep the lock's attribution on a final discovery-only sample.
+        if l.issue.is_some() || f.issue.is_none() {
+            f.repo.clone_from(&l.repo);
+            f.issue = l.issue;
+            f.role.clone_from(&l.role);
+        }
+        f.peak_bytes = f.peak_bytes.max(sample.peak);
+        f.current_bytes = sample.current;
+        f.unreadable_ticks = 0;
+        f.limit_bytes = sample.limit;
         // `memory.events` counters are monotonic; never let a reset read lose one.
-        let events_max = sample.events.max.max(prev.map_or(0, |f| f.events_max));
-        let oom_kills = sample.events.oom_kill.max(prev.map_or(0, |f| f.oom_kills));
-        store.inflight.insert(
-            l.scope.clone(),
-            InFlight {
-                repo: l.repo.clone(),
-                issue: l.issue,
-                peak_bytes: sample.peak.max(prev_peak),
-                current_bytes: sample.current,
-                role: l.role.clone(),
-                unreadable_ticks: 0,
-                limit_bytes: sample.limit,
-                events_max,
-                oom_kills,
-            },
-        );
+        f.events_max = f.events_max.max(sample.events.max);
+        f.oom_kills = f.oom_kills.max(sample.events.oom_kill);
     }
     let gone: Vec<String> = store
         .inflight
@@ -946,11 +942,14 @@ pub fn live_scopes(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for a in sr.in_flight_snapshot() {
             if let Some(scope) = a.scope_unit {
+                let role = crate::step_role::StepRole::parse_sweep_id(&a.sweep_id)
+                    .filter(|(role, item)| *item == a.issue && !role.acts_on_pr())
+                    .map(|(role, _)| role.role_name().to_owned());
                 out.push(LiveScope {
                     scope,
                     repo: repo_key(root),
                     issue: Some(a.issue),
-                    role: None,
+                    role,
                 });
             }
         }
@@ -1129,6 +1128,84 @@ mod tests {
             std::fs::write(s.join("cgroup.procs"), procs).unwrap();
         }
         d
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn opencode_builder_peak_names_the_step_and_issue() {
+        use crate::event_bus::EventBus;
+        use crate::step_role::StepRole;
+        use crate::sweep_registry::{
+            generate_sweep_id, resume_handle::DispatchSession, test_support::write_lock_owner,
+            SweepRegistry, SweepRegistryConfig,
+        };
+        use crate::telemetry::TelemetryRecord;
+        use crate::types::SweepKind;
+        use crate::workspace_pool::WorkspacePool;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let id = generate_sweep_id(&SweepKind::Step {
+            item: 16276,
+            role: StepRole::Builder,
+        });
+        let session = DispatchSession::new(&id, &root, Some("opencode")).unwrap();
+        let unit = session.scope_unit.as_deref().unwrap();
+        let registry = SweepRegistry::shared(SweepRegistryConfig::new(root.clone()));
+        {
+            let reg = registry.lock().unwrap();
+            write_lock_owner(&reg, 16276, &id, std::process::id());
+            reg.stamp_resume_handle_in_lock(16276, &session, None, None);
+        }
+        let pool = Arc::new(WorkspacePool::new(
+            Arc::new(EventBus::new()),
+            tokio::runtime::Handle::current(),
+        ));
+        pool.seed(root.clone(), registry);
+        let live = live_scopes(&pool, std::slice::from_ref(&root));
+
+        // A step gone before the first readable sample has no measured peak.
+        let mut store = Store::default();
+        observe(&mut store, &live, |_| None);
+        assert!(observe(&mut store, &[], |_| None).is_empty());
+
+        let slice = fake_slice(&[(unit, 17 * GIB, GIB, &[])]);
+        observe_samples(&mut store, &live, |s| read_scope_sample(slice.path(), s), None);
+        let ended = observe(&mut store, &[], |_| None);
+        let (_, captured) = crate::observability::ops::capture::capture(|| {
+            for scope in &ended {
+                emit_ended(scope, &[]);
+            }
+        });
+        let [TelemetryRecord::ScopeMemory(record)] = captured.records.as_slice() else {
+            panic!("expected one scope.memory record");
+        };
+        assert_eq!(record.scope, unit);
+        assert_eq!(record.issue, Some(16276));
+        assert_eq!(record.role, "builder");
+        assert_eq!(record.peak_bytes, 17 * GIB);
+        assert_eq!(store.repos[&repo_key(&root)], vec![17 * GIB]);
+    }
+
+    #[test]
+    fn a_final_sample_after_lock_release_keeps_the_issue_attribution() {
+        let unit = "loom-agent-step-builder-1-123.scope";
+        let mut claimed = live(unit, "repo");
+        claimed.role = Some("builder".into());
+        let mut store = Store::default();
+        observe(&mut store, &[claimed], |_| Some((GIB, GIB)));
+
+        // systemd can still expose the unit with no remaining processes.
+        let slice = fake_slice(&[(unit, 2 * GIB, 0, &[])]);
+        let found = discover_scopes(slice.path(), &[], &[], |_| None);
+        assert_eq!(found[0].repo, UNATTRIBUTED_REPO);
+        observe(&mut store, &found, |s| read_scope(slice.path(), s));
+        let ended = observe(&mut store, &[], |_| None);
+        assert_eq!(ended[0].issue, Some(1));
+        assert_eq!(ended[0].role.as_deref(), Some("builder"));
+        assert_eq!(ended[0].repo, "repo");
+        assert_eq!(store.repos["repo"], vec![2 * GIB]);
     }
 
     #[test]
