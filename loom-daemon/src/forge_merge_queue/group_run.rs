@@ -34,7 +34,8 @@ use crate::telemetry::kinds::merge_queue_regime::{MergeQueueRegimeRecord, QueueR
 pub enum RunOutcome {
     /// The conclusion was reached and its status confirmed posted.
     Posted(GroupConclusion),
-    /// The writer's existing status on this commit confirms the same decision.
+    /// The status already on this commit confirms the same decision; for
+    /// `pending`, whatever its description says.
     Unchanged(GroupConclusion),
     /// The conclusion was reached but the status write was not confirmed.
     /// An earlier `success` on this group SHA may still satisfy the ruleset.
@@ -124,12 +125,16 @@ fn evaluate(
         }
     };
     let (state, desc) = status_for(&conclusion);
-    // GitHub caps statuses per commit and context. Only the expected App's
-    // status can confirm its decision; foreign or unreadable evidence requires a write.
+    // Each write spends the writer's daily `statuses` cap. Only the status the
+    // forge read vouches for can confirm a decision; foreign or unreadable
+    // evidence requires a write. A `pending` description only names what is
+    // still waited on, so a change there is logged, never re-posted (#17850).
     let shown: String = desc.chars().take(STATUS_DESCRIPTION_MAX).collect();
     let latest = forge.latest_writer_status(commit);
     evidence.prior_success = matches!(latest, Ok(Some((StatusState::Success, _))));
-    if matches!(latest, Ok(Some((s, d))) if s == state && d == shown) {
+    if matches!(latest, Ok(Some((s, d)))
+        if s == state && (state == StatusState::Pending || d == shown))
+    {
         return RunOutcome::Unchanged(conclusion);
     }
     match forge.post_status(commit, state, &desc) {
@@ -703,10 +708,68 @@ mod tests {
         assert!(f.posted.borrow().is_empty());
     }
 
+    /// #17850: one head that stays `pending` costs one write, however the set
+    /// of unfinished checks moves.
     #[test]
-    fn changed_state_or_description_or_unreadable_latest_still_posts() {
+    fn a_pending_group_is_written_once_while_the_unfinished_checks_change() {
+        let mut f = fake(Ok(vec![group()]), true);
+        let both = |a, b| States(Ok(vec![("ci".into(), a), ("lint".into(), b)]));
+        use CheckState::{Pending, Success};
+        for (i, st) in [
+            both(Pending, Pending),
+            both(Success, Pending),
+            both(Pending, Success),
+            States(Err("down".into())),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = run_group_check(&granted(), &f, st, &good, GC);
+            assert_eq!(matches!(r, RunOutcome::Posted(_)), i == 0, "{i}: {r:?}");
+            f.latest = Ok(Some((StatusState::Pending, "waiting on ci=Pending".into())));
+        }
+        assert_eq!(f.posted.borrow().len(), 1);
+    }
+
+    #[test]
+    fn every_change_of_state_still_posts() {
+        use StatusState::{Failure, Pending, Success};
+        let revoked = granted();
+        revoked.revoke(1).unwrap();
+        for (from, to) in [
+            (Pending, Success),
+            (Pending, Failure),
+            (Success, Failure),
+            (Success, Pending),
+        ] {
+            let mut f = fake(Ok(vec![group()]), true);
+            f.latest = Ok(Some((from, "authorized".into())));
+            let store = if to == Failure { &revoked } else { &granted() };
+            let checks = ci(if to == Pending {
+                CheckState::Pending
+            } else {
+                CheckState::Success
+            });
+            let r = run_group_check(store, &f, &checks, &good, GC);
+            assert!(matches!(r, RunOutcome::Posted(_)), "{from:?} -> {to:?}: {r:?}");
+            assert_eq!(last(&f), to, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_failure_description_still_posts() {
+        let s = granted();
+        s.revoke(1).unwrap();
+        let mut f = fake(Ok(vec![group()]), true);
+        f.latest = Ok(Some((StatusState::Failure, "#1: an earlier reason".into())));
+        let r = run_group_check(&s, &f, &ci(CheckState::Success), &good, GC);
+        assert!(matches!(r, RunOutcome::Posted(_)), "{r:?}");
+    }
+
+    #[test]
+    fn changed_state_or_unreadable_latest_still_posts() {
         for latest in [
-            Ok(Some((StatusState::Pending, "waiting on other=Pending".into()))),
+            Ok(Some((StatusState::Failure, "waiting on ci=Pending".into()))),
             Ok(Some((StatusState::Success, "waiting on ci=Pending".into()))),
             Ok(None),
             Err("statuses api down".to_string()),
