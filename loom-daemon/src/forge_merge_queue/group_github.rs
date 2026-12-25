@@ -39,6 +39,9 @@ pub trait GroupForge: StatusApi {
     /// State and description of the newest authorization status on `commit`,
     /// only when its creator is attributable to the configured publisher App.
     ///
+    /// A status command with no `statusCommandAppId` has no configured App, so
+    /// nothing is attributable there; it answers only [`standing_pending`].
+    ///
     /// # Errors
     ///
     /// The statuses could not be read or parsed.
@@ -81,6 +84,81 @@ pub fn parse_latest_status(
         .unwrap_or("")
         .to_string();
     Ok(Some((state, desc)))
+}
+
+/// The newest authorization status, when it is `pending` and no creator's
+/// newest one is anything else (#17850). `statuses` is the commit's complete
+/// listing, newest first.
+///
+/// This needs no publisher identity: whichever App the publisher or the ruleset
+/// is, its standing status is `pending` or absent, so another `pending` would
+/// change nothing. `None` otherwise: a `success` or `failure` still standing for
+/// any creator, or for one the listing does not name, may be the publisher's.
+///
+/// # Errors
+///
+/// A shape it cannot read.
+pub fn standing_pending(
+    statuses: &serde_json::Value,
+) -> Result<Option<(StatusState, String)>, String> {
+    let list = statuses.as_array().ok_or("unexpected statuses shape")?;
+    let mut rows = list.iter().filter(|s| {
+        s.get("context").and_then(serde_json::Value::as_str) == Some(REQUIRED_CHECK_CONTEXT)
+    });
+    let pending = |s: &serde_json::Value| {
+        s.get("state").and_then(serde_json::Value::as_str) == Some("pending")
+    };
+    let creator =
+        |s: &serde_json::Value| s.pointer("/creator/id").and_then(serde_json::Value::as_u64);
+    let Some(newest) = rows.next().filter(|s| pending(s)) else {
+        return Ok(None);
+    };
+    let mut seen: std::collections::HashSet<u64> = creator(newest).into_iter().collect();
+    for s in rows {
+        let id = creator(s);
+        // Superseded by the same creator's newer `pending`.
+        if id.is_some_and(|id| seen.contains(&id)) {
+            continue;
+        }
+        if !pending(s) {
+            return Ok(None);
+        }
+        seen.extend(id);
+    }
+    let desc = newest
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    Ok(Some((StatusState::Pending, desc.to_string())))
+}
+
+/// Page size and page bound of the commit-status listing. GitHub stores at most
+/// 1,000 statuses per commit and context.
+const STATUS_PAGE: usize = 100;
+const MAX_STATUS_PAGES: usize = 20;
+
+/// Every status on a commit, newest first, via `fetch` (given the page number
+/// from 1).
+///
+/// # Errors
+///
+/// A failed or unreadable page, or more pages than the bound: a partial listing
+/// could hide the publisher's standing status.
+fn read_statuses(
+    fetch: impl Fn(usize) -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_STATUS_PAGES {
+        let serde_json::Value::Array(rows) = fetch(page)? else {
+            return Err("unexpected statuses shape".to_string());
+        };
+        let last = rows.len() < STATUS_PAGE;
+        all.extend(rows);
+        if last {
+            return Ok(serde_json::Value::Array(all));
+        }
+    }
+    Err(format!("more than {MAX_STATUS_PAGES} pages of statuses; listing incomplete"))
 }
 
 /// REST status creators carry a bot user ID. Resolve the bot login to its
@@ -554,16 +632,23 @@ impl GroupForge for GhLifecycleForge {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("not a commit sha: {commit:?}"));
         }
-        let text = self.ok(
-            "merge_queue.latest_status",
-            AccessIntent::Read,
-            &[
-                "api".into(),
-                format!("repos/{}/commits/{commit}/statuses?per_page=100", self.nwo()),
-            ],
-        )?;
-        let v: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("unparseable statuses: {e}"))?;
+        let v = read_statuses(|page| {
+            let text = self.ok(
+                "merge_queue.latest_status",
+                AccessIntent::Read,
+                &[
+                    "api".into(),
+                    format!(
+                        "repos/{}/commits/{commit}/statuses?per_page={STATUS_PAGE}&page={page}",
+                        self.nwo()
+                    ),
+                ],
+            )?;
+            serde_json::from_str(&text).map_err(|e| format!("unparseable statuses: {e}"))
+        })?;
+        if matches!(self.status_command(), Ok(Some(cmd)) if cmd.app_id.is_none()) {
+            return standing_pending(&v);
+        }
         parse_latest_status(&v, self.publisher_app_id, |slug| self.app_for_slug(slug))
     }
 
@@ -668,6 +753,62 @@ mod tests {
         assert_eq!(g[0].commit, c1);
         assert_eq!(g[0].members.iter().map(|m| m.pr).collect::<Vec<_>>(), [10]);
         assert_eq!(g[1].members.iter().map(|m| m.pr).collect::<Vec<_>>(), [10, 20]);
+    }
+
+    fn row(state: &str, creator: Option<u64>) -> serde_json::Value {
+        json!({"context": REQUIRED_CHECK_CONTEXT, "state": state, "description": state,
+               "creator": creator.map(|id| json!({"id": id}))})
+    }
+
+    #[test]
+    fn pending_stands_only_when_no_creator_shows_anything_else() {
+        let stands = |rows: &[serde_json::Value]| {
+            standing_pending(&json!(rows))
+                .unwrap()
+                .map(|(state, _)| state)
+        };
+        let (p, ok) = (Some(StatusState::Pending), "success");
+        let other = json!({"context": "ci", "state": ok, "creator": {"id": 1}});
+        assert_eq!(stands(&[other.clone(), row("pending", Some(1))]), p);
+        assert_eq!(stands(&[row("pending", None), row("pending", Some(2))]), p);
+        // Superseded by the same creator's newer pending.
+        assert_eq!(stands(&[row("pending", Some(1)), row(ok, Some(1))]), p);
+        for rows in [
+            vec![],
+            vec![other],
+            vec![row(ok, Some(1)), row("pending", Some(1))],
+            vec![row("failure", Some(1))],
+            // Another creator's pending hides a standing success or failure.
+            vec![row("pending", Some(2)), row(ok, Some(1))],
+            vec![row("pending", Some(2)), row("failure", Some(1))],
+            // An unnamed creator cannot be shown to be superseded.
+            vec![row("pending", Some(1)), row(ok, None)],
+            vec![row("pending", None), row(ok, None)],
+        ] {
+            assert_eq!(stands(&rows), None, "{rows:?}");
+        }
+        assert!(standing_pending(&json!({})).is_err());
+    }
+
+    #[test]
+    fn the_status_listing_is_read_whole_or_not_at_all() {
+        let full = vec![row("pending", Some(1)); STATUS_PAGE];
+        let two = read_statuses(|page| {
+            Ok(if page == 1 {
+                json!(full)
+            } else {
+                json!([row("success", Some(2))])
+            })
+        })
+        .unwrap();
+        assert_eq!(standing_pending(&two).unwrap(), None, "page 2 was read");
+        assert!(read_statuses(|page| if page == 1 {
+            Ok(json!(full))
+        } else {
+            Err("boom".to_string())
+        })
+        .is_err());
+        assert!(read_statuses(|_| Ok(json!(full))).is_err(), "past the page bound");
     }
 
     #[test]
