@@ -1363,8 +1363,7 @@ mod tests {
         p.is_file().then_some(p)
     }
 
-    /// Run the ACTUAL `is_ignored()` function body, with the
-    /// `_resync_pin_line()` helper it calls, extracted out of
+    /// Run the ACTUAL `is_ignored()` function body extracted out of
     /// `resync-installed.sh` (never a reimplementation) against `ignore_file`,
     /// checking `rel`. Returns `true` when the shell function reports the
     /// path ignored (its exit status 0).
@@ -1385,12 +1384,11 @@ mod tests {
             # auto-vivify an unset name as an indexed array on first use, on
             # both bash 3.2 and bash 5+, so the extracted function body works
             # standalone with no redeclaration.
-            # Extract only the is_ignored() function body and its
-            # _resync_pin_line() helper from the real script (first line
-            # matching each signature through the next line that is exactly
-            # a closing brace) and source them — this exercises production
-            # code, not a copy of it.
-            FN="$(sed -n -e '/^_resync_pin_line() {/,/^}/p' -e '/^is_ignored() {/,/^}/p' "$SCRIPT")"
+            # Extract only the is_ignored() function body from the real
+            # script (first line matching its signature through the next
+            # line that is exactly a closing brace) and source it — this
+            # exercises production code, not a copy of it.
+            FN="$(sed -n '/^is_ignored() {/,/^}/p' "$SCRIPT")"
             if [[ -z "$FN" ]]; then
                 echo "is_ignored() not found in $SCRIPT" >&2
                 exit 2

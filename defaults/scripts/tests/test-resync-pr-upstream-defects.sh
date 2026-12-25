@@ -270,11 +270,9 @@ assert_eq REPO_OWNED "$(cls_of "$(scope "$HEADROOT" "$CLEAN")" .gitignore)" "a p
 # honours, the classifier honours too (#17293). installer_honours <pin-file>
 # <rel> -- yes when is_ignored(), its IGNORE_FILE pointed at <pin-file>, holds
 # the installer back from the rel it asks with.
-PIN_LINE="$(sed -n '/^_resync_pin_line() {$/,/^}$/p' "$RESYNC")"
-assert_eq "$PIN_LINE" "$(sed -n '/^_resync_pin_line() {$/,/^}$/p' "$SHARED_MD")" "the shell proof uses the installer's pin whitespace rules"
 IS_IGNORED="$(sed -n '/^is_ignored() {$/,/^}$/p' "$RESYNC")"
 [[ -n "$IS_IGNORED" ]] || { echo "FATAL: could not read is_ignored() from $RESYNC" >&2; exit 1; }
-installer_honours() { ( eval "$PIN_LINE"$'\n'"$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
+installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
 # is_ignored() takes the entry verbatim and with one leading "./" and then one
 # leading ".loom/" stripped (#6515). The classifier compared it verbatim alone,
 # so a pin the installer honours did not hold the classifier back: for
@@ -512,15 +510,23 @@ JSON
     # Entries the installer does not honour for .loom/hooks/x.sh.
     pinned_copy pinned-double "$WORKDIR/hp-edited" .loom/.loom/hooks/guard-worktree-paths.sh
     assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-double "$SETLIST")" .claude/settings.json)" "a .loom/.loom/ doubled pin -> OFF_SURFACE (the installer misses it)"
+    # The named release's is_ignored() may trim only what the locale calls a
+    # space (v0.20.182 does), so an entry padded with any other space admits
+    # nothing, in any locale. ASCII whitespace is trimmed by every release.
+    released_honours() { ( while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+        [[ "$line" == "$2" ]] && exit 0; done <"$1"; exit 1 ) && echo yes || echo no; }
     unicode_locale="$(locale -a | awk 'tolower($0) ~ /utf-?8/ { print; exit }')"
     for pin_locale in C ${unicode_locale:+"$unicode_locale"}; do
-        for space in $'\xe2\x80\x83' $'\xe3\x80\x80' $'\xc2\xa0'; do
-            expected_pin=yes; expected_class=MANAGED
-            if [[ "$space" == $'\xc2\xa0' ]]; then expected_pin=no; expected_class=OFF_SURFACE; fi
+        for space in $'\t' $'\xe2\x80\x83' $'\xe3\x80\x80' $'\xc2\xa0'; do
+            expected_class=OFF_SURFACE; [[ "$space" == $'\t' ]] && expected_class=MANAGED
             pinned_copy pinned-space "$WORKDIR/hp-edited" "${space}hooks/guard-worktree-paths.sh${space}"
             space_bytes="$(LC_ALL=C printf '%q' "$space")"
-            assert_eq "$expected_pin" "$(LC_ALL="$pin_locale" installer_honours "$WORKDIR/hp-pinned-space/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer reads pin whitespace $space_bytes in $pin_locale"
-            assert_eq "$expected_class" "$(cls_of "$(LC_ALL="$pin_locale" swp pinned-space "$SETLIST")" .claude/settings.json)" "the replay matches the installer for $space_bytes in $pin_locale"
+            if [[ "$expected_class" == MANAGED || "$pin_locale" == C ]]; then
+                expected_pin=no; [[ "$expected_class" == MANAGED ]] && expected_pin=yes
+                assert_eq "$expected_pin" "$(export LC_ALL="$pin_locale"; released_honours "$WORKDIR/hp-pinned-space/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "a released installer reads pin whitespace $space_bytes in $pin_locale"
+            fi
+            assert_eq "$expected_class" "$(cls_of "$(LC_ALL="$pin_locale" swp pinned-space "$SETLIST")" .claude/settings.json)" "the replay admits only what every release honours: $space_bytes in $pin_locale"
         done
     done
 

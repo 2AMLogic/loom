@@ -489,10 +489,7 @@ pub trait Source {
         let text = self
             .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
             .unwrap_or_default();
-        Ok(text
-            .lines()
-            .map(|l| l.split('#').next().unwrap_or("").trim_matches(pin_space))
-            .filter(|l| !l.is_empty())
+        Ok(crate::resync_pin::pin_entries(&text)
             .map(str::to_owned)
             .collect())
     }
@@ -528,23 +525,6 @@ pub trait Source {
     /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
     /// that path. `Err` on any other failure.
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
-}
-
-/// The C.UTF-8 POSIX space class, matched regardless of locale by the
-/// installer's and shell proof's `_resync_pin_line` functions.
-fn pin_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t'..='\r'
-            | ' '
-            | '\u{1680}'
-            | '\u{2000}'..='\u{2006}'
-            | '\u{2008}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{205f}'
-            | '\u{3000}'
-    )
 }
 
 /// What the proof concluded.
@@ -598,7 +578,7 @@ fn pinned(entries: &[String], path: &str) -> bool {
         path.strip_prefix('.'),
     ];
     entries.iter().any(|raw| {
-        let e = raw.trim_start_matches("./");
+        let e = raw.trim().trim_start_matches("./");
         let e = e.strip_prefix(".loom/").unwrap_or(e);
         !e.is_empty()
             && forms
@@ -609,14 +589,16 @@ fn pinned(entries: &[String], path: &str) -> bool {
 }
 
 /// The installer's exact pin semantics (`is_ignored()` in `resync-installed.sh`),
-/// used where a pin *admits* a differing file: unlike `pinned`, no alias
-/// widening, so `loom/hooks/x.sh` does not pin `.loom/hooks/x.sh`, and
-/// `.loom/.loom/hooks/x.sh` does not either. Entries are taken as the
-/// installer reads them (see [`pin_space`]), so a trailing U+00A0 is
-/// part of the name and misses.
-fn pinned_exact(entries: &[String], path: &str) -> bool {
+/// used where a pin *admits* a differing file, over the pin file's `text`:
+/// unlike `pinned`, no alias widening, so `loom/hooks/x.sh` does not pin
+/// `.loom/hooks/x.sh`, and `.loom/.loom/hooks/x.sh` does not either. Only
+/// ASCII whitespace is trimmed: which other spaces the installer trims depends
+/// on its release and locale, so an entry padded with one proves nothing.
+fn pinned_exact(text: &str, path: &str) -> bool {
     let rel = path.strip_prefix(".loom/").unwrap_or(path);
-    entries.iter().any(|line| {
+    text.lines().any(|raw| {
+        let entry = raw.split('#').next().unwrap_or("");
+        let line = entry.trim_matches(|c| matches!(c, '\t'..='\r' | ' '));
         let dotless = line.strip_prefix("./").unwrap_or(line);
         let normalized = dotless.strip_prefix(".loom/").unwrap_or(dotless);
         !line.is_empty()
@@ -726,16 +708,17 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     // so a head this daemon would also write still holds when the release's
     // declaration is absent, unreadable or not a declaration (#16951).
     let declared = declared_wiring(src, tag)?;
-    let pins = src
-        .resync_ignore(head)
-        .map_err(|e| format!("{} unreadable at head: {e}", crate::resync_pin::IGNORE_FILE))?;
+    let pin_text = |sha: &str, which: &str| {
+        src.repo_text(crate::resync_pin::IGNORE_FILE, sha)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| format!("{} unreadable at {which}: {e}", crate::resync_pin::IGNORE_FILE))
+    };
+    let pins = pin_text(head, "head")?;
     // A pin admits a differing hook only if the repo already had it: the pin
     // file is outside the kept set, so a pin the PR itself adds or edits would
     // otherwise vouch for its own hook. The installer starting from the base
     // would not have had that pin.
-    let base_pins = src
-        .resync_ignore(base)
-        .map_err(|e| format!("{} unreadable at base: {e}", crate::resync_pin::IGNORE_FILE))?;
+    let base_pins = pin_text(base, "base")?;
     let expected = expectation(src, head, base, tag, &declared, &base_text, (&pins, &base_pins))?;
     if same_wiring(&head_text, &expected)? {
         return Ok(());
@@ -752,7 +735,7 @@ fn expectation(
     tag: &str,
     wiring: &Wiring,
     base: &str,
-    (pins, base_pins): (&[String], &[String]),
+    (pins, base_pins): (&str, &str),
 ) -> Result<String, String> {
     use crate::init::hook_wiring::Wired;
     let verified = verified_scripts(src, head, base_sha, tag, wiring, pins, base_pins)?;
@@ -806,8 +789,8 @@ fn verified_scripts<'w>(
     base_sha: &str,
     tag: &str,
     wiring: &'w Wiring,
-    pins: &[String],
-    base_pins: &[String],
+    pins: &str,
+    base_pins: &str,
 ) -> Result<BTreeSet<&'w str>, String> {
     let mut verified = BTreeSet::new();
     for name in wiring.names() {

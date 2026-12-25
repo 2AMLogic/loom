@@ -1018,16 +1018,6 @@ fn incomplete_settings_replay_holds_when_a_present_hook_lacks_provenance() {
 }
 
 #[test]
-fn settings_wiring_trims_the_installers_unicode_pin_whitespace() {
-    for space in ['\u{2003}', '\u{3000}'] {
-        let mut f = pinned_hook_pr();
-        pin(&mut f, &format!("{space}hooks/{PINNED}{space}"));
-        assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{space:?}");
-        assert_eq!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
-    }
-}
-
-#[test]
 fn a_pinned_hook_absent_from_disk_or_not_a_regular_file_is_not_wired() {
     // The installer never wires an absent script, pin or no pin.
     let mut f = pinned_hook_pr();
@@ -1067,7 +1057,10 @@ fn a_pinned_hook_the_base_did_not_carry_as_a_regular_file_is_not_wired() {
 #[test]
 fn a_pin_the_installer_does_not_honour_does_not_admit_a_hook() {
     // `.loom/.loom/hooks/x.sh` and a trailing U+00A0 both miss in the installer.
+    // It trims U+2003 and U+3000 only in some releases and locales.
     for entry in [
+        format!("\u{2003}hooks/{PINNED}\u{2003}"),
+        format!("hooks/{PINNED}\u{3000}"),
         format!(".loom/.loom/hooks/{PINNED}"),
         format!("hooks/{PINNED}\u{a0}"),
         format!("\u{a0}hooks/{PINNED}"),
@@ -4438,5 +4431,19 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
         let mut f = super::repo_skills();
         f.tag = Err(shed);
         assert_eq!(why(&evaluate(&f, 1)), format!("tag v1.2.3 lookup unresolved upstream: {shed}"));
+    }
+}
+
+#[test]
+fn a_pin_padded_with_unicode_space_still_takes_the_lane() {
+    for space in ['\u{a0}', '\u{2003}', '\u{202f}'] {
+        let pins = format!("docs/guide.md{space}\n");
+        assert!(pinned(
+            &crate::resync_pin::pin_entries(&pins)
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            ".loom/docs/guide.md"
+        ));
+        assert!(!pinned_exact(&pins, ".loom/docs/guide.md"), "{space:?}");
     }
 }

@@ -149,6 +149,19 @@ impl Gh<'_> {
         }
     }
 
+    /// A read whose bytes are used as committed: a pin file or a link target.
+    /// Undecodable output is an error, never replaced (which would rename the
+    /// path a link points at).
+    fn gh_utf8(&self, op: &'static str, args: &[&str]) -> Result<String, String> {
+        let out = self
+            .output(op, AccessIntent::Read, args)
+            .map_err(|e| unavailable(e).to_string())?;
+        if !out.status.success() {
+            return Err(ReadFailure::Unavailable.to_string());
+        }
+        String::from_utf8(out.stdout).map_err(|_| ReadFailure::InvalidUtf8.to_string())
+    }
+
     /// Read one complete response using the HTTP status emitted by `gh api --include`.
     /// Only the forge's 404 establishes absence. Routing and decoding errors propagate.
     fn optional_get(
@@ -366,9 +379,8 @@ impl Source for Gh<'_> {
         if mode != SYMLINK_MODE {
             return Ok(None);
         }
-        let text = self.gh(
+        let text = self.gh_utf8(
             "resync_waiver.upstream_link",
-            AccessIntent::Read,
             &[
                 "api",
                 "-H",
@@ -391,9 +403,8 @@ impl Source for Gh<'_> {
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         if path == crate::resync_pin::IGNORE_FILE {
             let read_blob = |oid: &str| {
-                self.gh(
+                self.gh_utf8(
                     "resync_waiver.resync_ignore",
-                    AccessIntent::Read,
                     &[
                         "api",
                         "-H",
@@ -755,8 +766,42 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{pin_blob, tree_mode};
+    use super::{pin_blob, tree_mode, Gh, Source};
     use serde_json::json;
+    use serial_test::serial;
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn an_undecodable_pin_file_or_link_target_holds() {
+        use crate::gh_invocation::resolver::test_stub::GhBinGuard;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("gh");
+        // `.loom/resync-ignore` has the mode in `$dir/mode`; every blob read
+        // answers with `$dir/blob`.
+        let script = r#"#!/bin/sh
+dir=$(dirname "$0")
+for a in "$@"; do case "$a" in
+  */git/trees/root) echo '{"truncated":false,"tree":[{"path":".loom","type":"tree","mode":"040000","sha":"loom"}]}'; exit 0 ;;
+  */git/trees/loom) printf '{"truncated":false,"tree":[{"path":"resync-ignore","type":"blob","mode":"%s","sha":"pin"}]}' "$(cat "$dir/mode")"; exit 0 ;;
+  */git/blobs/pin) cat "$dir/blob"; exit 0 ;;
+esac; done
+exit 1
+"#;
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _guard = GhBinGuard::set(&gh);
+        let read = |mode: &str, blob: &[u8]| {
+            std::fs::write(tmp.path().join("mode"), mode).unwrap();
+            std::fs::write(tmp.path().join("blob"), blob).unwrap();
+            Gh::new(tmp.path(), "o/r").repo_text(crate::resync_pin::IGNORE_FILE, "root")
+        };
+        assert_eq!(read("100644", b"hooks/x.sh\n"), Ok(Some("hooks/x.sh\n".into())));
+        for mode in ["100644", "120000"] {
+            let why = read(mode, b"hooks/\xff.sh").unwrap_err();
+            assert!(why.to_lowercase().contains("utf"), "{mode}: {why}");
+        }
+    }
 
     #[test]
     fn release_tree_distinguishes_a_missing_path_from_any_present_entry() {

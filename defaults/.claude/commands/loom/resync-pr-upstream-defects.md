@@ -62,38 +62,15 @@ _resync_list() {
   awk '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/^\.\//, ""); if ($0 != "") print }' "$1"
 }
 
-# Trim the UTF-8 space characters from the C.UTF-8 POSIX space class under
-# every locale. Keep this in sync with the shell and Rust resync waiver proofs.
-_resync_pin_line() {
-    local LC_ALL=C
-    local unicode_space=$'\xe1\x9a\x80|\xe2\x80[\x80-\x86\x88-\x8a\xa8\xa9]|\xe2\x81\x9f|\xe3\x80\x80'
-    local pin="${1%%#*}"
-    while :; do
-        pin="${pin#"${pin%%[![:space:]]*}"}"
-        [[ "${pin:0:3}" == @($unicode_space) ]] || break
-        pin="${pin:3}"
-    done
-    while :; do
-        pin="${pin%"${pin##*[![:space:]]}"}"
-        [[ "${pin: -3}" == @($unicode_space) ]] || break
-        pin="${pin:0:${#pin}-3}"
-    done
-    printf -v "$2" '%s' "$pin"
-}
-
-# Emit pins from stdin and their installer aliases (#6515, #17293).
+# _resync_pins -- emit the pins of a .loom/resync-ignore read from stdin, each
+# followed by the spelling the installer's is_ignored() honours it under as
+# well (#6515): one leading "./" and then one leading ".loom/" off, when what
+# remains still holds a "/". Every pin the classifier holds a file back for goes
+# through this, so a pin the installer honours holds the classifier back too
+# (#17293). It trims the locale's whole space class: a veto may match more.
 _resync_pins() {
-  local line normalized
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    _resync_pin_line "$line" line
-    line="${line#./}"
-    [[ -n "$line" ]] || continue
-    printf '%s\n' "$line"
-    normalized="${line#.loom/}"
-    if [[ "$normalized" != "$line" && "$normalized" == */* ]]; then
-      printf '%s\n' "$normalized"
-    fi
-  done
+  awk '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/^\.\//, ""); if ($0 == "") next
+         print; n = $0; sub(/^\.loom\//, "", n); if (n != $0 && n ~ /\//) print n }'
 }
 
 # _resync_hit <entries> <path> -- succeed when an entry names <path>. Entries
@@ -131,12 +108,18 @@ _resync_pin_contents() {
   git -C "$1" cat-file blob "$oid"
 }
 
-# Match the installer's exact pin rules against <rev>'s committed pin file.
+# Match the installer's exact pin rules against <rev>'s committed pin file, to
+# ADMIT a differing hook. Only ASCII whitespace is trimmed (LC_ALL=C): which
+# other spaces the installer trims depends on its release and locale, so an
+# entry padded with one proves nothing.
 _resync_exact_pin() {
+  local LC_ALL=C
   local line normalized rel="${3#.loom/}" contents
   contents="$(_resync_pin_contents "$1" "$2")" || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    _resync_pin_line "$line" line
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
     normalized="${line#./}"; normalized="${normalized#.loom/}"
     if [[ "$line" == "$rel" || "${line#./}" == "$3" \
         || ( "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ) ]]; then
@@ -593,7 +576,8 @@ hand-read. Anything else reads `OFF_SURFACE` and blocks, as before: an extra
 permission, hook, edited command or changed timeout; a wired script that is
 neither the release's nor pinned, that is absent from the head, or that is a
 symlink; a launcher (`hook-wiring.sh`) that is not the release's, pin or no
-pin; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the settings
+pin; a pin line padded with non-ASCII space (which releases and locales read
+differently); invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the settings
 file itself. An added, removed or renamed settings file never qualifies. A
 `dirty` line for this file therefore means the PR changed more than the
 installer's wiring, or that the head wires a script no pin covers — a repo
