@@ -106,10 +106,7 @@ fn a_paused_role_run_is_resumed_with_its_guard_mutex_and_breadcrumb_seeded() {
     );
     assert!(handle.pid.is_some());
     // No second run of the role may start beside it.
-    assert!(in_progress
-        .lock()
-        .unwrap()
-        .contains(&(root.clone(), "champion", 0)));
+    assert_eq!(in_progress.role_counts().get("champion"), Some(&1));
     let second = launch(&spec, &in_progress, Duration::from_secs(5)).unwrap_err();
     assert_eq!(second.reason, "guard-refused:role-in-progress", "{second}");
     // Nor an issue-creating burst interleave with the one it was in.
@@ -154,7 +151,7 @@ fn a_paused_role_run_is_resumed_with_its_guard_mutex_and_breadcrumb_seeded() {
     std::fs::write(&release, "").unwrap();
     assert!(wait_for_condition(60_000, || handle.state() != RoleResumeState::Running));
     assert_eq!(handle.state(), RoleResumeState::Succeeded);
-    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
     assert!(wait_for_condition(20_000, || !mutex.is_held()));
 }
 
@@ -178,7 +175,7 @@ fn a_resumed_role_run_that_fails_reports_how() {
         }
         Err(refusal) => assert_eq!(refusal.reason, REASON_RESUME_FAILED, "{refusal}"),
     }
-    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
 }
 
 /// §9 `role-disabled`: the runner is off, or the role is no longer listed.
@@ -206,7 +203,7 @@ fn a_role_that_is_no_longer_enabled_is_not_resumed() {
         launch(&spec(&root, "judge", &script, &script), &in_progress, Duration::from_secs(5))
             .unwrap_err();
     assert_eq!(refusal.reason, REASON_ROLE_DISABLED);
-    assert!(in_progress.lock().unwrap().is_empty());
+    assert!(active_run_count(&in_progress) == 0);
 }
 
 /// A session of one runtime is never resumed on another.
@@ -357,7 +354,7 @@ fn a_resumed_role_run_writes_its_tick_outcome_record() {
         records[0].model.is_some(),
         "the emit carried the launch the invocation resolved"
     );
-    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
 }
 
 /// AC: a resumed run that ends in failure writes the same single record, and
@@ -387,7 +384,7 @@ fn a_resumed_role_run_that_fails_writes_its_tick_outcome_record() {
     assert_eq!(records[0].role, "judge");
     assert_eq!(records[0].result, crate::telemetry::RoleTickResult::Failure);
     assert!(records[0].detail.is_some(), "the record says how it failed");
-    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
 }
 
 /// AC: a resume refused before anything is spawned still emits, carrying the
@@ -656,7 +653,7 @@ fn a_resumed_tick_closes_its_trace_join_entry_and_keeps_its_lineage() {
     .unwrap();
     assert_eq!(entry.role.as_deref(), Some("judge"));
     assert!(entry.ended_at.is_some(), "the emit closed the join entry");
-    assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
 }
 
 /// A resume refused before its thread exists ran no tick, so it emits none.
@@ -735,6 +732,6 @@ mod usage_owed {
         assert_eq!(usage[0].attributes["loom.tokens.input"], "900");
         assert_eq!(usage[0].attributes["loom.tokens.output"], "120");
         assert!(exported.missing_reasons(&attempt).is_empty());
-        assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+        assert!(wait_for_condition(20_000, || active_run_count(&in_progress) == 0));
     }
 }

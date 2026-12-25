@@ -436,13 +436,17 @@ async fn equal_inputs_are_refused_unchanged_and_changed_ones_granted() {
     let hold = call.hold.expect("an unchanged refusal names its hold");
     assert_eq!(hold.rung, 2);
     assert_eq!(hold.kind.as_deref(), Some("champion_hold_reevaluate"));
+    // #17408: the refused worker is told the same kind.
+    assert_eq!(refusal["hold_kind"], json!("champion_hold_reevaluate"));
     let c = s.counters.lock().unwrap().clone();
     assert_eq!(c.refusals.get(&("claim", UNCHANGED_REASON.to_string())), Some(&1));
 
     // An older worker's claim (no inputs) gets today's time-only refusal.
     let (reply, _) =
         s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
-    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["reason"], json!("cooldown"));
+    assert_eq!(refusal["hold_kind"], json!("champion_hold_reevaluate"));
 
     // A legacy worker observed only comments. Its fingerprint cannot
     // establish equality, so the time-only refusal stands.
@@ -506,7 +510,9 @@ async fn an_unscoped_kind_is_never_stored_or_emitted_as_hold_kind() {
     // Inside the hold: the time-only refusal, naming no kind.
     clock.set(200);
     let (reply, call) = s.handle(B, "/v1/claim", with_inputs(B).as_bytes());
-    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["reason"], json!("cooldown"));
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["reason"], json!("cooldown"));
+    assert!(refusal.get("hold_kind").is_none(), "{refusal}");
     let hold = call.hold.expect("a cooldown refusal names its hold");
     assert_eq!(hold.kind, None);
     // After it: granted, not re-armed as unchanged.
@@ -1481,6 +1487,175 @@ fn the_hold_takes_the_configured_default_and_believes_a_report_without_a_row() {
         s.handle(A, "/v1/refuse", blocked_refusal(A, "a-lost", None).to_string().as_bytes());
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
     refused_write_held(&s, B, 7, 300);
+}
+
+// ---- a deferred lease comment (#17576) -------------------------------------
+
+/// `body`, as a worker that can start the step without its lease comment
+/// sends it.
+fn deferring(mut body: Value) -> Value {
+    body["defer_lease"] = json!(true);
+    body
+}
+
+/// Ask `claim` with `body`; the parsed answer and the captain's span facts.
+fn ask_claim_body(s: &Server<StaticIdentity>, host: &str, body: &Value) -> (Value, Call) {
+    let (reply, call) = s.handle(host, "/v1/claim", body.to_string().as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    (serde_json::from_str(&reply.body).unwrap(), call)
+}
+
+/// The writer identity's permits in hand.
+fn budget_level(s: &Server<StaticIdentity>, clock: &Arc<ManualClock>) -> Option<u64> {
+    s.write_gate
+        .lock()
+        .unwrap()
+        .level(clock.now(), super::super::write_budget::DEFAULT_WRITER)
+}
+
+/// The operator's `defer-write` ruling of 2026-12-22 (#17576): while the
+/// hold stands, a merge, a review or a fix that asks to start without its
+/// lease comment is granted with `lease_deferred`, spending no permit and
+/// never named the probe. A Builder's claim is refused `write_held` whatever
+/// it asks (its label flip is idempotent: the comment is its only mutex),
+/// and so is any claim from a worker that cannot start without the comment.
+/// A deferred grant refused for its own reasons does not touch the hold.
+#[test]
+fn a_deferred_claim_is_granted_through_the_hold_and_spends_nothing() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(1_000);
+    let _ = s
+        .handle(
+            A,
+            "/v1/refuse",
+            blocked_refusal(A, "a-lost", Some(60))
+                .to_string()
+                .as_bytes(),
+        )
+        .0;
+    let before = budget_level(&s, &clock);
+
+    refused_write_held(&s, A, 7, 60);
+    let (held, call) = ask_claim_body(&s, B, &claim_body(B, 7, "judge"));
+    assert_eq!(held["reason"], json!("write_held"), "{held}");
+    assert_eq!(call.reason.as_deref(), Some("write_held"));
+
+    // One that can: each of the three steps, through the hold.
+    let mut review = None;
+    for (host, item, step) in [(A, 7, "judge"), (B, 8, "doctor"), (A, 9, "champion_merge")] {
+        let (answer, call) = ask_claim_body(&s, host, &deferring(claim_body(host, item, step)));
+        let id = granted_id(&answer);
+        assert_eq!(answer["lease_deferred"], json!(true), "{answer}");
+        assert_eq!((call.result, call.reason.as_deref()), ("granted", Some(LEASE_DEFERRED_REASON)));
+        if step == "judge" {
+            review = Some(id);
+        }
+    }
+    assert_eq!(budget_level(&s, &clock), before, "a deferred grant spends no permit");
+
+    // A Builder's claim is never deferred, whatever its worker asks.
+    let (answer, call) = ask_claim_body(&s, A, &deferring(claim_body(A, 10, "builder")));
+    assert_eq!(answer["granted"], json!(false), "{answer}");
+    assert_eq!(answer["reason"], json!("write_held"));
+    assert_eq!(call.reason.as_deref(), Some("write_held"));
+
+    // A peer won the deferred review's claim order: not the probe's answer.
+    let lost = json!({"host_id": A, "assignment_id": review.unwrap(), "reason": "claim_lost"});
+    let _ = s.handle(A, "/v1/refuse", lost.to_string().as_bytes()).0;
+    refused_write_held(&s, B, 10, 60);
+
+    // The hold's time passed: the next claim is the probe and writes its own
+    // comment — a deferring worker's too, so the gate's answer is learned.
+    clock.set(1_060);
+    let (probe, _) = ask_claim_body(&s, B, &deferring(claim_body(B, 10, "judge")));
+    let probe = granted_id(&probe);
+    refused_write_held(&s, A, 11, write_hold::PROBE_WAIT_S);
+    // A claim that writes nothing does not wait for the probe.
+    let (answer, _) = ask_claim_body(&s, A, &deferring(claim_body(A, 11, "doctor")));
+    granted_id(&answer);
+    assert_eq!(answer["lease_deferred"], json!(true), "{answer}");
+    let release = json!({"host_id": B, "assignment_id": probe, "outcome": "verdict"});
+    let _ = s.handle(B, "/v1/release", release.to_string().as_bytes()).0;
+    granted_id(&ask_claim(&s, A, 12, "builder"));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", "write_held".to_string())), Some(&5));
+}
+
+/// The budget's queue defers the same claims it would refuse (#17576): with
+/// the writer identity out of permits, a review that can start without its
+/// comment is granted deferred, and the refill is left for the next write.
+#[test]
+fn an_empty_budget_defers_the_claims_it_would_queue() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, A, item, "builder"));
+    }
+    let (queued, _) = ask_claim_body(&s, A, &claim_body(A, 13, "judge"));
+    assert_eq!(queued["reason"], json!("write_queued"), "{queued}");
+    let (deferred, call) = ask_claim_body(&s, A, &deferring(claim_body(A, 14, "judge")));
+    granted_id(&deferred);
+    assert_eq!(deferred["lease_deferred"], json!(true));
+    assert_eq!(call.reason.as_deref(), Some(LEASE_DEFERRED_REASON));
+    assert_eq!(budget_level(&s, &clock), Some(0), "nothing was spent");
+    // The gate open again: granted as any claim, comment and all.
+    clock.set(175);
+    let answer = ask_claim(&s, A, 13, "judge");
+    granted_id(&answer);
+    assert!(answer.get("lease_deferred").is_none(), "{answer}");
+}
+
+/// While the gate stands, `next` answers a worker that can start a step
+/// without its lease comment with only the steps that can, each deferred and
+/// spending nothing; a worker that cannot is answered empty, as before, and
+/// so is a step that must hold its comment before it starts.
+#[test]
+fn next_offers_only_deferrable_steps_while_the_gate_stands() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(1_000);
+    let mut judge = next_snapshot("acme/j", &[5]);
+    judge.rows[0].is_pull_request = true;
+    judge.rows[0].labels = vec!["loom:review-requested".into()];
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &[7, 8]), &judge]);
+    let _ = s
+        .handle(
+            A,
+            "/v1/refuse",
+            blocked_refusal(A, "a-lost", Some(60))
+                .to_string()
+                .as_bytes(),
+        )
+        .0;
+    let roles = ["judge", "builder", "doctor"];
+
+    let (reply, call) = s.handle(B, "/v1/next", next_body(B, 2, &roles).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(offered(&next).is_empty(), "{next}");
+    assert_eq!(call.reason.as_deref(), Some("write_held"));
+
+    let mut body = next_body(A, 4, &roles);
+    body["defer_lease"] = json!(true);
+    let (reply, call) = s.handle(A, "/v1/next", body.to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(offered(&next), [("acme/j".into(), 5)], "{next}");
+    assert_eq!(next["assignments"][0]["step"], json!("judge"));
+    assert_eq!(next["assignments"][0]["lease_deferred"], json!(true));
+    assert_eq!((call.result, call.reason.as_deref()), ("granted", Some(LEASE_DEFERRED_REASON)));
+    // The offered review has its row; the Builder items are not offered.
+    let (reply, call) = s.handle(A, "/v1/next", body.to_string().as_bytes());
+    let again: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(offered(&again).is_empty(), "{again}");
+    assert_eq!((call.result, call.reason.as_deref()), ("ok", Some("empty")));
+
+    // The hold's time passed: nothing was spent, so the next claim is the
+    // one probe, offered to an ordinary request as before.
+    clock.set(1_060);
+    let next = ask_next(&s, B, 4, &roles);
+    assert_eq!(offered(&next), [("acme/w".into(), 7)], "{next}");
+    assert!(next["assignments"][0].get("lease_deferred").is_none(), "{next}");
 }
 
 // ---- the content-creation budget (#17578) -------------------------------

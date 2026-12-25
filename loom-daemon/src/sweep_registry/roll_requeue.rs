@@ -539,6 +539,11 @@ impl RollRequeueNotice {
             "session-down" => "the agent's session container refused the resumed session",
             "role-disabled" => "the role is no longer enabled for this repository",
             "resume-timeout" => "the resume budget ran out before this agent was reached",
+            "legacy-issue-sweep" => {
+                "the daemon no longer starts issue sweeps on its own, and this one was paused by \
+                 a version that still could, so it was handed back to the queue instead of being \
+                 resumed"
+            }
             r if r.starts_with("guard-refused:") => {
                 "a dispatch guard refused to resume the agent after the restart"
             }
@@ -694,19 +699,27 @@ pub(crate) fn refresh_lease_once(
     sweep_id: &str,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
+    // The installed script `exec`s the native cycle; an installed tree that
+    // carries none of it reaches this binary's own verb (#17629).
     let script = workspace_root.join(dispatch::LEASE_RENEW_SCRIPT_REL);
-    if !script.is_file() {
-        return Err(format!("no {} in this workspace", dispatch::LEASE_RENEW_SCRIPT_REL));
-    }
-    let mut cmd = Command::new(&script);
-    cmd.arg("renew-once")
-        .arg(issue.to_string())
-        .arg("--host")
-        .arg(host)
-        .arg("--sweep-id")
-        .arg(sweep_id)
-        .current_dir(workspace_root)
-        .stdin(Stdio::null());
+    let mut cmd = if script.is_file() {
+        let mut cmd = Command::new(&script);
+        cmd.arg("renew-once")
+            .arg(issue.to_string())
+            .arg("--host")
+            .arg(host)
+            .arg("--sweep-id")
+            .arg(sweep_id);
+        cmd
+    } else {
+        crate::cli::lease_renew::renew_once_command(issue, host, sweep_id).ok_or_else(|| {
+            format!(
+                "no {} in this workspace and no renewal binary",
+                dispatch::LEASE_RENEW_SCRIPT_REL
+            )
+        })?
+    };
+    cmd.current_dir(workspace_root).stdin(Stdio::null());
     // Vet and perform the lease write under the root owner's credential, not the
     // daemon's process-global one (#5401): on a cross-owner root the latter is
     // refused by the write-scope probe. The recovery variant covers a roll that

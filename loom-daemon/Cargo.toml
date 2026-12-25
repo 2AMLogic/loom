@@ -13,7 +13,7 @@ graphql-parser = "0.4"
 # gates the dump itself to Linux and degrades to "unavailable" elsewhere.
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 # YAML parsing: Champion reads workflow permission values without interpreting
 # arbitrary workflow text (cli/forge_workflow_permissions.rs), and workflow-lint
 # parses each file through a duplicate-key-rejecting visitor
@@ -22,6 +22,7 @@ serde-saphyr = { version = "3.0", default-features = false, features = ["deseria
 anyhow = { workspace = true }
 log = "0.4"
 env_logger = "0.11"
+getrandom = "0.4"
 uuid = { version = "1.23", features = ["serde", "v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"

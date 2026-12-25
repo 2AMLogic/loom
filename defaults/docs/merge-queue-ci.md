@@ -35,6 +35,7 @@ left for the operator to resolve, one build at a time, 40 min check timeout).
 - [Enablement prerequisites (all required, in order)](#enablement-prerequisites-all-required-in-order)
 - [The authorization context is excluded from the CI verdict gate (#12526)](#the-authorization-context-is-excluded-from-the-ci-verdict-gate-12526)
 - [A queue drop caused by lost infrastructure is retried once (#12573)](#a-queue-drop-caused-by-lost-infrastructure-is-retried-once-12573)
+- [A removal handled late does not undo a newer approval (#17709)](#a-removal-handled-late-does-not-undo-a-newer-approval-17709)
 - [Pilot cutover (2AMLogic/loom)](#pilot-cutover-2amlogicloom)
 - [Rollback to direct mode](#rollback-to-direct-mode)
 - [#9990 tier split (fast PR / full integration): evaluation](#9990-tier-split-fast-pr--full-integration-evaluation)
@@ -494,6 +495,46 @@ The revoke comment says why: a `dropped-infra` comment names the cancelled or
 timed-out job(s); a `check-failure` drop whose group had cancelled runs, or
 whose refinement was skipped, names the guard that declined (failed step, real
 failure, run still in progress, unreadable read, no group commit, retry spent).
+
+## A removal handled late does not undo a newer approval (#17709)
+
+The daemon finds queue removals through the claim-reconciliation pass, which
+reads only its own host's event log, so a removal can be handled up to an
+hour after GitHub recorded it (later still after a host was down). In that
+window a conflicting PR can be fixed, pushed and approved again. The route
+used to undo that approval regardless: it moved the PR from `loom:pr` to
+`loom:changes-requested` for the removal of a head the PR no longer had, and
+the finished review was repeated.
+
+`reconcile` now compares the removal with the PR's current head and its
+newest approval before routing. The grant is revoked in every case, so the PR
+is no longer pending for it and a second pass posts nothing and changes no
+labels. Only the route is conditional:
+
+- **Earlier head.** The live grant's head is not the PR's current head, so
+  GitHub removed a head the PR no longer has. Labels are left alone —
+  `loom:pr` once the new head is approved, or `loom:review-requested` alone if
+  the staleness pass has already sent it back for review — and `reconcile`
+  answers `LOOM-MERGE-QUEUE-CONTINUE`. A Champion's `forge merge-queue step`
+  on the newly approved head therefore goes on to the handoff in the same
+  call and enqueues under a fresh grant.
+- **Same head, approved again.** The newest trusted approval of the current
+  head (its `verdict-sha` marker, dated by the comment's `created_at`) is
+  newer than the removal. Labels are left alone and the answer is `CONTINUE`.
+  An approval older than the removal does not count.
+- **Otherwise, routed as today.** A removal of the current head with no newer
+  approval is revoked and routed as before, for every removal kind.
+
+An `unknown` removal is never skipped on a head move: it still adds
+`loom:operator`, because that hold asks for a human decision.
+
+Nothing is treated as superseded on a guess. An unreadable head or dated
+comment listing, or an approval whose comment carries no creation time,
+routes the removal as it does today.
+
+The revoke comment for a skipped route names the earlier head or the later
+approval time and says that labels are unchanged. It never describes a route
+the PR did not take.
 
 ## Pilot cutover (2AMLogic/loom)
 

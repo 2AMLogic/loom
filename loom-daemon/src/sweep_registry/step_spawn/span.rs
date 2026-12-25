@@ -423,6 +423,8 @@ impl SweepRegistry {
             codex_account,
             codex_home,
             codex_handle_file,
+            // The reaper adds it: only it holds the child's exit status.
+            exit_code: None,
         }
     }
 

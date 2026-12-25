@@ -76,6 +76,7 @@ fn sample() -> PauseManifest {
             step: None,
         }],
         events: vec![],
+        issue_sweeps_attended: true,
     }
 }
 
@@ -85,6 +86,15 @@ fn a_manifest_round_trips_through_save_and_load() {
     let path = tmp.path().join(MANIFEST_FILE);
     save(&path, &sample()).unwrap();
     assert_eq!(load(&path, t0()), LoadOutcome::Loaded(sample()));
+}
+
+#[test]
+fn a_manifest_without_issue_sweeps_attended_reads_as_pre_change() {
+    let mut v = serde_json::to_value(sample()).unwrap();
+    v.as_object_mut().unwrap().remove("issue_sweeps_attended");
+    let mut expected = sample();
+    expected.issue_sweeps_attended = false;
+    assert_eq!(parse(&v.to_string(), t0()), LoadOutcome::Loaded(expected));
 }
 
 #[test]

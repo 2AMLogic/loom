@@ -246,6 +246,7 @@ fn defer_detail(reason: &DeferReason) -> &'static str {
         DeferReason::NothingIntended => "registry lists nothing under its workspace",
         DeferReason::RootUnavailable => "a registered root is unavailable",
         DeferReason::InputsUnreadable => "registry or roster unreadable",
+        DeferReason::HostLimit => "per-host limit of pin rolls spent",
     }
 }
 

@@ -321,6 +321,10 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON => {
             Some(outcome_ledger::BROKER_UNAVAILABLE)
         }
+        // #16710: a protected merge no host-checkout runtime could take.
+        crate::main_ci_watch::placement::HOST_CHECKOUT_REQUIRED_REASON => {
+            Some(outcome_ledger::HOST_CHECKOUT_REQUIRED)
+        }
         // #16802: a Builder draw escalated to Codex that found no Codex seat
         // is a wait for headroom, so it cools down like a pool gate — the
         // fixed refusal cooldown, never the doubling admission streak.

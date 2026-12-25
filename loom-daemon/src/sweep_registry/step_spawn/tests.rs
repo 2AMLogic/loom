@@ -11,7 +11,7 @@ use super::capture::{
     StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
 use super::ended::{PrRecovery, ProviderRefusal};
-use super::lease::{claim_args, claim_verdict, ClaimRun};
+use super::lease::{claim_args, claim_verdict, deferred_write_args, pre_claim_args, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
 use crate::observability::ops::capture::capture;
@@ -753,10 +753,24 @@ fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_ref
     );
     assert_eq!(refused.unmet_capabilities, vec![CONTAINMENT_SATISFIES]);
     assert!(preparer.take().is_none(), "no private clone was prepared");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).reason, BROKER_UNAVAILABLE_REASON);
-    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&rejection, Some("o/r")).reason, "runtime_rejected");
-    assert_eq!(launch_refusal(&refused, Some("o/r")).detail, refused.refusal_line());
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).reason, BROKER_UNAVAILABLE_REASON);
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, Some("o/r"), false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, Some("o/r"), false).detail, refused.refusal_line());
+
+    // #16710: a protected merge is barred and typed the same way, under its
+    // own reason, and only for a step that asked for a host checkout.
+    use crate::main_ci_watch::placement::{
+        HOST_CHECKOUT_CONTAINMENT_NOTE, HOST_CHECKOUT_REQUIRED_REASON,
+    };
+    preparer.bar_containment(HOST_CHECKOUT_CONTAINMENT_NOTE);
+    let protected = preparer
+        .contain("champion", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+    assert_eq!(launch_refusal(&protected, None, true).reason, HOST_CHECKOUT_REQUIRED_REASON);
+    assert_eq!(launch_refusal(&protected, None, false).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&rejection, None, true).reason, "runtime_rejected");
 }
 
 #[test]
@@ -841,6 +855,32 @@ fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
         "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
          claude --workspace /ws"
     );
+}
+
+/// #17576: a step that starts on the captain's grant with its lease comment
+/// deferred pre-claims with `--lease-deferred` (every check, no write), and
+/// the daemon's writer is the ordinary claim watching the child.
+#[test]
+fn a_deferred_step_pre_claims_without_writing_and_writes_after_the_spawn() {
+    let root = Path::new("/ws");
+    let plain = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), false);
+    assert!(!plain.contains(&"--lease-deferred".to_string()), "{plain:?}");
+    let pre = pre_claim_args(root, 42, StepRole::Judge, "step-judge-42-1", Some("codex"), true);
+    assert_eq!(
+        pre.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --lease-deferred"
+    );
+    let write =
+        deferred_write_args(root, 42, StepRole::Judge, "step-judge-42-1", 777, Some("codex"));
+    assert_eq!(
+        write.join(" "),
+        "lease pr claim 42 --role judge --step judge --sweep-id step-judge-42-1 --runtime \
+         codex --workspace /ws --watch-pid 777 --write-deferred"
+    );
+    // Only the three steps the ruling names may defer (#17576).
+    assert!(crate::fleet_dispatch::proto::defers_lease(StepRole::ChampionMerge.as_str()));
+    assert!(!crate::fleet_dispatch::proto::defers_lease(StepRole::Builder.as_str()));
 }
 
 #[test]
@@ -1185,6 +1225,19 @@ fn a_champion_steps_release_class_is_its_champion_line_folded() {
         assert_eq!(
             release_class_fallback(&log, "s-1", role, 7),
             crate::fleet_dispatch::table::BROKER_UNAVAILABLE_OUTCOME,
+            "{outcome}"
+        );
+    }
+    // #16710: so does a protected merge met in a private seat.
+    for outcome in ["requeued", "skipped"] {
+        let body = format!(
+            "{}CHAMPION-STEP mode=pr item=7 outcome={outcome} reason=host_checkout_required\n",
+            header("s-1")
+        );
+        std::fs::write(&log, body).unwrap();
+        assert_eq!(
+            release_class_fallback(&log, "s-1", role, 7),
+            crate::fleet_dispatch::table::HOST_CHECKOUT_REQUIRED_OUTCOME,
             "{outcome}"
         );
     }
@@ -5323,7 +5376,7 @@ fn a_relaunch_refuses_containment_and_keeps_its_ordinary_refusal_token() {
         .contain("builder", None, None, rejection.clone())
         .unwrap_err();
     assert!(refused.refusal_line().contains(CONTAINMENT_NOTE), "{refused}");
-    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
+    assert_eq!(launch_refusal(&refused, None, false).reason, "runtime_rejected");
     assert!(preparer.take().is_none(), "no private clone was prepared");
 }
 

@@ -16,7 +16,7 @@ drift, so re-measure before acting on a number.
 |-------|------|---------------|
 | Local pre-PR gate (`buildGate`, #11690) | Builder worktree, before the PR exists | Compiles and passes the fast tier. Not a merge gate. |
 | PR CI (`ci.yml`) | Every PR, every push to `main`, merge group | Everything that must be green to merge. One authority per suite. |
-| Daily (`ci-daily.yml`) | Schedule, 08:00 UTC | Clean unpartitioned build, flake detection, release-profile builds, upcoming toolchain. Never blocks; `report` files one `[ci-daily]` issue per red job. |
+| Daily (`ci-daily.yml`) | Schedule, 08:00 UTC | Clean unpartitioned build, flake detection, release-profile builds, upcoming toolchain. Never blocks; `report` files one `[ci-daily]` issue per red job of a run on the default branch. |
 | Judge | After the PR is open | Reads CI state, reviews the diff. Does not re-run the suites. |
 
 Each test suite has exactly one authority in this table. A suite that appears in

@@ -109,6 +109,10 @@ pub struct LaunchSessionEvidence<'a> {
     pub codex_home: Option<&'a Path>,
     /// Path to this launch's live-captured Codex resume handle file, if any.
     pub codex_handle_file: Option<&'a Path>,
+    /// The code the launched child exited with, when the closing site saw it
+    /// exit with one. Not session evidence: it names the run span's failure
+    /// class beside `log_region` (#17686).
+    pub exit_code: Option<i32>,
 }
 
 /// Owned counterpart of [`LaunchSessionEvidence`] for call sites that read the
@@ -123,6 +127,7 @@ pub struct OwnedSessionEvidence {
     pub codex_account: Option<String>,
     pub codex_home: Option<PathBuf>,
     pub codex_handle_file: Option<PathBuf>,
+    pub exit_code: Option<i32>,
 }
 
 impl OwnedSessionEvidence {
@@ -136,6 +141,7 @@ impl OwnedSessionEvidence {
             codex_account: self.codex_account.as_deref(),
             codex_home: self.codex_home.as_deref(),
             codex_handle_file: self.codex_handle_file.as_deref(),
+            exit_code: self.exit_code,
         }
     }
 }

@@ -599,18 +599,25 @@ fn completed_admissions(contents: &str, anchor: &str) -> Option<(LaunchRecord, V
 
 /// #16600, the log-side half of "a successful provider request on the key
 /// resets its streak": the admissions a completed run's log reports restart
-/// the key's ladder ([`backoff::logged`]), as the proxy's 2xx does. Only the
-/// streak: no mark is written or released, and the fleet hears nothing.
+/// the key's ladder ([`backoff::logged`]), as the proxy's 2xx does — on the
+/// launch's class, the one its admitted requests ran on (#17764). Only the
+/// streak and the ladder's own holds on that class: no mark of another
+/// writer is touched, and the fleet hears nothing.
 fn note_admissions(site: &super::fleet::Site, record: &LaunchRecord, admissions: &[Logged]) {
     let Some(account) = record.account.as_deref() else {
         return;
     };
+    let class = record
+        .model
+        .as_deref()
+        .and_then(bad_marks::normalize_model_class);
     let reason = format!(
         "{} (classified from the launch log; {})",
         Classification::RateLimited.label(),
         backoff::LABEL
     );
-    if let Err(error) = backoff::logged(&site.root, account, None, admissions, &reason) {
+    if let Err(error) = backoff::logged(&site.root, account, class.as_deref(), admissions, &reason)
+    {
         log::warn!(
             "api-keys pool: {}/{account} has no usable local backoff state ({error}); the \
              admissions of a completed run are not recorded",
@@ -1063,8 +1070,8 @@ enum LogLadder {
 /// deadline keeps its own length, and evidence that names no instant cannot
 /// be told from a replay — but the admissions are still news for the streak
 /// whatever the log classifies as: a request the provider admitted starts
-/// the ladder again. A backoff state that cannot be read or written costs
-/// the ladder, never the hold: the flat default stands in.
+/// its class's ladder again. A backoff state that cannot be read or written
+/// costs the ladder, never the hold: the flat default stands in.
 #[allow(clippy::too_many_arguments)]
 fn log_ladder(
     site: &super::fleet::Site,
@@ -1085,7 +1092,9 @@ fn log_ladder(
     else {
         let admissions = logged.admissions();
         if !admissions.is_empty() {
-            if let Err(error) = backoff::logged(&site.root, account, None, &admissions, reason) {
+            if let Err(error) =
+                backoff::logged(&site.root, account, model_class, &admissions, reason)
+            {
                 log::warn!(
                     "api-keys pool: {provider}/{account} has no usable local backoff state \
                      ({error}); the admissions its launch log reports are not recorded"

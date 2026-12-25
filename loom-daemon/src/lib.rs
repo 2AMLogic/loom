@@ -163,6 +163,9 @@ pub mod capacity;
 /// The `loom:cargo-target-dir` guard: deny a cargo build into an unowned target dir (#11582).
 pub mod cargo_target_guard;
 pub mod champion_hold;
+/// Test-only gate for the `(warn-only)` contract of `ci-daily.yml` (#17812).
+#[cfg(test)]
+mod ci_daily_warn_only_tests;
 /// Claim liveness from the label registry's `stale_after_minutes` (#11898).
 pub mod claim_liveness;
 pub mod claim_reconciliation;
@@ -287,6 +290,7 @@ pub mod hard_exclusion;
 pub mod health;
 pub mod hooks_home;
 pub mod host_affinity;
+pub mod host_budget;
 pub mod host_identity;
 pub mod host_loss;
 pub mod host_optout;
@@ -346,6 +350,8 @@ mod live_gh_guard;
 /// Test-only gate for the `loom_config_env` outer-lock invariant (#14404).
 #[cfg(test)]
 mod lock_order_tests;
+/// The main-branch CI watch behind Champion's protected-merge path (#16710).
+pub mod main_ci_watch;
 pub mod main_health_gate;
 pub mod mcp_tool_guard;
 pub mod merge_group_ci;

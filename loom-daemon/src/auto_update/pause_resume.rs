@@ -59,12 +59,26 @@
 //! | `exited` / `completed` | its work ended by itself: release, no forge write |
 //! | PR-set sweep | never resumed: release its per-PR locks |
 //! | `resumed` (a crash during H5) | nothing: it is already running |
+//! | `Issue` sweep, pre-change manifest | requeue with `legacy-issue-sweep` (#17746); a `failed` one too |
 //!
 //! "Release" removes the item's claim lock and journal entry and keeps its
 //! checkpoint, so a requeued sweep's next dispatch skips the phases it had
 //! finished. An item whose requeue forge write fails is handed to ordinary
 //! restart recovery instead (`SweepRegistry::reconstruct_issues`): no item
 //! leaves the manifest without a terminal status, and no claim is stranded.
+//!
+//! # Legacy `Issue` sweeps (#17746)
+//!
+//! The daemon no longer starts an `Issue` sweep itself (#17567); one an
+//! attended caller asks for is kept. A manifest written by a binary that still
+//! could start them has no `issue_sweeps_attended`
+//! ([`pause_manifest::PauseManifest`]), so nothing in it says whether an
+//! `Issue` item was asked for. H5 requeues each of those with
+//! [`REASON_LEGACY_ISSUE_SWEEP`] before any other check: it is never resumed,
+//! and a `failed` one is not handed to restart recovery either while its
+//! requeue forge write succeeds. An item H4 already ruled on, or one that
+//! ended by itself, keeps its handling. A manifest with the field resumes its
+//! `Issue` items as before.
 //!
 //! # A crash during H5
 //!
@@ -124,6 +138,9 @@ pub const REASON_TIMEOUT: &str = "resume-timeout";
 pub const REASON_NOT_RESUMABLE: &str = super::pause_classify::REASON_NOT_RESUMABLE;
 /// Requeue reason: a PR-set sweep, which this path never resumes.
 pub const REASON_PR_SET: &str = "guard-refused:pr-set-sweep";
+/// Requeue reason: an `Issue` sweep paused by a binary that still started
+/// `Issue` sweeps itself, which this one does not (#17746).
+pub const REASON_LEGACY_ISSUE_SWEEP: &str = "legacy-issue-sweep";
 
 /// Roll resumes one session may have (design §7).
 pub const MAX_ROLL_RESUMES: u32 = 3;
@@ -312,11 +329,35 @@ fn resumed_on(running: &str, to_version: &str) -> &'static str {
     }
 }
 
-/// Decide one item's fate from its manifest record. `stale` is the manifest's
-/// load outcome; `safe_point` is the record found on disk for an item H4 never
-/// got to mark `paused`.
-fn plan_item(item: &mut ManifestItem, stale: bool, safe_point: Option<SafePointRecord>) -> Fate {
+/// Whether `item` is an `Issue` sweep: a sweep that is neither a step (which
+/// carries its issue and its role) nor a PR set (which has no issue).
+fn is_issue_sweep(item: &ManifestItem) -> bool {
+    item.kind == ItemKind::Sweep && item.issue.is_some() && item.step.is_none()
+}
+
+/// Decide one item's fate from its manifest record. `pre_change` says the
+/// manifest was written by a binary that still started `Issue` sweeps itself
+/// (#17746); `stale` is the manifest's load outcome; `safe_point` is the
+/// record found on disk for an item H4 never got to mark `paused`.
+fn plan_item(
+    item: &mut ManifestItem,
+    pre_change: bool,
+    stale: bool,
+    safe_point: Option<SafePointRecord>,
+) -> Fate {
     let (disposition, reason) = item.effective_disposition();
+    let requeue = |item: &mut ManifestItem, reason: &str| {
+        item.disposition = Disposition::Requeue;
+        item.reason = Some(reason.to_string());
+        Fate::Requeue { forge: true }
+    };
+    // #17746, one-release shim (remove with `issue_sweeps_attended`, once the
+    // fleet floor is past the first release that writes it): an `Issue` sweep
+    // a pre-change binary paused may be work this daemon would never have
+    // begun, and nothing recorded says. It is handed back: not resumed, and a
+    // `failed` one not rebuilt by restart recovery either while its requeue
+    // write succeeds. An item H4 already ruled on keeps H4's reason.
+    let legacy = pre_change && is_issue_sweep(item);
     match &item.status {
         ItemStatus::Resumed => return Fate::Done,
         ItemStatus::Requeued => return Fate::Requeue { forge: false },
@@ -324,9 +365,12 @@ fn plan_item(item: &mut ManifestItem, stale: bool, safe_point: Option<SafePointR
         // was doing, it finished doing it: this is completed work, not a
         // crash to resume from a checkpoint.
         ItemStatus::Exited | ItemStatus::Completed => return Fate::Complete,
-        ItemStatus::Failed if item.step.is_none() => return Fate::Recover,
+        ItemStatus::Failed if item.step.is_none() && !legacy => return Fate::Recover,
         ItemStatus::Failed => {
             item.status = ItemStatus::Planned;
+            if legacy && disposition == Disposition::Resume {
+                return requeue(item, REASON_LEGACY_ISSUE_SWEEP);
+            }
             return Fate::Requeue { forge: true };
         }
         ItemStatus::Planned
@@ -334,14 +378,12 @@ fn plan_item(item: &mut ManifestItem, stale: bool, safe_point: Option<SafePointR
         | ItemStatus::Paused
         | ItemStatus::Unknown(_) => {}
     }
-    let requeue = |item: &mut ManifestItem, reason: &str| {
-        item.disposition = Disposition::Requeue;
-        item.reason = Some(reason.to_string());
-        Fate::Requeue { forge: true }
-    };
     if disposition != Disposition::Resume {
         let reason = reason.unwrap_or_else(|| "unknown".to_string());
         return requeue(item, &reason);
+    }
+    if legacy {
+        return requeue(item, REASON_LEGACY_ISSUE_SWEEP);
     }
     if item.kind == ItemKind::Sweep && item.issue.is_none() {
         return requeue(item, REASON_PR_SET);
@@ -934,7 +976,12 @@ pub(crate) fn run_h5(host: Arc<dyn ResumeHost>, plan: &ResumePlan) -> H5Outcome 
         let on_disk = (run.manifest.items[idx].status != ItemStatus::Paused)
             .then(|| run.host.safe_point(&run.manifest.items[idx], &request))
             .flatten();
-        let fate = plan_item(&mut run.manifest.items[idx], stale, on_disk);
+        let fate = plan_item(
+            &mut run.manifest.items[idx],
+            !run.manifest.issue_sweeps_attended,
+            stale,
+            on_disk,
+        );
         run.work.push(Work {
             fate,
             launched: None,

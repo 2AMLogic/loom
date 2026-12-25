@@ -300,11 +300,11 @@ COPY codex gh /usr/local/bin/
 COPY repo.git /srv/repo.git
 COPY serve.py /srv/serve.py
 COPY control /opt/loom/private-control
-RUN chmod 0755 /usr/local/bin/loom-daemon /usr/local/bin/codex /usr/local/bin/gh && openssl req -x509 -newkey rsa:2048 -nodes -keyout /srv/key.pem -out /srv/cert.pem -days 1 -subj /CN=fixture && git config --system user.name Fixture && git config --system user.email fixture@example.invalid
+RUN chmod 0755 /usr/local/bin/loom-daemon /usr/local/bin/codex /usr/local/bin/gh && openssl req -x509 -newkey rsa:2048 -nodes -keyout /srv/key.pem -out /srv/cert.pem -days 1 -subj /CN=fixture && git config --system user.name Fixture && git config --system user.email fixture@example.invalid \
+    && git config --system http.sslVerify false
 RUN loom-daemon private-workspace seal-control --root /opt/loom/private-control \
     && chown -R root:root /opt/loom/private-control \
     && chmod -R a-w /opt/loom/private-control && chmod -R a+rX /opt/loom/private-control
-ENV GIT_SSL_NO_VERIFY=true
 WORKDIR /srv
 "#).unwrap();
         docker(&["build", "-q", "-t", &f.image, context.to_str().unwrap()]);

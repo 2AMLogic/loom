@@ -27,6 +27,7 @@ fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> It
         operator_hold_issue: None,
         inputs: None,
         second_review: None,
+        host_checkout: false,
         cycle_grant: None,
     }
 }
@@ -37,6 +38,8 @@ fn step_input(issue: u32, step: Step, labels: &[&str], created: &str) -> DrawInp
         labels: labels.iter().map(|l| (*l).to_string()).collect(),
         host_constraint: HostConstraint::default(),
         created_at: Some(t(created)),
+        recheck_until: None,
+        surface: None,
         stage_entry: None,
     }
 }
@@ -164,6 +167,8 @@ fn passes_backoff_and_exhausted_pools_are_excluded_and_counted() {
             labels: Vec::new(),
             host_constraint: HostConstraint::default(),
             created_at: None,
+            recheck_until: None,
+            surface: None,
             stage_entry: None,
         });
     }
@@ -236,7 +241,7 @@ fn excluded_items_keep_identity_and_exclusion_per_variant() {
     let got: Vec<_> = w
         .excluded_items
         .iter()
-        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate_until))
+        .map(|e| (e.item.issue, e.exclusion.as_str(), e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(
         got,
@@ -279,7 +284,7 @@ fn a_parked_review_lane_excludes_judge_and_doctor_but_not_a_red_main_fix() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::ReviewLaneParked)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(parked, vec![(Some(1), None), (Some(2), None)]);
     // A host-wide exhausted judge pool reports first — for the fix's own review too.
@@ -311,7 +316,7 @@ fn a_host_pinned_item_is_excluded_off_its_host_and_drawn_on_it() {
         .excluded_items
         .iter()
         .filter(|e| e.exclusion == Exclusion::HostConstraint)
-        .map(|e| (e.item.issue, e.gate_until))
+        .map(|e| (e.item.issue, e.gate.map(|g| g.until)))
         .collect();
     assert_eq!(skipped, vec![(Some(2), None)], "no per-item gate: nothing lifts it here");
 
@@ -426,6 +431,8 @@ fn the_vi_cap_demotes_across_stages_before_weighting() {
         labels: vec!["loom:blocked".into(), "loom:very-important".into()],
         host_constraint: HostConstraint::default(),
         created_at: Some(t("2026-08-01T00:00:00Z")),
+        recheck_until: None,
+        surface: None,
         stage_entry: None,
     };
     let out = weigh(&[blocked, holder, judged], &ctx(), &ItemWeights::default());

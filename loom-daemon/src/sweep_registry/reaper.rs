@@ -139,7 +139,7 @@ pub(crate) struct ReapOnceOutcome {
 }
 
 /// Issue #6691: extends the #6592 (`ipc.rs::dispatch_sweep_nonblocking`) /
-/// #6688 (`work_finder.rs::RegistryDispatcher::dispatch` via
+/// #6688 (the work finder's dispatch, removed with its tick in #17747, via
 /// [`crate::sweep_registry::dispatch_issue_releasing_poll_lock`]) begin →
 /// poll → finish split to the reaper's own crash-resume dispatch path
 /// (`dispatch_resume_after_crash`, reachable only via

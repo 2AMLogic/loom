@@ -8,8 +8,8 @@
 //!   facts; and
 //! - `loom.eta.dispatch_state.*` ([`DISPATCH_STATE_LOG_ATTRIBUTE_KEYS`]) — the
 //!   gate itself, so SigNoz can filter on it: artifact, step, `in_pool`,
-//!   `exclusion`, and (only when known) `gate_until`, `reeval_rung`,
-//!   `reeval_next`. An absent value is an absent attribute, never `0`/`""`.
+//!   `exclusion`, and (only when known) `gate_until`, `gate_source`,
+//!   `gate_arming_step`, `reeval_rung`, `reeval_next`. An absent value is an absent attribute, never `0`/`""`.
 //!
 //! Every promoted key is on the gateway's `transform/privacy` log `keep_keys`
 //! (the `attributes_are_declared_and_the_collector_keeps_them` test enforces
@@ -52,6 +52,12 @@ pub(super) fn log_parts(
     }
     if let Some(until) = r.gate_until {
         attributes.push(kv_string("loom.eta.dispatch_state.gate_until", rfc3339(until)));
+    }
+    if let Some(source) = &r.gate_source {
+        attributes.push(kv_string("loom.eta.dispatch_state.gate_source", source.clone()));
+    }
+    if let Some(step) = &r.gate_arming_step {
+        attributes.push(kv_string("loom.eta.dispatch_state.gate_arming_step", step.clone()));
     }
     if let Some(rung) = r.reeval_rung {
         attributes.push(kv_int("loom.eta.dispatch_state.reeval_rung", i64::from(rung)));
@@ -96,6 +102,8 @@ mod tests {
             exclusion: Some("cooling_down".into()),
             operator_hold_issue: None,
             gate_until: Some(now),
+            gate_source: Some("captain_hold".into()),
+            gate_arming_step: Some("champion_hold_reevaluate".into()),
             reeval_rung: Some(2),
             reeval_next: Some(now),
             iw: None,
@@ -138,6 +146,12 @@ mod tests {
         assert!(attr(&log, "loom.eta.dispatch_state.in_pool")
             .unwrap()
             .contains("false"));
+        assert!(attr(&log, "loom.eta.dispatch_state.gate_source")
+            .unwrap()
+            .contains("captain_hold"));
+        assert!(attr(&log, "loom.eta.dispatch_state.gate_arming_step")
+            .unwrap()
+            .contains("champion_hold_reevaluate"));
         assert!(attr(&log, "loom.eta.dispatch_state.reeval_rung")
             .unwrap()
             .contains('2'));
@@ -150,13 +164,22 @@ mod tests {
         r.in_pool = true;
         r.exclusion = None;
         r.gate_until = None;
+        r.gate_source = None;
+        r.gate_arming_step = None;
         r.reeval_rung = None;
         r.reeval_next = None;
         let log =
             log_record_for(&TelemetryEnvelope::new("host-a", TelemetryRecord::DispatchState(r)))
                 .unwrap();
         assert!(attr(&log, "loom.issue").unwrap().contains("42"));
-        for key in ["exclusion", "gate_until", "reeval_rung", "reeval_next"] {
+        for key in [
+            "exclusion",
+            "gate_until",
+            "gate_source",
+            "gate_arming_step",
+            "reeval_rung",
+            "reeval_next",
+        ] {
             assert!(
                 attr(&log, &format!("loom.eta.dispatch_state.{key}")).is_none(),
                 "{key} must be absent, not zero"

@@ -37,6 +37,13 @@
 //!   cannot classify or read keeps the checkout too. So does a checkout, or
 //!   a clone below, that Git does not resolve to its own directory (#17693):
 //!   with `core.worktree` set elsewhere, status reports on that directory.
+//!   Last, the checkout must
+//!   hold no Git repository of its own (#17651): `git status` lists nothing
+//!   under an ignored directory and never a `.git` entry, so a repository
+//!   initialized under an ignored `target/` leaves its parent clean while
+//!   `git worktree remove` deletes it. A `.git` entry or a bare repository
+//!   anywhere below the checkout keeps it, and so does a directory the
+//!   search cannot read.
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
 //!   stranded detached commit or stash, and unused past
@@ -55,6 +62,10 @@
 //!   clone is never removed. Before the object store goes, the pass also
 //!   proves the clone's own root-level refs and reflogs published, by the
 //!   same rule as a worktree's (#17513). Each window resolves to `0` = off.
+//!   Both keep a clone that holds a Git repository of its own (#17657), by
+//!   the search the worktree path runs: either removal would delete the
+//!   repository with the clone, whether it was there all along or appeared
+//!   in an already evicted clone since.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -88,6 +99,20 @@
 //! also settles every other root whose eager pass found it in flight, so a
 //! walk the reaper's tick started delivers those too instead of dropping
 //! them.
+//!
+//! # The routine walk's cadence (#17497)
+//!
+//! A walk is disk-heavy: the verb runs Git's status over every linked
+//! checkout of every clone in a seat volume, seat after seat — 351–1,178 s
+//! per walk on a 14-seat crew host, 38% of the day with the disk busy at the
+//! 30-minute pass cooldown. That was most of what remained of the #17497
+//! saturation once the seat volume sampler slowed to its own cadence.
+//! The reaper's tick therefore waits for
+//! [`crate::scratch_reclaim::resolve_seat_walk_interval_secs`] (6 h by
+//! default, `scratchReclaim.seatWalkIntervalSecs`) where the eager pass
+//! keeps the 30-minute `minIntervalSecs`: a disk below the free-space floor
+//! is still walked within the half hour. Both start at most one walk per
+//! host, and a walk either path started resets both clocks.
 //!
 //! # A pass that cannot run is visible (#15968)
 //!
@@ -1318,6 +1343,14 @@ fn inspect_entry(
                 preserve(outcome, id, "merged PR grace period not passed");
                 return Ok(false);
             }
+            // What status cannot see (#17651): a repository under an ignored
+            // directory is deleted with the checkout and exists nowhere
+            // else. The search reads every directory of the checkout, so it
+            // runs last, for a checkout the size walk below reads anyway.
+            if let Some(reason) = nested_repository_reason(canonical) {
+                preserve(outcome, id, &reason);
+                return Ok(false);
+            }
             let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
             match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
                 Ok(_) => {
@@ -1460,8 +1493,13 @@ fn evict_idle_trees(
                 continue;
             }
             Err(error) => {
+                // A read that failed inside the checkout names it beside the
+                // bare Git failure; this record already names the clone.
+                let reason = error
+                    .downcast_ref::<repository::CheckoutFailure>()
+                    .map_or(&error, |failure| &failure.source);
                 outcome.clone_inspection_error =
-                    Some(CloneInspectionError::new(phase, &rel, error));
+                    Some(CloneInspectionError::new(phase, &rel, reason));
                 break;
             }
             Ok(None) => {}
@@ -1554,6 +1592,17 @@ fn unclean_reason(
     if repository::has_unpublished_refs(canonical, remove_whole)? {
         return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
+    // What status cannot see, at either window (#17657): the working tree
+    // an eviction removes, and the clone a removal removes with it, hold a
+    // repository under an ignored directory that exists nowhere else — one
+    // that was there all along, or one that appeared in an already evicted
+    // clone since. The search reads every directory of the clone, so it runs
+    // after the Git gates above, before the size walk below reads the clone
+    // again anyway, and inside the inspection the caller measures before it
+    // last reads its budget (#17653).
+    if let Some(reason) = nested_repository_reason(canonical) {
+        return Ok(Some(format!("{reason} ({rel})")));
+    }
     if !remove_whole {
         return Ok(None);
     }
@@ -1586,6 +1635,23 @@ fn unclean_reason(
         }
     };
     Ok(kept)
+}
+
+/// The preserve wording for a Git repository that removing `checkout` would
+/// delete, which the checkout's own status never reports (#17651), or for a
+/// search that could not finish; `None` when the checkout holds none. The
+/// worktree path reports it beside the checkout's name
+/// ([`SeatReclaimOutcome::checkouts`]); each clone window appends the clone.
+fn nested_repository_reason(checkout: &Path) -> Option<String> {
+    match repository::nested_repository(checkout) {
+        None => None,
+        Some(repository::NestedRepository::Found(path)) => {
+            Some(format!("contains a nested Git repository ({path})"))
+        }
+        Some(repository::NestedRepository::Unreadable { path, error }) => {
+            Some(format!("nested Git repository check incomplete ({path}: {error})"))
+        }
+    }
 }
 
 /// The idle gate both clone windows share: `None` when the clone's identity
@@ -2632,7 +2698,16 @@ fn schedule_with(
     };
     let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
     let enabled = crate::scratch_reclaim::resolve_enabled(&config);
-    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&config);
+    // A walk is disk-heavy (Git's status over every checkout of every seat),
+    // so the reaper's routine tick waits for the seat-walk interval, never
+    // shorter than the pass cooldown (#17497). A disk below the free-space
+    // floor keeps the pass cooldown: pressure does not wait six hours.
+    let min_interval_secs = match trigger {
+        SeatWalkTrigger::EagerPass => crate::scratch_reclaim::resolve_min_interval_secs(&config),
+        SeatWalkTrigger::ReaperTick => {
+            crate::scratch_reclaim::resolve_seat_walk_interval_secs(&config)
+        }
+    };
     let id = {
         let mut state = walk_state_slot()
             .lock()
@@ -2691,10 +2766,14 @@ pub fn schedule_from_tick(workspace: &Path) -> SeatScheduling {
 /// below the free-space floor, so with space free the seat volumes were
 /// never looked at and the disk was already in trouble by the first walk.
 /// This runs the same walk on the reaper's own cadence, above the floor or
-/// below it, under the same enable gate, cooldown and single-flight guard —
-/// so still at most one walk per host per cooldown from both paths
-/// together. It needs the runtime context the reaper's `spawn_blocking`
-/// pass runs in; outside one it declines like any other skipped trigger.
+/// below it, under the same enable gate and single-flight guard — so still
+/// at most one walk per host per cooldown from both paths together. The
+/// cooldown it waits for is the seat-walk interval
+/// ([`crate::scratch_reclaim::resolve_seat_walk_interval_secs`], 6 h by
+/// default), not the eager pass's 30 minutes: this routine walk was what
+/// kept a crew host's disk busy 38% of the day (#17497). It needs the
+/// runtime context the reaper's `spawn_blocking` pass runs in; outside one
+/// it declines like any other skipped trigger.
 pub fn schedule_from_reaper(workspace: &Path) -> SeatScheduling {
     schedule_with(
         workspace,
@@ -3084,7 +3163,7 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_git_helpers::{configure, git_out, run as raw_git};
+    use crate::test_git_helpers::{configure, git_command, git_out, run as raw_git};
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
     use chrono::Duration;
     use std::process::Command;
@@ -3605,6 +3684,576 @@ mod tests {
             .unwrap()
             .iter()
             .any(|w| w.path == child && w.locked));
+    }
+
+    // ===================================================================
+    // Repositories no seat inventory registers (#17651)
+    // ===================================================================
+
+    /// The forge answer of a checkout whose PR merged long past any grace.
+    fn merged_long_ago(_: &Path, _: &str, _: &str, _: &str) -> PrAtHead {
+        PrAtHead::Merged(merged_days_ago(30))
+    }
+
+    fn clean_to_git(checkout: &Path) -> bool {
+        raw_git(checkout, &["status", "--porcelain=v1", "--untracked-files=all"]).is_empty()
+    }
+
+    fn kept_reason(outcome: &SeatReclaimOutcome, path: &str) -> String {
+        let note = outcome
+            .checkouts
+            .iter()
+            .find(|note| note.path == path)
+            .unwrap_or_else(|| panic!("no note for {path}: {outcome:?}"));
+        assert_eq!(note.disposition, PRESERVED, "{path}");
+        note.reason.clone()
+    }
+
+    /// #17651: a repository under an ignored directory is invisible to its
+    /// parent's status, and `git worktree remove` deleted it with the
+    /// parent. Every parent here is published, at a merged PR past grace
+    /// and clean to Git, so only the nested repository can keep it — and the
+    /// control, holding ordinary ignored build output under the same
+    /// conditions, still goes.
+    #[test]
+    fn a_repository_nested_in_an_ignored_directory_keeps_an_otherwise_eligible_checkout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let remote_tip = raw_git(&volume.remote, &["rev-parse", "refs/heads/main"]);
+        let external = volume._temp.path().join("external.git");
+
+        let forms = ["git-directory", "git-file", "bare"];
+        let mut parents = Vec::new();
+        for form in forms {
+            let parent = volume.worktree(form, true);
+            std::fs::create_dir(parent.join("target")).unwrap();
+            let probe = parent.join("target/probe");
+            let target = parent.join("target");
+            match form {
+                "git-directory" => raw_git(&target, &["init", "-b", "main", "probe"]),
+                "git-file" => raw_git(
+                    &target,
+                    &[
+                        "init",
+                        "-b",
+                        "main",
+                        "--separate-git-dir",
+                        external.to_str().unwrap(),
+                        "probe",
+                    ],
+                ),
+                _ => {
+                    raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"])
+                }
+            };
+            if form != "bare" {
+                // A commit and a later edit that exist nowhere else.
+                configure(&probe);
+                std::fs::write(probe.join("note.md"), "committed\n").unwrap();
+                raw_git(&probe, &["add", "."]);
+                raw_git(&probe, &["commit", "-m", "inner"]);
+                std::fs::write(probe.join("note.md"), "edited\n").unwrap();
+                assert_eq!(raw_git(&probe, &["status", "--porcelain"]), "M note.md");
+            }
+            assert!(clean_to_git(&parent), "{form}: the parent's status sees nothing");
+            parents.push((form, parent, probe));
+        }
+        assert!(parents[0].2.join(".git").is_dir() && parents[1].2.join(".git").is_file());
+        let control = volume.worktree("build-output", true);
+        std::fs::create_dir_all(control.join("target/debug")).unwrap();
+        std::fs::write(control.join("target/debug/app.o"), "ordinary build output").unwrap();
+        // Plain files that only share the names of Git's directories.
+        for name in ["objects", "refs"] {
+            std::fs::write(control.join("target/debug").join(name), "").unwrap();
+        }
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert!(!control.exists(), "ordinary ignored build output keeps nothing");
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.worktrees_scanned, 4);
+        assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
+        assert_eq!(outcome.removed[0].kind, "worktree");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+
+        let reason = "contains a nested Git repository (target/probe)";
+        assert_eq!(outcome.preserved, [reason; 3]);
+        let registered = repository::worktree_entries(&repo).unwrap();
+        let reported = outcome.kept_checkouts();
+        for (form, parent, probe) in &parents {
+            let id = format!("repo/.loom/worktrees/{form}");
+            assert!(registered.iter().any(|entry| &entry.path == parent), "{form}");
+            assert_eq!(kept_reason(&outcome, &id), reason, "{form}");
+            assert!(reported.contains(&format!("{id}: {reason} (preserved)")), "{reported:?}");
+            if *form == "bare" {
+                assert_eq!(raw_git(probe, &["rev-parse", "refs/heads/main"]), remote_tip);
+            } else {
+                assert_eq!(std::fs::read_to_string(probe.join("note.md")).unwrap(), "edited\n");
+                assert_eq!(raw_git(probe, &["status", "--porcelain"]), "M note.md");
+                assert_eq!(raw_git(probe, &["log", "--format=%s"]), "inner");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_repository_at_a_gitlink_keeps_its_unpublished_ref() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let parent = volume.worktree("gitlink", false);
+        let target = "target/probe";
+        let tip = raw_git(&volume.remote, &["rev-parse", "main"]);
+        raw_git(
+            &parent,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &tip,
+                target,
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "Record the submodule commit"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+
+        let probe = parent.join(target);
+        raw_git(&parent, &["clone", "--bare", volume.remote.to_str().unwrap(), target]);
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/gitlink"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&volume.repo())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
+        );
+    }
+
+    /// #17651: a bare repository may keep its objects outside its own
+    /// directory (`GIT_OBJECT_DIRECTORY`), so `HEAD` and `refs` have no
+    /// `objects` beside them. Removing the parent would still delete the only
+    /// copy of its private ref and of the object pool next to it. The
+    /// control's plain files with Git's names keep nothing in the same pass.
+    #[test]
+    fn a_bare_repository_with_its_objects_elsewhere_keeps_its_unpublished_ref() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("objects-elsewhere", true);
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        // Only the inner repository's own commands learn where its objects are.
+        let inner = |args: &[&str]| {
+            let output = git_command(&target, args)
+                .env("GIT_OBJECT_DIRECTORY", target.join("pool"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let remote = volume.remote.to_str().unwrap();
+        inner(&["init", "--bare", "-b", "main", "probe"]);
+        inner(&[
+            "--git-dir=probe",
+            "fetch",
+            "--",
+            remote,
+            "main:refs/heads/main",
+        ]);
+        let draft = inner(&[
+            "--git-dir=probe",
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "main",
+            "-m",
+            "nested private draft",
+        ]);
+        inner(&[
+            "--git-dir=probe",
+            "update-ref",
+            "refs/heads/private",
+            &draft,
+        ]);
+        assert_eq!(inner(&["--git-dir=probe", "rev-parse", "--is-bare-repository"]), "true");
+        assert!(!target.join("probe/objects").exists() && target.join("pool/pack").is_dir());
+        assert!(clean_to_git(&parent));
+
+        let control = volume.worktree("build-output", true);
+        std::fs::create_dir_all(control.join("target/debug")).unwrap();
+        for name in ["HEAD", "objects", "refs"] {
+            std::fs::write(control.join("target/debug").join(name), "").unwrap();
+        }
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert!(!control.exists(), "plain files named like Git's directories keep nothing");
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/objects-elsewhere"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            inner(&["--git-dir=probe", "log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} nested private draft")
+        );
+    }
+
+    #[test]
+    fn reclaim_preserves_symlinked_bare_storage_and_removes_a_build_manifest() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("linked-storage", false);
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let probe = target.join("probe");
+        raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+        for (name, sibling) in [("objects", "pool"), ("refs", "references")] {
+            std::fs::rename(probe.join(name), target.join(sibling)).unwrap();
+            symlink(Path::new("..").join(sibling), probe.join(name)).unwrap();
+        }
+        // The parent can restore every file and link in probe itself. The
+        // sibling directories behind the links still hold the only draft.
+        raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+        raw_git(&parent, &["commit", "-m", "Record bare fixture with storage links"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+        assert_eq!(raw_git(&probe, &["rev-parse", "--is-bare-repository"]), "true");
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let control = volume.worktree("build-output", true);
+        let debug = control.join("target/debug");
+        std::fs::create_dir_all(debug.join("objects")).unwrap();
+        std::fs::write(debug.join("HEAD"), "build manifest version 1\n").unwrap();
+        std::fs::write(debug.join("objects/main.o"), "object code").unwrap();
+        assert!(clean_to_git(&control));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert_eq!(outcome.removed[0].path, "repo/.loom/worktrees/build-output");
+        assert!(!control.exists());
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/linked-storage"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
+        );
+    }
+
+    #[test]
+    fn committed_bare_metadata_keeps_the_parent_when_its_objects_live_elsewhere() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let mut cases = Vec::new();
+        let read = |command: &mut Command| {
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        for layout in [
+            "environment",
+            "local-and-environment",
+            "alternates",
+            "linked-pack",
+            "self-contained",
+        ] {
+            let parent = volume.worktree(layout, false);
+            let target = parent.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let probe = target.join("probe");
+            let pool = target.join("pool");
+            raw_git(&target, &["clone", "--bare", volume.remote.to_str().unwrap(), "probe"]);
+            let draft =
+                raw_git(&probe, &["commit-tree", "main^{tree}", "-p", "main", "-m", layout]);
+            raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+            let objects = probe.join("objects");
+            let loose_path = objects.join(&draft[..2]).join(&draft[2..]);
+            let loose_commit = std::fs::read(&loose_path).unwrap();
+            raw_git(&probe, &["repack", "-ad"]);
+            if layout != "self-contained" {
+                std::fs::rename(&objects, &pool).unwrap();
+            }
+            match layout {
+                "local-and-environment" => {
+                    // Even the commit named by the ref is local. Only the
+                    // sibling pool can supply the tree and the parent commit.
+                    std::fs::create_dir_all(loose_path.parent().unwrap()).unwrap();
+                    std::fs::write(loose_path, loose_commit).unwrap();
+                    assert!(git_out(&probe, &["cat-file", "-e", "private"])
+                        .status
+                        .success());
+                    assert!(!git_out(&probe, &["cat-file", "-e", "private:fixture"])
+                        .status
+                        .success());
+                }
+                "alternates" => {
+                    std::fs::create_dir_all(objects.join("info")).unwrap();
+                    std::fs::write(objects.join("info/alternates"), "../../pool\n").unwrap();
+                }
+                "linked-pack" => {
+                    std::fs::create_dir(&objects).unwrap();
+                    symlink("../../pool/pack", objects.join("pack")).unwrap();
+                }
+                _ => {}
+            }
+            raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+            raw_git(&parent, &["commit", "-m", "Record the nested fixture"]);
+            raw_git(&parent, &["push", "origin", "HEAD"]);
+            assert!(clean_to_git(&parent), "{layout}");
+            assert!(!git_out(&volume.remote, &["cat-file", "-e", &draft])
+                .status
+                .success());
+            let mut read_draft = git_command(&probe, &["log", "-1", "--format=%H %s", "private"]);
+            if matches!(layout, "environment" | "local-and-environment") {
+                read_draft.env("GIT_OBJECT_DIRECTORY", &pool);
+            }
+            let expected = format!("{draft} {layout}");
+            assert_eq!(read(&mut read_draft), expected);
+            cases.push((parent, layout, read_draft, expected));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!(outcome.worktrees_scanned, 5);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        let registered = repository::worktree_entries(&repo).unwrap();
+        for (parent, layout, mut read_draft, expected) in cases {
+            assert!(registered.iter().any(|entry| entry.path == parent), "{layout}");
+            assert_eq!(
+                kept_reason(&outcome, &format!("repo/.loom/worktrees/{layout}")),
+                "contains a nested Git repository (target/probe)"
+            );
+            assert_eq!(read(&mut read_draft), expected);
+        }
+    }
+
+    /// #17651: a directory with `HEAD` and `commondir` is a Git directory
+    /// with no `objects` or `refs` of its own, and a committed bare fixture
+    /// can reach private history through `info/grafts`. Removing either
+    /// parent would delete the object pool that holds the only copy.
+    #[test]
+    fn shared_and_grafted_git_directories_keep_their_private_history() {
+        use std::os::unix::fs::symlink;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let remote = volume.remote.to_str().unwrap();
+        let tip = raw_git(&volume.remote, &["rev-parse", "main"]);
+        let mut cases = Vec::new();
+
+        for layout in ["commondir", "grafts"] {
+            let parent = volume.worktree(layout, true);
+            let target = parent.join("target");
+            std::fs::create_dir(&target).unwrap();
+            let probe = target.join("probe");
+            let pool = target.join("pool");
+            raw_git(&target, &["clone", "--bare", remote, "probe"]);
+            let draft =
+                raw_git(&probe, &["commit-tree", "main^{tree}", "-p", "main", "-m", "private"]);
+            raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+            raw_git(&probe, &["repack", "-ad"]);
+            std::fs::rename(probe.join("objects"), &pool).unwrap();
+            let history = if layout == "commondir" {
+                // Everything but HEAD moves to a shared directory outside the
+                // checkout, whose objects link leads back into it.
+                let shared = volume._temp.path().join("shared.git");
+                std::fs::rename(&probe, &shared).unwrap();
+                symlink(&pool, shared.join("objects")).unwrap();
+                std::fs::create_dir(&probe).unwrap();
+                std::fs::write(probe.join("HEAD"), format!("{draft}\n")).unwrap();
+                std::fs::write(probe.join("commondir"), format!("{}\n", shared.display())).unwrap();
+                "HEAD"
+            } else {
+                // The committed fixture is complete on its own. Its graft
+                // names a parent that only the sibling pool holds.
+                raw_git(&target, &["clone", "--bare", remote, "clean"]);
+                std::fs::rename(target.join("clean/objects"), probe.join("objects")).unwrap();
+                std::fs::remove_dir_all(target.join("clean")).unwrap();
+                raw_git(&probe, &["update-ref", "-d", "refs/heads/private"]);
+                std::fs::create_dir_all(probe.join("info")).unwrap();
+                std::fs::write(probe.join("info/grafts"), format!("{tip} {draft}\n")).unwrap();
+                raw_git(&parent, &["add", "-f", "--", "target/probe"]);
+                raw_git(&parent, &["commit", "-m", "Record the grafted fixture"]);
+                raw_git(&parent, &["push", "origin", "HEAD"]);
+                "main^"
+            };
+            let mut read = git_command(&probe, &["log", "-1", "--format=%H %s", history]);
+            if layout == "grafts" {
+                read.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &pool);
+            }
+            let out = read.output().unwrap();
+            assert!(out.status.success(), "{layout}: {out:?}");
+            assert_eq!(out.stdout, format!("{draft} private\n").into_bytes(), "{layout}");
+            assert!(clean_to_git(&parent), "{layout}");
+            cases.push((parent, layout, read, out.stdout));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+
+        assert_eq!(outcome.worktrees_scanned, 2);
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        let registered = repository::worktree_entries(&repo).unwrap();
+        for (parent, layout, mut read, expected) in cases {
+            assert!(registered.iter().any(|entry| entry.path == parent), "{layout}");
+            assert_eq!(
+                kept_reason(&outcome, &format!("repo/.loom/worktrees/{layout}")),
+                "contains a nested Git repository (target/probe)"
+            );
+            assert_eq!(read.output().unwrap().stdout, expected, "{layout}");
+        }
+    }
+
+    /// #17651: an ignored directory the search cannot list may hold a
+    /// repository, so its otherwise eligible parent stays whole and the
+    /// report names the incomplete check. A superuser lists any directory,
+    /// finds the repository, and keeps the parent for that instead.
+    #[test]
+    fn an_ignored_directory_that_cannot_be_read_keeps_the_checkout_and_reports_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        ignore_locally(&repo, "target/");
+        let parent = volume.worktree("sealed", true);
+        let sealed = parent.join("target/sealed");
+        raw_git(&parent, &["init", "-b", "main", "target/sealed/probe"]);
+        let seal = |mode| {
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        seal(0o000);
+        let expected = if std::fs::read_dir(&sealed).is_ok() {
+            "contains a nested Git repository (target/sealed/probe)"
+        } else {
+            "nested Git repository check incomplete (target/sealed: Permission denied (os error 13))"
+        };
+        assert!(clean_to_git(&parent));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now());
+        seal(0o755);
+        let outcome = outcome.unwrap();
+
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert!(sealed.join("probe/.git/HEAD").is_file(), "nothing under the parent was touched");
+        assert!(parent.join("sealed").is_file());
+        assert!(repository::worktree_entries(&repo)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(kept_reason(&outcome, "repo/.loom/worktrees/sealed"), expected);
+        assert_eq!(outcome.preserved, [expected]);
+    }
+
+    /// #17651: what the search counts as a repository. A `.git` entry counts
+    /// wherever it is — Git reports none, not even in a tracked directory —
+    /// and a bare repository counts whether or not its parent commits it,
+    /// with or without its own `objects` or `refs`. Build output that merely has an `objects` directory beside a
+    /// plain file called `refs`, and a link out of the checkout count for
+    /// nothing.
+    #[test]
+    fn the_nested_repository_search_counts_only_what_removal_would_destroy() {
+        use repository::{nested_repository, NestedRepository};
+
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let (checkout, outside) = (temp.path().join("checkout"), temp.path().join("outside"));
+        for repo in [&checkout, &outside] {
+            std::fs::create_dir(repo).unwrap();
+            raw_git(repo, &["init", "-b", "main"]);
+            configure(repo);
+        }
+        let fixture_path = "tests/fixture.git";
+        let fixture = checkout.join(fixture_path);
+        std::fs::create_dir_all(fixture.join("objects")).unwrap();
+        std::fs::write(fixture.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(fixture.join("objects/fixture.pack"), "committed").unwrap();
+        std::fs::write(checkout.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(checkout.join("tests/case.rs"), "tracked").unwrap();
+        raw_git(&checkout, &["add", "."]);
+        raw_git(&checkout, &["commit", "-m", "fixture"]);
+        std::fs::create_dir_all(checkout.join("target/debug/objects")).unwrap();
+        std::fs::write(checkout.join("target/debug/objects/app.o"), "output").unwrap();
+        std::fs::write(checkout.join("target/debug/refs"), "a file, not Git's directory").unwrap();
+        std::os::unix::fs::symlink(&outside, checkout.join("target/link")).unwrap();
+        let found = |path: &str| Some(NestedRepository::Found(path.into()));
+        assert_eq!(nested_repository(&checkout), found(fixture_path));
+        raw_git(&checkout, &["rm", "-r", "-q", fixture_path]);
+        raw_git(&checkout, &["commit", "-m", "drop the fixture"]);
+        assert_eq!(nested_repository(&checkout), None);
+
+        // `HEAD` beside `commondir` is enough, whatever either one holds.
+        let shared = checkout.join("target/shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("commondir"), "../elsewhere\n").unwrap();
+        assert_eq!(nested_repository(&checkout), None);
+        std::fs::write(shared.join("HEAD"), "unrecognized").unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/shared"));
+        std::fs::remove_dir_all(&shared).unwrap();
+
+        // A Git directory whose objects live elsewhere has none of its own.
+        let split = checkout.join("target/split");
+        std::fs::create_dir_all(split.join("refs")).unwrap();
+        std::fs::write(split.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/split"));
+        let detached = raw_git(&checkout, &["rev-parse", "HEAD"]);
+        std::fs::write(split.join("HEAD"), detached).unwrap();
+        assert_eq!(nested_repository(&checkout), found("target/split"));
+        std::fs::remove_dir_all(&split).unwrap();
+
+        raw_git(&checkout, &["init", "-b", "main", "tests"]);
+        assert!(clean_to_git(&checkout), "Git lists no `.git` entry, tracked directory or not");
+        assert_eq!(nested_repository(&checkout), found("tests"));
     }
 
     #[test]
@@ -5912,6 +6561,7 @@ mod tests {
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
+            image_choice: None,
         }
     }
 
@@ -7039,6 +7689,115 @@ mod tests {
         assert!(!walk_in_flight_for_test());
     }
 
+    /// #17497: the reaper's routine tick waits for the seat-walk interval
+    /// where the eager pass keeps the 30-minute cooldown, so a host's disks
+    /// are not walked most of the day while a disk under pressure still gets
+    /// a walk within the half hour. A walk either path starts resets both
+    /// clocks.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_periodic_walk_waits_for_its_interval_and_pressure_keeps_the_cooldown() {
+        crate::eager_reclaim::reset_state_for_test();
+        reset_state_for_test();
+        let tmp = tempfile::tempdir().unwrap();
+        // Two hours: far from the 30-minute pass cooldown, short enough to
+        // keep the test's clock readable.
+        std::env::set_var(crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV, "7200");
+        let t0 = Utc::now();
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&walks);
+        let body: WalkBody = Arc::new(move |_: PathBuf| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stale_image_walk()
+        });
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+        let settled = |done: usize| {
+            soon(|| {
+                walks.load(std::sync::atomic::Ordering::SeqCst) == done
+                    && !walk_in_flight_for_test()
+            })
+        };
+        let declined = |secs: i64, scheduling: &SeatScheduling| {
+            assert!(
+                matches!(
+                    scheduling,
+                    SeatScheduling::Skipped(reason) if reason.contains("cooldown 7200s")
+                ),
+                "{secs}s: {scheduling:?}"
+            );
+        };
+
+        assert_eq!(
+            schedule_with(tmp.path(), t0, SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+            SeatScheduling::Pending,
+            "the reaper's tick starts the first walk"
+        );
+        assert!(settled(1));
+
+        // Half an hour later — the former cadence — the routine walk is
+        // held for its own interval, with the interval named.
+        for secs in [1_800, 7_199] {
+            let scheduling =
+                schedule_with(tmp.path(), at(secs), SeatWalkTrigger::ReaperTick, Arc::clone(&body));
+            declined(secs, &scheduling);
+        }
+        assert_eq!(walks.load(std::sync::atomic::Ordering::SeqCst), 1, "no walk started");
+
+        // A disk under pressure does not wait: the eager pass keeps the
+        // 30-minute cooldown.
+        assert_eq!(
+            schedule_with(tmp.path(), at(1_800), SeatWalkTrigger::EagerPass, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
+        assert!(settled(2));
+
+        // That walk reset the periodic clock too: one interval after it, no
+        // sooner.
+        declined(
+            8_999,
+            &schedule_with(tmp.path(), at(8_999), SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+        );
+        assert_eq!(
+            schedule_with(tmp.path(), at(9_000), SeatWalkTrigger::ReaperTick, Arc::clone(&body)),
+            SeatScheduling::Pending
+        );
+        assert!(settled(3));
+        std::env::remove_var(crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV);
+    }
+
+    /// #17497: at the defaults a walk half an hour old is due for the eager
+    /// pass and not for the reaper's tick; one six hours old is due for both.
+    #[test]
+    #[serial_test::serial]
+    fn the_default_cadence_gives_the_reaper_tick_six_hours_and_the_eager_pass_thirty_minutes() {
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            crate::scratch_reclaim::SCRATCH_RECLAIM_SEAT_WALK_INTERVAL_ENV,
+            crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+        ]);
+        let config = crate::scratch_reclaim::ScratchReclaimConfig::default();
+        let now = Utc::now();
+        for (ago, eager, periodic) in [
+            (1_800, true, false),
+            (21_599, true, false),
+            (21_600, true, true),
+        ] {
+            let last = Some(now - chrono::Duration::seconds(ago));
+            let starts = |secs: u64| {
+                matches!(walk_decision(true, false, last, now, secs), WalkDecision::Start)
+            };
+            assert_eq!(
+                starts(crate::scratch_reclaim::resolve_min_interval_secs(&config)),
+                eager,
+                "eager pass, last walk {ago}s ago"
+            );
+            assert_eq!(
+                starts(crate::scratch_reclaim::resolve_seat_walk_interval_secs(&config)),
+                periodic,
+                "reaper tick, last walk {ago}s ago"
+            );
+        }
+    }
+
     // ===================================================================
     // Idle clone working-tree eviction (#16005)
     // ===================================================================
@@ -7803,6 +8562,173 @@ mod tests {
         assert!(raw_git(&stashed, &["stash", "list"])
             .trim()
             .starts_with("stash@{0}"));
+    }
+
+    /// The volume [`inherited_git_child`] inspects.
+    const INHERITED_GIT_VOLUME_ENV: &str = "LOOM_TEST_INHERITED_GIT_VOLUME";
+    const INHERITED_GIT_SLUG: &str = "inherited-clone-11111111";
+
+    /// Run by [`inherited_git_settings_do_not_change_what_a_pass_sees`] in its
+    /// own process, whose `GIT_*` variables are the ones under test: set here,
+    /// they would reach every other test's Git. Writes down what Git reported
+    /// and what two passes did, with the clone 10 and then 31 days idle.
+    #[test]
+    #[ignore = "run in a child process by inherited_git_settings_do_not_change_what_a_pass_sees"]
+    fn inherited_git_child() {
+        let Some(root) = std::env::var_os(INHERITED_GIT_VOLUME_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let work = root.join("work");
+        let record = work
+            .join(".identity")
+            .join(format!("{INHERITED_GIT_SLUG}.json"));
+        let status = repository::worktree_status(&work.join(INHERITED_GIT_SLUG)).unwrap();
+        let now = Utc::now();
+        let passes = [10, 31].map(|idle_days| {
+            set_mtime(&record, now - Duration::days(idle_days));
+            let outcome = seat_reclaim(
+                &root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &no_pr,
+                now,
+            )
+            .unwrap();
+            serde_json::json!({
+                "trees_preserved": outcome.trees_preserved,
+                "trees_removed": outcome.trees_removed,
+                "clones_removed": outcome.clones_removed,
+                "clone_inspection_error": outcome.clone_inspection_error,
+            })
+        });
+        std::fs::write(
+            root.with_extension("seen"),
+            serde_json::json!({"status": status, "passes": passes}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// #17694: a `GIT_*` variable the pass inherits can name another tree or
+    /// hide files, and a clone holding work then read as clean and was
+    /// deleted. With any of them set, Git reports the same work, both passes
+    /// keep the clone for the same reason, and its files are untouched.
+    #[test]
+    fn inherited_git_settings_do_not_change_what_a_pass_sees() {
+        let _fork = super::super::tests::fork_guard();
+        let module = module_path!().split_once("::").unwrap().1;
+        // One fresh clone with an edited tracked file or an untracked one,
+        // inspected with the variables `inherited` returns for its scratch
+        // directory; "elsewhere" there is a clean clone of the same remote.
+        let inspect = |untracked: bool, inherited: &dyn Fn(&Path) -> Vec<(String, String)>| {
+            let volume = Volume::new();
+            let (clone, _, remote) = volume.additional_clone(INHERITED_GIT_SLUG);
+            let temp = volume._temp.path();
+            let elsewhere = temp.join("elsewhere");
+            raw_git(
+                temp,
+                &[
+                    "clone",
+                    remote.to_str().unwrap(),
+                    elsewhere.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(temp.join("excludes"), "*\n").unwrap();
+            let work = clone.join(if untracked { "notes.txt" } else { "fixture" });
+            std::fs::write(&work, "unsaved work").unwrap();
+
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                &format!("{module}::inherited_git_child"),
+                "--ignored",
+                "--test-threads=1",
+            ]);
+            for (name, _) in std::env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"GIT_") {
+                    child.env_remove(name);
+                }
+            }
+            let inherited = inherited(temp);
+            let output = child
+                .env(INHERITED_GIT_VOLUME_ENV, &volume.root)
+                .envs(inherited.iter().cloned())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{inherited:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let seen = std::fs::read_to_string(volume.root.with_extension("seen")).unwrap();
+            let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+            let files = ["fixture", "src/lib.rs", "notes.txt"]
+                .map(|name| std::fs::read_to_string(clone.join(name)).ok());
+            (seen, files)
+        };
+        let set = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let at = |temp: &Path, name: &str| temp.join(name).to_str().unwrap().to_owned();
+
+        let expected = |status: &str| {
+            let reason = format!("uncommitted changes in clone (work/{INHERITED_GIT_SLUG})");
+            let pass = serde_json::json!({
+                "trees_preserved": [reason],
+                "trees_removed": 0,
+                "clones_removed": 0,
+                "clone_inspection_error": null,
+            });
+            serde_json::json!({"status": [status], "passes": [pass, pass]})
+        };
+        let original = Some(format!("payload-{INHERITED_GIT_SLUG}"));
+        let lib = Some("pub fn answer() -> u32 { 42 }\n".to_owned());
+        let work = Some("unsaved work".to_owned());
+        let edited = (expected(" M fixture"), [work.clone(), lib.clone(), None]);
+        let untracked = (expected("?? notes.txt"), [original, lib, work]);
+
+        type Inherited<'a> = &'a dyn Fn(&Path) -> Vec<(String, String)>;
+        let cases: [(&str, bool, Inherited); 9] = [
+            ("none, edited file", false, &|_| Vec::new()),
+            ("none, untracked file", true, &|_| Vec::new()),
+            ("GIT_WORK_TREE", false, &|temp| {
+                set(&[("GIT_WORK_TREE", &at(temp, "elsewhere"))])
+            }),
+            ("GIT_CONFIG_COUNT", true, &|temp| {
+                set(&[
+                    ("GIT_CONFIG_COUNT", "1"),
+                    ("GIT_CONFIG_KEY_0", "core.excludesFile"),
+                    ("GIT_CONFIG_VALUE_0", &at(temp, "excludes")),
+                ])
+            }),
+            ("GIT_CONFIG_PARAMETERS", true, &|temp| {
+                let setting = format!("'core.excludesFile'='{}'", at(temp, "excludes"));
+                set(&[("GIT_CONFIG_PARAMETERS", &setting)])
+            }),
+            ("GIT_DIR", false, &|temp| set(&[("GIT_DIR", &at(temp, "elsewhere/.git"))])),
+            ("GIT_DIR and GIT_WORK_TREE", false, &|temp| {
+                set(&[
+                    ("GIT_DIR", &at(temp, "elsewhere/.git")),
+                    ("GIT_WORK_TREE", &at(temp, "elsewhere")),
+                ])
+            }),
+            ("GIT_INDEX_FILE", false, &|temp| {
+                set(&[("GIT_INDEX_FILE", &at(temp, "no-such-index"))])
+            }),
+            ("GIT_LITERAL_PATHSPECS", false, &|_| set(&[("GIT_LITERAL_PATHSPECS", "1")])),
+        ];
+        // Every case runs before any verdict, so a failure lists them all.
+        let mut changed = Vec::new();
+        for (name, is_untracked, inherited) in cases {
+            let seen = inspect(is_untracked, inherited);
+            if seen != *(if is_untracked { &untracked } else { &edited }) {
+                changed.push(format!("{name}: {seen:?}"));
+            }
+        }
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
     }
 
     /// `0` is the off switch for each window on its own (#16145): the tree
@@ -8804,6 +9730,394 @@ mod tests {
     }
 
     // ===================================================================
+    // Repositories nested in an idle clone (#17657)
+    // ===================================================================
+
+    /// The slugs of the nested-repository fixture, each named for the Git
+    /// form planted under its ignored `target/probe`: the control last.
+    const NESTED_FORMS: [&str; 4] = ["git-directory", "git-file", "bare", "build-output"];
+    const NESTED_REASON: &str = "contains a nested Git repository (target/probe)";
+
+    /// An additional clone of the fixture and what a pass must leave alone.
+    struct NestedClone {
+        form: &'static str,
+        clone: PathBuf,
+        record: PathBuf,
+        probe: PathBuf,
+        /// What the nested `main` resolved to when the fixture was planted.
+        tip: String,
+    }
+
+    /// Plant under `clone`'s ignored `target/probe` the Git form `form`
+    /// names: a repository with a `.git` directory, a checkout whose `.git`
+    /// file points at metadata outside the clone, a bare repository with a
+    /// local branch tip, or — the control — ordinary build output.
+    fn plant_nested_repository(
+        volume: &Volume,
+        form: &'static str,
+        clone: &Path,
+        record: &Path,
+        remote: &Path,
+    ) -> NestedClone {
+        ignore_locally(clone, "target/");
+        let target = clone.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let probe = target.join("probe");
+        match form {
+            "git-directory" => {
+                raw_git(&target, &["init", "-b", "main", "probe"]);
+            }
+            "git-file" => {
+                let external = volume._temp.path().join("external.git");
+                raw_git(
+                    &target,
+                    &[
+                        "init",
+                        "-b",
+                        "main",
+                        "--separate-git-dir",
+                        external.to_str().unwrap(),
+                        "probe",
+                    ],
+                );
+            }
+            "bare" => {
+                raw_git(&target, &["clone", "--bare", remote.to_str().unwrap(), "probe"]);
+            }
+            _ => {}
+        }
+        let tip = if form == "build-output" {
+            std::fs::create_dir_all(probe.join("debug")).unwrap();
+            std::fs::write(probe.join("debug/app.o"), "ordinary build output").unwrap();
+            String::new()
+        } else {
+            if form != "bare" {
+                // A commit and a later edit that exist nowhere else.
+                configure(&probe);
+                std::fs::write(probe.join("note.md"), "committed\n").unwrap();
+                raw_git(&probe, &["add", "."]);
+                raw_git(&probe, &["commit", "-m", "inner"]);
+                std::fs::write(probe.join("note.md"), "edited\n").unwrap();
+            }
+            raw_git(&probe, &["rev-parse", "refs/heads/main"])
+        };
+        NestedClone {
+            form,
+            clone: clone.to_path_buf(),
+            record: record.to_path_buf(),
+            probe,
+            tip,
+        }
+    }
+
+    impl NestedClone {
+        /// The clone and its identity record are still there, the nested
+        /// branch resolves to the tip it did, and each nested checkout keeps
+        /// its uncommitted edit.
+        fn assert_intact(&self) {
+            assert!(self.clone.join(".git").is_dir(), "{}: the clone stays", self.form);
+            assert!(self.record.is_file(), "{}: the identity record stays", self.form);
+            assert_eq!(
+                raw_git(&self.probe, &["rev-parse", "refs/heads/main"]),
+                self.tip,
+                "{}: the nested branch resolves to its original tip",
+                self.form
+            );
+            if self.form != "bare" {
+                assert_eq!(
+                    std::fs::read_to_string(self.probe.join("note.md")).unwrap(),
+                    "edited\n",
+                    "{}: the nested checkout keeps its uncommitted edit",
+                    self.form
+                );
+                assert_eq!(
+                    raw_git(&self.probe, &["status", "--porcelain"]),
+                    "M note.md",
+                    "{}",
+                    self.form
+                );
+            }
+        }
+
+        /// The clone's own working tree is still materialized.
+        fn assert_tree_materialized(&self) {
+            assert!(!repository::is_tree_evicted(&self.clone), "{}", self.form);
+            assert_eq!(
+                std::fs::read_to_string(self.clone.join("fixture")).unwrap(),
+                format!("payload-{}", self.form),
+                "{}: the outer tracked file stays",
+                self.form
+            );
+        }
+
+        /// The preserve wording naming this clone and the nested repository.
+        fn kept_as(&self, reason: &str) -> String {
+            format!("{reason} (work/{})", self.form)
+        }
+    }
+
+    /// What the pass reports for the nested forms of `clones` under
+    /// `reason`: which clone it meets first is the directory listing's
+    /// order, so the expected wording is sorted.
+    fn nested_preserved(clones: &[NestedClone], reason: &str) -> Vec<String> {
+        let mut expected: Vec<String> = clones
+            .iter()
+            .filter(|clone| clone.form != "build-output")
+            .map(|clone| clone.kept_as(reason))
+            .collect();
+        expected.sort();
+        expected
+    }
+
+    fn sorted(mut lines: Vec<String>) -> Vec<String> {
+        lines.sort();
+        lines
+    }
+
+    /// #17657: a tree eviction removed the working tree of an idle clone
+    /// together with any Git repository under an ignored directory — the
+    /// only copy of its commits and edits, which the clone's own status
+    /// never lists. Each nested form keeps the clone's working tree at the
+    /// first window, the report naming the clone and the repository; the
+    /// control, holding only ordinary ignored build output, is still
+    /// evicted, and the report records that too.
+    #[test]
+    fn a_nested_repository_keeps_an_idle_clones_working_tree() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let clones: Vec<NestedClone> = NESTED_FORMS
+            .into_iter()
+            .map(|form| {
+                let (clone, record, remote) = volume.additional_clone(form);
+                let planted = plant_nested_repository(&volume, form, &clone, &record, &remote);
+                assert!(clean_to_git(&clone), "{form}: the clone's status sees nothing");
+                set_mtime(&record, now - Duration::days(10));
+                planted
+            })
+            .collect();
+        assert!(clones[0].probe.join(".git").is_dir() && clones[1].probe.join(".git").is_file());
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (outcome.trees_scanned, outcome.trees_removed, outcome.trees_failed),
+            (4, 1, 0),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.clones_scanned, 0, "{outcome:?}");
+        let (control, nested) = clones.split_last().unwrap();
+        assert_eq!(
+            sorted(outcome.trees_preserved.clone()),
+            nested_preserved(nested, NESTED_REASON),
+            "{outcome:?}"
+        );
+        for kept in nested {
+            kept.assert_tree_materialized();
+            kept.assert_intact();
+        }
+        assert!(
+            repository::is_tree_evicted(&control.clone),
+            "ordinary ignored build output keeps nothing: {outcome:?}"
+        );
+        assert!(!control.probe.exists());
+        assert!(control.record.is_file(), "a tree eviction keeps the identity record");
+        assert_eq!(
+            outcome.removed,
+            vec![RemovedItem {
+                kind: "tree".into(),
+                path: "work/build-output".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(outcome.tree_bytes),
+            }]
+        );
+    }
+
+    /// #17657: a whole-clone removal did the same to a repository that
+    /// appeared in an already evicted clone, and took `.git` and the
+    /// identity record with it. Each nested form keeps the clone whole at
+    /// the second window, the report naming the clone and the repository;
+    /// the control's recreated build output keeps nothing, and the report
+    /// records that too.
+    #[test]
+    fn a_nested_repository_that_appeared_in_an_evicted_clone_keeps_the_clone_whole() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let prepared: Vec<(&'static str, PathBuf, PathBuf, PathBuf)> = NESTED_FORMS
+            .into_iter()
+            .map(|form| {
+                let (clone, record, remote) = volume.additional_clone(form);
+                set_mtime(&record, now - Duration::days(10));
+                (form, clone, record, remote)
+            })
+            .collect();
+        // Day 10: every working tree goes; nothing nested sits in them yet.
+        let first = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+        assert_eq!((first.trees_scanned, first.trees_removed), (4, 4), "{first:?}");
+        assert!(prepared
+            .iter()
+            .all(|(_, clone, _, _)| repository::is_tree_evicted(clone)));
+
+        // A repository appears in each evicted clone before the second window.
+        let clones: Vec<NestedClone> = prepared
+            .into_iter()
+            .map(|(form, clone, record, remote)| {
+                plant_nested_repository(&volume, form, &clone, &record, &remote)
+            })
+            .collect();
+        for clone in &clones {
+            assert!(
+                repository::worktree_status(&clone.clone)
+                    .unwrap()
+                    .is_empty(),
+                "{}: the clone's status sees nothing",
+                clone.form
+            );
+            set_mtime(&clone.record, now - Duration::days(31));
+        }
+
+        let second = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!((second.trees_scanned, second.trees_removed), (0, 0), "{second:?}");
+        assert_eq!(
+            (second.clones_scanned, second.clones_removed, second.clones_failed),
+            (4, 1, 0),
+            "{second:?}"
+        );
+        let (control, nested) = clones.split_last().unwrap();
+        assert_eq!(
+            sorted(second.clones_preserved.clone()),
+            nested_preserved(nested, NESTED_REASON),
+            "{second:?}"
+        );
+        for kept in nested {
+            kept.assert_intact();
+        }
+        assert!(
+            !control.clone.exists(),
+            "recreated ordinary build output keeps nothing, .git included: {second:?}"
+        );
+        assert!(!control.record.exists(), "the identity record goes with it");
+        assert_eq!(
+            second.removed,
+            vec![RemovedItem {
+                kind: "clone".into(),
+                path: "work/build-output".into(),
+                branch: None,
+                tip: None,
+                bytes: Some(second.clone_bytes),
+            }]
+        );
+    }
+
+    /// #17657: a directory the search cannot read may hold a repository, so
+    /// the clone stays at both windows and the report says the check was
+    /// incomplete and where. A superuser lists any directory, finds the
+    /// repository, and keeps the clone for that instead.
+    #[test]
+    fn a_directory_the_nested_repository_search_cannot_read_keeps_the_clone_at_both_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        // Only a clone an earlier pass evicted is a candidate for whole
+        // removal; the other still has its working tree.
+        let (whole, whole_record, _) = volume.additional_clone("sealed-whole");
+        set_mtime(&whole_record, now - Duration::days(10));
+        let evicted = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        )
+        .unwrap();
+        assert_eq!((evicted.trees_scanned, evicted.trees_removed), (1, 1), "{evicted:?}");
+        let (tree, tree_record, _) = volume.additional_clone("sealed-tree");
+
+        let seal = |mode| {
+            for clone in [&tree, &whole] {
+                std::fs::set_permissions(
+                    clone.join("target/sealed"),
+                    std::fs::Permissions::from_mode(mode),
+                )
+                .unwrap();
+            }
+        };
+        for clone in [&tree, &whole] {
+            ignore_locally(clone, "target/");
+            raw_git(clone, &["init", "-b", "main", "target/sealed/probe"]);
+        }
+        seal(0o000);
+        let expected = if std::fs::read_dir(tree.join("target/sealed")).is_ok() {
+            "contains a nested Git repository (target/sealed/probe)"
+        } else {
+            "nested Git repository check incomplete (target/sealed: Permission denied (os error 13))"
+        };
+        set_mtime(&tree_record, now - Duration::days(10));
+        set_mtime(&whole_record, now - Duration::days(31));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(24 * 3600, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &no_pr,
+            now,
+        );
+        seal(0o755);
+        let outcome = outcome.unwrap();
+
+        // Only the clone with its working tree is a tree candidate; the
+        // evicted one is evaluated for whole removal alone.
+        assert_eq!((outcome.trees_scanned, outcome.trees_removed), (1, 0), "{outcome:?}");
+        assert_eq!((outcome.clones_scanned, outcome.clones_removed), (1, 0), "{outcome:?}");
+        assert!(outcome.removed.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.trees_preserved,
+            [format!("{expected} (work/sealed-tree)")],
+            "{outcome:?}"
+        );
+        assert_eq!(
+            outcome.clones_preserved,
+            [format!("{expected} (work/sealed-whole)")],
+            "{outcome:?}"
+        );
+        for (clone, record) in [(&tree, &tree_record), (&whole, &whole_record)] {
+            assert!(clone.join(".git").is_dir(), "{}: the clone stays", clone.display());
+            assert!(record.is_file(), "{}: the identity record stays", clone.display());
+            assert!(
+                clone.join("target/sealed/probe/.git/HEAD").is_file(),
+                "nothing under the sealed directory was touched"
+            );
+        }
+        assert!(tree.join("fixture").is_file(), "the outer tracked file stays");
+    }
+
+    // ===================================================================
     // The deferral is per-root, the settlement host-wide (#15980)
     // ===================================================================
 
@@ -8897,8 +10211,13 @@ mod tests {
         crate::eager_reclaim::record_seat_verdict(&root_a, &walk(Vec::new()));
         assert_eq!(ledger_of(&root_a).empty_streak, 1, "a streak the reset can be seen against");
         let mut held = HeldWalk::returning(removed_one());
-        // Past the cooldown the previous walk recorded at schedule time.
-        let t1 = t0 + chrono::Duration::seconds(3600);
+        // Past the seat-walk interval the previous reaper walk recorded at
+        // schedule time (#17497: the reaper's tick waits longer than the
+        // eager pass, here six hours).
+        let t1 = t0
+            + chrono::Duration::seconds(
+                i64::try_from(crate::scratch_reclaim::DEFAULT_SEAT_WALK_INTERVAL_SECS).unwrap(),
+            );
         start_held_walk(&reaper_root, t1, SeatWalkTrigger::ReaperTick, &held);
         assert_eq!(
             schedule_with(&root_a, t1, SeatWalkTrigger::EagerPass, held.body()),

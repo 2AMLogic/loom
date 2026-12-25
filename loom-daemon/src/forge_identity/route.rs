@@ -848,13 +848,8 @@ pub fn route_read_in(
             && (legacy
                 || !forge_read_pool::is_withdrawn_scoped_at(&r.app_id, owner, req.resource, now))
     };
-    let usable = |r: &Identity| -> Option<PathBuf> {
-        if !eligible(r) {
-            return None;
-        }
-        let dir = super::reader_dir(workspace_root, owner, r);
-        super::dir_is_fresh(&dir, now).then_some(dir)
-    };
+    let fresh_dir = |r: &Identity| super::fresh_reader_dir(workspace_root, owner, &r.app_id, now);
+    let usable = |r: &Identity| if eligible(r) { fresh_dir(r) } else { None };
     let pick = |r: &Identity, dir: PathBuf, placement| RouteDecision::Reader {
         dir,
         app_id: r.app_id.clone(),
@@ -1027,7 +1022,7 @@ pub fn route_read_in(
                 if req.class == ReadClass::Gate
                     && req.resource == Resource::Graphql
                     && primary_graphql_withdrawn_at(&r.app_id, owner, now)
-                    && super::dir_is_fresh(&super::reader_dir(workspace_root, owner, r), now)
+                    && fresh_dir(r).is_some()
                 {
                     primary_graphql += 1;
                 }
@@ -1040,11 +1035,10 @@ pub fn route_read_in(
             withdrawn += 1;
             continue;
         }
-        let dir = super::reader_dir(workspace_root, owner, r);
-        if !super::dir_is_fresh(&dir, now) {
+        let Some(dir) = fresh_dir(r) else {
             other += 1;
             continue;
-        }
+        };
         if deferrable {
             let limit = if first_seen {
                 env.cfg.target_max_pct
@@ -1165,7 +1159,7 @@ pub fn describe_readers_in(
                         "credential"
                     };
                 format!("withdrawn from {} {} until {} ({kind})", owner, resource.as_str(), at(t))
-            } else if !super::dir_is_fresh(&super::reader_dir(workspace_root, owner, r), now) {
+            } else if super::fresh_reader_dir(workspace_root, owner, &r.app_id, now).is_none() {
                 "token directory stale or unpublished".to_string()
             } else {
                 "usable".to_string()

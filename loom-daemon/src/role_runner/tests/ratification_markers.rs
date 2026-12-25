@@ -957,10 +957,12 @@ fn parse_review_rejects_missing_heading_or_verdict_line() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("## EE-key review:"), "{e}");
-    let e = parse_review(Key::Market, "## Market-key review: b\nno verdict line\n")
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("**Overall verdict:**"), "{e}");
+    // A real heading with no verdict line is its own outcome (#17687).
+    let got = parse_review(Key::Market, "## Market-key review: b\nno verdict line\n").unwrap_err();
+    assert!(
+        matches!(got, ReviewError::NoVerdict(ref r) if r.contains("**Overall verdict:**")),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -1111,15 +1113,30 @@ fn parse_review_accepts_harmless_verdict_label_variants() {
         let out = format!("## EE-key review: b\n{label} approve, why\n");
         assert_eq!(parse_review(Key::Ee, &out).unwrap().token, "approve", "{label}");
     }
-    for not_a_label in [
-        "*Overall verdict:*",
-        "Overall verdict",
-        "**Overall verdict**",
-        "- **Overall verdict:**",
+    // A label in a shape the parser does not read is no verdict line. With
+    // no colon the review carries no verdict label at all: a review written
+    // without a verdict (#17687). With one — off the start of its line, or
+    // in emphasis the parser does not accept — a verdict was written in a
+    // shape the lane cannot read: malformed.
+    for (not_a_label, no_verdict) in [
+        ("*Overall verdict:*", false),
+        ("Overall verdict", true),
+        ("**Overall verdict**", true),
+        ("- **Overall verdict:**", false),
     ] {
         let out = format!("## EE-key review: b\n{not_a_label} approve, why\n");
-        let e = parse_review(Key::Ee, &out).unwrap_err().to_string();
-        assert!(e.contains("no **Overall verdict:** line"), "{not_a_label}: {e}");
+        let e = parse_review(Key::Ee, &out).unwrap_err();
+        if no_verdict {
+            assert!(
+                matches!(e, ReviewError::NoVerdict(ref r) if r.contains("no **Overall verdict:** line")),
+                "{not_a_label}: {e}"
+            );
+        } else {
+            assert!(
+                matches!(e, ReviewError::Invalid(ref r) if r.contains("cannot read")),
+                "{not_a_label}: {e}"
+            );
+        }
     }
 }
 
@@ -1323,6 +1340,155 @@ fn placeholder_withheld_counts_in_its_own_bucket() {
     assert_buckets(&o, &[("ee", "verdict_placeholder"), ("market", "posted")]);
     assert_eq!((o.posted, o.withheld), (1, 1));
     assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Market]);
+}
+
+// ---- #17687: a review written without a verdict is its own outcome ----
+
+use crate::role_runner::ratification_lane::{
+    marker_for, no_verdict_notice, no_verdict_notice_body, NO_VERDICT_NOTICE_PREFIX,
+};
+
+/// A disclosure stop, as the pinned EE instructions require one (#17687): the
+/// review is written under the heading and the verdict line is left out.
+const DISCLOSURE_STOP: &str = "## EE-key review: rng-256 (analog / block)\n\n\
+     I am not giving an EE verdict on this change. Part of what it depends on is outside what \
+     I can assess on my own, so it needs a non-automated review before it is ratified.\n";
+
+/// A market review of a PR with no row of the sheet in scope: no verdict
+/// word applies, so none is written.
+const NO_ROW_IN_SCOPE: &str = "## Market-key review: comparator-x1\n\n\
+     No row of the pricing sheet covers this block, so none of the market verdicts applies. \
+     There is nothing to rate here.\n";
+
+/// An OpenCode `--format json` log line (#17687, out of scope to decode):
+/// the review in one JSON line, its line breaks escaped.
+fn opencode_json_line(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\
+         \"text\":\"{escaped}\"}}}}\n"
+    )
+}
+
+#[test]
+fn parse_review_calls_a_review_written_without_a_verdict_no_verdict() {
+    for (key, out) in [
+        (Key::Ee, DISCLOSURE_STOP),
+        (Key::Market, NO_ROW_IN_SCOPE),
+        // A heading and nothing else.
+        (Key::Ee, "## EE-key review: rng-256\n"),
+        // Prose that only says the words is no verdict label.
+        (Key::Ee, "## EE-key review: rng-256\nI cannot reach an overall verdict here.\n"),
+    ] {
+        assert!(
+            matches!(parse_review(key, out), Err(ReviewError::NoVerdict(ref r)) if r.contains("**Overall verdict:**")),
+            "{key:?}: {:?}",
+            parse_review(key, out)
+        );
+    }
+    // The wrapper tail still ends the review; what precedes it is the review.
+    let out = format!("{DISCLOSURE_STOP}{WRAPPER_TAIL}");
+    assert!(matches!(parse_review(Key::Ee, &out), Err(ReviewError::NoVerdict(_))));
+}
+
+#[test]
+fn parse_review_keeps_malformed_output_verdict_invalid() {
+    let invalid = |key: Key, out: &str| {
+        assert!(
+            matches!(parse_review(key, out), Err(ReviewError::Invalid(_))),
+            "{key:?} {out:?}: {:?}",
+            parse_review(key, out)
+        );
+    };
+    // No heading: a stop written without one, or the other key's heading.
+    for out in [
+        "stopped without a verdict",
+        "I authored this PR, so I stopped.\n",
+        NO_ROW_IN_SCOPE,
+    ] {
+        invalid(Key::Ee, out);
+    }
+    invalid(Key::Market, DISCLOSURE_STOP);
+    // An empty, unknown, ambiguous or conflicting verdict word.
+    invalid(Key::Ee, "## EE-key review: b\n**Overall verdict:**\n");
+    invalid(Key::Ee, "## EE-key review: b\n**Overall verdict:** thumbs-up, why\n");
+    invalid(
+        Key::Ee,
+        "## EE-key review: b\n**Overall verdict:** approve or request-changes\n",
+    );
+    invalid(
+        Key::Ee,
+        "## EE-key review: b\n**Overall verdict:** approve, a\n**Overall verdict:** request-changes, b\n",
+    );
+    // A verdict label in a shape the lane cannot read is malformed, not
+    // withheld: off the start of its line, behind a bullet, in single stars.
+    invalid(Key::Ee, "## EE-key review: b **Overall verdict:** approve\n");
+    invalid(Key::Ee, "## EE-key review: b\n- **Overall verdict:** approve, why\n");
+    invalid(Key::Ee, "## EE-key review: b\n*Overall verdict:* approve, why\n");
+    // An OpenCode JSON line holds the heading and the verdict label with
+    // escaped newlines: never `no_verdict`, with a verdict or without one.
+    invalid(Key::Ee, &opencode_json_line(&valid_review(Key::Ee)));
+    invalid(Key::Ee, &opencode_json_line(DISCLOSURE_STOP));
+}
+
+#[test]
+fn a_review_without_a_verdict_is_no_verdict_and_posts_the_fixed_notice() {
+    let (prs, sink) = (
+        Prs {
+            author: "alice",
+            listed: 0.into(),
+        },
+        Sink::default(),
+    );
+    let mut r = KeyedRunner {
+        ee: DISCLOSURE_STOP.into(),
+        market: valid_review(Key::Market),
+        calls: Vec::new(),
+    };
+    let results = run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: false }, &sink, &mut r);
+    assert_eq!(
+        results[0].1[0].1,
+        KeyPost::Withheld(
+            WithheldClass::NoVerdict,
+            "no **Overall verdict:** line after ## EE-key review:; notice posted".into()
+        )
+    );
+    assert_eq!(results[0].1[1].1, KeyPost::Posted);
+    assert_buckets(
+        &TickOutcome::from_run(&results, 0),
+        &[("ee", "no_verdict"), ("market", "posted")],
+    );
+
+    // One marker, then one notice whose first line names the key and head.
+    let posted = sink.posted.borrow();
+    assert_eq!(posted.len(), 2);
+    assert!(posted[1].1.contains("RATIFY-KEY: market"), "{}", posted[1].1);
+    let notice = &posted[0].1;
+    assert_eq!(no_verdict_notice(notice), Some((Key::Ee, HEAD.into())), "{notice}");
+    // The same fixed words for every cause — the body is a function of the
+    // key, head and PR alone — and none of the review, which may be about
+    // the thing the reviewer stopped for.
+    assert_eq!(*notice, no_verdict_notice_body(Key::Ee, HEAD, 7));
+    assert!(!notice.contains("non-automated"), "{notice}");
+    assert!(!notice.contains("disclos"), "{notice}");
+    assert!(notice.starts_with(&format!("{NO_VERDICT_NOTICE_PREFIX}key=ee head={HEAD} -->\n")));
+    // The notice is never a key marker, in either grammar.
+    assert!(scan_markers(notice).is_empty(), "{notice}");
+    for key in [Key::Ee, Key::Market] {
+        assert!(
+            marker_for(notice, key, HEAD, "o/r#7").is_none(),
+            "{key:?}: the notice completes no key"
+        );
+    }
+    assert!(keys_marked(&[Comment::new("bot[bot]", notice)], HEAD, "o/r#7").is_empty());
+    assert_eq!(
+        keys_marked(&comments(&sink), HEAD, "o/r#7"),
+        vec![Key::Market],
+        "the notice completes no key on the thread either"
+    );
 }
 
 #[test]
@@ -2329,6 +2495,7 @@ fn assert_buckets(o: &TickOutcome, expected: &[(&str, &str)]) {
             "verdict_placeholder",
             "post_failed",
             "verdict_too_long",
+            "no_verdict",
             "superseded",
         ] {
             let name = format!("loom.ratification.{key}.{class}");
@@ -2553,9 +2720,9 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         (sql_at(&format!("{ee}posted")), sql_at(&format!("{market}posted")));
     let (ee_superseded, market_superseded) =
         (sql_at(&format!("{ee}superseded")), sql_at(&format!("{market}superseded")));
-    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 12, 13, 21));
+    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 13, 14, 23));
     let block = market_posted - ee_posted;
-    assert_eq!(block, 9, "posted, seven withheld classes, superseded");
+    assert_eq!(block, 10, "posted, eight withheld classes, superseded");
     let mut needles = vec![format!(
         "['{KEY_POSTED}', '{KEY_WITHHELD}', '{KEY_SUPERSEDED}'],"
     )];
@@ -2566,7 +2733,7 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         format!(
             "- n[{ee_posted}] - n[{market_posted}] - n[{ee_superseded}] - n[{market_superseded}]"
         ),
-        "'verdict_too_long', 'superseded'] AS outcomes".to_string(),
+        "'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes".to_string(),
     ] {
         needles.push(needle);
     }
@@ -4104,8 +4271,11 @@ mod bound {
     enum Ends {
         /// A valid review: the marker is posted.
         Review,
-        /// The session ran and wrote no verdict: a counted attempt.
+        /// The session ran and wrote no review at all: a counted attempt.
         NoVerdict,
+        /// The session ran and wrote a review with no verdict line (#17687):
+        /// a counted attempt that holds the key for the whole window.
+        WrittenNoVerdict,
         /// Refused before launch (no token pool).
         PreLaunch,
         /// Stopped by a version roll.
@@ -4146,11 +4316,26 @@ mod bound {
         }
     }
 
+    /// A review written under `key`'s heading with its verdict line left
+    /// out: what the contract gets from a reviewer who cannot reach a
+    /// verdict (#17687).
+    fn written_without_verdict(key: Key) -> String {
+        let block = if key == Key::Ee {
+            "rng-256"
+        } else {
+            "comparator-x1"
+        };
+        format!(
+            "{} {block}\n\nNo verdict applies to this change, so none is given.\n",
+            key.review_heading()
+        )
+    }
+
     impl RoleInvocationRunner for Scripted {
         fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
             self.calls.push(role.to_string());
             match self.last().1 {
-                Ends::Review | Ends::NoVerdict => RoleTickOutcome::Success,
+                Ends::Review | Ends::NoVerdict | Ends::WrittenNoVerdict => RoleTickOutcome::Success,
                 Ends::PreLaunch => RoleTickOutcome::NoTokenPool,
                 Ends::Rolled => RoleTickOutcome::Failure("stopped for the version roll".into()),
                 Ends::LoadSkipped => RoleTickOutcome::LoadSkipped {
@@ -4162,6 +4347,7 @@ mod bound {
         fn last_output(&self) -> Option<String> {
             match self.last() {
                 (key, Ends::Review) => Some(valid_review(key)),
+                (key, Ends::WrittenNoVerdict) => Some(written_without_verdict(key)),
                 (_, Ends::NoVerdict) => Some("I stopped without writing a verdict.".into()),
                 _ => None,
             }
@@ -4254,6 +4440,232 @@ mod bound {
             Some(hours(25)),
             "capped again until the next oldest ages out"
         );
+    }
+
+    /// A forge whose trusted thread is whatever the test holds in it, joined
+    /// by what its sink posts, as on the forge.
+    struct Threaded {
+        comments: RefCell<Vec<Comment>>,
+        fail_read: std::cell::Cell<bool>,
+    }
+
+    impl Threaded {
+        fn new() -> Self {
+            Self {
+                comments: RefCell::new(Vec::new()),
+                fail_read: std::cell::Cell::new(false),
+            }
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.comments
+                .borrow()
+                .iter()
+                .map(|c| c.body.clone())
+                .collect()
+        }
+
+        fn notices(&self) -> usize {
+            self.bodies()
+                .iter()
+                .filter(|b| b.starts_with(NO_VERDICT_NOTICE_PREFIX))
+                .count()
+        }
+    }
+
+    impl PrSource for Threaded {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            Heads::one().open_prs()
+        }
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Heads::one().files(at, hold)
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            if self.fail_read.get() {
+                Err("thread unavailable".into())
+            } else {
+                Ok(self.comments.borrow().clone())
+            }
+        }
+        fn nwo(&self) -> Option<&str> {
+            Some("o/r")
+        }
+    }
+
+    impl CommentSink for Threaded {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            self.comments
+                .borrow_mut()
+                .push(Comment::new("loom[bot]", body));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn one_no_verdict_session_holds_the_key_for_the_whole_window() {
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let mut r = Scripted::new(Ends::WrittenNoVerdict, Ends::WrittenNoVerdict);
+        let pass = bench.pass(&prs, &mut r, mins(0));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(pass.capped, 0, "nothing is on record yet");
+        let records = bench.records();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.class == "no_verdict"), "{records:?}");
+        assert_buckets(
+            &TickOutcome::from_pass(&pass),
+            &[("ee", "no_verdict"), ("market", "no_verdict")],
+        );
+
+        // One record each: held, though three are not on record.
+        for minutes in [5, 60, 23 * 60] {
+            let pass = bench.pass(&prs, &mut r, mins(minutes));
+            assert!(r.take().is_empty(), "held at +{minutes} min");
+            assert_eq!((pass.capped, pass.held), (2, 1));
+            assert_eq!(bench.records().len(), 2, "a held pass records nothing");
+        }
+
+        // The window over, the head is reviewed again.
+        let pass = bench.pass(&prs, &mut r, mins(24 * 60));
+        assert_eq!(r.take(), [EE, MARKET], "released with the window");
+        assert_eq!(pass.capped, 0);
+
+        // A new head is reviewed at once, whatever is on record.
+        let moved = "c".repeat(40);
+        let prs = Heads(RefCell::new(vec![(7, moved)]));
+        let pass = bench.pass(&prs, &mut r, mins(24 * 60 + 1));
+        assert_eq!(r.take(), [EE, MARKET], "a new head is dispatched at once");
+        assert_eq!(pass.capped, 0);
+    }
+
+    #[test]
+    fn a_pr_gets_one_no_verdict_notice_per_head_and_key() {
+        let bench = Bench::new();
+        let thread = Threaded::new();
+        let mut r = Scripted::new(Ends::WrittenNoVerdict, Ends::WrittenNoVerdict);
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+        assert_eq!(r.take(), [EE, MARKET]);
+        let bodies = thread.bodies();
+        assert_eq!(bodies.len(), 2, "one notice per key, and no marker: {bodies:?}");
+        assert_eq!(no_verdict_notice(&bodies[0]), Some((Key::Ee, HEAD.into())), "{}", bodies[0]);
+        assert_eq!(
+            no_verdict_notice(&bodies[1]),
+            Some((Key::Market, HEAD.into())),
+            "{}",
+            bodies[1]
+        );
+        assert!(keys_marked(&thread.comments.borrow(), HEAD, "o/r#7").is_empty());
+
+        // Held for the window: nothing runs, so nothing is posted.
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(30));
+        assert!(r.take().is_empty());
+        assert_eq!(thread.notices(), 2);
+
+        // The window over, both keys run again and end the same way. The
+        // notices already on the PR stay the only ones.
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(24 * 60));
+        assert_eq!(r.take(), [EE, MARKET]);
+        assert_eq!(thread.notices(), 2, "no second notice per head and key");
+
+        // So too when an operator's request lifts the hold before the window
+        // ends: the key runs again, and the notice is not repeated.
+        thread.comments.borrow_mut().push(Comment::by_operator(
+            1,
+            "alice",
+            &format!("<!-- loom:ratification-key-request head={HEAD} -->"),
+        ));
+        bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(24 * 60 + 5));
+        assert_eq!(r.take(), [EE, MARKET], "the request lifts the hold");
+        assert_eq!(thread.notices(), 2, "no second notice per head and key: {:?}", thread.bodies());
+    }
+
+    #[test]
+    fn no_notice_once_the_key_is_marked_or_when_the_thread_cannot_be_read() {
+        /// A scripted runner whose ee session changes the thread while it
+        /// runs: another host mints ee's marker, or the thread becomes
+        /// unreadable.
+        struct During<'a> {
+            script: Scripted,
+            thread: &'a Threaded,
+            mint: bool,
+        }
+        impl RoleInvocationRunner for During<'_> {
+            fn invoke(&mut self, role: &str, prompt: &str) -> RoleTickOutcome {
+                if role == EE {
+                    if self.mint {
+                        self.thread.comments.borrow_mut().push(Comment::new(
+                            "loom[bot]",
+                            &format!(
+                                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#7 sha={HEAD} \
+                                 reviewer=ratification-ee date=2026-12-23T10:00:00Z -->"
+                            ),
+                        ));
+                    } else {
+                        self.thread.fail_read.set(true);
+                    }
+                }
+                self.script.invoke(role, prompt)
+            }
+            fn last_output(&self) -> Option<String> {
+                self.script.last_output()
+            }
+            fn unlaunched_failure(&self) -> Option<RoleFailure> {
+                self.script.unlaunched_failure()
+            }
+        }
+        for (mint, fate, market) in [
+            (
+                true,
+                "no notice: the key was marked at this head while the session ran",
+                "posted",
+            ),
+            (false, "no notice posted, the re-read failed: thread unavailable", "post_failed"),
+        ] {
+            let bench = Bench::new();
+            let thread = Threaded::new();
+            let mut r = During {
+                script: Scripted::new(Ends::WrittenNoVerdict, Ends::Review),
+                thread: &thread,
+                mint,
+            };
+            let pass = bench.run(&thread, &bench.instr, &thread, &mut r, &move || mins(0));
+            assert_eq!(r.script.take(), [EE, MARKET]);
+            assert_buckets(
+                &TickOutcome::from_pass(&pass),
+                &[("ee", "no_verdict"), ("market", market)],
+            );
+            let ee = pass.results[0]
+                .1
+                .iter()
+                .find(|(key, _)| *key == Key::Ee)
+                .map(|(_, post)| post.clone())
+                .expect("ee was attempted");
+            assert!(
+                matches!(&ee, KeyPost::Withheld(WithheldClass::NoVerdict, reason) if reason.ends_with(fate)),
+                "{ee:?}"
+            );
+            assert_eq!(thread.notices(), 0, "no notice: {:?}", thread.bodies());
+            let marked = keys_marked(&thread.comments.borrow(), HEAD, "o/r#7");
+            if mint {
+                // The key is complete: the minted marker and the sibling's.
+                assert_eq!(marked, [Key::Ee, Key::Market]);
+                assert_eq!(thread.bodies().len(), 2, "{:?}", thread.bodies());
+            } else {
+                // Nothing is posted on an unread history, and the key is held
+                // all the same.
+                assert!(marked.is_empty());
+                assert_eq!(thread.bodies().len(), 0);
+            }
+            // The no-verdict session is a counted attempt; the sibling's is
+            // one too when its post failed, and none when it posted.
+            let records = bench.records();
+            assert_eq!(records.len(), if mint { 1 } else { 2 }, "{records:?}");
+            assert!(records.iter().any(|r| r.class == "no_verdict"), "{records:?}");
+        }
     }
 
     #[test]
@@ -5997,6 +6409,39 @@ mod request {
         assert!(r.calls.is_empty(), "one dispatch per key, not one per tick");
         assert_eq!((pass.capped, pass.held), (2, 1));
         assert_eq!(thread.bodies().len(), 5, "one reservation and receipt per key");
+    }
+
+    /// #17687: one review that ended without a verdict holds its key for the
+    /// whole window, and an operator's request still runs it.
+    #[test]
+    fn a_request_lifts_a_no_verdict_hold_too() {
+        let bench = Bench::new();
+        bench.seed(vec![AttemptRecord {
+            class: "no_verdict".into(),
+            ..capped(Key::Ee, 0)
+        }]);
+        let thread = Thread::held(vec![]);
+        let mut r = Sessions::silent();
+
+        // One record, not three, and ee is held.
+        let pass = bench.pass(&thread, &thread, &mut r, 10);
+        assert_eq!(r.calls, ["ratification-market"], "ee is held by its no-verdict review");
+        assert_eq!(pass.capped, 1);
+
+        // The request runs it anyway, once.
+        thread
+            .comments
+            .borrow_mut()
+            .push(operator_request(HEAD, None));
+        r.calls.clear();
+        let pass = bench.pass(&thread, &thread, &mut r, 15);
+        assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+        assert_eq!((pass.capped, pass.results.len()), (0, 1));
+        assert_eq!(
+            bench.records().iter().filter(|r| r.key == "ee").count(),
+            2,
+            "the requested session is a counted attempt like any other"
+        );
     }
 
     #[test]

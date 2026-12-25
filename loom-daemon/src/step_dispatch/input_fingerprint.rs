@@ -21,9 +21,9 @@
 //!
 //! - `head`: the PR head SHA.
 //! - `base`: the base branch SHA. Used for the kinds in [`BASE_KINDS`]: the
-//!   merge kinds, where a new base can make a held or refused merge go, and
-//!   the Doctor, whose no-op on an inherited-red base must see the fix land
-//!   there.
+//!   ordinary merge, where a new base can make a refused merge go, and the
+//!   Doctor, whose no-op on an inherited-red base must see the fix land
+//!   there. A hold re-evaluation does not read it (#17692, [`BASE_KINDS`]).
 //! - `labels`: [`labels_field`] — the PR's labels with retired names read as
 //!   their replacement and the claim labels (`kind: claim` in the label
 //!   registry: `loom:reviewing`, `loom:treating`, …) left out.
@@ -62,10 +62,25 @@ pub const SCOPED_KINDS: [&str; 4] = [
     "champion_hold_reevaluate",
 ];
 
-/// The scoped kinds for which the base SHA is an input: the two that decide a
-/// merge, and the Doctor (a no-op on a red base it inherited waits for the
-/// fix to land on that base, #16722).
-pub const BASE_KINDS: [&str; 3] = ["doctor", "champion_merge", "champion_hold_reevaluate"];
+/// The scoped kinds for which the base SHA is an input: the ordinary merge,
+/// and the Doctor (a no-op on a red base it inherited waits for the fix to
+/// land on that base, #16722).
+///
+/// A hold re-evaluation is not one (#17692). What ends a Champion hold is on
+/// the PR: a new head, a trusted comment or review after the notice, an
+/// explicit release, a changed standing authorization
+/// (`champion-pr-merge.md`, "Sticky holds"). None of the three hold kinds
+/// ([`crate::champion_hold::standing_hold`]) names the base as a release.
+/// While it was an input here, every merge to the base branch changed
+/// [`InputFingerprint::revision`], and with it the forge rung's `inputs`
+/// hash ([`super::reeval_ladder::HoldObservation`]) and both of the
+/// captain's checks, so each merge restarted Champion on a held PR whose
+/// thread had ever been answered. The one Champion rule that reads base
+/// content, the resync waiver's `.github/labels.yml` and `.gitignore` proof,
+/// runs inside a pass that something else started; a hold at its recorded
+/// head with nothing newer on it was never drawn for a base move
+/// (`gather::hold_at_recorded_head` passes it before any comparison).
+pub const BASE_KINDS: [&str; 2] = ["doctor", "champion_merge"];
 
 /// Comment markers the dispatch itself writes while it holds or gives back
 /// an item. A comment carrying one is the run's own bookkeeping, never a new
@@ -222,7 +237,8 @@ pub const INPUT_RELEASES: [(&str, &str, &str); 7] = [
 /// can leave the observed rollup green, so that wait stays time-only. A
 /// generic exit 7 may be an unavailable merge queue and also stays timed. Every
 /// other gate is a read that failed (`facts_unread`), a placement or guard
-/// miss (`broker_unavailable`, `pin_missing`, `guard_refused`), a wait that
+/// miss (`broker_unavailable`, `host_checkout_required`, `pin_missing`,
+/// `guard_refused`), a wait that
 /// ends on time alone (`mergeable_unknown`), a moved head, or a mixed class
 /// (`janitor_rc3`, `verdict_rc11`): an incomplete read or a host-specific
 /// failure does not establish an unchanged PR, so none of them sends inputs.
@@ -497,6 +513,25 @@ pub(crate) fn hold_comments(
         Some(stamp) => format!("{thread}/{stamp}"),
         None => thread,
     })
+}
+
+/// Which release of a hold an ordinary merge evaluates (#17697). Removing
+/// `loom:blocked` leaves nothing the tick can read, so two releases at one
+/// head are told apart by the trusted thread around them: Champion's hold
+/// notices, and the trusted comments that are not Champion's own output
+/// (bookkeeping left out, as everywhere). A hold notice is kept because the
+/// run a release bought may post one before it holds the PR again; the
+/// acknowledgement it posts for the release is not, because the run that
+/// posts it must not buy a second run for the same release. `None` (unread)
+/// when a comment carries no id or body. Pure.
+pub(crate) fn release_thread(comments: &[serde_json::Value]) -> Option<u64> {
+    let thread = trusted_from_comments(comments.iter().filter(|c| {
+        !c["body"].as_str().is_some_and(|body| {
+            crate::champion_hold::is_champion_output(body)
+                && !crate::champion_hold::is_hold_notice(body)
+        })
+    }))?;
+    revision(&thread)
 }
 
 /// A Doctor writes a proof comment after it claims. Hash the observed

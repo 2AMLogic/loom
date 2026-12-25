@@ -352,6 +352,7 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
             sweep_id: "step-judge-31-1".into(),
             step: StepRole::Judge,
             item: 31,
+            end: crate::sweep_registry::step_spawn::capture::StepEnd::Exited(Some(0)),
             log: root.path().join("no-such.log"),
             hold_auth_before: None,
         },

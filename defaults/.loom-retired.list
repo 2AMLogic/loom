@@ -264,3 +264,9 @@ scripts/tests/test-repo-mismatch-fallback.sh
 # entry here: resync's retire_agent_skills (#12507) derives it from the marker.
 commands/loom/probe-protocol.md
 roles/probe-protocol.md
+
+# #12094 (2026-12-24) — the loom:blocked-unnamed queue label and Curator's drain
+# are retired: nothing has applied the label since #11301 removed the daemon
+# tick, and its last open carrier closed. The drain procedure doc goes with
+# them.
+docs/unnamed-block-review.md

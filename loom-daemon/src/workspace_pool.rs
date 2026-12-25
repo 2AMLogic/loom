@@ -240,6 +240,9 @@ impl WorkspacePool {
         // enabled, a confirmed pre-flip collision now backs off the dispatch
         // instead of only recording it.
         registry.set_collision_detection(sweep_registry::resolve_collision_detection(root));
+        // #11911: the review-stall watchdog's report names a recovery only
+        // when no work-finder step loop will draw the open PR.
+        registry.set_step_consumer(crate::work_finder_guard::step_consumer_present(root));
         let arc = Arc::new(Mutex::new(registry));
         // Spawn the reaper and watchdog on the shared daemon runtime
         // regardless of which thread we are called from (the epic supervisor

@@ -301,11 +301,6 @@ pub(crate) fn run_with(
             if let Some(outcome) = owned.settled_early(env) {
                 return Err(outcome);
             }
-            if !root.join(".loom/scripts/sweep-lease-publish.sh").is_file()
-                || !root.join(".loom/scripts/sweep-lease-renew.sh").is_file()
-            {
-                return Err(Outcome::ScriptsMissing(root.clone()));
-            }
             let _deadline = Instant::now()
                 .checked_add(Duration::from_secs(remaining))
                 .map(crate::gh_invocation::read_deadline::enter);
@@ -344,11 +339,37 @@ pub(super) fn try_lock(path: &Path) -> Option<crate::fs_util::FileLock> {
 pub(crate) fn retry_loop(
     args: &LeaseEnsureArgs,
     env: &SessionEnv,
+    elapsed: impl FnMut() -> u64,
+    sleep: impl FnMut(u64),
+    session_alive: impl FnMut() -> bool,
+    probe: impl FnMut(u64) -> Result<OpenPrProbe, Outcome>,
+    on_attempt: impl FnMut(&Outcome),
+) -> DeferredEnd {
+    retry_loop_with(
+        args,
+        env,
+        elapsed,
+        sleep,
+        session_alive,
+        probe,
+        on_attempt,
+        &mut super::super::lease_publish::CheckoutForges,
+    )
+}
+
+/// [`retry_loop`] with the native publisher's forge injected
+/// (`LeaseForgeFactory`), so a checkout without the publish script is
+/// testable against an in-memory forge (#17628).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retry_loop_with(
+    args: &LeaseEnsureArgs,
+    env: &SessionEnv,
     mut elapsed: impl FnMut() -> u64,
     mut sleep: impl FnMut(u64),
     mut session_alive: impl FnMut() -> bool,
     mut probe: impl FnMut(u64) -> Result<OpenPrProbe, Outcome>,
     mut on_attempt: impl FnMut(&Outcome),
+    forges: &mut dyn super::super::lease_publish::LeaseForgeFactory,
 ) -> DeferredEnd {
     // A deferred publisher is always bounded, even under `--max-age 0`.
     let cap = if args.max_age == 0 {
@@ -396,7 +417,7 @@ pub(crate) fn retry_loop(
             workspace: args.workspace.clone(),
             ..*args
         };
-        let outcome = attempt.ensure(env);
+        let outcome = attempt.ensure_with(env, super::session::process_proc_info, forges);
         on_attempt(&outcome);
         if !outcome.is_retryable() {
             return DeferredEnd::Settled(outcome);

@@ -512,6 +512,7 @@ fn minimal_manifest() -> PauseManifest {
         },
         items: Vec::new(),
         events: Vec::new(),
+        issue_sweeps_attended: true,
     }
 }
 

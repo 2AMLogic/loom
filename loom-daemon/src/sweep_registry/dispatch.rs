@@ -218,10 +218,9 @@ impl std::error::Error for ParkedIssueDispatchError {}
 /// [`record_noop_release`](super::SweepRegistry::record_noop_release) (the
 /// `RecordNoopRelease` IPC handler, `ipc.rs`) lets a sweep that concluded "no
 /// actionable delta this pass" arm a cooldown so the SAME candidate is not
-/// immediately re-offered. The tick-based work-finder loop already consults
-/// this state before re-selecting a candidate
-/// ([`WorkDispatcher::noop_cooldown`](crate::work_finder::WorkDispatcher::noop_cooldown),
-/// `work_finder.rs`) — but until this guard existed, every OTHER dispatch
+/// immediately re-offered. The work finder's loop already consults this
+/// state before re-selecting a candidate (the step tick passes a cooling
+/// item, `step_dispatch/tick.rs`) — but until this guard existed, every OTHER dispatch
 /// route (the IPC/CLI `{"Issue": <N>}` RPC behind `loom-daemon dispatch <N>` /
 /// `--claim-owned <N>`, the epic supervisor, and all three watchdogs) funneled
 /// through `begin_issue_dispatch` without ever reading it, so a direct
@@ -295,12 +294,12 @@ impl std::error::Error for DispatchBackoffError {}
 /// Previously a plain `anyhow!` string, so the work-finder's generic
 /// `else` fallback counted and logged it once **per candidate issue, every
 /// tick** — the #6440 incident's literal 865-refusals-in-an-hour signature.
-/// Making this downcast-matchable lets [`crate::work_finder`] attribute it to
+/// Making this downcast-matchable let [`crate::work_finder`] attribute it to
 /// its own `workspace-commands-missing` counter and, more importantly, check
-/// [`WorkDispatcher::workspace_commands_missing`](crate::work_finder::WorkDispatcher::workspace_commands_missing)
-/// **before** the per-candidate loop so the whole workspace's candidate batch
-/// is skipped in one step per tick rather than re-discovering the same
-/// refusal once per ready issue.
+/// the guard **before** the per-candidate loop so the whole workspace's
+/// candidate batch was skipped in one step per tick rather than re-discovering
+/// the same refusal once per ready issue (that scheduling tick was removed in
+/// #17747; the typed error stays for the dispatch routes above).
 ///
 /// `loom-daemon status` already surfaces this condition per repo
 /// independently (`RepoStatus.sweep_command_missing`, Issue #5682, rendered
@@ -934,10 +933,8 @@ impl SweepRegistry {
     /// to `dispatch()` (and re-probed, or re-served from the #6788 memo) on
     /// every work-finder tick for as long as its PR stays open. Reusing the
     /// existing ladder rather than inventing a second one means: the same
-    /// exponential growth (60s -> 120 -> 240 -> 480 -> 900), the same
-    /// pre-`dispatch()` work-finder short-circuit
-    /// ([`WorkDispatcher::backed_off`](crate::work_finder::WorkDispatcher::backed_off)),
-    /// and — because this cause is capped at [`super::guards::OPEN_PR_MEMO_FRESH`]
+    /// exponential growth (60s -> 120 -> 240 -> 480 -> 900), and — because
+    /// this cause is capped at [`super::guards::OPEN_PR_MEMO_FRESH`]
     /// whatever [`DispatchBackoffConfig::max`] says (#11854) — a cap that
     /// never outlives the memo's own freshness window.
     ///
@@ -1963,18 +1960,33 @@ fn run_lease_renewal_start(
     workspace_root: &Path,
     host: &str,
 ) -> Option<u32> {
+    // The installed script keeps the contract's name and `exec`s the native
+    // verb; an installed tree that carries none of it reaches this binary's
+    // own loop directly (#17629). Neither being available leaves the lease to
+    // age out, as before this hand-off existed.
     let script = workspace_root.join(LEASE_RENEW_SCRIPT_REL);
-    if !script.is_file() {
-        log::debug!(
-            "sweep_registry: no {LEASE_RENEW_SCRIPT_REL} in {} — skipping the dispatch-time \
-             lease-renewal start for issue #{issue} (#7672); the lease will age out as it \
-             did before this hand-off existed",
-            workspace_root.display()
-        );
-        return None;
-    }
-    let mut cmd =
-        lease_renewal_start_command(&script, issue, sweep_id, child_pid, host, workspace_root);
+    let mut cmd = if script.is_file() {
+        lease_renewal_start_command(&script, issue, sweep_id, child_pid, host, workspace_root)
+    } else {
+        match lease_renewal_start::lease_renewal_native_start_command(
+            issue,
+            sweep_id,
+            child_pid,
+            host,
+            workspace_root,
+        ) {
+            Some(cmd) => cmd,
+            None => {
+                log::debug!(
+                    "sweep_registry: no {LEASE_RENEW_SCRIPT_REL} in {} and no renewal binary — \
+                    skipping the dispatch-time lease-renewal start for issue #{issue} (#7672); \
+                    the lease will age out as it did before this hand-off existed",
+                    workspace_root.display()
+                );
+                return None;
+            }
+        }
+    };
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2118,14 +2130,13 @@ pub(crate) fn poll_and_classify_spawned_child(
 /// -> [`SweepRegistry::finish_issue_dispatch`] (Issue #6688), extending the
 /// #6592 split — proven for the IPC `DispatchSweep` handler
 /// (`ipc.rs::dispatch_sweep_nonblocking`) — to a caller with no `async`
-/// context of its own: the work-finder's
-/// [`crate::work_finder::RegistryDispatcher::dispatch`] (`WorkDispatcher::dispatch`
-/// is a synchronous trait method, invoked from the synchronous
-/// `tick_multi_with_saturation_brake`, itself called directly — not via
-/// `spawn_blocking` — inside the async task `spawn_multi_work_finder_task`
-/// spawns).
+/// context of its own. When it was written (#6688) that caller was the
+/// work-finder's synchronous `RegistryDispatcher::dispatch`, invoked from
+/// its synchronous tick inside the async task
+/// `spawn_multi_work_finder_task` spawns (both removed in #17747); today it
+/// is [`SweepRegistry::dispatch_unlocked`](super::SweepRegistry::dispatch_unlocked).
 ///
-/// Before this split, `RegistryDispatcher::dispatch` called
+/// Before this split, that caller invoked
 /// [`SweepRegistry::dispatch`] -> [`SweepRegistry::dispatch_inner`], which
 /// (by its own doc comment) holds the registry mutex across the FULL
 /// account-selection poll (bounded by `TOKEN_NAME_CAPTURE_TIMEOUT`, up to 5s)
@@ -2135,7 +2146,7 @@ pub(crate) fn poll_and_classify_spawned_child(
 /// contention is irrelevant." It IS relevant here: every `DaemonStatus`/
 /// `health` IPC call's per-root `registry.lock()`
 /// (`ipc.rs::build_daemon_status`) queues behind this same mutex, so a
-/// work-finder dispatch in flight on any one registered root could stall a
+/// dispatch in flight on any one registered root could stall a
 /// fleet-wide status query for up to 5s per contended root.
 ///
 /// Releases the mutex for the poll exactly as `dispatch_sweep_nonblocking`
