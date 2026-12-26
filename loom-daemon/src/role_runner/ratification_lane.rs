@@ -174,6 +174,7 @@ use crate::park_record::blank_block_code;
 use crate::role_runner::ratification_settled::PrAt;
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// Where an instruction set is pinned (fetched in step 2, only parsed here).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1593,6 +1594,7 @@ pub fn marker_body(
 }
 
 const FIRST_REVIEW_PART: &str = "Review part 1/";
+const REVIEW_SEPARATOR: &str = "\nVerdict:\n\n";
 const EE_NO_RELAXATION: &str = "EE classification: no measured failure relaxed";
 const EE_NO_RELAXATION_LINE: &str = "EE classification: no measured failure relaxed\n";
 const EE_REVIEW_SHA: &str = "EE SHA-256: ";
@@ -1658,7 +1660,7 @@ fn marker_comment(
                 body.push_str(&format!("{}{digest}\n", review_sha_label(key)));
             }
         }
-        body.push_str("\nVerdict:\n\n");
+        body.push_str(REVIEW_SEPARATOR);
         body.push_str(first);
         body.push('\n');
     }
@@ -4266,7 +4268,8 @@ fn has_row_list(marker: &MarkerFound, comment: &MarkerComment, comments: &[Marke
     if marker.key != Key::Market || marker.verdict.as_deref() != Some(Key::NOT_APPLICABLE) {
         return false;
     }
-    let Some((header, rest)) = comment.body.split_once("\nVerdict:\n\n") else {
+    let body = review_comment_lf(&comment.body);
+    let Some((header, rest)) = body.split_once(REVIEW_SEPARATOR) else {
         return false;
     };
     let mut header = header.lines();
@@ -4303,7 +4306,8 @@ fn verified_review(
         return None;
     }
     let reviewer = marker.reviewer.as_deref()?;
-    let mut review = posted_part_text(comment.body.split_once("\nVerdict:\n\n")?.1).to_owned();
+    let body = review_comment_lf(&comment.body);
+    let mut review = posted_part_text(body.split_once(REVIEW_SEPARATOR)?.1).to_owned();
     for part in 2..=count {
         let header =
             continuation_header(marker.key, reviewer, &marker.sha, part, count, Some(digest));
@@ -4313,15 +4317,26 @@ fn verified_review(
             {
                 return None;
             }
-            c.body.strip_prefix(&header).map(posted_part_text)
+            let body = review_comment_lf(&c.body);
+            Some(posted_part_text(body.strip_prefix(&header)?).to_owned())
         });
         let text = matches.next()?;
         if matches.any(|copy| copy != text) {
             return None;
         }
-        review.push_str(text);
+        review.push_str(&text);
     }
     (crate::verdict_gate::body_sha(&review) == digest).then_some(review)
+}
+
+/// A web editor can save a posted comment with CRLF. Read its framing and
+/// review text with the LF line endings the lane used to publish the review.
+fn review_comment_lf(body: &str) -> Cow<'_, str> {
+    if body.contains("\r\n") {
+        Cow::Owned(body.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(body)
+    }
 }
 
 /// The forge appends a dashboard link after the writer's newline. Strip only

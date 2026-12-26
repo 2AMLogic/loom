@@ -760,6 +760,18 @@ fn a_multipart_not_applicable_holds_once_its_row_list_is_gone() {
     let before = status(&comments);
     assert_eq!(evaluate_gate(&before), GateVerdict::Pass);
 
+    // A web edit can re-encode either comment independently. The same
+    // continuation must still verify, and a changed reason must still hold.
+    for part in 0..2 {
+        let mut saved = comments.clone();
+        saved[part].body =
+            crate::forge_comment::append_dashboard_footer("o/r", 7, true, &saved[part].body)
+                .replace('\n', "\r\n");
+        assert_eq!(evaluate_gate(&status(&saved)), GateVerdict::Pass, "part {part}");
+        saved[0].body = saved[0].body.replace("internal", "visible");
+        assert_eq!(evaluate_gate(&status(&saved)), held, "part {part}");
+    }
+
     let mut edited = comments.clone();
     edited[0].body = edited[0].body.replace("internal", "visible");
     assert_eq!(evaluate_gate(&status(&edited)), held);
@@ -767,6 +779,36 @@ fn a_multipart_not_applicable_holds_once_its_row_list_is_gone() {
     let after = status(&comments);
     assert_eq!(evaluate_gate(&after), held);
     assert_ne!(review_stamp(Some(&before)), review_stamp(Some(&after)));
+}
+
+#[test]
+fn a_single_comment_not_applicable_survives_a_crlf_save() {
+    use super::ratification_markers::post_market_review;
+
+    let sink = Sink::default();
+    post_market_review(
+        &sink,
+        "Out-of-scope rows\n\n| Row | Why |\n| --- | --- |\n| Build note | Internal only |",
+    );
+    let mut posted = posted_as_comments(&sink);
+    assert_eq!(posted.len(), 1);
+    let market = posted.pop().unwrap();
+    let ee = marker("ee", "approve", HEAD, BLOCK);
+    let body = crate::forge_comment::append_dashboard_footer("o/r", 7, true, &market.body);
+    for body in [body.clone(), body.replace('\n', "\r\n")] {
+        assert_eq!(
+            keys_marked(&[Comment::new(&market.author, &body)], HEAD, BLOCK),
+            vec![Key::Market]
+        );
+        let mut comments = [mc(1, &ee), mc(market.id, &body)];
+        assert_eq!(evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)), GateVerdict::Pass);
+
+        comments[1].body = body.replace("Internal only", "");
+        assert_eq!(
+            evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)),
+            GateVerdict::Hold(vec![WaitingOn::MissingRowList])
+        );
+    }
 }
 
 #[test]
