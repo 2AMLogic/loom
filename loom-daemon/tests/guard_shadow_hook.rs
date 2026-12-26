@@ -68,13 +68,17 @@ impl Run {
         assert!(self.out.stdout.is_empty(), "{self}");
     }
 
-    fn guard_decision(self) -> Result<Value, Self> {
+    /// Check the decision while this child's diagnostics are at hand. `Err`
+    /// when it printed none.
+    fn guard_decision(self, expected: &str) -> Result<(), Self> {
         self.assert_clean();
         if self.out.stdout.is_empty() {
             return Err(self);
         }
-        Ok(serde_json::from_slice(&self.out.stdout)
-            .unwrap_or_else(|e| panic!("invalid guard decision JSON ({e}): {self}")))
+        let v: Value = serde_json::from_slice(&self.out.stdout)
+            .unwrap_or_else(|e| panic!("invalid guard decision JSON ({e}): {self}"));
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], expected, "guard run: {self}");
+        Ok(())
     }
 }
 
@@ -162,7 +166,7 @@ fn a_fast_missing_result_fails_on_the_first_attempt() {
             },
             elapsed: Duration::from_millis(20),
         }
-        .guard_decision()
+        .guard_decision("deny")
     });
 }
 
@@ -256,8 +260,10 @@ impl Fixture {
         Running::spawn(cmd, &self.input(command)).output()
     }
 
-    fn deciding(&self, command: &str) -> Value {
-        retry_on_deadline("decision", DEADLINE, || self.run(command, &[], &[]).guard_decision())
+    fn deciding(&self, command: &str, expected: &str) {
+        retry_on_deadline("decision", DEADLINE, || {
+            self.run(command, &[], &[]).guard_decision(expected)
+        });
     }
 
     /// Run one shadow child and check the spans it appended.
@@ -280,9 +286,10 @@ impl Fixture {
         });
     }
 
-    /// The real hook, with this build as its daemon; returns the decision.
-    fn hook(&self, command: &str, extra: &[(&str, &str)]) -> String {
-        Self::decision(&Running::spawn(self.hook_cmd(extra), &self.input(command)).output())
+    /// The real hook, with this build as its daemon; checks its decision.
+    fn hook(&self, command: &str, expected: &str, extra: &[(&str, &str)]) {
+        let run = Running::spawn(self.hook_cmd(extra), &self.input(command)).output();
+        assert_eq!(Self::decision(&run), expected, "hook run: {run}");
     }
 
     /// Check the Bash decision and both journal spans from one invocation.
@@ -437,8 +444,7 @@ const SHADOW_ON: &str = r#"{"guards":{"rustShadow":true,"rustShadowSample":0.05}
 #[test]
 fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
     let f = Fixture::new();
-    let decision = f.deciding(&format!("rm -rf {}", "/"));
-    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+    f.deciding(&format!("rm -rf {}", "/"), "deny");
     let out = f.guard("git status", false, &[]);
     assert!(out.status.success());
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
@@ -1013,18 +1019,16 @@ fn a_malformed_env_deadline_still_evaluates() {
     cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
         .args(["guard", "bash"]);
 
-    let decision =
-        retry_on_deadline("decision", Duration::from_millis(DEFAULT_DEADLINE_MS), || {
-            cmd.stdin(std::fs::File::open(&input).unwrap());
-            let start = Instant::now();
-            let out = cmd.output().unwrap();
-            Run {
-                out,
-                elapsed: start.elapsed(),
-            }
-            .guard_decision()
-        });
-    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+    retry_on_deadline("decision", Duration::from_millis(DEFAULT_DEADLINE_MS), || {
+        cmd.stdin(std::fs::File::open(&input).unwrap());
+        let start = Instant::now();
+        let out = cmd.output().unwrap();
+        Run {
+            out,
+            elapsed: start.elapsed(),
+        }
+        .guard_decision("deny")
+    });
 }
 
 #[test]
@@ -1041,10 +1045,12 @@ fn hook_keeps_the_bash_verdict_and_records_beside_it() {
 
     // A clean allow both agree on: the verdict is unchanged and nothing lands.
     std::fs::remove_file(f.journal()).unwrap();
-    assert_eq!(f.hook("git status", &[]), "allow");
+    f.hook("git status", "allow", &[]);
     assert!(f.records().is_empty());
 
-    // The env opt-out stops the spawn.
-    assert_eq!(f.hook(&force_push_main(), &[("LOOM_GUARD_RUST_SHADOW", "0")]), "deny");
-    assert!(f.spans().is_empty());
+    // The env opt-out stops the spawn. The call above may have left a
+    // deadline span, so only what this one adds counts.
+    let before = f.spans();
+    f.hook(&force_push_main(), "deny", &[("LOOM_GUARD_RUST_SHADOW", "0")]);
+    assert_eq!(f.spans(), before);
 }
