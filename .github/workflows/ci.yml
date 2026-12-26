@@ -2672,6 +2672,14 @@ jobs:
         # failure or hash mismatch fails the job (never a skip). To bump: change
         # both values below to the new tag and the sha256 of
         # hooks/repo/guard-destructive.sh at that tag.
+        #
+        # Retry budget (#17902): --retry 8 at a fixed --retry-delay 10 is nine
+        # tries at 0, 10, ... 80 s, so a raw.githubusercontent.com outage of up
+        # to ~80 s is absorbed (the old --retry 3 gave up at ~7 s, #17897). Every
+        # try is bounded by --max-time 20, and --retry-all-errors also retries
+        # the failures curl does not class as transient (an empty reply, a
+        # reset), so a source that stays down still fails within 9x20 + 8x10 =
+        # 260 s. Same flags as the #13324 copy in ci-daily.yml -- change both.
         env:
           REPO_SKILLS_TAG: v0.24.9
           REPO_SKILLS_GUARD_SHA256: d2108860006844a4fb4dddf6aadfe68af10d84eb346a1ffc214bcbcd40d11f3b
@@ -2679,7 +2687,8 @@ jobs:
           set -euo pipefail
           dest="${RUNNER_TEMP}/repo-skills-guard/guard-destructive.sh"
           mkdir -p "$(dirname "$dest")"
-          curl -fsSL --retry 3 -o "$dest" \
+          curl -fsSL --retry 8 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 10 --max-time 20 -o "$dest" \
             "https://raw.githubusercontent.com/rjwalters/repo/${REPO_SKILLS_TAG}/hooks/repo/guard-destructive.sh"
           echo "${REPO_SKILLS_GUARD_SHA256}  ${dest}" | sha256sum -c -
           echo "LOOM_GUARD_CANONICAL=${dest}" >> "$GITHUB_ENV"
