@@ -2597,6 +2597,16 @@ agent_skill_is_shipped() {
     return 1
 }
 
+# Does the Git index still name this path? Its own entry, or one for an ancestor
+# (a tracked symlink where a directory of pages was). Empty for release trees.
+agent_skill_is_tracked() {
+    local needle="$1" path
+    for path in ${TRACKED_AGENT_SKILL_PATHS[@]+"${TRACKED_AGENT_SKILL_PATHS[@]}"}; do
+        [[ "$needle" == "$path" || "$needle" == "$path"/* ]] && return 0
+    done
+    return 1
+}
+
 agent_skill_source_contains() {
     local src_dir="$1" name="$2" path
     if [[ "$AGENT_SKILL_SOURCE_MODE" == find ]]; then
@@ -2696,8 +2706,8 @@ retire_agent_skill_file() {
 #     in a `loom-*` dir with no source counterpart (#12507); the dir is then
 #     `rmdir`ed if now empty (never rm -r);
 #   * any OTHER regular file under a `loom-*` dir that carries the marker and
-#     has no shipped counterpart at the same relative path (#17871) -- a
-#     `references/` page whose source sub-document left the command tree while
+#     has no shipped or tracked counterpart at the same relative path (#17871)
+#     -- a `references/` page whose source sub-document left the command tree while
 #     the skill itself still ships. A skill dir that still ships is not skipped
 #     here: only its shipped files are. Emptied directories below the skill dir
 #     go with the file.
@@ -2705,7 +2715,7 @@ retire_agent_skill_file() {
 # Either way a .loom/resync-ignore pin keeps the file. Nothing happens unless
 # the shipped set includes at least one marker-carrying loom-*/SKILL.md. For
 # Git sources only the tracked set establishes absence, including when a
-# current skill is missing from a sparse working tree. Every path removed is
+# current skill or page is missing from a sparse working tree. Every path removed is
 # recorded in RETIRED_AGENT_SKILL_PATHS (#15475) so the manifest prune can drop
 # its entry in the same run.
 retire_agent_skills() {
@@ -2744,6 +2754,8 @@ retire_agent_skills() {
         while IFS= read -r -d '' f; do
             rel="${f#"$dst_dir/"}"
             agent_skill_is_shipped "$rel" && continue
+            # Tracked but not on disk (sparse checkout) is not absent.
+            agent_skill_is_tracked "$rel" && continue
             grep -qF "$AGENT_SKILL_MARKER" "$f" 2>/dev/null || continue
             retire_agent_skill_file "$f" "$rel" "retired generated skill file, #17871" || continue
             # Up to, never including, the skill dir: a skill that still ships

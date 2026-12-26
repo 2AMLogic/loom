@@ -277,11 +277,8 @@ else
     fail "(#17583) a checkout-local file was treated as resync output (rc=$RC); out=$OUT"
 fi
 
-# A tracked link is also ineligible for copying. What an earlier resync left
-# at its path -- a regular copy of the link's resolved content, carrying the
-# marker -- is a generated page the source no longer ships, so since #17871
-# the retirement pass removes it like any other. Nothing is staged for it: an
-# untracked file leaves no deletion behind. The link is the source's and stays.
+# A tracked link is also ineligible for copying. The same classifier must
+# withhold advice when the installed file equals its dereferenced contents.
 REPO8="$(make_fixture)"
 LINK=.agents/skills/loom-foo/references/link.md
 mkdir -p "$(dirname "$REPO8/defaults/$LINK")" "$(dirname "$REPO8/$LINK")"
@@ -291,21 +288,13 @@ git -C "$REPO8" add -- "defaults/$LINK" &&
 cp "$REPO8/defaults/$LINK" "$REPO8/$LINK"
 OUT="$(cd "$REPO8" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 0 && "$OUT" == *"Not shipping defaults/$LINK"* && -L "$REPO8/defaults/$LINK" ]]; then
-    pass "(#17583) the tracked source link is still not shipped and stays a link"
+if [[ $RC -eq 0 && "$OUT" == *"Not shipping defaults/$LINK"* \
+    && "$OUT" != *"tree is dirty with only resync output"* && "$OUT" != *"git --literal-pathspecs add --"* ]] \
+    && cmp -s "$REPO8/defaults/$LINK" "$REPO8/$LINK" \
+    && [[ "$(git -C "$REPO8" status --porcelain -uall -- "$LINK")" == "?? $LINK" ]]; then
+    pass "(#17583) a matching regular copy of a tracked source link stays outside the staging hint"
 else
-    fail "(#17583) the tracked source link was shipped or touched (rc=$RC); out=$OUT"
-fi
-if [[ ! -e "$REPO8/$LINK" ]] && grep -q "removed.*agents-skills/loom-foo/references/link.md .*(retired generated skill file, #17871)" <<<"$OUT"; then
-    pass "(#17871) the leftover regular copy of the link is retired by its marker"
-else
-    fail "(#17871) the leftover regular copy of an unshipped link survived; out=$OUT"
-fi
-RECIPE="$(grep -F 'git --literal-pathspecs add --' <<<"$OUT")"
-if [[ -n "$RECIPE" && "$RECIPE" != *link.md* ]]; then
-    pass "(#17583) nothing is staged for the copy: the recipe names resync output only"
-else
-    fail "(#17583) the staging recipe names the retired copy; recipe=$RECIPE"
+    fail "(#17583) a skipped source symlink authorized staging (rc=$RC); out=$OUT"
 fi
 
 # --- group 8: a retired references/ page goes while its skill stays (#17871) ---
@@ -320,8 +309,8 @@ mkdir -p "$REPO9/defaults/.agents/skills/loom-foo/references" "$REPO9/defaults/.
 printf 'shipped page\n' > "$REPO9/defaults/.agents/skills/loom-foo/references/current.md"
 cp "$REPO9/defaults/.agents/skills/loom-foo/SKILL.md" "$REPO9/defaults/.agents/skills/loom-odd/SKILL.md"
 git -C "$REPO9" add -A >/dev/null 2>&1; git -C "$REPO9" commit -qm "ship a page" >/dev/null 2>&1
-cp "$REPO9/defaults/.agents/skills/loom-foo/SKILL.md" "$S9/loom-foo/SKILL.md"
 mkdir -p "$S9/loom-foo/references" "$S9/loom-gone/references"
+cp "$REPO9/defaults/.agents/skills/loom-foo/SKILL.md" "$S9/loom-foo/SKILL.md"
 printf '%s\n%s\n' "$MARK" "<!-- GENERATED FILE -->" > "$S9/loom-foo/references/old-notes.md"
 printf 'mine\n' > "$S9/loom-foo/references/mine.md"
 printf '%s\n%s\n' "$MARK" "pinned" > "$S9/loom-foo/references/pinned.md"
@@ -410,6 +399,36 @@ if ! grep -q "retired generated skill file" <<<"$OUT2"; then
     pass "(#17871) a second resync removes no page again"
 else
     fail "(#17871) second resync not idempotent; out=$OUT2"
+fi
+
+# A page the source tracks but lacks on disk (sparse checkout) is not retired,
+# nor is one below a path the source now tracks as a symlink.
+REPO11="$(make_fixture)"
+SRC11="$REPO11/defaults/.agents/skills/loom-foo"
+S11="$REPO11/.agents/skills/loom-foo"
+mkdir -p "$SRC11/references" "$S11/references" "$S11/linked"
+printf '%s\n%s\n' "$MARK" "sparse" > "$SRC11/references/sparse.md"
+ln -s references "$SRC11/linked"
+cp "$SRC11/SKILL.md" "$S11/SKILL.md"
+cp "$SRC11/references/sparse.md" "$S11/references/sparse.md"
+cp "$SRC11/references/sparse.md" "$S11/linked/sparse.md"
+printf '%s\n%s\n' "$MARK" "untracked" > "$S11/references/untracked.md"
+printf '{\n  "loom_version": "0.0.0",\n  "loom_source": "%s",\n  "installed_files": [\n    ".agents/skills/loom-foo/references/sparse.md"\n  ]\n}\n' \
+    "$REPO11" > "$REPO11/.loom/install-metadata.json"
+git -C "$REPO11" add -A >/dev/null 2>&1; git -C "$REPO11" commit -qm fixture >/dev/null 2>&1
+git -C "$REPO11" update-index --skip-worktree defaults/.agents/skills/loom-foo/references/sparse.md
+rm "$SRC11/references/sparse.md"
+OUT="$(cd "$REPO11" && bash "$SCRIPT" 2>&1)"
+if [[ -f "$S11/references/sparse.md" && ! -e "$S11/references/untracked.md" ]] \
+   && grep -q '"\.agents/skills/loom-foo/references/sparse.md"' "$REPO11/.loom/install-metadata.json"; then
+    pass "(#17871) a tracked page missing from a sparse source keeps its copy and manifest entry; an untracked one retires"
+else
+    fail "(#17871) a tracked-but-absent page was retired, or an untracked one kept; out=$OUT"
+fi
+if [[ -f "$S11/linked/sparse.md" ]]; then
+    pass "(#17871) a page below a path the source tracks as a symlink stays"
+else
+    fail "(#17871) a page below a tracked symlink was retired; out=$OUT"
 fi
 
 # --- group 9: both old files of #17871 leave one installed repo together ---
