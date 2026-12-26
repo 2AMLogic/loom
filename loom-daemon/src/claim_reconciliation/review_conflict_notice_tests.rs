@@ -769,3 +769,61 @@ fn a_label_retry_leaves_a_newly_frozen_pr_alone() {
         assert_eq!(forge.labels(), want);
     }
 }
+
+/// Host 1's label edit failed and an approval landed: host 2's first read
+/// shows only the notice, so only the read before relabeling can tell.
+#[test]
+#[serial]
+fn a_verdict_after_the_reused_notice_stops_the_relabel() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(50));
+    forge.put(&verdict(51));
+    forge.set("stale-first-1", &listed(&forge, &[50]));
+    assert_eq!(forge.pass(1).flagged, 0);
+    assert_eq!(forge.writes(), 0);
+    assert_eq!(forge.labels(), [REVIEW_REQUESTED]);
+    assert_eq!(forge.pass(1).flagged, 1);
+    assert_eq!(forge.notices(), [50, 101]);
+}
+
+#[test]
+#[serial]
+fn a_clear_that_lands_late_does_not_end_a_newer_conflict() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(50));
+    forge.put(&notice(60));
+    forge.put(&comment(
+        70,
+        format!("{BASE_CONFLICT_CLEARED_MARKER}\n<!-- loom:base-conflict-resolves flag=50 -->\n"),
+    ));
+    forge.labelled(&FLAGGED);
+    base_is_clean(&forge);
+    assert_eq!(forge.pass(1).cleared, 1);
+    assert_eq!(forge.labels(), [REVIEW_REQUESTED]);
+    let posted = std::fs::read_to_string(forge.state("comments/101")).unwrap();
+    assert!(posted.contains("loom:base-conflict-resolves flag=60"), "{posted}");
+}
+
+#[test]
+fn cleanup_covers_its_own_conflict_after_that_has_ended() {
+    let thread = [notice(101), notice(102), verdict(103)];
+    assert_eq!(surplus(&thread, HEAD, None, Some(101), |_| true), Some(vec![102]));
+    assert_eq!(surplus(&thread, HEAD, None, Some(102), |_| true), Some(vec![102]));
+    // A verdict between the posts makes them two conflicts.
+    let thread = [notice(101), verdict(102), notice(103)];
+    for own in [101, 103] {
+        assert_eq!(surplus(&thread, HEAD, None, Some(own), |_| true), Some(vec![]), "{own}");
+    }
+}
+
+#[test]
+#[serial]
+fn cleanup_deletes_nothing_from_a_frozen_pr() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(101));
+    forge.put(&notice(102));
+    for (writable, left) in [(Some(false), 2), (None, 2), (Some(true), 1)] {
+        settle(&forge.gh(1), &forge.root(1), PR, HEAD, None, Some(102), || writable);
+        assert_eq!(forge.notices().len(), left, "{writable:?}");
+    }
+}

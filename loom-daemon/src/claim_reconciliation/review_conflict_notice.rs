@@ -11,9 +11,15 @@
 //!   whose labels have since been taken off is spent ([`spent_through`]), even
 //!   when the thread shows nothing after it (a lagging read, or a clear whose
 //!   comment failed).
+//! - **Before relabeling**, the thread is read once more: a notice the
+//!   conflict has ended after ([`ended_after`]) gets no labels.
 //! - **After posting**, the thread is read again and every notice but the
 //!   oldest is deleted ([`settle`]). This covers hosts that all looked before
-//!   any had posted.
+//!   any had posted. It works on the conflict this host's post belongs to,
+//!   even once that has ended, and deletes nothing from a held or closed PR.
+//!
+//! A `cleared` comment names the notice it resolved, so one that lands late
+//! does not end a newer conflict.
 //!
 //! No claim is taken, so a host that dies holds nothing: the PR is still in
 //! the queue, and the next pass on any host flags it.
@@ -57,15 +63,20 @@ pub(super) struct Standing<'a> {
 /// The notices for the conflict that stands at `head_sha` now, oldest first.
 /// A `cleared` marker, a later verdict or a notice for another head ends the
 /// conflict that the notices before it describe, so a conflict that comes back
-/// at the same head has no standing notice and gets a new one.
+/// at the same head has no standing notice and gets a new one. A `cleared`
+/// marker that names its notice ends only that one and those before it.
 pub(super) fn standing<'a>(thread: &'a [ThreadComment], head_sha: &str) -> Standing<'a> {
     let mut notices = Vec::new();
     let mut boundary = None;
+    let mut resolved = None;
     for comment in thread.iter().rev() {
         match conflict_comment(&comment.body) {
-            Some(ConflictComment::Flagged(Some(head))) if head == head_sha => {
+            Some(ConflictComment::Flagged(Some(head)))
+                if head == head_sha && !is_resolved(comment, resolved) =>
+            {
                 notices.push(comment);
             }
+            Some(ConflictComment::Cleared(Some(flag))) => resolved = resolved.max(Some(flag)),
             Some(_) => {
                 boundary = Some(comment);
                 break;
@@ -77,18 +88,84 @@ pub(super) fn standing<'a>(thread: &'a [ThreadComment], head_sha: &str) -> Stand
     Standing { boundary, notices }
 }
 
+fn is_resolved(flag: &ThreadComment, resolved: Option<u64>) -> bool {
+    flag.id.is_some_and(|id| resolved >= Some(id))
+}
+
+/// The newest flag on `thread`, when nothing after it has ended its conflict:
+/// the current conflict state is then this pass's doing.
+pub(super) fn our_flag(thread: &[ThreadComment]) -> Option<&ThreadComment> {
+    let mut resolved = None;
+    for comment in thread.iter().rev() {
+        match conflict_comment(&comment.body) {
+            Some(ConflictComment::Flagged(_)) => {
+                return (!is_resolved(comment, resolved)).then_some(comment);
+            }
+            Some(ConflictComment::Cleared(Some(flag))) => resolved = resolved.max(Some(flag)),
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// Whether `comment` ends the conflict that notice `flag` at `head_sha`
+/// describes.
+fn ends(comment: &ThreadComment, head_sha: &str, flag: u64) -> bool {
+    match conflict_comment(&comment.body) {
+        Some(ConflictComment::Cleared(Some(resolved))) => resolved >= flag,
+        Some(ConflictComment::Flagged(head)) => head != Some(head_sha) && comment.id > Some(flag),
+        Some(_) => comment.id > Some(flag),
+        None => false,
+    }
+}
+
+/// Whether `thread` shows the conflict of notice `flag` as over.
+pub(super) fn ended_after(thread: &[ThreadComment], head_sha: &str, flag: u64) -> bool {
+    thread.iter().any(|c| ends(c, head_sha, flag))
+}
+
+/// `thread` up to the end of the conflict that notice `own` belongs to.
+/// `None` when the read does not show `own`.
+fn through_conflict<'a>(
+    thread: &'a [ThreadComment],
+    head_sha: &str,
+    own: Option<u64>,
+) -> Option<&'a [ThreadComment]> {
+    let Some(own) = own else { return Some(thread) };
+    let at = thread.iter().position(|c| c.id == Some(own))?;
+    let end = thread[at..].iter().position(|c| ends(c, head_sha, own));
+    Some(&thread[..end.map_or(thread.len(), |n| at + n)])
+}
+
 /// The newest of `notices` after which `timeline` shows a flag label taken
 /// off: the conflict it, and every notice before it, described has ended.
-/// `None` when the timeline does not show every notice, so cannot tell.
-fn newest_spent(timeline: &[Value], notices: &[&ThreadComment]) -> Option<Option<u64>> {
+/// With `own`, only labels taken off before that notice count, and only for
+/// notices older than it. `None` when the timeline does not show every notice,
+/// so cannot tell.
+fn newest_spent(
+    timeline: &[Value],
+    notices: &[&ThreadComment],
+    own: Option<u64>,
+) -> Option<Option<u64>> {
     let is = |v: &Value, event: &str| v.get("event").and_then(Value::as_str) == Some(event);
+    let position = |id: u64| {
+        timeline
+            .iter()
+            .position(|v| is(v, "commented") && v.get("id").and_then(Value::as_u64) == Some(id))
+    };
+    let end = match own {
+        Some(own) => position(own)?,
+        None => timeline.len(),
+    };
     let mut spent = None;
     for notice in notices {
         let id = notice.id?;
-        let at = timeline
-            .iter()
-            .position(|v| is(v, "commented") && v.get("id").and_then(Value::as_u64) == Some(id))?;
-        let unlabelled = timeline[at..].iter().any(|v| {
+        if own.is_some_and(|own| id >= own) {
+            continue;
+        }
+        let at = position(id)?;
+        let unlabelled = timeline.get(at..end)?.iter().any(|v| {
             is(v, "unlabeled")
                 && v.pointer("/label/name")
                     .and_then(Value::as_str)
@@ -108,6 +185,7 @@ pub(super) fn spent_through(
     root: &Path,
     number: u32,
     notices: &[&ThreadComment],
+    own: Option<u64>,
 ) -> Option<Option<u64>> {
     let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
     let stdout =
@@ -116,7 +194,7 @@ pub(super) fn spent_through(
             &path,
             "--paginate",
         ]))?;
-    newest_spent(&crate::comment_trust::parse_listing(&stdout)?, notices)
+    newest_spent(&crate::comment_trust::parse_listing(&stdout)?, notices, own)
 }
 
 /// The id of the comment `gh pr comment` just posted, from the URL it prints.
@@ -138,7 +216,8 @@ fn surplus(
     own: Option<u64>,
     fleet: impl Fn(&str) -> bool,
 ) -> Option<Vec<u64>> {
-    let Standing { boundary, notices } = standing(thread, head_sha);
+    let Standing { boundary, notices } =
+        standing(through_conflict(thread, head_sha, own)?, head_sha);
     if before_post.is_some_and(|c| c.id.is_none())
         || boundary.map(|c| c.id) < before_post.map(|c| c.id)
         || own.is_some_and(|id| !notices.iter().any(|c| c.id == Some(id)))
@@ -169,6 +248,7 @@ pub(super) fn settle(
     head_sha: &str,
     before_post: Option<&ThreadComment>,
     own: Option<u64>,
+    mut writable: impl FnMut() -> Option<bool>,
 ) {
     let fleet = FleetLogins::for_root(root);
     for attempt in 0..SETTLE_READS {
@@ -176,12 +256,14 @@ pub(super) fn settle(
             std::thread::sleep(SETTLE_PAUSE);
         }
         let Some(delete) = read(gh_bin, root, number).and_then(|mut thread| {
-            let notices = standing(&thread, head_sha).notices;
+            let notices = standing(through_conflict(&thread, head_sha, own)?, head_sha).notices;
             if notices.len() > 1 {
                 // A spent notice is history, never the one to keep.
-                let spent = spent_through(gh_bin, root, number, &notices)?;
+                let spent = spent_through(gh_bin, root, number, &notices, own)?;
+                let kept = before_post.and_then(|c| c.id);
                 thread.retain(|c| {
                     c.id > spent
+                        || c.id == kept
                         || !matches!(conflict_comment(&c.body), Some(ConflictComment::Flagged(_)))
                 });
             }
@@ -189,11 +271,16 @@ pub(super) fn settle(
         }) else {
             continue;
         };
-        let failed = delete
-            .iter()
-            .filter(|id| !delete_notice(gh_bin, root, number, **id))
-            .count();
-        if failed == 0 {
+        let mut failed = false;
+        for id in delete {
+            // A hold or close that arrived during the pass stops the cleanup.
+            match writable() {
+                Some(true) => failed |= !delete_notice(gh_bin, root, number, id),
+                Some(false) => return,
+                None => failed = true,
+            }
+        }
+        if !failed {
             return;
         }
     }
