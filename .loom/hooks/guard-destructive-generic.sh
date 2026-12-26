@@ -14711,7 +14711,8 @@ function rw_target(j, rw,   op) {
 }
 # extra=1 marks a record that does not count toward the consumer target limit.
 # how is the final-symlink mode appended to the first field (#17917, see
-# _wt_landing_path): "" writes through the link, "d" and "s" replace it.
+# _wt_landing_path): "" writes through the link, "d" and "s" replace it. A
+# cp/mv record may add "/name", the entry written if the target is a directory.
 function emit_write_target(cwds, raw, extra, how,   ids, count, k, target) {
     target = resolve_var_q(raw)
     if (cwds == UNK || cwds == "") {
@@ -15858,6 +15859,12 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         delete nfsuffix
         suffix_at = 0
         opts_done = 0
+        # #17917: options that change which entry is written. `-T` never
+        # moves into a directory; `cp --remove-destination` / `--backup`
+        # replace a destination link instead of writing through it.
+        into_dir = 1
+        no_tdir = 0
+        replaces = 0
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
             if (j in numfd_redir) continue
@@ -15866,6 +15873,11 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             if (!opts_done && j != suffix_at) {
                 if (toks[j] == "--") opts_done = 1
                 else if (toks[j] ~ /^(--suffix|-[^St-]*S)$/) suffix_at = j + 1
+            }
+            if (!opts_done && j != suffix_at && toks[j] ~ /^-/) {
+                if (toks[j] ~ /^(-[^-St]*T|--no-t)/) { no_tdir = 1; into_dir = 0 }
+                else if (toks[j] ~ /^(-[^-St]*t|--t)/) into_dir = 0
+                if (verb == "cp" && (toks[j] ~ /^(-[^-St]*b|--rem)/ || (toks[j] ~ /^--b/ && toks[j] !~ /=(none|off)$/))) replaces = 1
             }
             if (toks[j] ~ /^-/) continue
             if (toks[j] == "") continue
@@ -15937,7 +15949,20 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             nfargs[nf] = toks[j]
             nfsuffix[nf] = (j == suffix_at)
         }
-        if (nf >= 2) emit_write_target(curcwd, nfargs[nf], 0, verb == "mv" ? "d" : "")
+        if (nf >= 2) {
+            dest_how = (verb == "mv" || replaces) ? (no_tdir ? "s" : "d") : ""
+            named = 0
+            # Into a directory, each source lands at dest/basename.
+            for (j = 1; into_dir && j < nf; j++) {
+                if (nfsuffix[j]) continue
+                src_name = strip_cd_quoting(resolve_var_q(nfargs[j]))
+                sub(/\/+$/, "", src_name)
+                sub(/.*\//, "", src_name)
+                if (src_name == "" || src_name == "." || src_name == "..") continue
+                emit_write_target(curcwd, nfargs[nf], named++ > 0, dest_how "/" src_name)
+            }
+            if (!named) emit_write_target(curcwd, nfargs[nf], 0, dest_how)
+        }
         # `mv` also REMOVES every source, so each is a write target too
         # (#17058); a `cp` source is only read. Sources are marked extra so
         # they never push another target past the limit.
@@ -18494,14 +18519,26 @@ if worktree_isolation_guard_enabled && \
         if [[ "$_wclassify" != /* ]] && ! _wt_no_dotdot "$_wcwdclassify"; then
             _wkern="$(normalize_abs_path "$_wcwdclassify")/$_wclassify"
         fi
+        _wmode="${_write_alt:1}"
+        if [[ "$_wmode" == */* ]]; then
+            # A cp/mv destination that is a directory: judge the entry inside.
+            # One spelled outside every worktree keeps naming the directory.
+            _wname="${_wmode#*/}"
+            _wmode="${_wmode%%/*}"
+            if [[ -d "$_wkern" ]] && { _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; }; then
+                _wkern="${_wkern%/}/$_wname"
+                _wabs="${_wabs%/}/$_wname"
+                [[ -z "$_wmode" ]] || _wmode=s
+            fi
+        fi
         if _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; then
-            _wt_symlink_escape "$_wkern" "${_write_alt:1}" || continue
+            _wt_symlink_escape "$_wkern" "$_wmode" || continue
             _wsymnote=" (a symlink on the path lands the write there: it is spelled '${_wabs}' inside a worktree, #17917)"
             _wabs="$_WT_ESCAPE"
         elif ! _wt_no_dotdot "$_wkern"; then
             # Collapsing `..` lexically can leave the worktree the kernel stays
             # in (`dir-link/../../f`): allow on where it really lands.
-            _wt_landing_path "$_wkern" "${_write_alt:1}"
+            _wt_landing_path "$_wkern" "$_wmode"
             if [[ -n "$_WT_LANDING" ]] &&
                 { _in_any_managed_worktree "$_WT_LANDING" || _wt_under_env_worktree "$_WT_LANDING"; }; then
                 continue

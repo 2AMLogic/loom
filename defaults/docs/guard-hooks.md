@@ -1263,7 +1263,9 @@ That matches the Edit/Write guard, whose `loom_canonical_path` already saw
 through the link. A final-component link is followed only by a write that
 goes through it (redirect, `tee`, `cp`, `sed --follow-symlinks`); `mv` and
 `sed -i` replace the entry itself (`mv` onto a link to a directory still
-moves into it). A `..` spelling that collapses out of a worktree but lands
+moves into it). A `cp`/`mv` into a directory is judged on each
+`<dir>/<source name>`; `mv -T`, `cp --remove-destination` and `cp --backup`
+replace a final link. A `..` spelling that collapses out of a worktree but lands
 inside it now allows. A link to a directory in the same
 worktree, or to `/tmp` scratch, keeps allowing, and a link to a *peer*
 worktree stays the cross-worktree limit (the `#694` peer deny under a valid

@@ -323,6 +323,43 @@ for _pin in "$SYM_PIN" ""; do
 done
 
 echo ""
+echo -e "${YELLOW}--- cp/mv into a directory: the entry inside is what gets written ---${NC}"
+# =========================================================================
+mkdir -p "$SYM_REPO/shared" "$SYM_WT1/pkg" "$SYM_WT1/local"
+: > "$SYM_WT1/cache"
+ln -s "$SYM_WT1/local/cache" "$SYM_REPO/shared/cache"
+ln -s "$SYM_REPO/shared" "$SYM_WT1/shared-link"        # entry links back in
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/pkg/cache"  # entry links out
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp cache shared-link' 'cp cache shared-link/' 'cp cache shared-link/cache'; do
+        assert_allow_env "$_tag: $_cmd lands in the worktree" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in 'cp cache pkg' 'cp cache pkg/' 'cp cache pkg/cache' 'cp src/existing.txt cache pkg'; do
+        assert_deny_tag_env "$_tag: $_cmd writes through the entry" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+    assert_allow_env "$_tag: mv into a directory replaces the entry" "$_pin" 'mv cache pkg/' "$SYM_WT1"
+done
+
+echo ""
+echo -e "${YELLOW}--- options that replace a local link ---${NC}"
+# =========================================================================
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp --remove-destination cache file-link' 'cp --backup cache file-link' \
+        'cp -b cache file-link' 'cp --remove-destination cache pkg/' \
+        'mv -T src/new dir-link' 'mv --no-target-directory src/new dir-link'; do
+        assert_allow_env "$_tag: $_cmd replaces the local entry" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in 'cp -f cache file-link' 'cp -T cache file-link' 'cp --backup=none cache file-link' \
+        'cp --remove-destination cache dir-link' 'mv -T src/new escape-abs/README.fixture'; do
+        assert_deny_tag_env "$_tag: $_cmd still lands in the main checkout" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+
+echo ""
 echo -e "${YELLOW}--- characterization: a link staged in the SAME command is not seen (#17922) ---${NC}"
 # =========================================================================
 # The guard judges the filesystem at hook time; the link does not exist yet.
