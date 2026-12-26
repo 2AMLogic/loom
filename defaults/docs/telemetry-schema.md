@@ -5212,11 +5212,13 @@ The JSON body contains:
   `(unattributed)`.
 - `repo` / `repo_visibility`: `owner/repo` and `public` / `private`, when the
   workspace's slug is already resolved (never fetched for this record).
-- `role`: the issue step's role from its claim lock (for example, `builder`),
+- `role`: the step's role from its issue or PR claim lock (for example,
+  `builder` or `judge`),
   or the role of a live role run. An issue lock without a matching issue step
   falls back to `sweep`. Other unidentified scopes use `unknown`. The daemon
   never infers a role from a unit name.
-- `issue`: the claimed issue, for an issue-lock scope.
+- `issue`: the claimed issue, for an issue-lock scope; for a PR step, the
+  issue the PR closes, absent when that link is unknown.
 - `limit_bytes`: the applied `MemoryMax` (the scope's `memory.max`); absent when
   the scope had none.
 - `limit_source`: where the limit came from, as `loom-daemon ram-scope-limit`

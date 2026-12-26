@@ -497,6 +497,7 @@ pub fn scope_memory_at_end(unit: &str) -> Option<ScopeMemory> {
         .copied();
     let persisted = store_path()
         .and_then(|path| load(&path).inflight.remove(unit))
+        .filter(|f| f.peak_bytes > 0)
         .map(|f| ScopeMemory::from(&f));
     combine_memory(direct, remembered, persisted)
 }
@@ -573,13 +574,54 @@ fn fold_history(store: &mut Store, f: &InFlight, backstop_bytes: Option<u64>) {
     }
 }
 
+impl InFlight {
+    /// Take `l`'s attribution. A step's lock can disappear before systemd
+    /// collects its cgroup, so a discovery-only sighting never replaces what
+    /// a lock said.
+    fn identify(&mut self, l: &LiveScope) {
+        let claimed = l.issue.is_some();
+        let unclaimed = self.issue.is_none() && (l.role.is_some() || self.role.is_none());
+        if claimed || unclaimed {
+            self.repo.clone_from(&l.repo);
+            self.issue = l.issue;
+            self.role.clone_from(&l.role);
+        }
+    }
+}
+
+/// Fold an ended scope into history. `None` for one never measured: its
+/// identity alone is no record.
+fn end_scope(
+    store: &mut Store,
+    scope: String,
+    f: InFlight,
+    backstop_bytes: Option<u64>,
+) -> Option<EndedScope> {
+    if f.peak_bytes == 0 {
+        return None;
+    }
+    fold_history(store, &f, backstop_bytes);
+    Some(EndedScope {
+        scope,
+        limit_bytes: f.limit_bytes,
+        events: MemoryEvents {
+            max: f.events_max,
+            oom_kill: f.oom_kills,
+        },
+        repo: f.repo,
+        issue: f.issue,
+        role: f.role,
+        peak_bytes: f.peak_bytes,
+    })
+}
+
 /// Fold one observation tick into `store`. `read` returns `(peak, current)`
-/// bytes for a scope, or `None` when its cgroup files are unavailable (an
-/// untracked scope is then left out of `inflight`; a tracked one keeps its
-/// last sample for [`MAX_UNREADABLE_TICKS`] consecutive failures and is then
-/// dropped, its peak folded into history, so a frozen sample is not credited
-/// forever). Scopes that were tracked but are no longer live are folded into
-/// their history and returned.
+/// bytes for a scope, or `None` when its cgroup files are unavailable (a
+/// claimed scope not yet measured keeps its identity in `inflight` with no
+/// peak; a measured one keeps its last sample for [`MAX_UNREADABLE_TICKS`]
+/// consecutive failures and has then ended). Ended scopes — those, and
+/// measured ones no longer live — are folded into their history and returned,
+/// each once.
 pub fn observe(
     store: &mut Store,
     live: &[LiveScope],
@@ -597,27 +639,32 @@ pub fn observe_samples(
     read: impl Fn(&str) -> Option<ScopeSample>,
     backstop_bytes: Option<u64>,
 ) -> Vec<EndedScope> {
+    let mut ended = Vec::new();
     for l in live {
         let Some(sample) = read(&l.scope) else {
+            // A lock can be seen only before its cgroup exists: keep its
+            // identity (no peak yet) for a later discovery-only sample.
+            if l.issue.is_some() || l.role.is_some() {
+                store
+                    .inflight
+                    .entry(l.scope.clone())
+                    .or_default()
+                    .identify(l);
+            }
             let expired = store.inflight.get_mut(&l.scope).is_some_and(|f| {
                 f.unreadable_ticks = f.unreadable_ticks.saturating_add(1);
-                f.unreadable_ticks >= MAX_UNREADABLE_TICKS
+                f.peak_bytes > 0 && f.unreadable_ticks >= MAX_UNREADABLE_TICKS
             });
             if expired {
+                // The cgroup is gone though its lock is not: the scope ended.
                 if let Some(f) = store.inflight.remove(&l.scope) {
-                    fold_history(store, &f, backstop_bytes);
+                    ended.extend(end_scope(store, l.scope.clone(), f, backstop_bytes));
                 }
             }
             continue;
         };
         let f = store.inflight.entry(l.scope.clone()).or_default();
-        // A step's lock can disappear before systemd collects its cgroup.
-        // Keep the lock's attribution on a final discovery-only sample.
-        if l.issue.is_some() || f.issue.is_none() {
-            f.repo.clone_from(&l.repo);
-            f.issue = l.issue;
-            f.role.clone_from(&l.role);
-        }
+        f.identify(l);
         f.peak_bytes = f.peak_bytes.max(sample.peak);
         f.current_bytes = sample.current;
         f.unreadable_ticks = 0;
@@ -632,24 +679,10 @@ pub fn observe_samples(
         .filter(|k| !live.iter().any(|l| &l.scope == *k))
         .cloned()
         .collect();
-    let mut ended = Vec::new();
     for scope in gone {
-        let Some(f) = store.inflight.remove(&scope) else {
-            continue;
-        };
-        fold_history(store, &f, backstop_bytes);
-        ended.push(EndedScope {
-            scope,
-            limit_bytes: f.limit_bytes,
-            events: MemoryEvents {
-                max: f.events_max,
-                oom_kill: f.oom_kills,
-            },
-            repo: f.repo,
-            issue: f.issue,
-            role: f.role,
-            peak_bytes: f.peak_bytes,
-        });
+        if let Some(f) = store.inflight.remove(&scope) {
+            ended.extend(end_scope(store, scope, f, backstop_bytes));
+        }
     }
     ended
 }
@@ -953,6 +986,17 @@ pub fn live_scopes(
                 });
             }
         }
+        // A PR step holds `pr-<N>`, whose owner carries no scope unit.
+        for (sweep_id, role, issue) in sr.pr_step_snapshot() {
+            if let Some(scope) = crate::sweep_registry::resume_handle::scope_unit_of(&sweep_id) {
+                out.push(LiveScope {
+                    scope,
+                    repo: repo_key(root),
+                    issue,
+                    role: Some(role.role_name().to_owned()),
+                });
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(slice) = agents_slice_dir() {
@@ -1186,6 +1230,80 @@ mod tests {
         assert_eq!(record.role, "builder");
         assert_eq!(record.peak_bytes, 17 * GIB);
         assert_eq!(store.repos[&repo_key(&root)], vec![17 * GIB]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn opencode_judge_peak_names_the_step_and_the_issue_its_pr_closes() {
+        use crate::event_bus::EventBus;
+        use crate::step_role::StepRole;
+        use crate::sweep_registry::{
+            generate_sweep_id, resume_handle::scope_unit_of, SweepRegistry, SweepRegistryConfig,
+        };
+        use crate::types::SweepKind;
+        use crate::workspace_pool::WorkspacePool;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let registry = SweepRegistry::shared(SweepRegistryConfig::new(root.clone()));
+        let mut units = Vec::new();
+        for (pr, linked) in [(41, Some(16276)), (42, None)] {
+            let id = generate_sweep_id(&SweepKind::Step {
+                item: pr,
+                role: StepRole::Judge,
+            });
+            let reg = registry.lock().unwrap();
+            reg.acquire_pr_lock(pr, &id).unwrap();
+            reg.record_pr_lock_issue(pr, linked);
+            units.push((scope_unit_of(&id).unwrap(), linked));
+        }
+        let pool = Arc::new(WorkspacePool::new(
+            Arc::new(EventBus::new()),
+            tokio::runtime::Handle::current(),
+        ));
+        pool.seed(root.clone(), registry);
+        let live = live_scopes(&pool, std::slice::from_ref(&root));
+        for (unit, linked) in units {
+            let l = live.iter().find(|l| l.scope == unit).unwrap();
+            assert_eq!((l.role.as_deref(), l.issue), (Some("judge"), linked));
+        }
+    }
+
+    #[test]
+    fn a_cgroup_gone_before_its_lock_ends_the_scope_once() {
+        let mut claimed = live("loom-agent-x.scope", "repo");
+        claimed.role = Some("builder".into());
+        let claimed = [claimed];
+        let mut store = Store::default();
+        observe(&mut store, &claimed, |_| Some((GIB, GIB)));
+        let mut ended = Vec::new();
+        for _ in 0..MAX_UNREADABLE_TICKS * 3 {
+            ended.extend(observe(&mut store, &claimed, |_| None));
+        }
+        ended.extend(observe(&mut store, &[], |_| None));
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].issue, ended[0].peak_bytes), (Some(1), GIB));
+        assert_eq!(store.repos["repo"], vec![GIB]);
+    }
+
+    #[test]
+    fn a_lock_seen_before_the_first_sample_still_names_the_peak() {
+        for issue in [Some(1), None] {
+            let unit = "loom-agent-x.scope";
+            let mut claimed = live(unit, "repo");
+            claimed.role = Some("judge".into());
+            claimed.issue = issue;
+            let mut store = Store::default();
+            assert!(observe(&mut store, &[claimed], |_| None).is_empty());
+            let slice = fake_slice(&[(unit, GIB, 0, &[])]);
+            let found = discover_scopes(slice.path(), &[], &[], |_| None);
+            observe(&mut store, &found, |s| read_scope(slice.path(), s));
+            let ended = observe(&mut store, &[], |_| None);
+            assert_eq!(ended[0].issue, issue);
+            assert_eq!(ended[0].role.as_deref(), Some("judge"));
+            assert_eq!(ended[0].repo, "repo");
+        }
     }
 
     #[test]

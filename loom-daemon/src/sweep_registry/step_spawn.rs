@@ -215,6 +215,10 @@ pub struct StepSpawnRequest {
     /// host daemon may take it: the launch bars private-clone containment
     /// ([`crate::main_ci_watch::placement`]). `false` for every other step.
     pub host_checkout: bool,
+    /// The issue a PR step's PR closes, when the draw knew it: recorded in
+    /// the PR lock for `scope.memory`. `None` for an issue step, whose item
+    /// is the issue, and when the link is unknown.
+    pub linked_issue: Option<u32>,
 }
 
 impl StepSpawnRequest {
@@ -235,6 +239,7 @@ impl StepSpawnRequest {
             exclude_runtimes: Vec::new(),
             cycle_grant: None,
             host_checkout: false,
+            linked_issue: None,
         }
     }
 
