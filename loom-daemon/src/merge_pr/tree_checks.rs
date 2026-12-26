@@ -248,7 +248,11 @@ pub fn build_tree(
     {
         let nm = repo_root.join("node_modules");
         if nm.is_dir() && !dir.path().join("node_modules").exists() {
-            let _ = std::os::unix::fs::symlink(&nm, dir.path().join("node_modules"));
+            // A relative link target resolves from the temp tree, not from our
+            // cwd, and `repo_root` may be relative (`../main`).
+            if let Ok(target) = nm.canonicalize() {
+                let _ = std::os::unix::fs::symlink(target, dir.path().join("node_modules"));
+            }
         }
     }
     Ok(dir)

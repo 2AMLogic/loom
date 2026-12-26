@@ -57,7 +57,7 @@ printf '{}\n201'
 
 const DRIVER: &str = r#"
 set -euo pipefail
-PR_NUMBER=42 PR_HEAD_SHA="$HEAD_SHA" REPO_NWO=o/r REPO_ROOT="$D"
+PR_NUMBER=42 PR_HEAD_SHA="$HEAD_SHA" REPO_NWO=o/r REPO_ROOT="${ROOT:-$D}"
 GH="$D/gh-cached" DEFAULT_BRANCH_NAME="$DEFAULT_BRANCH"
 PR_JSON="$(cat "$D/pr.json")"
 export LOOM_DAEMON_BIN="$D/daemon" LOOM_GH_BIN="$D/gh"
@@ -99,6 +99,8 @@ struct Case<'a> {
     gitea: bool,
     moved: bool,
     fail: &'a str,
+    /// A relative checkout root, and the directory under it to call from.
+    relative_root: Option<(&'a str, &'a str)>,
 }
 
 struct Fixture {
@@ -178,6 +180,10 @@ impl Fixture {
             Some(other) => (other, "o/elsewhere"),
             None => (d, "o/r"),
         };
+        let (cwd, root) = match case.relative_root {
+            Some((root, from)) => (cwd.join(from), root),
+            None => (cwd.to_path_buf(), ""),
+        };
         let output = Command::new("bash")
             .args(["-c", DRIVER])
             .current_dir(cwd)
@@ -186,6 +192,7 @@ impl Fixture {
             .env(live_gh_guard::LOG_ENV, std::env::var_os(live_gh_guard::LOG_ENV).unwrap())
             .env("HOME", d)
             .env("D", d)
+            .env("ROOT", root)
             .env("PATH", format!("{}:{}", d.display(), std::env::var("PATH").unwrap()))
             .env("REAL", env!("CARGO_BIN_EXE_loom-daemon"))
             .env("HEAD_SHA", if case.moved { "bad" } else { &self.head })
@@ -477,6 +484,28 @@ fn no_replay_or_merge_after_incomplete_dispatch() {
         assert_eq!(result.trace, "posted\n");
         assert!(!result.stdout.contains("CONTINUE"));
         assert!(result.stderr.contains("tree-preflight"));
+    }
+}
+
+#[test]
+fn installed_dependencies_resolve_from_a_relative_checkout_root() {
+    let fixture = Fixture::new();
+    let d = fixture.dir.path();
+    fs::create_dir_all(d.join("node_modules")).unwrap();
+    fs::write(d.join("node_modules/probe"), "").unwrap();
+    fs::create_dir(d.join("sub")).unwrap();
+    for relative_root in [(".", "."), ("..", "sub")] {
+        let case = Case {
+            config: r#"{"merge":{"treeChecks":["test -f node_modules/probe"]}}"#,
+            relative_root: Some(relative_root),
+            ..Case::default()
+        };
+        for mode in ["frozen", "live"] {
+            let seen = fixture.run(&case, mode, "", 0);
+            assert_eq!(seen.code, 0, "{mode} {relative_root:?}: {seen:?}");
+            assert!(seen.stdout.contains("CONTINUE"), "{seen:?}");
+            assert_eq!(seen.trace, "", "{mode} {relative_root:?}");
+        }
     }
 }
 
