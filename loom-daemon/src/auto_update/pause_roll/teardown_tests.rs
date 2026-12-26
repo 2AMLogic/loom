@@ -302,27 +302,45 @@ fn a_real_tree_with_a_setsid_child_is_fully_stopped() {
     assert!(!pid_running(tree.pid()));
 }
 
-/// An exited, unreaped leader still accepts signals. Only a leader that was
-/// running beforehand counts as interrupted by the teardown.
+/// A launcher outlives its CLI while it reports the exit. Only a CLI that was
+/// still running counts as interrupted by the teardown.
+#[cfg(target_os = "linux")]
 #[test]
-fn only_a_running_leader_counts_as_interrupted() {
-    for exited in [false, true] {
+fn only_a_running_cli_counts_as_interrupted() {
+    for finished in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let tree = OwnTree::spawn(dir.path());
-        let spec = tree.spec();
-        if exited {
-            send_signal(tree.pid(), libc::SIGKILL);
-            assert!(crate::sweep_registry::test_support::wait_for_condition(60_000, || {
-                !ProcSource::system().pid_running(tree.pid())
-            }));
-            // Its group still takes the forced stop's signal.
-            assert!(force_kill_group(&spec));
-        }
-        assert_eq!(leader_is_running(&spec), !exited && cfg!(target_os = "linux"));
+        // A stand-in named like the CLI. `perl` runs under any name.
+        let cli = dir.path().join("codex");
+        std::os::unix::fs::symlink("/usr/bin/perl", &cli).unwrap();
+        let ready = dir.path().join("ready");
+        let script = if finished {
+            "\"$1\" -e 'exit 1'; : > \"$2\"; sleep 300; :"
+        } else {
+            "\"$1\" -e 'open(my $f, \">\", $ARGV[0]); sleep 300' \"$2\"; :"
+        };
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script, "launcher"])
+            .arg(&cli)
+            .arg(&ready)
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        assert!(crate::sweep_registry::test_support::wait_for_condition(60_000, || {
+            ready.exists()
+        }));
+        let pid = child.id();
+        let spec = TreeSpec {
+            pid: Some(pid),
+            pid_started_at: observe_starts(&[pid]).get(&pid).copied(),
+            recorded_started_at: Some(Utc::now()),
+            pgid: Some(pid),
+            scope_unit: None,
+        };
 
         let report = teardown_tree(&spec, Duration::from_millis(100));
 
-        assert_eq!(report.leader_interrupted, !exited, "{report:?}");
+        let _ = child.wait();
+        assert!(report.pids.contains(&pid), "the launcher was live: {report:?}");
+        assert_eq!(report.cli_interrupted, !finished, "{report:?}");
     }
 }
 

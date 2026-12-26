@@ -251,8 +251,8 @@ the scope. What matters for this surface:
   lease reserves it before launch. A confirmed pre-launch failure cancels
   the receipt and restores the prior routing. A started Doctor spends the
   grant, including on failure, timeout or completion without a fix.
-- **Daemon roll.** If a roll stops Doctor and requeues it before a push,
-  the same grant can be reserved **once more** at the same head. The
+- **Daemon roll.** If a roll interrupts a running Doctor CLI and requeues
+  it before a push, the same grant can be reserved **once more** at the same head. The
   daemon verifies the PR head and records the refund on the PR receipt
   under the Doctor lease. Every host reads that receipt. A second roll or a
   changed head leaves the grant spent. In either case the daemon restores

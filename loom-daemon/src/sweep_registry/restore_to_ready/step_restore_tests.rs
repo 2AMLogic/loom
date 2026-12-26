@@ -800,10 +800,11 @@ esac
         }))
         .unwrap();
         let notice = RollRequeueNotice::default();
-        item.record_doctor_group_signal();
-        assert!(registry.roll_step_release(&mut item, &notice).is_err());
-        assert_eq!(std::fs::read_to_string(&thread).unwrap().lines().count(), seeded);
-        // H5 reads the saved manifest and finds no residue of the signalled process.
+        item.record_doctor_stop(&TeardownReport {
+            cli_interrupted: true,
+            ..TeardownReport::default()
+        });
+        // H5 reads the saved manifest and finds no residue.
         let mut item: ManifestItem =
             serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
         item.record_doctor_stop(&TeardownReport::default());

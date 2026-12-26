@@ -265,12 +265,8 @@ impl Run<'_> {
 
     /// The stop bound passed with `idx`'s teardown still running.
     fn force_stop(&mut self, idx: usize, bound: Instant) {
-        let running = super::teardown::leader_is_running(&self.work[idx].cand.tree_spec());
         let killed = self.host.force_kill(&self.work[idx].cand);
         let w = &mut self.work[idx];
-        if running && killed {
-            w.item.record_doctor_group_signal();
-        }
         w.item.stopped_at = Some(Utc::now());
         let id = w.item.id.clone();
         let bound_secs = self.plan.tuning.stop_bound().as_secs();

@@ -177,11 +177,7 @@ impl RunLedger {
                 &item.id,
                 RollDisposition::BudgetMissed,
             );
-            let running = cand.is_some_and(|c| teardown::leader_is_running(&c.tree_spec()));
             let killed = cand.is_some_and(|c| teardown::force_kill_group(&c.tree_spec()));
-            if running && killed {
-                item.record_doctor_group_signal();
-            }
             if let Some(dir) = cand.and_then(|c| c.pause_dir.as_ref()) {
                 roll_pause::withdraw_for(dir, &self.manifest_id);
             }

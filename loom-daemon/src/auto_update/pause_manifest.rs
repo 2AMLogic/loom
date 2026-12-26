@@ -317,12 +317,12 @@ pub enum RollStepLabelRelease {
     QueueRestored,
 }
 
-/// What the roll can prove about a granted Doctor. A group signal at the
-/// stop deadline needs the new daemon's residue check before a refund.
+/// What the roll can prove about a granted Doctor. A forced group kill at the
+/// stop deadline proves nothing: a child in its own session outlives it, and
+/// no later scan can attribute that child to the invocation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorStop {
-    GroupSignalled,
     Confirmed,
     #[default]
     #[serde(other)]
@@ -359,15 +359,6 @@ impl RollStepRelease {
 }
 
 impl ManifestItem {
-    pub(crate) fn record_doctor_group_signal(&mut self) {
-        if self.step == Some(crate::step_role::StepRole::Doctor) {
-            if let Ok(mut progress) = self.roll_step_release() {
-                progress.doctor_stop = DoctorStop::GroupSignalled;
-                self.set_roll_step_release(&progress);
-            }
-        }
-    }
-
     pub(crate) fn record_doctor_stop(
         &mut self,
         report: &super::pause_roll::teardown::TeardownReport,
@@ -378,11 +369,10 @@ impl ManifestItem {
         let Ok(mut progress) = self.roll_step_release() else {
             return;
         };
-        let signalled =
-            progress.doctor_stop == DoctorStop::GroupSignalled || report.leader_interrupted;
-        if signalled || !report.survivors.is_empty() {
+        let interrupted = report.cli_interrupted;
+        if interrupted || !report.survivors.is_empty() {
             progress.doctor_stop =
-                if signalled && report.survivors.is_empty() && report.reach_note.is_none() {
+                if interrupted && report.survivors.is_empty() && report.reach_note.is_none() {
                     DoctorStop::Confirmed
                 } else {
                     DoctorStop::Unconfirmed

@@ -304,9 +304,6 @@ impl SweepRegistry {
         }) {
             return Ok(());
         }
-        if stop == DoctorStop::GroupSignalled {
-            return Err("the forced Doctor stop awaits the restart's residue check".into());
-        }
         let head = if stop == DoctorStop::Confirmed {
             let path = format!("repos/{{owner}}/{{repo}}/pulls/{pr}");
             self.gh_read("roll.step_item", ["api", &path, "--jq", ".head.sha"])

@@ -375,7 +375,11 @@ the operator inbox with `loom:operator`.
 - **Interrupted by a daemon roll.** When a roll stops and requeues a
   granted Doctor, it records the dispatch receipt and the observed PR
   head. Under the Doctor lease, the gather rechecks the live head and
-  restores any inbox routing the receipt removed. If the stop was
+  restores any inbox routing the receipt removed. A stop is confirmed only
+  when a `claude` or `codex` process was running under the launcher, the
+  teardown reached it and nothing survived. A forced group kill at the stop
+  deadline, a CLI that had already exited, a containerised or other CLI all
+  leave it unconfirmed. If the stop was
   confirmed, the pass was unfinished and both heads match the granted
   head, it cancels the receipt with `roll=refunded`. The original operator
   comment can then authorize one replacement pass under the usual lease.
