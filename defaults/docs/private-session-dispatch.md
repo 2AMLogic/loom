@@ -300,10 +300,14 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   (`merge-base --is-ancestor`, replace refs and grafts ignored, nothing
   fetched). A commit the merged head does not reach stays as
   `commit not in the merged PR's history`, published elsewhere or not; a
-  head the clone does not hold, one that is not an object ID, or a history
-  Git cannot walk stays as `PR status unknown (…)` naming which, and the
+  head the clone does not hold (a partial clone is not allowed to fetch it
+  to answer), one that is missing or not an object ID, or a history Git
+  cannot walk — including a shallow clone that does not show the commit —
+  stays as `PR status unknown (…)` naming which, and the
   pass goes on to the next checkout. An open PR on the branch still wins
-  over the earlier merge. A **detached** checkout is a
+  over the earlier merge. A branch with several merged PRs is cleared by
+  any one of them that is past grace by its own merge time and reaches the
+  commit. A **detached** checkout is a
   candidate only when Loom's own review helper made it: `pr-worktree.sh`
   writes a `.loom-managed` marker naming the PR, and the pass asks the forge
   for that PR **by number** — which still answers once the merge or a

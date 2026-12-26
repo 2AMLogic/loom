@@ -1857,9 +1857,19 @@ pub(super) fn head_commit(path: &Path) -> Result<Option<String>> {
         .filter(|head| !head.is_empty()))
 }
 
+/// Keep a question about the clone's own objects from being answered by a
+/// partial clone's promisor remote: a lazy fetch would turn a missing object
+/// into a present one. `GIT_NO_LAZY_FETCH` is ignored by older Git, so every
+/// transport is refused too.
+fn local_objects_only(command: &mut Command) -> &mut Command {
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+}
+
 /// Verify every candidate before using it as a positive rev-list input.
 fn all_existing_commits(path: &Path, objects: &[String]) -> Result<bool> {
-    let mut child = git_command(path, &["cat-file", "--batch-check"])
+    let mut child = local_objects_only(&mut git_command(path, &["cat-file", "--batch-check"]))
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1935,8 +1945,8 @@ pub(super) enum MergedHistory {
 
 /// Whether the history of the merged PR's final `head` contains `tip`
 /// (#17893), read in the checkout `path`. Neither replace refs nor grafts
-/// take part, as in [`contains_all`], and nothing is fetched: a head the
-/// clone never received is [`MergedHistory::MissingHead`], never a guess.
+/// take part, as in [`contains_all`], and nothing is fetched, a partial
+/// clone included: a head the clone never received is never a guess.
 pub(super) fn merged_history(path: &Path, tip: &str, head: &str) -> MergedHistory {
     if !is_object_id(head.as_bytes()) {
         return MergedHistory::UnusableHead;
@@ -1961,7 +1971,7 @@ pub(super) fn merged_history(path: &Path, tip: &str, head: &str) -> MergedHistor
         ],
     );
     command.env("GIT_GRAFT_FILE", "/dev/null");
-    let Ok(output) = command.output() else {
+    let Ok(output) = local_objects_only(&mut command).output() else {
         return MergedHistory::Inconclusive;
     };
     // Git exits 1 for a commit outside the history and, when it cannot read
@@ -1972,9 +1982,20 @@ pub(super) fn merged_history(path: &Path, tip: &str, head: &str) -> MergedHistor
         .any(|line| line.starts_with("error:") || line.starts_with("fatal:"));
     match (output.status.code(), unreadable) {
         (Some(0), false) => MergedHistory::Within,
-        (Some(1), false) => MergedHistory::Divergent,
+        // A shallow walk stops silently at the boundary, so "not reached"
+        // proves divergence only in a complete history.
+        (Some(1), false) if is_complete_history(path) => MergedHistory::Divergent,
         _ => MergedHistory::Inconclusive,
     }
+}
+
+/// Whether Git confirms the repository of `path` is not shallow.
+fn is_complete_history(path: &Path) -> bool {
+    git_command(path, &["rev-parse", "--is-shallow-repository"])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && output.stdout.trim_ascii() == b"false".as_slice()
+        })
 }
 
 /// The recorded origin's live advertisement, read once and only when some
@@ -4418,5 +4439,60 @@ mod merged_history_tests {
         std::fs::create_dir_all(repo.join(".git/info")).unwrap();
         std::fs::write(repo.join(".git/info/grafts"), format!("{beside} {earlier}\n")).unwrap();
         assert_eq!(merged_history(repo, &earlier, &beside), MergedHistory::Divergent);
+    }
+
+    /// A `file://` clone of `source`, so shallow and filter options apply.
+    fn clone_of(source: &Path, into: &Path, options: &[&str]) {
+        let url = format!("file://{}", source.display());
+        let into = into.to_string_lossy();
+        let mut args = vec!["clone", "-q"];
+        args.extend_from_slice(options);
+        args.extend_from_slice(&[&url, &into]);
+        run(source, &args);
+    }
+
+    #[test]
+    fn a_head_a_partial_clone_lacks_is_not_fetched_to_answer() {
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let (source, partial) = (temp.path().join("source"), temp.path().join("partial"));
+        std::fs::create_dir(&source).unwrap();
+        run(&source, &["init", "-q", "-b", "main"]);
+        configure(&source);
+        run(&source, &["config", "uploadpack.allowFilter", "true"]);
+        run(&source, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let tip = commit_file(&source, "base", "base", "base");
+        clone_of(&source, &partial, &["--filter=blob:none"]);
+        let head = commit_file(&source, "final", "final", "final");
+
+        let answer = merged_history(&partial, &tip, &head);
+        assert!(
+            matches!(answer, MergedHistory::MissingHead | MergedHistory::Inconclusive),
+            "{answer:?}"
+        );
+        let held =
+            || run(&partial, &["cat-file", "--batch-all-objects", "--batch-check"]).contains(&head);
+        assert!(!held(), "the inspection must leave the head absent");
+        // The promisor would have supplied it to an unguarded lookup.
+        assert_eq!(run(&partial, &["cat-file", "-t", &head]), "commit");
+        assert!(held());
+    }
+
+    #[test]
+    fn a_shallow_history_never_proves_divergence() {
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let (source, shallow) = (temp.path().join("source"), temp.path().join("shallow"));
+        std::fs::create_dir(&source).unwrap();
+        run(&source, &["init", "-q", "-b", "main"]);
+        configure(&source);
+        let earlier = commit_file(&source, "earlier", "earlier", "earlier");
+        run(&source, &["branch", "earlier"]);
+        commit_file(&source, "between", "between", "between");
+        let head = commit_file(&source, "final", "final", "final");
+        clone_of(&source, &shallow, &["--depth", "1", "--no-single-branch"]);
+
+        assert_eq!(merged_history(&source, &earlier, &head), MergedHistory::Within);
+        assert_eq!(merged_history(&shallow, &earlier, &head), MergedHistory::Inconclusive);
     }
 }

@@ -145,6 +145,16 @@ pub(crate) fn fetch_pr_rows(
     serde_json::from_slice::<Vec<PrRowRest>>(&out.stdout).map_err(|_| RowsError::Failed)
 }
 
+/// A PR on the branch that merged at another commit than the checkout's tip
+/// (#17893), or whose row names no head at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergedPr {
+    pub(crate) merged_at: String,
+    /// The PR's final head; `None` when the forge's row carries none, which
+    /// is unusable evidence rather than the absence of a merged PR.
+    pub(crate) head: Option<String>,
+}
+
 /// One private-workspace seat pass's reading of a branch's PR state at an
 /// exact tip (#14678): merged-only, and distinct from
 /// [`finished_pr_at_head`], which also accepts a closed-unmerged PR because
@@ -155,12 +165,12 @@ pub(crate) fn fetch_pr_rows(
 pub(crate) enum PrAtHead {
     /// A PR whose head is exactly this tip merged; carries `merged_at`.
     Merged(String),
-    /// A PR on this branch merged at another commit than `tip` (#17893):
-    /// carries `merged_at` and the PR's final head, which the seat pass
-    /// proves in Git to reach the checked-out commit before it removes the
-    /// checkout. A caller that needs the merge at the exact tip — the
+    /// PRs on this branch merged, none at `tip` (#17893): carries every one
+    /// of them, since only Git can tell which final head reaches the
+    /// checked-out commit (a reused branch has several lines). The seat pass
+    /// proves that before it removes the checkout. A caller that needs the merge at the exact tip — the
     /// issue-branch cleanup, the by-number read — never sees one.
-    MergedBeyond { merged_at: String, head: String },
+    MergedBeyond(Vec<MergedPr>),
     /// An open PR on this branch (any tip): an open PR always wins over a
     /// historical merge, mirroring [`finished_pr_in_rows`'s] precedence.
     Open,
@@ -206,8 +216,8 @@ pub(crate) fn pr_at_head_in_rows(
         return PrAtHead::Unknown;
     }
     let mut at_tip = PrAtHead::NoPr;
-    // The most recent merge on the branch beyond the tip, as the forge dates it.
-    let mut beyond: Option<(String, String)> = None;
+    // Every merge on the branch that is not at the tip.
+    let mut beyond = Vec::new();
     for row in rows {
         if !row
             .base_full_name()
@@ -235,17 +245,14 @@ pub(crate) fn pr_at_head_in_rows(
             clean::classify_pr_row(&row.state, row.merged_at.as_deref(), row.closed_at.as_deref());
         match status {
             PrStatus::Open => return PrAtHead::Open,
-            PrStatus::Merged { merged_at } => match head.sha.as_deref() {
-                Some(sha) if sha == tip => at_tip = PrAtHead::Merged(merged_at),
-                Some(head)
-                    if beyond
-                        .as_ref()
-                        .is_none_or(|(merged, _)| *merged < merged_at) =>
-                {
-                    beyond = Some((merged_at, head.to_owned()));
+            PrStatus::Merged { merged_at } => {
+                if head.sha.as_deref() == Some(tip) {
+                    at_tip = PrAtHead::Merged(merged_at);
+                } else {
+                    let head = head.sha.clone();
+                    beyond.push(MergedPr { merged_at, head });
                 }
-                _ => {}
-            },
+            }
             PrStatus::ClosedNoMerge { .. } => {
                 if at_tip == PrAtHead::NoPr {
                     at_tip = PrAtHead::ClosedNoMerge;
@@ -254,10 +261,10 @@ pub(crate) fn pr_at_head_in_rows(
             PrStatus::NoPr | PrStatus::Unknown => return PrAtHead::Unknown,
         }
     }
-    if matches!(at_tip, PrAtHead::Merged(_)) {
+    if matches!(at_tip, PrAtHead::Merged(_)) || beyond.is_empty() {
         return at_tip;
     }
-    beyond.map_or(at_tip, |(merged_at, head)| PrAtHead::MergedBeyond { merged_at, head })
+    PrAtHead::MergedBeyond(beyond)
 }
 
 /// Fresh GitHub PR evidence for an independent clone. Use the clone's
