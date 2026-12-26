@@ -650,11 +650,11 @@ jobs:
       # one shard per variant: `-j1`, `-j2`, `-j3` and `debuginfo=0` all land
       # at 14.7-15.0 GB for that rustc and 386-537 MB of free RAM
       # (`-j1` took 519 s against 363-461 s; `debuginfo=0` saves about 1 GB of
-      # swap and the line numbers #9065 keeps). rustc holds the whole crate's MIR and
-      # the LLVM IR of every codegen unit at once, so the headroom has to come
-      # from the machine: 16 GB more swap on the same disk (85 GB free before
-      # it). The step's demand exceeds the image's swap: with the file in
-      # place (run 51963224224, all four shards) the same compile uses
+      # swap and the line numbers #9065 keeps). rustc holds the whole crate's
+      # MIR and the LLVM IR of every codegen unit at once, so the headroom has
+      # to come from the machine: 16 GB more swap on the same disk (85 GB free
+      # before it). The step's demand exceeds the image's swap: with the file
+      # in place (run 51963224224, all four shards) the same compile uses
       # 4.0-4.4 GB of swap, RAM fills as before (15.5-15.6 GB used, 364-486 MB
       # left) and 15.1-15.4 GB of swap stays free where the baseline had
       # 0-144 MB. Compile time is unchanged within the shard-to-shard spread
