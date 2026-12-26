@@ -452,11 +452,13 @@ fn consume_with(
             format!("PR #{pr}'s live holds do not admit this cycle"),
         ));
     }
-    // A replacement grant inherits outstanding routing at this head even
-    // if another daemon could not publish the previous reservation's refusal.
+    // Roll requeue owes the inbox even across a push without handback.
+    // Transfer that debt before the new receipt supersedes its predecessor.
     let pending_routing = pull.markers.grant_cycle.filter(|cycle| {
         cycle.routing_removed
-            && (cycle.handed_back_at(Some(&head)) || head.eq_ignore_ascii_case(&cycle.head))
+            && (cycle.routing_due_at(Some(&head))
+                || cycle.handed_back_at(Some(&head))
+                || head.eq_ignore_ascii_case(&cycle.head))
     });
     let restore_routing = if let Some(cycle) = pending_routing.filter(|_| !routed) {
         !forge

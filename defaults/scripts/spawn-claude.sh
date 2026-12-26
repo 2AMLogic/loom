@@ -1983,4 +1983,8 @@ if [[ -n "$_capture_bin" ]]; then
         "$_capture_bin" session-exec capture-claude --id "$_capture_id" -- "${PASSTHROUGH_ARGS[@]}"
 fi
 echo "# LOOM_CLI_START runtime=claude output_format=$_output_format" >&2
-exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"
+_observer=()
+if [[ -n "${LOOM_DOCTOR_CLI_OBSERVER:-}" ]]; then
+    _observer=("$LOOM_DOCTOR_CLI_OBSERVER" roll-pause observe-cli --)
+fi
+exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} ${_observer[@]+"${_observer[@]}"} claude "${PASSTHROUGH_ARGS[@]}"

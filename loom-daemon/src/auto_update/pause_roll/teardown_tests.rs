@@ -302,46 +302,97 @@ fn a_real_tree_with_a_setsid_child_is_fully_stopped() {
     assert!(!pid_running(tree.pid()));
 }
 
-/// A launcher outlives its CLI while it reports the exit. Only a CLI that was
-/// still running counts as interrupted by the teardown.
-#[cfg(target_os = "linux")]
+/// Run in its own process so the real observer receives the process-group
+/// signals just as it would inside a launcher's scope.
 #[test]
-fn only_a_running_cli_counts_as_interrupted() {
-    for finished in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        // A stand-in named like the CLI. `perl` runs under any name.
-        let cli = dir.path().join("codex");
-        std::os::unix::fs::symlink("/usr/bin/perl", &cli).unwrap();
-        let ready = dir.path().join("ready");
-        let script = if finished {
-            "\"$1\" -e 'exit 1'; : > \"$2\"; sleep 300; :"
-        } else {
-            "\"$1\" -e 'open(my $f, \">\", $ARGV[0]); sleep 300' \"$2\"; :"
-        };
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script, "launcher"])
-            .arg(&cli)
-            .arg(&ready)
-            .process_group(0);
-        let mut child = cmd.spawn().unwrap();
-        assert!(crate::sweep_registry::test_support::wait_for_condition(60_000, || {
-            ready.exists()
-        }));
-        let pid = child.id();
-        let spec = TreeSpec {
-            pid: Some(pid),
-            pid_started_at: observe_starts(&[pid]).get(&pid).copied(),
-            recorded_started_at: Some(Utc::now()),
-            pgid: Some(pid),
-            scope_unit: None,
-        };
-
-        let report = teardown_tree(&spec, Duration::from_millis(100));
-
-        let _ = child.wait();
-        assert!(report.pids.contains(&pid), "the launcher was live: {report:?}");
-        assert_eq!(report.cli_interrupted, !finished, "{report:?}");
+fn doctor_cli_observer_fixture() {
+    let Some(dir) = std::env::var_os("LOOM_TEST_DOCTOR_OBSERVER_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let code = r#"open(my $f, ">", "ready"); close $f; until (-e "finish") { select undef,undef,undef,0.01 }; exit 1"#;
+    let status = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(crate::roll_pause::doctor_cli::observe(
+            &dir,
+            dir.join("opencode").into_os_string(),
+            vec!["-e".into(), code.into()],
+        ))
+        .unwrap();
+    // The production launch adapters can outlive a failed CLI.
+    std::fs::write(dir.join("status"), status.code().unwrap_or(-1).to_string()).unwrap();
+    if status.code().is_some() {
+        std::thread::sleep(Duration::from_secs(30));
     }
+}
+
+/// Exercise a registered launch of OpenCode, including a failure after the
+/// scope accepted the stop request but before it signalled the group.
+pub(crate) fn stop_observed_opencode(scoped: bool, fail_before_signal: bool) -> TeardownReport {
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join("opencode")).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "auto_update::pause_roll::teardown::tests::doctor_cli_observer_fixture",
+        ])
+        .env("LOOM_TEST_DOCTOR_OBSERVER_DIR", dir.path())
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(crate::sweep_registry::test_support::wait_for_condition(10_000, || {
+        dir.path().join("ready").exists() && Invocation::read(dir.path()).is_some()
+    }));
+    let spec = TreeSpec {
+        pid: Some(pid),
+        pgid: Some(pid),
+        pid_started_at: observe_starts(&[pid]).get(&pid).copied(),
+        scope_unit: scoped.then(|| "fixture.scope".into()),
+        ..TreeSpec::default()
+    };
+    let ctl = ScopeCtl {
+        systemctl: script(
+            dir.path(),
+            "scope",
+            &format!(
+                r#"
+cd '{}'
+case "$*" in
+    *LoadState*) echo loaded ;;
+    *'stop --no-block'*) {stop} ;;
+    *ActiveState*) echo inactive ;;
+esac
+"#,
+                dir.path().display(),
+                stop = if fail_before_signal {
+                    format!("touch finish; while [ ! -s status ]; do sleep 0.01; done; kill -TERM {pid}")
+                } else {
+                    format!("kill -TERM -{pid}; while [ ! -s status ]; do sleep 0.01; done")
+                },
+            ),
+        ),
+        timeout: Duration::from_secs(5),
+        grace: Duration::from_secs(1),
+        kill_wait: Duration::from_secs(1),
+        poll: Duration::from_millis(10),
+    };
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_secs(1),
+        &ProcSource::system(),
+        Some(&ctl),
+        Some(dir.path()),
+    );
+    child.wait().unwrap();
+    if fail_before_signal {
+        assert_eq!(std::fs::read_to_string(dir.path().join("status")).unwrap(), "1");
+    }
+    assert_eq!(report.scope_stopped, scoped);
+    report
 }
 
 /// Reach (c), for real: a record whose start time is not the live process's
@@ -470,8 +521,13 @@ fn a_scope_that_ignores_sigterm_is_killed_after_the_grace_without_a_blocking_sto
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(100), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(100),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     assert!(report.scope_stopped, "{report:?}");
@@ -503,8 +559,13 @@ fn a_hanging_scope_stop_is_bounded_and_the_tree_kill_still_stops_the_tree() {
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(300), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(300),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     // The bound is the production one (`3 * timeout + grace + kill_wait`),

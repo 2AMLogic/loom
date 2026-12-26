@@ -256,7 +256,8 @@ the scope. What matters for this surface:
   daemon verifies the PR head and records the refund on the PR receipt
   under the Doctor lease. Every host reads that receipt. A second roll or a
   changed head leaves the grant spent. In either case the daemon restores
-  any operator inbox routing it removed. A paused pass that resumes keeps
+  any operator inbox routing it removed. A newer grant inherits outstanding
+  routing even if the interrupted pass pushed before handback. A paused pass that resumes keeps
   its original reservation. The reviewed-head count follows its usual rule.
 - **Expiration.** Unconsumed, the grant expires when the head moves off the
   granted one or a newer grant stands; nothing is written and the bound

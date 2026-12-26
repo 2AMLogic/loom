@@ -2709,17 +2709,21 @@ run_with_retry() {
         _FLUSH_PRE_LOG_LINES="${_pre_log_lines}"
         trap _flush_output_on_signal SIGHUP SIGTERM
 
+        local _observer=()
+        if [[ -n "${LOOM_DOCTOR_CLI_OBSERVER:-}" ]]; then
+            _observer=("$LOOM_DOCTOR_CLI_OBSERVER" roll-pause observe-cli --)
+        fi
         if [[ -n "$_reply_id" ]]; then
             "$_capture_bin" session-exec capture-claude --id "$_reply_id" --monitor "$temp_output" -- "$@"
             exit_code=$?
         elif [ -t 0 ]; then
             # No prompt, TTY available - use script to preserve interactive mode
-            _run_via_script "${temp_output}" claude "$@"
+            _run_via_script "${temp_output}" ${_observer[@]+"${_observer[@]}"} claude "$@"
             exit_code=$?
         else
             # No TTY (socket/pipe) - run claude directly, tee output for error detection
             log_info "No TTY available, running claude directly (non-interactive mode)"
-            claude "$@" 2>&1 | tee "${temp_output}"
+            ${_observer[@]+"${_observer[@]}"} claude "$@" 2>&1 | tee "${temp_output}"
             exit_code=${PIPESTATUS[0]}
         fi
         set -e

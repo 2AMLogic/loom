@@ -159,6 +159,7 @@ impl SweepRegistry {
         };
         let mut cmd = Command::new(&spawn_bin);
         cmd.env(crate::provenance::origin::ENV, "autonomous");
+        cmd.env_remove(crate::roll_pause::doctor_cli::OBSERVER_ENV);
         if let Some((grant, nonce)) = cycle_grant {
             cmd.env(crate::session_exec::WORKER_REFUSAL_NONCE, nonce.to_string());
             cmd.env("LOOM_DOCTOR_CYCLE_GRANT_ID", grant.id.to_string());
@@ -448,6 +449,11 @@ impl SweepRegistry {
         };
         if let Some(session) = &session {
             session.apply_env(&mut cmd);
+            if cycle_grant.is_some() {
+                if let Ok(bin) = std::env::current_exe() {
+                    cmd.env(crate::roll_pause::doctor_cli::OBSERVER_ENV, bin);
+                }
+            }
             // #11913: a step's session, for the ledger its end writes.
             let id = session
                 .resume

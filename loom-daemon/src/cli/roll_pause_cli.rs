@@ -16,6 +16,12 @@ use anyhow::Result;
 /// Pause-hook and pause-state subcommands.
 #[derive(clap::Subcommand)]
 pub(crate) enum RollPauseCommand {
+    /// Observe one granted Doctor CLI inside its assigned launch scope.
+    #[command(hide = true)]
+    ObserveCli {
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// The pre/post-tool-use hook (stdin: the harness payload). Inert unless
     /// LOOM_DAEMON_ITEM_ID is set. Always exits 0; a deny is JSON on stdout.
     Hook {
@@ -77,8 +83,38 @@ impl ItemArgs {
 }
 
 impl RollPauseCommand {
-    pub(crate) fn run(self) -> Result<()> {
+    pub(crate) async fn run(self) -> Result<()> {
         match self {
+            RollPauseCommand::ObserveCli { command } => {
+                use std::os::unix::process::ExitStatusExt;
+                let env = HookEnv::from_env(None);
+                let item = env
+                    .item
+                    .ok_or_else(|| anyhow::anyhow!("missing dispatch identity"))?;
+                let dir = roll_pause::item_dir(&env.pause_root, &item);
+                let mut args = command.into_iter();
+                let program = args.next().expect("required by clap");
+                let status =
+                    match roll_pause::doctor_cli::observe(&dir, program, args.collect()).await {
+                        Ok(status) => status,
+                        Err(err) => {
+                            eprintln!("could not launch Doctor CLI: {err}");
+                            std::process::exit(if err.kind() == std::io::ErrorKind::NotFound {
+                                127
+                            } else {
+                                126
+                            });
+                        }
+                    };
+                if let Some(sig) = status.signal() {
+                    // SAFETY: restore the child's terminating signal as this launcher exits.
+                    unsafe {
+                        libc::signal(sig, libc::SIG_DFL);
+                        libc::raise(sig);
+                    }
+                }
+                std::process::exit(status.code().unwrap_or(1));
+            }
             RollPauseCommand::Hook { harness_pid } => {
                 let mut payload = String::new();
                 let _ = std::io::stdin().read_to_string(&mut payload);

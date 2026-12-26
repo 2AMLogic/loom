@@ -411,6 +411,28 @@ fn opencode_pins_actual_working_directory_even_with_stale_pwd() {
 }
 
 #[test]
+fn granted_opencode_reports_its_configured_childs_real_status() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let item = "step-doctor-21-1";
+    let out = worker(dir.path(), "opencode")
+        .env("LOOM_DOCTOR_CLI_OBSERVER", env!("CARGO_BIN_EXE_loom-daemon"))
+        .env("LOOM_DAEMON_ITEM_ID", item)
+        .env("LOOM_ROLL_PAUSE_DIR", dir.path())
+        .env("FIXTURE_EXIT", "1")
+        .args(["-p", "granted pass"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdin_of(&String::from_utf8(out.stdout).unwrap()), "granted pass");
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join(item).join("doctor-cli.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["status"].as_i64(), Some(i64::from(out.status.into_raw())));
+}
+
+#[test]
 fn opencode_argv_is_exact_per_major_version() {
     let d = tempfile::tempdir().unwrap();
     let cwd = d.path().canonicalize().unwrap();
