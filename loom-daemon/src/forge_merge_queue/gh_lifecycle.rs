@@ -18,6 +18,7 @@ use super::mode::{resolve_merge_mode, MergeMode};
 use super::ops::PrState;
 use super::status_command::StatusCommand;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+use crate::merge_pr::kept_set::forge::{enforce, Forge, Outcome, Sink};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -488,6 +489,45 @@ impl LifecycleForge for GhLifecycleForge {
             })
             .collect()
     }
+
+    fn kept_set_held(&self, pr: u32, head: &str) -> Result<bool, String> {
+        self.kept_set(pr, head, false, |_, outcome| match outcome {
+            Outcome::Admitted { .. } => Ok(false),
+            Outcome::Held { .. } => Ok(true),
+            Outcome::Unreadable(why) => Err(why),
+            moved @ Outcome::HeadMoved(_) => Err(moved.refusal(pr)),
+        })?
+    }
+
+    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, String> {
+        self.kept_set(pr, head, true, |forge, outcome| outcome.queue_decision(forge, pr, head))?
+    }
+}
+
+impl GhLifecycleForge {
+    /// Ask the kept-set gate about `pr` at `head`, and act on the answer.
+    fn kept_set<T>(
+        &self,
+        pr: u32,
+        head: &str,
+        write: bool,
+        act: impl FnOnce(&Forge<'_>, Outcome) -> T,
+    ) -> Result<T, String> {
+        let root = self.trusted_root.as_deref().ok_or_else(|| {
+            format!("no verified checkout for the comment trust policy of {}", self.nwo())
+        })?;
+        let nwo = self.nwo();
+        let forge = Forge::new(&self.gh, root, &nwo, pr, false);
+        let outcome = enforce(
+            &forge,
+            write.then_some(&forge as &dyn Sink),
+            head,
+            &crate::champion_hold::standing_auth::resolved_digest(root),
+            &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            &|b| forge.is_open(b),
+        );
+        Ok(act(&forge, outcome))
+    }
 }
 
 /// Decode `GET commits/<sha>/check-runs` into `(check-run id, name,
@@ -733,6 +773,7 @@ fn land(ctx: &Ctx<'_>, forge: &GhLifecycleForge, gh: &str, pr: u32, proven: bool
     };
     match handoff(ctx, pr, &head, &required) {
         Ok(_) => Landed::Queued,
+        Err(HandoffFailure::KeptSet(why)) => Landed::Waiting(why),
         Err(HandoffFailure::Authz(HandoffError::Denied(why))) => Landed::Waiting(
             why.iter()
                 .map(ToString::to_string)

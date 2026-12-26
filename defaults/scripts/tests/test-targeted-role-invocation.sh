@@ -254,6 +254,16 @@ if grep -qF -- '--timeout 1800' <<< "$minimal_judge"; then
 else
     pass "minimal judge: no long CI wait"
 fi
+
+echo ""
+echo "Minimal Champion and Guide contracts: the protected-file hold (#17672)"
+minimal_champion="$(<"$MINIMAL/champion.md")"
+expect "minimal champion: tries the merge on the gate's own hold" "$minimal_champion" "\`state=clear\` or \`detail=kept-set\` from \`loom-daemon champion-hold classify --pr <PR>\`"
+expect "minimal champion: merge-pr.sh's exit 10 is a hold, not a rejection" "$minimal_champion" "10 \`held\`"
+minimal_guide="$(<"$MINIMAL/guide.md")"
+before "minimal guide: a Champion hold outlives resolved blockers" "$minimal_guide" "release resolved \`loom:blocked\` holds" "before removing \`loom:blocked\` from a PR, run \`loom-daemon champion-hold classify --pr <N>\`. Leave the label unless it exits 0 without \`state=champion-hold\`"
+expect "full guide: a Champion hold outlives resolved blockers" "$(<"$CMDS/guide-unblocking-pr.md")" "\`state=champion-hold\`) is a human evidence gate: never unblock it"
+expect "full champion: tries the merge on the gate's own hold" "$(<"$CMDS/champion-pr-merge.md")" '"0 "*" state=clear "*|"0 "*" detail=kept-set"*|"2 ") false ;;'
 doc_text="$(<"$DOC")"
 expect "targeted-role-invocation doc: names --protected-second-review gate" "$doc_text" 'loom-daemon forge verdict-proof <N> --protected-second-review'
 expect "targeted-role-invocation doc: names awaiting-second-runtime branch" "$doc_text" "awaiting-second-runtime"

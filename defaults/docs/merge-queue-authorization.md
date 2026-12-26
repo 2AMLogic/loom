@@ -25,7 +25,8 @@ forge, not by Loom's cadence.
    (`merge_group_check`) succeeds only when a grant exists for the PR's current
    head and the live facts still pass `evaluate`: head unchanged, approval label
    present, verdict current, no reviewing claim, no human hold, no contradicting
-   label. Any fact that cannot be determined, an unreachable grant store, and a
+   label, and not held by the protected-file gate ([kept-set-gate](kept-set-gate.md),
+   #17672). Any fact that cannot be determined, an unreachable grant store, and a
    forge error all conclude `Failure`. A required check that fails, errors or
    never reports blocks the merge. If a withdrawal fails after a success, the
    earlier status can still satisfy the rule until it is superseded.

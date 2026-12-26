@@ -527,6 +527,10 @@ pub trait Source {
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
 }
 
+/// Why a PR whose title claims no resync is not eligible: nothing past the
+/// title was read.
+pub const NOT_A_RESYNC: &str = "not a resync PR";
+
 /// What the proof concluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -1209,7 +1213,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         Err(_) => return no("PR unreadable"),
     };
     let Some((kind, version)) = classify(&pr.title) else {
-        return no("not a resync PR");
+        return no(NOT_A_RESYNC);
     };
     let tag = format!("v{version}");
     if pr.head_sha.is_empty() {

@@ -35,6 +35,8 @@
 #     workspace.
 #   * #17273: documented --allow-missing-required <context> beside
 #     --allow-red-required <context>.
+#   * #17672: added exit 10 (the protected-file gate holds the PR) and named
+#     that gate's unreadable evidence under exit 5.
 #
 # DO NOT "fix" anything here. If the Rust should diverge from this, that is a
 # deliberate behaviour change that belongs in its own issue: land it by
@@ -235,10 +237,11 @@ script runs the cleanup itself and the precedence above applies (#15714).
 
 Exit codes:
   0 = merged (or --help) · 1 = failed
-  3 = PR head moved past the SHA this attempt gated on (#5579) · 5 = held: a required status check is missing, pending or red on this head (#10688, #12063) — neither is a failure; retry later
+  3 = PR head moved past the SHA this attempt gated on (#5579) · 5 = held: a required status check is missing, pending or red on this head (#10688, #12063), or the evidence the protected-file gate needs could not be read (#17672) — neither is a failure; retry later
   4 = retired (#12063): no longer emitted
   7 = held by a sequencing order, loom:pr + loom:sequenced only (#11330; prints LOOM-SEQUENCED-HOLD pr=N after=M) — nothing written; retry later
   8 = --expected-head refused: the PR head is not the SHA the caller evaluated (#11859; prints LOOM-EXPECTED-HEAD-MISMATCH pr=N expected=S actual=S) — nothing written; re-evaluate, never retry blind
+  10 = held: the PR changes a protected file and this head has neither two Judge approvals from different runtimes nor an operator release (#17672; prints LOOM-KEPT-SET-HELD pr=N) — the hold is recorded on the PR; a second Judge or --release-hold clears it. No flag here bypasses it
 
 Examples:
   ./.loom/scripts/merge-pr.sh 123

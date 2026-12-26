@@ -100,6 +100,9 @@ pub struct AuthzFacts {
     pub human_hold: Fact<bool>,
     /// `loom:changes-requested` (or another contradiction) present.
     pub contradiction: Fact<bool>,
+    /// The PR changes a protected (kept-set) file and nothing admits it at
+    /// this head (#17672, [`crate::merge_pr::kept_set`]).
+    pub kept_set_held: Fact<bool>,
 }
 
 impl AuthzFacts {
@@ -113,6 +116,7 @@ impl AuthzFacts {
             reviewing_claim: Fact::Known(false),
             human_hold: Fact::Known(false),
             contradiction: Fact::Known(false),
+            kept_set_held: Fact::Known(false),
         }
     }
 }
@@ -129,6 +133,9 @@ pub enum DenyReason {
     ReviewingClaim,
     HumanHold,
     Contradiction,
+    /// A protected file changed without two runtimes' approvals, an operator
+    /// release or a carve-out (#17672).
+    KeptSetHeld,
     /// A required fact could not be determined; the name of the fact.
     Undeterminable(&'static str),
     /// No grant exists for this PR.
@@ -153,6 +160,11 @@ impl fmt::Display for DenyReason {
             DenyReason::ReviewingClaim => write!(f, "a review/treating claim is active"),
             DenyReason::HumanHold => write!(f, "a human hold is present"),
             DenyReason::Contradiction => write!(f, "a contradicting label is present"),
+            DenyReason::KeptSetHeld => write!(
+                f,
+                "it changes protected files without approvals from two runtimes or an operator \
+                 release at this head"
+            ),
             DenyReason::Undeterminable(what) => write!(f, "could not determine {what}"),
             DenyReason::NoGrant => write!(f, "no authorization grant exists"),
             DenyReason::GrantForOtherHead { granted, actual } => {
@@ -185,12 +197,13 @@ pub fn evaluate(facts: &AuthzFacts, approved_sha: &str) -> AuthzDecision {
         None => why.push(DenyReason::Undeterminable("head")),
     }
     // (fact, name, deny-when, reason)
-    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 5] = [
+    let flags: [(&Fact<bool>, &'static str, bool, DenyReason); 6] = [
         (&facts.approved_label, "approval label", false, DenyReason::ApprovalLabelRevoked),
         (&facts.verdict_current, "verdict freshness", false, DenyReason::StaleVerdict),
         (&facts.reviewing_claim, "reviewing claim", true, DenyReason::ReviewingClaim),
         (&facts.human_hold, "human hold", true, DenyReason::HumanHold),
         (&facts.contradiction, "contradicting labels", true, DenyReason::Contradiction),
+        (&facts.kept_set_held, "protected files", true, DenyReason::KeptSetHeld),
     ];
     for (fact, name, deny_when, reason) in flags {
         match fact.known() {

@@ -269,6 +269,7 @@ pub mod discovered_worktree;
 pub mod hold_release;
 pub mod hold_state;
 pub mod issue_close_gate;
+pub(crate) mod kept_set;
 pub mod labels;
 pub mod loom_pr_guard;
 pub mod merge_exec;

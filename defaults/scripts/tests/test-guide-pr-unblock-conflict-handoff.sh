@@ -154,6 +154,8 @@ loom-daemon() {
         printf 'LOOM-CHAMPION-HOLD state=champion-hold pr=7 detail=critical-file\n'
       elif [ "$4" = 20 ]; then
         printf 'LOOM-CHAMPION-HOLD state=champion-hold pr=20 detail=ratification\n'
+      elif [ "$4" = "${FIXTURE_KEPT_SET_PR:-}" ]; then
+        printf 'LOOM-CHAMPION-HOLD state=champion-hold pr=%s detail=kept-set\n' "$4"
       else
         printf 'LOOM-CHAMPION-HOLD state=foreign-park pr=%s detail=-\n' "$4"
       fi ;;
@@ -223,6 +225,13 @@ for kind in quoted stale; do
   expect_label 9 loom:blocked
   test ! -s edits
 done
+
+# #17672: a resolved park marker does not end a standing protected-file hold.
+# The first pass above cleared this same PR when no Champion hold stood on it.
+reset_rows
+FIXTURE_KEPT_SET_PR=9 check_and_unblock_prs 9
+expect_label 9 loom:blocked
+test ! -s edits
 
 # Both native branch families are protected, as is a missing base.
 for branch in feature/issue-42 feature/harness-ops-42 ''; do
