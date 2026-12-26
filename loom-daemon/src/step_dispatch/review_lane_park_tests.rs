@@ -105,6 +105,7 @@ fn step(
 ) -> crate::step_dispatch::item_draw::DrawInput {
     crate::step_dispatch::item_draw::DrawInput {
         item: Item {
+            closes_issue: None,
             issue,
             pr,
             state: ItemState::Ready,

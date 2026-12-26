@@ -1307,6 +1307,7 @@ fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
     };
     let input = |issue: u32, label: &str, surface| DrawInput {
         item: crate::work_finder::step_item::Item {
+            closes_issue: None,
             issue: Some(issue),
             pr: None,
             state: crate::work_finder::step_item::ItemState::Ready,
