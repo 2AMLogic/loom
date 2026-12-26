@@ -269,6 +269,120 @@ fn a_payload_whose_skills_cannot_be_generated_removes_none() {
     assert!(removed.iter().all(|p| !p.starts_with(".agents/")), "{removed:?}");
 }
 
+/// A `references/` page of a sub-document that left the command tree retires
+/// on its own while its skill stays (#17871), by the proofs that retire a
+/// whole skill: the marker in the installed file and nothing generated at
+/// that path. The page without the marker, a pinned one and a symlink are the
+/// consumer's; the skill's own `SKILL.md` is untouched.
+#[cfg(unix)]
+#[test]
+fn a_retired_reference_page_is_removed_while_its_skill_stays() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(
+        &defaults.join(".claude/commands/loom/builder-pr.md"),
+        "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+    );
+    let ws = current_workspace(tmp.path(), &defaults);
+    let skill = |n: &str| format!(".agents/skills/loom-{n}/SKILL.md");
+    let page = |n: &str| format!(".agents/skills/loom-builder/references/{n}.md");
+    let marker = crate::agent_skills::MARKER;
+    write(
+        &ws.join(page("old-notes")),
+        &format!("{marker}\n<!-- GENERATED FILE -->\nold notes\n"),
+    );
+    write(&ws.join(page("mine")), "my own notes\n");
+    write(&ws.join(page("pinned")), &format!("{marker}\npinned\n"));
+    write(
+        &ws.join(".loom/resync-ignore"),
+        "agents-skills/loom-builder/references/pinned.md\n",
+    );
+    let elsewhere = tmp.path().join("elsewhere.md");
+    write(&elsewhere, "outside\n");
+    std::os::unix::fs::symlink(&elsewhere, ws.join(page("linked"))).unwrap();
+    write(&ws.join(".agents/skills/loom-builder/NOTES.md"), "mine too\n");
+
+    let p = payload(&defaults);
+    let (added, _, removed) = diff_paths(&p, &ws);
+    assert!(added.contains(&page("builder-pr")), "{added:?}");
+    assert_eq!(removed, vec![page("old-notes")]);
+
+    resync_workspace_with(&p, &ws).unwrap();
+    assert!(!ws.join(page("old-notes")).exists());
+    assert_eq!(
+        read(&ws.join(page("builder-pr"))),
+        generated_skill(&defaults, "builder/references/builder-pr")
+    );
+    assert_eq!(read(&ws.join(page("mine"))), "my own notes\n");
+    assert_eq!(read(&ws.join(page("pinned"))), format!("{marker}\npinned\n"));
+    assert!(ws.join(page("linked")).is_symlink());
+    assert_eq!(read(&elsewhere), "outside\n");
+    assert_eq!(read(&ws.join(".agents/skills/loom-builder/NOTES.md")), "mine too\n");
+    assert_eq!(read(&ws.join(skill("builder"))), generated_skill(&defaults, "builder"));
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// The shape #17871 leaves in an installed repo: the command file the retired
+/// list names, the page generated from it, and a manifest entry for each.
+/// One resync removes both files and drops both entries.
+#[test]
+fn a_retired_command_and_its_generated_page_leave_together() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = current_workspace(tmp.path(), &defaults);
+    let command = ".claude/commands/loom/old-notes.md";
+    let page = ".agents/skills/loom-builder/references/old-notes.md";
+    write(&ws.join(command), "---\ndisable-model-invocation: true\n---\n# Old notes\n");
+    write(
+        &ws.join(page),
+        &format!("{}\n<!-- GENERATED FILE -->\nold notes\n", crate::agent_skills::MARKER),
+    );
+    write(
+        &defaults.join(RETIRED_LIST),
+        &format!("commands/loom/old-notes.md\n{}", read(&defaults.join(RETIRED_LIST))),
+    );
+    write(
+        &ws.join(META),
+        &format!(
+            "{{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": [\"{command}\", \"{page}\"]\n}}\n"
+        ),
+    );
+
+    let p = payload(&defaults);
+    let (added, changed, removed) = diff_paths(&p, &ws);
+    assert!(added.is_empty() && changed.is_empty(), "{added:?} {changed:?}");
+    let mut removed = removed;
+    removed.sort();
+    assert_eq!(removed, strings(&[command, page]));
+
+    resync_workspace_with(&p, &ws).unwrap();
+    assert!(!ws.join(command).exists());
+    assert!(!ws.join(page).exists());
+    assert!(ws.join(".agents/skills/loom-builder/SKILL.md").exists());
+    assert!(installed_files(&ws).is_empty(), "{:?}", installed_files(&ws));
+    assert_eq!(diff_paths(&p, &ws), empty());
+}
+
+/// No generated skill set, no authority to retire a page either.
+#[test]
+fn a_payload_whose_skills_cannot_be_generated_removes_no_page() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(
+        &defaults.join(".claude/commands/loom/builder-pr.md"),
+        "---\ndisable-model-invocation: true\n---\n# Builder PR\n",
+    );
+    let ws = current_workspace(tmp.path(), &defaults);
+    let page = ws.join(".agents/skills/loom-builder/references/old-notes.md");
+    write(&page, &format!("{}\nold notes\n", crate::agent_skills::MARKER));
+    write(&defaults.join("roles/broken.md"), "no heading\n");
+    write(&defaults.join(".claude/commands/loom/broken.md"), "no heading\n");
+    let (_, _, removed) = diff_paths(&payload(&defaults), &ws);
+    assert!(removed.iter().all(|p| !p.starts_with(".agents/")), "{removed:?}");
+    resync_workspace_with(&payload(&defaults), &ws).unwrap();
+    assert!(page.exists());
+}
+
 #[test]
 fn a_reference_only_payload_leaves_installed_skills_alone() {
     let tmp = TempDir::new().unwrap();
