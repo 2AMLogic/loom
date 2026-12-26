@@ -89,6 +89,15 @@
 //! (#17687): the PR gets one fixed notice, and the key is held at that head
 //! for the window rather than reviewed again.
 //!
+//! The market key may also rule that there is nothing for it to score:
+//! `verdict=not-applicable` ([`Key::NOT_APPLICABLE`], #17857), for a PR that
+//! changes nothing a buyer or a connected device could observe. The review
+//! then lists every row the PR adds or changes with why each is out of
+//! scope, and a review without that list is `verdict_invalid`, never
+//! `no_verdict`: its verdict line was written. The marker completes the key
+//! like any other; what clears it at the gate is
+//! [`super::ratification_gate`].
+//!
 //! The lane's earlier `<!-- ratify:key=<k> sha=<sha> -->` line is **legacy**
 //! ([`MarkerFormat::Legacy`]): still read, never written. It completes its
 //! key (the review happened) but carries no verdict, so it never approves and
@@ -846,6 +855,7 @@ impl Key {
                 "adequate-for-catalog",
                 "uncompetitive",
                 "escalate",
+                Self::NOT_APPLICABLE,
             ],
         }
     }
@@ -861,6 +871,27 @@ impl Key {
             Key::Market => &["competitive", "adequate-for-catalog"],
         }
     }
+
+    /// The verdict tokens that let this key stand cleared at Loom's gate and
+    /// never block a head on their own: its [`approving_tokens`], and for the
+    /// market key [`Self::NOT_APPLICABLE`] (#17857) — which is no approval,
+    /// and which the gate takes only beside an ee key that clears
+    /// ([`super::ratification_gate`]).
+    #[must_use]
+    pub fn clearing_tokens(self) -> &'static [&'static str] {
+        match self {
+            Key::Ee => &["approve"],
+            Key::Market => &["competitive", "adequate-for-catalog", Self::NOT_APPLICABLE],
+        }
+    }
+
+    /// The market key's word for a PR that changes nothing a buyer or a
+    /// connected device could observe (#17857): no row is the market key's
+    /// to score, so it rules on none. A market verdict only — the ee key's
+    /// vocabulary does not carry it — and one the central `2am/ratification`
+    /// evaluator does not know: where that status is required, the PR still
+    /// waits on it.
+    pub const NOT_APPLICABLE: &'static str = "not-applicable";
 }
 
 /// A key review parsed from a reviewer session's output (#13762).
@@ -958,6 +989,12 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 /// decode. Text after the first comma is the template's "one sentence why"
 /// and is not read for a second verdict word.
 ///
+/// A market verdict of [`Key::NOT_APPLICABLE`] has one more requirement
+/// (#17857): the review lists every row the PR adds or changes with why each
+/// is out of scope ([`check_not_applicable`]), and a review without that
+/// list is [`ReviewError::Invalid`]. The word is the market key's alone: on
+/// the ee key it is an unknown token.
+///
 /// # Errors
 ///
 /// The output is not a review for `key`; the reason is logged as withheld.
@@ -1039,10 +1076,130 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
     if !key.allowed_tokens().contains(&token.as_str()) {
         return Err(Invalid(format!("unknown verdict token {raw:?}")));
     }
+    if key == Key::Market && token == Key::NOT_APPLICABLE {
+        check_not_applicable(review).map_err(Invalid)?;
+    }
     Ok(ParsedReview {
         token,
         text: review.to_string(),
     })
+}
+
+/// The row list's label line, as the lane contract asks a market
+/// `not-applicable` review to write it ([`check_not_applicable`]).
+const OUT_OF_SCOPE_ROWS: &str = "out-of-scope rows";
+
+/// Whether a market `not-applicable` review carries the row list its verdict
+/// requires (#17857): under a line reading `Out-of-scope rows` — a heading, a
+/// bold label or a bare line, colon or not — a Markdown table with a header
+/// row of exactly two columns, a separator row, and then **at least one** data
+/// row whose first cell names a row the PR adds or changes and whose second says why it is out of
+/// scope. The lane checks that rows and reasons are present, never that the
+/// list is complete: whether it lists *every* row is the reviewer's to write
+/// and the operator's to read.
+///
+/// The list is read from the review's own prose, outside fenced or indented
+/// code and block quotes ([`blank_block_code`]), so a template echoed in a
+/// fence supplies none. A cell that is blank, the template's `<...>`
+/// placeholder or a bare "nothing" mark ([`cell_filled`]) is an empty cell.
+/// The reason says which requirement is missing.
+fn check_not_applicable(review: &str) -> Result<(), String> {
+    const NEED: &str =
+        "a not-applicable verdict needs an `Out-of-scope rows` table: a header row, \
+                        a separator row, then one row for every row the PR adds or changes, each \
+                        with why it is out of scope";
+    // Locate the label in prose, then parse the original Markdown after it.
+    // Blanking preserves byte offsets, including for multibyte code and quotes.
+    let mut table = review;
+    for line in blank_block_code(review).split_inclusive('\n') {
+        table = &table[line.len()..];
+        if is_out_of_scope_rows_label(line) {
+            let header_at = review.len() - table.trim_start().len();
+            return check_row_table(review, header_at).map_err(|why| format!("{NEED}; {why}"));
+        }
+    }
+    Err(format!("{NEED}; the review has no `Out-of-scope rows` line"))
+}
+
+/// Validate the first block under the label using the same GFM table grammar
+/// as the renderer. Escaped pipes stay in their cell, and an omitted trailing
+/// cell is rendered empty.
+fn check_row_table(review: &str, header_at: usize) -> Result<(), String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    // Parse the complete review so a table inside an HTML comment or another
+    // block cannot become visible just because we sliced away its opening.
+    let mut events = Parser::new_ext(review, Options::ENABLE_TABLES).into_offset_iter();
+    if !events.any(|(event, span)| {
+        span.start == header_at
+            && matches!(event, Event::Start(Tag::Table(cols)) if cols.len() == 2)
+    }) {
+        return Err("expected exactly two columns for the row and reason".into());
+    }
+    events.find(|(event, _)| *event == Event::End(TagEnd::TableHead));
+    let mut rows = 0;
+    let mut column = 0;
+    let mut cell = String::new();
+    for (event, _) in events {
+        match event {
+            Event::Start(Tag::TableRow) => {
+                rows += 1;
+                column = 0;
+            }
+            Event::Start(Tag::TableCell) => cell.clear(),
+            Event::Text(text) | Event::Code(text) => cell.push_str(&text),
+            Event::End(TagEnd::TableCell) => {
+                if !cell_filled(&cell) {
+                    let field = ["row", "reason"][column];
+                    return Err(format!("row {rows} of the table names no {field}"));
+                }
+                column += 1;
+            }
+            Event::End(TagEnd::Table) => break,
+            _ => {}
+        }
+    }
+    if rows == 0 {
+        return Err("the table under that line has no row".into());
+    }
+    Ok(())
+}
+
+/// Whether `line` is the row list's label ([`OUT_OF_SCOPE_ROWS`]): those
+/// words alone, after any `#` heading markers and `*` emphasis, in any ASCII
+/// case, with an optional trailing `:` `.` — and nothing else on the line.
+fn is_out_of_scope_rows_label(line: &str) -> bool {
+    let t = line.trim().trim_start_matches('#').trim_start();
+    let t = t.trim_start_matches('*');
+    t.get(..OUT_OF_SCOPE_ROWS.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(OUT_OF_SCOPE_ROWS))
+        && t[OUT_OF_SCOPE_ROWS.len()..]
+            .trim_end_matches(['*', ':', '.', ' '])
+            .is_empty()
+}
+
+/// Whether a table cell says something: not blank once its backticks and
+/// emphasis are off, not the template's `<...>` placeholder, and not a bare
+/// "nothing" mark — a dash, a question mark, `n/a`, `tbd`.
+fn cell_filled(cell: &str) -> bool {
+    let c = cell.trim().trim_matches(['`', '*', '_']).trim();
+    !(c.is_empty()
+        || c.trim_matches(':').bytes().all(|b| b == b'-')
+        || (c.starts_with('<') && c.ends_with('>'))
+        || matches!(
+            c.to_ascii_lowercase().as_str(),
+            "\u{2014}"
+                | "\u{2013}"
+                | "?"
+                | "??"
+                | "n/a"
+                | "na"
+                | "n.a."
+                | "none"
+                | "nil"
+                | "tbd"
+                | "tba"
+        ))
 }
 
 /// Whether a review block that holds no verdict line does carry a verdict
@@ -1417,7 +1574,7 @@ fn is_timestamp(s: &str) -> bool {
 /// extracted review text (#13762), escaped and split into parts of at most
 /// [`MAX_VERDICT_CHARS`] characters each ([`verdict_parts`]). This comment
 /// is part 1 and, when the review has more, says so; the other parts are
-/// continuation comments ([`continuation_body`]) posted before it, so a
+/// continuation comments ([`continuation_header`]) posted before it, so a
 /// review is never cut ([`post_review`], #16143). The text's `<!--` and
 /// `-->` are escaped before it is split, so no part can form or alter a
 /// marker that [`scan_markers`] would parse.
@@ -1431,11 +1588,41 @@ pub fn marker_body(
     date: &str,
     review: Option<&str>,
 ) -> String {
-    let parts = review.map(verdict_parts).unwrap_or_default();
-    marker_comment(key, verdict, block, head_sha, reviewer, date, &parts)
+    let review = ReviewParts::new(key, review.unwrap_or_default());
+    marker_comment(key, verdict, block, head_sha, reviewer, date, &review)
 }
 
-/// [`marker_body`] for a review already split into `parts`.
+const FIRST_REVIEW_PART: &str = "Review part 1/";
+const EE_NO_RELAXATION: &str = "EE classification: no measured failure relaxed";
+const EE_NO_RELAXATION_LINE: &str = "EE classification: no measured failure relaxed\n";
+const EE_REVIEW_SHA: &str = "EE SHA-256: ";
+const MARKET_REVIEW_SHA: &str = "Market SHA-256: ";
+
+/// The header line label carrying a multipart review's digest.
+fn review_sha_label(key: Key) -> &'static str {
+    match key {
+        Key::Ee => EE_REVIEW_SHA,
+        Key::Market => MARKET_REVIEW_SHA,
+    }
+}
+
+/// The digest identifies one multipart review even when an earlier
+/// attempt left continuations for the same reviewer and head.
+struct ReviewParts {
+    key: Key,
+    text: Vec<String>,
+    digest: Option<String>,
+}
+
+impl ReviewParts {
+    fn new(key: Key, review: &str) -> Self {
+        let text = verdict_parts(review);
+        let digest = (text.len() > 1).then(|| crate::verdict_gate::body_sha(&text.concat()));
+        Self { key, text, digest }
+    }
+}
+
+/// [`marker_body`] for a review already split into parts.
 fn marker_comment(
     key: Key,
     verdict: &str,
@@ -1443,7 +1630,7 @@ fn marker_comment(
     head_sha: &str,
     reviewer: &str,
     date: &str,
-    parts: &[String],
+    review: &ReviewParts,
 ) -> String {
     let head_sha = head_sha.to_ascii_lowercase();
     let mut body = format!(
@@ -1451,13 +1638,25 @@ fn marker_comment(
          reviewer={reviewer}\nReviewed head: {head_sha}\n",
         key.wire()
     );
+    let parts = &review.text;
     if let Some((first, rest)) = parts.split_first() {
         if !rest.is_empty() {
             body.push_str(&format!(
-                "Review part 1/{}; parts 2..{} follow as separate comments.\n",
+                "{FIRST_REVIEW_PART}{}; parts 2..{} follow as separate comments.\n",
                 parts.len(),
                 parts.len()
             ));
+            if let Some(digest) = &review.digest {
+                if key == Key::Ee {
+                    // The classification word can itself straddle a part boundary.
+                    body.push_str(if is_relax_after_fail(&parts.concat()) {
+                        "EE classification: relax-after-fail\n"
+                    } else {
+                        EE_NO_RELAXATION_LINE
+                    });
+                }
+                body.push_str(&format!("{}{digest}\n", review_sha_label(key)));
+            }
         }
         body.push_str("\nVerdict:\n\n");
         body.push_str(first);
@@ -1466,17 +1665,30 @@ fn marker_comment(
     body
 }
 
-/// A continuation comment (#16143): part `part` of `of` of a review that did
-/// not fit its marker comment. It repeats the marker comment's `reviewer=`
+/// Header for a continuation comment (#16143) of a review that did not fit
+/// its marker comment. It repeats the marker comment's `reviewer=`
 /// and `Reviewed head:` lines so a reader can tell which key and head it
 /// belongs to, and carries no marker line — the key is in exactly when the
-/// marker comment says so. `text` is one escaped part ([`verdict_parts`]).
-fn continuation_body(reviewer: &str, head_sha: &str, part: usize, of: usize, text: &str) -> String {
-    format!(
+/// marker comment says so. The blank line separates this header from the
+/// escaped review text ([`verdict_parts`]).
+fn continuation_header(
+    key: Key,
+    reviewer: &str,
+    head_sha: &str,
+    part: usize,
+    of: usize,
+    digest: Option<&str>,
+) -> String {
+    let mut header = format!(
         "Review part {part}/{of}: continuation of the {reviewer} review.\n\
-         reviewer={reviewer}\nReviewed head: {}\n\n{text}\n",
+         reviewer={reviewer}\nReviewed head: {}\n",
         head_sha.to_ascii_lowercase()
-    )
+    );
+    if let Some(digest) = digest {
+        header.push_str(&format!("{}{digest}\n", review_sha_label(key)));
+    }
+    header.push('\n');
+    header
 }
 
 /// Longest review text one comment carries, in characters (#16143). Each
@@ -1846,9 +2058,18 @@ fn publish_review(
     sink: &dyn CommentSink,
 ) -> KeyPost {
     let reviewer = super::ratification_dispatch::role_name(key);
-    let parts = verdict_parts(&review.text);
-    for (i, part) in parts.iter().enumerate().skip(1) {
-        let body = continuation_body(reviewer, head_sha, i + 1, parts.len(), part);
+    let parts = ReviewParts::new(key, &review.text);
+    for (i, part) in parts.text.iter().enumerate().skip(1) {
+        let mut body = continuation_header(
+            parts.key,
+            reviewer,
+            head_sha,
+            i + 1,
+            parts.text.len(),
+            parts.digest.as_deref(),
+        );
+        body.push_str(part);
+        body.push('\n');
         if let Err(e) = sink.post(pr, &body) {
             return KeyPost::Withheld(
                 WithheldClass::PostFailed,
@@ -3963,10 +4184,17 @@ pub struct MarkerLink {
     pub verdict: Option<String>,
     /// The marker's `reviewer=`, when it carries one.
     pub reviewer: Option<String>,
+    /// The EE review's measured-failure classification. Market markers do
+    /// not classify EE changes and always carry [`EeClassification::Unflagged`].
+    pub ee_classification: EeClassification,
+    /// Whether this is a market `not-applicable` whose full review, as the
+    /// comments stand now, carries its row list (#17857). `false` for every
+    /// other marker, and when a part is missing or cannot be verified.
+    pub row_list: bool,
 }
 
 impl MarkerLink {
-    fn of(comment: &MarkerComment, marker: &MarkerFound) -> Self {
+    fn of(comment: &MarkerComment, marker: &MarkerFound, comments: &[MarkerComment]) -> Self {
         MarkerLink {
             comment_id: comment.id,
             created_at: comment.created_at,
@@ -3974,8 +4202,150 @@ impl MarkerLink {
             format: marker.format,
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
+            ee_classification: EeClassification::of(marker, comment, comments),
+            row_list: has_row_list(marker, comment, comments),
         }
     }
+}
+
+/// What the effective EE marker establishes about a measured failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum EeClassification {
+    Unflagged,
+    RelaxAfterFail,
+    /// Review text was truncated, or the multipart evidence cannot be verified.
+    Unknown,
+}
+
+impl EeClassification {
+    fn of(marker: &MarkerFound, comment: &MarkerComment, comments: &[MarkerComment]) -> Self {
+        if marker.key != Key::Ee {
+            return Self::Unflagged;
+        }
+        let body = &comment.body;
+        if is_relax_after_fail(body) {
+            return Self::RelaxAfterFail;
+        }
+        // Before #16143 the writer cut the review at 4000 characters.
+        if body.lines().any(|line| {
+            line.starts_with("[truncated: last ") && line.ends_with(" characters omitted]")
+        }) {
+            return Self::Unknown;
+        }
+        // Only the posting header can identify the parts, never an example
+        // inside the review itself.
+        let mut header = body.lines().take_while(|line| *line != "Verdict:");
+        let Some(part) = header.find(|line| {
+            line.starts_with(FIRST_REVIEW_PART)
+                || *line == EE_NO_RELAXATION
+                || line.starts_with(EE_REVIEW_SHA)
+        }) else {
+            return Self::Unflagged;
+        };
+        if !part.starts_with(FIRST_REVIEW_PART) || header.next() != Some(EE_NO_RELAXATION) {
+            return Self::Unknown;
+        }
+        let Some(digest) = header
+            .next()
+            .and_then(|line| line.strip_prefix(EE_REVIEW_SHA))
+        else {
+            return Self::Unknown;
+        };
+        match verified_review(marker, comment, comments, part, digest) {
+            Some(review) if is_relax_after_fail(&review) => Self::RelaxAfterFail,
+            Some(_) => Self::Unflagged,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// Whether a market `not-applicable` marker's review, read from the current
+/// comments, still carries the row list its verdict requires
+/// ([`check_not_applicable`]).
+fn has_row_list(marker: &MarkerFound, comment: &MarkerComment, comments: &[MarkerComment]) -> bool {
+    if marker.key != Key::Market || marker.verdict.as_deref() != Some(Key::NOT_APPLICABLE) {
+        return false;
+    }
+    let Some((header, rest)) = comment.body.split_once("\nVerdict:\n\n") else {
+        return false;
+    };
+    let mut header = header.lines();
+    let review = match header.find(|line| line.starts_with(FIRST_REVIEW_PART)) {
+        None => Some(posted_part_text(rest).to_owned()),
+        Some(first) => header
+            .next()
+            .and_then(|line| line.strip_prefix(MARKET_REVIEW_SHA))
+            .and_then(|digest| verified_review(marker, comment, comments, first, digest)),
+    };
+    review.is_some_and(|review| check_not_applicable(&review).is_ok())
+}
+
+/// Reassemble the current trusted parts, removing just the newline added by
+/// the writer. A line break at the split itself belongs to the review. Require
+/// an earlier comment from the marker author for each expected header and
+/// check the full text against the digest recorded at publication. A post
+/// interrupted before its marker is replayed, leaving identical copies of a
+/// continuation: those agree, while copies that differ are no evidence.
+fn verified_review(
+    marker: &MarkerFound,
+    comment: &MarkerComment,
+    comments: &[MarkerComment],
+    first: &str,
+    digest: &str,
+) -> Option<String> {
+    let count = first
+        .strip_prefix(FIRST_REVIEW_PART)?
+        .split_once(';')?
+        .0
+        .parse::<usize>()
+        .ok()?;
+    if !(2..=MAX_VERDICT_PARTS).contains(&count) {
+        return None;
+    }
+    let reviewer = marker.reviewer.as_deref()?;
+    let mut review = posted_part_text(comment.body.split_once("\nVerdict:\n\n")?.1).to_owned();
+    for part in 2..=count {
+        let header =
+            continuation_header(marker.key, reviewer, &marker.sha, part, count, Some(digest));
+        let mut matches = comments.iter().filter_map(|c| {
+            if c.author != comment.author
+                || (c.created_at, c.id) >= (comment.created_at, comment.id)
+            {
+                return None;
+            }
+            c.body.strip_prefix(&header).map(posted_part_text)
+        });
+        let text = matches.next()?;
+        if matches.any(|copy| copy != text) {
+            return None;
+        }
+        review.push_str(text);
+    }
+    (crate::verdict_gate::body_sha(&review) == digest).then_some(review)
+}
+
+/// The forge appends a dashboard link after the writer's newline. Strip only
+/// that final footer and the single framing newline, keeping embedded breaks.
+fn posted_part_text(body: &str) -> &str {
+    let mut text = body;
+    if let Some((part, footer)) = body.rsplit_once("\n\n[loom dashboard](") {
+        if footer
+            .trim_end()
+            .ends_with(crate::forge_comment::FOOTER_MARKER)
+        {
+            text = part;
+        }
+    }
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
+/// Whether an ee review body classifies its own case `relax-after-fail`:
+/// `scripts/ratify-key.sh release`'s own reading (`grep -qi`), a
+/// case-insensitive `relax-after-fail` anywhere in the raw comment or the
+/// complete review, including across a part boundary.
+#[must_use]
+pub fn is_relax_after_fail(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("relax-after-fail")
 }
 
 /// What the report says about one key at one head (#14834).
@@ -4034,7 +4404,8 @@ pub fn resolve_status(
         let mut eligible: Vec<MarkerLink> = comments
             .iter()
             .filter_map(|c| {
-                marker_for(&c.body, key, head_sha, &block_id).map(|m| MarkerLink::of(c, &m))
+                marker_for(&c.body, key, head_sha, &block_id)
+                    .map(|m| MarkerLink::of(c, &m, comments))
             })
             .collect();
         eligible.sort_by_key(|m| (m.format == MarkerFormat::RatifyKey, m.created_at, m.comment_id));

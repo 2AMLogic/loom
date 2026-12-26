@@ -8,7 +8,8 @@ use super::*;
 use crate::champion_hold::ratification::Comment;
 use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
-    keys_marked, resolve_status, run_lane, Key, MarkerComment, MarkerFormat, MarkerLink,
+    keys_marked, resolve_status, run_lane, EeClassification, Key, MarkerComment, MarkerFormat,
+    MarkerLink,
 };
 use serde_json::json;
 
@@ -71,10 +72,15 @@ fn mc(id: u64, body: &str) -> MarkerComment {
 
 /// A canonical marker as a hand-run key-apply posts it.
 fn marker(key: &str, verdict: &str, sha: &str, block: &str) -> String {
-    format!(
+    let mut body = format!(
         "<!-- RATIFY-KEY: {key} verdict={verdict} block={block} sha={sha} reviewer=hand-run \
          date=2026-11-28T12:00:00Z -->\nreviewer=hand-run\n"
-    )
+    );
+    // A market `not-applicable` is evidence only with its row list.
+    if (key, verdict) == ("market", "not-applicable") {
+        body.push_str("\nVerdict:\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n");
+    }
+    body
 }
 
 /// The lane's retired first line.
@@ -435,6 +441,57 @@ esac"#,
     );
     assert!(out.contains("veto within 24 hours of the merge"), "{out}");
 
+    // #17857: a market `not-applicable` beside the ee approve passes the same
+    // way, its verdict shown on its row...
+    std::fs::write(
+        root.join("comments"),
+        json!([
+            record(1, "rjwalters", "OWNER", &marker("ee", "approve", HEAD, "o/r#9")),
+            record(2, "rjwalters", "OWNER", &marker("market", "not-applicable", HEAD, "o/r#9")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let out = run().unwrap();
+    assert!(
+        out.contains("#issuecomment-2 (RATIFY-KEY) verdict=not-applicable reviewer=hand-run\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "GATE: PASS — the ee key approves this head and the market key found nothing to \
+             score (not-applicable). No operator sign-off is needed"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("GATE: PASS — both keys approve"), "{out}");
+    // ...and holds, saying why, once the ee review says relax-after-fail.
+    std::fs::write(
+        root.join("comments"),
+        json!([
+            record(
+                1,
+                "rjwalters",
+                "OWNER",
+                &format!(
+                    "{}Change type (Step 1): relax-after-fail\n",
+                    marker("ee", "approve", HEAD, "o/r#9")
+                )
+            ),
+            record(2, "rjwalters", "OWNER", &marker("market", "not-applicable", HEAD, "o/r#9")),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let out = run().unwrap();
+    assert!(
+        out.contains(
+            "GATE: HOLD — waiting on: market key (verdict not-applicable never clears an ee review \
+             that says relax-after-fail: only a scored verdict can).\n"
+        ),
+        "{out}"
+    );
+
     // A pushed head: the same thread, nothing at the new head.
     let pushed = "f".repeat(40);
     pr_record("loom-fleet-dispatch[bot]", "Bot", "NONE", &pushed);
@@ -455,4 +512,293 @@ fn a_legacy_link_shows_no_fields_and_holds() {
         verdict, reviewer, ..
     } = status.ee.effective.unwrap();
     assert_eq!((verdict, reviewer), (None, None));
+}
+
+/// #17857: the market key's `not-applicable` clears only beside an ee
+/// `approve` at the same head, and never beside an ee review that classifies
+/// its own case `relax-after-fail`.
+#[test]
+fn a_market_not_applicable_clears_only_beside_an_approving_ee_key() {
+    let na = marker("market", "not-applicable", HEAD, BLOCK);
+    let named = |ee: Option<&str>| {
+        let mut comments = vec![mc(1, &na)];
+        comments.extend(ee.map(|body| mc(2, body)));
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments))
+    };
+    // The ee key missing, at an older head, or requesting changes: the market
+    // word stands on nothing, and the gate names both keys.
+    let waiting = |verdict: Option<&str>| {
+        vec![
+            key(Key::Ee, verdict),
+            key(Key::Market, Some("not-applicable")),
+        ]
+    };
+    assert_eq!(named(None), GateVerdict::Hold(waiting(None)));
+    assert_eq!(
+        named(Some(&marker("ee", "request-changes", HEAD, BLOCK))),
+        GateVerdict::Hold(waiting(Some("request-changes")))
+    );
+    assert_eq!(
+        named(Some(&marker("ee", "approve", &"f".repeat(40), BLOCK))),
+        GateVerdict::Hold(waiting(None))
+    );
+    assert_eq!(named(Some(&legacy("ee", HEAD))), GateVerdict::Hold(waiting(None)));
+    // An ee marker carrying the market word is no ee approval either.
+    assert_eq!(
+        named(Some(&marker("ee", "not-applicable", HEAD, BLOCK))),
+        GateVerdict::Hold(waiting(Some("not-applicable")))
+    );
+    // Beside this head's ee approve the gate passes: no operator sign-off.
+    let approve = marker("ee", "approve", HEAD, BLOCK);
+    assert_eq!(named(Some(&approve)), GateVerdict::Pass);
+    // ...but not when the ee review says relax-after-fail, wherever and in
+    // whatever case its comment says it.
+    for said in [
+        format!("{approve}Change type (Step 1): Relax-After-Fail\n"),
+        format!("change type: relax-after-fail.\n{approve}"),
+    ] {
+        let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &na), mc(2, &said)]);
+        assert_eq!(
+            status.ee.effective.as_ref().unwrap().ee_classification,
+            EeClassification::RelaxAfterFail,
+            "{said}"
+        );
+        assert_eq!(evaluate_gate(&status), GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]));
+    }
+    // The near-miss of a market review's own heading is not the word.
+    let said = format!("{na}### Relax-after-measured-FAIL check\nnot applicable here.\n");
+    let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &said), mc(2, &approve)]);
+    assert_eq!(
+        status.market.effective.as_ref().unwrap().ee_classification,
+        EeClassification::Unflagged
+    );
+    assert_eq!(
+        status.ee.effective.as_ref().unwrap().ee_classification,
+        EeClassification::Unflagged
+    );
+    assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
+    // A newer ee review that does not say it is the effective one.
+    let status = resolve_status(
+        HEAD,
+        "o/r",
+        7,
+        &[
+            mc(1, &format!("{approve}Change type (Step 1): relax-after-fail\n")),
+            mc(2, &na),
+            mc(3, &approve),
+        ],
+    );
+    assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
+}
+
+#[test]
+fn multipart_ee_reviews_carry_the_full_classification_into_the_gate() {
+    use super::ratification_markers::{post_ee_review, valid_review};
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let market = mc(1, &marker("market", "not-applicable", HEAD, BLOCK));
+    // Include a classification entirely in part two and one split across the boundary.
+    let boundary = MAX_VERDICT_CHARS - valid_review(Key::Ee).len() - 1;
+    for (pad, tail, expected) in [
+        (
+            boundary + 100,
+            "Relax-After-Fail",
+            GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]),
+        ),
+        (
+            boundary - 4,
+            "Relax-After-Fail",
+            GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]),
+        ),
+        (boundary + 100, "ordinary change", GateVerdict::Pass),
+    ] {
+        let sink = Sink::default();
+        let posted = post_ee_review(&sink, &format!("{}{tail}", "x".repeat(pad)));
+        assert_eq!(
+            posted[0].1,
+            vec![(Key::Ee, crate::role_runner::ratification_lane::KeyPost::Posted)]
+        );
+        let mut comments = posted_as_comments(&sink);
+        assert_eq!(comments.len(), 2);
+        comments.push(market.clone());
+        assert_eq!(evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)), expected);
+    }
+}
+
+#[test]
+fn a_truncated_ee_approval_needs_fresh_evidence_for_not_applicable() {
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let ee = format!(
+        "{}\nVerdict:\n\n{}\n[truncated: last 42 characters omitted]\n",
+        marker("ee", "approve", HEAD, BLOCK),
+        "x".repeat(MAX_VERDICT_CHARS)
+    );
+    let mut comments = vec![
+        mc(1, &ee),
+        mc(2, &marker("market", "not-applicable", HEAD, BLOCK)),
+    ];
+    let status = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(
+        evaluate_gate(&status),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+
+    comments.push(mc(3, &marker("ee", "approve", HEAD, BLOCK)));
+    assert_eq!(evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)), GateVerdict::Pass);
+}
+
+#[test]
+fn editing_an_ee_continuation_invalidates_the_posted_classification() {
+    use super::ratification_markers::post_ee_review;
+    use crate::champion_hold::ratification::review_stamp;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_ee_review(
+        &sink,
+        &format!("{}\nChange type: administrative", "x".repeat(MAX_VERDICT_CHARS)),
+    );
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    for comment in &mut comments {
+        comment.body = crate::forge_comment::append_dashboard_footer("o/r", 7, true, &comment.body);
+    }
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let before = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(evaluate_gate(&before), GateVerdict::Pass);
+
+    let mut missing = comments.clone();
+    missing.remove(0);
+    assert_eq!(
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &missing)),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+    comments[0].body = comments[0]
+        .body
+        .replace("administrative", "relax-after-fail");
+    let after = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(
+        evaluate_gate(&after),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+    assert_ne!(review_stamp(Some(&before)), review_stamp(Some(&after)));
+}
+
+#[test]
+fn multipart_evidence_is_bound_to_the_review_and_its_author() {
+    use super::ratification_markers::post_ee_review;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let post = |tail: &str| {
+        let sink = Sink::default();
+        post_ee_review(&sink, &format!("{}\n{tail}", "x".repeat(MAX_VERDICT_CHARS * 2)));
+        posted_as_comments(&sink)
+    };
+    let mut comments = post("administrative");
+    assert_eq!(comments.len(), 3);
+    // A failed earlier attempt left both continuations at this head.
+    let mut retry = post("other review");
+    retry.pop();
+    for part in &mut retry {
+        part.id -= 10;
+    }
+    comments.extend(retry);
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let gate = |history: &[MarkerComment]| evaluate_gate(&resolve_status(HEAD, "o/r", 7, history));
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+    comments.reverse();
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+    let part = comments.iter_mut().find(|c| c.id == 100).unwrap();
+    part.author = "another-trusted-author".into();
+    assert_eq!(gate(&comments), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
+}
+
+#[test]
+fn older_multipart_ee_reviews_cannot_clear_an_unknown_classification() {
+    let market = mc(1, &marker("market", "not-applicable", HEAD, BLOCK));
+    let ee = format!(
+        "{}Reviewed head: {HEAD}\nReview part 1/2; parts 2..2 follow as separate comments.\n\nVerdict:\n\n",
+        marker("ee", "approve", HEAD, BLOCK)
+    );
+    // An apparent all-clear printed in review prose cannot attest to the missing part.
+    let unknown =
+        mc(2, &format!("{ee}EE full-review classification: no measured failure relaxed\n"));
+    let gate = |body| evaluate_gate(&resolve_status(HEAD, "o/r", 7, &[market.clone(), body]));
+    assert_eq!(gate(unknown), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
+    // The first classification format had an all-clear but no digest.
+    let unbound = ee.replace(
+        "\n\nVerdict:",
+        "\nEE full-review classification: no measured failure relaxed\n\nVerdict:",
+    );
+    assert_eq!(
+        gate(mc(2, &unbound)),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+    assert_eq!(
+        gate(mc(2, &format!("{ee}Relax-After-Fail"))),
+        GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail])
+    );
+}
+
+/// The gate releases on the row list as the comments stand, not on the token:
+/// with the continuation that carries the table gone or edited, it holds.
+#[test]
+fn a_multipart_not_applicable_holds_once_its_row_list_is_gone() {
+    use super::ratification_markers::post_market_review;
+    use crate::champion_hold::ratification::review_stamp;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_market_review(
+        &sink,
+        &format!(
+            "{}\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n",
+            "x".repeat(MAX_VERDICT_CHARS - 10)
+        ),
+    );
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    comments.push(mc(1, &marker("ee", "approve", HEAD, BLOCK)));
+    let status = |history: &[MarkerComment]| resolve_status(HEAD, "o/r", 7, history);
+    let held = GateVerdict::Hold(vec![WaitingOn::MissingRowList]);
+    let before = status(&comments);
+    assert_eq!(evaluate_gate(&before), GateVerdict::Pass);
+
+    let mut edited = comments.clone();
+    edited[0].body = edited[0].body.replace("internal", "visible");
+    assert_eq!(evaluate_gate(&status(&edited)), held);
+    comments.remove(0);
+    let after = status(&comments);
+    assert_eq!(evaluate_gate(&after), held);
+    assert_ne!(review_stamp(Some(&before)), review_stamp(Some(&after)));
+}
+
+#[test]
+fn a_single_comment_not_applicable_without_its_row_list_holds() {
+    let bare = marker("market", "not-applicable", HEAD, BLOCK);
+    let bare = bare.split("\nVerdict:").next().unwrap();
+    let comments = [mc(1, &marker("ee", "approve", HEAD, BLOCK)), mc(2, bare)];
+    assert_eq!(
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)),
+        GateVerdict::Hold(vec![WaitingOn::MissingRowList])
+    );
+}
+
+/// A post interrupted between the continuation and the marker is replayed,
+/// leaving two identical continuations: they are one piece of evidence.
+/// Copies that differ are not.
+#[test]
+fn a_replayed_post_leaves_identical_continuations_that_still_verify() {
+    use super::ratification_markers::post_ee_review;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_ee_review(&sink, &format!("{}\nadministrative", "x".repeat(MAX_VERDICT_CHARS)));
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    let mut copy = comments[0].clone();
+    copy.id -= 10;
+    comments.push(copy);
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let gate = |history: &[MarkerComment]| evaluate_gate(&resolve_status(HEAD, "o/r", 7, history));
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+
+    let copy = &mut comments[2];
+    copy.body = copy.body.replace("administrative", "something else");
+    assert_eq!(gate(&comments), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
 }

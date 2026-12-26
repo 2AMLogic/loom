@@ -520,6 +520,9 @@ pub fn tree_access_guidance() -> String {
 /// the parser. It names the heading in prose and **never** contains
 /// [`Key::review_heading`] or a verdict-label line (critique A4): an echoed
 /// prompt must not be able to supply a review block or a verdict of its own.
+/// Nor does the market contract carry the row list's label on a line of its
+/// own or any table row: placed inside a review block, it supplies no
+/// `not-applicable` list either ([`NOT_APPLICABLE_CONTRACT`]).
 #[must_use]
 pub fn lane_contract(key: Key) -> String {
     let name = match key {
@@ -527,7 +530,7 @@ pub fn lane_contract(key: Key) -> String {
         Key::Market => "Market-key",
     };
     let tokens = key.allowed_tokens().join(", ");
-    format!(
+    let mut contract = format!(
         "Lane output contract (from Loom; where it differs from the instruction file, it \
 wins). You are running inside Loom's ratification lane. Do not post a comment and do not \
 run scripts/ratify-key.sh: Loom posts your final message. Your final message must be the \
@@ -537,8 +540,31 @@ replace, never to copy. On the bold Overall verdict line write exactly one of th
 bare: {tokens}. No angle brackets, no `|` list, no bold or backticks around the word, no \
 full stop after it; follow it with a comma and one sentence. If you cannot reach a verdict, \
 leave that line out and say why."
-    )
+    );
+    if key == Key::Market {
+        contract.push(' ');
+        contract.push_str(NOT_APPLICABLE_CONTRACT);
+    }
+    contract
 }
+
+/// Loom's conditions on the market key's `not-applicable` (#17857), the last
+/// words of that key's contract and of no other key's: when the word may be
+/// used, and the row list the lane checks for it
+/// ([`super::ratification_lane::parse_review`]). The pinned instructions
+/// predate the word; where they differ, the contract wins, so a reviewer is
+/// offered the word only together with its conditions.
+const NOT_APPLICABLE_CONTRACT: &str = "The word not-applicable is for a PR that changes nothing a \
+    buyer or a connected device could observe, so that no row is yours to score: use it only when \
+    every row the PR adds or changes is out of scope, and when a row is doubtful score that row as \
+    usual with one of the other words instead. A not-applicable review must also list those rows in \
+    its own body: a line reading Out-of-scope rows (a heading or a bold label, with or without a \
+    colon), and directly under it a Markdown table whose header row has two cells, Row and Why it \
+    is out of scope, then a separator row, then one row for every row the PR adds or changes, with \
+    the row in the first cell and the reason a buyer or device cannot observe it in the second. \
+    Every cell filled; never an angle-bracket placeholder. A not-applicable review with no such \
+    table, with no row under its separator, or with a row whose reason cell is empty is invalid, \
+    and Loom posts nothing for it.";
 
 /// `output` with every verbatim occurrence of `prompt` (trailing whitespace
 /// ignored) cut out, each replaced by a line break (#15315). Text on either

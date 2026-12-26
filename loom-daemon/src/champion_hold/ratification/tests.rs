@@ -1191,6 +1191,8 @@ fn the_routing_gate_mirrors_the_release_decision_checks() {
         format: MarkerFormat::RatifyKey,
         verdict: Some("request-changes".into()),
         reviewer: Some(reviewer.into()),
+        ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,
+        row_list: false,
     };
     let status = |ee: Option<MarkerLink>, market: Option<MarkerLink>| LaneStatus {
         head_sha: HEAD.into(),

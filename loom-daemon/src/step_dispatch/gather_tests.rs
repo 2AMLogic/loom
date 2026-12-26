@@ -1676,6 +1676,26 @@ mod held_at_head {
     }
 
     #[test]
+    fn correcting_the_ee_classification_wakes_a_ratification_hold_at_the_same_head() {
+        use crate::champion_hold::ratification::HOLD_MARKER;
+        let held = &["loom:pr", "loom:blocked"];
+        let ee = format!("<!-- RATIFY-KEY: ee verdict=approve block=example-org/tool-repo#5 sha={HEAD} reviewer=ee-1 date=2026-12-03 -->");
+        let market = format!("<!-- RATIFY-KEY: market verdict=not-applicable block=example-org/tool-repo#5 sha={HEAD} reviewer=market-1 date=2026-12-03 -->");
+        let relaxed = format!("{ee}\nChange type: relax-after-fail");
+        let stamp = stamp(&[&relaxed, &market]);
+        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {stamp} -->");
+        assert_eq!(
+            draw_ratification(held, &[&relaxed, &market, &hold]),
+            Verdict::Pass(PassReason::HeldAtHead)
+        );
+        // Same marker ID, reviewer, verdict, and PR head. Only its classification changed.
+        assert_eq!(
+            draw_ratification(held, &[&ee, &market, &hold]),
+            Verdict::Step(Step::ChampionHoldReevaluate)
+        );
+    }
+
+    #[test]
     fn a_separate_hold_wakes_champion_when_a_keys_release_loses_approval() {
         use crate::champion_hold::ratification::{KEYS_LINE, RELEASED_MARKER};
         let held = &["loom:pr", "loom:blocked"];

@@ -1101,6 +1101,51 @@ mod key_cols_tests {
             ("unreadable", "unreadable", "-")
         );
     }
+
+    /// #17857: the hold's gate takes a market `not-applicable` beside the ee
+    /// approve at this head — the same answer `ratification-lane status`
+    /// prints — and holds on it without that approve, or once the ee review
+    /// classifies its case `relax-after-fail`. The market word alone never
+    /// routes.
+    #[test]
+    fn a_market_not_applicable_passes_only_beside_the_ee_approve_and_never_under_relax() {
+        use crate::champion_hold::ratification::{decide, Action, Verdict};
+        let ee = rec(1, "ee", "approve", HEAD, "o/r#7");
+        let mut na = rec(2, "market", "not-applicable", HEAD, "o/r#7");
+        let listed = format!(
+            "{}\nVerdict:\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n",
+            na["body"].as_str().unwrap()
+        );
+        na["body"] = json!(listed);
+        let both = [ee.clone(), na.clone()];
+        let c = cols(&both, NO_GATE);
+        assert!(c.keys.pass && !c.keys.request_changes, "{}", c.gate);
+        assert_eq!(
+            (c.ee.as_str(), c.market.as_str(), c.market_url.as_str()),
+            ("approve", "not-applicable", "https://example/o/r/pull/7#issuecomment-2")
+        );
+        let verdict = Verdict::Hold(vec!["spec/a.md".into()]);
+        assert_eq!(decide(&verdict, &[], HEAD, c.keys), Action::Keys);
+        // Without the ee approve the word stands on nothing.
+        assert!(!cols(std::slice::from_ref(&na), NO_GATE).keys.pass);
+        let refused = [rec(1, "ee", "request-changes", HEAD, "o/r#7"), na.clone()];
+        let c = cols(&refused, NO_GATE);
+        assert!(c.keys.request_changes && !c.keys.pass);
+        // The ee review says relax-after-fail: held, for the operator.
+        let relaxed = json!({
+            "id": 1,
+            "created_at": "2026-12-03T12:00:00Z",
+            "html_url": "https://example/o/r/pull/7#issuecomment-1",
+            "user": {"login": "loom-fleet-dispatch[bot]"},
+            "body": format!(
+                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#7 sha={HEAD} reviewer=ratification-ee \
+                 date=2026-12-03T12:00:00Z -->\nChange type (Step 1): Relax-After-Fail\n"
+            ),
+        });
+        let c = cols(&[relaxed, na], NO_GATE);
+        assert!(!c.keys.pass && !c.keys.request_changes);
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("approve", "not-applicable"));
+    }
 }
 
 #[cfg(test)]

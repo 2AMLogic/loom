@@ -30,7 +30,11 @@
 //!
 //! A head **drew a blocking verdict** when a reviewer's effective verdict
 //! there is blocking: `changes-requested` for a Judge runtime, any token
-//! outside a key's approving set for a key. Effective is the lane's own rule
+//! outside a key's clearing set for a key. A market `not-applicable`
+//! (#17857) is in that set: the market key ruled nothing was in scope and
+//! raised no finding, so it blocks no head — not even where Loom's gate
+//! still waits on a scored verdict beside an ee `relax-after-fail`.
+//! Effective is the lane's own rule
 //! (`ratification_lane::resolve_status`): the newest marker for that
 //! reviewer at that head wins, so #16859's duplicate mints count once and a
 //! retraction ends a block — and a restated verdict never moves the moment a
@@ -344,8 +348,8 @@ fn verdicts(
             continue;
         };
         let (source, approving) = match marker.key {
-            Key::Ee => (Source::EeKey, Key::Ee.approving_tokens()),
-            Key::Market => (Source::MarketKey, Key::Market.approving_tokens()),
+            Key::Ee => (Source::EeKey, Key::Ee.clearing_tokens()),
+            Key::Market => (Source::MarketKey, Key::Market.clearing_tokens()),
         };
         found.push((
             body.len(),
