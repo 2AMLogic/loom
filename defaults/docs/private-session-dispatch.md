@@ -260,14 +260,16 @@ with one error that names nothing:
 - the failed clone is named by repository and clone path with its cause —
   `alice: clone <repository> at <path> could not be recovered: <error>` — and
   the command exits non-zero (`N clone(s) could not be recovered`). `--json`
-  prints the whole report with a `failed` array beside `clones`;
+  prints the whole report with a `failed` array beside `clones` (except for
+  a refused `--discard --worktree` check, below);
 - a failed clone is never taken for clean or done: a scoped action that acted
   nowhere in the clones that answered is reported as that failure, not as
   "no clone has unpublished commits on the named branches".
 
 `--discard --worktree <path>` keeps its guarantee: when any clone cannot say
 what it owns, nothing is removed. Every clone is still asked, so one run names
-each that refused. If a clone first fails after that check, while removals are
+each that refused. That refusal is the command's error on stderr; no report is
+printed, so under `--json` stdout is empty. If a clone first fails after that check, while removals are
 running, no further removal is issued: the remaining clones are only listed,
 and each path left in place is reported (`withheld` under `--json`).
 
@@ -275,6 +277,13 @@ Do not repeat a partly completed command as it was: a path already removed is no
 longer owned by any clone, so the check above refuses the whole request. A clone
 that failed may also have removed paths it could not report. List again, inspect
 each failed clone, and name only paths that still exist and should be removed.
+
+A session image does not roll with the host. An image older than these checks
+cannot confirm worktree ownership, so `--discard --worktree` removes nothing
+there, and its refusals are replaced with a fixed cause; update the image.
+
+A clone's `origin` must be the registered repository before its branches are
+read, and `--publish` also requires that to be its only push destination.
 
 A clone is read only when its location and its `.git` are real directories with
 no symlinks in the Git metadata, and Git resolves it to itself; anything else is

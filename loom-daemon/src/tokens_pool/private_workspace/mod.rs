@@ -92,6 +92,12 @@ fn workspace_volume_name(account: &str) -> String {
     format!("{VOLUME_PREFIX}{account}")
 }
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
+
+/// Stamped on every `recover` reply by a worker that refuses in fixed text and
+/// answers for worktree ownership only after inspecting the clone. A session
+/// image does not roll with the host, so the host trusts neither from a reply
+/// without it (#17868).
+pub(super) const RECOVER_CHECKS: u64 = 1;
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
 /// Container destination for the host's published gateway read-profile

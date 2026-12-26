@@ -2864,6 +2864,39 @@ fn recover_keeps_rejected_identity_values_out_of_the_refusal() {
     refused(f.root.join("identity.json"));
 }
 
+/// #17868: a real clone at the registered path still has to be that
+/// repository, and a publish has to push nowhere else.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_refuses_a_clone_whose_origin_is_not_its_registration() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, _issue4) = two_unpublished_branches();
+    let registered = f.remote.to_string_lossy().into_owned();
+    let other = f.second_remote("two").to_string_lossy().into_owned();
+    let mut args = recover_args(&f.remote);
+    let refusal = |args: &repository::RecoverArgs| {
+        let error = format!("{:#}", repository::recover(&f.root, args).unwrap_err());
+        assert_eq!(git(&repo, &["rev-parse", "issue-3"]), issue3);
+        error
+    };
+
+    git(&repo, &["remote", "set-url", "--push", "origin", &other]);
+    args.publish = true;
+    args.branch = vec!["issue-3".into()];
+    assert!(refusal(&args).contains("push destination differs"));
+    git(&repo, &["config", "--unset", "remote.origin.pushurl"]);
+
+    git(&repo, &["remote", "set-url", "origin", &other]);
+    assert!(refusal(&args).contains("origin changed"));
+    args.publish = false;
+    args.discard = true;
+    assert!(refusal(&args).contains("origin changed"));
+
+    git(&repo, &["remote", "set-url", "origin", &registered]);
+    assert_eq!(repository::recover(&f.root, &args).unwrap().discarded, ["issue-3"]);
+}
+
 /// #17224: preparation's holder lookup skips a checkout that can no longer be
 /// read. Inside the clone, Git would otherwise answer for the main checkout
 /// and name the broken directory as holding the main checkout's branch.

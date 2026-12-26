@@ -222,12 +222,16 @@ impl WorkerCommand {
                 repository_url(&args.repository)?;
                 valid_base(&args.base)?;
                 match recover(Path::new(ROOT), &args) {
-                    Ok(outcome) => {
-                        println!("{}", json!({"protocol": PROTOCOL, "outcome": outcome}))
-                    }
-                    Err(error) => {
-                        println!("{}", json!({"protocol": PROTOCOL, "error": error.to_string()}))
-                    }
+                    Ok(outcome) => println!(
+                        "{}",
+                        json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                               "outcome": outcome})
+                    ),
+                    Err(error) => println!(
+                        "{}",
+                        json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                               "error": error.to_string()})
+                    ),
                 }
             }
             Self::Rebind(args) => {
@@ -2638,6 +2642,20 @@ fn recover_clone(
         || identity.repository != args.repository
     {
         bail!("private clone identity mismatch; do not reset or remove unknown work");
+    }
+    // The record says what was registered; only the clone's own origin says
+    // whose branches these are.
+    if !origin_matches(repo, &args.repository)? {
+        bail!("private clone origin changed; preserve work and restore its verified identity");
+    }
+    if args.publish {
+        let push = git(repo, &["remote", "get-url", "--push", "--all", "origin"])?;
+        if push.trim() != args.repository {
+            bail!(
+                "private clone push destination differs from its registration; nothing was \
+                 published"
+            );
+        }
     }
     let mut outcome = RecoverOutcome {
         repository: args.repository.clone(),

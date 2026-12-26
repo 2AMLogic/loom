@@ -1317,10 +1317,26 @@ pub(super) fn recover_target(
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
     }
+    let checked = result["recover_checks"].as_u64() >= Some(RECOVER_CHECKS);
     // The worker's own refusal, verbatim: the caller names the clone beside
     // it (#17868). A fixed, non-secret cause, never Git's stderr (#17224).
+    // An older image's diagnostic can quote what it rejected: withhold it.
     if let Some(error) = result["error"].as_str() {
+        if !checked {
+            bail!(
+                "private workspace recover refused; the session image is too old for its \
+                 diagnostic to be shown, so update it"
+            );
+        }
         bail!("{error}");
+    }
+    // An older image also answers "owns nothing" for a clone it could not
+    // inspect, which would hand a removal to another clone.
+    if !checked && action == RecoverAction::ValidateWorktrees {
+        bail!(
+            "the session image is too old to confirm which worktrees this clone owns, so \
+             update it"
+        );
     }
     // Serde's own message quotes the value it rejected: drop it, so nothing
     // the container sent reaches the report (#17224).

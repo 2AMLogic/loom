@@ -1508,7 +1508,7 @@ fn session_recover_follows_the_job_guard_policy_and_scopes_every_clone() {
     env.with(|e| {
         e.recover_response = Some(
             json!({
-                "protocol": PROTOCOL,
+                "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                 "outcome": {
                     "repository": "https://forge.example/a/b",
                     "cloned": true,
@@ -1625,7 +1625,7 @@ fn session_recover_publish_without_a_github_credential_is_refused_before_exec() 
     });
     save(&env.dir.join("workspace.json"), &config).unwrap();
     let reported = json!({
-        "protocol": PROTOCOL,
+        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
         "outcome": {
             "repository": "https://github.com/acme/widget",
             "cloned": true,
@@ -1753,7 +1753,7 @@ fn a_scopeless_discard_is_refused_by_the_host_before_any_exec() {
     env.seed_container(CONTAINER_ID, true);
     env.with(|e| {
         e.recover_response = Some(
-            json!({"protocol": PROTOCOL, "error": "discard requires an explicit scope"})
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "discard requires an explicit scope"})
                 .to_string(),
         )
     });
@@ -1784,7 +1784,7 @@ fn session_recover_surfaces_worker_refusals_and_scoped_noops() {
     // clone it came from, and fails the command (#17868).
     env.with(|e| {
         e.recover_response = Some(
-            json!({"protocol": PROTOCOL, "error": "discard requires an explicit branch scope"})
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "discard requires an explicit branch scope"})
                 .to_string(),
         )
     });
@@ -1812,7 +1812,7 @@ fn session_recover_surfaces_worker_refusals_and_scoped_noops() {
     env.with(|e| {
         e.recover_response = Some(
             json!({
-                "protocol": PROTOCOL,
+                "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                 "outcome": {
                     "repository": "https://forge.example/a/b",
                     "cloned": false,
@@ -1869,8 +1869,10 @@ fn session_recover_carries_broken_worktrees_from_the_worker_listing() {
             if let Some(broken) = broken {
                 outcome["broken_worktrees"] = broken;
             }
-            e.recover_response =
-                Some(json!({"protocol": PROTOCOL, "outcome": outcome}).to_string());
+            e.recover_response = Some(
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": outcome})
+                    .to_string(),
+            );
         });
     };
     respond(Some(json!([{
@@ -1917,10 +1919,10 @@ fn a_worktree_refusal_in_a_second_clone_prevents_any_discard_exec() {
             assert!(args.contains(&"--validate-worktrees"), "removal ran before validation");
             engine.recover_response = Some(
                 if args.contains(&"--slug") {
-                    json!({"protocol": PROTOCOL, "error": "the main checkout is ineligible"})
+                    json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "the main checkout is ineligible"})
                 } else {
                     json!({
-                        "protocol": PROTOCOL,
+                        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                         "outcome": {
                             "repository": "https://forge.example/a/b", "cloned": true,
                             "ignored": ["/workspace/work/second"], "branches": [],
@@ -1998,11 +2000,13 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
         if args.contains(&"recover") {
             let slug = addressed_slug(args);
             let published = args.contains(&"--publish");
-            let answer =
-                |outcome: Value| json!({"protocol": PROTOCOL, "outcome": outcome}).to_string();
+            let answer = |outcome: Value| {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": outcome})
+                    .to_string()
+            };
             engine.recover_response = Some(match slug {
                 Some(slug) if slug == broken_slug => {
-                    json!({"protocol": PROTOCOL, "error": worker_refusal}).to_string()
+                    json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": worker_refusal}).to_string()
                 }
                 Some(slug) if slug == dirty_slug && *flag.borrow() => "not a report".to_owned(),
                 Some(slug) if slug == dirty_slug => answer(json!({
@@ -2160,13 +2164,13 @@ fn a_worktree_refusal_in_the_first_clone_removes_nothing_and_names_every_refusal
             engine.recover_response = Some(
                 match slug {
                     Some(slug) if slug == second_slug => json!({
-                        "protocol": PROTOCOL,
+                        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                         "error": format!(
                             "/workspace/work/{second_slug} exists but is not a Git repository; \
                              recover read nothing in it and changed nothing"
                         )
                     }),
-                    _ => json!({"protocol": PROTOCOL, "error": "the main checkout is ineligible"}),
+                    _ => json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "the main checkout is ineligible"}),
                 }
                 .to_string(),
             );
@@ -2237,10 +2241,10 @@ fn a_failure_during_removal_stops_every_later_removal() {
                 "/workspace/second"
             };
             engine.recover_response = Some(if !additional && !validating {
-                json!({"protocol": PROTOCOL, "error": "named worktree can no longer be read"})
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "named worktree can no longer be read"})
                     .to_string()
             } else {
-                json!({"protocol": PROTOCOL, "outcome": {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": {
                     "repository": "https://forge.example/a/c", "cloned": true,
                     "branches": [], "published": [], "discarded": [],
                     "ignored": if validating { json!([other]) } else { json!([]) },
@@ -2291,7 +2295,7 @@ fn a_malformed_report_keeps_the_rejected_value_out_of_the_failure() {
     env.seed_container(CONTAINER_ID, true);
     env.with(|e| {
         e.recover_response = Some(
-            json!({"protocol": PROTOCOL, "outcome": {
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": {
                 "repository": "https://forge.example/a/b", "cloned": "rejected-sentinel"}})
             .to_string(),
         )
@@ -2299,6 +2303,71 @@ fn a_malformed_report_keeps_the_rejected_value_out_of_the_failure() {
     let report =
         recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
     assert_eq!(report.failed[0].error, "private workspace recover returned an invalid report");
+}
+
+/// #17868: a session image older than the host. Its "owns nothing" answer
+/// moves no removal to the clone beside it, and its refusal text is not shown.
+#[test]
+#[serial]
+fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    let second = identify("https://forge.example/a/c").unwrap();
+    config.schema_version = 2;
+    config.repositories.push(Registered {
+        repository: second.url.clone(),
+        base: "main".into(),
+        slug: second.slug.clone(),
+    });
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let legacy = addressed_slug(args).is_some();
+            let validating = args.contains(&"--validate-worktrees");
+            let outcome = json!({
+                "repository": "https://forge.example/a/b", "cloned": !legacy,
+                "branches": [], "published": [], "discarded": [],
+                "ignored": if legacy { json!(["/workspace/first"]) } else { json!([]) },
+                "detached": []
+            });
+            engine.recover_response = Some(
+                match (legacy, validating) {
+                    (true, true) => json!({"protocol": PROTOCOL, "outcome": outcome}),
+                    (true, false) => json!({"protocol": PROTOCOL, "error": "rejected-sentinel"}),
+                    _ => json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                            "outcome": outcome}),
+                }
+                .to_string(),
+            );
+        }
+        engine.handle(args)
+    }));
+
+    let error = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[PathBuf::from("/workspace/first")],
+    )
+    .unwrap_err();
+    assert!(message(&error).contains("no worktree was removed"), "{error:#}");
+    assert!(message(&error).contains("too old to confirm"), "{error:#}");
+    assert!(env.engine().calls.iter().all(|call| {
+        !call.iter().any(|a| a == "--discard") || call.iter().any(|a| a == "--validate-worktrees")
+    }));
+
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(report.clones.len(), 1, "{report:?}");
+    assert!(!report.failed[0].error.contains("sentinel"), "{report:?}");
+    assert!(report.failed[0].error.contains("too old"), "{report:?}");
 }
 
 // ---------------------------------------------------------------------------
