@@ -4,13 +4,16 @@
 //! every one needs the same two steps: write the body, then `chmod 0755`. One
 //! helper here replaces the private per-file copies that had accumulated
 //! under four different names. [`retry_while_executable_busy`] is its
-//! companion for the `ETXTBSY` window writing that fixture opens, and
-//! [`hung_with_grandchild`] with [`grandchild_outlived`] is the pair a
-//! deadline test uses to ask whether a kill reached the whole process group.
+//! companion for the `ETXTBSY` window writing that fixture opens,
+//! [`on_refused_exec`] lets a test let go of that window's writer on the
+//! refusal itself, and [`hung_with_grandchild`] with [`grandchild_outlived`]
+//! is the pair a deadline test uses to ask whether a kill reached the whole
+//! process group.
 
 use std::cell::Cell;
 use std::fs;
 use std::io;
+use std::marker::PhantomData;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -77,6 +80,11 @@ fn retry_while_busy<T>(
         match attempt() {
             Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
                 REFUSED_EXECS.with(|count| count.set(count.get() + 1));
+                ON_REFUSED.with(|script| {
+                    if let Some(on_refused) = script.borrow_mut().as_mut() {
+                        on_refused();
+                    }
+                });
                 pause();
             }
             outcome => return outcome,
@@ -109,6 +117,44 @@ pub(crate) fn reset_refused_execs() {
 #[must_use]
 pub(crate) fn take_refused_execs() -> usize {
     REFUSED_EXECS.with(|count| count.replace(0))
+}
+
+thread_local! {
+    /// The script [`on_refused_exec`] left on this thread, if any.
+    static ON_REFUSED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `on_refused` each time [`retry_while_executable_busy`] refuses an exec
+/// on this thread, for as long as the returned [`RefusedHook`] is held.
+///
+/// For a fixture that holds a program open for writing and has to let go of
+/// it mid-wait. Released on a timer, that writer races the call's own
+/// preamble: once the preamble outlasts the hold the writer is gone before
+/// the exec lands, nothing is refused and the wait is never exercised — how
+/// a 30 ms hold failed 14 of 30 runs on a loaded host against `lease
+/// ensure`'s 13-17 ms preamble (#15668, #17894). Released on the refusal it
+/// cannot be early: the kernel refuses only while a writer is open. Per
+/// thread, like [`take_refused_execs`]: a sibling test's refusal must not
+/// let go of this thread's writer before its own exec.
+#[must_use = "dropped at once, the script is uninstalled before any refusal can run it"]
+pub(crate) fn on_refused_exec(on_refused: impl FnMut() + 'static) -> RefusedHook {
+    ON_REFUSED.with(|script| *script.borrow_mut() = Some(Box::new(on_refused)));
+    RefusedHook(PhantomData)
+}
+
+/// An installed [`on_refused_exec`] script, uninstalled when dropped.
+///
+/// It cannot leave the thread that made it: uninstalling clears that
+/// thread's slot, and a drop elsewhere would leave the script installed
+/// here. Dropping it is also what ends a helper thread still waiting on the
+/// script's own channel when no refusal ever came.
+pub(crate) struct RefusedHook(PhantomData<*mut ()>);
+
+impl Drop for RefusedHook {
+    fn drop(&mut self) {
+        ON_REFUSED.with(|script| *script.borrow_mut() = None);
+    }
 }
 
 thread_local! {
@@ -301,6 +347,48 @@ mod tests {
             take_refused_execs(),
             0,
             "a sibling test's wait must not vouch for this thread's exec"
+        );
+    }
+
+    #[test]
+    fn a_script_runs_once_per_refusal_and_only_while_its_handle_lives() {
+        let fired = std::rc::Rc::new(Cell::new(0));
+        let script = fired.clone();
+        let handle = on_refused_exec(move || script.set(script.get() + 1));
+        let mut flaky = Flaky {
+            busy_left: 2,
+            calls: 0,
+        };
+        assert_eq!(retry_while_executable_busy(|| flaky.attempt()).unwrap(), 3);
+        assert_eq!(fired.get(), 2, "once per refused attempt");
+
+        drop(handle);
+        let mut later = Flaky {
+            busy_left: 1,
+            calls: 0,
+        };
+        retry_while_executable_busy(|| later.attempt()).unwrap();
+        assert_eq!(fired.get(), 2, "a dropped handle uninstalls the script");
+    }
+
+    #[test]
+    fn a_sibling_threads_refusal_does_not_run_this_threads_script() {
+        let fired = std::rc::Rc::new(Cell::new(0));
+        let script = fired.clone();
+        let _handle = on_refused_exec(move || script.set(script.get() + 1));
+        std::thread::spawn(|| {
+            let mut flaky = Flaky {
+                busy_left: 1,
+                calls: 0,
+            };
+            retry_while_busy(|| flaky.attempt(), 10, || {}).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            fired.get(),
+            0,
+            "another thread's refusal must not let go of this thread's writer"
         );
     }
 }

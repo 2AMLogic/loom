@@ -20,9 +20,11 @@
 //! environment, no git), so the same inputs always give the same diff and a
 //! second resync at the same release is empty.
 //!
-//! The steps only ever REMOVE two kinds of file: a `SKILL.md` that carries
-//! Loom's own generation marker and that this payload no longer generates,
-//! and a path the release lists as retired. Nothing else is deleted.
+//! The steps only ever REMOVE two kinds of file: a file under
+//! `.agents/skills/loom-*/` (a `SKILL.md` or a page beside it) that carries
+//! Loom's own generation marker and that this payload no longer generates at
+//! that path, and a path the release lists as retired. Nothing else is
+//! deleted.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -42,10 +44,13 @@ use crate::agent_skills;
 /// How the daemon resync refreshes one surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {
-    /// `.agents/skills/`: each generated `loom-<name>/SKILL.md` is written
-    /// when the destination is absent or carries
+    /// `.agents/skills/`: each generated `loom-<name>/SKILL.md` and
+    /// `references/*.md` is written when the destination is absent or carries
     /// [`agent_skills::MARKER`]. A file without the marker is the
     /// consumer's and is never written or removed. Backfilled when absent.
+    /// A marker-carrying file the payload no longer generates is removed,
+    /// whether it is a whole skill's `SKILL.md` or one page of a skill that
+    /// stays.
     MarkerGatedSkills,
     /// Verbatim copy, only when the repo already has the file: one that
     /// never received it (or removed it) is not given it back.
@@ -611,7 +616,8 @@ fn copy_tree_if_dir(
 }
 
 /// The skills step: the installer's own marker-gated write, then the removal
-/// of marker-carrying skills this payload no longer generates.
+/// of marker-carrying files (a whole skill's `SKILL.md`, or one page of a
+/// skill that stays) this payload no longer generates.
 fn stage_skills(
     defaults: &Path,
     stage: &Path,
@@ -641,24 +647,72 @@ fn stage_skills(
     install_agent_skills_where(defaults, stage, &skills, &mut report, &mut usable)?;
     shipped.extend(report.added.into_iter().chain(report.updated));
 
-    let generated: BTreeSet<String> = skills.iter().map(|s| format!("loom-{}", s.name)).collect();
-    let Ok(entries) = fs::read_dir(stage.join(SKILLS_DIR)) else {
+    let root = stage.join(SKILLS_DIR);
+    let Ok(entries) = fs::read_dir(&root) else {
         return Ok(());
     };
+    // Every file this payload generates, relative to `.agents/skills/`
+    // (`loom-<name>/SKILL.md`, `loom-<name>/references/<page>.md`), read the
+    // way `install_agent_skills_where` locates it. A generated file that
+    // does not sit under that root means the two disagree about the tree:
+    // then nothing is retired, rather than everything.
+    let skills_root = defaults.join(SKILLS_DIR);
+    let mut generated = BTreeSet::new();
+    for s in &skills {
+        let Ok(rel) = s.out_path.strip_prefix(&skills_root) else {
+            return Ok(());
+        };
+        generated.insert(rel.to_string_lossy().into_owned());
+    }
+    let mut files = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("loom-") || generated.contains(&name) {
+        if !name.starts_with("loom-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let skill = entry.path().join("SKILL.md");
-        if is_regular_file(&skill) && carries_skill_marker(&skill) {
-            fs::remove_file(&skill).map_err(|e| format!("remove {}: {e}", skill.display()))?;
+        // A skill whose `SKILL.md` path holds something other than a regular
+        // file is the workspace's, as in the write above: nothing under it is
+        // touched.
+        if not_a_file(&entry.path().join("SKILL.md")).is_some() {
+            continue;
+        }
+        // A `SKILL.md` of a skill this payload no longer generates (#12507),
+        // and any other file Loom generated at a path it no longer generates:
+        // a `references/` page whose source left the command tree while the
+        // skill stayed (#17871). Both are proven Loom's by the marker alone.
+        files.clear();
+        regular_files_under(&entry.path(), &mut files);
+        for file in &files {
+            let Ok(rel) = file.strip_prefix(&root) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy();
+            if generated.contains(rel.as_ref()) || !carries_skill_marker(file) {
+                continue;
+            }
+            fs::remove_file(file).map_err(|e| format!("remove {}: {e}", file.display()))?;
         }
     }
     Ok(())
 }
 
-/// Loom generated this `SKILL.md` (and nobody detached it since).
+/// The regular files under `dir`, without following a symlink: a symlink is
+/// neither listed nor descended into.
+fn regular_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => regular_files_under(&entry.path(), out),
+            Ok(t) if t.is_file() => out.push(entry.path()),
+            _ => {}
+        }
+    }
+}
+
+/// Loom generated this file (a `SKILL.md` or a page beside it), and nobody
+/// detached it since.
 fn carries_skill_marker(path: &Path) -> bool {
     fs::read(path).is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(agent_skills::MARKER))
 }

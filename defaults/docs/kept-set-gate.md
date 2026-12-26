@@ -112,6 +112,6 @@ could not be posted, the merge step prints
 
 ## Rollout
 
-The verb ships in `loom-daemon` 0.20.188. An older daemon refuses **every** merge
+The verb ships in `loom-daemon` 0.20.190. An older daemon refuses **every** merge
 through the new script, protected or not, and prints the roll command, so roll
 the daemon with the scripts.
