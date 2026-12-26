@@ -444,3 +444,48 @@ fn overlay_jobs_prepare_a_local_base_only_when_the_prerequisite_publishes_none()
         }
     }
 }
+
+/// #17913. The unit-test compile stays a fail-on-first-error gate whose
+/// resource readings are taken from inside it. A runner shutdown skips every
+/// later step of the job, `if: always()` included, so the readings only exist
+/// if the step logs them itself; and the wrapper around the compile must not
+/// turn a compile error into a pass. The compile is unpartitioned (every shard
+/// builds every binary; selection happens in the run step), and the swap
+/// headroom it depends on is added by the step directly before it.
+#[test]
+fn unit_test_compile_keeps_its_gate_and_logs_readings_from_inside() {
+    let (ci, _) = workflows();
+    let steps = at(&ci, &["jobs", "backend-tests", "steps"]).items();
+    let index = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step.get("name").and_then(Node::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("backend-tests: no step named {name}"))
+    };
+    const COMPILE: &str = "Compile unit tests (no run)";
+    const SWAP: &str = "Add swap headroom for the unit-test compile (#17913)";
+    assert_eq!(
+        index(SWAP) + 1,
+        index(COMPILE),
+        "the swap headroom step runs directly before the compile"
+    );
+
+    let compile = &steps[index(COMPILE)];
+    for key in ["continue-on-error", "retry", "if"] {
+        assert!(
+            compile.get(key).is_none(),
+            "`{key}` on `{COMPILE}` could turn a compile error into a pass"
+        );
+    }
+    let run = compile.get("run").and_then(Node::as_str).unwrap();
+    assert!(
+        run.contains("compile-resources: "),
+        "the readings are logged from inside `{COMPILE}`"
+    );
+    let last = run.lines().map(str::trim).last().unwrap();
+    assert_eq!(
+        last,
+        "cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run",
+        "the compile is the step's last command, unpartitioned, so its exit status is the step's"
+    );
+}
