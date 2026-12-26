@@ -698,7 +698,15 @@ jobs:
           ) &
           sampler_pid=$!
           trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
-          cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run
+          # EXPERIMENT (#17913): per-shard variant, to be removed.
+          case "${{ matrix.partition }}" in
+            1) jobs=1 ;;
+            2) jobs=2 ;;
+            3) jobs=3 ;;
+            *) jobs=4; export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 ;;
+          esac
+          echo "compile-resources: experiment partition=${{ matrix.partition }} -j$jobs debug=${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
+          cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run -j "$jobs"
       # Discovery on its own named step (#14066). The #11121 cap bounds the run
       # step, but a discovery stall (the per-binary `--list` pass hanging before
       # nextest prints `Starting N tests`) and a real test failure both just
