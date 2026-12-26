@@ -3433,9 +3433,9 @@ fn worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
 pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
-    head: Option<String>,
+    pub(super) head: Option<String>,
     /// The branch the registration records; `None` on a detached HEAD.
-    branch: Option<String>,
+    pub(super) branch: Option<String>,
 }
 
 /// Why a registered checkout cannot be read (#17224): its directory is gone.
