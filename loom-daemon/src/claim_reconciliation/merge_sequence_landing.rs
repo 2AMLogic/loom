@@ -165,13 +165,19 @@ pub fn bodies(thread: &[ThreadComment]) -> Vec<String> {
 /// switch adds no forge call. `None` on any failure — the caller skips the
 /// edge rather than read "no comment" and post one.
 pub fn fetch_thread(gh_bin: &Path, root: &Path, pr: u32) -> Option<Vec<ThreadComment>> {
+    fetch_thread_as("sequence.trusted_bodies", gh_bin, root, pr)
+}
+
+/// [`fetch_thread`], booked under the caller's own `op`.
+pub(crate) fn fetch_thread_as(
+    op: &'static str,
+    gh_bin: &Path,
+    root: &Path,
+    pr: u32,
+) -> Option<Vec<ThreadComment>> {
     let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments?per_page=100");
     let stdout =
-        gh_call::ok_stdout(gh_call::read("sequence.trusted_bodies", gh_bin, root).args([
-            "api",
-            &path,
-            "--paginate",
-        ]))?;
+        gh_call::ok_stdout(gh_call::read(op, gh_bin, root).args(["api", &path, "--paginate"]))?;
     let trusted = crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&stdout)?;
     Some(thread_comments(&trusted))
 }
@@ -316,7 +322,13 @@ pub(super) fn delete_duplicates(gh_bin: &Path, root: &Path, follower: u32, plan:
 }
 
 /// `api repos/{owner}/{repo}/issues/comments/<id> --method <args…>`.
-fn comment_api(gh_bin: &Path, root: &Path, op: &'static str, id: u64, rest: &[&str]) -> Result<()> {
+pub(crate) fn comment_api(
+    gh_bin: &Path,
+    root: &Path,
+    op: &'static str,
+    id: u64,
+    rest: &[&str],
+) -> Result<()> {
     let path = format!("repos/{{owner}}/{{repo}}/issues/comments/{id}");
     let inv = gh_call::write(op, gh_bin, root)
         .args(["api", &path, "--method"])

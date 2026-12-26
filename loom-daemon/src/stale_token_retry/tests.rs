@@ -27,12 +27,14 @@ pub(crate) fn token_shaped() -> String {
 /// A stub `gh` logging its argv to `<dir>/gh.log`. The FIRST call of each
 /// `<arg1> <arg2>` pair (`pr comment`, `pr edit`, `issue edit`) is refused
 /// with [`REFUSED`] plus a token-shaped string on stderr; later calls of that
-/// pair succeed. With `always`, every call is refused.
+/// pair succeed. With `always`, every call is refused. Neither covers a
+/// comments listing, which answers `[]`: a stale token can still read.
 pub(crate) fn refusing_gh(dir: &Path, always: bool) -> (PathBuf, PathBuf) {
     let gh = dir.join("stale-token-gh.sh");
     let log = dir.join("gh.log");
     let script = format!(
-        "#!/bin/sh\nD='{d}'\necho \"$*\" >> \"$D/gh.log\"\nseen=\"$D/seen-$1-$2\"\n\
+        "#!/bin/sh\nD='{d}'\necho \"$*\" >> \"$D/gh.log\"\n\
+         case \"$*\" in api*/comments'?per_page='*) echo '[]'; exit 0 ;; esac\nseen=\"$D/seen-$1-$2\"\n\
          if [ {always} = 1 ] || [ ! -f \"$seen\" ]; then\n  : > \"$seen\"\n  \
          echo '{REFUSED} {token}' >&2\n  exit 1\nfi\nexit 0\n",
         d = dir.display(),

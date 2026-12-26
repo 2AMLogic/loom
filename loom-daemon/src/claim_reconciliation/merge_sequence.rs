@@ -680,12 +680,14 @@ pub(crate) fn defer_repair(
     root: &Path,
     number: u32,
     marker: &SequenceMarker,
+    still_due: impl FnOnce() -> bool,
 ) -> Result<()> {
     let bin = gh_bin.to_string_lossy().to_string();
     let bodies = fetch_trusted_bodies(&bin, root, "{owner}/{repo}", number).unwrap_or_default();
     let want =
         format!("<!-- loom:sequence defer-repair plan={} pred={} -->", marker.plan, marker.after);
-    if bodies.iter().any(|b| b.contains(&want)) {
+    // Asked after the reads above, so a hold taken during them is seen.
+    if bodies.iter().any(|b| b.contains(&want)) || !still_due() {
         return Ok(());
     }
     let n = number.to_string();

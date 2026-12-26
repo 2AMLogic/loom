@@ -25,7 +25,7 @@
 //!
 //! The listing uses a fixed set of keys (one per page), but the per-PR reads
 //! add keys per distinct PR ever checked. Those entries store only a reduced
-//! body — `{"mergeable", "head_sha"}` under the `pull-` file prefix; the
+//! body — `{"mergeable", "head_sha", "state", "labels"}` under the `pull-` file prefix; the
 //! changed-file *records* (`filename`, `status`, `previous_filename`; never
 //! the patches) under `files-` ([`pull_file_records_cached_as`], #10382,
 //! #15877); a PR's comment pages as served under `comments-`
@@ -348,6 +348,10 @@ pub struct PullState {
     pub mergeable: Option<bool>,
     /// `head.sha` of the same response.
     pub head_sha: Option<String>,
+    /// `"open"` / `"closed"` (REST lowercase).
+    pub state: Option<String>,
+    /// Label names (flattened from the REST label objects).
+    pub labels: Vec<String>,
 }
 
 /// One PR's [`PullState`] via a conditional `GET repos/{o}/{r}/pulls/{number}`.
@@ -632,8 +636,9 @@ pub fn open_pulls_for_head_as(
 }
 
 /// The [`PullState`] of one `GET pulls/{n}` body — or of the reduced
-/// `{"mergeable", "head_sha"}` body a cached entry stores. An absent or
-/// `null` field is `None`.
+/// `{"mergeable", "head_sha", "state", "labels"}` body a cached entry stores
+/// (its labels are bare names). An absent or `null` field is `None`, and
+/// absent labels are none.
 ///
 /// # Errors
 /// Malformed JSON.
@@ -644,6 +649,12 @@ pub fn parse_pull_state(body: &str) -> Result<PullState> {
         sha: Option<String>,
     }
     #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RawLabel {
+        Name(String),
+        Object { name: String },
+    }
+    #[derive(serde::Deserialize)]
     struct Raw {
         #[serde(default)]
         mergeable: Option<bool>,
@@ -651,21 +662,32 @@ pub fn parse_pull_state(body: &str) -> Result<PullState> {
         head: Option<RawHead>,
         #[serde(default)]
         head_sha: Option<String>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        labels: Vec<RawLabel>,
     }
     let raw: Raw = serde_json::from_str(body.trim())?;
     Ok(PullState {
         mergeable: raw.mergeable,
         head_sha: raw.head.and_then(|h| h.sha).or(raw.head_sha),
+        state: raw.state,
+        labels: raw
+            .labels
+            .into_iter()
+            .map(|(RawLabel::Name(name) | RawLabel::Object { name })| name)
+            .collect(),
     })
 }
 
 /// Is `body` a per-PR entry in the current reduced shape? Entries written
-/// before #10382 hold only `{"mergeable"}`: presenting their ETag would `304`
-/// forever with no head, so they are treated as a cache miss.
+/// before #10382 hold only `{"mergeable"}`, and before #17667 no labels:
+/// presenting their ETag would `304` forever with no head, or read as a PR
+/// without labels, so they are treated as a cache miss.
 fn is_current_pull_entry(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .is_some_and(|v| v.get("head_sha").is_some())
+        .is_some_and(|v| v.get("head_sha").is_some() && v.get("labels").is_some())
 }
 
 /// Parse a REST pulls-listing body. Lenient: a missing `head` / `base` /
@@ -834,8 +856,13 @@ fn conditional_get(
                 let stored = match kind {
                     Kind::Listing | Kind::Comments => Some(r.body.clone()),
                     Kind::Pull => parse_pull_state(&r.body).ok().map(|s| {
-                        serde_json::json!({ "mergeable": s.mergeable, "head_sha": s.head_sha })
-                            .to_string()
+                        serde_json::json!({
+                            "mergeable": s.mergeable,
+                            "head_sha": s.head_sha,
+                            "state": s.state,
+                            "labels": s.labels,
+                        })
+                        .to_string()
                     }),
                     Kind::Files => parse_file_records(&r.body)
                         .ok()

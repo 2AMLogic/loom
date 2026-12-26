@@ -83,11 +83,12 @@ fn a_foreign_conflict_label_is_scanned_once_per_version() {
     std::fs::write(&updated, "2026-10-03T10:00:00Z").unwrap();
     let comments = trusted_comment("<!-- loom:verdict-sha sha=abc verdict=changes-requested -->");
     // #10349: the REST listing; `updated_at` is re-read from the file.
-    let listing_at = |at: &str| {
-        listing(&[row(9, &["loom:merge-conflict", "loom:changes-requested"])
+    let row_at = |at: &str| {
+        row(9, &["loom:merge-conflict", "loom:changes-requested"])
             .sha("abc")
-            .updated(at)])
+            .updated(at)
     };
+    let listing_at = |at: &str| listing(&[row_at(at)]);
     let (a, b) = (listing_at("2026-10-03T10:00:00Z"), listing_at("2026-10-03T10:05:00Z"));
     let emit = format!(
         "if grep -q 10:05 '{u}'; then echo '{b}'; else echo '{a}'; fi",
@@ -96,7 +97,7 @@ fn a_foreign_conflict_label_is_scanned_once_per_version() {
     let body = format!(
         r#"{pulls}{mergeable}if [ "$1" = "api" ]; then echo '{comments}'; fi"#,
         pulls = pulls_arm_cmd(&emit),
-        mergeable = mergeable_arm("true"),
+        mergeable = mergeable_arm("true", &[row_at("2026-10-03T10:00:00Z")]),
     );
     let (gh, log) = fake_gh(dir.path(), &body);
 
