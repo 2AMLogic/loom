@@ -1096,11 +1096,12 @@ Reviewed head: <40-hex head>
 | `reviewer=` | The role run that applied the key, `ratification-ee` or `ratification-market`: the marker's provenance. |
 | `date=` | When the lane posted, `YYYY-MM-DDTHH:MM:SSZ`. |
 
-Fields appear in exactly that order, each a single token, and the whole line
-is one HTML comment. That is the grammar, not a style: a line that drifts from
-it is "no key posted" to `release`, and Loom reads it the same way, so the
-readers never disagree about whether a key is in or what it
-concluded. Before #15870 the lane wrote `<!-- ratify:key=<k> sha=<head> -->`
+Fields appear in exactly that order, each a single token, separated by single
+spaces, and the whole line is one HTML comment. That is the grammar, not a
+style. A missing `reviewer=`, reordered fields or an uppercase `sha=` make the
+line "no key posted" to both Loom and `release`. Do not rely on the two
+agreeing about other departures: Loom accepts extra space between fields,
+while `release` reports that key as missing. Before #15870 the lane wrote `<!-- ratify:key=<k> sha=<head> -->`
 with no verdict, and `ratification-lane status` saw both keys.
 
 **Legacy markers.** A daemon older than #15870 posted
@@ -1346,10 +1347,11 @@ shown. Run it on the host whose lane you are asking about.
 - A marker inside a fenced code block or on a block-quote line is a quoted
   example, not a marker: review prose cannot establish a head or a key.
 - A canonical marker is read only in the full grammar of the table above, in
-  its field order, with a lowercase `sha=`. A hand-applied marker that drifts
-  from it — a missing `reviewer=`, a reordered field, an uppercase SHA — is
-  "no key posted" here exactly as it is to `release`, so the key reads as
-  missing and the lane applies it again.
+  its field order, with a lowercase `sha=`. Write a hand-applied marker with
+  single spaces between fields. One with a missing `reviewer=`, a reordered
+  field or an uppercase SHA is "no key posted" here and to `release`, so the
+  key reads as missing and the lane applies it again. Extra space between
+  fields is still read here but not by `release`.
 
 Both wire formats are recognized:
 
