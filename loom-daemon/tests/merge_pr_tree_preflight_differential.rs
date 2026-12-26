@@ -176,6 +176,8 @@ impl Fixture {
         for file in ["trace", "dispatch"] {
             fs::write(d.join(file), "").unwrap();
         }
+        // Every run is a cache miss for the shipped gh-cached.
+        let cache = tempfile::tempdir().unwrap();
         let (cwd, ambient_repo) = match case.caller_checkout {
             Some(other) => (other, "o/elsewhere"),
             None => (d, "o/r"),
@@ -192,6 +194,7 @@ impl Fixture {
             .env(live_gh_guard::LOG_ENV, std::env::var_os(live_gh_guard::LOG_ENV).unwrap())
             .env("HOME", d)
             .env("D", d)
+            .env("GH_CACHE_DIR", cache.path())
             .env("ROOT", root)
             .env("PATH", format!("{}:{}", d.display(), std::env::var("PATH").unwrap()))
             .env("REAL", env!("CARGO_BIN_EXE_loom-daemon"))
@@ -222,7 +225,9 @@ impl Fixture {
         };
         let calls = fs::read_to_string(d.join("dispatch")).unwrap();
         if matches!(mode, "live" | "broken") {
-            assert_eq!(calls, "merge-pr --help\nmerge-pr tree-preflight\n", "{seen:?}");
+            // The shipped gh-cached also asks the daemon before it runs gh.
+            let own = calls.replace("forge pr\n", "");
+            assert_eq!(own, "merge-pr --help\nmerge-pr tree-preflight\n", "{seen:?}");
         } else {
             assert!(!calls.contains("tree-preflight"));
         }
@@ -528,6 +533,38 @@ fn relative_executables_resolve_from_the_callers_directory() {
     assert_eq!((seen.code, &seen.stdout), (expected.code, &expected.stdout), "{seen:?}");
     assert_eq!(seen.trace.matches("COMMENT ").count(), 1, "{seen:?}");
     assert!(seen.trace.contains("gh-cached pr view 42"), "{seen:?}");
+}
+
+#[test]
+fn shipped_reader_keeps_a_relative_gh_override() {
+    let fixture = Fixture::new();
+    let d = fixture.dir.path();
+    fs::create_dir(d.join("sub")).unwrap();
+    // The other tests stand a stub in for the reader. The shipped one launches
+    // LOOM_GH_BIN itself, from whatever directory the preflight gave it.
+    fs::write(
+        d.join(".loom/scripts/gh-cached"),
+        include_str!("../../defaults/scripts/gh-cached"),
+    )
+    .unwrap();
+    let case = Case {
+        body: "Part of #3",
+        relative_root: Some(("..", "sub")),
+        ..Case::default()
+    };
+    for mode in ["frozen", "live"] {
+        let seen = fixture.run(&case, mode, "", 0);
+        assert_eq!(seen.code, 0, "{mode}: {seen:?}");
+        // Only the sidebar closes #3.
+        assert!(seen.stdout.contains("open=<3> conflict=<3>"), "{mode}: {seen:?}");
+        assert_eq!(
+            seen.trace
+                .matches("gh pr view 42 --json closingIssuesReferences")
+                .count(),
+            1,
+            "{mode}: {seen:?}"
+        );
+    }
 }
 
 #[test]

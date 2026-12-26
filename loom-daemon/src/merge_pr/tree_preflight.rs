@@ -140,13 +140,21 @@ fn inspect_references(input: &Inputs<'_>, evidence: &mut Evidence) {
 /// These reads are best effort. Keep complete pages even when a later
 /// request fails, just as the old `gh api --paginate | jq` pipeline did.
 fn read_frame(input: &Inputs<'_>, body: &str, declarations: Vec<u64>) -> Frame {
-    let read = |op, bin: &Path, args: &[&str]| {
-        gh_call::output(
-            gh_call::read(op, bin, input.root)
-                .reader_repo(input.repo)
-                .args(args),
-        )
+    // The cached reader launches LOOM_GH_BIN itself, after these reads have
+    // moved to the repository root. Resolve a relative path before that move;
+    // a bare name keeps its PATH lookup.
+    let gh_override = std::env::var("LOOM_GH_BIN")
         .ok()
+        .filter(|path| path.contains(std::path::MAIN_SEPARATOR))
+        .and_then(|path| std::path::absolute(path).ok());
+    let read = |op, bin: &Path, args: &[&str]| {
+        let mut call = gh_call::read(op, bin, input.root)
+            .reader_repo(input.repo)
+            .args(args);
+        if let Some(path) = &gh_override {
+            call = call.child_env("LOOM_GH_BIN", Some(path.into()));
+        }
+        gh_call::output(call).ok()
     };
     let gh = crate::gh_invocation::gh_bin();
     let gh = Path::new(&gh);
