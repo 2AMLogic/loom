@@ -100,6 +100,13 @@ impl Holdings {
                     }
                 } else if kind.is_symlink() {
                     self.hold(path.clone())?;
+                    // Git reads an object store's list through a linked
+                    // `info`, which the walk does not enter.
+                    if entry.file_name() == "info" {
+                        for store in alternates(&current)? {
+                            self.hold(store)?;
+                        }
+                    }
                     if entry.file_name() == ".git" {
                         self.configured_worktrees(&path)?;
                     }

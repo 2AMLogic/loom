@@ -382,7 +382,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   the targets of its symlinks and gitfiles, and the object stores it borrows
   through `objects/info/alternates`. A checkout or clone that contains, or
   sits inside, one of those paths is kept as `an unattributed directory
-  contains, owns or depends on it`. If that list cannot be built, because the
+  contains, owns or depends on it`. That includes a worktree's administration
+  directory and, for a whole removal, the clone's identity record. A directory
+  under a reserved `.removing-*` or `.cloning-*` name is residue only if it
+  carries the tree-eviction marker or holds no files; any other is listed and
+  kept like the rest. If that list cannot be built, because the
   repository or a registration is damaged, a directory cannot be read, or a
   path is not UTF-8 in Git's listing, inspection stops as above. A budget
   spent during that listing ends the pass with `budget_exhausted` before any

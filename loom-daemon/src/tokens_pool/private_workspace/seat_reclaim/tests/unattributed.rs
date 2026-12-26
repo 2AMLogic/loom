@@ -22,6 +22,13 @@ fn assert_draft_intact(dir: &Path) {
     assert_eq!(std::fs::read_to_string(dir.join("draft")).unwrap(), "unpublished draft");
 }
 
+/// The marker every whole-clone removal's residue keeps until last.
+fn mark_evicted(residue: &Path) {
+    let marker = residue.join(repository::TREE_EVICTED_MARKER);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(marker, "1\n").unwrap();
+}
+
 /// A review checkout of the primary clone that the pass removes unless an
 /// unattributed directory holds it.
 fn eligible(volume: &Volume, name: &str) -> PathBuf {
@@ -102,6 +109,7 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
         "symlink leaving through the clone",
         "nested repository's core.worktree",
         "nested git directory's core.worktree",
+        "symlinked objects/info",
     ] {
         for whole in [false, true] {
             let volume = Volume::new();
@@ -172,6 +180,12 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
                     raw_git(&nested, &["config", "core.bare", "false"]);
                     raw_git(&nested, &["config", "core.worktree", "../../donor"]);
                 }
+                "symlinked objects/info" => {
+                    let info = volume._temp.path().join("info");
+                    std::fs::rename(borrower.join(".git/objects/info"), &info).unwrap();
+                    symlink(&info, borrower.join(".git/objects/info")).unwrap();
+                    borrow(&borrower, objects.to_str().unwrap());
+                }
                 _ => unreachable!(),
             }
             for (clone, record) in [(&donor, &donor_record), (&plain, &plain_record)] {
@@ -213,6 +227,7 @@ fn abandoned_removal_residue_an_unattributed_directory_borrows_from_stays() {
         let residue = work.join(name);
         std::fs::create_dir_all(residue.join(".git/objects")).unwrap();
         std::fs::write(residue.join(".git/objects/payload"), "objects").unwrap();
+        mark_evicted(&residue);
         residue
     });
     let borrower = scratch(&volume, "notes");
@@ -263,6 +278,51 @@ fn a_checkout_under_a_reserved_name_is_not_swept_as_residue() {
         ]
     );
     assert!(!marked.exists() && !partial.exists(), "{outcome:?}");
+}
+
+/// A checkout under a reserved name that Git cannot list is not evidence of
+/// an interrupted removal: the pass stops and keeps it.
+#[test]
+fn a_damaged_checkout_under_a_reserved_name_is_not_swept_as_residue() {
+    let _fork = super::super::super::tests::fork_guard();
+    for name in [".removing-notes", ".cloning-notes"] {
+        let volume = Volume::new();
+        let directory = scratch(&volume, name);
+        std::fs::write(directory.join(".git/config"), "[malformed").unwrap();
+
+        let outcome = pass(&volume);
+
+        let error = outcome.inspection_error.as_deref().expect(name);
+        assert!(error.starts_with(&format!("work/{name}: {UNSAFE}")), "{error}");
+        assert_draft_intact(&directory);
+    }
+}
+
+/// What a removal takes from outside the checkout is held like the checkout:
+/// a worktree's administration directory and a clone's identity record.
+#[test]
+fn a_held_path_a_removal_would_take_from_outside_the_checkout_keeps_it() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (donor, donor_record, _) = volume.additional_clone("donor");
+    let checkout = eligible(&volume, "borrowed");
+    let admin = volume.repo().join(".git/worktrees/borrowed");
+    let borrower = scratch(&volume, "notes");
+    symlink(admin.join("HEAD"), borrower.join("head")).unwrap();
+    symlink(&donor_record, borrower.join("record")).unwrap();
+    let entries = repository::working_tree_entries(&donor).unwrap();
+    repository::evict_working_tree(&donor, &entries).unwrap();
+    set_mtime(&donor_record, Utc::now() - Duration::days(60));
+
+    let outcome = pass(&volume);
+
+    assert_completed(&outcome);
+    assert!(checkout.is_dir() && admin.join("HEAD").is_file(), "{outcome:?}");
+    assert_eq!(kept_reason(&outcome, &relative(&volume.root, &checkout)), HELD_REASON);
+    assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
+    assert!(donor.is_dir() && donor_record.is_file(), "{outcome:?}");
+    let held = format!("{HELD_REASON} (work/donor)");
+    assert!(outcome.clones_preserved.contains(&held), "{outcome:?}");
 }
 
 /// A recorded clone's checkout that sits inside an unattributed directory, is

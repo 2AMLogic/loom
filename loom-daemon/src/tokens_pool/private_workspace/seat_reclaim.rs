@@ -984,9 +984,10 @@ fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> an
 }
 
 /// Preparation and interrupted removal use reserved, non-ready paths. They
-/// may be skipped only if their real Git directory holds no registrations,
-/// and Loom started removing them or they are no longer a repository: a
-/// session's own checkout can carry such a name.
+/// may be skipped only if their real Git directory holds no registrations and
+/// there is evidence that an interrupted removal left them: the tree-eviction
+/// marker, or nothing but empty directories. Anything else, a repository Git
+/// cannot list included, can be a session's own checkout under such a name.
 fn unregistered_residue(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -1008,14 +1009,8 @@ fn unregistered_residue(path: &Path) -> bool {
         return false;
     }
     // A whole-clone removal only starts on a tree-evicted clone and deletes
-    // the marker last.
-    let intact = !repository::is_tree_evicted(path)
-        && repository::worktree_entries(path).is_ok_and(|entries| {
-            entries
-                .first()
-                .is_some_and(|entry| entry.path.canonicalize().ok().as_deref() == Some(path))
-        });
-    if intact {
+    // the marker last, so no file of its residue outlasts the marker.
+    if !repository::is_tree_evicted(path) && !holds_no_files(path) {
         return false;
     }
     let registrations = path.join(".git/worktrees");
@@ -1026,6 +1021,17 @@ fn unregistered_residue(path: &Path) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `dir` is nothing but directories, so removing it loses nothing.
+fn holds_no_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_no_files(&entry.path())
+            })
+        })
+    })
 }
 
 /// Resolve the checkout's reciprocal Git registration. Check that the
@@ -1330,6 +1336,11 @@ fn inspect_entry(
             return Ok(false);
         }
     };
+    // `git worktree remove` takes the administration directory with it.
+    if clone.held.touches(&admin_dir) {
+        preserve(outcome, id, HELD_REASON);
+        return Ok(false);
+    }
     let head = repository::head_commit(path)?;
     let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
     let kept =
@@ -1568,7 +1579,8 @@ fn evict_idle_trees(
             continue;
         }
         // One form suffices: `canonical == clone.path` was required above.
-        if held.touches(&canonical) {
+        // A whole removal takes the identity record too.
+        if held.touches(&canonical) || (remove_whole && held.touches(&clone.identity_record)) {
             preserved.push(format!("{HELD_REASON} ({rel})"));
             continue;
         }
@@ -9798,6 +9810,8 @@ mod tests {
         let residue = volume.root.join("work/.removing-acme-widget-01234567");
         std::fs::create_dir_all(residue.join(".git/objects")).unwrap();
         std::fs::write(residue.join(".git/objects/pack-1.pack"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(residue.join(".git/info")).unwrap();
+        std::fs::write(residue.join(repository::TREE_EVICTED_MARKER), "1\n").unwrap();
         // A symlink of the same shape is not ours to follow.
         let elsewhere = volume._temp.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -9829,8 +9843,8 @@ mod tests {
         )
         .unwrap();
         assert!(!residue.exists(), "the residue is finished");
-        assert_eq!(on.clone_bytes, 4096, "{on:?}");
-        assert_eq!(on.bytes, 4096);
+        assert_eq!(on.clone_bytes, 4098, "{on:?}");
+        assert_eq!(on.bytes, 4098);
         assert_eq!(on.clones_removed, 0, "no clone was removed this pass");
         assert!(
             volume
