@@ -5,10 +5,14 @@ different runtimes, or an operator's release, at the head being merged. Since
 #17672 that rule is code on the merge path itself, asked for every merge:
 
 - `merge-pr.sh` calls `loom-daemon merge-pr kept-set` after its other gates and
-  before the first merge call.
+  checks the head, base ref and base commit around the evidence reads. Before
+  each direct merge attempt it checks the base again. A changed comparison
+  returns control to Champion for a fresh evaluation.
 - `loom-daemon forge merge-queue step` asks the same function before it
-  enqueues a PR, and refuses with `reason=kept_set`. The queue's required check
-  denies such a PR too, whatever enqueued it.
+  enqueues a PR. It reports `reason=kept_set` for a recorded hold,
+  `reason=kept_set_unavailable` when it needs to retry a read or write, and
+  `reason=head_moved` when Champion needs to evaluate the new head. The
+  queue's required check also enforces the gate.
 
 Before that, the rule lived only in Champion's full prompt, so a pass running
 the minimal prompt merged such PRs on one approval. No prompt can skip it now.
@@ -90,8 +94,10 @@ a comment with this line on its own, then run `merge-pr.sh <N>`:
 <!-- champion:hold-released-by-operator head=<full head SHA> -->
 ```
 
-Only an operator's comment counts
-([comment-trust](comment-trust.md)), and only for that head.
+The gate reads standalone release lines outside Markdown examples from an
+operator's comment ([comment trust](comment-trust.md)). To carry the release
+across a clean base merge, it verifies the merged parent's ancestry against
+the base commit reported by the PR's forge.
 
 **An operator release is the only way through** where two runtimes cannot
 approve: an install whose Judges all run on one runtime, and any Gitea repo
@@ -106,7 +112,8 @@ After every merge `merge-pr.sh` comments what let the PR through:
 ```
 
 `<basis>` is `none` for a PR with no protected file, else a name from the table
-above. On the queue route the comment is posted when the PR is enqueued. If it
+above. The queue records the decision on enqueue and when an existing entry
+receives a grant for its new head. Retrying the same grant is idempotent. If it
 could not be posted, the merge step prints
 `merge decision was NOT recorded` with the text; the merge stands.
 

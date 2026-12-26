@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use super::authz::HandoffError;
 use super::events::FileEventSink;
+use super::forge::KeptSetStop;
 use super::forge::{GroupRun, LifecycleForge, PrSnapshot, RemovalEvent, TrustedComment};
 use super::github::{safe_detail, GhQueueApi};
 use super::group_github::{group_transition_line, revoke_for_transition_groups};
@@ -499,8 +500,9 @@ impl LifecycleForge for GhLifecycleForge {
         })?
     }
 
-    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, String> {
-        self.kept_set(pr, head, true, |forge, outcome| outcome.queue_decision(forge, pr, head))?
+    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, KeptSetStop> {
+        self.kept_set(pr, head, true, |forge, outcome| outcome.queue_decision(forge, pr, head))
+            .map_err(KeptSetStop::Unavailable)?
     }
 }
 
@@ -517,7 +519,7 @@ impl GhLifecycleForge {
             format!("no verified checkout for the comment trust policy of {}", self.nwo())
         })?;
         let nwo = self.nwo();
-        let forge = Forge::new(&self.gh, root, &nwo, pr, false);
+        let forge = Forge::new(&self.gh, root, &nwo, pr);
         let outcome = enforce(
             &forge,
             write.then_some(&forge as &dyn Sink),
@@ -773,7 +775,10 @@ fn land(ctx: &Ctx<'_>, forge: &GhLifecycleForge, gh: &str, pr: u32, proven: bool
     };
     match handoff(ctx, pr, &head, &required) {
         Ok(_) => Landed::Queued,
-        Err(HandoffFailure::KeptSet(why)) => Landed::Waiting(why),
+        Err(HandoffFailure::KeptSet(KeptSetStop::Held(why))) => Landed::Waiting(why),
+        Err(HandoffFailure::KeptSet(why @ KeptSetStop::HeadMoved(_))) => {
+            Landed::Waiting(why.to_string())
+        }
         Err(HandoffFailure::Authz(HandoffError::Denied(why))) => Landed::Waiting(
             why.iter()
                 .map(ToString::to_string)

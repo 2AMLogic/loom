@@ -1065,7 +1065,11 @@ _check_kept_set() {
   case "$rc:$first" in
     "0:LOOM-KEPT-SET-OK settles="*)
       _KEPT_SET_DECISION="$rest"
-      [[ "$first" != *" settles=true" ]] || _KEPT_SET_SETTLES=true
+      local admission='^LOOM-KEPT-SET-OK settles=(true|false) base=([a-fA-F0-9]{40}) ref=([^[:space:]]+)$'
+      [[ "$first" =~ $admission ]] || error "Protected-file gate returned an incomplete comparison for PR #$PR_NUMBER"
+      _KEPT_SET_SETTLES=${BASH_REMATCH[1]}
+      _KEPT_SET_BASE_SHA=${BASH_REMATCH[2]}
+      _KEPT_SET_BASE_REF=${BASH_REMATCH[3]}
       return 0 ;;
     10:LOOM-KEPT-SET-HELD | 5:LOOM-KEPT-SET-UNREADABLE | "3:LOOM-KEPT-SET-HEAD-MOVED "*) ;;
     *)
@@ -1874,7 +1878,7 @@ _check_kept_set
 # Once merge-exec starts, a lost result cannot establish whether the PR merged.
 _execute_merge_and_verify() {
   local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}"
-  local base=(merge-pr merge-exec --repo "$REPO_NWO" --pr "$PR_NUMBER" --precondition-sha "$MERGE_PRECONDITION_SHA" --merge-method "$REPO_MERGE_METHOD" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --forge-type "${FORGE_TYPE:-github}" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")
+  local base=(merge-pr merge-exec --repo "$REPO_NWO" --pr "$PR_NUMBER" --precondition-sha "$MERGE_PRECONDITION_SHA" --checked-base-sha "$_KEPT_SET_BASE_SHA" --checked-base-ref="$_KEPT_SET_BASE_REF" --merge-method "$REPO_MERGE_METHOD" --forge-helpers "$_LOOM_FORGE_HELPERS_LIB_DIR/forge-helpers.sh" --forge-type "${FORGE_TYPE:-github}" --gh-cmd "${GH:-gh}" --repo-root "$REPO_ROOT")
   local out="" rc=0 nl=$'\n' seen=false sentinel="" payload="" payload_started=false line level text
   local pre_lines=() help valid=true
   if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+merge-exec([[:blank:]]|$)' <<<"$help"; then
@@ -1944,6 +1948,17 @@ _execute_merge_and_verify() {
   fi
 }
 
+# The merge API accepts a head precondition only. Re-read the protected-file
+# comparison immediately before each attempt, including after retry backoff.
+_check_merge_comparison() {
+  local live
+  live=$(forge_get_pr_nocache "$REPO_NWO" "$PR_NUMBER" "$GH") &&
+    jq -e --arg sha "$_KEPT_SET_BASE_SHA" --arg ref "$_KEPT_SET_BASE_REF" \
+      '.base.sha == $sha and .base.ref == $ref' <<<"$live" >/dev/null && return 0
+  warning "PR #$PR_NUMBER's checked base changed or could not be read. Recheck protected files next pass."
+  exit 5
+}
+
 # Merge via API (using the repo's detected/allowed merge method, #7754) with
 # retry for stale branch
 MERGED_AT=""
@@ -1953,6 +1968,7 @@ if [[ "$_MERGE_EXEC_HANDLED" != "true" ]]; then
 MAX_MERGE_RETRIES=3; MERGE_RETRY_DELAY=5
 
 for MERGE_ATTEMPT in $(seq 1 $MAX_MERGE_RETRIES); do
+  _check_merge_comparison
   MERGE_RESPONSE=$(forge_merge_pr "$REPO_NWO" "$PR_NUMBER" "$MERGE_PRECONDITION_SHA" "$REPO_MERGE_METHOD" 2>&1) && break  # Success, exit loop
 
   # Check if it merged despite error (race condition)

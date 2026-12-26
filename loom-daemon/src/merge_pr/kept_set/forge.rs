@@ -10,6 +10,7 @@ use super::{Basis, Decision, Evaluation, Held, Pull, Source};
 use crate::champion_hold::standing_auth;
 use crate::fleet_sync::workspace_resync::{waiver, waiver_gh};
 use crate::forge_grant_widening::{self, Verdict as Grants};
+use crate::forge_merge_queue::forge::KeptSetStop;
 use crate::forge_pr_diff::{self, FileEntry, ListError};
 use crate::merge_pr::hold_release::{self, Lineage};
 use crate::operator_decision::cli::GhForge;
@@ -28,20 +29,16 @@ pub(crate) struct Forge<'a> {
     pub root: &'a Path,
     pub nwo: &'a str,
     pub pr: u32,
-    /// Whether this process may pin `LOOM_REPO` for the ancestry read: a
-    /// one-shot CLI may, the daemon must not.
-    pub pin_repo: bool,
     comment_count: Cell<Option<usize>>,
 }
 
 impl<'a> Forge<'a> {
-    pub(crate) fn new(gh: &'a str, root: &'a Path, nwo: &'a str, pr: u32, pin_repo: bool) -> Self {
+    pub(crate) fn new(gh: &'a str, root: &'a Path, nwo: &'a str, pr: u32) -> Self {
         Self {
             gh,
             root,
             nwo,
             pr,
-            pin_repo,
             comment_count: Cell::new(None),
         }
     }
@@ -147,26 +144,7 @@ impl Source for Forge<'_> {
     }
 
     fn lineage(&self, recorded: &str, pull: &Pull) -> Lineage {
-        if self.pin_repo {
-            hold_release::lineage_for(
-                self.gh,
-                &Ok(self.root.to_path_buf()),
-                self.nwo,
-                Some(self.pr),
-                recorded,
-                &pull.head,
-                &pull.base_ref,
-            )
-        } else {
-            hold_release::head_lineage(
-                self.gh,
-                self.root,
-                Some(self.pr),
-                recorded,
-                &pull.head,
-                &pull.base_ref,
-            )
-        }
+        hold_release::lineage_at_base(self.root, self.pr, recorded, &pull.head, &pull.base_sha)
     }
 
     fn resync(&self, head: &str) -> Option<String> {
@@ -313,6 +291,8 @@ pub(crate) enum Outcome {
     /// Merge at the asked head, ending the gate's hold if it still stands.
     Admitted {
         basis: Basis,
+        base_ref: String,
+        base_sha: String,
         cleanup: super::HoldCleanup,
         /// `loom:blocked` was on the PR when this was decided.
         blocked: bool,
@@ -334,13 +314,27 @@ impl Outcome {
         sink: &dyn Sink,
         pr: u32,
         head: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, KeptSetStop> {
         use super::HoldCleanup;
 
-        let Self::Admitted { basis, cleanup, .. } = self else {
-            return Err(self.refusal(pr));
+        let (basis, cleanup) = match self {
+            Self::Admitted { basis, cleanup, .. } => (basis, cleanup),
+            Self::Held {
+                recorded: Ok(()), ..
+            } => return Err(KeptSetStop::Held(self.refusal(pr))),
+            Self::Held {
+                recorded: Err(why), ..
+            } => {
+                return Err(KeptSetStop::Unavailable(format!(
+                    "the protected-file hold could not be recorded: {why}"
+                )))
+            }
+            Self::Unreadable(why) => return Err(KeptSetStop::Unavailable(why)),
+            Self::HeadMoved(now) => return Err(KeptSetStop::HeadMoved(now)),
         };
-        let cannot_end = |e| format!("the protected-file hold could not be ended: {e}");
+        let cannot_end = |e| {
+            KeptSetStop::Unavailable(format!("the protected-file hold could not be ended: {e}"))
+        };
         if cleanup == HoldCleanup::UnblockAndClear {
             sink.unblock().map_err(cannot_end)?;
         }
@@ -436,6 +430,8 @@ pub(crate) fn enforce(
                     basis,
                     cleanup: super::HoldCleanup::None,
                     blocked: false,
+                    base_ref: pull.base_ref,
+                    base_sha: pull.base_sha,
                 };
             }
             let bodies = match bodies.map_or_else(
@@ -452,6 +448,8 @@ pub(crate) fn enforce(
                 basis,
                 cleanup: super::hold_cleanup(&pull, &bodies, at, open),
                 blocked: crate::work_finder::is_blocked_hold(&pull.labels),
+                base_ref: pull.base_ref,
+                base_sha: pull.base_sha,
             }
         }
         (Decision::Hold(held), Some(pull)) => {

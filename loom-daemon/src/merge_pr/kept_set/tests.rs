@@ -9,6 +9,7 @@ use serde_json::json;
 use super::forge::{enforce, Outcome, Sink};
 use super::*;
 use crate::champion_hold::{protected_hold, standing_hold, ProtectedHold};
+use crate::forge_merge_queue::forge::KeptSetStop;
 use crate::merge_pr::hold_release;
 
 const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
@@ -19,6 +20,8 @@ const GUARD: &str = ".loom/hooks/guard-destructive.sh";
 
 struct Fake {
     head: String,
+    after_files: Cell<Option<(&'static str, &'static str, &'static str)>>,
+    listed: Cell<bool>,
     labels: RefCell<Vec<String>>,
     body: RefCell<String>,
     comments: RefCell<Vec<Value>>,
@@ -40,6 +43,8 @@ impl Fake {
     fn new(files: Vec<Value>) -> Self {
         Self {
             head: HEAD.into(),
+            after_files: Cell::new(None),
+            listed: Cell::new(false),
             labels: RefCell::new(vec!["loom:pr".into()]),
             body: RefCell::new("Closes #1".into()),
             comments: RefCell::new(Vec::new()),
@@ -134,10 +139,16 @@ fn file(name: &str) -> Value {
 
 impl Source for Fake {
     fn pull(&self) -> Result<Pull, String> {
+        let (head, base_ref, base_sha) = self
+            .after_files
+            .get()
+            .filter(|_| self.listed.get())
+            .unwrap_or((&self.head, "main", OLD));
         Ok(Pull {
             number: 7,
-            head: self.head.clone(),
-            base_ref: "main".into(),
+            head: head.into(),
+            base_ref: base_ref.into(),
+            base_sha: base_sha.into(),
             labels: self.labels.borrow().clone(),
             body: self.body.borrow().clone(),
             author: "dev".into(),
@@ -146,6 +157,7 @@ impl Source for Fake {
         })
     }
     fn files(&self) -> Result<Vec<FileEntry>, ListError> {
+        self.listed.set(true);
         let list = self.files.clone()?;
         Ok(serde_json::from_value(Value::Array(list)).unwrap())
     }
@@ -301,6 +313,9 @@ fn only_a_persons_own_marker_line_is_a_release() {
         ("fleet[bot]", "Bot", marker.clone()),
         ("operator", "User", format!("post `{marker}` to release")),
         ("operator", "User", format!("example:\n```\n{marker}\n```")),
+        ("operator", "User", format!("Example:\n\n    {marker}")),
+        ("operator", "User", format!("~~~~\n~~~\n{marker}\n~~~~")),
+        ("operator", "User", format!("~~~~\n```\n{marker}\n~~~~")),
         // A role that runs under a person's login.
         (
             "operator",
@@ -347,7 +362,7 @@ fn an_unreadable_answer_refuses_and_writes_nothing() {
     silent.comments_down.set(true);
     for f in [lost, short, silent] {
         let before = f.comments.borrow().len();
-        assert!(matches!(f.run(), Outcome::Unreadable(_)));
+        assert!(matches!(f.run().queue_decision(&f, 7, HEAD), Err(KeptSetStop::Unavailable(_))));
         assert_eq!(f.comments.borrow().len(), before);
         assert!(!f.has("loom:blocked"));
     }
@@ -374,6 +389,7 @@ fn the_head_asked_about_must_be_the_live_one() {
     let mut f = Fake::guard();
     f.head = OLD.into();
     assert_eq!(f.run(), Outcome::HeadMoved(OLD.into()));
+    assert_eq!(f.run().queue_decision(&f, 7, HEAD), Err(KeptSetStop::HeadMoved(OLD.into())));
 }
 
 #[test]
@@ -405,6 +421,10 @@ fn the_additive_migrations_class_covers_migrations_alone() {
     assert_eq!(with(class.clone(), vec![file("db/migrations/1.sql")]), None);
     for (key, value) in [
         ("additiveMigrations", json!("true")),
+        ("lockedDepsOnly", json!(true)),
+        ("lockedDepsOnly", json!("false")),
+        ("checkWorkflowSecrets", json!(true)),
+        ("checkWorkflowWriteAll", json!(true)),
         ("conditions", json!(["judgeApproval", "somethingNew"])),
         ("conditions", json!([])),
         ("forbiddenDiffPatterns", json!(["(?!x)y"])),
@@ -575,7 +595,9 @@ fn queue_handoff_retries_failed_label_removal() {
     let failed = f.run().queue_decision(&f, 7, HEAD);
     assert_eq!(
         failed,
-        Err("the protected-file hold could not be ended: label removal failed".into())
+        Err(KeptSetStop::Unavailable(
+            "the protected-file hold could not be ended: label removal failed".into()
+        ))
     );
     assert!(f.has("loom:blocked"));
     assert!(gate_owned(&f.bodies()), "the notice stands until removal succeeds");
@@ -638,6 +660,7 @@ fn a_failed_label_write_is_reported_and_retried_without_a_second_notice() {
         panic!("held")
     };
     assert_eq!(recorded, Err("HTTP 403".into()));
+    assert!(matches!(f.run().queue_decision(&f, 7, HEAD), Err(KeptSetStop::Unavailable(_))));
     let comments = f.comments.borrow().len();
     f.label_fails.set(false);
     f.held();
@@ -686,7 +709,7 @@ fn a_gate_hold_classifies_as_kept_set_and_champions_does_not() {
 #[test]
 fn a_pull_object_missing_a_field_is_not_a_pull() {
     let full = json!({
-        "number": 7, "head": {"sha": HEAD}, "base": {"ref": "main"},
+        "number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": OLD},
         "labels": [{"name": "loom:pr"}], "body": null, "changed_files": 2,
         "user": {"login": "dependabot[bot]", "type": "Bot"},
     });
@@ -725,4 +748,38 @@ fn a_park_added_after_the_early_exception_refuses_the_direct_merge() {
     let park = park_record::render_park(&[], Some("builder"), Some(NOW), Some("waiting"));
     f.body.borrow_mut().push_str(&format!("\n{park}\n"));
     assert!(matches!(f.run().still_own_hold(), Outcome::Held { .. }));
+}
+
+#[test]
+fn a_changed_comparison_invalidates_the_file_list() {
+    for new in [
+        (HEAD, "release", OLD),
+        (HEAD, "main", HEAD),
+        (OLD, "main", OLD),
+    ] {
+        for path in ["README.md", GUARD] {
+            let f = Fake::new(vec![file(path)]);
+            f.after_files.set(Some(new));
+            if new.0 != HEAD {
+                assert_eq!(f.run(), Outcome::HeadMoved(OLD.into()));
+            } else {
+                assert!(matches!(f.run(), Outcome::Unreadable(_)));
+            }
+            assert!(!f.has("loom:blocked"));
+            assert!(f.bodies().is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_newer_human_park_above_the_gate_record_keeps_its_block() {
+    let f = Fake::guard();
+    f.held();
+    f.body.borrow_mut().insert_str(0,
+        "<!-- loom:park Blocked by: (unstated) by=human at=2026-12-24T08:00:00Z reason=\"wait\" -->\n");
+    f.approve(HEAD, "codex");
+    assert!(!own_hold(&f.pull().unwrap(), &f.bodies(), NOW, &|_| false));
+    assert!(matches!(f.run().still_own_hold(), Outcome::Held { .. }));
+    f.run().queue_decision(&f, 7, HEAD).unwrap();
+    assert!(f.has("loom:blocked"));
 }

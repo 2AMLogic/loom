@@ -35,7 +35,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-merge-pr-kept-set.XXXXXX")"
 trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT
 
 FUNCS="$WORK/funcs.sh"
-for fn in _admit_kept_set_hold _check_kept_set _record_merge_decision; do
+for fn in _admit_kept_set_hold _check_kept_set _record_merge_decision _check_merge_comparison; do
     awk -v fn="$fn" '$0 == fn "() {" { on=1 } on { print } on && /^}$/ { exit }' "$MERGE_PR_SRC" > "$WORK/$fn"
     [[ -s "$WORK/$fn" ]] || { echo "FATAL: could not extract $fn" >&2; exit 2; }
     cat "$WORK/$fn" >> "$FUNCS"
@@ -109,9 +109,9 @@ make_stub() {
         echo '#!/usr/bin/env bash'
         echo "printf '%s\n' \"\$*\" >> '$WORK/argv'"
         case "$1" in
-            ok)        echo "printf 'LOOM-KEPT-SET-OK settles=false\n<!-- loom:merge-decision head=deadbeef kept-set=none -->\nMerged.\n'" ;;
-            settles)   echo "printf 'LOOM-KEPT-SET-OK settles=true\n<!-- loom:merge-decision head=deadbeef kept-set=two-runtimes -->\n'" ;;
-            bare)      echo "echo 'LOOM-KEPT-SET-OK settles=false'" ;;
+            ok)        echo "printf 'LOOM-KEPT-SET-OK settles=false base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ref=main\n<!-- loom:merge-decision head=deadbeef kept-set=none -->\nMerged.\n'" ;;
+            settles)   echo "printf 'LOOM-KEPT-SET-OK settles=true base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ref=main\n<!-- loom:merge-decision head=deadbeef kept-set=two-runtimes -->\n'" ;;
+            bare)      echo "echo 'LOOM-KEPT-SET-OK settles=false base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ref=main'" ;;
             held)      echo "printf 'LOOM-KEPT-SET-HELD\nMerge held: PR #7 changes protected files.\n'; exit 10" ;;
             unreadable) echo "printf 'LOOM-KEPT-SET-UNREADABLE\nHTTP 502\n'; exit 5" ;;
             moved)     echo "printf 'LOOM-KEPT-SET-HEAD-MOVED cafef00d\nhead moved\n'; exit 3" ;;
@@ -179,6 +179,19 @@ done
 LOOM_DAEMON_BIN="$WORK/no-such-daemon" run_gate
 assert_eq 1 "$LAST_RC" "no daemon at all -> refused"
 assert_not_merged "no daemon"
+
+# Use the admission from the stub and then change one side of its base pair.
+forge_get_pr_nocache() { jq -n --arg ref "$ref" --arg sha "$sha" '{base: {$ref, $sha}}'; }
+GH=gh; LOOM_DAEMON_BIN="$(make_stub ok)" _check_kept_set
+for comparison in same retarget advance; do
+    ref=main; sha=$_KEPT_SET_BASE_SHA; rc=0
+    case "$comparison" in retarget) ref=other ;; advance) sha=bbbbbbb ;; esac
+    (_check_merge_comparison) || rc=$?
+    if [[ "$comparison" == same ]]; then assert_eq 0 "$rc" "same base comparison passes"
+    else assert_eq 5 "$rc" "$comparison invalidates the checked comparison"; fi
+done
+grep -A1 '^for MERGE_ATTEMPT ' "$MERGE_PR_SRC" | grep -q '^  _check_merge_comparison$' ||
+    fail "every shell merge attempt must check the protected-file comparison"
 
 echo "Testing --dry-run and --release-hold..."
 DRY_RUN=true

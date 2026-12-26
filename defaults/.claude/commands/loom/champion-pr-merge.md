@@ -3942,7 +3942,8 @@ case "$MERGE_RC ${QOUT%%$'\n'*}" in "0 "*) ;; # direct: merge-pr.sh below
   "7 LOOM-MERGE-QUEUE-"MERGED*) echo "$QOUT (rc=$QRC)" ;; # queue protocol working: silent
   # #16588: this session's checkout cannot resolve or probe the status broker the repository requires — a placement miss. Nothing was granted, posted or enqueued, and the PR is not the problem: no PR notice. Single-PR step: outcome=requeued reason=broker_unavailable.
   "7 LOOM-MERGE-QUEUE-REFUSED pr=$PR_NUMBER reason=broker_unavailable") MERGE_RC=7; echo "CHAMPION-MERGE-QUEUE-BROKER-UNAVAILABLE pr=$PR_NUMBER: $(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')(rc=$QRC)" ;;
-  # #17672: the protected-file gate refused, and a hold it recorded is already on the PR: no second notice.
+  "7 LOOM-MERGE-QUEUE-REFUSED pr=$PR_NUMBER reason=head_moved") MERGE_RC=8; echo "$QOUT" ;;
+  # A recorded protected-file hold already has a notice.
   "7 LOOM-MERGE-QUEUE-REFUSED pr=$PR_NUMBER reason=kept_set") MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: $(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')(rc=$QRC)" ;;
   *) QWHY="$(printf '%s' "$QOUT" | head -n2 | tr '\n' ' ')$QWHY (rc=$QRC)" # a stall: surface it, 1 notice/head+reason
      QH=$(printf '%s' "$QWHY" | cksum | cut -d' ' -f1) # a changed reason on the same head posts a new notice (#13357)

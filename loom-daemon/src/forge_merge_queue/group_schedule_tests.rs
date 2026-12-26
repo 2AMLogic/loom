@@ -31,6 +31,7 @@ use crate::workspace_registry::{WorkspaceRegistry, REGISTRY_PATH_ENV};
 use crate::write_scope_test_support::WritableRoot;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const GROUP: &str = "9999999999999999999999999999999999999999";
 const NEVER: fn() -> bool = || false;
 
@@ -106,7 +107,7 @@ impl Fixture {
         fx.write(
             "pull",
             &json!({"number": 1, "state": "open", "merged": false, "head": {"sha": HEAD},
-                    "base": {"ref": "main"}, "labels": [{"name": "loom:pr"}],
+                    "base": {"ref": "main", "sha": BASE}, "labels": [{"name": "loom:pr"}],
                     "changed_files": 1, "comments": 2})
             .to_string(),
         );

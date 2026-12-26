@@ -29,7 +29,7 @@ use super::authz::{
     CheckConclusion, DenyReason, HandoffError, Revocation, REQUIRED_CHECK_CONTEXT,
 };
 use super::events::{secs_between, EventKind, EventSink, QueueEvent};
-use super::forge::{latest_approval_at, read_facts, LifecycleForge, RemovalEvent};
+use super::forge::{latest_approval_at, read_facts, KeptSetStop, LifecycleForge, RemovalEvent};
 use super::grants::{marker_re, CommentGrantStore, GrantRecord};
 use super::group_authz::StatusApi;
 use super::mode::MergeMode;
@@ -512,7 +512,7 @@ pub enum HandoffFailure {
     AuthzCheckNotRequired { required: Vec<String> },
     /// The protected-file gate refused (#17672); nothing was granted. The
     /// hold is on the PR, or the text says why it is not.
-    KeptSet(String),
+    KeptSet(KeptSetStop),
     /// The authorization protocol refused or rolled back.
     Authz(HandoffError),
     /// The `Enqueued` record could not be written. `sweep` finds queued PRs
@@ -577,19 +577,17 @@ pub const BROKER_UNAVAILABLE_CODE: &str = "BROKER_UNAVAILABLE";
 pub const KEPT_SET_REASON: &str = "kept_set";
 
 impl HandoffFailure {
-    /// The typed `reason=` token a Champion names for this failure (#16588):
-    /// `Some("broker_unavailable")` when the status broker the target
-    /// requires could not be resolved or probed in this execution context —
-    /// a session-placement miss, never `unspecified`;
-    /// [`KEPT_SET_REASON`] when the protected-file gate refused (#17672),
-    /// which has already said so on the PR; `None` otherwise.
+    /// Champion reports a confirmed protected-file hold, refreshes a moved
+    /// head, and retries missing evidence or an unavailable status broker.
     #[must_use]
     pub fn stop_reason(&self) -> Option<&'static str> {
         match self {
             HandoffFailure::Authz(HandoffError::BrokerUnavailable(_)) => {
                 Some(super::status_route::BROKER_UNAVAILABLE_REASON)
             }
-            HandoffFailure::KeptSet(_) => Some(KEPT_SET_REASON),
+            HandoffFailure::KeptSet(KeptSetStop::Held(_)) => Some(KEPT_SET_REASON),
+            HandoffFailure::KeptSet(KeptSetStop::Unavailable(_)) => Some("kept_set_unavailable"),
+            HandoffFailure::KeptSet(KeptSetStop::HeadMoved(_)) => Some("head_moved"),
             _ => None,
         }
     }
@@ -637,7 +635,7 @@ pub fn handoff_noting(
         .kept_set_handoff(pr, approved_sha)
         .map_err(HandoffFailure::KeptSet)?;
     let store = ctx.store("handoff-rollback");
-    let out = authorize_and_enqueue(
+    let authorized = authorize_and_enqueue(
         ctx.mode,
         ctx.execution_enabled,
         ctx.queue,
@@ -670,7 +668,7 @@ pub fn handoff_noting(
             return Err(HandoffFailure::Telemetry { error, revoked });
         }
     }
-    if matches!(out, EnqueueOutcome::Enqueued { .. }) {
+    if authorized.grant_written || matches!(authorized.queue, EnqueueOutcome::Enqueued { .. }) {
         if let Err(e) = ctx.forge.post_comment(pr, &decision) {
             let why = format!(
                 "merge-queue: PR #{pr} is queued, but its merge decision was NOT recorded: {e}"
@@ -679,7 +677,7 @@ pub fn handoff_noting(
             *unrecorded = Some(why);
         }
     }
-    Ok(out)
+    Ok(authorized.queue)
 }
 
 /// One audit line for a transition comment.

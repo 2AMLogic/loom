@@ -71,6 +71,26 @@ pub struct TrustedComment {
     pub created_at: Option<String>,
 }
 
+/// Why the protected-file gate stopped this queue handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptSetStop {
+    /// The protected-file hold stands on this PR.
+    Held(String),
+    /// The PR comparison, evidence or required hold write was unavailable.
+    Unavailable(String),
+    /// The approved head no longer names the PR's head.
+    HeadMoved(String),
+}
+
+impl std::fmt::Display for KeptSetStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(why) | Self::Unavailable(why) => f.write_str(why),
+            Self::HeadMoved(head) => write!(f, "the PR head moved to {head}"),
+        }
+    }
+}
+
 /// Forge operations outside the queue API. Implementations must not put a
 /// credential in any error text.
 pub trait LifecycleForge {
@@ -132,7 +152,7 @@ pub trait LifecycleForge {
     /// # Errors
     ///
     /// Why the PR may not be handed off.
-    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, String>;
+    fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, KeptSetStop>;
 }
 
 fn has(labels: &[String], wanted: &[&str]) -> bool {

@@ -71,6 +71,7 @@ pub(crate) struct Pull {
     pub number: u64,
     pub head: String,
     pub base_ref: String,
+    pub base_sha: String,
     pub labels: Vec<String>,
     pub body: String,
     pub author: String,
@@ -87,7 +88,14 @@ impl Pull {
             head: text("/head/sha")
                 .filter(|h| h.len() >= 7 && h.bytes().all(|b| b.is_ascii_hexdigit()))?
                 .to_string(),
-            base_ref: text("/base/ref").filter(|b| !b.is_empty())?.to_string(),
+            base_ref: text("/base/ref")
+                .filter(|b| {
+                    !b.is_empty() && !b.chars().any(|c| c.is_control() || c.is_whitespace())
+                })?
+                .to_string(),
+            base_sha: text("/base/sha")
+                .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
+                .to_owned(),
             labels: v
                 .get("labels")?
                 .as_array()?
@@ -256,17 +264,36 @@ pub(crate) fn evaluate(src: &dyn Source, head: &str) -> Evaluation {
     if !pull.head.eq_ignore_ascii_case(head) {
         return done(Decision::HeadMoved(pull.head.clone()), Some(pull), None);
     }
+    let (decision, bodies) = evaluate_comparison(src, &pull);
+    // The forge pages files by PR number. A retarget can change the diff
+    // without moving the head or changing the file count. Fence all evidence
+    // reads before accepting the decision or writing its hold.
+    let decision = match src.pull() {
+        Err(e) => Decision::Unreadable(format!("the PR comparison could not be rechecked: {e}")),
+        Ok(now) if now.head != pull.head => Decision::HeadMoved(now.head),
+        Ok(now) if now.base_ref != pull.base_ref || now.base_sha != pull.base_sha => {
+            Decision::Unreadable("the PR base changed while reading the comparison".into())
+        }
+        Ok(now) if now != pull => {
+            Decision::Unreadable("PR metadata changed while reading protected-file evidence".into())
+        }
+        Ok(_) => decision,
+    };
+    done(decision, Some(pull), bodies)
+}
+
+fn evaluate_comparison(src: &dyn Source, pull: &Pull) -> (Decision, Option<Vec<String>>) {
     let files = match src.files() {
         Ok(f) => Some(f),
         Err(ListError::Truncated) => None,
         Err(ListError::Fetch(e)) => {
             let why = format!("the PR's file list could not be read: {e}");
-            return done(Decision::Unreadable(why), Some(pull), None);
+            return (Decision::Unreadable(why), None);
         }
     };
     let kept = match &files {
         Some(list)
-            if pull.changed_files.is_some_and(|n| list.len() < n)
+            if pull.changed_files.is_some_and(|n| list.len() != n)
                 || list.is_empty() && pull.changed_files != Some(0) =>
         {
             let why = format!(
@@ -275,24 +302,24 @@ pub(crate) fn evaluate(src: &dyn Source, head: &str) -> Evaluation {
                 pull.changed_files
                     .map_or_else(|| "an unknown number of".to_string(), |n| n.to_string())
             );
-            return done(Decision::Unreadable(why), Some(pull), None);
+            return (Decision::Unreadable(why), None);
         }
         Some(list) => kept_files(list),
         None => Vec::new(),
     };
     if files.is_some() && kept.is_empty() {
-        return done(Decision::Admit(Basis::NoKeptFile), Some(pull), None);
+        return (Decision::Admit(Basis::NoKeptFile), None);
     }
     let comments = match src.comments() {
         Ok(c) => c,
         Err(e) => {
             let why = format!("the PR's trusted comments could not be read: {e}");
-            return done(Decision::Unreadable(why), Some(pull), None);
+            return (Decision::Unreadable(why), None);
         }
     };
-    let decision = decide_protected(src, &pull, files.as_deref(), kept, &comments);
+    let decision = decide_protected(src, pull, files.as_deref(), kept, &comments);
     let bodies = crate::comment_trust::records::bodies(&comments);
-    done(decision, Some(pull), Some(bodies))
+    (decision, Some(bodies))
 }
 
 fn decide_protected(
@@ -386,12 +413,10 @@ fn released(src: &dyn Source, pull: &Pull, comments: &[Value]) -> Option<Basis> 
 fn release_in(comment: &Value) -> Option<(String, String)> {
     let text = |p: &str| comment.pointer(p).and_then(Value::as_str);
     let (body, login) = (text("/body")?, text("/user/login")?);
-    let (mut fenced, mut found, mut rest) = (false, None, Vec::new());
-    for line in body.lines().map(str::trim) {
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
-        }
-        match released_head(line).filter(|_| !fenced) {
+    let visible = park_record::blank_block_code(body);
+    let (mut found, mut rest) = (None, Vec::new());
+    for line in visible.lines().map(str::trim) {
+        match released_head(line) {
             Some(head) => found = Some(head.to_string()),
             None => rest.push(line),
         }
@@ -592,7 +617,8 @@ fn hold_cleanup(
     let Some(park) = records.iter().rposition(champion_hold::is_hold_record) else {
         return HoldCleanup::None;
     };
-    if records[park].reason.as_deref() != Some(champion_hold::MERGE_RISK_HOLD_REASON)
+    if champion_hold::superseding_park(&pull.body)
+        || records[park].reason.as_deref() != Some(champion_hold::MERGE_RISK_HOLD_REASON)
         || records[park + 1..]
             .iter()
             .any(|r| match (&r.blocker, &r.transient) {

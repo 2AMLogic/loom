@@ -17,8 +17,8 @@ use super::authz::{
 };
 use super::events::{EventKind, EventSink, FileEventSink, MemoryEventSink, QueueEvent};
 use super::forge::{
-    latest_approval_at, read_facts, GroupRun, LifecycleForge, PrSnapshot, RemovalEvent,
-    TrustedComment,
+    latest_approval_at, read_facts, GroupRun, KeptSetStop, LifecycleForge, PrSnapshot,
+    RemovalEvent, TrustedComment,
 };
 use super::grants::{latest_record, GrantRecord};
 use super::group_authz::{StatusApi, StatusState};
@@ -311,14 +311,17 @@ impl LifecycleForge for Gh {
     fn kept_set_held(&self, _pr: u32, _head: &str) -> Result<bool, String> {
         self.kept_set.borrow().clone()
     }
-    fn kept_set_handoff(&self, _pr: u32, head: &str) -> Result<String, String> {
+    fn kept_set_handoff(&self, _pr: u32, head: &str) -> Result<String, KeptSetStop> {
+        if self.head.borrow().as_str() != head {
+            return Err(KeptSetStop::HeadMoved(self.head.borrow().clone()));
+        }
         match self.kept_set.borrow().clone() {
             Ok(false) => Ok(format!("<!-- loom:merge-decision head={head} kept-set=none -->")),
             Ok(true) => {
                 self.add_label("loom:blocked");
-                Err("protected files".into())
+                Err(KeptSetStop::Held("protected files".into()))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(KeptSetStop::Unavailable(e)),
         }
     }
 }
@@ -400,7 +403,14 @@ fn a_held_protected_file_pr_is_refused_before_any_grant() {
         assert!(matches!(refused, Err(HandoffFailure::KeptSet(_))));
         assert_eq!(
             super::lifecycle_cli::render_handoff(PR, SHA1, &refused).stdout[0],
-            format!("LOOM-MERGE-QUEUE-REFUSED pr={PR} reason=kept_set")
+            format!(
+                "LOOM-MERGE-QUEUE-REFUSED pr={PR} reason={}",
+                if blocked {
+                    "kept_set"
+                } else {
+                    "kept_set_unavailable"
+                }
+            )
         );
         assert!(gh.queued.borrow().is_none());
         assert!(kinds(&ev).is_empty());
@@ -435,6 +445,40 @@ fn a_queued_merge_records_its_decision_once() {
     assert_eq!(decisions(&gh), 1);
     assert!(matches!(hand(&gh, &ev), Ok(EnqueueOutcome::AlreadyQueued { .. })));
     assert_eq!(decisions(&gh), 1);
+}
+
+#[test]
+fn an_existing_queue_entry_records_a_new_grant_once() {
+    for comment_fails in [false, true] {
+        let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+        hand(&gh, &ev).unwrap();
+        *gh.head.borrow_mut() = SHA2.into();
+        *gh.queued.borrow_mut() = Some(SHA2.into());
+        gh.add_comment(verdict(SHA2), Some(t0()));
+        gh.decision_comment_fails.set(comment_fails);
+        let mut missing = None;
+        let c = ctx(&gh, &ev, MergeMode::Queue, t0());
+        let handoff = handoff_noting(&c, PR, SHA2, &required_ok, &mut missing);
+        assert!(matches!(handoff, Ok(EnqueueOutcome::AlreadyQueued { .. })), "{handoff:?}");
+        assert_eq!(missing.is_some(), comment_fails);
+        assert!(super::lifecycle::handoff(&c, PR, SHA2, &required_ok).is_ok());
+        assert_eq!(
+            gh.count(&format!("loom:merge-decision head={SHA2}")),
+            usize::from(!comment_fails)
+        );
+    }
+}
+
+#[test]
+fn a_moved_handoff_head_requests_a_refresh_without_recording_a_hold() {
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    *gh.head.borrow_mut() = SHA2.into();
+    let result = hand(&gh, &ev);
+    assert!(matches!(result, Err(HandoffFailure::KeptSet(KeptSetStop::HeadMoved(_)))));
+    let report = render_handoff(PR, SHA1, &result);
+    assert_eq!(report.stdout[0], format!("LOOM-MERGE-QUEUE-REFUSED pr={PR} reason=head_moved"));
+    assert!(!gh.has_label("loom:blocked"));
+    assert!(gh.head_status.borrow().is_empty());
 }
 
 #[test]

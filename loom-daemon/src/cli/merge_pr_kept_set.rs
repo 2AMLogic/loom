@@ -3,7 +3,7 @@
 //!
 //! | outcome | first stdout line | exit |
 //! |---|---|---|
-//! | may merge | `LOOM-KEPT-SET-OK settles=<true\|false>`, then the decision comment | 0 |
+//! | may merge | `LOOM-KEPT-SET-OK settles=<true\|false> base=<sha> ref=<name>`, then the decision comment | 0 |
 //! | held | `LOOM-KEPT-SET-HELD`, then why | 10 |
 //! | could not decide, nothing written | `LOOM-KEPT-SET-UNREADABLE`, then why | 5 |
 //! | the head moved | `LOOM-KEPT-SET-HEAD-MOVED <sha>`, then why | 3 |
@@ -84,7 +84,7 @@ impl KeptSetArgs {
             Err(e) => return unreadable(format!("--repo-root: {e}")),
         };
         let gh = crate::gh_invocation::gh_bin();
-        let forge = Forge::new(&gh, &root, &self.repo, self.pr, true);
+        let forge = Forge::new(&gh, &root, &self.repo, self.pr);
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let open = |b: &crate::park_record::BlockerRef| forge.is_open(b);
         if self.own_hold {
@@ -127,13 +127,24 @@ impl KeptSetArgs {
 fn render(outcome: &Outcome, pr: u32, head: &str) -> (String, i32) {
     let why = outcome.refusal(pr);
     match outcome {
-        Outcome::Admitted { basis, cleanup, .. } => {
+        Outcome::Admitted {
+            basis,
+            cleanup,
+            base_ref,
+            base_sha,
+            ..
+        } => {
             let settles = *cleanup != HoldCleanup::None;
             let record = decision_comment(basis, head, settles, false);
             if !matches!(basis, Basis::NoKeptFile) {
                 eprintln!("kept-set gate: PR #{pr} may merge at {head}: {}", basis.token());
             }
-            (format!("LOOM-KEPT-SET-OK settles={settles}\n{record}"), 0)
+            (
+                format!(
+                    "LOOM-KEPT-SET-OK settles={settles} base={base_sha} ref={base_ref}\n{record}"
+                ),
+                0,
+            )
         }
         Outcome::Held { .. } => (format!("LOOM-KEPT-SET-HELD\n{why}"), EXIT_HELD),
         Outcome::Unreadable(_) => (format!("LOOM-KEPT-SET-UNREADABLE\n{why}"), 5),

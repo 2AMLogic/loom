@@ -17,7 +17,7 @@
 //! | `LOOM-MERGE-QUEUE-DROPPED` | 7 | GitHub dropped it; reason commented and routed |
 //! | `LOOM-MERGE-QUEUE-HANDED-OFF` | 7 | enqueued (not merged) |
 //! | `LOOM-MERGE-QUEUE-UNDETERMINED` | 3 | a needed read/write failed: do not merge |
-//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode). `reason=broker_unavailable` (#16588): the status broker the target requires cannot be resolved or probed from this execution context — a placement miss, nothing written; the Champion records `broker_unavailable`, never an unspecified skip. `reason=kept_set` (#17672): the protected-file gate refused; a hold it recorded is already on the PR |
+//! | `LOOM-MERGE-QUEUE-REFUSED` | 1/3/4 | handoff refused (4 = dormant / not queue mode). `reason=broker_unavailable` (#16588): the status broker the target requires cannot be resolved or probed from this execution context — a placement miss, nothing written; the Champion records `broker_unavailable`, never an unspecified skip. `reason=kept_set` (#17672): a protected-file hold stands. `reason=kept_set_unavailable` retries a failed read/write, and `reason=head_moved` requires a fresh evaluation |
 
 use super::authz::{CheckConclusion, HandoffError};
 use super::events::FileEventSink;
@@ -140,7 +140,11 @@ pub fn render_handoff(pr: u32, sha: &str, r: &Result<EnqueueOutcome, HandoffFail
         Err(e) => {
             let code = match e {
                 HandoffFailure::Gate(q) => queue_exit_code(q),
-                HandoffFailure::Preflight(_) => 3,
+                HandoffFailure::Preflight(_)
+                | HandoffFailure::KeptSet(
+                    super::forge::KeptSetStop::Unavailable(_)
+                    | super::forge::KeptSetStop::HeadMoved(_),
+                ) => 3,
                 HandoffFailure::Authz(HandoffError::Enqueue(q)) => queue_exit_code(q),
                 HandoffFailure::Authz(
                     HandoffError::Store(_)

@@ -184,6 +184,14 @@ run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set\nmerge-queue: handoff 
 check "kept_set -> no direct merge, a hold (no stall, no second PR notice), outcome rc=10" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HOLD-SKIP pr=42: LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set" && hasnt STALL && [[ $(ncomments) -eq 0 ]] && has "CHAMPION-MERGE-OUTCOME pr=42 rc=10"'
 
+run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=head_moved\nhead changed\n' '' 3
+check "moved queue head -> re-evaluate the head, no hold or stall" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt HOLD-SKIP && hasnt STALL && has "CHAMPION-MERGE-OUTCOME pr=42 rc=8" && [[ $(ncomments) -eq 0 ]]'
+
+run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42 reason=kept_set_unavailable\nHTTP 502\n' '' 3
+check "unavailable file evidence -> retry and report the stall" \
+  eval 'hasnt DIRECT_MERGE_CALLED && hasnt HOLD-SKIP && has STALL && has "CHAMPION-MERGE-OUTCOME pr=42 rc=7" && [[ $(ncomments) -eq 1 ]]'
+
 reset_comments
 run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42\nmerge-queue: handoff of PR #42 refused: [AUTHZ_REFUSED] denied. Nothing fell back to a direct merge.\n' '' 3
 check "an untyped REFUSED -> still a stall, with one notice" \

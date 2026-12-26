@@ -60,6 +60,16 @@ fn covers(
     read: &dyn Fn(&str) -> Result<String, String>,
     ci_green: &dyn Fn() -> bool,
 ) -> Option<String> {
+    // These opt-ins require proofs for Cargo.toml or workflow files that
+    // an additive SQL proof cannot supply. Skip malformed flags as well.
+    if !matches!(class.get("lockedDepsOnly"), None | Some(Value::Null | Value::Bool(false)))
+        || ["checkWorkflowWriteAll", "checkWorkflowSecrets"]
+            .iter()
+            .any(|key| !matches!(class.get(*key), None | Some(Value::Bool(false))))
+        || !matches!(class.get("criticalFilesOnly"), None | Some(Value::Null | Value::Bool(_)))
+    {
+        return None;
+    }
     let id = class.get("id")?.as_str().filter(|s| !s.is_empty())?;
     let patterns = strings(class, "filePatterns")?;
     let conditions = strings(class, "conditions")?;
