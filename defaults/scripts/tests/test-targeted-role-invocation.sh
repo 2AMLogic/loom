@@ -148,12 +148,12 @@ check_champion() {
     expect "$where champion: size alone never holds"              "$C" "never size alone"
     expect "$where champion: a hold is sticky"                    "$C" "Holds are sticky"
     expect "$where champion: loom:auto-merge-ok waives merge-risk alone" "$C" "\`loom:auto-merge-ok\` waives merge-risk alone"
-    expect "$where champion: only a fresh PR merges"              "$C" "\`fresh\` from \`loom-daemon champion-hold recency <PR>\`"
+    expect "$where champion: only a fresh PR merges"              "$C" "\`fresh\` from \`loom-daemon champion-hold recency --pr <PR>\`"
     expect "$where champion: recency binds held PRs too"          "$C" "Even if held"
     expect "$where champion: the hold and stale steps are pointed at" "$C" \
-        "Hold, release and \`stale\` steps: \`.claude/commands/loom/champion-pr-merge.md\`"
-    before "$where champion: classify precedes recency"           "$C" "champion-hold classify <PR>" "champion-hold recency <PR>"
-    before "$where champion: recency precedes the merge"          "$C" "champion-hold recency <PR>" "merge-pr.sh <PR> --expected-head"
+        "Hold, release and \`stale\` steps: \`.claude/commands/loom/champion-pr-merge.md\` (Loom source: under \`defaults/\`)"
+    before "$where champion: classify precedes recency"           "$C" "champion-hold classify --pr <PR>" "champion-hold recency --pr <PR>"
+    before "$where champion: recency precedes the merge"          "$C" "champion-hold recency --pr <PR>" "merge-pr.sh <PR> --expected-head"
     before "$where champion: the merge-risk judgement precedes the merge" "$C" "revertability" "merge-pr.sh <PR> --expected-head"
 }
 

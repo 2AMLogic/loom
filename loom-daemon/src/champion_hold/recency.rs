@@ -36,6 +36,9 @@
 //! fails at `-gt 24`, so it fires from 25 h; this check fires up to an hour
 //! sooner, which only routes a PR to Doctor earlier.
 //!
+//! **A date more than [`SKEW_MINUTES`] ahead of the check is an error**, and
+//! so is a stale result from fewer commits than the pull counts.
+//!
 //! **An input that is missing or cannot be parsed is an error, never a
 //! verdict.** The commit or comment that cannot be dated may be the latest
 //! activity, and reading it as absent calls a fresh PR stale. The caller
@@ -49,6 +52,10 @@ pub const RECENCY_SENTINEL: &str = "LOOM-CHAMPION-RECENCY";
 
 /// Hours without real activity after which a PR is stale.
 pub const LIMIT_HOURS: i64 = 24;
+
+/// Clock skew tolerated on an activity date later than the check. A date
+/// further ahead than this says nothing about when the activity happened.
+pub const SKEW_MINUTES: i64 = 5;
 
 /// What makes a trusted comment Champion's own bookkeeping rather than
 /// activity: its markers, its signature, and Loom's PR-lease records.
@@ -160,7 +167,18 @@ pub fn evaluate(
         }
     }
     let age = now - newest.0;
+    // Only the newest date can be furthest ahead. A misconfigured committer
+    // clock would otherwise hold the PR fresh until real time caught up.
+    if age < -chrono::Duration::minutes(SKEW_MINUTES) {
+        return Err("activity date (in the future)");
+    }
     let state = if age > chrono::Duration::hours(LIMIT_HOURS) {
+        // The commit listing stops at 250. A commit it left out may be the
+        // latest activity, so a cut-short listing can prove fresh, not stale.
+        let total = pull.get("commits").and_then(Value::as_u64);
+        if total.is_none_or(|total| total > commits.len() as u64) {
+            return Err("commits (listing incomplete)");
+        }
         State::Stale
     } else {
         State::Fresh

@@ -15,7 +15,8 @@ fn at(offset: Duration) -> String {
 }
 
 fn pull(created: &str) -> Value {
-    json!({"created_at": created, "updated_at": NOW})
+    // No more commits than any listing here holds, so none is cut short.
+    json!({"created_at": created, "updated_at": NOW, "commits": 0})
 }
 
 fn commit(date: &str) -> Value {
@@ -225,6 +226,38 @@ const LONG_FILE: &str =
 /// The short contract the default `auto` profile runs Champion on.
 const CONTRACT: &str = include_str!("../../../../defaults/roles/minimal/champion.md");
 
+#[test]
+fn a_date_in_the_future_is_no_verdict() {
+    let created = at(Duration::days(-3));
+    let skewed = at(Duration::minutes(5));
+    assert!(!stale(&pull(&created), &[commit(&skewed)], &[]));
+    let ahead = at(Duration::minutes(5) + Duration::seconds(1));
+    for (commits, trusted) in [
+        (vec![commit(&ahead)], vec![]),
+        (vec![], vec![comment(&ahead, "hello")]),
+    ] {
+        assert_eq!(
+            evaluate(&pull(&created), &commits, &trusted, now()),
+            Err("activity date (in the future)")
+        );
+    }
+}
+
+#[test]
+fn a_cut_short_commit_listing_never_proves_stale() {
+    let created = at(Duration::days(-3));
+    let listed = [commit(&created)];
+    let mut longer = pull(&created);
+    longer["commits"] = json!(2);
+    let uncounted = json!({"created_at": created});
+    for short in [&longer, &uncounted] {
+        assert_eq!(evaluate(short, &listed, &[], now()), Err("commits (listing incomplete)"));
+    }
+    // What was listed is real activity, so it still proves fresh.
+    let recent = [commit(&at(Duration::hours(-1)))];
+    assert!(!stale(&longer, &recent, &[]));
+}
+
 /// The long file's recency window and its bookkeeping exclusion, so the two
 /// statements of the rule cannot drift apart unnoticed.
 #[test]
@@ -260,9 +293,9 @@ fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
         "never size alone",
         "Holds are sticky",
         "`loom:auto-merge-ok` waives merge-risk alone",
-        "`fresh` from `loom-daemon champion-hold recency <PR>`",
+        "`fresh` from `loom-daemon champion-hold recency --pr <PR>`",
         "Even if held",
-        "Hold, release and `stale` steps: `.claude/commands/loom/champion-pr-merge.md`",
+        "Hold, release and `stale` steps: `.claude/commands/loom/champion-pr-merge.md` (Loom source: under `defaults/`)",
     ] {
         assert!(
             CONTRACT.contains(text),
@@ -271,8 +304,8 @@ fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
         );
     }
     let at = |text: &str| CONTRACT.find(text).expect(text);
-    let classify = at("champion-hold classify <PR>");
-    let recency = at("champion-hold recency <PR>");
+    let classify = at("champion-hold classify --pr <PR>");
+    let recency = at("champion-hold recency --pr <PR>");
     let merge = at("merge-pr.sh <PR> --expected-head");
     assert!(
         classify < recency && recency < merge,

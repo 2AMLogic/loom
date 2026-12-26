@@ -139,13 +139,13 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// so the provisional floor is 0.20.178 (`VERSION` + 1, #14985).
 /// The short Champion contract (`defaults/roles/minimal/champion.md`), the
 /// one the default `auto` profile runs, gates every merge on
-/// `champion-hold recency` (#17869). Daemon 0.20.187 lacks the verb, so the
-/// provisional floor is 0.20.188 (`VERSION` + 1, #14985).
+/// `champion-hold recency` (#17869). Daemon 0.20.188 lacks the verb, so the
+/// provisional floor is 0.20.189 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.188";
+pub const REQUIRES_DAEMON: &str = "0.20.189";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.

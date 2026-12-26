@@ -69,7 +69,7 @@ fn ago(offset: Duration) -> String {
 /// The REST pull object of PR #2.
 fn pull(created: &str, updated: &str) -> String {
     format!(
-        r#"{{"number":2,"state":"open","created_at":"{created}","updated_at":"{updated}","head":{{"sha":"abc"}}}}"#
+        r#"{{"number":2,"state":"open","created_at":"{created}","updated_at":"{updated}","commits":2,"head":{{"sha":"abc"}}}}"#
     )
 }
 
@@ -248,7 +248,7 @@ fn a_trusted_comment_is_activity() {
 fn the_creation_time_is_the_floor() {
     let created = ago(CREATED);
     let fx = Fixture {
-        pull: pull(&created, &ago(Duration::minutes(1))),
+        pull: pull(&created, &ago(Duration::minutes(1))).replace("\"commits\":2", "\"commits\":0"),
         commits: commits(&[]),
         comments: listing(&[]),
     };
@@ -275,10 +275,46 @@ fn an_unreadable_input_fails_safe() {
     let (out, _) = run(&fx, &[]);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(stdout(&out), "");
+    // A listing shorter than the pull's count may omit the latest commit.
+    let mut fx = quiet_pr();
+    fx.commits = commits(&[&ago(CREATED)]);
+    let (out, _) = run(&fx, &[]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(stdout(&out), "");
     // Nor one the pull object leaves undated.
     let mut fx = quiet_pr();
     fx.pull = r#"{"number":2,"state":"open"}"#.to_string();
     let (out, _) = run(&fx, &[]);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(stdout(&out), "");
+}
+
+/// Every `champion-hold` command the short contract spells must parse: a
+/// positional PR number exits 2 and Champion gets no decision.
+#[test]
+fn the_short_contract_commands_parse() {
+    let contract = include_str!("../../defaults/roles/minimal/champion.md");
+    let mut seen = 0;
+    for span in contract.split('`') {
+        let Some(args) = span.strip_prefix("loom-daemon champion-hold ") else {
+            continue;
+        };
+        let args = args.replace("<PR>", "2");
+        let dir = tempfile::tempdir().unwrap();
+        // A `gh` that always fails: the command runs as far as its first
+        // read, and only clap's rejection of the arguments exits 2.
+        let out = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .arg("champion-hold")
+            .args(args.split(' '))
+            .args(["--repo", "acme/widgets"])
+            .current_dir(dir.path())
+            .env("LOOM_GH_BIN", "false")
+            .env("LOOM_FORGE_TYPE", "github")
+            .env("LOOM_WORKSPACES_PATH", dir.path().join("workspaces.json"))
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(2), "{args}: {}", String::from_utf8_lossy(&out.stderr));
+        seen += 1;
+    }
+    assert_eq!(seen, 3, "classify, recency and ratification");
 }

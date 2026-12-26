@@ -371,8 +371,8 @@ fn recency_line(t: &TargetArgs, root: &Path) -> String {
     let fail = |what: &str| -> ! { unreadable("recency", t.pr, what) };
     let pull = TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), root)
         .unwrap_or_else(|| fail("pull"));
-    // A listing cut short (the endpoint stops at 250 commits) can only date
-    // the PR too early, never too late, so it errs toward stale.
+    // The endpoint stops at 250 commits; `evaluate` refuses a stale verdict
+    // from a listing shorter than the pull's own count.
     let path = format!("repos/{repo}/pulls/{}/commits", t.pr);
     let listing = read("champion_hold.recency_commits", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("commits"));
