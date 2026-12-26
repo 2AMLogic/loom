@@ -22,8 +22,10 @@
 //! the installer copies it dereferenced, and the forge reports the link as a
 //! file carrying the link's own blob (#16338). A removal the strict proof
 //! admits is likewise no byte-copy: it must be exactly the retirement the
-//! installer itself makes ([`retired_removal`], #16535). Every read that
-//! fails, and every surprise, is `NotEligible`: the proof fails closed.
+//! installer itself makes ([`retired_removal`] for a listed payload path,
+//! [`retired_skill_removal`] for a generated skill, [`retired_page_removal`]
+//! for a page beside one). Every read that fails, and every surprise, is
+//! `NotEligible`: the proof fails closed.
 //!
 //! Champion's `resync_waiver_eval` calls this through
 //! `loom-daemon forge resync-waiver`, so the daemon and Champion hold one
@@ -159,14 +161,20 @@ const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
 /// The retired payload list (#5981) at the tag: the report-relative paths
 /// `resync-installed.sh`'s `remove_retired_files` deletes from an installed
 /// repo. One of the two sources that vouch for a removal (#16535); the other
-/// is a marker-carrying generated skill mirror under [`SKILLS_UPSTREAM`] whose
-/// source was retired ([#16670]).
+/// is a marker-carrying file under [`SKILLS_UPSTREAM`] — a generated skill's
+/// `SKILL.md` whose skill was retired ([#16670]), or a page beside it that the
+/// release no longer ships ([#17871]).
 const RETIRED_LIST: &str = "defaults/.loom-retired.list";
 
 /// The upstream directory holding generated `.agents/skills/loom-<name>/SKILL.md`
-/// mirrors (#8673). `retire_agent_skills` (#12507) acts only when this tree
-/// exists in the release.
+/// mirrors (#8673) and their pages. `retire_agent_skills` (#12507) acts only
+/// when this tree exists in the release.
 const SKILLS_UPSTREAM: &str = "defaults/.agents/skills";
+
+/// The function through which `retire_agent_skills` makes a removal. Only
+/// the installer since #17871 defines it: before that, the pass deleted a
+/// `SKILL.md` alone and kept every page beside it.
+const PAGE_REMOVAL: &str = "retire_agent_skill_file";
 
 /// The git tree modes of a regular file. The installer removes nothing else:
 /// a symlink (`120000`) it skips, keeping the consumer's link.
@@ -1271,6 +1279,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // be proved against it (#16535).
     let mut retired = None;
     let mut release_skills: Option<Result<(), String>> = None;
+    let mut retires_pages: Option<Result<(), String>> = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -1331,10 +1340,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             continue;
         }
         // A removal is no byte-copy of anything: it is admitted on being
-        // exactly the retirement the installer makes (#16535) — either a
-        // listed payload path from `defaults/.loom-retired.list` or a
-        // marker-carrying generated `.agents/skills/loom-<name>/SKILL.md`
-        // mirror whose skill directory is gone at the tag (#12507, #16670).
+        // exactly the retirement the installer makes (#16535) — a listed
+        // payload path from `defaults/.loom-retired.list`, a marker-carrying
+        // generated `.agents/skills/loom-<name>/SKILL.md` mirror whose skill
+        // directory is gone at the tag (#12507, #16670), or a marker-carrying
+        // page beside one that the tag no longer ships (#17871).
         if strict && kind == Kind::Loom && f.status == "removed" {
             if f.previous_filename.is_some() {
                 return no(format!("{} is renamed", f.filename));
@@ -1352,6 +1362,26 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                     return no(why.clone());
                 }
                 if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
+                    return no(why);
+                }
+                retired_removed.push(f.filename.clone());
+                continue;
+            }
+            if let Some((page, skill_md)) = generated_skill_page(&f.filename) {
+                // The same gate, and one of its own: a release whose installer
+                // predates #17871 keeps every page, so it retires none.
+                if let Err(why) =
+                    release_skills.get_or_insert_with(|| release_ships_marked_skill(src, &tag))
+                {
+                    return no(why.clone());
+                }
+                if let Err(why) =
+                    retires_pages.get_or_insert_with(|| release_retires_pages(src, &tag))
+                {
+                    return no(why.clone());
+                }
+                if let Err(why) = retired_page_removal(src, f, &page, &skill_md, &tag, &pr.base_sha)
+                {
                     return no(why);
                 }
                 retired_removed.push(f.filename.clone());
@@ -1582,32 +1612,85 @@ fn retired_removal(
     {
         return Err(format!("{} is removed but {up} still exists at {tag}", f.filename));
     }
+    base_holds_regular_file(src, &f.filename, base)
+}
+
+/// The PR base held a regular file ([`REGULAR`]) at `path`: the installer
+/// skips a symlink (`-L`), keeping a consumer's link, and removes nothing
+/// that is absent or of any other mode. A git tree reaches a path through
+/// tree entries alone, so a regular file there has no symlinked ancestor.
+fn base_holds_regular_file(src: &dyn Source, path: &str, base: &str) -> Result<(), String> {
     if base.is_empty() {
-        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+        return Err(format!("{path} is removed but the PR base is unreadable"));
     }
-    match src.repo_mode(&f.filename, base) {
+    match src.repo_mode(path, base) {
         Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => Ok(()),
-        Ok(Some(mode)) => Err(format!(
-            "{} is removed but the PR base has mode {mode}, not a regular file",
-            f.filename
-        )),
-        Ok(None) => Err(format!("{} is removed but absent at the PR base", f.filename)),
-        Err(e) => Err(format!("{} unreadable at the PR base: {e}", f.filename)),
+        Ok(Some(mode)) => {
+            Err(format!("{path} is removed but the PR base has mode {mode}, not a regular file"))
+        }
+        Ok(None) => Err(format!("{path} is removed but absent at the PR base")),
+        Err(e) => Err(format!("{path} unreadable at the PR base: {e}")),
     }
+}
+
+/// The file at `path` in the PR base carries [`crate::agent_skills::MARKER`]:
+/// Loom generated it, and the consumer never detached it.
+fn base_file_carries_marker(src: &dyn Source, path: &str, base: &str) -> Result<(), String> {
+    let Some(text) = src
+        .repo_text(path, base)
+        .map_err(|e| format!("{path} unreadable at the PR base: {e}"))?
+    else {
+        return Err(format!("{path} is removed but absent at the PR base"));
+    };
+    if !text.contains(crate::agent_skills::MARKER) {
+        return Err(format!(
+            "{path} is removed but the PR base copy carries no {} marker",
+            crate::agent_skills::MARKER
+        ));
+    }
+    Ok(())
+}
+
+/// The `loom-<name>` component of a path under `.agents/skills/`, and what
+/// follows it: `None` for any other shape, or for a name that is not a
+/// skill's (`loom-` and at least one more character, never `.` or `..`).
+fn generated_skill_parts(installed: &str) -> Option<(&str, &str)> {
+    let rest = installed.strip_prefix(".agents/skills/")?;
+    let (name, rest) = rest.split_once('/')?;
+    (name.starts_with("loom-")
+        && name.len() > "loom-".len()
+        && name != "loom-."
+        && name != "loom-..")
+        .then_some((name, rest))
 }
 
 /// The `defaults/.agents/skills/loom-<name>` directory of a generated skill
 /// mirror `.agents/skills/loom-<name>/SKILL.md`, or `None` when `installed`
 /// does not have that exact shape.
 fn generated_skill_dir(installed: &str) -> Option<String> {
-    let rest = installed.strip_prefix(".agents/skills/")?;
-    let name = rest.strip_suffix("/SKILL.md")?;
-    (name.starts_with("loom-")
-        && name.len() > "loom-".len()
-        && !name.contains('/')
-        && name != "loom-."
-        && name != "loom-..")
-        .then(|| format!("{SKILLS_UPSTREAM}/{name}"))
+    let (name, rest) = generated_skill_parts(installed)?;
+    (rest == "SKILL.md").then(|| format!("{SKILLS_UPSTREAM}/{name}"))
+}
+
+/// A page beside a generated skill's `SKILL.md` (#17871):
+/// `.agents/skills/loom-<name>/<path>`, the basename of `<path>` neither
+/// empty nor `SKILL.md` — the installer's walk is `find -type f ! -name
+/// SKILL.md`, so a nested file of that name is never a candidate. The page's
+/// own path under [`SKILLS_UPSTREAM`] at the tag, and the installed path of
+/// the skill's `SKILL.md` it sits beside; `None` when `installed` is not that
+/// shape.
+fn generated_skill_page(installed: &str) -> Option<(String, String)> {
+    let (name, rest) = generated_skill_parts(installed)?;
+    (rest
+        .rsplit('/')
+        .next()
+        .is_some_and(|page| !page.is_empty() && page != "SKILL.md"))
+    .then(|| {
+        (
+            format!("{SKILLS_UPSTREAM}/{name}/{rest}"),
+            format!(".agents/skills/{name}/SKILL.md"),
+        )
+    })
 }
 
 /// The strict Loom proof's admission of a generated agent-skill removal:
@@ -1644,34 +1727,95 @@ fn retired_skill_removal(
     {
         return Err(format!("{} is removed but {skill_dir} still exists at {tag}", f.filename));
     }
-    if base.is_empty() {
-        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
-    }
-    match src.repo_mode(&f.filename, base) {
-        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
-        Ok(Some(mode)) => {
-            return Err(format!(
-                "{} is removed but the PR base has mode {mode}, not a regular file",
-                f.filename
-            ));
-        }
-        Ok(None) => return Err(format!("{} is removed but absent at the PR base", f.filename)),
-        Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
-    }
-    let Some(base_text) = src
-        .repo_text(&f.filename, base)
-        .map_err(|e| format!("{} unreadable at the PR base: {e}", f.filename))?
-    else {
-        return Err(format!("{} is removed but absent at the PR base", f.filename));
-    };
-    if !base_text.contains(crate::agent_skills::MARKER) {
+    base_holds_regular_file(src, &f.filename, base)?;
+    base_file_carries_marker(src, &f.filename, base)
+}
+
+/// A release retires a page only through an installer that makes that
+/// removal ([`release_retires_pages_in`]): read once per proof, from the
+/// installer script at the tag.
+fn release_retires_pages(src: &dyn Source, tag: &str) -> Result<(), String> {
+    let script = src
+        .upstream_text(Kind::Loom, RESYNC_INSTALLED, tag)
+        .map_err(|e| format!("{RESYNC_INSTALLED} unreadable at {tag}: {e}"))?
+        .ok_or_else(|| format!("{RESYNC_INSTALLED} is not a file at {tag}"))?;
+    if !release_retires_pages_in(&script) {
         return Err(format!(
-            "{} is removed but the PR base copy carries no {} marker",
-            f.filename,
-            crate::agent_skills::MARKER
+            "{RESYNC_INSTALLED} at {tag} does not define `{PAGE_REMOVAL}()`: that installer \
+             retires no skill page"
         ));
     }
     Ok(())
+}
+
+/// Whether the installer `script` defines [`PAGE_REMOVAL`]: a line that is
+/// the function's name and nothing but its `() {`.
+pub(crate) fn release_retires_pages_in(script: &str) -> bool {
+    script
+        .lines()
+        .any(|line| line.strip_suffix("() {") == Some(PAGE_REMOVAL))
+}
+
+/// The strict Loom proof's admission of a removed page beside a generated
+/// skill's `SKILL.md` (#17871). `retire_agent_skills` walks every `loom-*`
+/// directory for a file it no longer generates at that path, so the skill
+/// itself may still ship. The proof checks the installer's own predicate,
+/// and is never looser than either installer:
+/// - [`SKILLS_UPSTREAM`] exists at the tag, and `page` does not: any entry
+///   there, a link or a directory included, is a page the release ships;
+/// - the PR base held a regular file at `f.filename` ([`REGULAR`], reached
+///   through tree entries alone, so never under a symlinked directory — the
+///   one case `find` steps over);
+/// - that base file carries [`crate::agent_skills::MARKER`], proving Loom
+///   generated it and the consumer never detached it;
+/// - the skill's own `SKILL.md` (`skill_md`) in the PR base is a regular
+///   file or absent. A directory there makes the skill the workspace's in
+///   both installers, a symlink in the native one (`not_a_file`); the shell
+///   walk's `-f` would follow a link, so on this point the proof is the
+///   stricter of the two.
+///
+/// The release is gated before this: it ships a marker-bearing skill
+/// ([`release_ships_marked_skill`]) and its installer makes this removal
+/// ([`release_retires_pages`]). A pin (including
+/// `agents-skills/loom-<name>/<path>`) is checked before it too, and a
+/// merge-gate path never reaches it.
+fn retired_page_removal(
+    src: &dyn Source,
+    f: &File,
+    page: &str,
+    skill_md: &str,
+    tag: &str,
+    base: &str,
+) -> Result<(), String> {
+    if !src
+        .upstream_exists(Kind::Loom, SKILLS_UPSTREAM, tag)
+        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {SKILLS_UPSTREAM} is absent at {tag}", f.filename));
+    }
+    if src
+        .upstream_exists(Kind::Loom, page, tag)
+        .map_err(|e| format!("{page} unreadable at {tag}: {e}"))?
+    {
+        return Err(format!("{} is removed but {page} still exists at {tag}", f.filename));
+    }
+    if base.is_empty() {
+        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
+    }
+    match src.repo_mode(skill_md, base) {
+        Ok(None) => {}
+        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
+        Ok(Some(mode)) => {
+            return Err(format!(
+                "{} is removed but its skill's {skill_md} has mode {mode} at the PR base, not a \
+                 regular file",
+                f.filename
+            ));
+        }
+        Err(e) => return Err(format!("{skill_md} unreadable at the PR base: {e}")),
+    }
+    base_holds_regular_file(src, &f.filename, base)?;
+    base_file_carries_marker(src, &f.filename, base)
 }
 
 /// How the daemon's attempt to land its own resync PR ended.
@@ -1812,7 +1956,10 @@ pub fn record_comment(
     if !retired_removed.is_empty() {
         let names: Vec<&str> = retired_removed.iter().map(String::as_str).collect();
         except.extend(names.iter().copied());
-        let (skills, listed): (Vec<&str>, Vec<&str>) = names
+        let (pages, rest): (Vec<&str>, Vec<&str>) = names
+            .into_iter()
+            .partition(|p| generated_skill_page(p).is_some());
+        let (skills, listed): (Vec<&str>, Vec<&str>) = rest
             .into_iter()
             .partition(|p| generated_skill_dir(p).is_some());
         if !listed.is_empty() {
@@ -1848,6 +1995,26 @@ pub fn record_comment(
                      `{marker}` at each path, so each is a generated skill mirror \
                      `retire_agent_skills` removes.",
                     backticked(&skills)
+                )
+            });
+        }
+        if !pages.is_empty() {
+            let marker = crate::agent_skills::MARKER;
+            proved.push(if pages.len() == 1 {
+                format!(
+                    "{} is a removal, not a byte-copy: `{SKILLS_UPSTREAM}` at the tag ships no \
+                     such page, the release's installer defines `{PAGE_REMOVAL}()`, and the PR \
+                     base held a regular file carrying `{marker}`, so it is a page of a \
+                     generated skill `retire_agent_skills` removes.",
+                    backticked(&pages)
+                )
+            } else {
+                format!(
+                    "{} are removals, not byte-copies: `{SKILLS_UPSTREAM}` at the tag ships \
+                     none of them, the release's installer defines `{PAGE_REMOVAL}()`, and the \
+                     PR base held a regular file carrying `{marker}` at each path, so each is a \
+                     page of a generated skill `retire_agent_skills` removes.",
+                    backticked(&pages)
                 )
             });
         }
@@ -2104,6 +2271,27 @@ mod glob_tests {
             release_bundle_in("ensure_agents_hooks_json() {\n  jq -n -c '{a: 1}'\n}\n"),
             None
         );
+    }
+
+    /// This release's installer makes the page retirement the proof reads
+    /// ([`release_retires_pages_in`], #17871): a function renamed would
+    /// silently hand every page removal to the ordinary lane.
+    #[test]
+    fn this_release_installer_retires_skill_pages() {
+        let script = include_str!("../../../../defaults/scripts/resync-installed.sh");
+        assert!(
+            release_retires_pages_in(script),
+            "resync-installed.sh no longer defines `retire_agent_skill_file() {{`"
+        );
+        // Only the definition, as a whole line.
+        for not_a_definition in [
+            "# retire_agent_skill_file() {\n",
+            "retire_agent_skill_file () {\n",
+            "retire_agent_skill_file() { x; }\n",
+            "",
+        ] {
+            assert!(!release_retires_pages_in(not_a_definition), "{not_a_definition:?}");
+        }
     }
 }
 

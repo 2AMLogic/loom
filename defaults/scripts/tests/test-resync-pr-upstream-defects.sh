@@ -71,6 +71,14 @@
 #      skips the pinned fork at the base; end to end, the PR is no longer
 #      waived.
 #
+#  11. (#17896) runs a removed page beside a SKILL.md through the classifier
+#      the same way: since #17871 retire_agent_skills() also deletes a
+#      marker-carrying page the release no longer generates, under a skill
+#      that still ships or not. The classifier vouches for it only where that
+#      release's own installer defines the removal; a release from before
+#      #17871, a page still shipped, a base copy that is not a marker-carrying
+#      regular file, a skill the installer leaves alone, or a pin all refuse.
+#
 # Usage: ./.loom/scripts/tests/test-resync-pr-upstream-defects.sh
 
 set -uo pipefail
@@ -266,11 +274,12 @@ assert_eq REPO_OWNED "$(cls_of "$(scope "$HEADROOT" "$CLEAN")" .gitignore)" "a p
 
 # The installer's own pin predicate, extracted verbatim: every spelling it
 # honours, the classifier honours too (#17293). installer_honours <pin-file>
-# <rel> -- yes when is_ignored(), its IGNORE_FILE pointed at <pin-file>, holds
-# the installer back from the rel it asks with.
+# <rel> [<installed>] -- yes when is_ignored(), its IGNORE_FILE pointed at
+# <pin-file>, holds the installer back from the rel (and, where the call site
+# passes one, the installed path) it asks with.
 IS_IGNORED="$(sed -n '/^is_ignored() {$/,/^}$/p' "$RESYNC")"
 [[ -n "$IS_IGNORED" ]] || { echo "FATAL: could not read is_ignored() from $RESYNC" >&2; exit 1; }
-installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
+installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "${@:2}" ) && echo yes || echo no; }
 # is_ignored() takes the entry verbatim and with one leading "./" and then one
 # leading ".loom/" stripped (#6515). The classifier compared it verbatim alone,
 # so a pin the installer honours did not hold the classifier back: for
@@ -802,12 +811,18 @@ MARKER="$(sed -n 's/^AGENT_SKILL_MARKER="\(.*\)"$/\1/p' "$RESYNC")"
 assert_contains "$SHARED_FN" "$MARKER" "the classifier keys on the installer's own ownership marker"
 
 # The release: a marker-carrying generated skill, no list entry for a retired
-# one, and one skill it ships as a directory without a SKILL.md.
+# one, and one skill it ships as a directory without a SKILL.md. Its
+# installer is this repo's own, which since #17871 also removes a page beside
+# a SKILL.md (#17896): the page cases below read that definition.
 REL7="$WORKDIR/release7"
 cp -a "$REL" "$REL7"
 printf -- '---\nname: loom-judge\n---\n%s\njudge skill\n' "$MARKER" > "$REL7/defaults/.agents/skills/loom-judge/SKILL.md"
-mkdir -p "$REL7/defaults/.agents/skills/loom-dir"
+mkdir -p "$REL7/defaults/.agents/skills/loom-dir" "$REL7/defaults/.agents/skills/loom-judge/references" \
+         "$REL7/defaults/scripts"
 printf 'readme\n' > "$REL7/defaults/.agents/skills/loom-dir/README.md"
+printf -- '---\n%s\nshipped page\n' "$MARKER" > "$REL7/defaults/.agents/skills/loom-judge/references/shipped.md"
+cp "$RESYNC" "$REL7/defaults/scripts/resync-installed.sh"
+assert_eq yes "$(grep -qx 'retire_agent_skill_file() {' "$REL7/defaults/scripts/resync-installed.sh" && echo yes)" "fixture: this release's installer defines the page removal (#17871)"
 assert_eq "" "$(grep -n 'skills' "$REL7/defaults/.loom-retired.list")" "fixture: the retired list names no skill (#16670)"
 
 # The consumer, one release behind: a skill the release retires (loom-old),
@@ -815,9 +830,16 @@ assert_eq "" "$(grep -n 'skills' "$REL7/defaults/.loom-retired.list")" "fixture:
 # a consumer-authored and a detached one (no marker: the installer never
 # removes those), and a symlinked skill directory (#16390). The PR head is
 # the installer's own retirement: the file gone, and the emptied directory.
+# Beside them, pages (#17896): one of the skill that stays and one of the
+# skill that goes, each carrying the marker; one under a skill that holds no
+# SKILL.md at all; one the release still ships; a detached one; a symlink; and
+# a page under a skill whose SKILL.md path holds a directory, or a symlink,
+# which a page proof must refuse.
 CS="$WORKDIR/c-skill"; HS="$WORKDIR/p-skill"
-mkdir -p "$CS/.agents/skills/loom-old" "$CS/.agents/skills/loom-judge" "$CS/.agents/skills/loom-dir" \
-         "$CS/.agents/skills/loom-mine" "$CS/.agents/skills/loom-detached" "$CS/.agents/skills/elsewhere"
+mkdir -p "$CS/.agents/skills/loom-old/references" "$CS/.agents/skills/loom-judge/references" \
+         "$CS/.agents/skills/loom-dir" "$CS/.agents/skills/loom-mine" "$CS/.agents/skills/loom-detached" \
+         "$CS/.agents/skills/elsewhere" "$CS/.agents/skills/loom-odd/SKILL.md" "$CS/.agents/skills/loom-odd/references" \
+         "$CS/.agents/skills/loom-weird/references"
 for n in loom-old loom-judge loom-dir; do
     printf -- '---\nname: %s\n---\n%s\nskill\n' "$n" "$MARKER" > "$CS/.agents/skills/$n/SKILL.md"
 done
@@ -825,6 +847,25 @@ printf -- '---\nname: elsewhere\n---\n%s\nskill\n' "$MARKER" > "$CS/.agents/skil
 printf 'mine\n' > "$CS/.agents/skills/loom-mine/SKILL.md"
 printf 'detached\n' > "$CS/.agents/skills/loom-detached/SKILL.md"
 ln -s elsewhere "$CS/.agents/skills/loom-linked"
+printf -- '---\n%s\njudge reference\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/judge-reference.md"
+printf -- '---\n%s\nold reference\n' "$MARKER" > "$CS/.agents/skills/loom-old/references/old-reference.md"
+printf 'no marker here\n' > "$CS/.agents/skills/loom-judge/references/detached.md"
+ln -s ../SKILL.md "$CS/.agents/skills/loom-judge/references/linked-page.md"
+printf 'a directory where the SKILL.md should be\n' > "$CS/.agents/skills/loom-odd/SKILL.md/README.md"
+printf -- '---\n%s\nodd reference\n' "$MARKER" > "$CS/.agents/skills/loom-odd/references/odd-reference.md"
+ln -s ../elsewhere/SKILL.md "$CS/.agents/skills/loom-weird/SKILL.md"
+printf -- '---\n%s\nweird reference\n' "$MARKER" > "$CS/.agents/skills/loom-weird/references/weird-reference.md"
+mkdir -p "$CS/.agents/skills/loom-bare/references"
+printf -- '---\n%s\nbare reference\n' "$MARKER" > "$CS/.agents/skills/loom-bare/references/bare-reference.md"
+# Names holding pathspec characters, each beside a marked sibling the name
+# matches as a pattern; and a name git would display quoted.
+for n in 'pg[1].md' 'st*.md' 'own[1].md'; do
+    printf 'consumer page\n' > "$CS/.agents/skills/loom-judge/references/$n"
+done
+printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/own[1].md"
+for n in pg1.md star.md résumé.md; do
+    printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/$n"
+done
 git -C "$CS" init -q -b main
 git -C "$CS" add -A >/dev/null 2>&1
 git -C "$CS" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
@@ -853,8 +894,8 @@ NOT_RETIRE=(
     $'removed\t.agents/skills/loom-linked/SKILL.md'       # a symlinked skill directory (#16390): the installer steps over it
     $'removed\t.agents/skills/repo/SKILL.md'              # not loom-*
     $'removed\t.agents/skills/elsewhere/SKILL.md'         # not loom-*, though it carries the marker at the base
-    $'removed\t.agents/skills/loom-old/OTHER.md'          # not SKILL.md
-    $'removed\t.agents/skills/loom-old/sub/SKILL.md'      # not directly under the skill directory
+    $'removed\t.agents/skills/loom-old/OTHER.md'          # nothing at the base: a page is proved on its base copy (#17896, below)
+    $'removed\t.agents/skills/loom-old/sub/SKILL.md'      # a nested file named SKILL.md: the page walk is `! -name SKILL.md`
     $'modified\t.agents/skills/loom-old/SKILL.md'         # the exception is for a removal only
 )
 for tsv in "${NOT_RETIRE[@]}"; do
@@ -951,6 +992,115 @@ done
 # names nothing the installer asks for, so it pins nothing.
 printf 'sub/agents-skills/loom-judge/SKILL.md\n' > "$HS/.loom/resync-ignore"
 assert_eq OFF_SURFACE "$(sk_cls $'modified\tsub/.agents/skills/loom-judge/SKILL.md' sub/.agents/skills/loom-judge/SKILL.md)" "a pin matching only after a non-leading .agents/skills/ -> no needle"
+rm -f "$HS/.loom/resync-ignore"
+assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
+
+# ---------------------------------------------------------------------
+# 1d'. A page beside a SKILL.md (#17896). Since #17871 retire_agent_skills()
+# also deletes a marker-carrying file under a `loom-*` directory that the
+# release no longer generates at that path, whether or not the skill still
+# ships. The classifier vouches for that removal on the installer's own
+# predicate and on the release's own installer declaring it.
+# ---------------------------------------------------------------------
+echo "removed generated skill page (#17896)"
+PAGE='.agents/skills/loom-judge/references/judge-reference.md'; RM_PAGE=$'removed\t'"$PAGE"
+OLD_PAGE='.agents/skills/loom-old/references/old-reference.md'; RM_OLD_PAGE=$'removed\t'"$OLD_PAGE"
+assert_eq PAYLOAD "$(sk_cls "$RM_PAGE" "$PAGE")" "a removed page of a skill the release still ships, marker at the diff base -> PAYLOAD (derived, not listed)"
+assert_eq clean "$(last "$(sk "$CLEAN"$'\n'"$RM_PAGE")")" "and a faithful diff with that removal is clean"
+assert_eq PAYLOAD "$(sk_cls "$RM_OLD_PAGE" "$OLD_PAGE")" "a removed page of a skill the release retired whole -> PAYLOAD: the page pass runs before the SKILL.md's"
+BARE_PAGE='.agents/skills/loom-bare/references/bare-reference.md'
+assert_eq PAYLOAD "$(sk_cls $'removed\t'"$BARE_PAGE" "$BARE_PAGE")" "a removed page of a skill that holds no SKILL.md at the base -> PAYLOAD: only one that is something else turns the skill away"
+
+# One removal the installer does not make, each against the fixture.
+NOT_RETIRE_PAGE=(
+    $'removed\t.agents/skills/loom-judge/references/shipped.md'          # the release still ships the page
+    $'removed\t.agents/skills/loom-judge/references/detached.md'         # no marker at the base: consumer-authored or detached
+    $'removed\t.agents/skills/loom-judge/references/linked-page.md'      # a symlink at the base: `find -type f` steps over it
+    $'removed\t.agents/skills/loom-odd/references/odd-reference.md'      # its skill's SKILL.md path is a directory at the base: both installers leave that skill alone
+    $'removed\t.agents/skills/loom-weird/references/weird-reference.md'  # its skill's SKILL.md path is a symlink at the base: the daemon's installer leaves it alone
+    $'removed\t.agents/skills/loom-judge/references/absent.md'           # nothing at the base
+    $'removed\t.agents/skills/loom-mine/references/mine.md'              # a consumer-authored skill: nothing there to prove
+    $'removed\t.agents/skills/repo/references/x.md'                      # not loom-*
+    $'modified\t.agents/skills/loom-judge/references/judge-reference.md' # the exception is for a removal only
+)
+for tsv in "${NOT_RETIRE_PAGE[@]}"; do
+    p="${tsv#*$'\t'}"
+    OUT="$(sk "$tsv")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" "$p")" "$(printf '%s' "$tsv" | tr '\t' ' ') -> OFF_SURFACE"
+    assert_eq dirty "$(last "$OUT")" "and it makes the diff dirty"
+done
+
+# Ownership is read from the removed page alone, its name taken literally.
+for n in 'pg[1].md' 'st*.md'; do
+    p=".agents/skills/loom-judge/references/$n"
+    assert_eq OFF_SURFACE "$(sk_cls $'removed\t'"$p" "$p")" "an unmarked page ($n) with a marked sibling its name matches -> OFF_SURFACE"
+done
+for n in 'own[1].md' résumé.md; do
+    p=".agents/skills/loom-judge/references/$n"
+    assert_eq PAYLOAD "$(sk_cls $'removed\t'"$p" "$p")" "a marked page ($n) -> PAYLOAD"
+    assert_eq 100644 "$(_resync_base_mode "$HS" "$SBASE" "$p")" "and its mode is read ($n)"
+done
+# An absent entry is an empty answer; a tree that cannot be read is a failure.
+assert_eq "0:" "$(m="$(_resync_base_mode "$HS" "$SBASE" .agents/skills/loom-bare/SKILL.md)"; echo "$?:$m")" "an absent entry -> success, empty mode"
+assert_eq "1:" "$(m="$(_resync_base_mode "$HS" "$(printf '0%.0s' {1..40})" "$PAGE")"; echo "$?:$m")" "a failed tree read -> failure, not absence"
+
+# Fail closed on a diff base it cannot read: the page's regular file and its
+# marker are both read there.
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "")" "no diff base given -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "${SBASE:0:12}")" "an abbreviated diff base -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$(printf '0%.0s' {1..40})")" "a diff base the checkout does not have -> OFF_SURFACE"
+
+# A release whose installer predates #17871 keeps every page, whatever its
+# tree lacks: the same tree with the one function gone. The whole-skill
+# removal was always that installer's, and is untouched.
+REL7_OLD="$WORKDIR/release7-pre17871"; cp -a "$REL7" "$REL7_OLD"
+sed '/^retire_agent_skill_file() {$/,/^}$/d' "$REL7/defaults/scripts/resync-installed.sh" > "$REL7_OLD/defaults/scripts/resync-installed.sh"
+assert_eq no "$(grep -qx 'retire_agent_skill_file() {' "$REL7_OLD/defaults/scripts/resync-installed.sh" && echo yes || echo no)" "fixture: the older installer lacks the page removal"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_OLD")" "a release whose installer predates #17871 -> OFF_SURFACE: it would keep the page"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD_PAGE" "$OLD_PAGE" "$SBASE" "$REL7_OLD")" "the same for a page of a retired skill -> OFF_SURFACE"
+assert_eq PAYLOAD "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$REL7_OLD")" "while the whole-skill removal is that installer's own -> PAYLOAD"
+REL7_NOINSTALLER="$WORKDIR/release7-noinstaller"; cp -a "$REL7" "$REL7_NOINSTALLER"
+rm "$REL7_NOINSTALLER/defaults/scripts/resync-installed.sh"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOINSTALLER")" "a release tree with no installer script -> OFF_SURFACE"
+# And the gates the whole-skill removal already answers to.
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOMARKER")" "a release with no marker-carrying skill -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOSKILLS")" "a release without defaults/.agents/skills -> OFF_SURFACE"
+assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$WORKDIR/no-such-release")" "an unreadable release tree -> OFF_SURFACE"
+
+# A pin keeps the page, in every spelling the installer reads. The installer's
+# own retire_agent_skill_file(), extracted verbatim, decides: it passes
+# is_ignored() the report label and the installed path.
+# installer_keeps -- yes when it leaves the pinned page in place.
+RETIRE_FILE="$(sed -n '/^retire_agent_skill_file() {$/,/^}$/p' "$RESYNC")"
+[[ -n "$RETIRE_FILE" ]] || { echo "FATAL: could not read retire_agent_skill_file() from $RESYNC" >&2; exit 1; }
+installer_keeps() {
+    local root="$WORKDIR/keep" rel='loom-judge/references/judge-reference.md'
+    mkdir -p "$root/.agents/skills/${rel%/*}" && printf 'page\n' > "$root/.agents/skills/$rel"
+    # shellcheck disable=SC2034  # read by the two extracted installer functions
+    (
+        eval "$IS_IGNORED"; eval "$RETIRE_FILE"; note() { :; }
+        IGNORE_FILE="$HS/.loom/resync-ignore" WRITE_ROOT="$root" DRY_RUN=0 N_SKIPPED=0 N_REMOVED=0
+        YELLOW='' GREEN='' BOLD=''
+        retire_agent_skill_file "$root/.agents/skills/$rel" "$rel" retired >/dev/null
+    )
+    [[ -f "$root/.agents/skills/$rel" ]] && echo yes || echo no
+}
+rm -f "$HS/.loom/resync-ignore"
+assert_eq no "$(installer_keeps)" "fixture: unpinned, the installer removes the page"
+for pin in '.agents/skills/loom-judge/references/judge-reference.md' \
+           './.agents/skills/loom-judge/references/judge-reference.md' \
+           'agents-skills/loom-judge/references/judge-reference.md' \
+           './agents-skills/loom-judge/references/judge-reference.md' \
+           '.loom/agents-skills/loom-judge/references/judge-reference.md' \
+           './.loom/agents-skills/loom-judge/references/judge-reference.md'; do
+    printf '%s\n' "$pin" > "$HS/.loom/resync-ignore"
+    assert_eq yes "$(installer_keeps)" "fixture: the installer honours the pin ($pin) and keeps the page"
+    OUT="$(sk "$RM_PAGE")"
+    assert_eq REPO_OWNED "$(cls_of "$OUT" "$PAGE")" "a pin ($pin) on the removed page -> REPO_OWNED: the repo's own, not PAYLOAD"
+    assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
+done
+printf 'agents-skills/loom-judge/references/judge-reference.md\n' > "$HS/.loom/resync-ignore"
+assert_eq REPO_OWNED "$(sk_cls $'added\t'"$PAGE" "$PAGE")" "the pin does not depend on the change's status: added -> REPO_OWNED"
 rm -f "$HS/.loom/resync-ignore"
 assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
 

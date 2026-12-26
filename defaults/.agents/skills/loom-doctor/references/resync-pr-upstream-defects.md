@@ -91,10 +91,11 @@ _resync_pins() {
 # _resync_hit <entries> <path> -- succeed when an entry names <path>. Entries
 # may be spelled ".loom/"-relative or repo-relative (#6515), and ".claude/"
 # and ".agents/" paths either way too. Entries are compared as listed: a pin
-# file reaches this through _resync_pins. A generated skill has one name more,
-# the installer's own: resync_agent_skills() hands sync_one() the rel
-# "agents-skills/<name>/SKILL.md", so an entry in that spelling names a
-# ".agents/skills/<name>/SKILL.md" path (#17295). No other path gains one.
+# file reaches this through _resync_pins. A file under `.agents/skills/` has
+# one name more, the installer's own: the skills pass reports it as
+# "agents-skills/<rel>", so an entry in that spelling names the
+# ".agents/skills/<rel>" path (#17295) -- a skill's SKILL.md and a page beside
+# it alike (#17871). No other path gains one.
 _resync_hit() {
   local e l inst="$2"
   [[ "$inst" == .agents/skills/* ]] && inst="agents-skills/${inst#.agents/skills/}"
@@ -288,34 +289,76 @@ _resync_agents_hooks_wiring() {
   return "$rc"
 }
 
+# _resync_base_mode <pr-head-checkout> <diff-base-commit> <path> -- print the
+# git mode of the entry at <path> in <diff-base-commit>, or nothing when the
+# tree holds none; fail when it cannot be read. The path is taken literally,
+# and -z keeps git from quoting it.
+_resync_base_mode() {
+  local entry
+  entry="$(set -o pipefail; git --literal-pathspecs -C "$1" ls-tree -z "$2" -- "$3" 2>/dev/null | tr '\0' '\n')" || return 1
+  printf '%s\n' "${entry%% *}"
+}
+
+# _resync_base_marked <pr-head-checkout> <diff-base-commit> <path> -- the entry
+# at exactly <path> in <diff-base-commit> is a regular file carrying the marker.
+# The blob is named as <commit>:<path>, never a pathspec, which would let a
+# sibling matching <path> as a pattern supply the marker.
+_resync_base_marked() {
+  local mode
+  mode="$(_resync_base_mode "$1" "$2" "$3")" || return 1
+  case "$mode" in 100644|100755) ;; *) return 1 ;; esac
+  (set -o pipefail; git -C "$1" cat-file blob "$2:$3" 2>/dev/null | grep -F -e '<!-- loom-managed-skill -->' >/dev/null)
+}
+
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
 # <path> -- succeed only when <path> is a removal the RELEASE's installer makes
-# itself: what its retire_agent_skills() (#12507) deletes. That set is derived
+# itself: what its retire_agent_skills() deletes. That set is derived
 # (installed minus shipped) and never listed in .loom-retired.list (#16670),
 # because ownership is proven by the marker in the file -- so this is the
-# installer's own predicate, read where the installer reads it: the path is
-# `.agents/skills/loom-<name>/SKILL.md`; the release ships no
-# `defaults/.agents/skills/<name>/` and holds at least one marker-carrying
-# skill (it removes nothing otherwise); the copy at <diff-base-commit> carries
-# the `<!-- loom-managed-skill -->` marker; and no .loom/resync-ignore pin
-# holds it, in any spelling the installer honours (_resync_pins). Nothing
-# from the checkout is executed and nothing is written; one git grep reads
-# the base commit.
+# installer's own predicate, read where the installer reads it. Two shapes:
+#   .agents/skills/loom-<name>/SKILL.md  the skill (#12507): the release
+#                                        ships no defaults/.agents/skills/<name>/
+#   .agents/skills/loom-<name>/<path>    a page beside it, basename not
+#                                        SKILL.md (#17871): the release ships
+#                                        nothing at that path, and its installer
+#                                        defines retire_agent_skill_file() -- one
+#                                        from before #17871 keeps every page
+# Either way the release holds defaults/.agents/skills with at least one
+# marker-carrying skill (it removes nothing otherwise); the copy at
+# <diff-base-commit> carries the `<!-- loom-managed-skill -->` marker; and no
+# .loom/resync-ignore pin holds it, in any spelling the installer honours
+# (_resync_pins). A page is a regular file at the base, under a skill
+# whose SKILL.md there is a regular file or is absent; the installer's walk
+# is `find -type f ! -name SKILL.md`. Nothing
+# from the checkout is executed and nothing is written; a few git reads look
+# at the base commit.
 # Any read failure fails: the caller reads that as not retired.
 _resync_retired_skill() {
-  local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
+  local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name rest s mode valid=0
   local marker='<!-- loom-managed-skill -->'
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
-  [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/SKILL\.md$ ]] || return 1
-  name="${BASH_REMATCH[1]}"
+  [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/(.+)$ ]] || return 1
+  name="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
   [[ -d "$rel/defaults/.agents/skills" ]] || return 1
-  [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
   for s in "$rel"/defaults/.agents/skills/loom-*/SKILL.md; do
     [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
   done
   [[ "$valid" -eq 1 ]] || return 1
-  _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
-  git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
+  if [[ "$rest" == SKILL.md ]]; then
+    [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
+    _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
+    _resync_base_marked "$root" "$base" "$p"
+    return
+  fi
+  # A page. A nested file named SKILL.md is never a candidate.
+  [[ "${rest##*/}" != SKILL.md ]] || return 1
+  # Shipped: a file, a link or a directory at its path.
+  [[ -e "$rel/defaults/.agents/skills/$name/$rest" || -L "$rel/defaults/.agents/skills/$name/$rest" ]] && return 1
+  grep -qx 'retire_agent_skill_file() {' "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1
+  _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "$p" && return 1
+  mode="$(_resync_base_mode "$root" "$base" ".agents/skills/$name/SKILL.md")" || return 1
+  case "$mode" in ''|100644|100755) ;; *) return 1 ;; esac
+  _resync_base_marked "$root" "$base" "$p"
 }
 
 # _resync_upstream_path <installed-path> <mappings...> -- print its defaults/
@@ -377,7 +420,8 @@ resync_pr_title() {
 # cannot classify as resync output is dirty.
 #   PAYLOAD      a copy from the release's installed payload, a
 #                removal its defaults/.loom-retired.list names, a generated
-#                skill the release's installer retires (_resync_retired_skill),
+#                skill, or a page of one, that the release's installer
+#                retires (_resync_retired_skill),
 #                or a `renamed` row whose destination matches the installed
 #                payload byte-for-byte and whose source is a PAYLOAD removal
 #   MANAGED      installer-written housekeeping with no single upstream file,
@@ -462,9 +506,9 @@ SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar 
 # 1. Scope -- every changed file is resync output, none of it the repo's own.
 #    DIFF_BASE is the merge base the PR's file list is measured from, as a full
 #    commit id present in this checkout: a modified .claude/settings.json, an
-#    added or modified .agents/hooks.json, and a removed
-#    .agents/skills/loom-<name>/SKILL.md read it, and an empty or unreadable
-#    one leaves that file OFF_SURFACE.
+#    added or modified .agents/hooks.json, and a removed file under
+#    .agents/skills/loom-<name>/ (a SKILL.md or a page beside it) read it, and
+#    an empty or unreadable one leaves that file OFF_SURFACE.
 BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref)
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$BASE_REF...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
 gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE"
@@ -563,19 +607,24 @@ reads `OFF_SURFACE` and blocks. A pin on the file in any spelling
 skill, and `.loom-retired.list` carries no entry for it (#16670): the set is
 derived, installed minus shipped, because ownership is proven by the
 `<!-- loom-managed-skill -->` marker in the file itself. Since #17871 the same
-pass also deletes a `references/` page of a skill the release still ships, on
-the same marker; `_resync_retired_skill` vouches for the `SKILL.md` shape
-only, so a removed page stays `OFF_SURFACE` and blocks. The classifier mirrors
-that predicate (`_resync_retired_skill`) and reads `PAYLOAD` when the release
-ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` carried
-the marker, and no pin holds it — in any spelling the installer's
-`is_ignored()` honours, which are the spellings `_resync_pins` reads (#17293).
-A release that still ships the skill, a base copy without the marker (a
-consumer-authored or detached skill), or a missing `DIFF_BASE` leaves it
-`OFF_SURFACE`, and a pin on it keeps it the repo's — `REPO_OWNED` in the
-repo-relative spelling and in every spelling the installer honours alike
-(#17295); either way it blocks, as before — the bytes proof alone cannot
-tell that removal from a deletion of the repo's own.
+pass also deletes a page of a skill — any file beside its `SKILL.md` — that
+the release no longer generates, whether or not the skill still ships. The
+classifier mirrors both predicates (`_resync_retired_skill`) and reads
+`PAYLOAD` when the release ships nothing at the file's own path, the copy at
+`DIFF_BASE` carried the marker, and no pin holds it — in any spelling the
+installer's `is_ignored()` honours, which are the spellings `_resync_pins`
+reads (#17293). A page needs three facts more: the release's own installer
+defines `retire_agent_skill_file()` (one from before #17871 keeps every page,
+so its removal is never the resync's work); the page is a regular file at
+`DIFF_BASE`, never a symlink; and its skill's `SKILL.md` there is a regular
+file or absent: both installers leave alone a skill whose `SKILL.md` path
+holds a directory, and the daemon's one a symlink, so the classifier is no
+looser than either. A release that still ships the path, a base copy
+without the marker, or a missing `DIFF_BASE` leaves it `OFF_SURFACE`, and a
+pin on it keeps it the repo's — `REPO_OWNED` in the repo-relative spelling
+and in every spelling the installer honours alike (#17295); either way it
+blocks, as before — the bytes proof alone cannot tell that removal from a
+deletion of the repo's own.
 
 **A pin on a generated skill holds in the installer's own spelling too**
 (#17295). `resync_agent_skills()` hands `sync_one()` the rel
