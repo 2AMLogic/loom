@@ -977,7 +977,9 @@ fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> an
 }
 
 /// Preparation and interrupted removal use reserved, non-ready paths. They
-/// may be skipped only if their real Git directory holds no registrations.
+/// may be skipped only if their real Git directory holds no registrations,
+/// and Loom started removing them or they are no longer a repository: a
+/// session's own checkout can carry such a name.
 fn unregistered_residue(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -996,6 +998,17 @@ fn unregistered_residue(path: &Path) -> bool {
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir())
     {
+        return false;
+    }
+    // A whole-clone removal only starts on a tree-evicted clone and deletes
+    // the marker last.
+    let intact = !repository::is_tree_evicted(path)
+        && repository::worktree_entries(path).is_ok_and(|entries| {
+            entries
+                .first()
+                .is_some_and(|entry| entry.path.canonicalize().ok().as_deref() == Some(path))
+        });
+    if intact {
         return false;
     }
     let registrations = path.join(".git/worktrees");

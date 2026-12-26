@@ -97,6 +97,11 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
         "symlink into the clone",
         "gitfile",
         "core.worktree",
+        "symlink chain through the clone",
+        "directory symlink through the clone",
+        "symlink leaving through the clone",
+        "nested repository's core.worktree",
+        "nested git directory's core.worktree",
     ] {
         for whole in [false, true] {
             let volume = Volume::new();
@@ -138,6 +143,34 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
                 }
                 "core.worktree" => {
                     raw_git(&borrower, &["config", "core.worktree", donor.to_str().unwrap()]);
+                }
+                "symlink chain through the clone" | "directory symlink through the clone" => {
+                    let shared = volume._temp.path().join("shared");
+                    std::fs::create_dir_all(&shared).unwrap();
+                    std::fs::write(shared.join("document"), "shared").unwrap();
+                    let (to, through) = if form.starts_with("directory") {
+                        (shared.clone(), "alias/document")
+                    } else {
+                        (shared.join("document"), "alias")
+                    };
+                    symlink(to, donor.join(".git/alias")).unwrap();
+                    symlink(donor.join(".git").join(through), borrower.join("link")).unwrap();
+                }
+                "symlink leaving through the clone" => {
+                    std::fs::write(volume.root.join("work/document"), "shared").unwrap();
+                    symlink("../donor/.git/../../document", borrower.join("link")).unwrap();
+                }
+                "nested repository's core.worktree" => {
+                    let nested = borrower.join("vendor/lib");
+                    std::fs::create_dir_all(&nested).unwrap();
+                    raw_git(&nested, &["init"]);
+                    raw_git(&nested, &["config", "core.worktree", donor.to_str().unwrap()]);
+                }
+                "nested git directory's core.worktree" => {
+                    let nested = borrower.join("store.git");
+                    raw_git(&borrower, &["init", "--bare", "store.git"]);
+                    raw_git(&nested, &["config", "core.bare", "false"]);
+                    raw_git(&nested, &["config", "core.worktree", "../../donor"]);
                 }
                 _ => unreachable!(),
             }
@@ -194,6 +227,42 @@ fn abandoned_removal_residue_an_unattributed_directory_borrows_from_stays() {
     assert_completed(&outcome);
     assert!(borrowed.join(".git/objects/payload").is_file(), "{outcome:?}");
     assert!(!unused.exists(), "{outcome:?}");
+}
+
+/// A session's own checkout under a reserved name, with no linked worktree,
+/// is not residue; what an interrupted removal left is.
+#[test]
+fn a_checkout_under_a_reserved_name_is_not_swept_as_residue() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let checkouts = [".removing-notes", ".cloning-notes"].map(|name| scratch(&volume, name));
+    let work = volume.root.join("work");
+    // Loom's own, interrupted before it deleted anything but the tree.
+    let (clone, _, _) = volume.additional_clone("gone");
+    let entries = repository::working_tree_entries(&clone).unwrap();
+    repository::evict_working_tree(&clone, &entries).unwrap();
+    let marked = work.join(".removing-gone");
+    std::fs::rename(&clone, &marked).unwrap();
+    // Interrupted while deleting `.git`: no longer a repository.
+    let partial = work.join(".removing-partial");
+    std::fs::create_dir_all(partial.join(".git/objects")).unwrap();
+
+    let outcome = pass(&volume);
+
+    assert_completed(&outcome);
+    for checkout in &checkouts {
+        assert_draft_intact(checkout);
+    }
+    let mut noted = outcome.unattributed.clone();
+    noted.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        noted,
+        [
+            note("work/.cloning-notes", UNSAFE),
+            note("work/.removing-notes", UNSAFE)
+        ]
+    );
+    assert!(!marked.exists() && !partial.exists(), "{outcome:?}");
 }
 
 /// A recorded clone's checkout that sits inside an unattributed directory, is

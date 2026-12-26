@@ -2801,7 +2801,8 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 ///    without a clone is re-cloned too, so this order is safe either way;
 /// 3. the renamed directory is deleted. If that fails, the leftover is
 ///    outside every enumeration and the next pass finishes it through
-///    `sweep_abandoned_removals`.
+///    `sweep_abandoned_removals`. [`TREE_EVICTED_MARKER`] goes last, so
+///    what is left still shows that Loom started removing it.
 ///
 /// Nothing here reads the clone before the rename: the caller measures what
 /// the removal frees and reads its budget before it calls, so no walk of the
@@ -2820,7 +2821,35 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::remove_dir_all(&removing)
+    remove_marked_last(&removing)
+}
+
+/// [`std::fs::remove_dir_all`] on `dir`, keeping [`TREE_EVICTED_MARKER`] until
+/// everything else is gone.
+fn remove_marked_last(dir: &Path) -> std::io::Result<()> {
+    let marker = dir.join(TREE_EVICTED_MARKER);
+    if marker.is_file() {
+        remove_all_but(dir, &marker)?;
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+fn remove_all_but(dir: &Path, keep: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            std::fs::remove_file(path)?;
+        } else if keep.starts_with(&path) {
+            remove_all_but(&path, keep)?;
+        } else {
+            std::fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
@@ -2854,7 +2883,7 @@ pub(super) fn sweep_abandoned_removals(work: &Path, is_protected: &dyn Fn(&Path)
             continue;
         }
         let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
-        match std::fs::remove_dir_all(entry.path()) {
+        match remove_marked_last(&entry.path()) {
             Ok(()) => freed += bytes,
             Err(error) => log::debug!(
                 "seat_reclaim: could not finish removing {}: {error}",

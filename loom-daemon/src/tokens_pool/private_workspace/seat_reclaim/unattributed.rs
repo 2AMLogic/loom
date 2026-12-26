@@ -6,10 +6,10 @@
 //! metadata and symlinks point at elsewhere. Nothing that holds, or sits
 //! inside, one of those paths is removed.
 
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -21,17 +21,28 @@ pub(super) const HELD_REASON: &str = "an unattributed directory contains, owns o
 /// Bound on each Git pointer file the walk reads.
 const POINTER_LIMIT: u64 = 65536;
 
+/// Bound on the symlinks one lookup follows, as the kernel's own.
+const LINK_LIMIT: usize = 40;
+
 /// The paths the volume's unattributed directories hold.
 #[derive(Default)]
-pub(super) struct Holdings(BTreeSet<PathBuf>);
+pub(super) struct Holdings {
+    held: BTreeSet<PathBuf>,
+    /// Symlinks, and directories left again by `..`, that the lookup of a
+    /// held path goes through. Removing something that contains one breaks
+    /// the lookup; what sits beside it inside them is not held.
+    through: BTreeSet<PathBuf>,
+}
 
 impl Holdings {
     /// Whether removing `path`, or anything in it, could take something held:
-    /// a held path is inside it, or it is inside a held path.
+    /// a held path is inside it, it is inside a held path, or the lookup of
+    /// a held path goes through it.
     pub(super) fn touches(&self, path: &Path) -> bool {
-        self.0
+        self.held
             .iter()
             .any(|held| held.starts_with(path) || path.starts_with(held))
+            || self.through.iter().any(|passed| passed.starts_with(path))
     }
 
     /// Add everything the unattributed directory `dir` holds. An error means
@@ -79,14 +90,16 @@ impl Holdings {
                         self.hold(store)?;
                     }
                 } else if kind.is_symlink() {
-                    // A dangling link points at nothing a removal could take,
-                    // and `dir` already holds a target inside it.
-                    if let Ok(target) = path.canonicalize() {
-                        if !target.starts_with(dir) {
-                            self.hold(target)?;
-                        }
+                    self.hold(path.clone())?;
+                    if entry.file_name() == ".git" {
+                        self.configured_worktrees(&path)?;
                     }
                 } else if kind.is_dir() {
+                    if entry.file_name() == ".git" {
+                        // A nested repository's own working tree (a
+                        // `core.worktree` is read below, with its config).
+                        self.hold(current.clone())?;
+                    }
                     if current.file_name() == Some(OsStr::new("worktrees"))
                         && path.join("commondir").symlink_metadata().is_ok()
                     {
@@ -98,7 +111,14 @@ impl Holdings {
                     }
                     pending.push(path);
                 } else if entry.file_name() == ".git" {
-                    self.hold(current.join(pointer(&path, b"gitdir: ")?))?;
+                    let gitdir = current.join(pointer(&path, b"gitdir: ")?);
+                    self.configured_worktrees(&gitdir)?;
+                    self.hold(gitdir)?;
+                } else if (entry.file_name() == "config" || entry.file_name() == "config.worktree")
+                    && current.join("HEAD").is_file()
+                {
+                    // Of any Git directory in here, whatever its layout.
+                    self.configured_worktree(&current, &path)?;
                 } else if entry.file_name() == "commondir" && current.join("HEAD").is_file() {
                     self.hold(current.join(pointer(&path, b"")?))?;
                 }
@@ -107,26 +127,119 @@ impl Holdings {
         Ok(())
     }
 
-    /// Hold `path`, under its own name and its resolved one, along with every
-    /// object store it borrows from, directly or through another.
-    fn hold(&mut self, path: PathBuf) -> Result<()> {
-        let mut pending = vec![path];
-        while let Some(path) = pending.pop() {
-            if let Ok(canonical) = path.canonicalize() {
-                if canonical != path {
-                    pending.push(canonical);
-                }
-            }
-            if !self.0.insert(path.clone()) {
-                continue;
-            }
-            // `path` may be an object store or a Git directory.
-            for objects in [path.clone(), path.join("objects")] {
-                pending.extend(alternates(&objects)?);
+    /// The working trees the Git directory `gitdir`, outside the walk's own
+    /// reach, is configured with.
+    fn configured_worktrees(&mut self, gitdir: &Path) -> Result<()> {
+        for name in ["config", "config.worktree"] {
+            let config = gitdir.join(name);
+            if config.is_file() {
+                self.configured_worktree(gitdir, &config)?;
             }
         }
         Ok(())
     }
+
+    /// Hold the `core.worktree` that `config`, a file of `gitdir`, names. A
+    /// configuration Git cannot read is an error.
+    fn configured_worktree(&mut self, gitdir: &Path, config: &Path) -> Result<()> {
+        let file = config
+            .to_str()
+            .context("non-UTF-8 Git configuration path")?;
+        let value = repository::git(
+            gitdir,
+            &[
+                "config",
+                "--file",
+                file,
+                "--includes",
+                "--type=path",
+                "--null",
+                "--default=",
+                "--get",
+                "core.worktree",
+            ],
+        )
+        .context("read a repository's configured working tree")?;
+        let value = value.strip_suffix('\0').unwrap_or(&value);
+        if !value.is_empty() {
+            self.hold(gitdir.join(value))?;
+        }
+        Ok(())
+    }
+
+    /// Hold `path`, under its own name and its resolved one, along with what
+    /// its lookup goes through and every object store it borrows from,
+    /// directly or through another.
+    fn hold(&mut self, path: PathBuf) -> Result<()> {
+        let mut pending = vec![path];
+        while let Some(path) = pending.pop() {
+            if !self.held.insert(path.clone()) {
+                continue;
+            }
+            let Some(resolved) = self.resolve(&path)? else {
+                continue;
+            };
+            // It may be an object store or a Git directory.
+            for objects in [resolved.clone(), resolved.join("objects")] {
+                pending.extend(alternates(&objects)?);
+            }
+            self.held.insert(resolved);
+        }
+        Ok(())
+    }
+
+    /// Follow `path` one component at a time, noting every symlink of every
+    /// chain and every directory that `..` leaves. `None` when it leads
+    /// nowhere: what the lookup went through is noted all the same.
+    fn resolve(&mut self, path: &Path) -> Result<Option<PathBuf>> {
+        let mut resolved = PathBuf::new();
+        let mut rest: VecDeque<OsString> = parts(path).collect();
+        let mut links = 0;
+        while let Some(part) = rest.pop_front() {
+            if part == ".." {
+                self.through.insert(resolved.clone());
+                resolved.pop();
+                continue;
+            }
+            resolved.push(&part);
+            let metadata = match resolved.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error).context("follow a path it uses"),
+            };
+            if !metadata.is_symlink() {
+                continue;
+            }
+            self.through.insert(resolved.clone());
+            links += 1;
+            if links > LINK_LIMIT {
+                return Ok(None);
+            }
+            let target = std::fs::read_link(&resolved).context("read a symlink it uses")?;
+            resolved.pop();
+            if target.is_absolute() {
+                resolved = PathBuf::new();
+            }
+            for part in parts(&target).collect::<Vec<_>>().into_iter().rev() {
+                rest.push_front(part);
+            }
+        }
+        Ok(Some(resolved))
+    }
+}
+
+/// The components of `path`, without the `.` ones.
+fn parts(path: &Path) -> impl Iterator<Item = OsString> + '_ {
+    path.components()
+        .filter(|part| *part != Component::CurDir)
+        .map(|part| part.as_os_str().to_os_string())
 }
 
 /// The object stores `objects` borrows from, none when it has no list.
