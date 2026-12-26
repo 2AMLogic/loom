@@ -1076,6 +1076,7 @@ RETIRE_FILE="$(sed -n '/^retire_agent_skill_file() {$/,/^}$/p' "$RESYNC")"
 installer_keeps() {
     local root="$WORKDIR/keep" rel='loom-judge/references/judge-reference.md'
     mkdir -p "$root/.agents/skills/${rel%/*}" && printf 'page\n' > "$root/.agents/skills/$rel"
+    # shellcheck disable=SC2034  # read by the two extracted installer functions
     (
         eval "$IS_IGNORED"; eval "$RETIRE_FILE"; note() { :; }
         IGNORE_FILE="$HS/.loom/resync-ignore" WRITE_ROOT="$root" DRY_RUN=0 N_SKIPPED=0 N_REMOVED=0
