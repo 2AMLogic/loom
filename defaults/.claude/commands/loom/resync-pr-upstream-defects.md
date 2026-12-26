@@ -284,18 +284,25 @@ _resync_agents_hooks_wiring() {
   return "$rc"
 }
 
-# _resync_base_mode <pr-head-checkout> <diff-base-commit> <path> -- the git
-# mode of the entry at <path> in <diff-base-commit> ("100644", "100755",
-# "120000", "040000", ...), or empty when nothing is there. Read from the
-# tree, never the working copy, and from the parent's listing: `ls-tree
-# <commit> -- <dir>` names a directory's children, not the directory.
+# _resync_base_mode <pr-head-checkout> <diff-base-commit> <path> -- print the
+# git mode of the entry at <path> in <diff-base-commit>, or nothing when the
+# tree holds none; fail when it cannot be read. The path is taken literally,
+# and -z keeps git from quoting it.
 _resync_base_mode() {
-  local line
-  [[ "$3" == */* ]] || return 0
-  while IFS= read -r line; do
-    [[ "$line" == *$'\t'"${3##*/}" ]] && { printf '%s\n' "${line%% *}"; return 0; }
-  done < <(git -C "$1" ls-tree "$2:${3%/*}" 2>/dev/null)
-  return 0
+  local entry
+  entry="$(set -o pipefail; git --literal-pathspecs -C "$1" ls-tree -z "$2" -- "$3" 2>/dev/null | tr '\0' '\n')" || return 1
+  printf '%s\n' "${entry%% *}"
+}
+
+# _resync_base_marked <pr-head-checkout> <diff-base-commit> <path> -- the entry
+# at exactly <path> in <diff-base-commit> is a regular file carrying the marker.
+# The blob is named as <commit>:<path>, never a pathspec, which would let a
+# sibling matching <path> as a pattern supply the marker.
+_resync_base_marked() {
+  local mode
+  mode="$(_resync_base_mode "$1" "$2" "$3")" || return 1
+  case "$mode" in 100644|100755) ;; *) return 1 ;; esac
+  (set -o pipefail; git -C "$1" cat-file blob "$2:$3" 2>/dev/null | grep -F -e '<!-- loom-managed-skill -->' >/dev/null)
 }
 
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
@@ -335,7 +342,7 @@ _resync_retired_skill() {
   if [[ "$rest" == SKILL.md ]]; then
     [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
     _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
-    git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
+    _resync_base_marked "$root" "$base" "$p"
     return
   fi
   # A page. A nested file named SKILL.md is never a candidate.
@@ -344,11 +351,9 @@ _resync_retired_skill() {
   [[ -e "$rel/defaults/.agents/skills/$name/$rest" || -L "$rel/defaults/.agents/skills/$name/$rest" ]] && return 1
   grep -qx 'retire_agent_skill_file() {' "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1
   _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "$p" && return 1
-  mode="$(_resync_base_mode "$root" "$base" "$p")"
-  case "$mode" in 100644|100755) ;; *) return 1 ;; esac
-  mode="$(_resync_base_mode "$root" "$base" ".agents/skills/$name/SKILL.md")"
+  mode="$(_resync_base_mode "$root" "$base" ".agents/skills/$name/SKILL.md")" || return 1
   case "$mode" in ''|100644|100755) ;; *) return 1 ;; esac
-  git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
+  _resync_base_marked "$root" "$base" "$p"
 }
 
 # _resync_upstream_path <installed-path> <mappings...> -- print its defaults/

@@ -274,11 +274,12 @@ assert_eq REPO_OWNED "$(cls_of "$(scope "$HEADROOT" "$CLEAN")" .gitignore)" "a p
 
 # The installer's own pin predicate, extracted verbatim: every spelling it
 # honours, the classifier honours too (#17293). installer_honours <pin-file>
-# <rel> -- yes when is_ignored(), its IGNORE_FILE pointed at <pin-file>, holds
-# the installer back from the rel it asks with.
+# <rel> [<installed>] -- yes when is_ignored(), its IGNORE_FILE pointed at
+# <pin-file>, holds the installer back from the rel (and, where the call site
+# passes one, the installed path) it asks with.
 IS_IGNORED="$(sed -n '/^is_ignored() {$/,/^}$/p' "$RESYNC")"
 [[ -n "$IS_IGNORED" ]] || { echo "FATAL: could not read is_ignored() from $RESYNC" >&2; exit 1; }
-installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
+installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "${@:2}" ) && echo yes || echo no; }
 # is_ignored() takes the entry verbatim and with one leading "./" and then one
 # leading ".loom/" stripped (#6515). The classifier compared it verbatim alone,
 # so a pin the installer honours did not hold the classifier back: for
@@ -856,6 +857,15 @@ ln -s ../elsewhere/SKILL.md "$CS/.agents/skills/loom-weird/SKILL.md"
 printf -- '---\n%s\nweird reference\n' "$MARKER" > "$CS/.agents/skills/loom-weird/references/weird-reference.md"
 mkdir -p "$CS/.agents/skills/loom-bare/references"
 printf -- '---\n%s\nbare reference\n' "$MARKER" > "$CS/.agents/skills/loom-bare/references/bare-reference.md"
+# Names holding pathspec characters, each beside a marked sibling the name
+# matches as a pattern; and a name git would display quoted.
+for n in 'pg[1].md' 'st*.md' 'own[1].md'; do
+    printf 'consumer page\n' > "$CS/.agents/skills/loom-judge/references/$n"
+done
+printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/own[1].md"
+for n in pg1.md star.md résumé.md; do
+    printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/$n"
+done
 git -C "$CS" init -q -b main
 git -C "$CS" add -A >/dev/null 2>&1
 git -C "$CS" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
@@ -1020,6 +1030,20 @@ for tsv in "${NOT_RETIRE_PAGE[@]}"; do
     assert_eq dirty "$(last "$OUT")" "and it makes the diff dirty"
 done
 
+# Ownership is read from the removed page alone, its name taken literally.
+for n in 'pg[1].md' 'st*.md'; do
+    p=".agents/skills/loom-judge/references/$n"
+    assert_eq OFF_SURFACE "$(sk_cls $'removed\t'"$p" "$p")" "an unmarked page ($n) with a marked sibling its name matches -> OFF_SURFACE"
+done
+for n in 'own[1].md' résumé.md; do
+    p=".agents/skills/loom-judge/references/$n"
+    assert_eq PAYLOAD "$(sk_cls $'removed\t'"$p" "$p")" "a marked page ($n) -> PAYLOAD"
+    assert_eq 100644 "$(_resync_base_mode "$HS" "$SBASE" "$p")" "and its mode is read ($n)"
+done
+# An absent entry is an empty answer; a tree that cannot be read is a failure.
+assert_eq "0:" "$(m="$(_resync_base_mode "$HS" "$SBASE" .agents/skills/loom-bare/SKILL.md)"; echo "$?:$m")" "an absent entry -> success, empty mode"
+assert_eq "1:" "$(m="$(_resync_base_mode "$HS" "$(printf '0%.0s' {1..40})" "$PAGE")"; echo "$?:$m")" "a failed tree read -> failure, not absence"
+
 # Fail closed on a diff base it cannot read: the page's regular file and its
 # marker are both read there.
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "")" "no diff base given -> OFF_SURFACE"
@@ -1043,22 +1067,37 @@ assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOMARKER")" "
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOSKILLS")" "a release without defaults/.agents/skills -> OFF_SURFACE"
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$WORKDIR/no-such-release")" "an unreadable release tree -> OFF_SURFACE"
 
-# A pin keeps the page, in every spelling the installer reads:
-# retire_agent_skill_file() asks is_ignored("agents-skills/<skill>/<page>"),
-# the same call it makes for a SKILL.md.
-for pin in 'agents-skills/loom-judge/references/judge-reference.md' \
+# A pin keeps the page, in every spelling the installer reads. The installer's
+# own retire_agent_skill_file(), extracted verbatim, decides: it passes
+# is_ignored() the report label and the installed path.
+# installer_keeps -- yes when it leaves the pinned page in place.
+RETIRE_FILE="$(sed -n '/^retire_agent_skill_file() {$/,/^}$/p' "$RESYNC")"
+[[ -n "$RETIRE_FILE" ]] || { echo "FATAL: could not read retire_agent_skill_file() from $RESYNC" >&2; exit 1; }
+installer_keeps() {
+    local root="$WORKDIR/keep" rel='loom-judge/references/judge-reference.md'
+    mkdir -p "$root/.agents/skills/${rel%/*}" && printf 'page\n' > "$root/.agents/skills/$rel"
+    (
+        eval "$IS_IGNORED"; eval "$RETIRE_FILE"; note() { :; }
+        IGNORE_FILE="$HS/.loom/resync-ignore" WRITE_ROOT="$root" DRY_RUN=0 N_SKIPPED=0 N_REMOVED=0
+        YELLOW='' GREEN='' BOLD=''
+        retire_agent_skill_file "$root/.agents/skills/$rel" "$rel" retired >/dev/null
+    )
+    [[ -f "$root/.agents/skills/$rel" ]] && echo yes || echo no
+}
+rm -f "$HS/.loom/resync-ignore"
+assert_eq no "$(installer_keeps)" "fixture: unpinned, the installer removes the page"
+for pin in '.agents/skills/loom-judge/references/judge-reference.md' \
+           './.agents/skills/loom-judge/references/judge-reference.md' \
+           'agents-skills/loom-judge/references/judge-reference.md' \
            './agents-skills/loom-judge/references/judge-reference.md' \
            '.loom/agents-skills/loom-judge/references/judge-reference.md' \
            './.loom/agents-skills/loom-judge/references/judge-reference.md'; do
     printf '%s\n' "$pin" > "$HS/.loom/resync-ignore"
-    assert_eq yes "$(installer_honours "$HS/.loom/resync-ignore" 'agents-skills/loom-judge/references/judge-reference.md')" "fixture: the installer honours the pin ($pin) and keeps the page"
+    assert_eq yes "$(installer_keeps)" "fixture: the installer honours the pin ($pin) and keeps the page"
     OUT="$(sk "$RM_PAGE")"
     assert_eq REPO_OWNED "$(cls_of "$OUT" "$PAGE")" "a pin ($pin) on the removed page -> REPO_OWNED: the repo's own, not PAYLOAD"
     assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
 done
-printf '.agents/skills/loom-judge/references/judge-reference.md\n' > "$HS/.loom/resync-ignore"
-assert_eq no "$(installer_honours "$HS/.loom/resync-ignore" 'agents-skills/loom-judge/references/judge-reference.md')" "fixture: the installer does not read the repo-relative spelling; the classifier is the stricter side there"
-assert_eq REPO_OWNED "$(sk_cls "$RM_PAGE" "$PAGE")" "a repo-relative pin on the removed page -> REPO_OWNED"
 printf 'agents-skills/loom-judge/references/judge-reference.md\n' > "$HS/.loom/resync-ignore"
 assert_eq REPO_OWNED "$(sk_cls $'added\t'"$PAGE" "$PAGE")" "the pin does not depend on the change's status: added -> REPO_OWNED"
 rm -f "$HS/.loom/resync-ignore"
