@@ -291,7 +291,23 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, reaps a linked
   worktree only when it is clean, fully published, unlocked, in-volume, and
   its branch has a confirmed **merged** PR at that exact tip past
-  `autonomous.worktreeReaper.gracePeriodSecs`. A **detached** checkout is a
+  `autonomous.worktreeReaper.gracePeriodSecs`. A checkout on its branch at
+  an **earlier commit** of that merged PR goes too, past the same grace
+  (#17893): the forge names the PR's final head (`head.sha`, for a PR whose
+  head branch, head repository and base repository are the checkout's
+  branch and the clone's verified repository), and Git must prove in the
+  clone that the head's history reaches the checked-out commit
+  (`merge-base --is-ancestor`, replace refs and grafts ignored, nothing
+  fetched). A commit the merged head does not reach stays as
+  `commit not in the merged PR's history`, published elsewhere or not; a
+  head the clone does not hold (a partial clone is not allowed to fetch it
+  to answer), one that is missing or not an object ID, or a history Git
+  cannot walk — including a shallow clone that does not show the commit —
+  stays as `PR status unknown (…)` naming which, and the
+  pass goes on to the next checkout. An open PR on the branch still wins
+  over the earlier merge. A branch with several merged PRs is cleared by
+  any one of them that is past grace by its own merge time and reaches the
+  commit. A **detached** checkout is a
   candidate only when Loom's own review helper made it: `pr-worktree.sh`
   writes a `.loom-managed` marker naming the PR, and the pass asks the forge
   for that PR **by number** — which still answers once the merge or a
@@ -343,6 +359,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   submodule metadata also keeps the checkout. The pass preserves a
   checkout when its Git index marks a path
   `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
+  It also keeps a checkout that Git does not resolve to its own directory
+  (#17693). When `core.worktree` names another directory, `git status` reports
+  on that directory and says nothing about edits in the checkout. The reason
+  is `Git resolves the checkout to another directory`, or `Git cannot resolve
+  the checkout's own directory` when Git gives no answer, as with
+  `core.bare=true`.
   Status also lists nothing under an ignored directory, and never a `.git`
   entry, so a repository initialized under an ignored `target/` leaves its
   parent clean while `git worktree remove` deletes it with its commits and
@@ -393,9 +415,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   the pass checks the exact ref name and object ID in one live listing of
   the recorded origin. Both eviction paths check their idle window before
   contacting the origin. An absent, different or unverifiable ref preserves
-  the clone. The same index flag check applies to eviction and whole-clone
-  removal. The clone must also host no surviving registered checkout,
-  including checkouts registered to other clones. Its recorded
+  the clone. The same index flag and own-directory checks apply to eviction
+  and whole-clone removal. The clone must also host no surviving registered
+  checkout, including checkouts registered to other clones. Its recorded
   `work/.identity/<slug>.json` last-preparation timestamp must be at least
   `cloneMaxAgeHours` old (clock-skewed future timestamps are never evicted);
   otherwise the clone is preserved and the report names why (`linked worktree
