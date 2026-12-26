@@ -21,7 +21,7 @@
 //!
 //! # Every agent scope, not only sweeps
 //!
-//! The live set is the issue locks' stamped scopes **plus** every
+//! The live set is the issue and PR claim scopes **plus** every
 //! `loom-agent-*.scope` found under [`AGENTS_SLICE`] ([`discover_scopes`]), so
 //! a role agent (Doctor, Judge, …) that holds no issue lock is still sampled.
 //! Such a scope is attributed to the workspace its processes run in (their
@@ -67,15 +67,11 @@ pub const AGENT_SCOPE_PREFIX: &str = "loom-agent-";
 /// Prefix of `spawn-claude.sh`'s throwaway probe scopes, which are not agents.
 const PROBE_SCOPE_PREFIX: &str = "loom-agent-probe-";
 
-/// Consecutive failed cgroup reads after which a tracked scope's frozen
-/// sample is dropped and its peak folded into history (#11182).
-pub const MAX_UNREADABLE_TICKS: u32 = 3;
-
 /// On-disk format this build writes. A file with no `version` field is the
 /// original format (read as current); a higher one is never overwritten.
 pub const STORE_VERSION: u32 = 1;
 
-/// One live scope's last sample.
+/// One live scope's attribution and, once measured, its last sample.
 ///
 /// Every field added after the first release is additive and
 /// `#[serde(default)]`, so an older daemon (which ignores unknown fields) can
@@ -88,12 +84,13 @@ pub struct InFlight {
     pub issue: Option<u32>,
     pub peak_bytes: u64,
     pub current_bytes: u64,
+    /// Whether a cgroup read succeeded, even if the peak was zero. Older
+    /// stores only wrote entries for scopes they had already measured.
+    #[serde(default = "legacy_entry_was_sampled")]
+    sampled: bool,
     /// The issue step's or role agent's role, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    /// Consecutive ticks the scope's cgroup could not be read.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub unreadable_ticks: u32,
     /// The scope's `memory.max` at its last sample; `None` = no limit (#12241).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_bytes: Option<u64>,
@@ -120,9 +117,8 @@ impl InFlight {
     }
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+fn legacy_entry_was_sampled() -> bool {
+    true
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -326,7 +322,7 @@ pub struct Store {
     /// Repo -> role -> recent peaks (bytes) of role agents with no issue lock.
     #[serde(default)]
     pub roles: BTreeMap<String, BTreeMap<String, Vec<u64>>>,
-    /// Scope unit -> last sample of a still-running scope.
+    /// Scope unit -> attribution and any last sample of a live scope.
     #[serde(default)]
     pub inflight: BTreeMap<String, InFlight>,
 }
@@ -495,11 +491,14 @@ pub fn scope_memory_at_end(unit: &str) -> Option<ScopeMemory> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(unit)
         .copied();
-    let persisted = store_path()
-        .and_then(|path| load(&path).inflight.remove(unit))
-        .filter(|f| f.peak_bytes > 0)
-        .map(|f| ScopeMemory::from(&f));
+    let persisted = store_path().and_then(|path| persisted_scope_memory(&path, unit));
     combine_memory(direct, remembered, persisted)
+}
+
+fn persisted_scope_memory(path: &Path, unit: &str) -> Option<ScopeMemory> {
+    let store = load(path);
+    let entry = store.inflight.get(unit).filter(|f| f.sampled)?;
+    Some(ScopeMemory::from(entry))
 }
 
 /// [`scope_memory_at_end`]'s pure core: the readings every source found, by
@@ -597,7 +596,7 @@ fn end_scope(
     f: InFlight,
     backstop_bytes: Option<u64>,
 ) -> Option<EndedScope> {
-    if f.peak_bytes == 0 {
+    if !f.sampled {
         return None;
     }
     fold_history(store, &f, backstop_bytes);
@@ -616,12 +615,11 @@ fn end_scope(
 }
 
 /// Fold one observation tick into `store`. `read` returns `(peak, current)`
-/// bytes for a scope, or `None` when its cgroup files are unavailable (a
-/// claimed scope not yet measured keeps its identity in `inflight` with no
-/// peak; a measured one keeps its last sample for [`MAX_UNREADABLE_TICKS`]
-/// consecutive failures and has then ended). Ended scopes — those, and
-/// measured ones no longer live — are folded into their history and returned,
-/// each once.
+/// bytes for a scope, or `None` when its cgroup files are unavailable.
+/// Claimed scopes keep their identity before the first read. A failed read
+/// leaves any previous sample in place. Once a scope leaves the live set
+/// (claim locks and discovered cgroups), its measured peak is folded into
+/// history and returned once.
 pub fn observe(
     store: &mut Store,
     live: &[LiveScope],
@@ -639,35 +637,17 @@ pub fn observe_samples(
     read: impl Fn(&str) -> Option<ScopeSample>,
     backstop_bytes: Option<u64>,
 ) -> Vec<EndedScope> {
-    let mut ended = Vec::new();
     for l in live {
-        let Some(sample) = read(&l.scope) else {
-            // A lock can be seen only before its cgroup exists: keep its
-            // identity (no peak yet) for a later discovery-only sample.
-            if l.issue.is_some() || l.role.is_some() {
-                store
-                    .inflight
-                    .entry(l.scope.clone())
-                    .or_default()
-                    .identify(l);
-            }
-            let expired = store.inflight.get_mut(&l.scope).is_some_and(|f| {
-                f.unreadable_ticks = f.unreadable_ticks.saturating_add(1);
-                f.peak_bytes > 0 && f.unreadable_ticks >= MAX_UNREADABLE_TICKS
-            });
-            if expired {
-                // The cgroup is gone though its lock is not: the scope ended.
-                if let Some(f) = store.inflight.remove(&l.scope) {
-                    ended.extend(end_scope(store, l.scope.clone(), f, backstop_bytes));
-                }
-            }
+        let sample = read(&l.scope);
+        if sample.is_none() && l.issue.is_none() && l.role.is_none() {
             continue;
-        };
+        }
         let f = store.inflight.entry(l.scope.clone()).or_default();
         f.identify(l);
+        let Some(sample) = sample else { continue };
+        f.sampled = true;
         f.peak_bytes = f.peak_bytes.max(sample.peak);
         f.current_bytes = sample.current;
-        f.unreadable_ticks = 0;
         f.limit_bytes = sample.limit;
         // `memory.events` counters are monotonic; never let a reset read lose one.
         f.events_max = f.events_max.max(sample.events.max);
@@ -679,12 +659,12 @@ pub fn observe_samples(
         .filter(|k| !live.iter().any(|l| &l.scope == *k))
         .cloned()
         .collect();
-    for scope in gone {
-        if let Some(f) = store.inflight.remove(&scope) {
-            ended.extend(end_scope(store, scope, f, backstop_bytes));
-        }
-    }
-    ended
+    gone.into_iter()
+        .filter_map(|scope| {
+            let f = store.inflight.remove(&scope)?;
+            end_scope(store, scope, f, backstop_bytes)
+        })
+        .collect()
 }
 
 /// Stamp each issue-less scope in `scopes` with the role of the live role run
@@ -1104,13 +1084,49 @@ mod tests {
     }
 
     #[test]
-    fn missing_cgroup_is_a_noop() {
-        let mut store = Store::default();
-        let ended = observe(&mut store, &[live("a.scope", "r")], |_| None);
-        assert!(ended.is_empty());
+    fn missing_cgroup_retains_identity_without_recording_a_peak() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("peaks.json");
+        let unit = "a.scope";
+        let claimed = [live(unit, "r")];
+        let read = |s: &str| read_scope_sample(temp.path(), s);
+
+        assert!(persist_tick(&path, &claimed, read).is_empty());
+        assert_eq!(load(&path).inflight[unit].issue, Some(1));
+        assert_eq!(persisted_scope_memory(&path, unit), None);
+
+        // Nothing is emitted when the claim ends without a successful read.
+        assert!(persist_tick(&path, &[], read).is_empty());
+        let store = load(&path);
         assert!(store.inflight.is_empty());
         assert!(store.repos.is_empty());
-        assert_eq!(read_scope(Path::new("/nonexistent-loom-test"), "x.scope"), None);
+        assert!(store.roles.is_empty());
+    }
+
+    #[test]
+    fn a_measured_zero_reaches_end_lookup_and_telemetry() {
+        let unit = "loom-agent-measured-zero.scope";
+        let slice = fake_slice(&[(unit, 0, 0, &[])]);
+        let path = slice.path().join("peaks.json");
+        let claimed = [live(unit, "r")];
+
+        assert!(persist_tick(&path, &claimed, |s| read_scope_sample(slice.path(), s)).is_empty());
+        std::fs::remove_dir_all(slice.path().join(unit)).unwrap();
+        assert_eq!(persisted_scope_memory(&path, unit), Some(ScopeMemory::default()));
+
+        let ended = persist_tick(&path, &[], |_| None);
+        let [scope] = ended.as_slice() else {
+            panic!("expected one ended scope");
+        };
+        let (_, captured) = crate::observability::ops::capture::capture(|| emit_ended(scope, &[]));
+        let [crate::telemetry::TelemetryRecord::ScopeMemory(record)] = captured.records.as_slice()
+        else {
+            panic!("expected one scope.memory record");
+        };
+        assert_eq!(record.peak_bytes, 0);
+        assert_eq!(record.issue, Some(1));
+        assert!(load(&path).repos.is_empty());
+        assert!(persist_tick(&path, &[], |_| None).is_empty());
     }
 
     #[test]
@@ -1272,19 +1288,26 @@ mod tests {
 
     #[test]
     fn a_cgroup_gone_before_its_lock_ends_the_scope_once() {
-        let mut claimed = live("loom-agent-x.scope", "repo");
+        let unit = "loom-agent-x.scope";
+        let mut claimed = live(unit, "repo");
         claimed.role = Some("builder".into());
         let claimed = [claimed];
+        let slice = fake_slice(&[(unit, GIB, GIB, &[])]);
+        let read = |s: &str| read_scope(slice.path(), s);
         let mut store = Store::default();
-        observe(&mut store, &claimed, |_| Some((GIB, GIB)));
-        let mut ended = Vec::new();
-        for _ in 0..MAX_UNREADABLE_TICKS * 3 {
-            ended.extend(observe(&mut store, &claimed, |_| None));
+        assert!(observe(&mut store, &claimed, read).is_empty());
+        std::fs::remove_dir_all(slice.path().join(unit)).unwrap();
+
+        for _ in 0..9 {
+            assert!(observe(&mut store, &claimed, read).is_empty());
         }
-        ended.extend(observe(&mut store, &[], |_| None));
+        assert!(store.repos.is_empty());
+        let ended = observe(&mut store, &[], read);
         assert_eq!(ended.len(), 1);
         assert_eq!((ended[0].issue, ended[0].peak_bytes), (Some(1), GIB));
+        assert_eq!(ended[0].role.as_deref(), Some("builder"));
         assert_eq!(store.repos["repo"], vec![GIB]);
+        assert!(observe(&mut store, &[], read).is_empty());
     }
 
     #[test]
@@ -1464,7 +1487,7 @@ mod tests {
                 peak_bytes: 5,
                 current_bytes: 4,
                 role: Some("judge".into()),
-                unreadable_ticks: 2,
+                sampled: true,
                 ..InFlight::default()
             },
         );
@@ -1484,9 +1507,11 @@ mod tests {
         assert_eq!(old.inflight["a"].issue, None);
         assert_eq!(old.inflight["b"].issue, Some(3));
         assert_eq!(old.inflight["b"].repo, "r");
-        // `None` options and zero counters are not written at all.
+        // The old reader tolerates the new sample flag.
+        assert_eq!(old.inflight["b"].peak_bytes, 0);
         let b = serde_json::to_value(&s.inflight["b"]).unwrap();
-        assert!(b.get("role").is_none() && b.get("unreadable_ticks").is_none());
+        assert!(b.get("role").is_none());
+        assert_eq!(b["sampled"].as_bool(), Some(false));
     }
 
     #[test]
@@ -1882,27 +1907,39 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_tracked_scope_ages_out_and_success_resets() {
+    fn a_legacy_zero_is_known_to_have_been_measured() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("peaks.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"inflight":{"a.scope":{"repo":"r","peak_bytes":0,"current_bytes":0,"unreadable_ticks":2}}}"#,
+        )
+        .unwrap();
+        assert_eq!(persisted_scope_memory(&path, "a.scope"), Some(ScopeMemory::default()));
+        let ended = persist_tick(&path, &[], |_| None);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].peak_bytes, 0);
+    }
+
+    #[test]
+    fn recovered_reads_update_the_same_scopes_final_peak() {
         let mut store = Store::default();
-        store.repos.insert("r".into(), vec![13 * GIB]);
-        let l = [live("a.scope", "r")];
-        observe(&mut store, &l, |_| Some((5 * GIB, GIB)));
-        assert!(store.inflight.contains_key("a.scope"));
-        for _ in 0..MAX_UNREADABLE_TICKS - 1 {
-            observe(&mut store, &l, |_| None);
+        let unit = "a.scope";
+        let claimed = [live(unit, "r")];
+        observe(&mut store, &claimed, |_| Some((5 * GIB, GIB)));
+        for _ in 0..5 {
+            assert!(observe(&mut store, &claimed, |_| None).is_empty());
         }
-        assert!(store.inflight.contains_key("a.scope"), "below threshold");
-        // A good read resets the counter.
-        observe(&mut store, &l, |_| Some((5 * GIB, GIB)));
-        assert_eq!(store.inflight["a.scope"].unreadable_ticks, 0);
-        for _ in 0..MAX_UNREADABLE_TICKS - 1 {
-            observe(&mut store, &l, |_| None);
-        }
-        assert!(store.inflight.contains_key("a.scope"));
-        let ended = observe(&mut store, &l, |_| None);
-        assert!(ended.is_empty(), "not an ended scope");
-        assert!(!store.inflight.contains_key("a.scope"));
-        assert_eq!(*store.repos["r"].last().unwrap(), 5 * GIB, "peak folded");
+        assert!(store.repos.is_empty());
+        assert_eq!(store.inflight[unit].peak_bytes, 5 * GIB);
+
+        assert!(observe(&mut store, &claimed, |_| Some((8 * GIB, GIB))).is_empty());
+        let ended = observe(&mut store, &[], |_| None);
+        assert_eq!(ended.len(), 1);
+        assert_eq!((ended[0].issue, ended[0].peak_bytes), (Some(1), 8 * GIB));
+        assert_eq!(store.repos["r"], vec![8 * GIB]);
+        assert!(store.inflight.is_empty());
+        assert!(observe(&mut store, &[], |_| None).is_empty());
     }
 
     fn memory(peak: u64, limit: Option<u64>, max: u64, oom: u64) -> ScopeMemory {
