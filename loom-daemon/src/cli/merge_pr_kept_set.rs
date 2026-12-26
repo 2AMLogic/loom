@@ -21,7 +21,9 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::merge_pr::kept_set::forge::{enforce, Forge, Outcome, Sink};
-use crate::merge_pr::kept_set::{decision_comment, own_hold, Basis, Source, EXIT_HELD};
+use crate::merge_pr::kept_set::{
+    decision_comment, own_hold, Basis, HoldCleanup, Source, EXIT_HELD,
+};
 
 /// Reads of a release `--release-hold` just posted, and the pause between.
 const RELEASE_READS: u32 = 4;
@@ -118,8 +120,9 @@ impl KeptSetArgs {
 fn render(outcome: &Outcome, pr: u32, head: &str) -> (String, i32) {
     let why = outcome.refusal(pr);
     match outcome {
-        Outcome::Admitted { basis, settles } => {
-            let record = decision_comment(basis, head, *settles, false);
+        Outcome::Admitted { basis, cleanup } => {
+            let settles = *cleanup != HoldCleanup::None;
+            let record = decision_comment(basis, head, settles, false);
             if !matches!(basis, Basis::NoKeptFile) {
                 eprintln!("kept-set gate: PR #{pr} may merge at {head}: {}", basis.token());
             }

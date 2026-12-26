@@ -246,8 +246,10 @@ impl Sink for Forge<'_> {
         let number = u64::from(self.pr);
         let mut forge = self.writer();
         let state = ParkForge::view(&mut forge, number)?;
-        let unlabelled = !crate::work_finder::is_blocked_hold(&state.labels);
-        if let Some(body) = super::parked_body(&state.body, reason, unlabelled, at) {
+        if crate::work_finder::is_blocked_hold(&state.labels) {
+            return Err("the PR was parked before the protected-file hold could be recorded".into());
+        }
+        if let Some(body) = super::parked_body(&state.body, reason, true, at) {
             ParkForge::set_body(&mut forge, number, &body)?;
         }
         // The record is in place, so this adds the label and journals the hold.
@@ -283,11 +285,10 @@ impl Forge<'_> {
 /// What the merge routes act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Merge at the asked head. `settles`: the gate's own hold still stands,
-    /// and this admission ends it.
+    /// Merge at the asked head, ending the gate's hold if it still stands.
     Admitted {
         basis: Basis,
-        settles: bool,
+        cleanup: super::HoldCleanup,
     },
     /// Refused. `recorded` says whether the hold stands on the PR.
     Held {
@@ -299,6 +300,30 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    /// Prepare a queue handoff. Keep the hold notice standing until the label
+    /// is gone, so a retry can finish whichever write failed.
+    pub(crate) fn queue_decision(
+        self,
+        sink: &dyn Sink,
+        pr: u32,
+        head: &str,
+    ) -> Result<String, String> {
+        use super::HoldCleanup;
+
+        let Self::Admitted { basis, cleanup } = self else {
+            return Err(self.refusal(pr));
+        };
+        let cannot_end = |e| format!("the protected-file hold could not be ended: {e}");
+        if cleanup == HoldCleanup::UnblockAndClear {
+            sink.unblock().map_err(cannot_end)?;
+        }
+        if cleanup != HoldCleanup::None {
+            sink.comment(&super::cleared_comment(&basis, head))
+                .map_err(cannot_end)?;
+        }
+        Ok(super::decision_comment(&basis, head, false, true))
+    }
+
     /// One line for a refusal; empty for an admission.
     pub(crate) fn refusal(&self, pr: u32) -> String {
         match self {
@@ -352,10 +377,14 @@ pub(crate) fn enforce(
         (Decision::Unreadable(why), _) => Outcome::Unreadable(why),
         (_, None) => Outcome::Unreadable("the PR was not read".into()),
         (Decision::Admit(basis), Some(pull)) => {
-            if !crate::work_finder::is_blocked_hold(&pull.labels) {
+            if !crate::work_finder::is_blocked_hold(&pull.labels)
+                && !pull
+                    .body
+                    .contains(crate::champion_hold::MERGE_RISK_HOLD_REASON)
+            {
                 return Outcome::Admitted {
                     basis,
-                    settles: false,
+                    cleanup: super::HoldCleanup::None,
                 };
             }
             let bodies = match bodies.map_or_else(
@@ -370,7 +399,7 @@ pub(crate) fn enforce(
             };
             Outcome::Admitted {
                 basis,
-                settles: super::own_hold(&pull, &bodies, at, open),
+                cleanup: super::hold_cleanup(&pull, &bodies, at, open),
             }
         }
         (Decision::Hold(held), Some(pull)) => {

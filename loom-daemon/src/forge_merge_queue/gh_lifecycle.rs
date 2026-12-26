@@ -18,10 +18,7 @@ use super::mode::{resolve_merge_mode, MergeMode};
 use super::ops::PrState;
 use super::status_command::StatusCommand;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
-use crate::merge_pr::kept_set::{
-    self,
-    forge::{enforce, Forge, Outcome, Sink},
-};
+use crate::merge_pr::kept_set::forge::{enforce, Forge, Outcome, Sink};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -503,18 +500,7 @@ impl LifecycleForge for GhLifecycleForge {
     }
 
     fn kept_set_handoff(&self, pr: u32, head: &str) -> Result<String, String> {
-        self.kept_set(pr, head, true, |forge, outcome| {
-            let Outcome::Admitted { basis, settles } = outcome else {
-                return Err(outcome.refusal(pr));
-            };
-            if settles {
-                forge
-                    .comment(&kept_set::cleared_comment(&basis, head))
-                    .and_then(|()| forge.unblock())
-                    .map_err(|e| format!("the protected-file hold could not be ended: {e}"))?;
-            }
-            Ok(kept_set::decision_comment(&basis, head, false, true))
-        })?
+        self.kept_set(pr, head, true, |forge, outcome| outcome.queue_decision(forge, pr, head))?
     }
 }
 

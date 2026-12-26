@@ -66,7 +66,10 @@ A hold the gate opened (`<!-- champion:kept-set-gate -->`) is the gate's to end:
 when the evidence arrives, the next merge attempt admits the PR and clears it.
 `loom-daemon champion-hold classify` prints `detail=kept-set` for one, which
 tells Champion the merge is worth attempting. On a hold Champion opened itself,
-the gate only records the new head; Champion's release rules still apply.
+the gate only records the new head and Champion's release rules still apply.
+A PR already parked for a dependency or by an operator keeps its existing park.
+The queue removes the gate's label before posting the clearance, so a retry
+can finish either write without clearing an independent hold.
 
 Removing `loom:blocked` by hand releases nothing. The next attempt reads the
 evidence again and puts the label back.
@@ -106,6 +109,6 @@ could not be posted, the merge step prints
 
 ## Rollout
 
-The verb ships in `loom-daemon` 0.20.183. An older daemon refuses **every** merge
+The verb ships in `loom-daemon` 0.20.187. An older daemon refuses **every** merge
 through the new script, protected or not, and prints the roll command, so roll
 the daemon with the scripts.

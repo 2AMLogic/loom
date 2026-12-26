@@ -29,7 +29,9 @@ struct Fake {
     classes: Value,
     grants: Grants,
     comments_down: Cell<bool>,
+    comment_fails: Cell<bool>,
     label_fails: Cell<bool>,
+    unblock_attempts: Cell<u32>,
     /// Reads past the file list, which an ordinary PR must not cost.
     deep_reads: Cell<u32>,
 }
@@ -48,7 +50,9 @@ impl Fake {
             classes: json!([]),
             grants: Grants::NoWidening,
             comments_down: Cell::new(false),
+            comment_fails: Cell::new(false),
             label_fails: Cell::new(false),
+            unblock_attempts: Cell::new(0),
             deep_reads: Cell::new(0),
         }
     }
@@ -174,6 +178,9 @@ impl Source for Fake {
 
 impl Sink for Fake {
     fn comment(&self, body: &str) -> Result<(), String> {
+        if self.comment_fails.get() {
+            return Err("comment write failed".into());
+        }
         self.say("fleet[bot]", "Bot", body);
         Ok(())
     }
@@ -192,6 +199,10 @@ impl Sink for Fake {
         Ok(())
     }
     fn unblock(&self) -> Result<(), String> {
+        self.unblock_attempts.set(self.unblock_attempts.get() + 1);
+        if self.label_fails.get() {
+            return Err("label removal failed".into());
+        }
         self.unlabel("loom:blocked");
         Ok(())
     }
@@ -243,12 +254,12 @@ fn two_runtimes_at_the_head_admit_it_and_end_the_gates_hold() {
     let f = Fake::guard();
     f.held();
     f.approve(HEAD, "codex");
-    let Outcome::Admitted { basis, settles } = f.run() else {
+    let Outcome::Admitted { basis, cleanup } = f.run() else {
         panic!("two runtimes approved")
     };
     assert_eq!(basis, Basis::TwoRuntimes(vec!["claude".into(), "codex".into()]));
-    assert!(settles, "the standing hold is the gate's own");
-    let record = decision_comment(&basis, HEAD, settles, false);
+    assert_eq!(cleanup, HoldCleanup::UnblockAndClear);
+    let record = decision_comment(&basis, HEAD, cleanup != HoldCleanup::None, false);
     assert!(record
         .starts_with(&format!("<!-- loom:merge-decision head={HEAD} kept-set=two-runtimes -->")));
     f.comment(&record).unwrap();
@@ -458,7 +469,13 @@ fn a_hold_whose_label_was_removed_is_still_refused_and_restored() {
         // Champion opened this hold, so the gate does not end it.
         assert!(!gate_owned(&f.bodies()));
         f.approve(HEAD, "codex");
-        assert!(matches!(f.run(), Outcome::Admitted { settles: false, .. }));
+        assert!(matches!(
+            f.run(),
+            Outcome::Admitted {
+                cleanup: HoldCleanup::None,
+                ..
+            }
+        ));
     }
 }
 
@@ -520,6 +537,68 @@ fn the_gate_ends_only_its_own_hold() {
         ),
     );
     assert!(!own(&f, false));
+}
+
+#[test]
+fn a_dependency_parked_before_the_first_handoff_keeps_its_label() {
+    let f = Fake::guard();
+    let body = "Closes #1\n\n<!-- loom:park Blocked by: #9 by=guide -->";
+    *f.body.borrow_mut() = body.into();
+    f.labels.borrow_mut().push("loom:blocked".into());
+    let comments = f.bodies();
+
+    assert!(f.run().queue_decision(&f, 7, HEAD).is_err());
+    assert_eq!(f.bodies(), comments, "no protected hold was opened");
+    assert_eq!(*f.body.borrow(), body, "the dependency park was left in place");
+
+    f.approve(HEAD, "codex");
+    assert!(matches!(
+        f.run(),
+        Outcome::Admitted {
+            cleanup: HoldCleanup::None,
+            ..
+        }
+    ));
+    assert!(f.has("loom:blocked"), "queue authorization still sees the dependency");
+}
+
+#[test]
+fn queue_handoff_retries_failed_label_removal() {
+    let f = Fake::guard();
+    f.held();
+    f.approve(HEAD, "codex");
+
+    f.label_fails.set(true);
+    let failed = f.run().queue_decision(&f, 7, HEAD);
+    assert_eq!(
+        failed,
+        Err("the protected-file hold could not be ended: label removal failed".into())
+    );
+    assert!(f.has("loom:blocked"));
+    assert!(gate_owned(&f.bodies()), "the notice stands until removal succeeds");
+
+    f.label_fails.set(false);
+    assert!(f.run().queue_decision(&f, 7, HEAD).is_ok());
+    assert!(!f.has("loom:blocked"));
+    assert_eq!(standing_hold(&f.bodies()), None);
+    assert_eq!(f.unblock_attempts.get(), 2);
+}
+
+#[test]
+fn queue_handoff_retries_only_the_notice_after_label_removal() {
+    let f = Fake::guard();
+    f.held();
+    f.approve(HEAD, "codex");
+
+    f.comment_fails.set(true);
+    assert!(f.run().queue_decision(&f, 7, HEAD).is_err());
+    assert!(!f.has("loom:blocked"));
+    assert!(gate_owned(&f.bodies()));
+
+    f.comment_fails.set(false);
+    assert!(f.run().queue_decision(&f, 7, HEAD).is_ok());
+    assert_eq!(standing_hold(&f.bodies()), None);
+    assert_eq!(f.unblock_attempts.get(), 1);
 }
 
 #[test]

@@ -451,15 +451,17 @@ pub(crate) fn plan_hold(
     at: &str,
 ) -> Option<HoldPlan> {
     let unlabelled = !crate::work_finder::is_blocked_hold(&pull.labels);
-    let mut shape = pull.labels.clone();
-    if unlabelled {
-        shape.push(park_record::apply::BLOCKED_LABEL.to_string());
-    }
-    if !independent::approved_hold_labels(&shape) {
+    if !approved_for_hold(&pull.labels, unlabelled) {
         return None;
     }
     let standing = champion_hold::standing_hold(bodies);
     let kind = standing.unwrap_or(HoldKind::MergeRisk);
+    let reason = kind.reason();
+    // An existing label may belong to a dependency or a human park. Never
+    // start a new episode or append a park over it and claim the shared label.
+    if !unlabelled && (standing.is_none() || parked_body(&pull.body, reason, false, at).is_some()) {
+        return None;
+    }
     let recorded = protected_state(bodies, kind).filter(|(_, h, _)| same_sha(h, &pull.head));
     let comment = match (standing, recorded) {
         // It has its own release keys; the gate only keeps the label on.
@@ -468,12 +470,21 @@ pub(crate) fn plan_hold(
         (Some(_), Some((state, _, by_gate))) if !by_gate || state == held.wait.state() => None,
         (standing, _) => Some(notice(pull, held, standing.is_some().then_some(kind), auth)),
     };
-    let reason = kind.reason();
     Some(HoldPlan {
         comment,
-        park: unlabelled || parked_body(&pull.body, reason, unlabelled, at).is_some(),
+        park: unlabelled,
         reason,
     })
+}
+
+fn approved_for_hold(labels: &[String], unlabelled: bool) -> bool {
+    if unlabelled {
+        let mut shape = labels.to_vec();
+        shape.push(park_record::apply::BLOCKED_LABEL.to_string());
+        independent::approved_hold_labels(&shape)
+    } else {
+        independent::approved_hold_labels(labels)
+    }
 }
 
 /// `body` with the hold's park record appended, or `None` when it stands.
@@ -482,7 +493,9 @@ pub(crate) fn plan_hold(
 fn parked_body(body: &str, reason: &str, unlabelled: bool, at: &str) -> Option<String> {
     let records = park_record::parse(body);
     let last_hold = records.iter().rposition(champion_hold::is_hold_record);
-    let stands = last_hold.is_some_and(|i| !unlabelled || i + 1 == records.len());
+    let stands = last_hold.is_some_and(|i| {
+        records[i].reason.as_deref() == Some(reason) && (!unlabelled || i + 1 == records.len())
+    });
     (!stands).then(|| {
         let record =
             park_record::render_park(&[], Some(champion_hold::HOLD_BY), Some(at), Some(reason));
@@ -540,21 +553,47 @@ pub(crate) fn own_hold(
     now: &str,
     open: &dyn Fn(&park_record::BlockerRef) -> bool,
 ) -> bool {
-    if !independent::approved_hold_labels(&pull.labels) || !gate_owned(bodies) {
-        return false;
+    hold_cleanup(pull, bodies, now, open) == HoldCleanup::UnblockAndClear
+}
+
+/// The writes still needed to end the gate's hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldCleanup {
+    None,
+    Clear,
+    UnblockAndClear,
+}
+
+fn hold_cleanup(
+    pull: &Pull,
+    bodies: &[String],
+    now: &str,
+    open: &dyn Fn(&park_record::BlockerRef) -> bool,
+) -> HoldCleanup {
+    let unlabelled = !crate::work_finder::is_blocked_hold(&pull.labels);
+    if !approved_for_hold(&pull.labels, unlabelled) || !gate_owned(bodies) {
+        return HoldCleanup::None;
     }
     let records = park_record::parse(&pull.body);
-    let since = records
-        .iter()
-        .rposition(champion_hold::is_hold_record)
-        .map_or(0, |i| i + 1);
-    records[since..]
-        .iter()
-        .all(|r| match (&r.blocker, &r.transient) {
-            (Some(b), _) => !open(b),
-            (None, Some(t)) => park_record::transient_due(t, now),
-            (None, None) => false,
-        })
+    let Some(park) = records.iter().rposition(champion_hold::is_hold_record) else {
+        return HoldCleanup::None;
+    };
+    if records[park].reason.as_deref() != Some(champion_hold::MERGE_RISK_HOLD_REASON)
+        || records[park + 1..]
+            .iter()
+            .any(|r| match (&r.blocker, &r.transient) {
+                (Some(b), _) => open(b),
+                (None, Some(t)) => !park_record::transient_due(t, now),
+                (None, None) => true,
+            })
+    {
+        return HoldCleanup::None;
+    }
+    if unlabelled {
+        HoldCleanup::Clear
+    } else {
+        HoldCleanup::UnblockAndClear
+    }
 }
 
 /// Whether the standing hold is a merge-risk episode this gate opened and
@@ -594,8 +633,8 @@ pub(crate) fn decision_comment(basis: &Basis, head: &str, settles: bool, queued:
     )
 }
 
-/// The comment that ends the gate's own hold before a queue handoff, whose
-/// live checks refuse a PR still carrying `loom:blocked`.
+/// The comment that ends the gate's own hold before a queue handoff, once
+/// the shared label has been removed.
 pub(crate) fn cleared_comment(basis: &Basis, head: &str) -> String {
     format!(
         "{}\n**Protected-file hold ended**: this PR may merge at `{head}`; {}.",
