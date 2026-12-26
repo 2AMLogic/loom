@@ -2673,13 +2673,15 @@ jobs:
         # both values below to the new tag and the sha256 of
         # hooks/repo/guard-destructive.sh at that tag.
         #
-        # Retry budget (#17902): --retry 8 at a fixed --retry-delay 10 is nine
-        # tries at 0, 10, ... 80 s, so a raw.githubusercontent.com outage of up
-        # to ~80 s is absorbed (the old --retry 3 gave up at ~7 s, #17897). Every
-        # try is bounded by --max-time 20, and --retry-all-errors also retries
-        # the failures curl does not class as transient (an empty reply, a
-        # reset), so a source that stays down still fails within 9x20 + 8x10 =
-        # 260 s. Same flags as the #13324 copy in ci-daily.yml -- change both.
+        # Retry budget (#17902): --retry-max-time 240 is the bound. --retry-delay 10
+        # is only the default spacing: a Retry-After header on a 503/429 overrides
+        # it, shorter or longer. So --retry 100 is deliberately high (8 retries at
+        # Retry-After: 6 gave up at 48 s), leaving the time window to end the loop.
+        # Plain 503s are retried every 10 s, absorbing the outage that the old
+        # --retry 3 did not (~7 s, #17897). --retry-all-errors also retries an empty
+        # reply or a reset. Each try is bounded by --max-time 20, so a source that
+        # stays down fails within 240 + 10 + 20 = 270 s.
+        # Same flags as the #13324 copy in ci-daily.yml -- change both.
         env:
           REPO_SKILLS_TAG: v0.24.9
           REPO_SKILLS_GUARD_SHA256: d2108860006844a4fb4dddf6aadfe68af10d84eb346a1ffc214bcbcd40d11f3b
@@ -2687,7 +2689,7 @@ jobs:
           set -euo pipefail
           dest="${RUNNER_TEMP}/repo-skills-guard/guard-destructive.sh"
           mkdir -p "$(dirname "$dest")"
-          curl -fsSL --retry 8 --retry-delay 10 --retry-all-errors \
+          curl -fsSL --retry 100 --retry-delay 10 --retry-max-time 240 --retry-all-errors \
             --connect-timeout 10 --max-time 20 -o "$dest" \
             "https://raw.githubusercontent.com/rjwalters/repo/${REPO_SKILLS_TAG}/hooks/repo/guard-destructive.sh"
           echo "${REPO_SKILLS_GUARD_SHA256}  ${dest}" | sha256sum -c -
