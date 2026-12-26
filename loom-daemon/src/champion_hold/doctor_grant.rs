@@ -42,7 +42,8 @@
 //!   during preflight. A confirmed refusal is retained locally until the
 //!   forge can record it. Reconciliation restores routing and reopens the grant.
 //! - **Consumed**: once the CLI starts, that same receipt spends the grant,
-//!   whether or not the pass produces a new head.
+//!   whether or not the pass produces a new head. A confirmed roll stop at
+//!   the unchanged head may refund one receipt per grant.
 //!
 //! [`read`] is the one parser; the classifier's marker read
 //! (`work_finder::step_item::PullMarkers`), the gather's telemetry and close
@@ -74,6 +75,42 @@ pub(crate) fn restored_routing(body: &str) -> bool {
 }
 
 pub(crate) const CANCELLED: &str = "<!-- loom:doctor-cycle-grant cancelled ";
+pub(crate) const ROLL_PREFIX: &str = "<!-- loom:doctor-grant-roll receipt=";
+
+fn roll_refund(body: &str) -> Option<(u64, &str)> {
+    let marker = body
+        .lines()
+        .next()?
+        .strip_prefix(CANCELLED)?
+        .strip_prefix("grant=")?;
+    let (grant, rest) = marker.split_once(" roll=refunded head=")?;
+    let (head, _) = rest.split_once(' ')?;
+    full_head(head).then_some((grant.parse().ok()?, head))
+}
+
+pub(crate) fn dispatch_marker(sweep: &str) -> String {
+    format!("<!-- loom:doctor-grant-dispatch sweep={sweep} -->")
+}
+
+/// The head observed at roll requeue, or `unconfirmed` if teardown could
+/// not establish that it stopped this Doctor. Bind it to one reservation.
+pub(crate) fn roll_head(body: &str, receipt: u64) -> Option<&str> {
+    let (id, head) = body
+        .lines()
+        .next()?
+        .strip_prefix(ROLL_PREFIX)?
+        .strip_suffix(" -->")?
+        .split_once(" head=")?;
+    (id.parse() == Ok(receipt) && receipt != 0 && (full_head(head) || head == "unconfirmed"))
+        .then_some(head)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RollInterruption {
+    RefundAtGrantedHead,
+    Spent,
+}
+
 /// A receipt at this stage has never authorized a launcher. The lease holder
 /// must acknowledge its comment ID and remove this marker before spawning.
 pub(crate) const PREPARING: &str = "<!-- loom:doctor-grant-preparing -->";
@@ -122,6 +159,9 @@ pub struct Grant {
 /// What the thread says about a consumed grant's cycle.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Consumed {
+    /// Pending settlement of this receipt after a daemon roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<RollInterruption>,
     /// The grant comment's id.
     #[serde(default)]
     pub grant: u64,
@@ -304,9 +344,17 @@ pub fn read(
                     },
                 );
             }
+        } else if let Some((id, head)) = roll_refund(body) {
+            // Editing the original comment cannot move its retry to a new head.
+            if unspent
+                .get(&id)
+                .is_some_and(|grant| !grant.is_at(Some(head)))
+            {
+                unspent.remove(&id);
+            }
         } else if let Some((head, routing_removed, id)) = parse_consumed(body) {
-            // A completed pass is durable even if the operator later deletes
-            // the grant. An unfinished reservation alone confers no review.
+            // A completed pass or a roll's inbox obligation survives removal
+            // of the operator comment. A reservation alone confers no review.
             let known = unspent.remove(&id).is_some();
             let result = result_head(body);
             let comment = record["id"].as_u64().unwrap_or_default();
@@ -314,7 +362,14 @@ pub fn read(
                 && full_head(&head)
                 && id > 0
                 && comment > id
-                && (result.is_some() || no_fix_after(records, at, &head));
+                && (result.is_some()
+                    || no_fix_after(records, at, &head)
+                    || records[at + 1..].iter().any(|r| {
+                        r["body"]
+                            .as_str()
+                            .and_then(|b| roll_head(b, comment))
+                            .is_some()
+                    }));
             // The grant ID preserves issuance order even when its comment is
             // gone or the receipt for an older grant was posted late.
             if (known || completed) && receipt.as_ref().is_none_or(|prior| id > prior.grant) {
@@ -364,6 +419,7 @@ pub fn read(
             .iter()
             .rposition(|b| b.starts_with(DOCTOR_CYCLE_CAP_MARKER))
             .map(|i| start + i);
+        cycle.roll = cycle.pending_roll(&records[..cycle.at], &after, latest == Some(cycle.grant));
     }
     Reading {
         standing,
@@ -444,6 +500,56 @@ impl Grant {
 }
 
 impl Consumed {
+    fn pending_roll(
+        &self,
+        before: &[Value],
+        after: &[String],
+        current_grant: bool,
+    ) -> Option<RollInterruption> {
+        let head = after
+            .iter()
+            .find_map(|body| roll_head(body, self.comment))?;
+        let marker = self.body.lines().next()?;
+        if self.cancel_pending || marker.split_whitespace().any(|f| f == "roll=spent") {
+            return None;
+        }
+        let already_refunded = before
+            .iter()
+            .filter_map(|r| roll_refund(r["body"].as_str()?))
+            .any(|(id, _)| id == self.grant);
+        let unfinished = self.result.is_none() && !self.no_fix && self.blocked_at.is_none();
+        if current_grant && !already_refunded && unfinished && head.eq_ignore_ascii_case(&self.head)
+        {
+            Some(RollInterruption::RefundAtGrantedHead)
+        } else {
+            Some(RollInterruption::Spent)
+        }
+    }
+
+    /// Settlement is a single receipt edit after any owed inbox write. The
+    /// refunded receipt no longer reserves the grant, and records its bound
+    /// even if a later pre-launch cancellation is rewritten on another row.
+    pub(crate) fn settled_roll_body(&self, current: &str) -> Option<String> {
+        let roll = self.roll?;
+        if roll == RollInterruption::RefundAtGrantedHead && self.head.eq_ignore_ascii_case(current)
+        {
+            let routing = if self.routing_removed {
+                "restored"
+            } else {
+                "kept"
+            };
+            Some(format!(
+                "{CANCELLED}grant={} roll=refunded head={} routing={routing} -->\nThe daemon roll stopped Doctor before \
+                 a push. This grant is available for its one retry.",
+                self.grant,
+                self.head
+            ))
+        } else {
+            let spent = restored_body(&self.body)?.replacen(" -->", " roll=spent -->", 1);
+            Some(format!("{spent}\n\nThe roll requeue was reconciled. This grant remains spent."))
+        }
+    }
+
     pub(crate) fn handed_back_at(&self, current: Option<&str>) -> bool {
         self.result
             .as_deref()
@@ -480,7 +586,8 @@ impl Consumed {
     /// after the same head completed without a fix or failed to launch.
     pub(crate) fn routing_due_at(&self, current: Option<&str>) -> bool {
         self.routing_removed
-            && (self.blocked_at_current(current)
+            && (self.roll.is_some()
+                || self.blocked_at_current(current)
                 || ((self.no_fix || self.cancel_pending)
                     && current.is_some_and(|head| head.eq_ignore_ascii_case(&self.head))))
     }

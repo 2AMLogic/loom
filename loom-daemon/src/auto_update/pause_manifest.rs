@@ -317,9 +317,23 @@ pub enum RollStepLabelRelease {
     QueueRestored,
 }
 
+/// What the roll can prove about a granted Doctor. A group signal at the
+/// stop deadline needs the new daemon's residue check before a refund.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorStop {
+    GroupSignalled,
+    Confirmed,
+    #[default]
+    #[serde(other)]
+    Unconfirmed,
+}
+
 /// Verified sub-actions of a rollback that may span the restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollStepRelease {
+    #[serde(default)]
+    pub doctor_stop: DoctorStop,
     pub claim_removed: bool,
     pub queue_restored: bool,
     pub lease_released: bool,
@@ -345,6 +359,39 @@ impl RollStepRelease {
 }
 
 impl ManifestItem {
+    pub(crate) fn record_doctor_group_signal(&mut self) {
+        if self.step == Some(crate::step_role::StepRole::Doctor) {
+            if let Ok(mut progress) = self.roll_step_release() {
+                progress.doctor_stop = DoctorStop::GroupSignalled;
+                self.set_roll_step_release(&progress);
+            }
+        }
+    }
+
+    pub(crate) fn record_doctor_stop(
+        &mut self,
+        report: &super::pause_roll::teardown::TeardownReport,
+    ) {
+        if self.step != Some(crate::step_role::StepRole::Doctor) {
+            return;
+        }
+        let Ok(mut progress) = self.roll_step_release() else {
+            return;
+        };
+        let signalled = progress.doctor_stop == DoctorStop::GroupSignalled
+            || report.scope_stopped
+            || report.leader_signalled;
+        if signalled || !report.survivors.is_empty() {
+            progress.doctor_stop =
+                if signalled && report.survivors.is_empty() && report.reach_note.is_none() {
+                    DoctorStop::Confirmed
+                } else {
+                    DoctorStop::Unconfirmed
+                };
+            self.set_roll_step_release(&progress);
+        }
+    }
+
     /// The manifest's claim object already travels across H4 and H5. Older
     /// manifests have no roll-release progress and start with no confirmed edits.
     pub(crate) fn roll_step_release(&self) -> Result<RollStepRelease, String> {

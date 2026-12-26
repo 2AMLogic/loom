@@ -249,9 +249,15 @@ the scope. What matters for this surface:
 - **Consumption.** The step engine admits the pass only at the granted head
   and only while the grant stands; the spawn that holds the PR's Doctor
   lease reserves it before launch. A confirmed pre-launch failure cancels
-  the receipt and restores the prior routing. Once Doctor starts, the
-  receipt spends the grant across ticks, hosts and restarts. It does not touch the
-  bound's count: the produced head is a reviewed head like any other.
+  the receipt and restores the prior routing. A started Doctor spends the
+  grant, including on failure, timeout or completion without a fix.
+- **Daemon roll.** If a roll stops Doctor and requeues it before a push,
+  the same grant can be reserved **once more** at the same head. The
+  daemon verifies the PR head and records the refund on the PR receipt
+  under the Doctor lease. Every host reads that receipt. A second roll or a
+  changed head leaves the grant spent. In either case the daemon restores
+  any operator inbox routing it removed. A paused pass that resumes keeps
+  its original reservation. The reviewed-head count follows its usual rule.
 - **Expiration.** Unconsumed, the grant expires when the head moves off the
   granted one or a newer grant stands; nothing is written and the bound
   holds as before. `reviewThrashHeads` itself is not changed, reset or

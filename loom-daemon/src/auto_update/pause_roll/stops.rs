@@ -227,6 +227,7 @@ impl Run<'_> {
     fn record_stop(&mut self, idx: usize, report: &TeardownReport) {
         let w = &mut self.work[idx];
         w.teardown_ms = Some(report.elapsed_ms);
+        w.item.record_doctor_stop(report);
         w.item.stopped_at = Some(Utc::now());
         let id = w.item.id.clone();
         if !report.survivors.is_empty() {
@@ -266,6 +267,9 @@ impl Run<'_> {
     fn force_stop(&mut self, idx: usize, bound: Instant) {
         let killed = self.host.force_kill(&self.work[idx].cand);
         let w = &mut self.work[idx];
+        if killed {
+            w.item.record_doctor_group_signal();
+        }
         w.item.stopped_at = Some(Utc::now());
         let id = w.item.id.clone();
         let bound_secs = self.plan.tuning.stop_bound().as_secs();

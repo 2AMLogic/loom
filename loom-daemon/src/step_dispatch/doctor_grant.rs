@@ -468,8 +468,9 @@ fn consume_with(
     // Record first. If the write is ambiguous, no child launches and no label
     // is removed. A second host sees the reservation under the same PR lease.
     let body = format!(
-        "{}\n<!-- loom:doctor-grant-dispatch sweep={sweep} -->",
-        consumed_body(grant, restore_routing)
+        "{}\n{}",
+        consumed_body(grant, restore_routing),
+        doctor_grant::dispatch_marker(sweep)
     );
     // A POST can commit even when the caller receives no ID. Until this
     // dispatch acknowledges its particular receipt, every host can recover
@@ -874,11 +875,21 @@ fn current_due(
     {
         return None;
     }
-    let cycle = with_local_refusal(markers.grant_cycle.clone()?, refusal_root, pr);
+    let mut cycle = with_local_refusal(markers.grant_cycle.clone()?, refusal_root, pr);
+    // A submitted head that has reached approval follows its ordinary
+    // review/ratification close, even if Doctor's process was still winding
+    // down at the roll. Only that close decides when the inbox is due.
+    if cycle.handed_back_at(Some(head))
+        && has(labels, "loom:pr")
+        && !has(labels, "loom:changes-requested")
+    {
+        cycle.roll = None;
+    }
     let close = markers.thrash_record_due.is_none() && cycle.close_due(Some(head));
     let route = !has(labels, "loom:review-requested")
         && !has(labels, "loom:reviewing")
-        && (cycle.routing_due_at(Some(head))
+        && (cycle.roll.is_some()
+            || cycle.routing_due_at(Some(head))
             || (cycle.cancel_pending && head.eq_ignore_ascii_case(&cycle.head)));
     (close || route).then(|| Due {
         close,
@@ -945,7 +956,7 @@ fn apply_current(forge: &mut impl CloseForge, pr: u32, due: &Due) -> bool {
         }
     }
     if due.route {
-        if let Err(e) = restore_routing(forge, pr, &due.cycle) {
+        if let Err(e) = restore_routing(forge, pr, &due.cycle, &due.head) {
             log::warn!("doctor_grant: restoring operator routing on PR #{pr}: {e}; retrying");
         }
     }
@@ -954,12 +965,19 @@ fn apply_current(forge: &mut impl CloseForge, pr: u32, due: &Due) -> bool {
 
 /// Label and receipt are separate forge writes. On retry the label's
 /// timeline event survives both a lost PATCH and a human clearing the inbox.
-fn restore_routing(forge: &mut impl CloseForge, pr: u32, cycle: &Consumed) -> Result<(), String> {
+fn restore_routing(
+    forge: &mut impl CloseForge,
+    pr: u32,
+    cycle: &Consumed,
+    head: &str,
+) -> Result<(), String> {
     if cycle.routing_removed && !forge.routed_since(pr, cycle.comment)? {
         forge.add_label(pr, OPERATOR)?;
     }
     let body = if cycle.cancel_pending {
         cancelled_body(cycle.grant, cycle.routing_removed)
+    } else if let Some(settled) = cycle.settled_roll_body(head) {
+        settled
     } else {
         restored_body(&cycle.body).ok_or("malformed grant receipt")?
     };

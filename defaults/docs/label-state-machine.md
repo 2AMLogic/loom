@@ -370,8 +370,19 @@ the operator inbox with `loom:operator`.
   the forge comment ID. A lost response can be settled under the next Doctor
   lease. A managed worker reports a confirmed pre-launch refusal through its
   host even if the Docker client already started.
-  Once the CLI starts, the receipt spends the grant across ticks, hosts and
-  restarts. An unverified launch keeps its reservation.
+  Once the CLI starts, a normal exit, failure or timeout spends the grant.
+  An unverified launch keeps its reservation.
+- **Interrupted by a daemon roll.** When a roll stops and requeues a
+  granted Doctor, it records the dispatch receipt and the observed PR
+  head. Under the Doctor lease, the gather rechecks the live head and
+  restores any inbox routing the receipt removed. If the stop was
+  confirmed, the pass was unfinished and both heads match the granted
+  head, it cancels the receipt with `roll=refunded`. The original operator
+  comment can then authorize one replacement pass under the usual lease.
+  Each grant ID gets **one roll refund**, read from the trusted PR thread
+  across restarts and hosts. A second interruption or a push leaves the
+  receipt spent and still returns any owed inbox routing. A successful
+  pause and resume continues the original pass.
 - **After the pass.** Doctor supplies its grant ID to `forge doctor-handback`.
   The command records the verified head as `result=<sha>` on the dispatch's
   receipt before routing it for review. Repeating handback at that head is

@@ -81,6 +81,24 @@ fn sample() -> PauseManifest {
 }
 
 #[test]
+fn doctor_grant_stop_evidence_distinguishes_a_roll_from_an_already_exited_process() {
+    use super::super::pause_roll::teardown::TeardownReport;
+    let mut item = sample().items.remove(0);
+    item.step = Some(crate::step_role::StepRole::Doctor);
+    let mut report = TeardownReport::default();
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.leader_signalled = true;
+    report.survivors.push(123);
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.survivors.clear();
+    item.record_doctor_stop(&report);
+    item.record_doctor_stop(&TeardownReport::default()); // H5 finds an already empty tree.
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Confirmed);
+}
+
+#[test]
 fn a_manifest_round_trips_through_save_and_load() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join(MANIFEST_FILE);

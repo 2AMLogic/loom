@@ -24,7 +24,7 @@
 use super::*;
 
 use crate::auto_update::pause_manifest::{
-    ItemKind, ManifestItem, RollStepLabelRelease, RollStepRelease,
+    DoctorStop, ItemKind, ManifestItem, RollStepLabelRelease, RollStepRelease,
 };
 use crate::cli::pr_lease::{self, Record, Role};
 use crate::forge_check_claim::{self, LeaseRow};
@@ -83,7 +83,7 @@ impl SweepRegistry {
         progress: &mut RollStepRelease,
         reap: fn(&Path, &crate::pr_lease_reap::Held, &Path) -> bool,
     ) -> std::result::Result<&'static str, String> {
-        let (_, labels) = self.roll_step_labels(number, role)?;
+        let (closed, labels) = self.roll_step_labels(number, role)?;
         if crate::work_finder::is_frozen(&labels) {
             return Ok("none");
         }
@@ -105,6 +105,16 @@ impl SweepRegistry {
             &item.id
         };
         let lease = self.roll_step_lease(number, role, &host, lease_id)?;
+        // The receipt identifies the departing dispatch even when its claim
+        // and lease are already gone. The gather settles it under the Doctor
+        // lease. A live peer owns its own reservation.
+        if role == StepRole::Doctor
+            && !closed
+            && !crate::gitea_read::on_gitea(&self.config.workspace_root)
+            && !matches!(lease, StepLease::Peer)
+        {
+            self.record_doctor_roll(number, lease_id, progress.doctor_stop)?;
+        }
         let role_row = match lease {
             StepLease::Peer => return Ok("none"),
             StepLease::Gone if claim_exists => {
@@ -256,6 +266,71 @@ impl SweepRegistry {
             }
         }
         self.roll_step_notice(item, number, role, notice, progress)
+    }
+
+    fn record_doctor_roll(
+        &self,
+        pr: u32,
+        sweep: &str,
+        stop: DoctorStop,
+    ) -> std::result::Result<(), String> {
+        use crate::champion_hold::doctor_grant::{
+            dispatch_marker, parse_consumed, roll_head, CONSUMED_PREFIX, ROLL_PREFIX,
+        };
+        let projection = format!(
+            r#".[] | select(.body | startswith("{CONSUMED_PREFIX}") or startswith("{ROLL_PREFIX}")) | {{id, body, {}}}"#,
+            crate::comment_trust::records::AUTHOR_JQ,
+        );
+        let raw = self.roll_comment_rows(pr, &projection)?;
+        let rows = crate::comment_trust::records::parse_records(raw.as_bytes())
+            .ok_or("malformed Doctor grant records")?;
+        let dispatch = dispatch_marker(sweep);
+        let Some(record) = rows.iter().rev().find(|row| {
+            row["body"].as_str().is_some_and(|body| {
+                parse_consumed(body).is_some() && body.lines().any(|line| line == dispatch)
+            })
+        }) else {
+            return Ok(());
+        };
+        let receipt = record["id"]
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or("missing grant receipt id")?;
+        if rows.iter().any(|row| {
+            row["body"]
+                .as_str()
+                .and_then(|body| roll_head(body, receipt))
+                .is_some()
+        }) {
+            return Ok(());
+        }
+        if stop == DoctorStop::GroupSignalled {
+            return Err("the forced Doctor stop awaits the restart's residue check".into());
+        }
+        let head = if stop == DoctorStop::Confirmed {
+            let path = format!("repos/{{owner}}/{{repo}}/pulls/{pr}");
+            self.gh_read("roll.step_item", ["api", &path, "--jq", ".head.sha"])
+                .map_err(|e| e.to_string())?
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|sha| sha.trim().to_owned())
+                .filter(|sha| crate::champion_hold::doctor_grant::full_head(sha))
+                .ok_or("could not verify the interrupted Doctor's PR head")?
+        } else {
+            // No positive stop evidence (including an older manifest). The
+            // gather can return the inbox but cannot reopen this reservation.
+            "unconfirmed".into()
+        };
+        let body = format!("{ROLL_PREFIX}{receipt} head={head} -->\nThe daemon roll requeued Doctor dispatch `{sweep}`.");
+        let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments");
+        self.gh_write(
+            "roll.step_comment",
+            ["api", "-X", "POST", &path, "-f", &format!("body={body}")],
+        )
+        .map_err(|e| e.to_string())?
+        .filter(|out| out.status.success())
+        .ok_or("could not record the Doctor grant interruption")?;
+        Ok(())
     }
 
     fn roll_step_labels(

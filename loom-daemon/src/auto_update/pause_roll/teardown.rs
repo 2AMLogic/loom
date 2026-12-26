@@ -121,6 +121,8 @@ pub struct TeardownReport {
     pub scope_note: Option<String>,
     /// Pids the tree kill signalled.
     pub pids: Vec<u32>,
+    /// The tree reaper delivered a stop or termination signal to the recorded leader.
+    pub leader_signalled: bool,
     /// Pids still alive after the whole escalation.
     pub survivors: Vec<u32>,
     /// Why nothing, or less than the whole tree, was signalled: the recorded
@@ -617,23 +619,26 @@ pub fn teardown_tree_full(
             sleep: &std::thread::sleep,
         };
         let outcome = reap_tree(&tree, grace, &hooks);
+        report.leader_signalled = spec
+            .pid
+            .is_some_and(|pid| outcome.frozen.contains(&pid) || outcome.terminated.contains(&pid));
         report.pids = pids;
         report.pids.extend(outcome.late_arrivals.iter().copied());
         // `kill(pid, 0)` still succeeds on a zombie, and the tree's leader is
         // this daemon's own unreaped child. Only a pid still in the (zombie-
         // free) table really survived.
         if !outcome.survivors.is_empty() {
-            let live: HashSet<u32> = source
-                .table()
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.pid)
-                .collect();
-            report.survivors = outcome
-                .survivors
-                .into_iter()
-                .filter(|pid| live.contains(pid))
-                .collect();
+            if let Some(table) = source.table() {
+                let live: HashSet<u32> = table.iter().map(|p| p.pid).collect();
+                report.survivors = outcome
+                    .survivors
+                    .into_iter()
+                    .filter(|pid| live.contains(pid))
+                    .collect();
+            } else {
+                report.reach_note =
+                    Some("could not verify whether the signalled processes exited".into());
+            }
         }
     }
 
