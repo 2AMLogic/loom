@@ -5199,9 +5199,11 @@ It also carries the executing host's `loom.version`, `loom.revision` and `host.i
 ### `scope.memory` — one agent scope's memory limit, peak and OOM kills
 
 One OTLP log per agent scope (`loom-agent-*.scope`, a sweep, step or role
-agent) when the daemon sees it end (Issue #12241). The daemon samples every
-live scope's cgroup each work-finder tick (`ram_peaks`); this record carries the
-last sample. Linux with cgroup v2 only. Envelopes carry `schema_version: 12`.
+agent) once its claim and cgroup are gone (Issue #12241). The daemon samples
+each live scope's cgroup every work-finder tick (`ram_peaks`) and keeps its last
+successful sample across read failures. A scope needs a successful sample to
+emit a record. A measured zero is included in telemetry and skipped in peak
+history. Linux with cgroup v2 only. Envelopes carry `schema_version: 12`.
 **OTLP-only**. Severity `WARN` when the scope had OOM kills,
 else `INFO`.
 
@@ -5212,10 +5214,13 @@ The JSON body contains:
   `(unattributed)`.
 - `repo` / `repo_visibility`: `owner/repo` and `public` / `private`, when the
   workspace's slug is already resolved (never fetched for this record).
-- `role`: the role the scope ran. This is the live role run's role, else
-  `sweep` for an issue-lock scope, else `unknown`. It is never parsed from the
-  unit name.
-- `issue`: the claimed issue, for an issue-lock scope.
+- `role`: the step's role from its issue or PR claim lock (for example,
+  `builder` or `judge`),
+  or the role of a live role run. An issue lock without a matching issue step
+  falls back to `sweep`. Other unidentified scopes use `unknown`. The daemon
+  never infers a role from a unit name.
+- `issue`: the claimed issue, for an issue-lock scope; for a PR step, the
+  issue the PR closes, absent when that link is unknown.
 - `limit_bytes`: the applied `MemoryMax` (the scope's `memory.max`); absent when
   the scope had none.
 - `limit_source`: where the limit came from, as `loom-daemon ram-scope-limit`
@@ -5239,7 +5244,7 @@ The JSON body contains:
   `memory.max`, so a clipped peak is the cap, not the scope's real need. With
   no limit it is always `false`: cgroup v2 `oom_kill` also counts kills by the
   global OOM killer, and such a scope's peak is genuine. The flag is a signal
-  only. The peak history (`~/.loom/ram-peaks.json`) still records every peak,
+  only. The peak history (`~/.loom/ram-peaks.json`) records positive peaks,
   clipped or not, except one clipped at the fixed backstop (#16271), which is
   not folded in; how it should treat any other clipped peak is #11094's to
   decide. A watch on kills at the ceiling is `clipped` with
