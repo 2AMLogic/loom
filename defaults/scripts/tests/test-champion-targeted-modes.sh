@@ -195,7 +195,6 @@ check "every mode ends with one CHAMPION-STEP line" \
 check "an unknown or doubled argument refuses and touches nothing" \
   doc_has "$TARGETED_MD" 'Error: /loom:champion takes --pr N, --issue N or --non-item'
 # --pr N
-check "--pr: writes the pin file only for an eligible PR" doc_has "$TARGETED_MD" '[ -n "$EVALUATED_SHA" ] && printf'
 check "--pr: the pin records the step's agent process (#11902)" doc_has "$TARGETED_MD" '"$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"'
 check "--pr: Step 3 must carry the SHA literally (env does not survive tool calls)" \
   doc_has "$TARGETED_MD" 'first line must be `EXPECTED_HEAD=<that SHA, written out literally>`'
@@ -259,7 +258,7 @@ awk '/^## `--pr N`: one merge decision/{on=1} on&&/^ *```bash$/{inb=1;next} inb&
 bash -n "$TMP/step1.sh" || { echo "FAIL: --pr step 1 block is not valid bash"; exit 1; }
 run_step1() { # FAKE_PR_JSON
   out=$( cd "$TMP" && FAKE_PR_JSON="$1" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1 )
-  rm -f "$PIN_DIR"/pin-pr-*
+  pin_rc=$?
 }
 # HEAD_REPO (a JSON value: the head repo object, or null for a deleted fork)
 # and ASSOC (author_association) default to a same-repo PR by the owner.
@@ -282,23 +281,43 @@ for l in loom:pr loom:review-requested loom:changes-requested loom:sequenced loo
 done
 run_step1 "$(pr_json closed false)"
 check "a closed PR is not a triage" has "TRIAGE=no"
-run_step1 "$(pr_json open false loom:pr)"
-check "a loom:pr PR still takes the merge path, pinned" eval 'has "TRIAGE=no" && has "EVALUATED_SHA=$EVAL_SHA"'
-
-echo "--- Pin and facts cleanup before writing (#17033) ---"
 eligible_pr="$(pr_json open false loom:pr)"
 pin="$PIN_DIR/pin-pr-N"
+run_step1 "$eligible_pr"
+check "a loom:pr PR still takes the merge path, pinned" \
+  eval '[[ "$pin_rc" -eq 0 && $(cat "$pin") == "$EVAL_SHA "* ]] && has "TRIAGE=no" && has "EVALUATED_SHA=$EVAL_SHA"'
+
+echo "--- Pin and facts cleanup before writing (#17033) ---"
+run_step1 "$(pr_json closed false)"
+check "an ineligible PR clears the previous pin and succeeds without a new SHA" \
+  eval '[[ "$pin_rc" -eq 0 && ! -e "$pin" ]] && has "EVALUATED_SHA=none"'
 ln -s "$TMP/missing-pin-target" "$pin"
-out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1)
+run_step1 "$eligible_pr"
 check "the pin replaces a dangling symlink with the evaluated SHA" \
-  eval '[[ -f "$pin" && ! -L "$pin" && ! -e "$TMP/missing-pin-target" && $(cat "$pin") == "$EVAL_SHA "* ]]'
+  eval '[[ "$pin_rc" -eq 0 && -f "$pin" && ! -L "$pin" && ! -e "$TMP/missing-pin-target" && $(cat "$pin") == "$EVAL_SHA "* ]]'
 rm -- "$pin"
 mkdir "$pin"
-out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1)
-pin_rc=$?
+run_step1 "$eligible_pr"
 check "failed pin cleanup exits before reporting an evaluated SHA" \
   eval '[[ "$pin_rc" -eq 1 && -d "$pin" ]] && hasnt "EVALUATED_SHA="'
 rmdir "$pin"
+
+# Allow the redirection to create the file, but make the actual write fail,
+# even when the suite runs as root. Ignoring SIGXFSZ lets printf return an error.
+out=$(cd "$TMP" && trap '' XFSZ && ulimit -f 0 &&
+  FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1)
+pin_rc=$?
+check "a failed write to a new pin exits before reporting an evaluated SHA" \
+  eval '[[ "$pin_rc" -ne 0 && ! -s "$pin" ]] && hasnt "EVALUATED_SHA="'
+rm -f "$pin"
+
+rmdir "$PIN_DIR"
+touch "$PIN_DIR"
+run_step1 "$(pr_json closed false)"
+check "failed directory setup stops the step even when no pin write is needed" \
+  eval '[[ "$pin_rc" -ne 0 ]] && hasnt "EVALUATED_SHA="'
+rm -- "$PIN_DIR"
+mkdir "$PIN_DIR"
 
 awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$PR_MERGE_MD" > "$TMP/facts-template"
 sed 's/<number>/42/g' "$TMP/facts-template" > "$TMP/facts-standalone.sh"

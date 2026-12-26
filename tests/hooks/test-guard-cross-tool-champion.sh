@@ -44,14 +44,18 @@ fi
 TEMPLATES="$(mktemp)"
 cat >"$TEMPLATES" <<'T'
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
-mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY"
+mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || exit 1
 PR_FACTS="/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
 MERGEABLE=$(jq -r '.mergeable' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json")
 if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1; fi
-[ -n "$EVALUATED_SHA" ] && printf '%s %s\n' "$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"
+printf '%s %s\n' "$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1
 PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read -r PIN PIN_PID < "$PF"; } 2>/dev/null
 { [ -n "$(find "$PF" -mmin -60)" ] || { [ "${PIN_PID:-0}" -gt 1 ] && kill -0 "$PIN_PID" && [ -n "$(find "$PF" -mmin -1440)" ]; } || PIN=; } 2>/dev/null
 T
+
+# Replay the directory setup, cleanup and conditional write together as in Step 1.
+PIN_BLOCK=$(awk '/^   CHAMPION_KEY=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$DOC_TARGETED")
+[[ "$PIN_BLOCK" == *'echo "EVALUATED_SHA=${EVALUATED_SHA:-none}"' ]] || { echo "FAIL: could not extract pin setup"; exit 1; }
 
 # Replay the full facts operation directly from the doc, including its
 # cleanup and write pipeline, in the same shell as its documented callers.
@@ -116,6 +120,8 @@ COMMANDS="$(mktemp)"
     expand "$tpl"
     printf '\0'
   done <"$TEMPLATES"
+  expand "$PIN_BLOCK"
+  printf '\0'
   expand "$FACTS_BLOCK"
   printf '\0'
   expand "$FACTS_BLOCK || exit 1"
