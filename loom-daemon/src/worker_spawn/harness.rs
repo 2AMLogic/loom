@@ -99,7 +99,15 @@ impl Harness {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.name().into());
         let scope = agent_scope::Scope::resolve(root, &bin);
-        let mut command = scope.command(&bin);
+        let mut command = if let Some(observer) =
+            super::nonempty_env(crate::roll_pause::doctor_cli::OBSERVER_ENV)
+        {
+            let mut cmd = scope.command(std::path::Path::new(&observer));
+            cmd.args(["roll-pause", "observe-cli", "--"]).arg(&bin);
+            cmd
+        } else {
+            scope.command(&bin)
+        };
         // The assigned unit belongs to this launch; descendants inherit the scope
         // or choose a fresh name if this launch is unscoped.
         command.env_remove("LOOM_AGENT_SCOPE_UNIT");

@@ -302,6 +302,128 @@ fn a_real_tree_with_a_setsid_child_is_fully_stopped() {
     assert!(!pid_running(tree.pid()));
 }
 
+/// Run in its own process so the real observer receives the process-group
+/// signals just as it would inside a launcher's scope.
+#[test]
+fn doctor_cli_observer_fixture() {
+    let Some(dir) = std::env::var_os("LOOM_TEST_DOCTOR_OBSERVER_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let code = r#"open(my $f, ">", "ready"); close $f; until (-e "finish") { select undef,undef,undef,0.01 }; exit 1"#;
+    let status = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(crate::roll_pause::doctor_cli::observe(
+            &dir,
+            dir.join("opencode").into_os_string(),
+            vec!["-e".into(), code.into()],
+        ))
+        .unwrap();
+    // The production launch adapters can outlive a failed CLI.
+    std::fs::write(dir.join("status"), status.code().unwrap_or(-1).to_string()).unwrap();
+    if status.code().is_some() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
+/// Exercise a registered launch of OpenCode, including a failure after the
+/// scope accepted the stop request but before it signalled the group.
+pub(crate) fn stop_observed_opencode(scoped: bool, fail_before_signal: bool) -> TeardownReport {
+    stop_observed_opencode_from(scoped, fail_before_signal, |_| ProcSource::system())
+}
+
+fn stop_observed_opencode_from(
+    scoped: bool,
+    fail_before_signal: bool,
+    source: impl FnOnce(&std::path::Path) -> ProcSource,
+) -> TeardownReport {
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join("opencode")).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "auto_update::pause_roll::teardown::tests::doctor_cli_observer_fixture",
+        ])
+        .env("LOOM_TEST_DOCTOR_OBSERVER_DIR", dir.path())
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(crate::sweep_registry::test_support::wait_for_condition(10_000, || {
+        dir.path().join("ready").exists() && Invocation::read(dir.path()).is_some()
+    }));
+    let spec = TreeSpec {
+        pid: Some(pid),
+        pgid: Some(pid),
+        pid_started_at: observe_starts(&[pid]).get(&pid).copied(),
+        scope_unit: scoped.then(|| "fixture.scope".into()),
+        ..TreeSpec::default()
+    };
+    let ctl = ScopeCtl {
+        systemctl: script(
+            dir.path(),
+            "scope",
+            &format!(
+                r#"
+cd '{}'
+case "$*" in
+    *LoadState*) echo loaded ;;
+    *'stop --no-block'*) {stop} ;;
+    *ActiveState*) echo inactive ;;
+esac
+"#,
+                dir.path().display(),
+                stop = if fail_before_signal {
+                    format!("touch finish; while [ ! -s status ]; do sleep 0.01; done; kill -TERM {pid}")
+                } else {
+                    format!("kill -TERM -{pid}; while [ ! -s status ]; do sleep 0.01; done")
+                },
+            ),
+        ),
+        timeout: Duration::from_secs(5),
+        grace: Duration::from_secs(1),
+        kill_wait: Duration::from_secs(1),
+        poll: Duration::from_millis(10),
+    };
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_secs(1),
+        &source(dir.path()),
+        Some(&ctl),
+        Some(dir.path()),
+    );
+    child.wait().unwrap();
+    if fail_before_signal {
+        assert_eq!(std::fs::read_to_string(dir.path().join("status")).unwrap(), "1");
+    }
+    assert_eq!(report.scope_stopped, scoped);
+    report
+}
+
+/// The CLI's SIGTERM exit is not a confirmed stop when the post-freeze read
+/// fails: a child forked since the first scan could still be running.
+#[test]
+fn a_failed_post_freeze_read_is_reported_as_incomplete_reach() {
+    let report = stop_observed_opencode_from(false, false, |dir| ProcSource {
+        ps: script(
+            dir,
+            "flaky-ps",
+            &format!(
+                "echo x >> '{reads}'\n[ $(wc -l < '{reads}') -eq 2 ] && exit 1\nexec ps \"$@\"",
+                reads = dir.join("reads").display()
+            ),
+        ),
+        timeout: Duration::from_secs(20),
+    });
+    assert!(report.cli_interrupted, "{report:?}");
+    assert!(report.survivors.is_empty(), "{report:?}");
+    let note = report.reach_note.expect("the missed read is reported");
+    assert!(note.contains("after the freeze"), "{note}");
+}
+
 /// Reach (c), for real: a record whose start time is not the live process's
 /// signals nothing. The process (this test's own child) keeps running.
 #[test]
@@ -428,8 +550,13 @@ fn a_scope_that_ignores_sigterm_is_killed_after_the_grace_without_a_blocking_sto
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(100), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(100),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     assert!(report.scope_stopped, "{report:?}");
@@ -461,8 +588,13 @@ fn a_hanging_scope_stop_is_bounded_and_the_tree_kill_still_stops_the_tree() {
     };
 
     let started = Instant::now();
-    let report =
-        teardown_tree_full(&spec, Duration::from_millis(300), &ProcSource::system(), Some(&ctl));
+    let report = teardown_tree_full(
+        &spec,
+        Duration::from_millis(300),
+        &ProcSource::system(),
+        Some(&ctl),
+        None,
+    );
     let took = started.elapsed();
 
     // The bound is the production one (`3 * timeout + grace + kill_wait`),

@@ -1240,6 +1240,7 @@ fn prepare_worker<'a>(
     // the launch's spans name. Hoisted for the same reason: it is resolved
     // inside the arm below and would die with it.
     let mut pool_account: Option<String> = None;
+    let mut opencode_run = false;
     let mut codex_account = None;
     let mut command = if let Some(proof) = replay_proof {
         // The supervisor already bound the adapter, arguments and reserved seat.
@@ -1586,6 +1587,7 @@ fn prepare_worker<'a>(
             ))
             .with_stage(LaunchStage::PromptModifier));
         }
+        opencode_run = harness == Harness::OpenCode && expanded.is_some();
         let (mut command, agent_scope) = harness
             .command(
                 &options,
@@ -2122,7 +2124,7 @@ fn prepare_worker<'a>(
                 )
             })
         {
-            if runtime == "opencode" {
+            if opencode_run {
                 crate::observability::lifecycle::opencode::bind(&mut command, run.context());
             }
             run.command(&mut command);

@@ -1442,6 +1442,9 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=(--codex-stdout-id "$_capture_id")
     CODEX_INVOKE+=(--)
 fi
+if [[ "$CODEX_SESSION_EXEC" != true && "${LOOM_2AM_REPLAY:-}" != admit-v1 && -n "${LOOM_DOCTOR_CLI_OBSERVER:-}" ]]; then
+    CODEX_INVOKE+=("$LOOM_DOCTOR_CLI_OBSERVER" roll-pause observe-cli --)
+fi
 CODEX_INVOKE+=("$_codex_program" ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
 
 # Landlock write confinement (#17187, phase 2 of #17182), opt-in:

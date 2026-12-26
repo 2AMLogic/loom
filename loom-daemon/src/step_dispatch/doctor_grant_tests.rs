@@ -966,6 +966,10 @@ fn market_escalation_restores_the_inbox_on_a_judge_approved_head() {
     forge
         .thread
         .push(bot(4, &format!("<!-- loom:verdict-sha sha={H2} verdict=approved -->")));
+    // A roll after handback does not cut the review cycle short.
+    forge
+        .thread
+        .push(bot(40, &format!("<!-- loom:doctor-grant-roll receipt=3 head={H2} -->")));
     for (id, key, verdict) in [(5, "ee", "approve"), (6, "market", "escalate")] {
         forge.thread.push(bot(
             id,
@@ -989,6 +993,181 @@ fn market_escalation_restores_the_inbox_on_a_judge_approved_head() {
     apply(Some(&mut forge), &owed);
     assert_eq!(forge.labels, ["loom:pr", "loom:blocked", OPERATOR]);
     assert!(current_work(&forge).is_empty());
+}
+
+#[test]
+fn a_roll_before_push_restores_one_launch_per_grant_across_dispatches() {
+    for removed in [false, true] {
+        let mut forge = FakeForge::capped(H1);
+        if !removed {
+            forge.labels.retain(|label| label != OPERATOR);
+        }
+        let g = grant(3, H1);
+        for (attempt, sweep) in ["departing", "replacement"].into_iter().enumerate() {
+            if attempt == 1 {
+                let mut edited = forge.thread.clone();
+                *edited.iter_mut().find(|row| row["id"] == g.id).unwrap() = grant_record(g.id, H2);
+                assert!(
+                    doctor_grant::read(&edited, &policy(), "o/r#21")
+                        .standing
+                        .is_none(),
+                    "the same grant ID cannot transfer its retry to another head"
+                );
+                if removed {
+                    // This application is newer than the original cap recommendation.
+                    forge.operator_event =
+                        Some(("loom-self[bot]".into(), "2026-12-02T00:00:00Z".parse().unwrap()));
+                }
+                // A refused launch writes its own cancelled row. It must
+                // neither spend the replacement pass nor reset the roll bound.
+                let refused = launch_with(&mut forge, 21, &g, &policy(), "preflight", || {
+                    Err::<(), _>(StepRefusal::new("spawn_failed", "no child"))
+                })
+                .unwrap_err();
+                assert_eq!(refused.reason, "spawn_failed");
+            }
+            let (_, receipt) =
+                launch_with(&mut forge, 21, &g, &policy(), sweep, || Ok(())).unwrap();
+            assert_eq!(receipt.restore_routing, removed);
+            let proof =
+                format!("<!-- loom:doctor-grant-roll receipt={} head={H1} -->", receipt.comment);
+            ConsumeForge::comment(&mut forge, 21, &proof).unwrap();
+            let work = current_work(&forge);
+            assert_eq!(work.len(), 1, "roll of {sweep} needs reconciliation");
+            forge.peer_doctor_lease = true;
+            apply(Some(&mut forge), &work);
+            assert!(doctor_grant::read(&forge.thread, &policy(), "o/r#21")
+                .standing
+                .is_none());
+            forge.peer_doctor_lease = false;
+            // A lost receipt edit must leave the old grant reserved until
+            // the next gather verifies inbox history and finishes the write.
+            forge.fail_patch = true;
+            apply(Some(&mut forge), &work);
+            assert!(doctor_grant::read(&forge.thread, &policy(), "o/r#21")
+                .standing
+                .is_none());
+            forge.fail_patch = false;
+            apply(Some(&mut forge), &work);
+            apply(Some(&mut forge), &work);
+            assert_eq!(has(&forge.labels, OPERATOR), removed);
+            assert_eq!(
+                doctor_grant::read(&forge.thread, &policy(), "o/r#21")
+                    .standing
+                    .is_some(),
+                attempt == 0
+            );
+            assert!(current_work(&forge).is_empty());
+        }
+        refusal(
+            REASON_CONSUMED,
+            consume_with(&mut forge, 21, &g, &policy(), "third").unwrap_err(),
+        );
+    }
+}
+
+#[test]
+fn opencode_terminal_status_determines_whether_the_rolled_grant_can_be_reserved_again() {
+    use crate::auto_update::pause_manifest::{DoctorStop, ManifestItem};
+    use crate::auto_update::pause_roll::teardown::tests::stop_observed_opencode;
+    for (scoped, ordinary_failure) in [(false, false), (true, false), (true, true)] {
+        let g = grant(3, H1);
+        let mut forge = FakeForge::capped(H1);
+        let receipt = consume_with(&mut forge, 21, &g, &policy(), "departing").unwrap();
+        let report = stop_observed_opencode(scoped, ordinary_failure);
+        let mut item: ManifestItem = serde_json::from_value(serde_json::json!({
+            "id":"departing","kind":"sweep","repo":".","disposition":"requeue","status":"planned",
+            "pr":21,"step":"doctor"
+        }))
+        .unwrap();
+        item.record_doctor_stop(&report);
+        let confirmed = item.roll_step_release().unwrap().doctor_stop == DoctorStop::Confirmed;
+        assert_eq!(confirmed, !ordinary_failure, "{report:?}");
+        let head = if confirmed { H1 } else { "unconfirmed" };
+        ConsumeForge::comment(
+            &mut forge,
+            21,
+            &format!("<!-- loom:doctor-grant-roll receipt={} head={head} -->", receipt.comment),
+        )
+        .unwrap();
+        let owed = current_work(&forge);
+        apply(Some(&mut forge), &owed);
+        assert!(has(&forge.labels, OPERATOR));
+        let retry = consume_with(&mut forge, 21, &g, &policy(), "replacement");
+        if ordinary_failure {
+            refusal(REASON_CONSUMED, retry.unwrap_err());
+        } else {
+            retry.unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_roll_after_push_without_handback_spends_the_grant_and_returns_the_inbox() {
+    let mut forge = FakeForge::capped(H1);
+    let g = grant(3, H1);
+    let receipt = consume_with(&mut forge, 21, &g, &policy(), "departing").unwrap();
+    forge.head = Some(H2.into());
+    let proof = format!("<!-- loom:doctor-grant-roll receipt={} head={H2} -->", receipt.comment);
+    ConsumeForge::comment(&mut forge, 21, &proof).unwrap();
+    let work = current_work(&forge);
+    assert_eq!(work.len(), 1);
+    apply(Some(&mut forge), &work);
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(current_work(&forge).is_empty());
+    forge.head = Some(H1.into());
+    refusal(
+        REASON_CONSUMED,
+        consume_with(&mut forge, 21, &g, &policy(), "again").unwrap_err(),
+    );
+}
+
+#[test]
+fn roll_reconciliation_requires_trusted_evidence_for_this_receipt_and_rechecks_the_head() {
+    let g = grant(3, H1);
+    let mut forge = FakeForge::capped(H1);
+    let receipt = consume_with(&mut forge, 21, &g, &policy(), "departing").unwrap();
+    let proof = format!("<!-- loom:doctor-grant-roll receipt={} head={H1} -->", receipt.comment);
+    forge.thread.push(serde_json::json!({"id": 80, "body": proof, "user":{"login":"outsider"}, "author_association":"NONE"}));
+    ConsumeForge::comment(
+        &mut forge,
+        21,
+        &format!("<!-- loom:doctor-grant-roll receipt=999 head={H1} -->"),
+    )
+    .unwrap();
+    assert!(current_work(&forge).is_empty());
+    ConsumeForge::comment(&mut forge, 21, &proof).unwrap();
+    let planned = current_work(&forge);
+    forge.head = Some(H2.into());
+    apply(Some(&mut forge), &planned);
+    assert!(!has(&forge.labels, OPERATOR), "stale work cannot settle this head");
+    let fresh = current_work(&forge);
+    apply(Some(&mut forge), &fresh);
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(doctor_grant::read(&forge.thread, &policy(), "o/r#21")
+        .standing
+        .is_none());
+}
+
+#[test]
+fn an_unconfirmed_stop_or_withdrawn_grant_only_restores_the_inbox() {
+    for (head, withdrawn) in [("unconfirmed", false), (H1, true)] {
+        let mut forge = FakeForge::capped(H1);
+        let g = grant(3, H1);
+        let receipt = consume_with(&mut forge, 21, &g, &policy(), "departing").unwrap();
+        let proof =
+            format!("<!-- loom:doctor-grant-roll receipt={} head={head} -->", receipt.comment);
+        ConsumeForge::comment(&mut forge, 21, &proof).unwrap();
+        if withdrawn {
+            forge.thread.retain(|row| row["id"] != g.id);
+        }
+        let work = current_work(&forge);
+        apply(Some(&mut forge), &work);
+        assert!(has(&forge.labels, OPERATOR));
+        let read = doctor_grant::read(&forge.thread, &policy(), "o/r#21");
+        assert!(read.standing.is_none() && read.consumed.is_some());
+        assert!(current_work(&forge).is_empty());
+    }
 }
 
 #[test]
@@ -1037,6 +1216,46 @@ fn a_replacement_grant_inherits_routing_from_an_unsettled_reservation() {
     forge.thread.push(grant_record(100, H1));
     let next = consume_with(&mut forge, 21, &grant(100, H1), &p, "step-doctor-21-2").unwrap();
     assert!(next.restore_routing);
+}
+
+#[test]
+fn a_replacement_at_the_pushed_head_inherits_the_interrupted_pass_inbox() {
+    // The departing host may publish its roll record before or after a peer
+    // reserves the replacement; the inbox debt survives either order.
+    for roll_first in [true, false] {
+        replacement_inherits_inbox(roll_first);
+    }
+}
+
+fn replacement_inherits_inbox(roll_first: bool) {
+    let mut forge = FakeForge::capped(H1);
+    let first = consume_with(&mut forge, 21, &grant(3, H1), &policy(), "first").unwrap();
+    forge.head = Some(H2.into());
+    let roll = format!("<!-- loom:doctor-grant-roll receipt={} head={H2} -->", first.comment);
+    let mut stale = Vec::new();
+    if roll_first {
+        ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
+        stale = current_work(&forge);
+        assert_eq!(stale.len(), 1);
+    }
+
+    forge.thread.push(grant_record(100, H2));
+    let next = consume_with(&mut forge, 21, &grant(100, H2), &policy(), "next").unwrap();
+    assert!(next.restore_routing);
+    if !roll_first {
+        ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
+    }
+    apply(Some(&mut forge), &stale);
+    assert!(!has(&forge.labels, OPERATOR));
+
+    ConsumeForge::comment(&mut forge, 21, &format!("<!-- loom:doctor-no-fix head={H2} -->"))
+        .unwrap();
+    let owed = current_work(&forge);
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].1.cycle.comment, next.comment);
+    apply(Some(&mut forge), &owed);
+    assert!(has(&forge.labels, OPERATOR));
+    assert!(current_work(&forge).is_empty());
 }
 
 #[test]

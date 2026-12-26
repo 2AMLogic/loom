@@ -1014,6 +1014,7 @@ pub(crate) fn run_h5(host: Arc<dyn ResumeHost>, plan: &ResumePlan) -> H5Outcome 
     run.step("residue");
     for idx in run.indices(|f| !matches!(f, Fate::Done)) {
         let report = run.host.reap_residue(&run.manifest.items[idx]);
+        run.manifest.items[idx].record_doctor_stop(&report);
         if report.pids.is_empty() && !report.scope_stopped {
             continue;
         }

@@ -59,8 +59,9 @@
 //! the invocation's tree and the session container keeps running. The grace
 //! between `SIGTERM` and `SIGKILL` is what gives that trap time to run.
 
+use crate::roll_pause::doctor_cli::Invocation;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -121,6 +122,9 @@ pub struct TeardownReport {
     pub scope_note: Option<String>,
     /// Pids the tree kill signalled.
     pub pids: Vec<u32>,
+    /// The dispatched CLI was live when signalled and its observer reaped it
+    /// with the roll's terminating signal.
+    pub cli_interrupted: bool,
     /// Pids still alive after the whole escalation.
     pub survivors: Vec<u32>,
     /// Why nothing, or less than the whole tree, was signalled: the recorded
@@ -471,11 +475,16 @@ impl ScopeCtl {
     /// # Errors
     /// When the unit is not loaded, or did not empty in time.
     pub fn stop(&self, unit: &str) -> Result<(), String> {
+        self.stop_with(unit, || {})
+    }
+
+    fn stop_with(&self, unit: &str, before_stop: impl FnOnce()) -> Result<(), String> {
         if self.show(unit, "LoadState", self.timeout).as_deref() != Some("loaded") {
             return Err(format!("scope unit {unit} is not loaded (it was never created)"));
         }
         // systemd sends SIGTERM to every process in the cgroup. `--no-block`
         // returns once the job is queued.
+        before_stop();
         let queued =
             matches!(self.run(&["stop", "--no-block", unit], self.timeout), Some((true, _)));
         if queued && self.wait_empty(unit, self.grace) {
@@ -529,20 +538,46 @@ pub fn force_kill_group(spec: &TreeSpec) -> bool {
     group_has_members(pgid) && send_group_signal(pgid, libc::SIGKILL)
 }
 
+/// Read the launcher's record for this dispatch. A reused or unrelated PID,
+/// a reparented child and an adapter winding down after the CLI exited
+/// provide no evidence. Only the paired wait status can confirm a signal.
+fn active_doctor_cli(spec: &TreeSpec, dir: &Path, procs: &[Proc]) -> Option<Invocation> {
+    let invocation = Invocation::read(dir)?;
+    let leader = spec.pid?;
+    if invocation.status.is_some() || leader_state(spec, procs) != Leader::Verified {
+        return None;
+    }
+    let parents = parent_map(&as_entries(procs));
+    (parents.get(&invocation.child) == Some(&invocation.observer)
+        && (invocation.observer == leader
+            || ancestors_of(invocation.observer, &parents).contains(&leader)))
+    .then_some(invocation)
+}
+
 /// Stop `spec`'s whole tree. Never fails: every leg is best-effort and the
 /// report says what is left.
 #[must_use]
 pub fn teardown_tree(spec: &TreeSpec, grace: Duration) -> TeardownReport {
-    teardown_tree_with(spec, grace, &ProcSource::system())
+    teardown_tree_for_roll(spec, grace, None)
 }
 
+/// The Doctor launch record belongs to the specific pause item (H4 or H5).
+pub(crate) fn teardown_tree_for_roll(
+    spec: &TreeSpec,
+    grace: Duration,
+    doctor_dir: Option<&Path>,
+) -> TeardownReport {
+    teardown_tree_full(spec, grace, &ProcSource::system(), ScopeCtl::system().as_ref(), doctor_dir)
+}
+
+#[cfg(test)]
 /// [`teardown_tree`] with an explicit process-table source.
 #[must_use]
 pub fn teardown_tree_with(spec: &TreeSpec, grace: Duration, source: &ProcSource) -> TeardownReport {
-    teardown_tree_full(spec, grace, source, ScopeCtl::system().as_ref())
+    teardown_tree_full(spec, grace, source, ScopeCtl::system().as_ref(), None)
 }
 
-/// [`teardown_tree_with`] with an explicit scope controller (`None`: no
+/// Teardown with an explicit process source and scope controller (`None`: no
 /// systemd, so the scope leg does not apply).
 #[must_use]
 pub fn teardown_tree_full(
@@ -550,6 +585,7 @@ pub fn teardown_tree_full(
     grace: Duration,
     source: &ProcSource,
     scope: Option<&ScopeCtl>,
+    doctor_dir: Option<&Path>,
 ) -> TeardownReport {
     let started = Instant::now();
     let mut report = TeardownReport::default();
@@ -558,11 +594,24 @@ pub fn teardown_tree_full(
         report
     };
 
+    let mut scope_cli = None;
     if let Some(unit) = spec.scope_unit.as_deref() {
-        let stopped = scope
-            .map_or_else(|| Err("no systemd on this platform".to_string()), |ctl| ctl.stop(unit));
+        let stopped = scope.map_or_else(
+            || Err("no systemd on this platform".to_string()),
+            |ctl| {
+                ctl.stop_with(unit, || {
+                    scope_cli =
+                        doctor_dir.and_then(|dir| active_doctor_cli(spec, dir, &source.table()?));
+                })
+            },
+        );
         match stopped {
-            Ok(()) => report.scope_stopped = true,
+            Ok(()) => {
+                report.scope_stopped = true;
+                report.cli_interrupted = scope_cli
+                    .zip(doctor_dir)
+                    .is_some_and(|(cli, dir)| cli.stopped_by_term(dir));
+            }
             Err(why) => report.scope_note = Some(why),
         }
     }
@@ -608,7 +657,14 @@ pub fn teardown_tree_full(
         // The post-freeze re-snapshot must come from the same table source, so
         // a child forked between the scan and the freeze is caught on macOS
         // too (the orphan reaper's own snapshot is `/proc`-only).
-        let snapshot = || as_entries(&source.table().unwrap_or_default());
+        // A failed re-snapshot leaves the tree incomplete: a late child may
+        // be running, so the report must not read as a full stop.
+        let rescan_failed = std::cell::Cell::new(false);
+        let snapshot = || {
+            let table = source.table();
+            rescan_failed.set(table.is_none());
+            as_entries(&table.unwrap_or_default())
+        };
         let signal = |pid: u32, sig: i32| !protected.contains(&pid) && send_signal(pid, sig);
         let hooks = ReapHooks {
             signal: &signal,
@@ -616,24 +672,35 @@ pub fn teardown_tree_full(
             is_alive: &crate::sweep_registry::is_pid_alive,
             sleep: &std::thread::sleep,
         };
+        let tree_cli = doctor_dir.and_then(|dir| active_doctor_cli(spec, dir, &procs));
         let outcome = reap_tree(&tree, grace, &hooks);
+        report.cli_interrupted |= tree_cli.zip(doctor_dir).is_some_and(|(cli, dir)| {
+            outcome.terminated.contains(&cli.child) && cli.stopped_by_term(dir)
+        });
+        if rescan_failed.get() {
+            report.reach_note.get_or_insert_with(|| {
+                "could not re-read the process table after the freeze; a later child may \
+                 have been missed"
+                    .into()
+            });
+        }
         report.pids = pids;
         report.pids.extend(outcome.late_arrivals.iter().copied());
         // `kill(pid, 0)` still succeeds on a zombie, and the tree's leader is
         // this daemon's own unreaped child. Only a pid still in the (zombie-
         // free) table really survived.
         if !outcome.survivors.is_empty() {
-            let live: HashSet<u32> = source
-                .table()
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.pid)
-                .collect();
-            report.survivors = outcome
-                .survivors
-                .into_iter()
-                .filter(|pid| live.contains(pid))
-                .collect();
+            if let Some(table) = source.table() {
+                let live: HashSet<u32> = table.iter().map(|p| p.pid).collect();
+                report.survivors = outcome
+                    .survivors
+                    .into_iter()
+                    .filter(|pid| live.contains(pid))
+                    .collect();
+            } else {
+                report.reach_note =
+                    Some("could not verify whether the signalled processes exited".into());
+            }
         }
     }
 
@@ -669,4 +736,4 @@ pub fn observe_starts(pids: &[u32]) -> HashMap<u32, DateTime<Utc>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 #[path = "teardown_tests.rs"]
-mod tests;
+pub(crate) mod tests;

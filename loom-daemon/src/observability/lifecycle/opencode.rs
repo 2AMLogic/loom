@@ -15,9 +15,7 @@ fn session_title(run: &TraceContext) -> String {
 }
 
 pub(crate) fn bind(command: &mut Command, run: &TraceContext) {
-    if command.get_args().next().is_some_and(|arg| arg == "run") {
-        command.arg("--title").arg(session_title(run));
-    }
+    command.arg("--title").arg(session_title(run));
 }
 
 pub(super) fn terminal_class(run: &TraceContext, path: &Path) -> Option<&'static str> {
