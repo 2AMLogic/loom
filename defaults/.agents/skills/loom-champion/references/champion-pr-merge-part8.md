@@ -29,7 +29,7 @@ whose `loom:blocked` a human removed is released (precheck (e)) and merges
 next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
 protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
 (`champion-critical-file-hold.md`, #9016, #16712); a ratification
-one is released when the trusted reviewer verdicts pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
+one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being
 `champion:ratification-release-respected` (a still-standing marker gets the
