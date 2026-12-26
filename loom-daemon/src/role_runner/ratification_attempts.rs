@@ -53,7 +53,12 @@
 //! A post failure ([`WithheldClass::PostFailed`]) is a counted attempt
 //! instead (#15329, reversing amendment D1): a parsed review the forge would
 //! not take costs its session again on every retry, and a dispatch withheld
-//! on an unread re-read is the same class, so it counts too.
+//! on a re-read the forge refused is the same class.
+//!
+//! A re-read that was **shed** ([`WithheldClass::ReadShed`], #17855) is
+//! neither: no request was sent, so the forge refused nothing. It counts no
+//! attempt, starts no backoff, and a review that parsed is kept on the host
+//! ([`super::ratification_kept`]) for a pass whose reads are served.
 //!
 //! A version roll stopping a session is neither counted nor backed off.
 //! Backoffs reset with the daemon.
@@ -125,10 +130,12 @@ pub fn ledger_path(root: &Path) -> PathBuf {
 /// unclassified failure — so a head whose session always fails that way is
 /// still bounded (#15315 scope 4), and every [`WithheldClass::PostFailed`]
 /// (#15329): a parsed review the forge would not take costs its session
-/// again on every retry, and a dispatch withheld on an unread re-read is the
-/// same class. Never counted: launch refusals and pre-launch failures, a
-/// launched host failure ([`is_host_failure_class`]), a timeout on a
-/// saturated host ([`AttemptFailure::HostLoad`]) and a version-roll stop.
+/// again on every retry, and a dispatch withheld on a re-read the forge
+/// refused is the same class. Never counted: launch refusals and pre-launch
+/// failures, a launched host failure ([`is_host_failure_class`]), a timeout on
+/// a saturated host ([`AttemptFailure::HostLoad`]), a version-roll stop, and a
+/// re-read the router shed ([`WithheldClass::ReadShed`], #17855) — nothing
+/// was sent, so the forge refused nothing.
 #[must_use]
 pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>) -> bool {
     match class {
@@ -138,6 +145,7 @@ pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>)
         | WithheldClass::VerdictTooLong
         | WithheldClass::NoVerdict
         | WithheldClass::PostFailed => true,
+        WithheldClass::ReadShed => false,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
@@ -186,7 +194,9 @@ pub enum Backoff {
 }
 
 /// The backoff a withheld `class` earns, given why the attempt failed: none
-/// for a counted attempt ([`counts_toward_cap`]) or a version roll.
+/// for a counted attempt ([`counts_toward_cap`]), a version roll, or a
+/// re-read the router shed ([`WithheldClass::ReadShed`], #17855): the next
+/// pass reads again, as it does after every other shed read.
 #[must_use]
 pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Backoff {
     if counts_toward_cap(class, failure) {
@@ -203,6 +213,7 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
             _ => Backoff::Pr,
         },
         WithheldClass::PostFailed
+        | WithheldClass::ReadShed
         | WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder
@@ -385,8 +396,8 @@ fn pin_id(pin: &Pin) -> PinId {
 }
 
 /// What the lane remembers between passes, in process memory: the
-/// pinned-instruction cache, the backoffs, ledger records whose save
-/// failed and what selection settled about each PR at its head
+/// pinned-instruction cache, the backoffs, ledger records and kept reviews
+/// whose save failed, and what selection settled about each PR at its head
 /// ([`super::ratification_settled`], #15864). One per process
 /// ([`process_memory`]), shared by every root and locked only briefly, never
 /// across a session or a forge read (critique A9).
@@ -405,6 +416,10 @@ pub struct LaneMemory {
     /// Ledger records whose save failed, by ledger path: merged into the
     /// next load so a host still stops at the cap when the disk refuses.
     unsaved: HashMap<PathBuf, Vec<AttemptRecord>>,
+    /// Kept reviews ([`super::ratification_kept`]) whose save failed, by
+    /// their file's path: merged into the next load so a host still posts
+    /// them when the disk refuses (#17855).
+    kept_unsaved: HashMap<PathBuf, super::ratification_kept::Kept>,
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
@@ -534,6 +549,22 @@ impl LaneMemory {
             self.unsaved.remove(path);
         } else {
             self.unsaved.insert(path.to_path_buf(), records);
+        }
+    }
+
+    /// Kept reviews for `path` because their save failed (#17855).
+    #[must_use]
+    pub fn kept_unsaved(&self, path: &Path) -> Option<&super::ratification_kept::Kept> {
+        self.kept_unsaved.get(path)
+    }
+
+    /// Remember `kept` for `path` after a failed save, or forget them after
+    /// a successful one (`None`).
+    pub fn set_kept_unsaved(&mut self, path: &Path, kept: Option<super::ratification_kept::Kept>) {
+        if let Some(kept) = kept {
+            self.kept_unsaved.insert(path.to_path_buf(), kept);
+        } else {
+            self.kept_unsaved.remove(path);
         }
     }
 }
