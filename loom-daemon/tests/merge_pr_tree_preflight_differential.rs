@@ -25,15 +25,19 @@ case "$*" in
     echo '{}'
     exit 0 ;;
 esac
-echo "${0##*/} $*" >> "$D/trace"
+# Record the effective target so scoped and implicit lookups can be compared.
+if [[ "$1 $2" == "pr view" && "$*" != *" --repo "* ]]; then
+  set -- "$@" --repo "$GH_REPO"
+fi
+echo "${0##*/} $* (cwd=$PWD)" >> "$D/trace"
 case "$*" in
   "api repos/o/r/pulls/42/commits --paginate")
     echo '[{"commit":{"message":"other"}}]'
     echo '[{"commit":{"message":"Fixes #2"}}]'
     [[ "$FAIL" != commits ]] ;;
-  "pr view 42 --json closingIssuesReferences --jq .closingIssuesReferences[].number")
+  "pr view 42 --json closingIssuesReferences --jq .closingIssuesReferences[].number --repo "*)
     [[ "$FAIL" != sidebar ]] || exit 1
-    printf '3\n3\n' ;;
+    if [[ "${!#}" == "o/r" ]]; then printf '3\n3\n'; fi ;;
   "api repos/o/r/issues/4") echo '{"state":"closed"}' ;;
   "api repos/o/r/issues/5") echo '{"state":"open","pull_request":{}}' ;;
   "api repos/o/r/issues/6") exit 1 ;;
@@ -77,6 +81,7 @@ struct Observed {
 
 #[derive(Default, Debug)]
 struct Case<'a> {
+    caller_checkout: Option<&'a Path>,
     config: &'a str,
     base: &'a str,
     body: &'a str,
@@ -155,10 +160,15 @@ impl Fixture {
         for file in ["trace", "dispatch"] {
             fs::write(d.join(file), "").unwrap();
         }
+        let (cwd, ambient_repo) = match case.caller_checkout {
+            Some(other) => (other, "o/elsewhere"),
+            None => (d, "o/r"),
+        };
         let output = Command::new("bash")
             .args(["-c", DRIVER])
-            .current_dir(d)
+            .current_dir(cwd)
             .env_clear()
+            .env("GH_REPO", ambient_repo)
             .env(live_gh_guard::LOG_ENV, std::env::var_os(live_gh_guard::LOG_ENV).unwrap())
             .env("HOME", d)
             .env("D", d)
@@ -329,6 +339,27 @@ fn tree_verdict_precedes_partial_reads_and_writes_once() {
         }
     }
     assert_eq!(comparisons, 92);
+}
+
+#[test]
+fn partial_issue_reads_use_the_target_from_another_checkout() {
+    let fixture = Fixture::new();
+    let other = tempfile::tempdir().unwrap();
+    git(other.path(), &["init", "-q"]);
+    let case = Case {
+        body: "Part of #3",
+        dry: true,
+        ..Case::default()
+    };
+    // Only the target PR's sidebar closes #3.
+    let expected = fixture.run(&case, "frozen", "", 0);
+    assert_eq!(expected.code, 0);
+    assert!(expected.stdout.contains("open=<3> conflict=<3>"));
+    let external = Case {
+        caller_checkout: Some(other.path()),
+        ..case
+    };
+    assert_eq!(fixture.run(&external, "live", "", 0), expected);
 }
 
 #[test]

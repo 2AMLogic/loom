@@ -139,7 +139,7 @@ fn inspect_references(input: &Inputs<'_>, evidence: &mut Evidence) {
 fn read_frame(input: &Inputs<'_>, body: &str, declarations: Vec<u64>) -> Frame {
     let read = |op, bin: &Path, args: &[&str]| {
         gh_call::output(
-            gh_call::read(op, bin, Path::new("."))
+            gh_call::read(op, bin, input.root)
                 .reader_repo(input.repo)
                 .args(args),
         )
@@ -151,7 +151,7 @@ fn read_frame(input: &Inputs<'_>, body: &str, declarations: Vec<u64>) -> Frame {
     let commit_messages = read("tree_preflight.commits", gh, &["api", &commits, "--paginate"])
         .map(|out| commit_messages_from_pages(&String::from_utf8_lossy(&out.stdout)))
         .unwrap_or_default();
-    // partial_conflict already takes the numeric union of the three sources.
+    // reader_repo selects a reader credential. gh needs the repository of the PR itself.
     let graphql_close_refs = read(
         "tree_preflight.close_targets",
         input.gh_cmd,
@@ -163,6 +163,8 @@ fn read_frame(input: &Inputs<'_>, body: &str, declarations: Vec<u64>) -> Frame {
             "closingIssuesReferences",
             "--jq",
             ".closingIssuesReferences[].number",
+            "--repo",
+            input.repo,
         ],
     )
     .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
