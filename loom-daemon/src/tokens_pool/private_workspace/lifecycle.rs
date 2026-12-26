@@ -1526,8 +1526,9 @@ fn warn_if_config_drifted(workspace: &Path, config: &Config) {
 /// Every clone is asked. One that refuses or fails is reported in the
 /// report's `failed` list, by repository and clone path with its cause, and
 /// never taken for clean or done; the clones that answered are still reported
-/// and acted on (#17868). The one exception is `--discard --worktree`: it
-/// removes nothing unless every clone answered what it owns.
+/// and acted on (#17868). After a failure, branch actions continue only on
+/// an image that verifies clone identity. Worktree removal also requires
+/// every clone to have answered what it owns.
 pub fn session_recover(
     workspace: &Path,
     name: &str,
@@ -1568,7 +1569,8 @@ pub fn session_recover(
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
+    let id = state["Id"].as_str().context("container id unavailable")?;
+    if state["State"]["Running"] != true || !docker::idle(Some(&state), id)? {
         bail!("private session is not running and idle; refuse recover admission");
     }
     // Resolved per exec (an installation token outlives no job), but checked
@@ -1608,6 +1610,10 @@ pub fn session_recover(
             );
         }
     }
+    let session = docker::RecoverySession {
+        account: &config.account,
+        id,
+    };
     let paths_by_clone = if worktrees.is_empty() {
         vec![Vec::new(); targets.len()]
     } else {
@@ -1618,7 +1624,7 @@ pub fn session_recover(
         let mut refused = Vec::new();
         for (target, auth) in &recovery_targets {
             match docker::recover_target(
-                &config,
+                &session,
                 target,
                 RecoverAction::ValidateWorktrees,
                 None,
@@ -1647,6 +1653,12 @@ pub fn session_recover(
     let mut clones = Vec::new();
     let mut failed = Vec::new();
     let mut withheld = Vec::new();
+    let mut withheld_branch_actions = Vec::new();
+    // All execs address the inspected container ID, so one probe suffices.
+    let checked_branch_recovery =
+        std::cell::LazyCell::new(|| docker::supports_checked_branch_recovery(id));
+    let branch_action =
+        worktrees.is_empty() && matches!(action, RecoverAction::Publish | RecoverAction::Discard);
     for ((target, auth), mut paths) in recovery_targets.into_iter().zip(paths_by_clone) {
         // The preflight's ownership answers stop holding once any clone fails:
         // no further removal is issued, and the clones left are only listed.
@@ -1655,13 +1667,15 @@ pub fn session_recover(
         }
         let action = if !worktrees.is_empty() && paths.is_empty() {
             RecoverAction::List
+        } else if !failed.is_empty() && branch_action && !*checked_branch_recovery {
+            // A legacy host stopped here. Only let an additional branch mutation
+            // reach a worker that checks the clone's live identity.
+            withheld_branch_actions.push(target.repository.clone());
+            RecoverAction::List
         } else {
             action
         };
-        // A clone that refuses or fails is reported beside the others and
-        // never taken for clean or done; the rest are still asked, and a branch
-        // action still runs there, each validating its own scope (#17868).
-        match docker::recover_target(&config, target, action, issue, branches, &paths, &auth) {
+        match docker::recover_target(&session, target, action, issue, branches, &paths, &auth) {
             Ok(outcome) => clones.push(outcome),
             Err(error) => failed.push(refused_clone(target, error)),
         }
@@ -1671,6 +1685,7 @@ pub fn session_recover(
         clones,
         failed,
         withheld,
+        withheld_branch_actions,
     };
     if report.failed.is_empty()
         && action != RecoverAction::List

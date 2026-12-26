@@ -94,9 +94,7 @@ fn workspace_volume_name(account: &str) -> String {
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
 
 /// Stamped on every `recover` reply by a worker that refuses in fixed text and
-/// answers for worktree ownership only after inspecting the clone. A session
-/// image does not roll with the host, so the host trusts neither from a reply
-/// without it (#17868).
+/// confirms absence and worktree ownership after inspecting the clone (#17868).
 pub(super) const RECOVER_CHECKS: u64 = 1;
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
@@ -537,8 +535,8 @@ pub struct RecoverOutcome {
 
 /// A clone the recover walk could not read or act on (#17868): the worker's
 /// refusal, or the exec's own failure, beside the clone it belongs to. It
-/// never counts as clean or done; every other clone is still reported and
-/// acted on, and the command exits non-zero.
+/// never counts as clean or done. The command reports the other clones and
+/// exits non-zero.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FailedClone {
     pub repository: String,
@@ -569,6 +567,10 @@ pub struct RecoverReport {
     /// in the walk failed (#17868).
     #[serde(default)]
     pub withheld: Vec<String>,
+    /// Repositories listed after a failure because the worker could not confirm
+    /// it checks clone identity before a branch action.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_branch_actions: Vec<String>,
 }
 
 impl RecoverReport {
@@ -577,6 +579,15 @@ impl RecoverReport {
     /// is printed (each failed clone is a line of its own above).
     pub fn failure_summary(&self) -> Option<String> {
         (!self.failed.is_empty()).then(|| {
+            if !self.withheld_branch_actions.is_empty() {
+                return format!(
+                    "{} clone(s) could not be recovered (see above). Later clones were only \
+                     listed. Update the session image and run `accounts session recover {}` \
+                     before retrying the branch action.",
+                    self.failed.len(),
+                    self.account
+                );
+            }
             let rest = if self.withheld.is_empty() {
                 "the other clones were still reported and acted on as asked"
             } else {

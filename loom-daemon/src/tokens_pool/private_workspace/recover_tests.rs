@@ -167,7 +167,8 @@ impl Engine {
                 Ok(self.attached(source))
             }
             ["top", container, "-o", "pid,args"] => {
-                let processes = self.processes.get(*container).context("not running")?;
+                let name = self.find_name(container).context("no such container")?;
+                let processes = self.processes.get(&name).context("not running")?;
                 let mut out = String::from("PID ARGS\n");
                 for (i, p) in processes.iter().enumerate() {
                     out.push_str(&format!("{} {p}\n", i + 1));
@@ -314,7 +315,8 @@ impl Engine {
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
                 let name = self.find_name(target).unwrap_or_default();
                 let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
-                let mut report = json!({"sealed_trust": supported});
+                let mut report =
+                    json!({"sealed_trust": supported, "checked_branch_recovery": true});
                 if !self.stale_standing_auth.contains(&name) {
                     report["dispatched_standing_auth"] = json!(true);
                 }
@@ -2305,11 +2307,7 @@ fn a_malformed_report_keeps_the_rejected_value_out_of_the_failure() {
     assert_eq!(report.failed[0].error, "private workspace recover returned an invalid report");
 }
 
-/// #17868: a session image older than the host. Its "owns nothing" answer
-/// moves no removal to the clone beside it, and its refusal text is not shown.
-#[test]
-#[serial]
-fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
+fn two_clone_recovery_session() -> (Env, RepoId) {
     let env = setup();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
@@ -2322,7 +2320,15 @@ fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
         slug: second.slug.clone(),
     });
     save(&env.dir.join("workspace.json"), &config).unwrap();
+    (env, second)
+}
 
+/// #17868: a session image older than the host. Its "owns nothing" answer
+/// moves no removal to the clone beside it, and its refusal text is not shown.
+#[test]
+#[serial]
+fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
+    let (env, _) = two_clone_recovery_session();
     let engine = env.engine.clone();
     let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
         let mut engine = engine.borrow_mut();
@@ -2368,6 +2374,141 @@ fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
     assert_eq!(report.clones.len(), 1, "{report:?}");
     assert!(!report.failed[0].error.contains("sentinel"), "{report:?}");
     assert!(report.failed[0].error.contains("too old"), "{report:?}");
+}
+
+/// A synthetic worker outcome that records which branch action it received.
+fn branch_recovery_reply(args: &[&str], cloned: bool) -> Value {
+    let repository = args
+        .windows(2)
+        .find(|pair| pair[0] == "--repository")
+        .unwrap()[1];
+    let acted_on = |flag| {
+        if cloned && args.contains(&flag) {
+            vec!["topic"]
+        } else {
+            Vec::new()
+        }
+    };
+    json!({"protocol": PROTOCOL, "outcome": {
+        "repository": repository, "cloned": cloned, "branches": [],
+        "published": acted_on("--publish"), "discarded": acted_on("--discard"),
+        "ignored": [], "detached": []
+    }})
+}
+
+/// Until the worker distinguishes a damaged directory from a missing clone,
+/// a negative answer is ambiguous, even alongside a completed branch action.
+#[test]
+#[serial]
+fn legacy_absence_fails_the_report_and_preserves_the_sibling_outcome() {
+    let (env, second) = two_clone_recovery_session();
+    let primary = env.config.repository.clone();
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let reply = branch_recovery_reply(args, addressed_slug(args).is_none());
+            engine.recover_response = Some(reply.to_string());
+        }
+        engine.handle(args)
+    }));
+    for action in [
+        RecoverAction::List,
+        RecoverAction::Publish,
+        RecoverAction::Discard,
+    ] {
+        let report =
+            recover_session(env.workspace.path(), "alice", action, None, &["topic".into()])
+                .unwrap();
+        assert_eq!(report.clones.len(), 1, "{report:?}");
+        let clone = &report.clones[0];
+        assert_eq!(clone.repository, primary);
+        assert_eq!(clone.published == ["topic"], action == RecoverAction::Publish);
+        assert_eq!(clone.discarded == ["topic"], action == RecoverAction::Discard);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].repository, second.url);
+        assert_eq!(report.failed[0].path, format!("{WORK_ROOT}/{}", second.slug));
+        assert!(report.failed[0]
+            .error
+            .contains("cannot distinguish an absent clone"));
+        assert!(report.failure_summary().is_some());
+    }
+}
+
+/// The host must learn the running worker's capability before sending an
+/// action a legacy host would have stopped. Capture the actual exec order.
+#[test]
+#[serial]
+fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
+    let (env, second) = two_clone_recovery_session();
+    for supported in [false, true] {
+        for action in [RecoverAction::Publish, RecoverAction::Discard] {
+            let engine = env.engine.clone();
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorded = calls.clone();
+            let _wrap = docker::fake::install(Box::new(move |args| {
+                let mut engine = engine.borrow_mut();
+                if args.contains(&"capabilities") {
+                    assert_eq!(args[1], CONTAINER_ID);
+                    recorded.borrow_mut().push("probe");
+                    let capabilities = if supported {
+                        json!({"checked_branch_recovery": true})
+                    } else {
+                        json!({})
+                    };
+                    return Ok(capabilities.to_string());
+                }
+                if args.contains(&"recover") {
+                    assert!(args
+                        .windows(2)
+                        .any(|pair| pair == [CONTAINER_ID, "loom-daemon"]));
+                    let operation = if args.contains(&"--publish") {
+                        "publish"
+                    } else if args.contains(&"--discard") {
+                        "discard"
+                    } else {
+                        "list"
+                    };
+                    recorded.borrow_mut().push(operation);
+                    let mut reply = if addressed_slug(args).is_none() {
+                        json!({"protocol": PROTOCOL, "error": "first clone refused"})
+                    } else {
+                        branch_recovery_reply(args, true)
+                    };
+                    if supported {
+                        reply["recover_checks"] = json!(RECOVER_CHECKS);
+                    }
+                    engine.recover_response = Some(reply.to_string());
+                }
+                engine.handle(args)
+            }));
+            let report =
+                recover_session(env.workspace.path(), "alice", action, Some(7), &[]).unwrap();
+            let requested = if action == RecoverAction::Publish {
+                "publish"
+            } else {
+                "discard"
+            };
+            let last = if supported { requested } else { "list" };
+            assert_eq!(*calls.borrow(), [requested, "probe", last]);
+            assert_eq!(report.clones[0].repository, second.url);
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(
+                report.clones[0].published == ["topic"],
+                supported && action == RecoverAction::Publish
+            );
+            assert_eq!(
+                report.clones[0].discarded == ["topic"],
+                supported && action == RecoverAction::Discard
+            );
+            if supported {
+                assert!(report.withheld_branch_actions.is_empty());
+            } else {
+                assert_eq!(report.withheld_branch_actions, [second.url.as_str()]);
+                assert!(report.failure_summary().unwrap().contains("only listed"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

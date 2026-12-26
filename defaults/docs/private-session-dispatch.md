@@ -255,8 +255,8 @@ Git read that fails inside a damaged clone — or whose exec fails (an image
 that does not answer the protocol, an unusable reply) no longer ends the walk
 with one error that names nothing:
 
-- every other clone is still reported, and under `--publish` or `--discard`
-  still acted on, each having validated its own scope;
+- recovery still reports the other clones. After a failure it continues branch
+  actions only if the running worker confirms it checks the clone's identity;
 - the failed clone is named by repository and clone path with its cause —
   `alice: clone <repository> at <path> could not be recovered: <error>` — and
   the command exits non-zero (`N clone(s) could not be recovered`). `--json`
@@ -278,12 +278,20 @@ longer owned by any clone, so the check above refuses the whole request. A clone
 that failed may also have removed paths it could not report. List again, inspect
 each failed clone, and name only paths that still exist and should be removed.
 
-A session image does not roll with the host. An image older than these checks
-cannot confirm worktree ownership, so `--discard --worktree` removes nothing
-there, and its refusals are replaced with a fixed cause; update the image.
+Updating the host leaves the running session image in place. With an older
+image, the host reports an unverified “not cloned” answer as a failure with
+the repository and path. Other clones' listings and completed actions still
+appear in the report. The host uses a fixed message for legacy refusals.
+Worktree removal requires confirmed ownership from every clone.
 
-A clone's `origin` must be the registered repository before its branches are
-read, and `--publish` also requires that to be its only push destination.
+On a current image, the worker checks the clone's `origin` against its
+registration before reading its branches. Publishing also requires that
+repository to be its only push destination. On an older image, branch
+actions up to the first failure use the worker's existing checks. After a
+failure, if the host cannot confirm support for the origin checks, it only
+lists the remaining clones. The report names each repository whose branch
+action was withheld (`withheld_branch_actions` in JSON). Update the session
+image and review the listing before retrying.
 
 A clone is read only when its location and its `.git` are real directories with
 no symlinks in the Git metadata, and Git resolves it to itself; anything else is

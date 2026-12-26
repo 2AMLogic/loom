@@ -82,6 +82,8 @@ struct Capabilities {
     /// dispatching host passed, never the clone's own tiers (#17695), so a
     /// host may run Champion on this image.
     dispatched_standing_auth: bool,
+    /// Recovery validates the live origin and the effective publish destination.
+    checked_branch_recovery: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
@@ -90,6 +92,7 @@ fn capabilities() -> Capabilities {
     Capabilities {
         sealed_trust: true,
         dispatched_standing_auth: true,
+        checked_branch_recovery: true,
     }
 }
 
@@ -4204,7 +4207,7 @@ mod capabilities_tests {
         let report = serde_json::to_value(capabilities()).unwrap();
         assert_eq!(
             report,
-            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true, "checked_branch_recovery": true})
         );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.

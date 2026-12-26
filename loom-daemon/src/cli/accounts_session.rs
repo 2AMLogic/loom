@@ -760,6 +760,13 @@ fn recover_lines(report: &RecoverReport) -> Vec<String> {
             report.account, failed.repository, failed.path, failed.error
         ));
     }
+    for repository in &report.withheld_branch_actions {
+        lines.push(format!(
+            "{}: branch action withheld for {repository} after a clone failed. \
+             The worker could not confirm that it verifies the clone's registered origin",
+            report.account
+        ));
+    }
     for path in &report.withheld {
         lines.push(format!(
             "{}: worktree {path} was not removed: a clone earlier in the walk failed",
@@ -804,6 +811,7 @@ mod tests {
             clones: vec![outcome("https://forge.example/a/b", true)],
             failed: Vec::new(),
             withheld: Vec::new(),
+            withheld_branch_actions: Vec::new(),
         };
         assert_eq!(
             recover_lines(&clean),
