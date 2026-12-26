@@ -20,8 +20,9 @@
 //! - a commit (`commit.committer.date` of the PR's commit listing: a bot
 //!   cannot push code on the author's behalf, so a commit is always real);
 //! - a **trusted** comment (#9548) that is neither Champion's own output nor
-//!   Loom's PR-lease bookkeeping (#6843, #13921). A body matching
-//!   `champion:|Automated by Champion role|loom:pr-lease` is not activity:
+//!   Loom's PR-lease bookkeeping (#6843, #13921). A body containing
+//!   `champion:`, `Automated by Champion role` or the `<!-- loom:pr-lease`
+//!   record frame is not activity:
 //!   Champion's step posts its lease record before it reads the criteria, and
 //!   its notices are its own, so counting either would reset the clock on
 //!   every tick and the rule could never fire;
@@ -51,10 +52,15 @@ pub const LIMIT_HOURS: i64 = 24;
 
 /// What makes a trusted comment Champion's own bookkeeping rather than
 /// activity: its markers, its signature, and Loom's PR-lease records.
-const INACTIVE: [&str; 3] = ["champion:", "Automated by Champion role", "loom:pr-lease"];
+const INACTIVE: [&str; 3] = [
+    "champion:",
+    "Automated by Champion role",
+    "<!-- loom:pr-lease",
+];
 
-/// Whether a trusted comment body is activity. The long file's own test,
-/// `champion:|Automated by Champion role|loom:pr-lease`, as substrings.
+/// Whether a trusted comment body is activity. The long file's test as
+/// substrings, with the lease record matched by its comment frame, so prose
+/// that merely names the record is still activity.
 #[must_use]
 pub fn is_activity(body: &str) -> bool {
     !INACTIVE.iter().any(|marker| body.contains(marker))
@@ -137,9 +143,10 @@ pub fn evaluate(
         }
     }
     for comment in trusted {
-        let Some(body) = comment.get("body").and_then(Value::as_str) else {
-            continue;
-        };
+        let body = comment
+            .get("body")
+            .and_then(Value::as_str)
+            .ok_or("comment body")?;
         if !is_activity(body) {
             continue;
         }

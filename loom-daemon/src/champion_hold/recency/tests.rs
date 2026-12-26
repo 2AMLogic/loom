@@ -84,7 +84,7 @@ fn a_trusted_comment_that_is_not_champions_own_is_activity() {
         now(),
     )
     .unwrap();
-    assert_eq!((verdict.state.clone(), verdict.last.clone()), (State::Fresh, asked));
+    assert_eq!((verdict.state, verdict.last.clone()), (State::Fresh, asked));
     // Older than the newest commit: the commit is the last activity.
     assert_eq!(
         evaluate(
@@ -116,9 +116,9 @@ fn champions_own_output_and_lease_records_are_not_activity() {
         );
     }
     assert!(is_activity("lgtm, ship it"));
-    // A person quoting a lease record in an unrelated sentence is still
-    // excluded, as in the long file: its test is a substring match.
-    assert!(!is_activity(
+    // A person naming a lease record in a sentence is not one: only the
+    // record's comment frame is bookkeeping.
+    assert!(is_activity(
         "the loom:pr-lease record above is wrong, I am looking at this today"
     ));
 }
@@ -174,19 +174,17 @@ fn an_input_that_cannot_be_dated_is_an_error_not_a_verdict() {
         evaluate(&pull(&created), &[], &[comment("not a date", "still here?")], now()),
         Err("comment date")
     );
-    // What would not have counted needs no date, and neither does a record
-    // without a body: neither can be the latest activity.
+    // What would not have counted needs no date.
     assert_eq!(
         evaluate(&pull(&created), &[], &[json!({"body": "champion: x"})], now())
             .unwrap()
             .state,
         State::Fresh
     );
+    // A record without a body cannot be classified, so it may be activity.
     assert_eq!(
-        evaluate(&pull(&created), &[], &[json!({"created_at": created})], now())
-            .unwrap()
-            .state,
-        State::Fresh
+        evaluate(&pull(&created), &[], &[json!({"created_at": created})], now()),
+        Err("comment body")
     );
     // The GraphQL spelling of the field reads the same.
     let asked = at(Duration::minutes(-30));
@@ -236,16 +234,21 @@ fn the_long_file_states_the_same_window_and_exclusions() {
         "test(\"champion:|Automated by Champion role|loom:pr-lease\")",
         "<!-- champion:stale-pr-notice:$LAST_ACTIVITY -->",
         "<!-- champion:held-stale-suspended -->",
+        // The steps the short contract points here for.
+        "<!-- champion:merge-risk-hold -->",
+        "#### Sticky holds",
+        "**Hold behavior**",
     ] {
         assert!(LONG_FILE.contains(text), "champion-pr-merge.md no longer says `{text}`");
     }
     let body = "<!-- loom:lease host=h -->\n*Automated by Champion role*";
-    assert_eq!(is_activity(body), false, "what its exclusion test excludes, this excludes");
+    assert!(!is_activity(body), "what its exclusion test excludes, this excludes");
 }
 
 /// The contract carries both criteria (#17869). Merge-risk is a judgement no
-/// check can make, so the contract is the only place it lives; recency is
-/// decided by this verb, which the contract must still call before the merge.
+/// check can make, so the contract states it; recency is decided by this verb,
+/// which the contract must still require before the merge. The hold, release
+/// and stale steps are the long file's, which the contract must point at.
 #[test]
 fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
     for text in [
@@ -253,18 +256,13 @@ fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
         "blast radius",
         "Judge review depth",
         "revertability",
-        "Any axis red or unsure",
-        "<!-- champion:merge-risk-hold -->",
-        "<!-- champion:hold-state head=<EVALUATED_SHA> -->",
-        "a re-read never releases it",
-        "<!-- loom:release-condition -->",
-        "<!-- loom:release-condition-met -->",
+        "hold on any red or unsure merge-risk axis",
+        "never size alone",
+        "Holds are sticky",
         "`loom:auto-merge-ok` waives merge-risk alone",
-        "loom-daemon champion-hold recency <PR>",
-        "over 24 h since a commit or a trusted comment other than Champion's own and lease records",
-        "<!-- champion:stale-pr-notice:<last> -->",
-        "--remove-label loom:pr --add-label loom:changes-requested",
-        "<!-- champion:held-stale-suspended -->",
+        "`fresh` from `loom-daemon champion-hold recency <PR>`",
+        "Even if held",
+        "Hold, release and `stale` steps: `.claude/commands/loom/champion-pr-merge.md`",
     ] {
         assert!(
             CONTRACT.contains(text),
@@ -280,6 +278,4 @@ fn the_short_contract_states_merge_risk_and_gates_the_merge_on_recency() {
         classify < recency && recency < merge,
         "the gates precede the only merge command"
     );
-    // The criteria also bind a held PR, as the long file's health pass does.
-    assert!(CONTRACT.contains("Then, held or not:\n  - **Recency**"));
 }
