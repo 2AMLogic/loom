@@ -20,46 +20,22 @@ verdict; Doctor: before routing to the operator or pinning). Shared by
 
 ## Rule and proof (Judge and Doctor)
 
-A resync PR — `chore: resync installed Loom surfaces` or the daemon's
-`chore(loom): resync installed Loom to vX.Y.Z` — copies Loom's own `defaults/`
-tree into this repo; nothing in it is written here. On 2026-11-28 the same
-content drew opposite verdicts in three consumer repos. One Judge verified it
-against the upstream release and approved. Two requested changes for defects
-**inside the copied files**; Doctor rightly refused to edit installed copies
-(the next resync reverts that) and routed both PRs to the operator, where they
-sat until they conflicted with `main`. A consumer repo cannot act on such a
-finding, and blocking does not keep the defect out: it arrives with the next
-resync that is approved. Operator ruling (2026-11-29): **a defect in a file
-that matches upstream does not block a resync PR.** File it on
-`2AMLogic/loom` and approve.
+The operator ruled that a defect in an upstream-identical copy belongs on
+`2AMLogic/loom` and does not block the consumer resync (#16050). The ruling
+covers both title forms (#17039). `loom-daemon forge resync-waiver` only
+handles Champion's kept-set hold (#13096).
 
-It then repeated for the title alone (2026-12-06, #17039). The rule named
-only the versionless title — here and in the gate rows that load this file —
-and sent the daemon's form to a normal review, so Doctor declined the waiver
-on four daemon-titled `chore(loom): resync installed Loom to v0.20.95` PRs
-and routed them to the operator, who merged all four by hand.
-(`loom-daemon forge resync-waiver` is no substitute: it lifts only
-Champion's kept-set hold, #13096, and waives no finding.) Operator ruling
-(2026-12-06): the waiver covers **both** title forms. Which one a PR carries
-decides nothing; the proof below does.
+Verify all three on each pass using the commands below. Treat the PR body's
+claims as unverified.
 
-This applies only when **all three** hold, re-derived on every pass — never
-from the PR body's own account:
-
-1. The title begins either resync PR form: `chore: resync installed Loom
-   surfaces` or `chore(loom): resync installed Loom to v`
-   (`resync_pr_title` below prints `RESYNC_PR_TITLE=yes`). The title is only
-   the trigger that loads this file; it never stands in for conditions 2 and
-   3. The daemon's form therefore gets the same proof, never a verdict by
-   title, and a `no` means this file does not apply, however clean the diff
-   looks.
-2. Every changed file is resync output and none is the repo's own:
-   `RESYNC_PR_SCOPE=clean` below.
+1. The title begins `chore: resync installed Loom surfaces` or
+   `chore(loom): resync installed Loom to v`. `resync_pr_title` checks this
+   trigger and the recipe reports `RESYNC_PR_TITLE=yes` or `no`.
+2. Every changed file is resync output. Require `RESYNC_PR_SCOPE=clean` and
+   inspect the managed hunks described below.
 3. `loom_commit` is in `2AMLogic/loom`'s `main` history (`behind` or
-   `identical` below) and every copied file is byte-identical to that
-   release: the dry-run exits `0`, or exits `2` as a manifest prune alone —
-   its summary line counts `0 file(s) would be updated`, `0 blocked`, and as many
-   removals as `would prune manifest entry` lines (table below).
+   `identical`). The dry-run proves the release byte match with exit
+   `0` or the prune-only `2` in the table below.
 
 ```bash
 # _resync_list <file> -- a .loom-retired.list or .loom-internal.list with
@@ -532,27 +508,15 @@ gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.st
 rm -rf "$SCRATCH"
 ```
 
-`--output` is required from the `pr-<N>` worktree: a bare run there is refused
-(#4563), and a dry-run removes its staging worktree itself. Read the **exit
-code** first: `0` proves the bytes. On `2`, read the summary line
-`DRY RUN: U file(s) would be updated, R would be removed, …, B blocked` — the
-exit code is that arithmetic, and a prune alone also exits `2`. The table
-decides on the counters, never on a verb: `would create` counts in `U`, and some
-installer-rendered lines (`would update … (Loom-managed label block)`, `would
-remove hooks/<name> (canonical Repo Skills guard present)`) move no counter, so
-they cannot cause the `2`. `would add` / `would set` / `would refresh`
-housekeeping is previewed on every run and counts nothing. The prune-only test:
-`U` is `0`, `B` is `0`, and `R` equals the number of `would prune manifest
-entry` lines.
+The `pr-<N>` worktree requires `--output` (#4563). For exit `2` use the
+summary `DRY RUN: U file(s) would be updated, R would be removed, …, B blocked`.
+`would create` counts in `U`. Housekeeping previews such as Loom-managed label
+updates and canonical Repo Skills guard removals leave the counters alone.
+Use the table to distinguish a bookkeeping prune from a difference in files.
 
-Everything the block creates sits under `$SCRATCH`, and only the last line
-removes it. Keep that `rm` after the `echo`: `$?` is read by the `echo` before
-the `rm` runs, so the `rc=` printed is the dry-run's, never the `rm`'s. The
-block is pasted step by step, not run as a script, so nothing removes
-`$SCRATCH` for you when a step aborts — if step 0 or 1 fails, or you stop
-before step 2, run `rm -rf "$SCRATCH"` yourself. The release tree alone is
-~92 MB, and the `TMPDIR` of a shared dispatch worker is never swept between
-sessions (#16243).
+Print the dry-run status before removing `$SCRATCH`. If you stop before the
+last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
+yourself (#16243).
 
 | Result | Meaning | Verdict |
 |---|---|---|
@@ -563,33 +527,23 @@ sessions (#16243).
 | a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
 | a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read | not proven | blocking, as today — say what could not be read |
 
-`MANAGED` files have no single upstream file: read each diff by hand, as
-today. Only what the installer writes belongs there — the metadata re-stamp,
+`MANAGED` files have no single upstream file. Read their diffs by hand unless
+one of the replays below proves the change. Check that every hunk matches
+installer output — the metadata re-stamp,
 the `.gitignore`/`.gitattributes`/`.github/labels.yml` Loom-managed blocks, the
 `package.json` stub's `version` removal, and `.loom/CLAUDE.md` /
 `.loom/AGENTS.md`, which the release's `defaults/.loom/` template is installed
 as byte for byte (#16398: no install date, no link rewrite). Any other
 hunk is a repo-owned change and blocks.
 
-**`.claude/settings.json` is the one `MANAGED` file the proof settles for you,
-and only when the PR *modifies* it** (#16491). The file is repo-owned and no
-byte-copy of `defaults/.claude/settings.json` (upstream carries no `hooks`
-block; the installer renders one), so the classifier replays the release's own
-`ensure_project_hook_wiring` in a scratch directory on the settings the PR's
-diff base carries, wiring only the `.loom/hooks/` scripts the head holds
-byte-identical to the release's `defaults/hooks/` or that `.loom/resync-ignore`
-pins (#17157), and requires the result to equal the head's file as JSON (key
-order ignored, array order kept). A match reads `MANAGED` and needs no
-hand-read. Anything else reads `OFF_SURFACE` and blocks, as before: an extra
-permission, hook, edited command or changed timeout; a wired script that is
-neither the release's nor pinned, that is absent from the head, or that is a
-symlink; a launcher (`hook-wiring.sh`) that is not the release's, pin or no
-pin; a pin line padded with non-ASCII space (which releases and locales read
-differently); invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the settings
-file itself. An added, removed or renamed settings file never qualifies. A
-`dirty` line for this file therefore means the PR changed more than the
-installer's wiring, or that the head wires a script no pin covers — a repo
-that pins a hook gets the same `MANAGED` as one that does not.
+**A modified `.claude/settings.json` qualifies as `MANAGED`** when the
+release's `ensure_project_hook_wiring` reproduces it from `DIFF_BASE`
+(#16491). The replay compares JSON with object keys sorted and array order
+preserved. A hook that differs from the release needs a regular file and
+an exact `.loom/resync-ignore` pin in both commits (#17157). The pin proof
+trims ASCII whitespace only. If present, `hook-wiring.sh` must match the release.
+A failed replay reads `OFF_SURFACE`. A pin on the settings file itself
+keeps it `REPO_OWNED`. An added, removed or renamed settings file never qualifies.
 
 **`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
 it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
@@ -687,27 +641,12 @@ and Champion's merge-risk hold apply as to any PR.
 
 ## Doctor: hand back with no push
 
-When the PR is the case above and **every** finding sits in a `PAYLOAD` file, there is
-nothing to fix here and nothing worth pinning, and routing it to the operator
-is how two such PRs sat until they conflicted with `main`. Do not route it to
-the operator: file upstream and hand the PR back to review. Run the proof
-above in the checked-out PR head, then:
+Run the proof at the checked-out PR head. This handback requires passing
+proofs, green CI, and every finding in a `PAYLOAD` file. File the defects
+upstream. Do not route it to the operator. Leave the installed copy intact
+and never pin the file.
 
-Scope `clean`, a `compare` status of `behind` or `identical`, and dry-run
-exit `0` — or exit `2` that is a manifest prune alone ("Rule and proof" above
-gives the counter test). A `REPO_OWNED` or
-`OFF_SURFACE` file, a hunk the installer does not write in a `MANAGED` file
-("Rule and proof" above says what belongs in each), a counted `would update` /
-`would create` / `would remove` or `blocked`, or CI red is ordinary feedback: handle it as
-usual, and this section does not apply.
-
-Never edit the installed copy, and never pin the file for this case: the
-ruling excluded pinning.
-
-**Hand back with no push.** There is nothing to commit, so skip step 9; the
-head is still `CLAIM_HEAD_SHA`. Run step 11 as written —
+Skip the push and run step 11 with the original head.
 `loom-daemon forge doctor-handback $N --expected-head-sha "$CLAIM_HEAD_SHA"`
-— and in the per-finding comment give each such finding exactly one status:
-**disputed — filed upstream as `<url>`**: the file is byte-identical to
-`2AMLogic/loom@<loom_commit>`, so the fix belongs there (#16050). Every other
-finding keeps its own honest status.
+For each finding record **disputed — filed upstream as `<url>`** and cite
+the installed file's byte match to `2AMLogic/loom@<loom_commit>` (#16050).
