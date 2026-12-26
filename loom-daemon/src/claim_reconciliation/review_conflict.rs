@@ -456,7 +456,7 @@ pub fn conflict_candidates(
 /// already standing at this head ([`flag_stands_at`]: a peer's, or this one's
 /// whose relabel failed) is that trail, so only the labels are written
 /// (#17691). An unreadable thread may hold one: it aborts. So does a peer
-/// posting one right now ([`FlagLock`]), and a PR that `unchanged` says has
+/// known to be posting one right now ([`FlagLock`]), and a PR that `unchanged` says has
 /// moved on.
 fn flag(
     gh_bin: &Path,
@@ -503,10 +503,18 @@ fn flag(
 
 /// How long one [`FlagLock`] name is in use. A holder that died without
 /// deleting its ref blocks the flag no longer than this.
+///
+/// Such a ref is not collected. It takes a holder killed, or a failed DELETE,
+/// within the few seconds of one flag; the ref sits outside `refs/heads` and
+/// `refs/tags`, pins only a PR head, and is never read again.
 const FLAG_LOCK_BUCKET_SECS: i64 = 600;
 
 /// The right to post PR `number`'s flag comment, held across hosts: a git ref,
 /// which GitHub creates for exactly one caller. Deleted on drop.
+///
+/// Only that ref already existing stops a flag. Where it cannot be created at
+/// all (no ref-write grant, a ruleset) the flag goes out unlocked: a possible
+/// duplicate comment is better than a conflict never flagged.
 struct FlagLock<'a> {
     gh_bin: &'a Path,
     root: &'a Path,
@@ -514,7 +522,12 @@ struct FlagLock<'a> {
 }
 
 impl<'a> FlagLock<'a> {
-    fn acquire(gh_bin: &'a Path, root: &'a Path, number: u32, head_sha: &str) -> Result<Self> {
+    fn acquire(
+        gh_bin: &'a Path,
+        root: &'a Path,
+        number: u32,
+        head_sha: &str,
+    ) -> Result<Option<Self>> {
         let bucket = chrono::Utc::now().timestamp() / FLAG_LOCK_BUCKET_SECS;
         let name = format!("loom/conflict-flag/{number}-{head_sha}-{bucket}");
         let full = format!("ref=refs/{name}");
@@ -530,13 +543,15 @@ impl<'a> FlagLock<'a> {
             "-f",
             sha.as_str(),
         ]))?;
-        if !out.status.success() {
-            return Err(anyhow!(
-                "the flag lock was not acquired (a peer may hold it): {}",
-                gh_call::stderr(&out)
-            ));
+        if out.status.success() {
+            return Ok(Some(Self { gh_bin, root, name }));
         }
-        Ok(Self { gh_bin, root, name })
+        let why = gh_call::stderr(&out);
+        if why.contains("Reference already exists") {
+            return Err(anyhow!("a peer holds the flag lock: {why}"));
+        }
+        log::warn!("claim_reconciliation: flagging PR #{number} without the flag lock: {why}");
+        Ok(None)
     }
 }
 

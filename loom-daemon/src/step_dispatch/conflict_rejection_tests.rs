@@ -75,6 +75,7 @@ case "$*" in
     http
     printf '{{"mergeable":%s,"head":{{"sha":"%s"}}}}\n' "$(cat "$D/mergeable")" "$(cat "$D/head")" ;;
   'api --method POST repos/'*'/git/refs '*)
+    [ -e "$D/no_refs" ] && {{ echo 'Resource not accessible by integration (HTTP 403)' >&2; exit 1; }}
     mkdir "$D/lock" 2>/dev/null || {{ echo 'Reference already exists (HTTP 422)' >&2; exit 1; }} ;;
   'api --method DELETE repos/'*'/git/refs/'*) rmdir "$D/lock" ;;
   api*'/issues/{PR}/comments'*)
@@ -657,6 +658,15 @@ fn the_pass_and_a_settlement_racing_post_one_flag() {
         s.spawn(|| reconcile_review_conflicts(&fleet.gh, &fleet.root));
         s.spawn(|| route_rejected(&fleet.gh, &fleet.root, PR));
     });
+    assert_eq!(fleet.forge.comments().len(), 1, "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+}
+
+#[test]
+fn a_flag_lock_that_cannot_be_created_does_not_stop_the_flag() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("no_refs", "");
+    reconcile_review_conflicts(&fleet.gh, &fleet.root);
     assert_eq!(fleet.forge.comments().len(), 1, "{}", fleet.forge.get("calls"));
     assert_eq!(fleet.forge.labels(), labels(&ROUTED));
 }

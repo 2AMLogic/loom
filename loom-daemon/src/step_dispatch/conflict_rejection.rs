@@ -18,6 +18,9 @@
 //! | `mergeable=UNKNOWN`, or a write failed | none | `base_conflict_hold` | `noop` / [`BASE_CONFLICT`] |
 //! | could not be read | none | `base_conflict_hold` | `probe_failed`, as for any step |
 //!
+//! "Could not be read" means the step's post-state read failed. A merge step
+//! holds no claim label, so nothing else takes that read before this one.
+//!
 //! The labels are what hold a conflicting PR: every host reads them, they
 //! survive a captain restart, and neither time nor a base move ends them. The
 //! `ci_wait` hold (5 min, no inputs) only covers a host whose listing predates

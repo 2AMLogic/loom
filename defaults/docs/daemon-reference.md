@@ -4840,7 +4840,8 @@ mergeability) and reads again before writing, so a hold applied or a push made
 meanwhile stops it. The pass and a settlement, on any hosts, post one flag
 between them: the poster first creates the ref
 `refs/loom/conflict-flag/<pr>-<head>-<10-minute bucket>`, which GitHub grants to
-one caller, re-reads the thread, and deletes the ref afterwards.
+one caller, re-reads the thread, and deletes the ref afterwards. Where the ref
+cannot be created for any other reason, the flag is posted without it.
 
 `LOOM_REVIEW_CONFLICT_RECONCILE=0` turns this off too. A release still kept back
 after 5 minutes is sent as `ci_wait`.
