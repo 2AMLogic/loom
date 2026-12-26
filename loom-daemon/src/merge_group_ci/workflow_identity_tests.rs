@@ -482,7 +482,7 @@ fn unit_test_compile_keeps_its_gate_and_logs_readings_from_inside() {
         run.contains("compile-resources: "),
         "the readings are logged from inside `{COMPILE}`"
     );
-    let last = run.lines().map(str::trim).last().unwrap();
+    let last = run.lines().map(str::trim).next_back().unwrap();
     assert_eq!(
         last,
         "cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run",
