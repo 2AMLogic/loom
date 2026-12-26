@@ -506,6 +506,34 @@ fn a_recent_write_anywhere_in_target_keeps_it() {
 }
 
 #[test]
+fn a_subsecond_future_write_is_fresh_even_at_a_zero_age_floor() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let file = path.join("target/debug/deps/generated");
+    set_mtime(&file, later());
+    let written = DateTime::<Utc>::from(file.metadata().unwrap().modified().unwrap());
+    let run = |now| {
+        seat_reclaim_with(
+            &volume.root,
+            &args(0, 3600),
+            &|_, _, _, _| PrAtHead::Open,
+            &no_pr,
+            now,
+            &Budget(None),
+            &|_| Some(false),
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let outcome = run(written - Duration::milliseconds(500));
+        assert_eq!(targets_freed(&outcome), 0, "{outcome:?}");
+        assert!(outcome.trees_preserved.join("\n").contains("used recently"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "output");
+    }
+    assert_eq!(targets_freed(&run(written)), 1);
+}
+
+#[test]
 fn an_incomplete_age_scan_keeps_the_target() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -563,6 +591,44 @@ fn a_stale_registration_cannot_bypass_a_checkout_lock() {
     assert_eq!(matching.len(), 2);
     assert_ne!(matching[0].locked, matching[1].locked);
     assert_kept(&volume, false, &[path.join("target/debug/deps/generated")], "ambiguous");
+}
+
+#[test]
+fn a_bare_owners_registration_protects_the_same_checkout_in_a_recorded_clone() {
+    let _fork = super::super::super::tests::fork_guard();
+    let (volume, path) = ignored();
+    let bare = volume.root.join("work/team.git");
+    raw_git(&volume.repo(), &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    let stale = volume.root.join("stale");
+    raw_git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "--lock",
+            "--detach",
+            stale.to_str().unwrap(),
+        ],
+    );
+
+    // The bare owner's locked row points through an alias to the ordinary
+    // unlocked checkout. The checkout's gitfile still verifies for its clone.
+    let alias = volume.root.join("alias");
+    symlink(&path, &alias).unwrap();
+    put(&bare.join("worktrees/stale/gitdir"), &format!("{}/.git\n", alias.display()));
+    assert!(repository::bare_worktree_entries(&bare)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.locked && entry.path.canonicalize().unwrap() == path));
+    let file = path.join("target/debug/deps/generated");
+    assert_kept(&volume, false, std::slice::from_ref(&file), "ambiguous");
+
+    // The primary checkout is an ancestor of the protected path, but its
+    // own target contains no registration.
+    build(&volume.repo().join("target"));
+    assert_eq!(targets_freed(&pass(&volume, false)), 1);
+    assert!(!volume.repo().join("target/debug/deps").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "output");
 }
 
 #[test]
@@ -631,13 +697,16 @@ fn a_budget_spent_measuring_a_folder_stops_before_its_removal() {
 fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
     let clone = clone.canonicalize().unwrap();
     let root = clone.parent().unwrap().to_path_buf();
-    let clones = [VolumeClone {
-        path: clone,
-        repository: String::new(),
-        identity_record: root.join("identity.json"),
-        is_primary: true,
-        entries: vec![entry],
-    }];
+    let volume = VolumeInventory {
+        clones: vec![VolumeClone {
+            path: clone,
+            repository: String::new(),
+            identity_record: root.join("identity.json"),
+            is_primary: true,
+            entries: vec![entry],
+        }],
+        bare_registrations: BTreeSet::new(),
+    };
     let rule = IdleRule {
         max_age_secs: 86_400,
         now: later(),
@@ -645,7 +714,7 @@ fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
         in_use: &open_handles,
     };
     let mut outcome = SeatReclaimOutcome::default();
-    free_idle_targets(&root, &clones, &BTreeSet::new(), &rule, &mut outcome);
+    free_idle_targets(&root, &volume, &BTreeSet::new(), &rule, &mut outcome);
     match targets_freed(&outcome) {
         0 => outcome.trees_preserved.join("\n"),
         _ => "freed".into(),

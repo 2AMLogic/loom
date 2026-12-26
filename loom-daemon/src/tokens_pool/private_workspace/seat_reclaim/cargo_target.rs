@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     gitfile_owner, read_small_regular, relative, Budget, RemovedItem, SeatReclaimOutcome,
-    VolumeClone, MARKER_READ_LIMIT,
+    VolumeInventory, MARKER_READ_LIMIT,
 };
 use crate::proc_exec::{run_bounded, Completion};
 use crate::worktree_activity::{probe_worktree_activity, resolve_activity_window, ActivityProbe};
@@ -57,7 +57,7 @@ pub(super) struct IdleRule<'a> {
 /// holds each checkout still registered on the volume, with its ancestors.
 pub(super) fn free_idle_targets(
     root: &Path,
-    clones: &[VolumeClone],
+    volume: &VolumeInventory,
     surviving: &BTreeSet<PathBuf>,
     rule: &IdleRule<'_>,
     outcome: &mut SeatReclaimOutcome,
@@ -66,7 +66,8 @@ pub(super) fn free_idle_targets(
     // unlocked row. Resolve every row before acting on any of them. Only a
     // single unlocked registration can vouch for a directory.
     let mut registrations = BTreeMap::new();
-    for (clone, entry) in clones
+    for (clone, entry) in volume
+        .clones
         .iter()
         .flat_map(|clone| clone.entries.iter().map(move |entry| (clone, entry)))
     {
@@ -78,10 +79,12 @@ pub(super) fn free_idle_targets(
             continue;
         };
         if checkout.starts_with(root) {
+            // A bare owner's row for this same checkout is a second registration.
+            let eligible = !entry.locked && !volume.bare_registrations.contains(&checkout);
             registrations
                 .entry(checkout)
                 .and_modify(|owner| *owner = None)
-                .or_insert((!entry.locked).then_some(clone));
+                .or_insert(eligible.then_some(clone));
         }
     }
     for (checkout, owner) in registrations {
@@ -103,7 +106,7 @@ pub(super) fn free_idle_targets(
             None => Some("checkout registration locked or ambiguous".to_owned()),
             Some(clone)
                 if checkout != clone.path
-                    && gitfile_owner(&checkout, clones)
+                    && gitfile_owner(&checkout, &volume.clones)
                         .is_none_or(|owner| owner.path != clone.path) =>
             {
                 Some("checkout registration cannot be verified".to_owned())
@@ -211,8 +214,9 @@ fn target_is_old(target: &Path, rule: &IdleRule<'_>) -> std::io::Result<bool> {
             }
         }
     }
-    let age_secs = (rule.now - DateTime::<Utc>::from(newest)).num_seconds();
-    Ok(crate::scratch_reclaim::is_reclaimable_age(age_secs, rule.max_age_secs))
+    let now = std::time::SystemTime::from(rule.now);
+    let floor = Duration::from_secs(rule.max_age_secs.max(0) as u64);
+    Ok(now.duration_since(newest).is_ok_and(|age| age >= floor))
 }
 
 /// `Ok` only when Git, run in `checkout`, reports that directory as its top
