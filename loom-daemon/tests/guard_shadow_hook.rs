@@ -12,12 +12,15 @@
 //! guard that decided nothing. So a step that expects a decision or a record
 //! runs its child again while none appears ([`until_left`]), and fails with
 //! every child's elapsed time, exit status and stderr when none ever does.
+//! Every child is held to the guard's contract before it may be discarded:
+//! running it again excuses an absence, never a wrong exit, stray output or a
+//! second record.
 
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::fmt;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -58,6 +61,31 @@ impl fmt::Display for Run {
             String::from_utf8_lossy(&self.out.stdout),
             String::from_utf8_lossy(&self.out.stderr)
         )
+    }
+}
+
+impl Run {
+    /// What every `guard bash` child keeps, however it ended: it exits 0 and
+    /// says nothing on stderr.
+    fn assert_clean(&self) {
+        assert_eq!(self.out.status.code(), Some(0), "{self}");
+        assert!(self.out.stderr.is_empty(), "{self}");
+    }
+
+    /// [`Run::assert_clean`], and `--shadow` prints nothing.
+    fn assert_silent(&self) {
+        self.assert_clean();
+        assert!(self.out.stdout.is_empty(), "{self}");
+    }
+}
+
+/// Write `bytes` to a child that may be gone already: the deadline can end it
+/// between the spawn, or its opening the FIFO, and this write. A broken pipe
+/// is then left to whatever judges the child's exit and journal.
+fn give(mut to: impl Write, bytes: &[u8]) {
+    match to.write_all(bytes) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => panic!("cannot write to the child: {e}"),
+        _ => {}
     }
 }
 
@@ -153,12 +181,7 @@ impl Fixture {
     fn timed(mut cmd: Command, stdin: &str) -> Run {
         let start = Instant::now();
         let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        give(child.stdin.take().unwrap(), stdin.as_bytes());
         let out = child.wait_with_output().unwrap();
         Run {
             out,
@@ -199,11 +222,12 @@ impl Fixture {
     }
 
     /// A child that decides: [`Fixture::run`] again while none prints the
-    /// decision. It exits 0, prints nothing on stderr, and the decision is
-    /// one JSON object.
+    /// decision. Each exits 0 and prints nothing on stderr, and the decision
+    /// is one JSON object.
     fn deciding(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Value {
         let run = until_left("decision", || {
             let run = self.run(command, args, extra);
+            run.assert_clean();
             if run.out.stdout.is_empty() {
                 Err(run)
             } else {
@@ -215,19 +239,28 @@ impl Fixture {
 
     /// The decision JSON a deciding child printed.
     fn decision_of(run: &Run) -> Value {
-        assert_eq!(run.out.status.code(), Some(0), "{run}");
-        assert!(run.out.stderr.is_empty(), "{run}");
+        run.assert_clean();
         serde_json::from_slice(&run.out.stdout)
             .unwrap_or_else(|e| panic!("the decision is not one JSON object ({e}): {run}"))
     }
 
-    /// A child that records: [`Fixture::run`] again while the journal gains
-    /// no completed record.
+    /// Whether `run`, started when the journal held `before` `guard.shadow`
+    /// spans, added a completed record. It may add one span at most, completed
+    /// or deadline.
+    fn left_record(&self, before: usize, run: &Run) -> bool {
+        let spans = self.spans();
+        assert!(spans.len() <= before + 1, "more than one span from one child: {run}: {spans:?}");
+        spans[before..].iter().any(is_completed)
+    }
+
+    /// A shadow child that records: [`Fixture::run`] again while the journal
+    /// gains no completed record.
     fn recording(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
-        let before = self.records().len();
         until_left("record", || {
+            let before = self.spans().len();
             let run = self.run(command, args, extra);
-            if self.records().len() > before {
+            run.assert_silent();
+            if self.left_record(before, &run) {
                 Ok(run.out)
             } else {
                 Err(run)
@@ -235,20 +268,30 @@ impl Fixture {
         })
     }
 
-    /// A child that may or may not record, by the draw: [`Fixture::run`]
-    /// again while the last one ran past [`DEADLINE`], the deadline's mark
-    /// and the one way a clean call leaves nothing without having been
-    /// evaluated. The last child stands after [`ATTEMPTS`], as a draw that
-    /// recorded nothing.
-    fn drawn(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
-        let mut run = self.run(command, args, extra);
-        for _ in 1..ATTEMPTS {
-            if run.elapsed < DEADLINE {
-                break;
+    /// One draw of a shadow child that may or may not record: whether it did,
+    /// with every child it took added to `runs`. A completed record settles
+    /// the draw, however late the child's exit was seen. Without one, a child
+    /// seen to run past [`DEADLINE`] may have been ended before it drew, so it
+    /// is run again; after [`ATTEMPTS`] the draw stands as recording nothing.
+    fn drawn(
+        &self,
+        command: &str,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        runs: &mut Vec<Run>,
+    ) -> bool {
+        for _ in 0..ATTEMPTS {
+            let before = self.spans().len();
+            let run = self.run(command, args, extra);
+            run.assert_silent();
+            let recorded = self.left_record(before, &run);
+            let in_time = run.elapsed < DEADLINE;
+            runs.push(run);
+            if recorded || in_time {
+                return recorded;
             }
-            run = self.run(command, args, extra);
         }
-        run.out
+        false
     }
 
     /// The real hook, with this build as its daemon; returns the decision.
@@ -256,19 +299,20 @@ impl Fixture {
         Self::decision(&Self::timed(self.hook_cmd(extra), &self.input(command)))
     }
 
-    /// A hook run that records: [`Fixture::hook`] again while the journal
-    /// gains no completed record. The shadow's own output is the hook's to
-    /// discard, so a missing record reports the hook's run.
-    fn hook_recording(&self, command: &str, extra: &[(&str, &str)]) -> String {
-        let before = self.records().len();
+    /// A hook run that records: the real hook again while the journal gains no
+    /// completed record, each run deciding `expected`. The shadow's own output
+    /// is the hook's to discard, so a missing record reports the hook's run.
+    fn hook_recording(&self, command: &str, extra: &[(&str, &str)], expected: &str) {
         until_left("record", || {
+            let before = self.spans().len();
             let run = Self::timed(self.hook_cmd(extra), &self.input(command));
-            if self.records().len() > before {
-                Ok(Self::decision(&run))
+            assert_eq!(Self::decision(&run), expected, "hook run: {run}");
+            if self.left_record(before, &run) {
+                Ok(())
             } else {
                 Err(run)
             }
-        })
+        });
     }
 
     /// The real hook's command, with this build as its daemon.
@@ -297,24 +341,26 @@ impl Fixture {
             .to_string()
     }
 
+    /// Every `guard.shadow` span, completed or deadline.
+    fn spans(&self) -> Vec<Value> {
+        lines(self)
+            .into_iter()
+            .filter(|v| v.to_string().contains("\"guard.shadow\""))
+            .collect()
+    }
+
     /// The completed `guard.shadow` records. A deadline record is not one:
     /// it is what the deadline made of an evaluation it ended, not a record
     /// the guard decided to write, and the step that met it is run again
     /// ([`Fixture::recording`]). The deadline tests read [`lines`] for theirs.
     fn records(&self) -> Vec<Value> {
-        records_in(&self.journal())
+        self.spans().into_iter().filter(is_completed).collect()
     }
 }
 
-fn records_in(journal: &Path) -> Vec<Value> {
-    let Ok(body) = std::fs::read_to_string(journal) else {
-        return Vec::new();
-    };
-    body.lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v.to_string().contains("\"guard.shadow\""))
-        .filter(|v| attrs(v).get("loom.guard.deadline").is_none())
-        .collect()
+/// Whether a `guard.shadow` span is a completed record.
+fn is_completed(span: &Value) -> bool {
+    attrs(span).get("loom.guard.deadline").is_none()
 }
 
 /// The span's attribute map, wherever the journal entry nests it: found by
@@ -370,12 +416,7 @@ fn stalled_shadow(
     let mut cmd = f.base(BIN, true);
     cmd.args(["guard", "bash", "--shadow", "--deadline-ms", deadline_ms]);
     let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(f.input(command).as_bytes())
-        .unwrap();
+    give(child.stdin.take().unwrap(), f.input(command).as_bytes());
     (child, fifo, f)
 }
 
@@ -602,20 +643,20 @@ fn a_deadline_during_an_evaluation_leaves_one_deadline_record() {
             out: child.wait_with_output().unwrap(),
             elapsed,
         };
-        assert_eq!(run.out.status.code(), Some(0), "{run}");
-        if lines(&f).len() == 1 {
-            Ok((run, f))
-        } else {
-            Err(run)
+        run.assert_silent();
+        // The evaluation never completes, so a deadline record is all there
+        // can be.
+        match lines(&f).as_slice() {
+            [] => Err(run),
+            [only] if !is_completed(only) => Ok((run, f)),
+            all => panic!("more than one deadline record: {run}: {all:?}"),
         }
     });
-    let Run { out, elapsed } = run;
+    let Run { elapsed, .. } = run;
     assert!(
         elapsed >= Duration::from_millis(480) && elapsed < Duration::from_secs(5),
         "exited at {elapsed:?}, not at the 500 ms deadline"
     );
-    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     let all = lines(&f);
     assert_eq!(all.len(), 1, "one deadline record and nothing else: {all:?}");
     let a = attrs(&all[0]);
@@ -676,25 +717,25 @@ fn a_deadline_after_the_evaluation_leaves_only_the_completed_record() {
     // it when the deadline passes afterwards. On a loaded runner the child
     // can be ended before it reaches the stall, or after it with the record
     // still to append: a run without the completed record is tried again.
-    let (run, f) = until_left("completed record", || {
+    let (_run, f) = until_left("completed record", || {
         let (mut child, fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
         let start = Instant::now();
         if let Some(mut writer) = release(&mut child, &fifo) {
-            writer.write_all(b"{}").unwrap();
+            give(&mut writer, b"{}");
             drop(writer);
         }
         let run = Run {
             out: child.wait_with_output().unwrap(),
             elapsed: start.elapsed(),
         };
+        run.assert_silent();
         match lines(&f).as_slice() {
-            [only] if attrs(only).get("loom.guard.deadline").is_none() => Ok((run, f)),
-            _ => Err(run),
+            [] => Err(run),
+            [only] if is_completed(only) => Ok((run, f)),
+            [_deadline] => Err(run),
+            all => panic!("more than one record: {run}: {all:?}"),
         }
     });
-    let out = run.out;
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     let all = lines(&f);
     assert_eq!(all.len(), 1, "{all:?}");
     let a = attrs(&all[0]);
@@ -735,12 +776,7 @@ fn a_stalled_append_keeps_its_write_grace_and_leaves_no_deadline_record() {
     let mut cmd = f.base(BIN, true);
     cmd.args(["guard", "bash", "--shadow", "--deadline-ms", "300"]);
     let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(f.input(&format!("rm -rf {}", "/")).as_bytes())
-        .unwrap();
+    give(child.stdin.take().unwrap(), f.input(&format!("rm -rf {}", "/")).as_bytes());
     let (status, elapsed) =
         exit_within(&mut child, Duration::from_secs(5), "no exit at the deadline");
     assert_eq!(status.code(), Some(0));
@@ -955,20 +991,27 @@ fn a_partial_probability_selects_the_same_command_both_ways() {
     // both recorded and skipped, roughly half the time each.
     const RUNS: usize = 60;
     let f = Fixture::new();
-    for _ in 0..RUNS {
-        let out = f.drawn(
-            "git status",
-            &["--shadow", "--bash-verdict", "allow"],
-            &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0.5")],
-        );
-        assert!(out.status.success() && out.stdout.is_empty());
-    }
-    let recs = f.records();
+    let mut runs = Vec::new();
+    let recorded = (0..RUNS)
+        .filter(|_| {
+            f.drawn(
+                "git status",
+                &["--shadow", "--bash-verdict", "allow"],
+                &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0.5")],
+                &mut runs,
+            )
+        })
+        .count();
     assert!(
-        (12..=48).contains(&recs.len()),
-        "{} of {RUNS} recorded: the draw is not a coin per invocation",
-        recs.len()
+        (12..=48).contains(&recorded),
+        "{recorded} of {RUNS} recorded: the draw is not a coin per invocation; children:\n{}",
+        runs.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
+    let recs = f.records();
+    assert_eq!(recs.len(), recorded, "one record per recording draw: {recs:?}");
     assert!(recs
         .iter()
         .all(|r| attrs(r)["loom.guard.sampled"] == "true"));
@@ -1010,6 +1053,7 @@ fn a_malformed_env_deadline_still_evaluates() {
 
     let run = until_left("decision", || {
         let run = Fixture::exit_of(cmd.stdin(std::fs::File::open(&input).unwrap()));
+        run.assert_clean();
         if run.out.stdout.is_empty() {
             Err(run)
         } else {
@@ -1025,7 +1069,7 @@ fn hook_keeps_the_bash_verdict_and_records_beside_it() {
     let f = Fixture::new();
     // Bash denies; the shadow records with bash's verdict, beside bash's own
     // guard.verdict span.
-    assert_eq!(f.hook_recording(&force_push_main(), &[]), "deny");
+    f.hook_recording(&force_push_main(), &[], "deny");
     let recs = f.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     let a = attrs(&recs[0]);
