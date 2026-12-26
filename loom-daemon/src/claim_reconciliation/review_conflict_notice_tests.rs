@@ -179,7 +179,10 @@ fn the_posted_id_is_the_one_in_the_url_gh_prints() {
 /// Nth such call from now fails; the verbs are `pull`, `comments`, `edit` and
 /// `delete`). The first thread read and the post can change live PR state
 /// using the `after-read-labels-<h>`, `after-post-labels-<h>` and
-/// `after-post-head-<h>` fixtures.
+/// `after-post-head-<h>` fixtures. `stale-first-<h>` answers the host's first
+/// comments read. The timeline interleaves the comments with the labels taken
+/// off (`unlabeled`: the newest comment id at the time, then the label);
+/// `fail-timeline-<h>` and `fail-comment-<h>` fail it and the post.
 struct Forge {
     dir: tempfile::TempDir,
     _env: EnvGuard,
@@ -212,8 +215,22 @@ case "$*" in
     printf 'HTTP/2.0 200 OK\r\n\r\n'
     echo "{\"number\":7,\"state\":\"$(cat "$S/state")\",\"mergeable\":$(cat "$S/mergeable"),\"labels\":[$labels],\"head\":{\"sha\":\"$(cat "$S/head")\"}}"
     unlock ;;
+  api*'/issues/7/timeline?per_page='*)
+    fail_once timeline
+    lock
+    out=''
+    for f in $( (ls "$S/comments"; cut -d' ' -f1 "$S/unlabeled" 2>/dev/null) | sort -nu); do
+      if [ -e "$S/comments/$f" ]; then out="$out${out:+,}{\"event\":\"commented\",\"id\":$f}"; fi
+      while read -r at label; do
+        if [ "$at" = "$f" ]; then
+          out="$out${out:+,}{\"event\":\"unlabeled\",\"label\":{\"name\":\"$label\"}}"
+        fi
+      done < <(cat "$S/unlabeled" 2>/dev/null)
+    done
+    echo "[$out]"; unlock ;;
   api*'/issues/7/comments?per_page='*)
     fail_once comments
+    if [ -e "$S/stale-first-$H" ]; then cat "$S/stale-first-$H"; rm "$S/stale-first-$H"; exit 0; fi
     if [ -s "$S/lag-$H" ] && [ -e "$S/posted-$H" ]; then
       left=$(cat "$S/lag-$H")
       if [ "$left" -gt 0 ]; then
@@ -229,6 +246,7 @@ case "$*" in
     fi
     cat "$S/now-$H" ;;
   'pr comment 7 --body '*)
+    fail_once comment
     if [ -e "$S/barrier" ]; then
       : > "$S/arrived-$H"
       for ((i=0; i<500; i++)); do
@@ -246,10 +264,17 @@ case "$*" in
     unlock
     echo "https://github.com/o/r/pull/7#issuecomment-$id" ;;
   'pr edit 7 '*)
+    if [ -e "$S/freeze-on-edit-$H" ]; then
+      rm "$S/freeze-on-edit-$H"; echo loom:frozen >> "$S/labels"
+      echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1
+    fi
     fail_once edit
     lock
     shift 3
     while [ $# -ge 2 ]; do
+      if [ "$1" = --remove-label ] && grep -qxF -- "$2" "$S/labels"; then
+        echo "$(cat "$S/next") $2" >> "$S/unlabeled"
+      fi
       grep -vxF -- "$2" "$S/labels" > "$S/labels.new"
       if [ "$1" = --add-label ]; then echo "$2" >> "$S/labels.new"; fi
       mv "$S/labels.new" "$S/labels"; shift 2
@@ -638,4 +663,109 @@ fn a_failed_post_comment_recheck_leaves_the_labels_for_a_later_pass() {
     assert_eq!(forge.pass(2).flagged, 1);
     assert_eq!(forge.calls("pr comment"), 1);
     assert_eq!(forge.labels(), FLAGGED);
+}
+
+/// The thread as `gh` lists it, holding only `comments`.
+fn listed(forge: &Forge, ids: &[u64]) -> String {
+    let bodies: Vec<_> = ids
+        .iter()
+        .map(|id| std::fs::read_to_string(forge.state(&format!("comments/{id}"))).unwrap())
+        .collect();
+    format!("[{}]", bodies.join(","))
+}
+
+/// The conflict clears and then returns at the same head.
+fn conflict_returns(forge: &Forge) {
+    forge.set("mergeable", "false");
+    forge.set("listing.json", &listing(&[row(PR, &[REVIEW_REQUESTED]).sha(HEAD)]));
+}
+
+fn base_is_clean(forge: &Forge) {
+    forge.set("mergeable", "true");
+    forge.set("listing.json", &listing(&[row(PR, &FLAGGED).sha(HEAD)]));
+}
+
+#[test]
+#[serial]
+fn a_read_predating_the_clear_does_not_reuse_the_spent_notice() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    assert_eq!(forge.pass(1).flagged, 1);
+    base_is_clean(&forge);
+    assert_eq!(forge.pass(1).cleared, 1);
+
+    conflict_returns(&forge);
+    forge.set("stale-first-2", &listed(&forge, &[101]));
+    assert_eq!(forge.pass(2).flagged, 1);
+    assert_eq!(forge.notices(), [101, 103]);
+
+    base_is_clean(&forge);
+    assert_eq!(forge.pass(2).cleared, 1);
+    assert_eq!(forge.labels(), [REVIEW_REQUESTED]);
+}
+
+/// The clear restored the review label but its comment never landed.
+#[test]
+#[serial]
+fn an_interrupted_clear_does_not_leave_its_notice_standing() {
+    for lagging_first_read in [false, true] {
+        let forge = Forge::new(&[REVIEW_REQUESTED]);
+        assert_eq!(forge.pass(1).flagged, 1);
+        base_is_clean(&forge);
+        forge.set("fail-comment-1", "1");
+        assert_eq!(forge.pass(1).cleared, 0);
+        assert_eq!(forge.labels(), [REVIEW_REQUESTED]);
+
+        conflict_returns(&forge);
+        if lagging_first_read {
+            forge.set("stale-first-2", "[]");
+        }
+        assert_eq!(forge.pass(2).flagged, 1);
+        assert_eq!(forge.notices(), [101, 102], "lagging={lagging_first_read}");
+    }
+}
+
+#[test]
+#[serial]
+fn an_unreadable_timeline_does_not_reuse_a_notice() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&notice(50));
+    forge.set("fail-timeline-1", "1");
+    assert_eq!(forge.pass(1).flagged, 0);
+    assert_eq!(forge.writes(), 0);
+    assert_eq!(forge.pass(1).flagged, 1);
+    assert_eq!(forge.notices(), [50]);
+}
+
+/// A verdict lands after the hosts' first reads (or those reads miss it), and
+/// both then post: the two notices are one conflict, the one after it.
+#[test]
+#[serial]
+fn a_verdict_the_first_reads_missed_does_not_stop_the_cleanup() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&verdict(99));
+    forge.set("stale-first-1", "[]");
+    forge.set("stale-first-2", "[]");
+    forge.passes_at_once(2);
+    assert_eq!(forge.calls("pr comment"), 2, "the race happened");
+    assert_eq!(forge.notices(), [101]);
+}
+
+/// The first label edit is refused and the PR is frozen before the retry.
+#[test]
+#[serial]
+fn a_label_retry_leaves_a_newly_frozen_pr_alone() {
+    for (labels, mergeable) in [
+        (&[APPROVED, "loom:operator"][..], "false"),
+        (&[APPROVED, MERGE_CONFLICT][..], "true"),
+        (&[REVIEW_REQUESTED, MERGE_CONFLICT][..], "true"),
+    ] {
+        let forge = Forge::new(labels);
+        forge.set("mergeable", mergeable);
+        forge.set("freeze-on-edit-1", "");
+        forge.pass(1);
+        assert_eq!(forge.calls("pr edit"), 1, "{labels:?}");
+        let mut want: Vec<_> = labels.iter().copied().chain(["loom:frozen"]).collect();
+        want.sort_unstable();
+        assert_eq!(forge.labels(), want);
+    }
 }

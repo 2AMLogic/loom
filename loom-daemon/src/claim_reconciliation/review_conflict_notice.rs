@@ -7,7 +7,10 @@
 //!
 //! - **Before posting**, the thread is read. A notice already standing for
 //!   this head is the notice ([`standing`]): only the labels are written. That
-//!   also finishes a flag whose host stopped between its two writes.
+//!   also finishes a flag whose host stopped between its two writes. A notice
+//!   whose labels have since been taken off is spent ([`spent_through`]), even
+//!   when the thread shows nothing after it (a lagging read, or a clear whose
+//!   comment failed).
 //! - **After posting**, the thread is read again and every notice but the
 //!   oldest is deleted ([`settle`]). This covers hosts that all looked before
 //!   any had posted.
@@ -17,17 +20,20 @@
 //!
 //! # Why the last read is enough
 //!
-//! A read must confirm the same conflict boundary as the pre-post read and
-//! show this host's post when its id is known ([`surplus`]). Otherwise a
-//! lagging read could mistake a notice from an earlier conflict at the same
-//! head for the one to keep. Within the confirmed conflict, hosts keep the
+//! A read must be no older than the pre-post read (its conflict boundary is
+//! that one or a later one) and show this host's post when its id is known
+//! ([`surplus`]). Otherwise a lagging read could mistake a notice from an
+//! earlier conflict at the same head for the one to keep. Within the confirmed conflict, hosts keep the
 //! oldest notice and delete only duplicates visible in the thread.
 
 use std::path::Path;
 use std::time::Duration;
 
+use serde_json::Value;
+
+use super::super::gh_call;
 use super::super::merge_sequence::landing::{comment_api, fetch_thread_as, ThreadComment};
-use super::{conflict_comment, ConflictComment};
+use super::{conflict_comment, ConflictComment, CHANGES_REQUESTED, MERGE_CONFLICT};
 use crate::forge_identity::FleetLogins;
 
 /// How often [`settle`] reads the thread before it gives up.
@@ -71,6 +77,48 @@ pub(super) fn standing<'a>(thread: &'a [ThreadComment], head_sha: &str) -> Stand
     Standing { boundary, notices }
 }
 
+/// The newest of `notices` after which `timeline` shows a flag label taken
+/// off: the conflict it, and every notice before it, described has ended.
+/// `None` when the timeline does not show every notice, so cannot tell.
+fn newest_spent(timeline: &[Value], notices: &[&ThreadComment]) -> Option<Option<u64>> {
+    let is = |v: &Value, event: &str| v.get("event").and_then(Value::as_str) == Some(event);
+    let mut spent = None;
+    for notice in notices {
+        let id = notice.id?;
+        let at = timeline
+            .iter()
+            .position(|v| is(v, "commented") && v.get("id").and_then(Value::as_u64) == Some(id))?;
+        let unlabelled = timeline[at..].iter().any(|v| {
+            is(v, "unlabeled")
+                && v.pointer("/label/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|l| l == CHANGES_REQUESTED || l == MERGE_CONFLICT)
+        });
+        if unlabelled {
+            spent = spent.max(Some(id));
+        }
+    }
+    Some(spent)
+}
+
+/// [`newest_spent`] on the PR's timeline as it is now. `None` when it could
+/// not be read.
+pub(super) fn spent_through(
+    gh_bin: &Path,
+    root: &Path,
+    number: u32,
+    notices: &[&ThreadComment],
+) -> Option<Option<u64>> {
+    let path = format!("repos/{{owner}}/{{repo}}/issues/{number}/timeline?per_page=100");
+    let stdout =
+        gh_call::ok_stdout(gh_call::read("review_conflict.label_timeline", gh_bin, root).args([
+            "api",
+            &path,
+            "--paginate",
+        ]))?;
+    newest_spent(&crate::comment_trust::parse_listing(&stdout)?, notices)
+}
+
 /// The id of the comment `gh pr comment` just posted, from the URL it prints.
 pub(super) fn posted_id(stdout: &[u8]) -> Option<u64> {
     let stdout = String::from_utf8_lossy(stdout);
@@ -82,7 +130,7 @@ pub(super) fn posted_id(stdout: &[u8]) -> Option<u64> {
 /// that this host posted `own` (`None`: posted, but `gh` printed no id).
 /// Another host's copy is deleted only when `fleet` knows its author.
 ///
-/// `None` if the read cannot confirm the conflict this pass posted about.
+/// `None` if the read is older than the post or than the pre-post read.
 fn surplus(
     thread: &[ThreadComment],
     head_sha: &str,
@@ -92,7 +140,7 @@ fn surplus(
 ) -> Option<Vec<u64>> {
     let Standing { boundary, notices } = standing(thread, head_sha);
     if before_post.is_some_and(|c| c.id.is_none())
-        || boundary.map(|c| c.id) != before_post.map(|c| c.id)
+        || boundary.map(|c| c.id) < before_post.map(|c| c.id)
         || own.is_some_and(|id| !notices.iter().any(|c| c.id == Some(id)))
     {
         return None;
@@ -127,7 +175,16 @@ pub(super) fn settle(
         if attempt > 0 {
             std::thread::sleep(SETTLE_PAUSE);
         }
-        let Some(delete) = read(gh_bin, root, number).and_then(|thread| {
+        let Some(delete) = read(gh_bin, root, number).and_then(|mut thread| {
+            let notices = standing(&thread, head_sha).notices;
+            if notices.len() > 1 {
+                // A spent notice is history, never the one to keep.
+                let spent = spent_through(gh_bin, root, number, &notices)?;
+                thread.retain(|c| {
+                    c.id > spent
+                        || !matches!(conflict_comment(&c.body), Some(ConflictComment::Flagged(_)))
+                });
+            }
             surplus(&thread, head_sha, before_post, own, |login| fleet.contains(login))
         }) else {
             continue;

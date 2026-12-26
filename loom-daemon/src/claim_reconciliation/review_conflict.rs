@@ -529,7 +529,12 @@ fn flag(
     let n = number.to_string();
     let thread = notice::read(gh_bin, root, number)
         .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))?;
-    let standing = notice::standing(&thread, head_sha);
+    let mut standing = notice::standing(&thread, head_sha);
+    if !standing.notices.is_empty() {
+        let spent = notice::spent_through(gh_bin, root, number, &standing.notices)
+            .ok_or_else(|| anyhow!("its timeline could not be read; nothing written"))?;
+        standing.notices.retain(|c| c.id > spent);
+    }
     let posted = if standing.notices.is_empty() {
         let out = gh_pr_retrying(root, "comment", || {
             let Some(live) = recheck() else {
@@ -755,10 +760,10 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 }
             }
             ConflictAction::LabelOnly => {
-                if recheck().is_none() {
-                    continue;
-                }
                 match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
                     gh_pr(
                         gh_bin,
                         root,
@@ -769,8 +774,10 @@ pub(super) fn reconcile_review_conflicts_sharing(
                             MERGE_CONFLICT,
                         ],
                     )
+                    .map(Some)
                 }) {
-                    Ok(_) => {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.labeled += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is CONFLICTING and held/sequenced \
@@ -787,10 +794,10 @@ pub(super) fn reconcile_review_conflicts_sharing(
                 }
             }
             ConflictAction::LabelClear => {
-                if recheck().is_none() {
-                    continue;
-                }
                 match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
                     gh_pr(
                         gh_bin,
                         root,
@@ -801,8 +808,10 @@ pub(super) fn reconcile_review_conflicts_sharing(
                             MERGE_CONFLICT,
                         ],
                     )
+                    .map(Some)
                 }) {
-                    Ok(_) => {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.label_cleared += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is MERGEABLE again and \
@@ -866,17 +875,20 @@ pub(super) fn reconcile_review_conflicts_sharing(
                     );
                     continue;
                 }
-                if recheck().is_none() {
-                    continue;
-                }
                 let edit = [
                     "edit",
                     &pr.number.to_string(),
                     "--remove-label",
                     MERGE_CONFLICT,
                 ];
-                match gh_pr_retrying(root, "edit", || gh_pr(gh_bin, root, &edit)) {
-                    Ok(_) => {
+                match gh_pr_retrying(root, "edit", || {
+                    if recheck().is_none() {
+                        return Ok(None);
+                    }
+                    gh_pr(gh_bin, root, &edit).map(Some)
+                }) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
                         stats.rereview_cleared += 1;
                         log::info!(
                             "claim_reconciliation: PR #{} in {} is MERGEABLE at {} with \
