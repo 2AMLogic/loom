@@ -735,7 +735,7 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
         }
         WaitingOn::Key { key, verdict: None } => format!("{} key", key.wire()),
         WaitingOn::UnknownEeClassification => {
-            "ee key (the older multipart review has no full-review classification; \
+            "ee key (the full review is truncated or its parts cannot be verified; \
              a fresh ee review is needed for market not-applicable)"
                 .into()
         }

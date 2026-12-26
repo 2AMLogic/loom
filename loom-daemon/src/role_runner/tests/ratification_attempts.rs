@@ -96,6 +96,16 @@ fn a_market_no_verdict_under_the_pre_not_applicable_rules_does_not_hold_the_key(
 }
 
 #[test]
+fn a_market_review_under_the_old_table_rules_cannot_keep_the_key_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = ledger_path(dir.path());
+    let mut old = ledger(vec![rec(7, HEAD, Key::Market, 0)]);
+    old.rules = 2;
+    save(&path, &old).unwrap();
+    assert_eq!(load(&path).unwrap(), Ledger::default());
+}
+
+#[test]
 fn count_ignores_other_head_key_pr_repo_and_aged_records() {
     let other_head = "f".repeat(40);
     let mut foreign = rec(7, HEAD, Key::Ee, 0);

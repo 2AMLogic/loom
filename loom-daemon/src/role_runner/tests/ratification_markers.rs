@@ -1654,6 +1654,8 @@ fn not_applicable_posts_its_marker_and_without_the_list_posts_nothing() {
     for rows in [
         "",
         "\nOut-of-scope rows\n\n| Row | Why |\n| --- | --- |\n| Mode A \\| Mode B | |",
+        "\nOut-of-scope rows\n\n| Row | Source | Why it is out of scope |\n\
+         | --- | --- | --- |\n| Build note | spec.md:17 | |",
     ] {
         let (results, sink) = run(&not_applicable(rows));
         assert_eq!(results[0].1[0].1, KeyPost::Posted);

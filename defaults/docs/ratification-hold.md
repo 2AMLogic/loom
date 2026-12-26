@@ -101,9 +101,9 @@ approving market key (#17857): the market key found nothing a buyer or a
 connected device could observe, which is its own verdict, not a missing key,
 so the verb answers `keys=pass` and the notice shows `market=not-applicable`.
 A measured-failure relaxation anywhere in the EE review holds the PR.
-An older multipart EE review whose classification is unknown also holds.
-Correcting the classification on the effective EE marker wakes Champion at
-the same head
+Truncated EE reviews and multipart reviews whose text cannot be verified
+also hold. An edit to the marker or a continuation that changes the effective
+EE classification wakes Champion at the same head
 ([`ratification-lane.md` § A market `not-applicable`](ratification-lane.md#a-market-not-applicable-17857)).
 
 ## The ee key's rejection goes to Doctor (#16715)

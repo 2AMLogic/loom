@@ -620,6 +620,92 @@ fn multipart_ee_reviews_carry_the_full_classification_into_the_gate() {
 }
 
 #[test]
+fn a_truncated_ee_approval_needs_fresh_evidence_for_not_applicable() {
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let ee = format!(
+        "{}\nVerdict:\n\n{}\n[truncated: last 42 characters omitted]\n",
+        marker("ee", "approve", HEAD, BLOCK),
+        "x".repeat(MAX_VERDICT_CHARS)
+    );
+    let mut comments = vec![
+        mc(1, &ee),
+        mc(2, &marker("market", "not-applicable", HEAD, BLOCK)),
+    ];
+    let status = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(
+        evaluate_gate(&status),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+
+    comments.push(mc(3, &marker("ee", "approve", HEAD, BLOCK)));
+    assert_eq!(evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)), GateVerdict::Pass);
+}
+
+#[test]
+fn editing_an_ee_continuation_invalidates_the_posted_classification() {
+    use super::ratification_markers::post_ee_review;
+    use crate::champion_hold::ratification::review_stamp;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_ee_review(
+        &sink,
+        &format!("{}\nChange type: administrative", "x".repeat(MAX_VERDICT_CHARS)),
+    );
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    for comment in &mut comments {
+        comment.body = crate::forge_comment::append_dashboard_footer("o/r", 7, true, &comment.body);
+    }
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let before = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(evaluate_gate(&before), GateVerdict::Pass);
+
+    let mut missing = comments.clone();
+    missing.remove(0);
+    assert_eq!(
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &missing)),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+    comments[0].body = comments[0]
+        .body
+        .replace("administrative", "relax-after-fail");
+    let after = resolve_status(HEAD, "o/r", 7, &comments);
+    assert_eq!(
+        evaluate_gate(&after),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
+    assert_ne!(review_stamp(Some(&before)), review_stamp(Some(&after)));
+}
+
+#[test]
+fn multipart_evidence_is_bound_to_the_review_and_its_author() {
+    use super::ratification_markers::post_ee_review;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let post = |tail: &str| {
+        let sink = Sink::default();
+        post_ee_review(&sink, &format!("{}\n{tail}", "x".repeat(MAX_VERDICT_CHARS * 2)));
+        posted_as_comments(&sink)
+    };
+    let mut comments = post("administrative");
+    assert_eq!(comments.len(), 3);
+    // A failed earlier attempt left both continuations at this head.
+    let mut retry = post("other review");
+    retry.pop();
+    for part in &mut retry {
+        part.id -= 10;
+    }
+    comments.extend(retry);
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let gate = |history: &[MarkerComment]| evaluate_gate(&resolve_status(HEAD, "o/r", 7, history));
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+    comments.reverse();
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+    let part = comments.iter_mut().find(|c| c.id == 100).unwrap();
+    part.author = "another-trusted-author".into();
+    assert_eq!(gate(&comments), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
+}
+
+#[test]
 fn older_multipart_ee_reviews_cannot_clear_an_unknown_classification() {
     let market = mc(1, &marker("market", "not-applicable", HEAD, BLOCK));
     let ee = format!(
@@ -631,6 +717,15 @@ fn older_multipart_ee_reviews_cannot_clear_an_unknown_classification() {
         mc(2, &format!("{ee}EE full-review classification: no measured failure relaxed\n"));
     let gate = |body| evaluate_gate(&resolve_status(HEAD, "o/r", 7, &[market.clone(), body]));
     assert_eq!(gate(unknown), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
+    // The first classification format had an all-clear but no digest.
+    let unbound = ee.replace(
+        "\n\nVerdict:",
+        "\nEE full-review classification: no measured failure relaxed\n\nVerdict:",
+    );
+    assert_eq!(
+        gate(mc(2, &unbound)),
+        GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification])
+    );
     assert_eq!(
         gate(mc(2, &format!("{ee}Relax-After-Fail"))),
         GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail])

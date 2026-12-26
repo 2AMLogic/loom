@@ -582,8 +582,9 @@ A PR no row of the sheet is in scope for has a verdict of its own since
 #17857: a market [`not-applicable`](#a-market-not-applicable-17857), which
 the lane's contract offers from that release on. A reviewer who cannot write
 its row list still stops without a verdict line, and that stays `no_verdict`.
-Parse rules version 2 discards version 1 attempt records, so an earlier
-market `no_verdict` can retry immediately under the new contract.
+Parse rules version 3 requires exactly two columns in the row list. It
+discards earlier attempt records and kept reviews, so the lane retries
+under the new contract.
 
 ### Missing-key retry (#14797)
 
@@ -1462,8 +1463,8 @@ it, **`not-applicable`** (approved by the operator on 2026-12-25).
   each with the reason it is out of scope. The format is fixed, because the
   lane checks it and the reviewer instructions will name it: under a line
   reading `Out-of-scope rows` (a heading, a bold label or a bare line, with a
-  colon or without), a Markdown table whose header row has two cells, `Row`
-  and `Why it is out of scope`, a separator row, and one row for each
+  colon or without), a Markdown table with exactly two columns, `Row`
+  and `Why it is out of scope`. Include a header, a separator and one row for each
   out-of-scope row — the row in the first cell, the reason in the second:
 
   ```markdown
@@ -1497,10 +1498,13 @@ it, **`not-applicable`** (approved by the operator on 2026-12-25).
   (`ratification/protocol.md` §3) — the gate holds, and `ratification-lane
   status` says that only a scored verdict clears it. For a multipart EE
   review the lane records the full review's classification in the first
-  comment, including a finding that spans a part boundary. Older multipart
-  markers without that classification hold for a fresh EE review. Their
-  continuations identify the reviewer and head, which can be shared by
-  several attempts. (That §3 asks there for
+  comment, including a finding that spans a part boundary. Each part carries
+  the SHA-256 of the full escaped review. The gate checks the current trusted
+  comments for one copy of each continuation from the marker author at this
+  head and verifies the reassembled text against that digest. The gate
+  requires a fresh EE review if the old writer truncated it, a multipart
+  review lacks the digest, parts are missing or ambiguous, or an edit
+  changes the digest. (That §3 asks there for
   `competitive` and Loom's gate also takes `adequate-for-catalog` is a
   separate, existing gap, unchanged here.)
 - **Every reader.** The Champion hold reads the same gate, so its notice

@@ -1092,8 +1092,8 @@ const OUT_OF_SCOPE_ROWS: &str = "out-of-scope rows";
 /// Whether a market `not-applicable` review carries the row list its verdict
 /// requires (#17857): under a line reading `Out-of-scope rows` — a heading, a
 /// bold label or a bare line, colon or not — a Markdown table with a header
-/// row, a separator row, and then **at least one** data row whose first cell
-/// names a row the PR adds or changes and whose second says why it is out of
+/// row of exactly two columns, a separator row, and then **at least one** data
+/// row whose first cell names a row the PR adds or changes and whose second says why it is out of
 /// scope. The lane checks that rows and reasons are present, never that the
 /// list is complete: whether it lists *every* row is the reviewer's to write
 /// and the operator's to read.
@@ -1132,9 +1132,9 @@ fn check_row_table(review: &str, header_at: usize) -> Result<(), String> {
     let mut events = Parser::new_ext(review, Options::ENABLE_TABLES).into_offset_iter();
     if !events.any(|(event, span)| {
         span.start == header_at
-            && matches!(event, Event::Start(Tag::Table(cols)) if cols.len() >= 2)
+            && matches!(event, Event::Start(Tag::Table(cols)) if cols.len() == 2)
     }) {
-        return Err("expected a table with columns for the row and reason".into());
+        return Err("expected exactly two columns for the row and reason".into());
     }
     events.find(|(event, _)| *event == Event::End(TagEnd::TableHead));
     let mut rows = 0;
@@ -1149,10 +1149,9 @@ fn check_row_table(review: &str, header_at: usize) -> Result<(), String> {
             Event::Start(Tag::TableCell) => cell.clear(),
             Event::Text(text) | Event::Code(text) => cell.push_str(&text),
             Event::End(TagEnd::TableCell) => {
-                if let Some(field) = ["row", "reason"].get(column) {
-                    if !cell_filled(&cell) {
-                        return Err(format!("row {rows} of the table names no {field}"));
-                    }
+                if !cell_filled(&cell) {
+                    let field = ["row", "reason"][column];
+                    return Err(format!("row {rows} of the table names no {field}"));
                 }
                 column += 1;
             }
@@ -1575,7 +1574,7 @@ fn is_timestamp(s: &str) -> bool {
 /// extracted review text (#13762), escaped and split into parts of at most
 /// [`MAX_VERDICT_CHARS`] characters each ([`verdict_parts`]). This comment
 /// is part 1 and, when the review has more, says so; the other parts are
-/// continuation comments ([`continuation_body`]) posted before it, so a
+/// continuation comments ([`continuation_header`]) posted before it, so a
 /// review is never cut ([`post_review`], #16143). The text's `<!--` and
 /// `-->` are escaped before it is split, so no part can form or alter a
 /// marker that [`scan_markers`] would parse.
@@ -1589,14 +1588,31 @@ pub fn marker_body(
     date: &str,
     review: Option<&str>,
 ) -> String {
-    let parts = review.map(verdict_parts).unwrap_or_default();
-    marker_comment(key, verdict, block, head_sha, reviewer, date, &parts)
+    let review = ReviewParts::new(key, review.unwrap_or_default());
+    marker_comment(key, verdict, block, head_sha, reviewer, date, &review)
 }
 
 const FIRST_REVIEW_PART: &str = "Review part 1/";
 const EE_NO_RELAXATION: &str = "EE full-review classification: no measured failure relaxed";
+const EE_REVIEW_SHA: &str = "EE review SHA-256: ";
 
-/// [`marker_body`] for a review already split into `parts`.
+/// The digest identifies one multipart EE review even when an earlier
+/// attempt left continuations for the same reviewer and head.
+struct ReviewParts {
+    text: Vec<String>,
+    ee_digest: Option<String>,
+}
+
+impl ReviewParts {
+    fn new(key: Key, review: &str) -> Self {
+        let text = verdict_parts(review);
+        let ee_digest = (key == Key::Ee && text.len() > 1)
+            .then(|| crate::verdict_gate::body_sha(&text.concat()));
+        Self { text, ee_digest }
+    }
+}
+
+/// [`marker_body`] for a review already split into parts.
 fn marker_comment(
     key: Key,
     verdict: &str,
@@ -1604,7 +1620,7 @@ fn marker_comment(
     head_sha: &str,
     reviewer: &str,
     date: &str,
-    parts: &[String],
+    review: &ReviewParts,
 ) -> String {
     let head_sha = head_sha.to_ascii_lowercase();
     let mut body = format!(
@@ -1612,6 +1628,7 @@ fn marker_comment(
          reviewer={reviewer}\nReviewed head: {head_sha}\n",
         key.wire()
     );
+    let parts = &review.text;
     if let Some((first, rest)) = parts.split_first() {
         if !rest.is_empty() {
             body.push_str(&format!(
@@ -1619,7 +1636,7 @@ fn marker_comment(
                 parts.len(),
                 parts.len()
             ));
-            if key == Key::Ee {
+            if let Some(digest) = &review.ee_digest {
                 // The classification word can itself straddle a part boundary.
                 let classification = if is_relax_after_fail(&parts.concat()) {
                     "EE full-review classification: relax-after-fail"
@@ -1627,7 +1644,7 @@ fn marker_comment(
                     EE_NO_RELAXATION
                 };
                 body.push_str(classification);
-                body.push('\n');
+                body.push_str(&format!("\n{EE_REVIEW_SHA}{digest}\n"));
             }
         }
         body.push_str("\nVerdict:\n\n");
@@ -1637,17 +1654,29 @@ fn marker_comment(
     body
 }
 
-/// A continuation comment (#16143): part `part` of `of` of a review that did
-/// not fit its marker comment. It repeats the marker comment's `reviewer=`
+/// Header for a continuation comment (#16143) of a review that did not fit
+/// its marker comment. It repeats the marker comment's `reviewer=`
 /// and `Reviewed head:` lines so a reader can tell which key and head it
 /// belongs to, and carries no marker line — the key is in exactly when the
-/// marker comment says so. `text` is one escaped part ([`verdict_parts`]).
-fn continuation_body(reviewer: &str, head_sha: &str, part: usize, of: usize, text: &str) -> String {
-    format!(
+/// marker comment says so. The blank line separates this header from the
+/// escaped review text ([`verdict_parts`]).
+fn continuation_header(
+    reviewer: &str,
+    head_sha: &str,
+    part: usize,
+    of: usize,
+    ee_digest: Option<&str>,
+) -> String {
+    let mut header = format!(
         "Review part {part}/{of}: continuation of the {reviewer} review.\n\
-         reviewer={reviewer}\nReviewed head: {}\n\n{text}\n",
+         reviewer={reviewer}\nReviewed head: {}\n",
         head_sha.to_ascii_lowercase()
-    )
+    );
+    if let Some(digest) = ee_digest {
+        header.push_str(&format!("{EE_REVIEW_SHA}{digest}\n"));
+    }
+    header.push('\n');
+    header
 }
 
 /// Longest review text one comment carries, in characters (#16143). Each
@@ -2017,9 +2046,17 @@ fn publish_review(
     sink: &dyn CommentSink,
 ) -> KeyPost {
     let reviewer = super::ratification_dispatch::role_name(key);
-    let parts = verdict_parts(&review.text);
-    for (i, part) in parts.iter().enumerate().skip(1) {
-        let body = continuation_body(reviewer, head_sha, i + 1, parts.len(), part);
+    let parts = ReviewParts::new(key, &review.text);
+    for (i, part) in parts.text.iter().enumerate().skip(1) {
+        let mut body = continuation_header(
+            reviewer,
+            head_sha,
+            i + 1,
+            parts.text.len(),
+            parts.ee_digest.as_deref(),
+        );
+        body.push_str(part);
+        body.push('\n');
         if let Err(e) = sink.post(pr, &body) {
             return KeyPost::Withheld(
                 WithheldClass::PostFailed,
@@ -4140,7 +4177,7 @@ pub struct MarkerLink {
 }
 
 impl MarkerLink {
-    fn of(comment: &MarkerComment, marker: &MarkerFound) -> Self {
+    fn of(comment: &MarkerComment, marker: &MarkerFound, comments: &[MarkerComment]) -> Self {
         MarkerLink {
             comment_id: comment.id,
             created_at: comment.created_at,
@@ -4148,7 +4185,7 @@ impl MarkerLink {
             format: marker.format,
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
-            ee_classification: EeClassification::of(marker.key, &comment.body),
+            ee_classification: EeClassification::of(marker, comment, comments),
         }
     }
 }
@@ -4158,35 +4195,112 @@ impl MarkerLink {
 pub enum EeClassification {
     Unflagged,
     RelaxAfterFail,
-    /// Old multipart markers have no full-review classification. Their
-    /// continuations have no attempt ID to distinguish retries at one head.
-    UnknownMultipart,
+    /// Review text was truncated, or the multipart evidence cannot be verified.
+    Unknown,
 }
 
 impl EeClassification {
-    fn of(key: Key, body: &str) -> Self {
-        if key != Key::Ee {
+    fn of(marker: &MarkerFound, comment: &MarkerComment, comments: &[MarkerComment]) -> Self {
+        if marker.key != Key::Ee {
             return Self::Unflagged;
         }
+        let body = &comment.body;
         if is_relax_after_fail(body) {
             return Self::RelaxAfterFail;
         }
-        // Only the posting header can attest to the full review. An example
-        // of the classification line inside the review itself cannot.
-        let mut header = body.lines().take_while(|line| *line != "Verdict:");
-        if header.any(|line| line.starts_with(FIRST_REVIEW_PART))
-            && header.next() != Some(EE_NO_RELAXATION)
-        {
-            return Self::UnknownMultipart;
+        // Before #16143 the writer cut the review at 4000 characters.
+        if body.lines().any(|line| {
+            line.starts_with("[truncated: last ") && line.ends_with(" characters omitted]")
+        }) {
+            return Self::Unknown;
         }
-        Self::Unflagged
+        // Only the posting header can identify the parts, never an example
+        // inside the review itself.
+        let mut header = body.lines().take_while(|line| *line != "Verdict:");
+        let Some(part) = header.find(|line| {
+            line.starts_with(FIRST_REVIEW_PART)
+                || *line == EE_NO_RELAXATION
+                || line.starts_with(EE_REVIEW_SHA)
+        }) else {
+            return Self::Unflagged;
+        };
+        if !part.starts_with(FIRST_REVIEW_PART) || header.next() != Some(EE_NO_RELAXATION) {
+            return Self::Unknown;
+        }
+        let Some(digest) = header
+            .next()
+            .and_then(|line| line.strip_prefix(EE_REVIEW_SHA))
+        else {
+            return Self::Unknown;
+        };
+        match verified_ee_review(marker, comment, comments, part, digest) {
+            Some(review) if is_relax_after_fail(&review) => Self::RelaxAfterFail,
+            Some(_) => Self::Unflagged,
+            None => Self::Unknown,
+        }
     }
+}
+
+/// Reassemble the current trusted parts, removing just the newline added by
+/// the writer. A line break at the split itself belongs to the review. Require
+/// one earlier comment from the marker author for each expected header and
+/// check the full text against the digest recorded at publication.
+fn verified_ee_review(
+    marker: &MarkerFound,
+    comment: &MarkerComment,
+    comments: &[MarkerComment],
+    first: &str,
+    digest: &str,
+) -> Option<String> {
+    let count = first
+        .strip_prefix(FIRST_REVIEW_PART)?
+        .split_once(';')?
+        .0
+        .parse::<usize>()
+        .ok()?;
+    if !(2..=MAX_VERDICT_PARTS).contains(&count) {
+        return None;
+    }
+    let reviewer = marker.reviewer.as_deref()?;
+    let mut review = posted_part_text(comment.body.split_once("\nVerdict:\n\n")?.1).to_owned();
+    for part in 2..=count {
+        let header = continuation_header(reviewer, &marker.sha, part, count, Some(digest));
+        let mut matches = comments.iter().filter_map(|c| {
+            if c.author != comment.author
+                || (c.created_at, c.id) >= (comment.created_at, comment.id)
+            {
+                return None;
+            }
+            c.body.strip_prefix(&header)
+        });
+        let text = posted_part_text(matches.next()?);
+        if matches.next().is_some() {
+            return None;
+        }
+        review.push_str(text);
+    }
+    (crate::verdict_gate::body_sha(&review) == digest).then_some(review)
+}
+
+/// The forge appends a dashboard link after the writer's newline. Strip only
+/// that final footer and the single framing newline, keeping embedded breaks.
+fn posted_part_text(body: &str) -> &str {
+    let mut text = body;
+    if let Some((part, footer)) = body.rsplit_once("\n\n[loom dashboard](") {
+        if footer
+            .trim_end()
+            .ends_with(crate::forge_comment::FOOTER_MARKER)
+        {
+            text = part;
+        }
+    }
+    text.strip_suffix('\n').unwrap_or(text)
 }
 
 /// Whether an ee review body classifies its own case `relax-after-fail`:
 /// `scripts/ratify-key.sh release`'s own reading (`grep -qi`), a
-/// case-insensitive `relax-after-fail` anywhere in the comment that carries
-/// the ee marker. The comment is read raw, as that script reads it.
+/// case-insensitive `relax-after-fail` anywhere in the raw comment or the
+/// complete review, including across a part boundary.
 #[must_use]
 pub fn is_relax_after_fail(body: &str) -> bool {
     body.to_ascii_lowercase().contains("relax-after-fail")
@@ -4248,7 +4362,8 @@ pub fn resolve_status(
         let mut eligible: Vec<MarkerLink> = comments
             .iter()
             .filter_map(|c| {
-                marker_for(&c.body, key, head_sha, &block_id).map(|m| MarkerLink::of(c, &m))
+                marker_for(&c.body, key, head_sha, &block_id)
+                    .map(|m| MarkerLink::of(c, &m, comments))
             })
             .collect();
         eligible.sort_by_key(|m| (m.format == MarkerFormat::RatifyKey, m.created_at, m.comment_id));

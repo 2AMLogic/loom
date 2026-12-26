@@ -19,9 +19,9 @@
 //! finding: 2AMLogic/2am `ratification/protocol.md` §3 lets only an explicit
 //! `competitive` release that case, and a market key that ruled nothing in
 //! scope has not found the relaxed value competitive against anything. The
-//! classification is read off the ee marker's own comment
-//! ([`MarkerLink::ee_classification`]), as `scripts/ratify-key.sh release`
-//! reads it. (That §3 also bars `adequate-for-catalog` there is a separate,
+//! classification includes the ee marker's own comment and requires verified
+//! continuations for a multipart review ([`MarkerLink::ee_classification`]).
+//! (That §3 also bars `adequate-for-catalog` there is a separate,
 //! existing gap of this gate, not changed here.)
 //!
 //! No operator sign-off is a gate fact (operator ruling 2026-12-03, #16708):
@@ -51,7 +51,7 @@ pub enum WaitingOn {
     /// review classifies the case `relax-after-fail` (#17857): a verdict that
     /// nothing was in scope never clears a relaxed measured FAIL.
     RelaxAfterFail,
-    /// A multipart EE marker predates full-review classification.
+    /// The full EE review is unavailable or its parts cannot be verified.
     UnknownEeClassification,
 }
 
@@ -96,7 +96,7 @@ fn waiting_on(key: Key, status: &LaneStatus, ee: Option<&MarkerLink>) -> Option<
         {
             Some(EeClassification::Unflagged) => None,
             Some(EeClassification::RelaxAfterFail) => Some(WaitingOn::RelaxAfterFail),
-            Some(EeClassification::UnknownMultipart) => Some(WaitingOn::UnknownEeClassification),
+            Some(EeClassification::Unknown) => Some(WaitingOn::UnknownEeClassification),
             None => Some(WaitingOn::Key { key, verdict }),
         };
     }
