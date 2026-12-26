@@ -1579,8 +1579,13 @@ fn evict_idle_trees(
             continue;
         }
         // One form suffices: `canonical == clone.path` was required above.
-        // A whole removal takes the identity record too.
-        if held.touches(&canonical) || (remove_whole && held.touches(&clone.identity_record)) {
+        // A whole removal takes the identity record too, and replaces what is
+        // at the path it renames the clone to.
+        let removal_takes_held = || {
+            held.touches(&clone.identity_record)
+                || repository::removal_path(&canonical).map_or(true, |to| held.touches(&to))
+        };
+        if held.touches(&canonical) || (remove_whole && removal_takes_held()) {
             preserved.push(format!("{HELD_REASON} ({rel})"));
             continue;
         }

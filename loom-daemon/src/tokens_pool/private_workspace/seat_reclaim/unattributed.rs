@@ -109,6 +109,11 @@ impl Holdings {
                     }
                     if entry.file_name() == ".git" {
                         self.configured_worktrees(&path)?;
+                    } else if is_config(&entry.file_name())
+                        && current.join("HEAD").is_file()
+                        && path.is_file()
+                    {
+                        self.configured_worktree(&current, &path)?;
                     }
                 } else if kind.is_dir() {
                     if entry.file_name() == ".git" {
@@ -130,9 +135,7 @@ impl Holdings {
                     let gitdir = current.join(pointer(&path, b"gitdir: ")?);
                     self.configured_worktrees(&gitdir)?;
                     self.hold(gitdir)?;
-                } else if (entry.file_name() == "config" || entry.file_name() == "config.worktree")
-                    && current.join("HEAD").is_file()
-                {
+                } else if is_config(&entry.file_name()) && current.join("HEAD").is_file() {
                     // Of any Git directory in here, whatever its layout.
                     self.configured_worktree(&current, &path)?;
                 } else if entry.file_name() == "commondir" && current.join("HEAD").is_file() {
@@ -144,23 +147,50 @@ impl Holdings {
     }
 
     /// The working trees the Git directory `gitdir`, outside the walk's own
-    /// reach, is configured with.
+    /// reach, is configured with, its own or its common directory's.
     fn configured_worktrees(&mut self, gitdir: &Path) -> Result<()> {
-        for name in ["config", "config.worktree"] {
-            let config = gitdir.join(name);
-            if config.is_file() {
-                self.configured_worktree(gitdir, &config)?;
+        let common = common_dir(gitdir)?;
+        for dir in std::iter::once(gitdir).chain(common.as_deref()) {
+            for name in ["config", "config.worktree"] {
+                let config = dir.join(name);
+                if config.is_file() {
+                    self.configured_worktree(dir, &config)?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Hold the `core.worktree` that `config`, a file of `gitdir`, names. A
-    /// configuration Git cannot read is an error.
+    /// Hold the `core.worktree` that `config`, a file of `gitdir`, names, and
+    /// every file Git reads for it, includes among them. A configuration Git
+    /// cannot read is an error.
     fn configured_worktree(&mut self, gitdir: &Path, config: &Path) -> Result<()> {
         let file = config
             .to_str()
             .context("non-UTF-8 Git configuration path")?;
+        // Each entry is preceded by the file it was read from.
+        let listing = repository::git(
+            gitdir,
+            &[
+                "config",
+                "--file",
+                file,
+                "--includes",
+                "--show-origin",
+                "--name-only",
+                "--null",
+                "--list",
+            ],
+        )
+        .context("list a repository's configuration files")?;
+        let origins: BTreeSet<&str> = listing
+            .split('\0')
+            .step_by(2)
+            .filter_map(|origin| origin.strip_prefix("file:"))
+            .collect();
+        for origin in origins {
+            self.hold(gitdir.join(origin))?;
+        }
         let value = repository::git(
             gitdir,
             &[
@@ -195,6 +225,11 @@ impl Holdings {
             let Some(resolved) = self.resolve(&path)? else {
                 continue;
             };
+            // A linked worktree's administration directory reads the objects
+            // of its common directory, which need not be held itself.
+            if let Some(common) = common_dir(&resolved)? {
+                pending.push(common.join("objects"));
+            }
             // It may be an object store or a Git directory.
             for objects in [resolved.clone(), resolved.join("objects")] {
                 pending.extend(alternates(&objects)?);
@@ -249,6 +284,19 @@ impl Holdings {
         }
         Ok(Some(resolved))
     }
+}
+
+fn is_config(name: &OsStr) -> bool {
+    name == "config" || name == "config.worktree"
+}
+
+/// The common directory the Git directory `gitdir` names, if it names one.
+fn common_dir(gitdir: &Path) -> Result<Option<PathBuf>> {
+    let file = gitdir.join("commondir");
+    if !file.is_file() || !gitdir.join("HEAD").is_file() {
+        return Ok(None);
+    }
+    Ok(Some(gitdir.join(pointer(&file, b"")?)))
 }
 
 /// The components of `path`, without the `.` ones.

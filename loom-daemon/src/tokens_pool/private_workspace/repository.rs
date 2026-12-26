@@ -2818,13 +2818,7 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 /// the removal frees and reads its budget before it calls, so no walk of the
 /// clone separates that read from the first change (#17653).
 pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<()> {
-    let parent = clone.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
-    })?;
-    let name = clone.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
-    })?;
-    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
+    let removing = removal_path(clone)?;
     std::fs::rename(clone, &removing)?;
     match std::fs::remove_file(record) {
         Ok(()) => {}
@@ -2832,6 +2826,18 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
         Err(error) => return Err(error),
     }
     remove_marked_last(&removing)
+}
+
+/// Where [`remove_idle_clone`] renames `clone` to. The rename replaces an
+/// empty directory already there, so a caller guards this path too.
+pub(super) fn removal_path(clone: &Path) -> std::io::Result<PathBuf> {
+    let parent = clone.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
+    })?;
+    let name = clone.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
+    })?;
+    Ok(parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy())))
 }
 
 /// [`std::fs::remove_dir_all`] on `dir`, keeping [`TREE_EVICTED_MARKER`] until

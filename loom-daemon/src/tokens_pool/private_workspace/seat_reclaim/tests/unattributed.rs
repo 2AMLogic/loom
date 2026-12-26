@@ -110,6 +110,9 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
         "nested repository's core.worktree",
         "nested git directory's core.worktree",
         "symlinked objects/info",
+        "linked checkout of a borrowing clone",
+        "nested repository's symlinked config",
+        "included config file",
     ] {
         for whole in [false, true] {
             let volume = Volume::new();
@@ -185,6 +188,28 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
                     std::fs::rename(borrower.join(".git/objects/info"), &info).unwrap();
                     symlink(&info, borrower.join(".git/objects/info")).unwrap();
                     borrow(&borrower, objects.to_str().unwrap());
+                }
+                "linked checkout of a borrowing clone" => {
+                    let shared = volume._temp.path().join("shared");
+                    let checkout = borrower.join("linked");
+                    let from = donor.to_str().unwrap();
+                    raw_git(&borrower, &["clone", "--shared", from, shared.to_str().unwrap()]);
+                    let to = checkout.to_str().unwrap();
+                    raw_git(&shared, &["worktree", "add", "--detach", to]);
+                }
+                "nested repository's symlinked config" => {
+                    let nested = borrower.join("vendor/lib");
+                    std::fs::create_dir_all(&nested).unwrap();
+                    raw_git(&nested, &["init"]);
+                    raw_git(&nested, &["config", "core.worktree", donor.to_str().unwrap()]);
+                    let config = volume._temp.path().join("config");
+                    std::fs::rename(nested.join(".git/config"), &config).unwrap();
+                    symlink(&config, nested.join(".git/config")).unwrap();
+                }
+                "included config file" => {
+                    let shared = donor.join(".git/info/shared.gitconfig");
+                    std::fs::write(&shared, "[user]\n\tname = shared\n").unwrap();
+                    raw_git(&borrower, &["config", "include.path", shared.to_str().unwrap()]);
                 }
                 _ => unreachable!(),
             }
@@ -321,6 +346,31 @@ fn a_held_path_a_removal_would_take_from_outside_the_checkout_keeps_it() {
     assert_eq!(kept_reason(&outcome, &relative(&volume.root, &checkout)), HELD_REASON);
     assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
     assert!(donor.is_dir() && donor_record.is_file(), "{outcome:?}");
+    let held = format!("{HELD_REASON} (work/donor)");
+    assert!(outcome.clones_preserved.contains(&held), "{outcome:?}");
+}
+
+/// Whole removal renames the clone to `work/.removing-<name>`, which would
+/// replace an empty directory an unattributed checkout works in.
+#[test]
+fn a_clone_whose_removal_path_is_held_is_kept() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (donor, record, _) = volume.additional_clone("donor");
+    let destination = volume.root.join("work/.removing-donor");
+    std::fs::create_dir(&destination).unwrap();
+    let borrower = scratch(&volume, "notes");
+    let to = destination.to_str().unwrap();
+    raw_git(&borrower, &["config", "core.worktree", to]);
+    let entries = repository::working_tree_entries(&donor).unwrap();
+    repository::evict_working_tree(&donor, &entries).unwrap();
+    set_mtime(&record, Utc::now() - Duration::days(60));
+
+    let outcome = pass(&volume);
+
+    assert_completed(&outcome);
+    assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
+    assert!(destination.is_dir() && donor.is_dir() && record.is_file(), "{outcome:?}");
     let held = format!("{HELD_REASON} (work/donor)");
     assert!(outcome.clones_preserved.contains(&held), "{outcome:?}");
 }
