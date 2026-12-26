@@ -1103,6 +1103,96 @@ class MockForgeDaemonTests(unittest.TestCase):
         self.assertEqual(state["calls"], [{"prog": "loom-daemon", "argv": ["tokens", "select", "--help"]}])
 
 
+class MockFirstPathTests(unittest.TestCase):
+    """Every mock-forge runner puts its mock first on `PATH`. Codex runs each command through a login
+    shell, whose startup files prepend `~/.local/bin`, so a bare `loom-daemon` reached the host
+    binary instead of the mock (#17906). The mock has to win in that shell too."""
+
+    LAUNCHERS = (
+        ("step_outcome", "step_outcome_bench", lambda m, ws, mock_bin, state, runtime: m._run_trial(ws, mock_bin, state, runtime, "m", "stock", "p", 60)),
+        ("sweep", "sweep_bench", lambda m, ws, mock_bin, state, runtime: m._run_trial(ws, mock_bin, state, runtime, "m", "stock", "p", 60)),
+        ("remaining_roles", "remaining_roles_bench", lambda m, ws, mock_bin, state, runtime: m._run_trial(ws, mock_bin, state, runtime, "m", "stock", "p", 60)),
+        ("role_fidelity", "role_fidelity_bench", lambda m, ws, mock_bin, state, runtime: m._run_with_mock_path(mock_bin, state, None, ws, runtime, "m", "stock", "p", 60)),
+        ("pipeline", "pipeline_unhobbling_bench", lambda m, ws, mock_bin, state, runtime: m._run_stage(ws, mock_bin, state, runtime, "m", "stock", "p", 60, False)),
+    )
+
+    def _launch_env(self, module_name: str, launch, ws: pathlib.Path, mock_bin: pathlib.Path, state: pathlib.Path, runtime: str) -> dict:
+        """The environment `launch` hands the runtime CLI. The CLI itself is not run."""
+        module = importlib.import_module(module_name)
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            seen["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def profile():
+            return ("agent-1", "/nonexistent")
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(subprocess, "run", fake_run))
+            for name in {mod for _, mod, _ in self.LAUNCHERS} | {"run_ablation"}:
+                stack.enter_context(mock.patch.multiple(importlib.import_module(name), _next_codex_home=profile, _next_healthy_codex_home=profile, create=True))
+            launch(module, ws, mock_bin, state, runtime)
+        return seen["env"]
+
+    @staticmethod
+    def _home_with_decoy(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+        """A mock beside a `HOME` whose `.profile` prepends `~/.local/bin`, where a decoy sits."""
+        mock_bin, decoy_bin = root / "st" / "mock_bin", root / "home" / ".local" / "bin"
+        mock_bin.mkdir(parents=True)
+        decoy_bin.mkdir(parents=True)
+        for script, text in ((mock_bin / "loom-daemon", "MOCK"), (decoy_bin / "loom-daemon", "DECOY")):
+            script.write_text(f"#!/bin/sh\necho {text}\n", encoding="utf-8")
+            script.chmod(0o755)
+        (root / "home" / ".profile").write_text('PATH="$HOME/.local/bin:$PATH"\n', encoding="utf-8")
+        return mock_bin, decoy_bin, root / "home"
+
+    @staticmethod
+    def _shell_env(env: dict, home: pathlib.Path) -> dict:
+        """What a shell the runtime starts keeps of the trial: its `HOME`, `PATH` and `BASH_ENV`."""
+        probe = {"HOME": str(home), "PATH": env["PATH"]}
+        if env.get("BASH_ENV"):
+            probe["BASH_ENV"] = env["BASH_ENV"]
+        return probe
+
+    def test_a_login_shell_resolves_the_mock_not_the_home_decoy(self):
+        for name, module_name, launch in self.LAUNCHERS:
+            for runtime in ("codex", "claude"):
+                with self.subTest(runner=name, runtime=runtime), tempfile.TemporaryDirectory() as td:
+                    root = pathlib.Path(td).resolve()
+                    mock_bin, decoy_bin, home = self._home_with_decoy(root)
+                    env = self._launch_env(module_name, launch, root / "ws", mock_bin, root / "st" / "forge_state.json", runtime)
+                    for shell in (["/bin/bash", "-lc"], ["/bin/bash", "-c"]):
+                        proc = subprocess.run([*shell, "command -v loom-daemon"], env=self._shell_env(env, home), capture_output=True, text=True, timeout=30, check=False)
+                        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, str(mock_bin / "loom-daemon")), shell)
+                    self.assertEqual((decoy_bin / "loom-daemon").read_text(encoding="utf-8"), "#!/bin/sh\necho DECOY\n")
+
+    def test_pass_through_reaches_the_daemon_behind_the_mock_in_a_login_shell(self):
+        import run_ablation
+        import step_outcome_bench as outcome
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            mock_bin, decoy_bin, home = self._home_with_decoy(root)
+            (decoy_bin / "loom-daemon").write_text('#!/bin/sh\necho "REAL $*"\n', encoding="utf-8")
+            driver = root / "driver.py"
+            driver.write_text(outcome._MOCK_FORGE_W4, encoding="utf-8")
+            driver.chmod(0o755)
+            (mock_bin / "loom-daemon").unlink()
+            (mock_bin / "loom-daemon").symlink_to(driver)
+            state = root / "state.json"
+            state.write_text("{}", encoding="utf-8")
+            env = {"MOCK_FORGE_STATE_FILE": str(state), "PATH": os.pathsep.join([str(pathlib.Path(sys.executable).parent), "/usr/bin", "/bin"])}
+            run_ablation.put_mock_first(env, mock_bin)
+            probe = dict(self._shell_env(env, home), MOCK_FORGE_STATE_FILE=str(state))
+            calls = (("lease pr claim 42 --role judge", "lease pr judge #42: held\n"), ("tokens select --help", "REAL tokens select --help\n"))
+            for argv, expected in calls:
+                with self.subTest(argv=argv):
+                    proc = subprocess.run(["/bin/bash", "-lc", f"loom-daemon {argv}"], env=probe, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, expected, ""))
+            self.assertEqual(json.loads(state.read_text(encoding="utf-8"))["calls"], [{"prog": "loom-daemon", "argv": calls[0][0].split()}])
+
+
 class MockForgePoolGateTests(unittest.TestCase):
     """The Curator pool gate reads REST `rate_limit` and the enforced GraphQL `rateLimit`
     quota and defers before claiming when either fails. Every mock forge must answer both,

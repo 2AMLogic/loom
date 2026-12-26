@@ -155,6 +155,12 @@ Start a batch from a plain shell, or from an `env -i` that carries only `HOME`, 
 the knobs above. `run` drops a dispatching session's `LOOM_ROLE`, `LOOM_STEP_*` and
 workspace handles, but nothing else from its environment.
 
+The mock-forge suites put their mock first on `PATH` and keep it there through `BASH_ENV`
+(`put_mock_first` in `run_ablation.py`). Codex runs each command in `/bin/bash -lc`, and a login
+shell's `~/.profile` prepends `~/.local/bin`, so a bare `loom-daemon` used to reach the host binary
+(#17906). bash reads `BASH_ENV` after its startup files. Nothing is installed under `~/.local/bin`
+or written to the Codex profiles.
+
 The full set takes longer than one agent step (~3.2 h at 6 parallel from the December wall
 times; the sweep cells are not in that estimate). Run the small set first and continue only if its
 trials complete.
