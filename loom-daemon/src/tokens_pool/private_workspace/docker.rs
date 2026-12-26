@@ -1322,8 +1322,10 @@ pub(super) fn recover_target(
     if let Some(error) = result["error"].as_str() {
         bail!("{error}");
     }
+    // Serde's own message quotes the value it rejected: drop it, so nothing
+    // the container sent reaches the report (#17224).
     serde_json::from_value(result["outcome"].clone())
-        .context("private workspace recover returned an invalid report")
+        .map_err(|_| anyhow::anyhow!("private workspace recover returned an invalid report"))
 }
 
 /// The clone-eviction flags the host drives the in-container

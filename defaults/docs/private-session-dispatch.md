@@ -267,16 +267,20 @@ with one error that names nothing:
 
 `--discard --worktree <path>` keeps its guarantee: when any clone cannot say
 what it owns, nothing is removed. Every clone is still asked, so one run names
-each that refused. Causes stay fixed and non-secret, never Git's stderr
+each that refused. If a clone first fails after that check, while removals are
+running, no further removal is issued: the remaining clones are only listed,
+and each path left in place is reported (`withheld` under `--json`). Causes stay fixed and non-secret, never Git's stderr
 (#17224); a Git failure in a clone's own reads now names the clone it stopped
 in, as one inside a linked checkout already named that checkout.
 
 A registered clone directory that exists and is not empty but holds no `.git`
 directory is reported by path as **not a Git repository**, not as "not cloned
-yet". Nothing in it is read, changed or removed: inspect it by hand
-(`accounts session attach <account>`) and move it aside once its contents are
-accounted for. A clone the account never materialized — an absent location, or
-an empty directory — still reports as not cloned.
+yet". Nothing in it is read, changed or removed: inspect it by hand on the host
+(`docker exec <container> ls -la <clone path>`; private sessions refuse
+`session attach`) and move it aside once its contents are accounted for. A
+clone the account never materialized — a confirmed absent location, or an empty
+directory — still reports as not cloned. A location that cannot be inspected
+(permission denied, for example) is a failure of that clone, not an absent one.
 
 The clone-named refusals and the not-a-Git-repository report come from the
 daemon inside the session container, so they need a current session image

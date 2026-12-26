@@ -559,6 +559,10 @@ pub struct RecoverReport {
     /// Every clone that refused or failed (#17868), in walk order.
     #[serde(default)]
     pub failed: Vec<FailedClone>,
+    /// Named worktrees whose removal was never issued because a clone earlier
+    /// in the walk failed (#17868).
+    #[serde(default)]
+    pub withheld: Vec<String>,
 }
 
 impl RecoverReport {
@@ -567,9 +571,15 @@ impl RecoverReport {
     /// is printed (each failed clone is a line of its own above).
     pub fn failure_summary(&self) -> Option<String> {
         (!self.failed.is_empty()).then(|| {
+            let rest = if self.withheld.is_empty() {
+                "the other clones were still reported and acted on as asked"
+            } else {
+                "the other clones were still reported, but no worktree removal was issued \
+                 after the first failure"
+            };
             format!(
-                "{} clone(s) could not be recovered (see above); the other clones were still \
-                 reported and acted on as asked — rerun once each failed clone can be read",
+                "{} clone(s) could not be recovered (see above); {rest} — rerun once each \
+                 failed clone can be read",
                 self.failed.len()
             )
         })

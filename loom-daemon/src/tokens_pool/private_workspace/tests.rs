@@ -2781,6 +2781,19 @@ fn recover_reports_a_clone_directory_that_is_not_a_repository_by_path() {
     args.discard = false;
     let out = repository::recover(&f.root, &args).unwrap();
     assert!(!out.cloned, "{out:?}");
+
+    // A location that cannot be inspected is not an absent one. A file where
+    // `work/` should be fails the lookup even for root, unlike a mode bit.
+    std::fs::remove_dir_all(f.root.join("work")).unwrap();
+    std::fs::write(f.root.join("work"), "").unwrap();
+    args.worktree = vec![leftover];
+    args.validate_worktrees = true;
+    args.discard = true;
+    let error = repository::recover(&f.root, &args).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&format!("{} could not be inspected", stray.display())),
+        "{error}"
+    );
 }
 
 /// #17224: preparation's holder lookup skips a checkout that can no longer be

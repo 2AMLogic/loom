@@ -2508,19 +2508,51 @@ fn empty_outcome(repository: &str) -> RecoverOutcome {
     }
 }
 
-/// A registered clone location that holds something other than a clone
-/// (#17868): its directory exists and is not empty, or is not a directory
-/// at all, and no `.git` directory sits in it. Nothing of the account's can
-/// be read there, and nothing in it is this verb's to change.
-fn not_a_repository(repo: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(repo) else {
-        return false;
+/// What sits at a registered clone's location (#17868).
+enum CloneLocation {
+    /// A `.git` directory is there.
+    Clone,
+    /// Confirmed missing, or an empty directory: never materialized.
+    Absent,
+    /// Anything else: nothing of the account's can be read there, and nothing
+    /// in it is this verb's to change.
+    NotARepository,
+}
+
+/// Only a confirmed missing or empty location is `Absent`. One that cannot be
+/// inspected is an error: it may hold work, so it must not answer as owning
+/// nothing.
+fn clone_location(repo: &Path) -> Result<CloneLocation> {
+    use std::io::ErrorKind;
+    // The kind alone: a fixed cause beside the clone's path.
+    let unreadable = |error: std::io::Error| {
+        anyhow::anyhow!(
+            "{} could not be inspected ({}); recover cannot tell what it holds, so it changed \
+             nothing there",
+            repo.display(),
+            error.kind()
+        )
     };
+    let meta = match std::fs::symlink_metadata(repo) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CloneLocation::Absent),
+        Err(error) => return Err(unreadable(error)),
+    };
+    match std::fs::metadata(repo.join(".git")) {
+        Ok(git_dir) if git_dir.is_dir() => return Ok(CloneLocation::Clone),
+        Ok(_) => return Ok(CloneLocation::NotARepository),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(error) => return Err(unreadable(error)),
+    }
     if !meta.is_dir() {
-        return true;
+        return Ok(CloneLocation::NotARepository);
     }
     // One entry is enough to ask: the question is only whether anything is there.
-    !std::fs::read_dir(repo).is_ok_and(|mut entries| entries.next().is_none())
+    Ok(match std::fs::read_dir(repo).map_err(unreadable)?.next() {
+        None => CloneLocation::Absent,
+        Some(Ok(_)) => CloneLocation::NotARepository,
+        Some(Err(error)) => return Err(unreadable(error)),
+    })
 }
 
 /// List, publish or discard the clone's unpublished branches (#14030).
@@ -2535,16 +2567,17 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
     }
     let (repo, record) = recover_paths(root, args)?;
-    if !repo.join(".git").is_dir() {
-        if not_a_repository(&repo) {
-            bail!(
-                "{} exists but is not a Git repository; recover read nothing in it and changed \
-                 nothing — inspect it by hand (`loom-daemon accounts session attach {}`) and \
-                 move it aside once its contents are accounted for",
-                repo.display(),
-                args.account
-            );
-        }
+    let location = clone_location(&repo)?;
+    if matches!(location, CloneLocation::NotARepository) {
+        bail!(
+            "{} exists but is not a Git repository; recover read nothing in it and changed \
+             nothing — inspect it by hand on the host (`docker exec <session container> \
+             ls -la {}`) and move it aside once its contents are accounted for",
+            repo.display(),
+            repo.display()
+        );
+    }
+    if matches!(location, CloneLocation::Absent) {
         let mut outcome = empty_outcome(&args.repository);
         if args.validate_worktrees {
             outcome.ignored = args

@@ -1646,15 +1646,21 @@ pub fn session_recover(
     };
     let mut clones = Vec::new();
     let mut failed = Vec::new();
-    for ((target, auth), paths) in recovery_targets.into_iter().zip(paths_by_clone) {
+    let mut withheld = Vec::new();
+    for ((target, auth), mut paths) in recovery_targets.into_iter().zip(paths_by_clone) {
+        // The preflight's ownership answers stop holding once any clone fails:
+        // no further removal is issued, and the clones left are only listed.
+        if !failed.is_empty() {
+            withheld.extend(paths.drain(..).map(|path| path.display().to_string()));
+        }
         let action = if !worktrees.is_empty() && paths.is_empty() {
             RecoverAction::List
         } else {
             action
         };
         // A clone that refuses or fails is reported beside the others and
-        // never taken for clean or done; the rest are still acted on, each
-        // having validated its own scope (#17868).
+        // never taken for clean or done; the rest are still asked, and a branch
+        // action still runs there, each validating its own scope (#17868).
         match docker::recover_target(&config, target, action, issue, branches, &paths, &auth) {
             Ok(outcome) => clones.push(outcome),
             Err(error) => failed.push(refused_clone(target, error)),
@@ -1664,6 +1670,7 @@ pub fn session_recover(
         account: config.account.clone(),
         clones,
         failed,
+        withheld,
     };
     if report.failed.is_empty()
         && action != RecoverAction::List

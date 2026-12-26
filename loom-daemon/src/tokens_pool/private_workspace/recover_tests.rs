@@ -2205,6 +2205,102 @@ fn a_worktree_refusal_in_the_first_clone_removes_nothing_and_names_every_refusal
         .all(|call| call.iter().any(|arg| arg == "--validate-worktrees")));
 }
 
+/// #17868: ownership can fail after the preflight passed. Once a clone fails
+/// while removals run, no later clone is sent a `--discard`, and the path left
+/// in place is reported.
+#[test]
+#[serial]
+fn a_failure_during_removal_stops_every_later_removal() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    let second = identify("https://forge.example/a/c").unwrap();
+    config.schema_version = 2;
+    config.repositories.push(Registered {
+        repository: second.url.clone(),
+        base: "main".into(),
+        slug: second.slug.clone(),
+    });
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let additional = addressed_slug(args).is_some();
+            let validating = args.contains(&"--validate-worktrees");
+            // Each clone owns one of the two paths.
+            let other = if additional {
+                "/workspace/first"
+            } else {
+                "/workspace/second"
+            };
+            engine.recover_response = Some(if !additional && !validating {
+                json!({"protocol": PROTOCOL, "error": "named worktree can no longer be read"})
+                    .to_string()
+            } else {
+                json!({"protocol": PROTOCOL, "outcome": {
+                    "repository": "https://forge.example/a/c", "cloned": true,
+                    "branches": [], "published": [], "discarded": [],
+                    "ignored": if validating { json!([other]) } else { json!([]) },
+                    "detached": []
+                }})
+                .to_string()
+            });
+        }
+        engine.handle(args)
+    }));
+
+    let report = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[
+            PathBuf::from("/workspace/first"),
+            PathBuf::from("/workspace/second"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.withheld, vec!["/workspace/second".to_owned()]);
+    assert!(report
+        .failure_summary()
+        .unwrap()
+        .contains("no worktree removal was issued"));
+    let engine = env.engine();
+    let removals: Vec<_> = engine
+        .calls
+        .iter()
+        .filter(|call| {
+            call.iter().any(|a| a == "--discard")
+                && !call.iter().any(|a| a == "--validate-worktrees")
+        })
+        .collect();
+    assert_eq!(removals.len(), 1, "only the failing clone was sent a removal");
+}
+
+/// #17868: a rejected report names no value the container sent.
+#[test]
+#[serial]
+fn a_malformed_report_keeps_the_rejected_value_out_of_the_failure() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.recover_response = Some(
+            json!({"protocol": PROTOCOL, "outcome": {
+                "repository": "https://forge.example/a/b", "cloned": "rejected-sentinel"}})
+            .to_string(),
+        )
+    });
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(report.failed[0].error, "private workspace recover returned an invalid report");
+}
+
 // ---------------------------------------------------------------------------
 // #14111: converging a declared binding without an operator.
 // ---------------------------------------------------------------------------

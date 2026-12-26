@@ -760,6 +760,12 @@ fn recover_lines(report: &RecoverReport) -> Vec<String> {
             report.account, failed.repository, failed.path, failed.error
         ));
     }
+    for path in &report.withheld {
+        lines.push(format!(
+            "{}: worktree {path} was not removed: a clone earlier in the walk failed",
+            report.account
+        ));
+    }
     lines
 }
 
@@ -797,6 +803,7 @@ mod tests {
             account: "alice".to_owned(),
             clones: vec![outcome("https://forge.example/a/b", true)],
             failed: Vec::new(),
+            withheld: Vec::new(),
         };
         assert_eq!(
             recover_lines(&clean),
