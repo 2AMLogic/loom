@@ -35,8 +35,8 @@ const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-
 /// to leave it ends the step.
 const ATTEMPTS: usize = 3;
 /// The deadline every child gets ([`Fixture::base`]): the longest the guard
-/// honours, so a child still running this long after its spawn was ended by
-/// it, whatever it was doing.
+/// honours. A child the deadline ends runs at least this long, whatever it
+/// was doing when the deadline found it.
 const DEADLINE: Duration = Duration::from_millis(MAX_DEADLINE_MS);
 
 /// One child's exit, and how long it took to get there: what a step that
@@ -234,9 +234,10 @@ impl Fixture {
     }
 
     /// A child that may or may not record, by the draw: [`Fixture::run`]
-    /// again while the deadline ended the last one, the one way a clean call
-    /// leaves nothing without having been evaluated. The last child stands
-    /// after [`ATTEMPTS`], as a draw that recorded nothing.
+    /// again while the last one ran past [`DEADLINE`], the deadline's mark
+    /// and the one way a clean call leaves nothing without having been
+    /// evaluated. The last child stands after [`ATTEMPTS`], as a draw that
+    /// recorded nothing.
     fn drawn(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
         let mut run = self.run(command, args, extra);
         for _ in 1..ATTEMPTS {
