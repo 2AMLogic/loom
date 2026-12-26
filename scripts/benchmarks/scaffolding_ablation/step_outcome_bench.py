@@ -41,6 +41,7 @@ from run_ablation import (  # noqa: E402
     SPAWN_CLAUDE,
     _next_claude_seat,
     prompt_digest,
+    put_mock_first,
 )
 from tasks import (  # noqa: E402
     LOOM_WT as REPO_ROOT,
@@ -1149,7 +1150,7 @@ def _run_trial(
     timeout_s: int,
 ) -> dict[str, Any]:
     base_env = os.environ.copy()
-    base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
+    put_mock_first(base_env, mock_bin)
     base_env["MOCK_FORGE_STATE_FILE"] = str(state_file)
     base_env["LOOM_PROMPT_PROFILE"] = spawn_profile
 

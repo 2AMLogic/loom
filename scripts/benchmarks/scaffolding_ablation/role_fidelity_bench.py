@@ -30,6 +30,7 @@ from typing import Any
 from run_ablation import (
     LOOM_WT,
     prompt_digest,
+    put_mock_first,
     run_claude_trial,
     run_codex_trial,
 )
@@ -1223,7 +1224,7 @@ def _run_with_mock_path(
     from run_ablation import CODEX_RATES, SPAWN_CLAUDE, _next_claude_seat, _next_codex_home
 
     base_env = os.environ.copy()
-    base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
+    put_mock_first(base_env, mock_bin)
     base_env["MOCK_FORGE_STATE_FILE"] = str(state_file)
     base_env["LOOM_PROMPT_PROFILE"] = arm
 
