@@ -203,19 +203,14 @@ impl ExecAuth {
         }
     }
 
-    /// The slug of the App this exec's attributed writes carry (#17921): the
-    /// roster's writer for the repository's owner, and only when the token
-    /// this exec read was minted as that same App — the `identity.json`
-    /// beside it says so ([`proven_writer_login`]). `None` when nothing
-    /// proves it: a token forwarded from the process environment, a
-    /// directory without a readable writer sidecar, a sidecar naming another
-    /// App, or a roster that names no slug for its writer. An unproven login
-    /// is nobody's, so the session keeps standing down on every push.
+    /// The login for this job's captured token. A rotation may have changed
+    /// the directory since resolution. Only a sidecar bound to these exact
+    /// bytes can identify the mint for the roster lookup.
     pub(super) fn writer_login(&self, roster: &crate::forge_identity::Roster) -> Option<String> {
-        self.secret.as_ref()?;
+        let token = self.secret.as_deref()?;
         let (dir, _) = self.chosen.as_ref()?;
-        let side = crate::forge_identity::read_sidecar(dir)?;
-        proven_writer_login(roster, self.owner.as_deref()?, &side)
+        let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, token)?;
+        roster_writer_slug(roster, self.owner.as_deref()?, &side)
     }
 
     /// `true` when this owner's only published credential is provably
@@ -290,21 +285,21 @@ impl ExecAuth {
 /// when nothing was proved, and then nothing is passed (#17921).
 pub(super) fn writer_login_env(auth: &ExecAuth, root: &Path) -> Option<(&'static str, String)> {
     let slug = auth.writer_login(&crate::forge_identity::resolve(root))?;
-    Some((crate::forge_identity::APP_SLUG_ENV, slug))
+    Some((super::DISPATCHED_WRITER_SLUG, slug))
 }
 
-/// [`ExecAuth::writer_login`]'s decision, pure: the roster's writer for
-/// `owner` names the App the token in a directory with sidecar `side` was
-/// minted as, and only then is that writer's slug the login the exec's
-/// attributed writes carry. A reader's or pre-#10571 sidecar (`role`
-/// `reader`), a sidecar naming another App, and a writer the roster gives no
-/// slug each answer `None` (#17921).
-pub(crate) fn proven_writer_login(
+/// Resolve a verified mint to its configured writer slug for this owner.
+fn roster_writer_slug(
     roster: &crate::forge_identity::Roster,
     owner: &str,
     side: &crate::forge_identity::Sidecar,
 ) -> Option<String> {
-    if side.role != crate::forge_identity::SidecarRole::Writer {
+    if side.role != crate::forge_identity::SidecarRole::Writer
+        || !side
+            .owner
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case(owner))
+    {
         return None;
     }
     let writer = crate::forge_identity::writer_for_owner(roster, owner)?;
@@ -616,6 +611,18 @@ pub(crate) fn writer_view(
         primary_root_source: auth.primary_source,
         state,
     }
+}
+
+#[cfg(test)]
+pub(super) fn publish_test_writer(dir: &Path, app_id: &str, token: &str) {
+    let outcome = crate::credential_preflight::GithubAppOutcome::Minted {
+        app_id: app_id.to_owned(),
+        token: token.to_owned(),
+        installation_id: "2".into(),
+        expires_at: "2999-01-01T00:00:00Z".into(),
+    };
+    crate::credential_preflight::publish_outcome(dir, &outcome, "acme/widget")
+        .expect("publish test writer");
 }
 
 /// A workspace whose `.loom/gh-config-by-owner/<owner>` holds a published
@@ -2223,25 +2230,38 @@ mod tests {
         };
         // A per-owner writer covers `acme`; the default writer covers the rest.
         assert_eq!(
-            proven_writer_login(&roster, "Acme", &sidecar("77", Writer)).as_deref(),
+            roster_writer_slug(&roster, "Acme", &sidecar("77", Writer)).as_deref(),
             Some("acme-org-writer")
         );
         assert_eq!(
-            proven_writer_login(&roster, "other", &sidecar("4486636", Writer)).as_deref(),
+            roster_writer_slug(
+                &roster,
+                "other",
+                &crate::forge_identity::Sidecar {
+                    owner: Some("other".into()),
+                    ..sidecar("4486636", Writer)
+                }
+            )
+            .as_deref(),
             Some("loom-fleet-dispatch")
         );
         // Another App's token under the owner's directory is not the writer.
-        assert_eq!(proven_writer_login(&roster, "acme", &sidecar("4486636", Writer)), None);
+        assert_eq!(roster_writer_slug(&roster, "acme", &sidecar("4486636", Writer)), None);
+        assert_eq!(
+            roster_writer_slug(&roster, "other", &sidecar("4486636", Writer)),
+            None,
+            "a token minted for a different owner"
+        );
         // A reader's sidecar — what every pre-#10571 one reads as — proves no writer.
-        assert_eq!(proven_writer_login(&roster, "acme", &sidecar("77", Reader)), None);
+        assert_eq!(roster_writer_slug(&roster, "acme", &sidecar("77", Reader)), None);
         // A writer the roster gives no slug, or no roster at all.
         let mute = crate::forge_identity::Roster {
             writer: Some(identity("77", None, &["acme"])),
             ..Default::default()
         };
-        assert_eq!(proven_writer_login(&mute, "acme", &sidecar("77", Writer)), None);
+        assert_eq!(roster_writer_slug(&mute, "acme", &sidecar("77", Writer)), None);
         assert_eq!(
-            proven_writer_login(
+            roster_writer_slug(
                 &crate::forge_identity::Roster::default(),
                 "acme",
                 &sidecar("77", Writer)
@@ -2257,7 +2277,7 @@ mod tests {
         let dir =
             crate::credential_preflight::github_app_gh_config_dir_for_owner(ws.path(), "acme");
         let side_path = dir.join(crate::forge_identity::SIDECAR);
-        crate::forge_identity::sidecar::write_sidecar(&dir, &sidecar("1", Writer)).unwrap();
+        publish_test_writer(&dir, "1", SECRET);
         let roster = crate::forge_identity::Roster {
             writer: Some(identity("1", Some("loom-fleet-dispatch"), &[])),
             ..Default::default()
@@ -2278,6 +2298,24 @@ mod tests {
             &|_| panic!("read a token the process already carries"),
         );
         assert_eq!(forwarded.writer_login(&roster), None);
+        // In the other half of a rotation, gh can already return the new
+        // token while the directory still carries the old App's sidecar.
+        let rotated_read = |_: &Path| Some("ghs_test_rotated".to_owned());
+        let next = ExecAuth::resolve_with(ws.path(), repo, &env, &rotated_read);
+        assert_eq!(next.writer_login(&roster), None);
+        // Rotation after capture: both the roster and the directory now say
+        // App 2, but this job still holds App 1's token.
+        publish_test_writer(&dir, "2", "ghs_test_rotated");
+        let next_roster = crate::forge_identity::Roster {
+            writer: Some(identity("2", Some("next-writer"), &[])),
+            ..Default::default()
+        };
+        assert_eq!(auth.writer_login(&next_roster), None);
+        assert_eq!(next.writer_login(&next_roster).as_deref(), Some("next-writer"));
+
+        // A pre-binding writer sidecar still describes an accounting bucket.
+        crate::forge_identity::sidecar::write_sidecar(&dir, &sidecar("1", Writer)).unwrap();
+        assert_eq!(auth.writer_login(&roster), None);
         // No sidecar beside the token: unknown, never assumed.
         std::fs::remove_file(&side_path).unwrap();
         let bare = ExecAuth::resolve_with(ws.path(), repo, &env, &read);

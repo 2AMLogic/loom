@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use crate::comment_trust::TrustPolicy;
 use crate::env_test_support::EnvGuard;
 use crate::forge_identity::{FleetLogins, Roster};
+use crate::tokens_pool::private_workspace::DISPATCHED_WRITER_SLUG;
 use serial_test::serial;
 
 const SELF_LOGIN: &str = "loom-fleet-dispatch[bot]";
@@ -222,9 +223,11 @@ fn seat_ctx(dir: &Path, me: Identity) -> Ctx {
 
 fn told_seat(app_slug: &str) -> (TempDir, EnvGuard, EnvGuard, EnvGuard) {
     let dir = TempDir::new().unwrap();
-    let seat = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1");
+    crate::test_git_helpers::run(dir.path(), &["init", "-q"]);
+    let seat = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1")
+        .and_set("LOOM_PRIVATE_CLONE", Some(dir.path().as_os_str()));
     let defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
-    let told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, app_slug);
+    let told = EnvGuard::set(DISPATCHED_WRITER_SLUG, app_slug);
     (dir, seat, defaults, told)
 }
 
@@ -242,7 +245,7 @@ fn a_seat_doctor_finishing_its_own_handback_is_not_stood_down_by_its_push_once_t
     assert_eq!(seat_ctx(dir.path(), me.clone()).claim(), EXIT_ACTIVE);
     assert!(posted(dir.path()).is_empty(), "untold: nothing written");
 
-    let _told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
+    let _told = EnvGuard::set(DISPATCHED_WRITER_SLUG, "loom-fleet-dispatch");
     assert_eq!(seat_ctx(dir.path(), me.clone()).claim(), EXIT_HELD);
     assert_eq!(posted(dir.path()), vec![me.lease_marker()]);
 }
@@ -270,7 +273,7 @@ fn a_told_seat_doctor_still_stands_down_on_another_actor_and_a_peer_lease() {
     fs::write(dir.join("pr_rows"), comment(100, 2, &judge.lease_marker())).unwrap();
     stands_down(dir, "a live Judge lease beside its own push");
     // A declaration that names nothing stands the Doctor down as before.
-    let _blank = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, " ");
+    let _blank = EnvGuard::set(DISPATCHED_WRITER_SLUG, " ");
     stands_down_setup(dir, &[(1, SELF_LOGIN)]);
     stands_down(dir, "told nothing usable");
 }
@@ -293,7 +296,7 @@ fn outside_a_seat_the_declared_writer_names_nobody() {
     let dir = TempDir::new().unwrap();
     let _outside = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "0");
     let _defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
-    let _declared = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
+    let _declared = EnvGuard::set(DISPATCHED_WRITER_SLUG, "loom-fleet-dispatch");
     let policy = TrustPolicy::for_root(dir.path());
     assert_eq!(policy.self_login(), None);
     assert!(!policy.is_self(SELF_LOGIN));

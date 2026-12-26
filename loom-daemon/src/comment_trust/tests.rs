@@ -546,79 +546,78 @@ mod declared_self {
     use crate::env_test_support::EnvGuard;
     use serial_test::serial;
 
-    /// A seat's roster: no tier it mounts names a writer.
-    fn seat_roster() -> Roster {
-        Roster::default()
-    }
+    use crate::test_git_helpers::run as git;
+    use crate::tokens_pool::private_workspace::DISPATCHED_WRITER_SLUG;
 
-    #[test]
-    fn a_configured_writer_outranks_a_declared_slug_and_an_empty_roster_takes_the_declared_one() {
-        let declared = Some("loom-fleet-dispatch");
-        assert_eq!(
-            self_login_from(&seat_roster(), declared).as_deref(),
-            Some("loom-fleet-dispatch[bot]")
+    fn checkout(root: &Path, owner: &str) {
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        git(root, &["init", "-q"]);
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{owner}/widget"),
+            ],
         );
-        assert_eq!(self_login_from(&seat_roster(), None), None, "an unknown self is nobody");
-        let configured = Roster {
-            writer: Some(app("acme-writer")),
-            ..Roster::default()
-        };
-        assert_eq!(self_login_from(&configured, declared).as_deref(), Some("acme-writer[bot]"));
-        // A configured writer with no slug of its own: the declared one names it.
-        let mute = Roster {
-            writer: Some(Identity {
-                slug: None,
-                ..app("acme-writer")
-            }),
-            ..Roster::default()
-        };
-        assert_eq!(self_login_from(&mute, declared).as_deref(), Some("loom-fleet-dispatch[bot]"));
-    }
-
-    #[test]
-    fn the_declared_slug_is_read_only_in_a_seat_and_only_when_it_names_something() {
-        assert_eq!(
-            declared_slug_from(true, Some("loom-fleet-dispatch")),
-            Some("loom-fleet-dispatch".into())
-        );
-        assert_eq!(declared_slug_from(true, Some(" App/Fleet-1[bot] ")), Some("fleet-1".into()));
-        for raw in [None, Some(""), Some("  "), Some("[bot]"), Some("app/[bot]")] {
-            assert_eq!(declared_slug_from(true, raw), None, "{raw:?}");
-        }
-        // Outside a seat the variable overrides a configured writer's slug and
-        // declares no identity of its own.
-        assert_eq!(declared_slug_from(false, Some("loom-fleet-dispatch")), None);
+        let config = json!({"forge": {"githubApp": {
+            "appId": "1", "slug": format!("{owner}-writer"), "privateKeyPath": "/test/app.pem"
+        }}});
+        std::fs::write(root.join(".loom/config.json"), config.to_string()).unwrap();
+        git(root, &["add", ".loom/config.json"]);
+        git(root, &["commit", "-qm", "test roster"]);
     }
 
     #[test]
     #[serial(loom_config_env)]
-    fn a_seat_that_was_told_its_writer_resolves_it_as_self_and_nobody_else_does() {
-        let told = tempfile::tempdir().unwrap();
-        let _env = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1").and_set(
-            crate::forge_identity::APP_SLUG_ENV,
-            Some(std::ffi::OsStr::new("loom-fleet-dispatch")),
-        );
-        let policy = TrustPolicy::for_root(told.path());
-        assert_eq!(policy.self_login(), Some("loom-fleet-dispatch[bot]"));
-        assert!(policy.is_self("loom-fleet-dispatch[bot]"));
-        assert!(!policy.is_self("rjwalters"));
-        assert!(!policy.is_self("loom-fleet-reader-1[bot]"), "a reader App is never self");
+    fn a_seats_self_login_requires_dispatcher_proof_even_with_a_configured_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path(), "acme");
+        let _env = EnvGuard::clear(&[DISPATCHED_WRITER_SLUG, crate::forge_identity::APP_SLUG_ENV])
+            .and_set("LOOM_PRIVATE_WORKSPACE", Some("1".as_ref()))
+            .and_set("LOOM_PRIVATE_CLONE", Some(dir.path().as_os_str()));
+        let policy = TrustPolicy::for_root(dir.path());
         assert!(
-            !policy.is_self("loom-fleet-dispatch"),
-            "a user of the App's name is not the App"
+            policy.trusts_json(&rest("acme-writer[bot]", "Bot", "NONE")),
+            "configured fleet member"
         );
-        // Told nothing: unknown self, as before.
-        let _unset = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "");
-        assert_eq!(TrustPolicy::for_root(tempfile::tempdir().unwrap().path()).self_login(), None);
-        // Outside a seat the same variable declares nobody. A test binary that
-        // itself runs in a seat cannot leave one, so that half is not asked there.
-        if !Path::new("/workspace/identity.json").exists() {
-            let _outside = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "0");
-            let _told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
-            assert_eq!(
-                TrustPolicy::for_root(tempfile::tempdir().unwrap().path()).self_login(),
-                None
-            );
+        assert_eq!(policy.self_login(), None);
+        assert!(!policy.is_self("acme-writer[bot]"));
+        for blank in ["", "  ", "app/[bot]"] {
+            let _blank = EnvGuard::set(DISPATCHED_WRITER_SLUG, blank);
+            assert_eq!(TrustPolicy::for_root(dir.path()).self_login(), None);
         }
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn the_dispatched_login_applies_only_to_its_clone_and_linked_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("acme-widget");
+        let sibling = dir.path().join("other-widget");
+        let nested = primary.join("nested-checkout");
+        let worktree = dir.path().join("linked-worktree");
+        checkout(&primary, "acme");
+        checkout(&sibling, "other");
+        checkout(&nested, "nested");
+        git(&primary, &["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        let _env = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1")
+            .and_set("LOOM_PRIVATE_CLONE", Some(primary.as_os_str()))
+            .and_set(DISPATCHED_WRITER_SLUG, Some(" App/dispatch-writer[bot] ".as_ref()));
+        for own in [&primary, &worktree] {
+            let policy = TrustPolicy::for_root(own);
+            assert_eq!(policy.self_login(), Some("dispatch-writer[bot]"));
+            assert!(policy.is_self("dispatch-writer[bot]"));
+            assert!(!policy.is_self("dispatch-writer"));
+            assert!(!policy.is_self("acme-writer[bot]"));
+        }
+        for other in [&sibling, &nested] {
+            let policy = TrustPolicy::for_root(other);
+            assert_eq!(policy.self_login(), None);
+            assert!(!policy.trusts_json(&rest("dispatch-writer[bot]", "Bot", "NONE")));
+        }
+        let _no_clone = EnvGuard::clear(&["LOOM_PRIVATE_CLONE"]);
+        assert_eq!(TrustPolicy::for_root(&primary).self_login(), None);
     }
 }

@@ -714,31 +714,27 @@ the pushed head. Two things are provisioned for a seat now:
   directory outlives the container, and a lock a killed process leaves behind
   is reaped by the writers' own 300 s stale timeout. An unusable root is still
   refused, never relocated (#14617).
-- **The writer identity.** The roster that names the writer App lives in the
-  host's own config tiers, which the seat mounts none of, so in a seat
-  `is_self` answered for nobody and the Doctor's activity guard read the
-  session's own push as a peer's (`PEER_ACTIVE`). The host now proves the
-  login and passes it on the job's exec as `LOOM_GITHUB_APP_SLUG`: the
-  roster's writer for the repository's owner, and only when the `identity.json`
-  beside the very token the exec carries names that same App. Argv carries the
-  bare name. Unproven — a token forwarded from the process environment, a
-  directory with no writer sidecar, a sidecar naming another App, a roster that
-  gives its writer no slug — nothing is passed, and the seat keeps standing
-  down on every push.
+- **The writer identity.** When publishing a writer token, the host records its
+  SHA-256 digest with the App ID and owner in the same atomic `identity.json`
+  write. At dispatch it compares that digest to the exact token captured for
+  the job. A match lets the host pass the corresponding roster writer's slug
+  as `LOOM_DISPATCHED_WRITER_SLUG` on the job's exec. Only the variable name
+  appears in argv. An ambient token, a sidecar from a different rotation, or
+  a legacy sidecar without the digest leaves the job's identity unknown.
+  The next writer publication supplies the digest on upgraded hosts.
 
-Inside a seat the declared slug is that session's self login for every trust
-decision (`forge identities` lists it as `selfLogin`); outside a seat the
-variable keeps its meaning as an override of a configured writer's slug and
-declares no identity of its own. All fleet agents share the writer login, so
-`is_self` still cannot tell one fleet Doctor's push from another's: leases
-remain that guard.
+The seat accepts that slug for the checkout named by `LOOM_PRIVATE_CLONE`
+and its linked worktrees. A sibling checkout or a job without a proved slug
+has an unknown self login even when its repository config names a writer.
+`forge identities --json` reports the result in `selfLogin`. Fleet agents
+share their writer login, so their leases distinguish concurrent Doctors.
 
 The host daemon and the seat image can differ in age:
 
 | Host | Image | What happens |
 |---|---|---|
 | new | new | The seat gets the lock root and, when proved, its writer login. |
-| new | old | A container the new host (re)created carries the lock root, and the old image already honours the variable. The passed login only overrides a configured writer's slug there, so that seat still resolves no self. |
+| new | old | A container the new host (re)created carries the lock root, and the old image already honours the variable. The old image ignores the dispatched writer slug. |
 | old | new | Nothing is passed as the writer. The image honours `LOOM_VERDICT_LOCK_DIR`, but a container the old host created does not carry it, so the hand-back is refused until a new host recreates the seat. |
 | old | old | As before this change. |
 

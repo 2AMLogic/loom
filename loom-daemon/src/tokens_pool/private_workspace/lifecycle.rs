@@ -2023,6 +2023,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Supervised jobs are mutable work too: carry the same forced guard policy
     // and the bound identity the adapter path carries.
     env.extend(bundle::policy_env());
+    env.push(format!("LOOM_PRIVATE_CLONE={}", target.path));
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
     env.push(UV_PROJECT_ENV.into());

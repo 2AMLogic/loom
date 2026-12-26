@@ -650,9 +650,10 @@ mod tests {
     #[test]
     #[serial_test::serial(loom_config_env)]
     fn a_job_is_told_its_writer_login_only_when_the_host_proves_it() {
+        use super::super::DISPATCHED_WRITER_SLUG;
         use crate::config_resolver::LEGACY_CONFIG_REL;
         use crate::env_test_support::EnvGuard;
-        use crate::forge_identity::{Sidecar, SidecarRole, APP_SLUG_ENV};
+        use crate::forge_identity::APP_SLUG_ENV;
 
         let _defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
         let _override = EnvGuard::set(APP_SLUG_ENV, "");
@@ -666,18 +667,7 @@ mod tests {
         std::fs::write(root.path().join(LEGACY_CONFIG_REL), roster("1")).unwrap();
         let dir =
             crate::credential_preflight::github_app_gh_config_dir_for_owner(root.path(), "acme");
-        crate::forge_identity::sidecar::write_sidecar(
-            &dir,
-            &Sidecar {
-                app_id: "1".into(),
-                slug: None,
-                installation_id: "2".into(),
-                owner: Some("acme".into()),
-                role: SidecarRole::Writer,
-                expires_at: "2999-01-01T00:00:00Z".into(),
-            },
-        )
-        .unwrap();
+        forge_auth::publish_test_writer(&dir, "1", "ghs_proved");
         let launched = |token: Option<&str>| {
             let auth = forge_auth::ExecAuth::resolve_with(
                 root.path(),
@@ -695,7 +685,7 @@ mod tests {
                 .collect();
             let value = command
                 .get_envs()
-                .find(|(name, _)| *name == APP_SLUG_ENV)
+                .find(|(name, _)| *name == DISPATCHED_WRITER_SLUG)
                 .and_then(|(_, value)| value)
                 .map(|value| value.to_string_lossy().into_owned());
             (argv, value)
@@ -704,21 +694,21 @@ mod tests {
         assert_eq!(value.as_deref(), Some("loom-fleet-dispatch"));
         assert!(
             argv.windows(2)
-                .any(|p| p[0] == "--env" && p[1] == APP_SLUG_ENV),
+                .any(|p| p[0] == "--env" && p[1] == DISPATCHED_WRITER_SLUG),
             "{argv:?}"
         );
         assert!(!argv.iter().any(|a| a.contains("loom-fleet-dispatch")), "{argv:?}");
 
         // The roster names another App than the token was minted as: unproven.
         std::fs::write(root.path().join(LEGACY_CONFIG_REL), roster("9")).unwrap();
-        let (argv, value) = launched(Some("ghs_other_app"));
+        let (argv, value) = launched(Some("ghs_proved"));
         assert_eq!(value, None);
-        assert!(!argv.iter().any(|a| a.contains(APP_SLUG_ENV)), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains(DISPATCHED_WRITER_SLUG)), "{argv:?}");
 
         // No token to prove anything with.
         let (argv, value) = launched(None);
         assert_eq!(value, None);
-        assert!(!argv.iter().any(|a| a.contains(APP_SLUG_ENV)), "{argv:?}");
+        assert!(!argv.iter().any(|a| a.contains(DISPATCHED_WRITER_SLUG)), "{argv:?}");
     }
 
     /// #17174: a private-clone exec names the step a scratch directory on the
