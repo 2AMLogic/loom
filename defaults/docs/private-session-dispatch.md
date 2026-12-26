@@ -291,7 +291,23 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, reaps a linked
   worktree only when it is clean, fully published, unlocked, in-volume, and
   its branch has a confirmed **merged** PR at that exact tip past
-  `autonomous.worktreeReaper.gracePeriodSecs`. A **detached** checkout is a
+  `autonomous.worktreeReaper.gracePeriodSecs`. A checkout on its branch at
+  an **earlier commit** of that merged PR goes too, past the same grace
+  (#17893): the forge names the PR's final head (`head.sha`, for a PR whose
+  head branch, head repository and base repository are the checkout's
+  branch and the clone's verified repository), and Git must prove in the
+  clone that the head's history reaches the checked-out commit
+  (`merge-base --is-ancestor`, replace refs and grafts ignored, nothing
+  fetched). A commit the merged head does not reach stays as
+  `commit not in the merged PR's history`, published elsewhere or not; a
+  head the clone does not hold (a partial clone is not allowed to fetch it
+  to answer), one that is missing or not an object ID, or a history Git
+  cannot walk — including a shallow clone that does not show the commit —
+  stays as `PR status unknown (…)` naming which, and the
+  pass goes on to the next checkout. An open PR on the branch still wins
+  over the earlier merge. A branch with several merged PRs is cleared by
+  any one of them that is past grace by its own merge time and reaches the
+  commit. A **detached** checkout is a
   candidate only when Loom's own review helper made it: `pr-worktree.sh`
   writes a `.loom-managed` marker naming the PR, and the pass asks the forge
   for that PR **by number** — which still answers once the merge or a

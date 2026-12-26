@@ -2,6 +2,7 @@
 //! startup reconstruction of registry state from disk.
 
 use super::*;
+use crate::step_role::StepRole;
 
 /// Typed, matchable error returned by [`SweepRegistry::dispatch`] when the
 /// live-claim guard (Issue #4556, step 2.9) refuses a dispatch because a sweep
@@ -141,6 +142,9 @@ impl LockReleaseOutcome {
         matches!(self, Self::Superseded | Self::HolderAlive)
     }
 }
+
+/// A PR lock's linked-issue file ([`SweepRegistry::record_pr_lock_issue`]).
+const PR_LOCK_ISSUE_FILE: &str = "linked-issue";
 
 /// On-disk owner metadata written inside the lock dir. Schema mirrors
 /// `defaults/scripts/spawn-loop.sh:299-305`.
@@ -473,6 +477,39 @@ impl SweepRegistry {
                 Err(anyhow!("failed to acquire lock for PR #{pr} at {}: {e}", lock.display()))
             }
         }
+    }
+
+    /// Record the issue a PR step's PR closes beside its lock's `owner.json`,
+    /// for [`pr_step_snapshot`](Self::pr_step_snapshot). Best-effort: a
+    /// failure only leaves the step's `scope.memory` record without an issue.
+    pub(crate) fn record_pr_lock_issue(&self, pr: u32, issue: Option<u32>) {
+        let Some(issue) = issue else { return };
+        let path = self.pr_lock_dir(pr).join(PR_LOCK_ISSUE_FILE);
+        if let Err(e) = std::fs::write(&path, issue.to_string()) {
+            log::warn!("PR #{pr}: could not record the linked issue in {}: {e}", path.display());
+        }
+    }
+
+    /// Every `pr-<N>` lock a PR step holds, as `(sweep id, role, linked
+    /// issue)`. Read-only; a PR-set member's lock is not a step and is left out.
+    pub(crate) fn pr_step_snapshot(&self) -> Vec<(SweepId, StepRole, Option<u32>)> {
+        let Ok(entries) = std::fs::read_dir(self.config.locks_dir()) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pr-"))
+            .filter_map(|e| {
+                let raw = std::fs::read_to_string(e.path().join("owner.json")).ok()?;
+                let owner: LockOwner = serde_json::from_str(&raw).ok()?;
+                let (role, _) = StepRole::parse_sweep_id(&owner.sweep_id)
+                    .filter(|(role, item)| *item == owner.issue && role.acts_on_pr())?;
+                let issue = std::fs::read_to_string(e.path().join(PR_LOCK_ISSUE_FILE))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok());
+                Some((owner.sweep_id, role, issue))
+            })
+            .collect()
     }
 
     /// Rewrite a PR-set member lock's `owner.json` with the spawned child's

@@ -88,7 +88,6 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "champion-critical-file-hold",
     "champion-docs-only-fast-path",
     "champion-epic",
-    "champion-epic-guard-invariants",
     "champion-epic-standdown",
     "champion-held-pr-staleness",
     "champion-issue-promo",
