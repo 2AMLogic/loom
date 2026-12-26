@@ -270,3 +270,11 @@ roles/probe-protocol.md
 # tick, and its last open carrier closed. The drain procedure doc goes with
 # them.
 docs/unnamed-block-review.md
+
+# #17871 (2026-12-26) — champion-epic-guard-invariants.md was maintainer notes
+# that a running Champion pass never read. It moved out of the shipped prompts
+# to docs/design/ in the Loom repository, which is outside defaults/ and so
+# ships nowhere. The generated .agents/skills/loom-champion/references/ copy of
+# it needs no entry here: retire_agent_skills derives a retired references/
+# file of a skill that still ships from the ownership marker (#17871).
+commands/loom/champion-epic-guard-invariants.md

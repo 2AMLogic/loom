@@ -1,6 +1,3 @@
----
-disable-model-invocation: true
----
 # Champion: Idempotency Guard for Unrevised Epics — Maintainer Notes
 
 Editor-facing notes for `champion-epic.md` → "Idempotency Guard for Unrevised
@@ -10,6 +7,12 @@ Champion pass needs nothing here** — the guard's own code and outcome table ar
 complete without it. Split out so `champion-epic.md` stays under its
 markdown-token ratchet (#7725), the same move #7666 made for Step 0.5. Read this
 before editing the guard or Step 4.
+
+This page lives under `docs/` because it does not ship to installed repos
+(#17871): the guard names it by path and never links it. A bare file name below
+(`champion-epic.md`, `champion-issue-promo.md`, `champion-epic-standdown.md`,
+`test-*.sh`) is relative to `defaults/.claude/commands/loom/` or
+`defaults/scripts/tests/` in this repository.
 
 ## Why a hash of title + body, and NOT the epic's `updatedAt`
 
