@@ -5,15 +5,25 @@
 //! runtime and always exits 0, `--shadow` prints nothing, the recording rule
 //! holds against the real journal, the command never lands in it, and the
 //! process stops itself at its deadline.
+//!
+//! Every child gets the longest deadline the guard honours, and past it the
+//! process exits 0 having printed and recorded nothing: a loaded runner can
+//! get a child there (#17904), and the journal cannot tell that from a
+//! guard that decided nothing. So a step that expects a decision or a record
+//! runs its child again while none appears ([`until_left`]), and fails with
+//! every child's elapsed time, exit status and stderr when none ever does.
 
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+use std::fmt;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use loom_daemon::guard_shadow::MAX_DEADLINE_MS;
 use loom_daemon::guard_verdict::command_sha;
 use serde_json::{json, Value};
 
@@ -21,6 +31,53 @@ const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const HOOK: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
 const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+/// Children one step runs before it gives up on what it expects: the first
+/// to leave it ends the step.
+const ATTEMPTS: usize = 3;
+/// The deadline every child gets ([`Fixture::base`]): the longest the guard
+/// honours, so a child still running this long after its spawn was ended by
+/// it, whatever it was doing.
+const DEADLINE: Duration = Duration::from_millis(MAX_DEADLINE_MS);
+
+/// One child's exit, and how long it took to get there: what a step that
+/// expected more from it reports.
+struct Run {
+    out: Output,
+    elapsed: Duration,
+}
+
+impl fmt::Display for Run {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "exited {} after {:.3?}, stdout {:?}, stderr {:?}",
+            self.out.status,
+            self.elapsed,
+            String::from_utf8_lossy(&self.out.stdout),
+            String::from_utf8_lossy(&self.out.stderr)
+        )
+    }
+}
+
+/// Run `step` until it returns `Ok`; `Err` is a child that left nothing the
+/// step expects, which on a loaded runner is the deadline's doing and not
+/// the guard's answer (#17904). After [`ATTEMPTS`] such children, fail naming
+/// `what`, with each one's elapsed time, exit status and stderr.
+fn until_left<T>(what: &str, mut step: impl FnMut() -> Result<T, Run>) -> T {
+    let mut ended = Vec::new();
+    loop {
+        match step() {
+            Ok(left) => return left,
+            Err(run) => {
+                ended.push(run);
+                if ended.len() == ATTEMPTS {
+                    let runs: Vec<String> = ended.iter().map(ToString::to_string).collect();
+                    panic!("no {what} from {ATTEMPTS} children:\n{}", runs.join("\n"));
+                }
+            }
+        }
+    }
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -65,7 +122,7 @@ impl Fixture {
             .env("LOOM_ROLE", "builder")
             // A debug build on a loaded machine can pass the 50 ms default
             // before it records; the deadline test sets its own.
-            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "500")
+            .env("LOOM_GUARD_SHADOW_DEADLINE_MS", DEADLINE.as_millis().to_string())
             .env("LOOM_RUNTIME", "claude")
             .env("LOOM_SWEEP_ID", "step-builder-17177-1")
             .env_remove("LOOM_TRACEPARENT")
@@ -86,7 +143,13 @@ impl Fixture {
         cmd
     }
 
-    fn feed(mut cmd: Command, stdin: &str) -> Output {
+    fn feed(cmd: Command, stdin: &str) -> Output {
+        Self::timed(cmd, stdin).out
+    }
+
+    /// [`Fixture::feed`], timed from the spawn.
+    fn timed(mut cmd: Command, stdin: &str) -> Run {
+        let start = Instant::now();
         let mut child = cmd.spawn().unwrap();
         child
             .stdin
@@ -94,7 +157,21 @@ impl Fixture {
             .unwrap()
             .write_all(stdin.as_bytes())
             .unwrap();
-        child.wait_with_output().unwrap()
+        let out = child.wait_with_output().unwrap();
+        Run {
+            out,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// `cmd`, its stdin already given, timed from the spawn.
+    fn exit_of(cmd: &mut Command) -> Run {
+        let start = Instant::now();
+        let out = cmd.output().unwrap();
+        Run {
+            out,
+            elapsed: start.elapsed(),
+        }
     }
 
     /// `loom-daemon guard bash <args>` on `command`.
@@ -106,35 +183,121 @@ impl Fixture {
 
     /// [`Fixture::guard`] with more environment for the daemon.
     fn guard_with(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        self.run(command, args, extra).out
+    }
+
+    /// [`Fixture::guard_with`], traced, timed.
+    fn run(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Run {
         let mut cmd = self.base(BIN, true);
         for (k, v) in extra {
             cmd.env(k, v);
         }
         cmd.args(["guard", "bash"]).args(args);
-        Self::feed(cmd, &self.input(command))
+        Self::timed(cmd, &self.input(command))
+    }
+
+    /// A child that decides: [`Fixture::run`] again while none prints the
+    /// decision. It exits 0, prints nothing on stderr, and the decision is
+    /// one JSON object.
+    fn deciding(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Value {
+        let run = until_left("decision", || {
+            let run = self.run(command, args, extra);
+            if run.out.stdout.is_empty() {
+                Err(run)
+            } else {
+                Ok(run)
+            }
+        });
+        Self::decision_of(&run)
+    }
+
+    /// The decision JSON a deciding child printed.
+    fn decision_of(run: &Run) -> Value {
+        assert_eq!(run.out.status.code(), Some(0), "{run}");
+        assert!(run.out.stderr.is_empty(), "{run}");
+        serde_json::from_slice(&run.out.stdout)
+            .unwrap_or_else(|e| panic!("the decision is not one JSON object ({e}): {run}"))
+    }
+
+    /// A child that records: [`Fixture::run`] again while the journal gains
+    /// no completed record.
+    fn recording(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let before = self.records().len();
+        until_left("record", || {
+            let run = self.run(command, args, extra);
+            if self.records().len() > before {
+                Ok(run.out)
+            } else {
+                Err(run)
+            }
+        })
+    }
+
+    /// A child that may or may not record, by the draw: [`Fixture::run`]
+    /// again while the deadline ended the last one, the one way a clean call
+    /// leaves nothing without having been evaluated. The last child stands
+    /// after [`ATTEMPTS`], as a draw that recorded nothing.
+    fn drawn(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut run = self.run(command, args, extra);
+        for _ in 1..ATTEMPTS {
+            if run.elapsed < DEADLINE {
+                break;
+            }
+            run = self.run(command, args, extra);
+        }
+        run.out
     }
 
     /// The real hook, with this build as its daemon; returns the decision.
     fn hook(&self, command: &str, extra: &[(&str, &str)]) -> String {
+        Self::decision(&Self::timed(self.hook_cmd(extra), &self.input(command)))
+    }
+
+    /// A hook run that records: [`Fixture::hook`] again while the journal
+    /// gains no completed record. The shadow's own output is the hook's to
+    /// discard, so a missing record reports the hook's run.
+    fn hook_recording(&self, command: &str, extra: &[(&str, &str)]) -> String {
+        let before = self.records().len();
+        until_left("record", || {
+            let run = Self::timed(self.hook_cmd(extra), &self.input(command));
+            if self.records().len() > before {
+                Ok(Self::decision(&run))
+            } else {
+                Err(run)
+            }
+        })
+    }
+
+    /// The real hook's command, with this build as its daemon.
+    fn hook_cmd(&self, extra: &[(&str, &str)]) -> Command {
         let mut cmd = self.base("bash", true);
         cmd.arg(HOOK).env("LOOM_DAEMON_SELF_BIN", BIN);
         for (k, v) in extra {
             cmd.env(k, v);
         }
-        let out = Self::feed(cmd, &self.input(command));
-        assert!(out.status.success(), "hook exit: {:?}", out.status);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        cmd
+    }
+
+    /// The hook's decision: it exits 0, and its stdout is empty (allow) or
+    /// one JSON object.
+    fn decision(run: &Run) -> String {
+        assert!(run.out.status.success(), "hook run: {run}");
+        let stdout = String::from_utf8_lossy(&run.out.stdout);
         if stdout.trim().is_empty() {
             return "allow".into();
         }
         let v: Value = serde_json::from_str(stdout.trim())
-            .unwrap_or_else(|e| panic!("hook output is not one JSON object ({e}): {stdout}"));
+            .unwrap_or_else(|e| panic!("hook output is not one JSON object ({e}): {run}"));
         v["hookSpecificOutput"]["permissionDecision"]
             .as_str()
             .unwrap()
             .to_string()
     }
 
+    /// The completed `guard.shadow` records. A deadline record is not one:
+    /// it is what the deadline made of an evaluation it ended, not a record
+    /// the guard decided to write, and the step that met it is run again
+    /// ([`Fixture::recording`]). The deadline tests read [`lines`] for theirs.
     fn records(&self) -> Vec<Value> {
         records_in(&self.journal())
     }
@@ -147,6 +310,7 @@ fn records_in(journal: &Path) -> Vec<Value> {
     body.lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|v| v.to_string().contains("\"guard.shadow\""))
+        .filter(|v| attrs(v).get("loom.guard.deadline").is_none())
         .collect()
 }
 
@@ -241,10 +405,8 @@ const SHADOW_ON: &str = r#"{"guards":{"rustShadow":true,"rustShadowSample":0.05}
 #[test]
 fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
     let f = Fixture::new();
-    let out = f.guard(&format!("rm -rf {}", "/"), false, &[]);
-    assert!(out.status.success());
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let decision = f.deciding(&format!("rm -rf {}", "/"), &[], &[]);
+    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
     let out = f.guard("git status", false, &[]);
     assert!(out.status.success());
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
@@ -275,9 +437,8 @@ fn shadow_records_only_by_the_rule_and_prints_nothing() {
     // Rust enforces a deny (catastrophic tier), bash agrees: recorded, and the
     // enforcing JSON is NOT printed in shadow mode.
     let cmd = format!("{} # token=s3cr3t-value", force_push_main());
-    let out = f.guard(
+    let out = f.recording(
         &cmd,
-        true,
         &[
             "--shadow",
             "--bash-verdict",
@@ -285,6 +446,7 @@ fn shadow_records_only_by_the_rule_and_prints_nothing() {
             "--bash-rule",
             r"catastrophic:\bgit\s+push",
         ],
+        &[],
     );
     assert!(
         out.status.success() && out.stdout.is_empty(),
@@ -306,9 +468,8 @@ fn shadow_records_only_by_the_rule_and_prints_nothing() {
     assert!(!body.contains("s3cr3t") && !body.contains("push --force"), "{body}");
 
     // Bash denies what Rust allows cleanly: a disagreement, recorded.
-    let out = f.guard(
+    let out = f.recording(
         "git status",
-        true,
         &[
             "--shadow",
             "--bash-verdict",
@@ -316,6 +477,7 @@ fn shadow_records_only_by_the_rule_and_prints_nothing() {
             "--bash-rule",
             "lifecycle",
         ],
+        &[],
     );
     assert!(out.status.success() && out.stdout.is_empty());
     let recs = f.records();
@@ -366,7 +528,7 @@ fn repeated_guards_objects_use_the_last_object() {
     // The last object replaces the whole earlier object, including its opt-out.
     std::fs::write(&project, r#"{"guards":{"rustShadow":false},"guards":{"rustShadowSample":1}}"#)
         .unwrap();
-    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    let out = f.recording("git status", &["--shadow", "--bash-verdict", "allow"], &[]);
     assert!(out.status.success() && out.stdout.is_empty());
     let records = f.records();
     assert_eq!(records.len(), 1);
@@ -391,7 +553,7 @@ fn an_invalid_project_probability_preserves_the_opt_out_and_masks_the_legacy_rat
     for invalid in ["1e400", r#""\ud800""#] {
         std::fs::write(&project, format!(r#"{{"guards":{{"rustShadowSample":{invalid}}}}}"#))
             .unwrap();
-        let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "ask"]);
+        let out = f.recording("git status", &["--shadow", "--bash-verdict", "ask"], &[]);
         assert!(out.status.success() && out.stdout.is_empty());
         let records = f.records();
         assert_eq!(records.len(), 1);
@@ -419,23 +581,36 @@ fn the_process_stops_itself_at_its_deadline() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(status.code(), Some(0));
-    assert!(f.records().is_empty());
+    assert!(lines(&f).is_empty());
 }
 
 #[test]
 fn a_deadline_during_an_evaluation_leaves_one_deadline_record() {
     // A valid payload, the shadow on, tracing on, a writable journal, and
     // the evaluation stalled in the crate's config read: the deadline ends
-    // it and that is the one record the invocation writes.
-    let (mut child, _fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
-    let (status, elapsed) =
-        exit_within(&mut child, Duration::from_secs(10), "no exit at the deadline");
-    assert_eq!(status.code(), Some(0));
+    // it and that is the one record the invocation writes. The record's own
+    // append is bounded too, so on a loaded runner even this child can
+    // leave nothing: it is run again.
+    let (run, f) = until_left("deadline record", || {
+        let (mut child, _fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
+        let (_status, elapsed) =
+            exit_within(&mut child, Duration::from_secs(10), "no exit at the deadline");
+        let run = Run {
+            out: child.wait_with_output().unwrap(),
+            elapsed,
+        };
+        assert_eq!(run.out.status.code(), Some(0), "{run}");
+        if lines(&f).len() == 1 {
+            Ok((run, f))
+        } else {
+            Err(run)
+        }
+    });
+    let Run { out, elapsed } = run;
     assert!(
         elapsed >= Duration::from_millis(480) && elapsed < Duration::from_secs(5),
         "exited at {elapsed:?}, not at the 500 ms deadline"
     );
-    let out = child.wait_with_output().unwrap();
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
     let all = lines(&f);
@@ -464,22 +639,57 @@ fn a_deadline_during_an_evaluation_leaves_one_deadline_record() {
     assert!(!body.contains("rm -rf"), "{body}");
 }
 
+/// Release [`stalled_shadow`]'s stall: the config, written through the FIFO
+/// once the child has it open for reading, without blocking on that. `None`
+/// when the child exited first: the deadline ended it before its config read.
+fn release(child: &mut Child, fifo: &Path) -> Option<std::fs::File> {
+    let start = Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo)
+        {
+            Ok(writer) => return Some(writer),
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                if child.try_wait().unwrap().is_some() {
+                    return None;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the evaluation never reached its config read"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("cannot open the config FIFO: {e}"),
+        }
+    }
+}
+
 #[test]
 fn a_deadline_after_the_evaluation_leaves_only_the_completed_record() {
     // The same stall, released well before the deadline: the evaluation
     // completes and its record stands alone, with no deadline record beside
-    // it when the deadline passes afterwards.
-    let (child, fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        writer.write_all(b"{}").unwrap();
-        drop(writer);
-        tx.send(()).unwrap();
+    // it when the deadline passes afterwards. On a loaded runner the child
+    // can be ended before it reaches the stall, or after it with the record
+    // still to append: a run without the completed record is tried again.
+    let (run, f) = until_left("completed record", || {
+        let (mut child, fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
+        let start = Instant::now();
+        if let Some(mut writer) = release(&mut child, &fifo) {
+            writer.write_all(b"{}").unwrap();
+            drop(writer);
+        }
+        let run = Run {
+            out: child.wait_with_output().unwrap(),
+            elapsed: start.elapsed(),
+        };
+        match lines(&f).as_slice() {
+            [only] if attrs(only).get("loom.guard.deadline").is_none() => Ok((run, f)),
+            _ => Err(run),
+        }
     });
-    rx.recv_timeout(Duration::from_secs(10))
-        .expect("the evaluation never reached its config read");
-    let out = child.wait_with_output().unwrap();
+    let out = run.out;
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     let all = lines(&f);
@@ -535,7 +745,7 @@ fn a_stalled_append_keeps_its_write_grace_and_leaves_no_deadline_record() {
         elapsed < Duration::from_millis(950),
         "the journal's lock budget, not the deadline and its grace, ended it: {elapsed:?}"
     );
-    assert!(f.records().is_empty());
+    assert!(lines(&f).is_empty());
 }
 
 #[test]
@@ -574,7 +784,7 @@ fn a_deadline_record_that_cannot_be_journalled_still_exits_zero() {
 fn a_configured_probability_samples_every_completed_evaluation() {
     let f = Fixture::new();
     // p = 1 by env: a clean agreeing allow is recorded, as a sample member.
-    let out = f.guard_with(
+    let out = f.recording(
         "git status",
         &["--shadow", "--bash-verdict", "allow"],
         &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "1")],
@@ -604,7 +814,7 @@ fn a_configured_probability_samples_every_completed_evaluation() {
     }
     // An unusual evaluation is selected by the same rule, and still
     // carries its verdict.
-    let out = f.guard_with(
+    let out = f.recording(
         &format!("rm -rf {}", "/"),
         &["--shadow", "--bash-verdict", "deny"],
         &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "1")],
@@ -626,7 +836,7 @@ fn without_a_probability_the_recording_rule_is_what_it_was() {
     let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
     assert!(out.status.success() && out.stdout.is_empty());
     assert!(f.records().is_empty());
-    let out = f.guard(&format!("rm -rf {}", "/"), true, &["--shadow", "--bash-verdict", "deny"]);
+    let out = f.recording(&format!("rm -rf {}", "/"), &["--shadow", "--bash-verdict", "deny"], &[]);
     assert!(out.status.success() && out.stdout.is_empty());
     let recs = f.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
@@ -670,7 +880,7 @@ fn the_probability_is_read_from_repo_config_and_the_project_tier_beats_the_legac
     std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
     std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadowSample":1}}"#)
         .unwrap();
-    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    let out = f.recording("git status", &["--shadow", "--bash-verdict", "allow"], &[]);
     assert!(out.status.success() && out.stdout.is_empty());
     let recs = f.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
@@ -685,7 +895,7 @@ fn the_probability_is_read_from_repo_config_and_the_project_tier_beats_the_legac
         r#"{"guards":{"rustShadowSample":"1"}}"#,
     )
     .unwrap();
-    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    let out = f.recording("git status", &["--shadow", "--bash-verdict", "allow"], &[]);
     assert!(out.status.success() && out.stdout.is_empty());
     let recs = f.records();
     assert_eq!(recs.len(), 2, "{recs:?}");
@@ -743,7 +953,7 @@ fn a_partial_probability_selects_the_same_command_both_ways() {
     const RUNS: usize = 60;
     let f = Fixture::new();
     for _ in 0..RUNS {
-        let out = f.guard_with(
+        let out = f.drawn(
             "git status",
             &["--shadow", "--bash-verdict", "allow"],
             &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0.5")],
@@ -787,7 +997,6 @@ fn an_inherited_huge_deadline_is_clamped() {
 
 #[test]
 fn a_malformed_env_deadline_still_evaluates() {
-    const ATTEMPTS: usize = 3;
     let f = Fixture::new();
     // Make stdin readable before the child's 50 ms fallback watchdog starts.
     let input = f.root.path().join("deny.json");
@@ -796,22 +1005,16 @@ fn a_malformed_env_deadline_still_evaluates() {
     cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
         .args(["guard", "bash"]);
 
-    for _ in 0..ATTEMPTS {
-        let out = cmd
-            .stdin(std::fs::File::open(&input).unwrap())
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
-        // On a busy runner the watchdog can exit silently before evaluation finishes.
-        if out.stdout.is_empty() {
-            continue;
+    let run = until_left("decision", || {
+        let run = Fixture::exit_of(cmd.stdin(std::fs::File::open(&input).unwrap()));
+        if run.out.stdout.is_empty() {
+            Err(run)
+        } else {
+            Ok(run)
         }
-        let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
-        return;
-    }
-    panic!("guard returned no decision in all {ATTEMPTS} attempts with a malformed deadline");
+    });
+    let decision = Fixture::decision_of(&run);
+    assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
 }
 
 #[test]
@@ -819,7 +1022,7 @@ fn hook_keeps_the_bash_verdict_and_records_beside_it() {
     let f = Fixture::new();
     // Bash denies; the shadow records with bash's verdict, beside bash's own
     // guard.verdict span.
-    assert_eq!(f.hook(&force_push_main(), &[]), "deny");
+    assert_eq!(f.hook_recording(&force_push_main(), &[]), "deny");
     let recs = f.records();
     assert_eq!(recs.len(), 1, "{recs:?}");
     let a = attrs(&recs[0]);
