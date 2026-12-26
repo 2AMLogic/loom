@@ -1424,10 +1424,10 @@ leaving it held for an operator who cannot release it
   permission increase) governs the merge on its own terms.
 - **A required check is not bypassed.** A two-key PR waits on any check its
   repository's ruleset makes **required**. The `2am/ratification` commit status
-  is gone: 2AMLogic/2am#10320 removed it on 2026-12-25. It turned `success`
-  only on an operator approval besides the two keys, and the operator is no
-  longer an approver (#16708); no enrolled repository (`2AMLogic/loom`,
-  `loom-ui`, `gf180-cryo-char`) required it on `main`.
+  was removed on 2026-12-25. It turned `success` only on an operator approval
+  besides the two keys, and the operator is no longer an approver (#16708);
+  no enrolled repository (`2AMLogic/loom`, `loom-ui`, `gf180-cryo-char`)
+  required it on `main`.
 
 ## The post-merge veto
 
