@@ -1083,6 +1083,10 @@ pub(crate) enum MergePrCommand {
     /// passed), 1 (one refused) or 7 (held by a sequencing order).
     ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
 
+    /// Check the merge tree and record partial-increment conflicts before
+    /// merge-precondition. Reads the PR JSON on stdin. Emits one JSON result.
+    TreePreflight(super::merge_pr_tree_preflight::TreePreflightArgs),
+
     /// The merge-precondition gate (#8191 slice): the fresh head read, the
     /// `--expected-head` pin, the required-context conclusion gate, the
     /// deferred `--release-hold` write and the parent re-pin, in that order
@@ -1098,6 +1102,7 @@ impl MergePrCommand {
             MergePrCommand::VerdictContradiction(args) => args.run(),
             MergePrCommand::ReleaseHold(args) => args.run(),
             MergePrCommand::TreeChecks(args) => args.run(),
+            MergePrCommand::TreePreflight(args) => args.run(),
             MergePrCommand::RequiredChecks(args) => args.run(),
             MergePrCommand::LoomPrGuard(args) => args.run(),
             MergePrCommand::LoomPrOverrideComment(args) => args.run(),

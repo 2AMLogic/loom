@@ -100,7 +100,9 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "merged_obs.timeline"
         | "post_merge.timeline" => ops::TIMELINE_READ,
         "guard.open_pr_graphql" => ops::PR_CLOSING_ISSUE_REFERENCES,
-        "merged_obs.close_targets" => ops::PR_CLOSING_ISSUE_REFERENCES,
+        "tree_preflight.close_targets" | "merged_obs.close_targets" => {
+            ops::PR_CLOSING_ISSUE_REFERENCES
+        }
         "claim.lease_comments"
         | "guard.lease_comments"
         | "guard.finished_builder_lease"
@@ -135,7 +137,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         "glm.pr_head_inputs" => ops::PR_LIST_BY_HEAD,
         "orphan_stack.retarget" | "merged_stack.retarget" => ops::PR_EDIT_BASE,
         // The aged-hold scan's ancestry proof of a base force push (#17035).
-        "aged_hold.compare" => ops::PR_COMMITS_AND_COMPARE,
+        "tree_preflight.commits" | "aged_hold.compare" => ops::PR_COMMITS_AND_COMPARE,
         "park_hold.issue_view"
         | "release_veto.issue_labels"
         | "intake.recheck"
@@ -145,6 +147,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "merged_obs.issue_kind"
         | "merged_obs.item_read"
         | "merged_stack.issue_labels"
+        | "tree_preflight.issue_read"
         | "post_merge.issue_read"
         | "post_merge.issue_kind" => ops::ISSUE_VIEW_STATE,
         "parent_link.marker_children_rest" => ops::ISSUE_SEARCH,
