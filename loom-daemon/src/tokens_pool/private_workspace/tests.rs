@@ -613,10 +613,15 @@ fn recover_publish_reports_divergence_and_preserves_both_tips() {
     let mut args = recover_args(&f.remote);
     args.publish = true;
     args.branch = vec!["issue-3".into()];
+    // The refusal names the clone it stopped (#17868).
     let refusal = repository::recover(&f.root, &args).unwrap_err().to_string();
     assert_eq!(
         refusal,
-        "workspace Git push failed (exit status: 1, cause: non-fast-forward); work is retained for recovery"
+        format!(
+            "{}: workspace Git push failed (exit status: 1, cause: non-fast-forward); work is \
+             retained for recovery",
+            repo.display()
+        )
     );
     assert_eq!(git(&repo, &["rev-parse", "issue-3"]), local_tip);
     assert_eq!(git(&f.remote, &["rev-parse", "issue-3"]), remote_tip);
@@ -2638,6 +2643,144 @@ fn recover_ignores_non_git_scratch_directories_under_work() {
             "scratch is never touched: {name}"
         );
     }
+}
+
+/// #17868: a clone whose own reads fail is refused by its path with a fixed
+/// cause — never Git's stderr — and nothing in it is touched, while the
+/// dirty and the clean clone beside it each report as usual. The host runs
+/// this verb once per clone; that walk is pinned by
+/// `session_recover_names_the_clone_that_failed_and_still_reports_the_rest`.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_names_a_clone_whose_own_reads_fail_and_leaves_its_neighbours_alone() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let dirty = linked_worktree(&f, "issue-3");
+    std::fs::write(dirty.join("stray.txt"), "x").unwrap();
+    let clean_remote = f.second_remote("clean");
+    repository::prepare(
+        &f.root,
+        &f.additional_args(&clean_remote.to_string_lossy(), "owner-clean-11111111"),
+    )
+    .unwrap();
+    let broken_remote = f.second_remote("broken");
+    let broken_slug = "owner-broken-22222222";
+    repository::prepare(&f.root, &f.additional_args(&broken_remote.to_string_lossy(), broken_slug))
+        .unwrap();
+    let broken = f.root.join("work").join(broken_slug);
+    // A damaged HEAD: every Git read inside the clone fails with exit 128.
+    std::fs::write(broken.join(".git/HEAD"), "garbage").unwrap();
+
+    // The dirty clone and the clean one report as usual.
+    let primary = repository::recover(&f.root, &recover_args(&f.remote)).unwrap();
+    assert_eq!(
+        primary
+            .dirty_worktrees
+            .iter()
+            .map(|d| d.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![dirty.display().to_string().as_str()]
+    );
+    let mut clean = recover_args(&clean_remote);
+    clean.slug = Some("owner-clean-11111111".into());
+    let out = repository::recover(&f.root, &clean).unwrap();
+    assert!(
+        out.cloned && out.dirty_worktrees.is_empty() && out.branches.is_empty(),
+        "{out:?}"
+    );
+
+    // The damaged clone is refused by path, for every action alike: its
+    // first read fails, so nothing in it is published, discarded or removed.
+    let mut damaged = recover_args(&broken_remote);
+    damaged.slug = Some(broken_slug.into());
+    let refusal = |args: &repository::RecoverArgs| {
+        let error = repository::recover(&f.root, args).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "{}: workspace Git for-each-ref failed (exit status: 128)",
+                broken.display()
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("fatal:"), "Git's own stderr stays out of the message: {error}");
+    };
+    refusal(&damaged);
+    damaged.publish = true;
+    refusal(&damaged);
+    damaged.publish = false;
+    damaged.discard = true;
+    damaged.branch = vec!["feature/issue-9".into()];
+    refusal(&damaged);
+    assert_eq!(std::fs::read_to_string(broken.join(".git/HEAD")).unwrap(), "garbage");
+}
+
+/// #17868: a registered clone location that holds a directory with no
+/// `.git` in it is not "not cloned yet". Every action refuses by path with a
+/// fixed cause, and nothing in it is read, changed or removed. A location
+/// that is absent, or an empty directory, is still a clone the account never
+/// materialized.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_reports_a_clone_directory_that_is_not_a_repository_by_path() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let remote = f.second_remote("two");
+    let slug = "owner-two-12345678";
+    let mut args = recover_args(&remote);
+    args.slug = Some(slug.into());
+    repository::prepare(&f.root, &f.additional_args(&remote.to_string_lossy(), slug)).unwrap();
+    let stray = f.root.join("work").join(slug);
+    // The clone lost its repository: what is left is a directory of files.
+    std::fs::remove_dir_all(stray.join(".git")).unwrap();
+    std::fs::write(stray.join("uncommitted.txt"), "nobody's to delete").unwrap();
+    let leftover = stray.join("feature/issue-9");
+    std::fs::create_dir_all(&leftover).unwrap();
+
+    let refusal = |args: &repository::RecoverArgs| {
+        let error = repository::recover(&f.root, args).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{} exists but is not a Git repository", stray.display())),
+            "{error}"
+        );
+        assert!(error.contains("nothing — inspect it by hand"), "{error}");
+    };
+    refusal(&args);
+    args.publish = true;
+    refusal(&args);
+    args.publish = false;
+    args.discard = true;
+    args.branch = vec!["feature/issue-9".into()];
+    refusal(&args);
+    // A cross-clone worktree discard asks this clone what it owns: the
+    // answer is the refusal, never "nothing here".
+    args.branch = Vec::new();
+    args.worktree = vec![leftover.clone()];
+    args.validate_worktrees = true;
+    refusal(&args);
+    // Nothing was read into a report, and nothing was changed or removed.
+    assert_eq!(
+        std::fs::read_to_string(stray.join("uncommitted.txt")).unwrap(),
+        "nobody's to delete"
+    );
+    assert!(leftover.is_dir());
+    assert!(!stray.join(".git").exists());
+
+    // Absent, then an empty directory: still a clone never materialized,
+    // which owns no named path.
+    std::fs::remove_dir_all(&stray).unwrap();
+    let out = repository::recover(&f.root, &args).unwrap();
+    assert!(!out.cloned);
+    assert_eq!(out.ignored, vec![leftover.display().to_string()]);
+    std::fs::create_dir_all(&stray).unwrap();
+    args.worktree = Vec::new();
+    args.validate_worktrees = false;
+    args.discard = false;
+    let out = repository::recover(&f.root, &args).unwrap();
+    assert!(!out.cloned, "{out:?}");
 }
 
 /// #17224: preparation's holder lookup skips a checkout that can no longer be

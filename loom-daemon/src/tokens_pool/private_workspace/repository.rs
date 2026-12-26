@@ -2335,11 +2335,17 @@ impl std::error::Error for CheckoutFailure {
     }
 }
 
-/// A read scoped to one registered checkout: a Git failure it raises names
+/// A Git call scoped to one registered checkout: a failure it raises names
 /// that checkout, so a refusal says which entry stopped it (#17224, as
-/// `seat-reclaim` does since #17485).
+/// `seat-reclaim` does since #17485). A failure that already names a
+/// checkout passes through unchanged — a linked checkout read inside the
+/// clone, or the clone's own reads under `recover` — so the innermost one
+/// is the one named (#17868).
 fn in_checkout<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
     read().map_err(|source| {
+        if source.is::<CheckoutFailure>() {
+            return source;
+        }
         anyhow::Error::new(CheckoutFailure {
             path: path.to_path_buf(),
             source,
@@ -2502,6 +2508,21 @@ fn empty_outcome(repository: &str) -> RecoverOutcome {
     }
 }
 
+/// A registered clone location that holds something other than a clone
+/// (#17868): its directory exists and is not empty, or is not a directory
+/// at all, and no `.git` directory sits in it. Nothing of the account's can
+/// be read there, and nothing in it is this verb's to change.
+fn not_a_repository(repo: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(repo) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return true;
+    }
+    // One entry is enough to ask: the question is only whether anything is there.
+    !std::fs::read_dir(repo).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// List, publish or discard the clone's unpublished branches (#14030).
 /// Publish only ever fast-forwards `origin`; discard requires an explicit
 /// branch scope, deletes only branches it was named for, and never removes
@@ -2510,8 +2531,20 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     if !args.worktree.is_empty() && (!args.branch.is_empty() || args.issue.is_some()) {
         bail!("discard accepts a worktree scope or a branch/issue scope, separately");
     }
+    if args.discard && args.branch.is_empty() && args.issue.is_none() && args.worktree.is_empty() {
+        bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
+    }
     let (repo, record) = recover_paths(root, args)?;
     if !repo.join(".git").is_dir() {
+        if not_a_repository(&repo) {
+            bail!(
+                "{} exists but is not a Git repository; recover read nothing in it and changed \
+                 nothing — inspect it by hand (`loom-daemon accounts session attach {}`) and \
+                 move it aside once its contents are accounted for",
+                repo.display(),
+                args.account
+            );
+        }
         let mut outcome = empty_outcome(&args.repository);
         if args.validate_worktrees {
             outcome.ignored = args
@@ -2524,7 +2557,19 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         }
         return Ok(outcome);
     }
-    let identity: Identity = serde_json::from_slice(&std::fs::read(&record)?)?;
+    // Every read and action below is the clone's own: a failure names it, so
+    // one clone's refusal is never mistaken for another's (#17868).
+    in_checkout(&repo, || recover_clone(root, &repo, &record, args))
+}
+
+/// The reads and actions of one materialized clone.
+fn recover_clone(
+    root: &Path,
+    repo: &Path,
+    record: &Path,
+    args: &RecoverArgs,
+) -> Result<RecoverOutcome> {
+    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?)?;
     if identity.protocol != PROTOCOL
         || identity.account != args.account
         || identity.repository != args.repository
@@ -2534,18 +2579,18 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     let mut outcome = RecoverOutcome {
         repository: args.repository.clone(),
         cloned: true,
-        branches: unpublished_branches(&repo)?,
+        branches: unpublished_branches(repo)?,
         published: Vec::new(),
         discarded: Vec::new(),
         ignored: Vec::new(),
-        detached: stranded_heads(&repo)?,
+        detached: stranded_heads(repo)?,
         dirty_worktrees: Vec::new(),
-        broken_worktrees: broken_worktrees(&repo)?,
+        broken_worktrees: broken_worktrees(repo)?,
         removed_worktrees: Vec::new(),
     };
     if !args.worktree.is_empty() {
         let targets =
-            named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored, &args.account)?;
+            named_worktrees(root, repo, &args.worktree, &mut outcome.ignored, &args.account)?;
         if args.validate_worktrees {
             return Ok(outcome);
         }
@@ -2556,23 +2601,21 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             );
         }
         for path in targets {
-            git(&repo, &["worktree", "remove", "--force", &path.display().to_string()])?;
-            outcome.removed_worktrees.push(path.display().to_string());
+            let named = path.display().to_string();
+            in_checkout(&path, || git(repo, &["worktree", "remove", "--force", &named]))?;
+            outcome.removed_worktrees.push(named);
         }
     }
     let mut scope = args.branch.clone();
     if let Some(issue) = args.issue {
         let name = format!("feature/issue-{issue}");
-        git(&repo, &["check-ref-format", "--branch", &name])?;
+        git(repo, &["check-ref-format", "--branch", &name])?;
         scope.push(name);
     }
     scope.sort();
     scope.dedup();
-    if args.discard && scope.is_empty() && args.worktree.is_empty() {
-        bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
-    }
     if !scope.is_empty() {
-        let local = local_branch_refs(&repo)?;
+        let local = local_branch_refs(repo)?;
         for name in &scope {
             if !local.iter().any(|(_, local)| local == name) {
                 outcome.ignored.push(name.clone());
@@ -2594,7 +2637,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
                 .collect::<Vec<_>>()
         };
         for name in &targets {
-            publish(&repo, name)?;
+            publish(repo, name)?;
             outcome.published.push(name.clone());
         }
     } else if args.discard && !scope.is_empty() {
@@ -2613,18 +2656,18 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         // Validate every holding checkout and resolve the discard base
         // before mutating any of them, so a dirty worktree or an
         // unresolvable base cannot leave a half-done discard behind.
-        let holds = holds_of(&repo, &targets, &args.account)?;
+        let holds = holds_of(repo, &targets, &args.account)?;
         let main_target = if holds.main.is_empty() {
             None
         } else {
-            Some(discard_target(&repo, &args.base)?)
+            Some(discard_target(repo, &args.base)?)
         };
         for name in &targets {
-            discard_branch(&repo, &holds, name, main_target.as_deref())?;
+            discard_branch(repo, &holds, name, main_target.as_deref())?;
             outcome.discarded.push(name.clone());
         }
     }
-    let remaining = inspect_recoverable_work(root, &repo)?;
+    let remaining = inspect_recoverable_work(root, repo)?;
     outcome.branches = remaining.branches;
     outcome.detached = remaining.detached;
     outcome.dirty_worktrees = remaining.dirty_worktrees;

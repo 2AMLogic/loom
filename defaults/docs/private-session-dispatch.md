@@ -246,6 +246,43 @@ remove the registration of one whose directory is gone (`git worktree remove
 checkout it stopped at. Directories under `work/` that are not Git
 repositories — role scratch — are not worktrees and never affect the listing.
 
+### A clone that refuses or fails (#17868)
+
+`accounts session recover <account>` asks every registered clone of the
+account in turn: the primary at `/workspace/repo`, then each additional clone
+at `work/<slug>`. A clone that refuses — the worker's own refusal, such as a
+Git read that fails inside a damaged clone — or whose exec fails (an image
+that does not answer the protocol, an unusable reply) no longer ends the walk
+with one error that names nothing:
+
+- every other clone is still reported, and under `--publish` or `--discard`
+  still acted on, each having validated its own scope;
+- the failed clone is named by repository and clone path with its cause —
+  `alice: clone <repository> at <path> could not be recovered: <error>` — and
+  the command exits non-zero (`N clone(s) could not be recovered`). `--json`
+  prints the whole report with a `failed` array beside `clones`;
+- a failed clone is never taken for clean or done: a scoped action that acted
+  nowhere in the clones that answered is reported as that failure, not as
+  "no clone has unpublished commits on the named branches".
+
+`--discard --worktree <path>` keeps its guarantee: when any clone cannot say
+what it owns, nothing is removed. Every clone is still asked, so one run names
+each that refused. Causes stay fixed and non-secret, never Git's stderr
+(#17224); a Git failure in a clone's own reads now names the clone it stopped
+in, as one inside a linked checkout already named that checkout.
+
+A registered clone directory that exists and is not empty but holds no `.git`
+directory is reported by path as **not a Git repository**, not as "not cloned
+yet". Nothing in it is read, changed or removed: inspect it by hand
+(`accounts session attach <account>`) and move it aside once its contents are
+accounted for. A clone the account never materialized — an absent location, or
+an empty directory — still reports as not cloned.
+
+The clone-named refusals and the not-a-Git-repository report come from the
+daemon inside the session container, so they need a current session image
+(`docker exec <container> loom-daemon --version`); the full report, the clone
+naming and the non-zero exit are the host daemon's.
+
 ### An unwritable seat temp directory (`seat_temp_unwritable`)
 
 Preparation refuses with a message starting `seat_temp_unwritable:` when the

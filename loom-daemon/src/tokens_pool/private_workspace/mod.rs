@@ -529,11 +529,51 @@ pub struct RecoverOutcome {
     pub removed_worktrees: Vec<String>,
 }
 
+/// A clone the recover walk could not read or act on (#17868): the worker's
+/// refusal, or the exec's own failure, beside the clone it belongs to. It
+/// never counts as clean or done; every other clone is still reported and
+/// acted on, and the command exits non-zero.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FailedClone {
+    pub repository: String,
+    /// The clone's path inside the session container.
+    pub path: String,
+    /// A fixed cause in the host's or the worker's own words. Never Git's
+    /// stderr (#17224).
+    pub error: String,
+}
+
+impl FailedClone {
+    /// The clone and its failure on one line.
+    pub fn describe(&self) -> String {
+        format!("clone {} at {}: {}", self.repository, self.path, self.error)
+    }
+}
+
 /// What one `accounts session recover` call did across the account's clones.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RecoverReport {
     pub account: String,
+    /// Every clone that answered.
     pub clones: Vec<RecoverOutcome>,
+    /// Every clone that refused or failed (#17868), in walk order.
+    #[serde(default)]
+    pub failed: Vec<FailedClone>,
+}
+
+impl RecoverReport {
+    /// Why the command exits non-zero (#17868): `None` when every clone
+    /// answered, else the line the command fails with after the whole report
+    /// is printed (each failed clone is a line of its own above).
+    pub fn failure_summary(&self) -> Option<String> {
+        (!self.failed.is_empty()).then(|| {
+            format!(
+                "{} clone(s) could not be recovered (see above); the other clones were still \
+                 reported and acted on as asked — rerun once each failed clone can be read",
+                self.failed.len()
+            )
+        })
+    }
 }
 
 /// What one clone looked like to a rebind (#14357): enough to prove a move

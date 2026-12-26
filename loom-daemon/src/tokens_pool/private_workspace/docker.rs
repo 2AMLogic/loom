@@ -1317,8 +1317,10 @@ pub(super) fn recover_target(
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
     }
+    // The worker's own refusal, verbatim: the caller names the clone beside
+    // it (#17868). A fixed, non-secret cause, never Git's stderr (#17224).
     if let Some(error) = result["error"].as_str() {
-        bail!("private clone recovery refused: {error}");
+        bail!("{error}");
     }
     serde_json::from_value(result["outcome"].clone())
         .context("private workspace recover returned an invalid report")
