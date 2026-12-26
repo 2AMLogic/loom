@@ -302,6 +302,30 @@ fn a_real_tree_with_a_setsid_child_is_fully_stopped() {
     assert!(!pid_running(tree.pid()));
 }
 
+/// An exited, unreaped leader still accepts signals. Only a leader that was
+/// running beforehand counts as interrupted by the teardown.
+#[test]
+fn only_a_running_leader_counts_as_interrupted() {
+    for exited in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = OwnTree::spawn(dir.path());
+        let spec = tree.spec();
+        if exited {
+            send_signal(tree.pid(), libc::SIGKILL);
+            assert!(crate::sweep_registry::test_support::wait_for_condition(60_000, || {
+                !ProcSource::system().pid_running(tree.pid())
+            }));
+            // Its group still takes the forced stop's signal.
+            assert!(force_kill_group(&spec));
+        }
+        assert_eq!(leader_is_running(&spec), !exited && cfg!(target_os = "linux"));
+
+        let report = teardown_tree(&spec, Duration::from_millis(100));
+
+        assert_eq!(report.leader_interrupted, !exited, "{report:?}");
+    }
+}
+
 /// Reach (c), for real: a record whose start time is not the live process's
 /// signals nothing. The process (this test's own child) keeps running.
 #[test]

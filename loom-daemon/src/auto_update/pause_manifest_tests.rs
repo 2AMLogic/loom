@@ -88,7 +88,10 @@ fn doctor_grant_stop_evidence_distinguishes_a_roll_from_an_already_exited_proces
     let mut report = TeardownReport::default();
     item.record_doctor_stop(&report);
     assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
-    report.leader_signalled = true;
+    report.scope_stopped = true; // lingering children of an exited Doctor
+    item.record_doctor_stop(&report);
+    assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);
+    report.leader_interrupted = true;
     report.survivors.push(123);
     item.record_doctor_stop(&report);
     assert_eq!(item.roll_step_release().unwrap().doctor_stop, DoctorStop::Unconfirmed);

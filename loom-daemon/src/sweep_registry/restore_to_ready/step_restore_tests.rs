@@ -751,25 +751,31 @@ fn doctor_grant_roll_records_the_live_head_once_even_after_the_claim_and_lease_a
     use crate::auto_update::pause_manifest::ManifestItem;
     use crate::auto_update::pause_roll::teardown::TeardownReport;
     use crate::sweep_registry::roll_requeue::RollRequeueNotice;
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let head = "a".repeat(40);
-    let granted = "b".repeat(40); // A push reached the forge before handback.
-    let sweep = "step-doctor-17-42";
-    let receipt = format!("<!-- loom:doctor-cycle-grant consumed head={granted} routing=removed grant=3 -->\n<!-- loom:doctor-grant-dispatch sweep={sweep} -->");
-    let thread = root.join("thread");
-    std::fs::write(
-        &thread,
-        crate::comment_trust::records::with_fleet_author(
-            &serde_json::json!({"id": 8, "body": receipt}).to_string(),
-        ) + "\n",
-    )
-    .unwrap();
-    let gh = root.join("fake-gh");
-    std::fs::write(
-        &gh,
-        format!(
-            r#"#!/bin/bash
+    // A peer that already holds the Doctor lease must not lose the record.
+    for peer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let head = "a".repeat(40);
+        let granted = "b".repeat(40); // A push reached the forge before handback.
+        let sweep = "step-doctor-17-42";
+        let receipt = format!("<!-- loom:doctor-cycle-grant consumed head={granted} routing=removed grant=3 -->\n<!-- loom:doctor-grant-dispatch sweep={sweep} -->");
+        let thread = root.join("thread");
+        let mut seed = vec![serde_json::json!({"id": 8, "body": receipt})];
+        if peer {
+            seed.push(serde_json::json!({"id": 7, "updated_at": chrono::Utc::now().to_rfc3339(),
+            "body": "<!-- loom:pr-lease role=doctor host=peer-host sweep=step-doctor-17-99 step=doctor -->"}));
+        }
+        let seed: String = seed
+            .iter()
+            .map(|row| crate::comment_trust::records::with_fleet_author(&row.to_string()) + "\n")
+            .collect();
+        std::fs::write(&thread, &seed).unwrap();
+        let seeded = seed.lines().count();
+        let gh = root.join("fake-gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/bash
 case "$1 $2" in
   'repo view') echo fixture/roll ;;
   'api -X')
@@ -781,36 +787,37 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 "#,
-            author = crate::comment_trust::records::TEST_FLEET_AUTHOR,
-            thread = thread.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let registry = registry_with(&gh, root);
-    let mut item: ManifestItem = serde_json::from_value(serde_json::json!({
-        "id":sweep, "kind":"sweep", "repo":root, "disposition":"requeue", "status":"planned",
-        "pr":17, "step":"doctor", "pid":42,
-    }))
-    .unwrap();
-    let notice = RollRequeueNotice::default();
-    item.record_doctor_group_signal();
-    assert!(registry.roll_step_release(&mut item, &notice).is_err());
-    assert_eq!(std::fs::read_to_string(&thread).unwrap().lines().count(), 1);
-    // H5 reads the saved manifest and finds no residue of the signalled process.
-    let mut item: ManifestItem =
-        serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
-    item.record_doctor_stop(&TeardownReport::default());
-    for _ in 0..2 {
-        assert_eq!(registry.roll_step_release(&mut item, &notice).unwrap(), "none");
+                author = crate::comment_trust::records::TEST_FLEET_AUTHOR,
+                thread = thread.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = registry_with(&gh, root);
+        let mut item: ManifestItem = serde_json::from_value(serde_json::json!({
+            "id":sweep, "kind":"sweep", "repo":root, "disposition":"requeue", "status":"planned",
+            "pr":17, "step":"doctor", "pid":42,
+        }))
+        .unwrap();
+        let notice = RollRequeueNotice::default();
+        item.record_doctor_group_signal();
+        assert!(registry.roll_step_release(&mut item, &notice).is_err());
+        assert_eq!(std::fs::read_to_string(&thread).unwrap().lines().count(), seeded);
+        // H5 reads the saved manifest and finds no residue of the signalled process.
+        let mut item: ManifestItem =
+            serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
+        item.record_doctor_stop(&TeardownReport::default());
+        for _ in 0..2 {
+            assert_eq!(registry.roll_step_release(&mut item, &notice).unwrap(), "none");
+        }
+        let rows = std::fs::read_to_string(thread).unwrap();
+        assert_eq!(rows.lines().count(), seeded + 1, "replayed release must not post twice");
+        let posted: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            crate::champion_hold::doctor_grant::roll_head(posted["body"].as_str().unwrap(), 8),
+            Some(head.as_str())
+        );
     }
-    let rows = std::fs::read_to_string(thread).unwrap();
-    assert_eq!(rows.lines().count(), 2, "replayed release must not post twice");
-    let posted: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
-    assert_eq!(
-        crate::champion_hold::doctor_grant::roll_head(posted["body"].as_str().unwrap(), 8),
-        Some(head.as_str())
-    );
 }
 
 #[test]

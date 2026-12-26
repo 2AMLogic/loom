@@ -378,9 +378,8 @@ impl ManifestItem {
         let Ok(mut progress) = self.roll_step_release() else {
             return;
         };
-        let signalled = progress.doctor_stop == DoctorStop::GroupSignalled
-            || report.scope_stopped
-            || report.leader_signalled;
+        let signalled =
+            progress.doctor_stop == DoctorStop::GroupSignalled || report.leader_interrupted;
         if signalled || !report.survivors.is_empty() {
             progress.doctor_stop =
                 if signalled && report.survivors.is_empty() && report.reach_note.is_none() {

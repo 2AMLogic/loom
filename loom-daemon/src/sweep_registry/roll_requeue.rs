@@ -106,12 +106,12 @@ impl SweepRegistry {
         };
         let lease = self.roll_step_lease(number, role, &host, lease_id)?;
         // The receipt identifies the departing dispatch even when its claim
-        // and lease are already gone. The gather settles it under the Doctor
-        // lease. A live peer owns its own reservation.
+        // and lease are already gone. Record it under a live peer too: this
+        // release is not retried, and the record touches neither the peer's
+        // claim nor its lease. The gather settles it under the Doctor lease.
         if role == StepRole::Doctor
             && !closed
             && !crate::gitea_read::on_gitea(&self.config.workspace_root)
-            && !matches!(lease, StepLease::Peer)
         {
             self.record_doctor_roll(number, lease_id, progress.doctor_stop)?;
         }

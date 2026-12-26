@@ -121,8 +121,10 @@ pub struct TeardownReport {
     pub scope_note: Option<String>,
     /// Pids the tree kill signalled.
     pub pids: Vec<u32>,
-    /// The tree reaper delivered a stop or termination signal to the recorded leader.
-    pub leader_signalled: bool,
+    /// The recorded leader was running (not a zombie) before the first
+    /// signal, and the scope stop or tree reaper then reached it. A signal
+    /// alone proves nothing: an exited, unreaped child still accepts one.
+    pub leader_interrupted: bool,
     /// Pids still alive after the whole escalation.
     pub survivors: Vec<u32>,
     /// Why nothing, or less than the whole tree, was signalled: the recorded
@@ -531,6 +533,22 @@ pub fn force_kill_group(spec: &TreeSpec) -> bool {
     group_has_members(pgid) && send_group_signal(pgid, libc::SIGKILL)
 }
 
+/// Whether `spec`'s recorded leader is provably still running, without any
+/// external command: the evidence [`force_kill_group`] cannot give, since a
+/// zombie's group accepts its signal. `false` wherever that cannot be shown,
+/// including every platform where a zombie is not detectable.
+#[must_use]
+pub fn leader_is_running(spec: &TreeSpec) -> bool {
+    let recorded = spec.pid_started_at.or(spec.recorded_started_at);
+    cfg!(target_os = "linux")
+        && spec.pid.zip(recorded).is_some_and(|(pid, recorded)| {
+            let started = pid_identity::pid_start_wallclock(pid);
+            crate::live_claim::pid_is_live_process(pid)
+                && started.is_some()
+                && !pid_identity::pid_was_recycled(started, recorded)
+        })
+}
+
 /// Stop `spec`'s whole tree. Never fails: every leg is best-effort and the
 /// report says what is left.
 #[must_use]
@@ -560,11 +578,21 @@ pub fn teardown_tree_full(
         report
     };
 
+    // Read before any leg signals: the table has no zombies, so a leader
+    // that ended by itself is not in it.
+    let leader_was_running = spec.pid.is_some()
+        && source
+            .table()
+            .is_some_and(|procs| leader_state(spec, &procs) == Leader::Verified);
+
     if let Some(unit) = spec.scope_unit.as_deref() {
         let stopped = scope
             .map_or_else(|| Err("no systemd on this platform".to_string()), |ctl| ctl.stop(unit));
         match stopped {
-            Ok(()) => report.scope_stopped = true,
+            Ok(()) => {
+                report.scope_stopped = true;
+                report.leader_interrupted = leader_was_running;
+            }
             Err(why) => report.scope_note = Some(why),
         }
     }
@@ -619,9 +647,10 @@ pub fn teardown_tree_full(
             sleep: &std::thread::sleep,
         };
         let outcome = reap_tree(&tree, grace, &hooks);
-        report.leader_signalled = spec
-            .pid
-            .is_some_and(|pid| outcome.frozen.contains(&pid) || outcome.terminated.contains(&pid));
+        report.leader_interrupted |= leader_was_running
+            && spec.pid.is_some_and(|pid| {
+                outcome.frozen.contains(&pid) || outcome.terminated.contains(&pid)
+            });
         report.pids = pids;
         report.pids.extend(outcome.late_arrivals.iter().copied());
         // `kill(pid, 0)` still succeeds on a zombie, and the tree's leader is
