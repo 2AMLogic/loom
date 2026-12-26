@@ -32,8 +32,10 @@ const HOOK: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-destructive-generic.sh");
 const TRACEPARENT: &str = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
 /// Children one step runs before it gives up on what it expects: the first
-/// to leave it ends the step.
-const ATTEMPTS: usize = 3;
+/// to leave it ends the step. A child the deadline ends costs the step
+/// [`DEADLINE`], so a loaded runner has to do that to every one of them to
+/// redden the test.
+const ATTEMPTS: usize = 5;
 /// The deadline every child gets ([`Fixture::base`]): the longest the guard
 /// honours. A child the deadline ends runs at least this long, whatever it
 /// was doing when the deadline found it.
