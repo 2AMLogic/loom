@@ -1221,13 +1221,14 @@ fn a_replacement_grant_inherits_routing_from_an_unsettled_reservation() {
 #[test]
 fn a_replacement_at_the_pushed_head_inherits_the_interrupted_pass_inbox() {
     // The departing host may publish its roll record before or after a peer
-    // reserves the replacement; the inbox debt survives either order.
-    for roll_first in [true, false] {
-        replacement_inherits_inbox(roll_first);
+    // reserves the replacement; the inbox debt survives either order, and
+    // the operator deleting the original grant comment first.
+    for (roll_first, withdrawn) in [(true, false), (false, false), (true, true), (false, true)] {
+        replacement_inherits_inbox(roll_first, withdrawn);
     }
 }
 
-fn replacement_inherits_inbox(roll_first: bool) {
+fn replacement_inherits_inbox(roll_first: bool, withdrawn: bool) {
     let mut forge = FakeForge::capped(H1);
     let first = consume_with(&mut forge, 21, &grant(3, H1), &policy(), "first").unwrap();
     forge.head = Some(H2.into());
@@ -1239,9 +1240,12 @@ fn replacement_inherits_inbox(roll_first: bool) {
         assert_eq!(stale.len(), 1);
     }
 
+    if withdrawn {
+        forge.thread.retain(|row| row["id"] != 3);
+    }
     forge.thread.push(grant_record(100, H2));
     let next = consume_with(&mut forge, 21, &grant(100, H2), &policy(), "next").unwrap();
-    assert!(next.restore_routing);
+    assert!(next.restore_routing, "roll_first={roll_first} withdrawn={withdrawn}");
     if !roll_first {
         ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
     }

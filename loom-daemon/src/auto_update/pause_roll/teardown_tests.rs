@@ -404,15 +404,23 @@ esac
 }
 
 /// The CLI's SIGTERM exit is not a confirmed stop when the post-freeze read
-/// fails: a child forked since the first scan could still be running.
+/// fails: a child forked since the first scan could still be running. A `ps`
+/// that fails after printing some rows is as incomplete as a silent one.
 #[test]
 fn a_failed_post_freeze_read_is_reported_as_incomplete_reach() {
+    for partial in ["", "echo '1 0 1 S ?? 00:01 init'; "] {
+        failed_post_freeze_read(partial);
+    }
+}
+
+fn failed_post_freeze_read(partial: &str) {
     let report = stop_observed_opencode_from(false, false, |dir| ProcSource {
         ps: script(
             dir,
             "flaky-ps",
             &format!(
-                "echo x >> '{reads}'\n[ $(wc -l < '{reads}') -eq 2 ] && exit 1\nexec ps \"$@\"",
+                "echo x >> '{reads}'\n[ $(wc -l < '{reads}') -eq 2 ] && {{ {partial}exit 1; }}\n\
+                 exec ps \"$@\"",
                 reads = dir.join("reads").display()
             ),
         ),

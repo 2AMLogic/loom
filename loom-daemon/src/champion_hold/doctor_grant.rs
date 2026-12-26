@@ -353,8 +353,9 @@ pub fn read(
                 unspent.remove(&id);
             }
         } else if let Some((head, routing_removed, id)) = parse_consumed(body) {
-            // A completed pass or a roll's inbox obligation survives removal
-            // of the operator comment. A reservation alone confers no review.
+            // A completed pass, a roll, or an unsettled inbox obligation
+            // survives removal of the operator comment. Without the last, a
+            // replacement reservation could not inherit the routing.
             let known = unspent.remove(&id).is_some();
             let result = result_head(body);
             let comment = record["id"].as_u64().unwrap_or_default();
@@ -362,7 +363,8 @@ pub fn read(
                 && full_head(&head)
                 && id > 0
                 && comment > id
-                && (result.is_some()
+                && (routing_removed
+                    || result.is_some()
                     || no_fix_after(records, at, &head)
                     || records[at + 1..].iter().any(|r| {
                         r["body"]

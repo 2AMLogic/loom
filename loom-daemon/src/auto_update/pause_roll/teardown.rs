@@ -233,13 +233,17 @@ impl ProcSource {
         }
     }
 
-    /// The live process table, or `None` when `ps` could not be run or did
-    /// not answer within the timeout.
+    /// The live process table, or `None` when `ps` could not be run, did not
+    /// answer within the timeout, or exited unsuccessfully: a partial listing
+    /// could omit a live process, so it confirms nothing.
     #[must_use]
     pub fn table(&self) -> Option<Vec<Proc>> {
         let mut cmd = Command::new(&self.ps);
         cmd.args(["-axo", "pid=,ppid=,pgid=,stat=,tty=,etime=,command="]);
-        let (_, out) = run_bounded(cmd, self.timeout)?;
+        let (ok, out) = run_bounded(cmd, self.timeout)?;
+        if !ok {
+            return None;
+        }
         let procs = parse_ps(&String::from_utf8_lossy(&out), Utc::now());
         // An empty table is a failed read: this process is always in it.
         (!procs.is_empty()).then_some(procs)
@@ -621,7 +625,7 @@ pub fn teardown_tree_full(
         // can still be reached.
         let killed = force_kill_group(spec);
         report.reach_note = Some(format!(
-            "the process table could not be read within {}s; {}",
+            "the process table could not be read (`ps` failed or exceeded {}s); {}",
             source.timeout.as_secs(),
             if killed {
                 "sent SIGKILL to the process group only"
