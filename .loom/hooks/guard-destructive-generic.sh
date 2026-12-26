@@ -18039,6 +18039,104 @@ if worktree_isolation_guard_enabled && \
         return 1
     }
 
+    # ---------------------------------------------------------------------
+    # Symlinked escape from a worktree into the main checkout (#17917).
+    #
+    # The allows at (a)/(a2) in the target loop are LEXICAL: a target spelled
+    # inside a managed worktree, or under the inherited pin, is allowed before
+    # the main-root gate is reached. The kernel opens the PATH, though, and a
+    # symlink anywhere on it -- a directory link `escape-link -> <main>`, or a
+    # link in the final component -- moves the write to wherever it points:
+    # `<WT>/escape-link/f` was allowed while the kernel created `<main>/f`.
+    # The physical pass that lets the main-root gate see through a symlinked
+    # ancestor (#6684, #7945) lives in that gate's `*)` branch, which a target
+    # spelled inside a worktree never reaches.
+    #
+    # So before those allows, resolve the target's LANDING path and, when it
+    # sits in the main checkout outside every worktree, judge THAT path
+    # against the main-root gate instead of the spelling. This only adds
+    # denials: a landing path inside any worktree, under the pin, or outside
+    # the main checkout (a `/tmp` scratch link) keeps the allow it always had.
+    # A cross-worktree write through a link stays the documented design limit
+    # (#3719); under a valid pin the peer check above already denies it.
+    # ---------------------------------------------------------------------
+
+    # Landing path of an absolute, lexically-normalized path: _wt_physical_form
+    # (symlinked ANCESTORS, via `pwd -P`) plus the FINAL component when it is
+    # itself a symlink, followed hop by hop with `readlink <path>` -- not
+    # `readlink -f`, which macOS stock hosts lack -- and resolved again after
+    # each hop. _wt_physical_form walks up only to the deepest existing
+    # DIRECTORY, so a link to a file is otherwise left as an unresolved tail.
+    # Bounded like the kernel's own traversal, so a link loop cannot spin
+    # here. Prints nothing when no ancestor resolves.
+    _wt_landing_path() {
+        local _p="$1" _i=0 _l
+        [[ "$_p" == /* ]] || return 0
+        while [[ $_i -lt 40 ]]; do
+            _p=$(_wt_physical_form "$_p") || _p=""
+            [[ -n "$_p" ]] || return 0
+            # _wt_physical_form re-appends the tail unnormalized (a
+            # root-level ancestor comes back as `//x`).
+            _p=$(normalize_abs_path "$_p")
+            [[ -L "$_p" ]] || break
+            _l=$(readlink "$_p" 2>/dev/null) || _l=""
+            [[ -n "$_l" ]] || break
+            if [[ "$_l" == /* ]]; then _p="$_l"; else _p="${_p%/*}/$_l"; fi
+            _i=$((_i + 1))
+        done
+        printf '%s' "$_p"
+    }
+
+    # True, with the landing path in _WT_ESCAPE, when $1 lands in the MAIN
+    # CHECKOUT, outside every worktree. _WT_ESCAPE is empty whenever this
+    # returns 1.
+    _WT_ESCAPE=""
+    _wt_lands_in_main_checkout() {
+        local _p="$1"
+        _WT_ESCAPE=""
+        _WT_ESCAPE=$(_wt_landing_path "$_p") || _WT_ESCAPE=""
+        [[ -n "$_WT_ESCAPE" ]] || return 1
+        case "$_WT_ESCAPE" in
+            "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) : ;;
+            "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) : ;;
+            *) _WT_ESCAPE=""; return 1 ;;
+        esac
+        if _in_any_managed_worktree "$_WT_ESCAPE" || _wt_under_env_worktree "$_WT_ESCAPE"; then
+            _WT_ESCAPE=""
+            return 1
+        fi
+        return 0
+    }
+
+    # $1 = the lexically-normalized target, $2 = its raw (pre-normalization)
+    # spelling. True, with the landing path in _WT_ESCAPE, when the write
+    # lands in the main checkout outside every worktree -- which, $1 being
+    # inside a worktree or under the pin, only a symlink can bring about.
+    #
+    # The raw spelling is judged too, for the reason the peer check above
+    # judges it (_wt_no_dotdot): the kernel resolves `..` PHYSICALLY, through
+    # any symlink before it, while normalize_abs_path() pops it lexically, so
+    # `escape-link/../<main-basename>/f` is spelled inside the worktree and
+    # lands in the main checkout. That is emulated the same way: `cd -P` to
+    # the raw parent directory (the write itself needs it to exist) and
+    # re-append the final component.
+    _wt_symlink_escape() {
+        local _p="$1" _raw="${2:-$1}" _rd _rp
+        _WT_ESCAPE=""
+        [[ -n "$_WT_MAIN_ROOT" ]] || return 1
+        if _wt_lands_in_main_checkout "$_p" && [[ "$_WT_ESCAPE" != "$_p" ]]; then
+            return 0
+        fi
+        _WT_ESCAPE=""
+        _wt_no_dotdot "$_raw" && return 1
+        _rd="${_raw%/*}"
+        [[ -n "$_rd" ]] || _rd="/"
+        _rp=$(cd -P "$_rd" 2>/dev/null && pwd -P) || _rp=""
+        [[ -n "$_rp" ]] || return 1
+        _wt_lands_in_main_checkout "${_rp%/}/${_raw##*/}" || return 1
+        return 0
+    }
+
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     _write_target_count=0
     while IFS=$'\037' read -r _write_alt _wcwd _wtarget; do
@@ -18390,12 +18488,21 @@ if worktree_isolation_guard_enabled && \
 
         # (a) Already inside some managed worktree -> allow. This is exactly
         # where a builder is supposed to write.
-        _in_any_managed_worktree "$_wabs" && continue
-
+        #
         # (a2) Inside the worktree this session is explicitly pinned to via
         # LOOM_WORKTREE_PATH -> allow, matching guard-worktree-paths.sh's
         # fast path (#7415; see _wt_under_env_worktree's doc comment).
-        _wt_under_env_worktree "$_wabs" && continue
+        #
+        # Both are LEXICAL allows. A symlink on the path carries the write to
+        # wherever it points (#17917), so a target whose landing path is in
+        # the main checkout, outside every worktree, is judged by the
+        # main-root gate below on that path instead of being allowed here.
+        _wsymnote=""
+        if _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; then
+            _wt_symlink_escape "$_wabs" "$_wraw" || continue
+            _wsymnote=" (a symlink on the path lands the write there: it is spelled '${_wabs}' inside a worktree, #17917)"
+            _wabs="$_WT_ESCAPE"
+        fi
 
         # Not under any worktree. If it's also not under the main checkout,
         # there is nothing this guard protects (e.g. /tmp scratch) -> allow.
@@ -18466,7 +18573,7 @@ if worktree_isolation_guard_enabled && \
             if [[ "$_wopaque" -eq 1 ]]; then
                 deny "BLOCKED: this interpreter heredoc (python/perl/ruby/node <<EOF) performs a file write whose target this guard cannot determine from the script body, so it is treated as writing to the working directory '${_wabs}' — which resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), and a Loom-managed worktree exists elsewhere in this repository (#722). The script may well write somewhere else; the guard fails closed because it does not parse paths out of arbitrary source. Run it from your issue worktree ($(_wt_worktree_hint)), write the file with the Write tool, or use a literal-path non-heredoc form. ${_WT_OPTOUT_HINT} (#4178)" "worktree-write-confinement-opaque-heredoc"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
             fi
-            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
+            deny "BLOCKED: Bash-tool write to '${_wabs}' resolves to the main repository checkout ('${_WT_MAIN_ROOT}')${_wsymnote}, but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). This is a worktree-isolation bypass via Bash redirection/tee/sed -i/cp/mv/mkdir — do NOT retry the write through Bash. cd into your issue worktree ($(_wt_worktree_hint)) and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4178)" "worktree-write-confinement"  # scan-reads: COMMAND_ASK_SCAN,COMMAND_WT_MKTEMP_SCAN
         fi
     done <<< "$WRITE_TARGETS"
 fi
