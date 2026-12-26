@@ -930,7 +930,8 @@ fn judge_pool_recovery(runtime: &str) {
         "sonnet",
         json!({"claude": 1, "codex/gpt-6.2-astra": 899, "opencode:quick-flash": 50}),
     );
-    // The reported Judge configuration falls back to Claude alone on attempt two.
+    // The reported Judge configuration falls back to Claude alone on attempt two,
+    // a table only a role tick draws (#17838).
     config["runtimes"]["roleDraw"]["judge"]
         .as_array_mut()
         .unwrap()
@@ -975,9 +976,9 @@ fn judge_pool_recovery(runtime: &str) {
     }
 
     use crate::runtime_preference::role_draw::attempts;
+    // Leave the Judge tick on attempt two for the rest of the test: the step
+    // probe and the step launch below must both still draw attempt one (#17838).
     attempts::record_failure(root, "judge");
-    assert_eq!(judge_draw(root, &registry, pr), None, "attempt two allows only Claude");
-    attempts::record_success(root, "judge");
     assert!(
         registry
             .lock()

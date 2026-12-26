@@ -46,6 +46,16 @@ fn prompt_stdin(prompt: &str) -> Result<Stdio, LaunchError> {
 /// (78) at launch construction rather than being passed through.
 const KIMI_THINKING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// OpenCode caps one assistant message (reasoning included) at
+/// `min(model.limit.output, this) || this`, defaulting to 32000 (#17836; read
+/// from the pinned 1.19.6). Reasoning alone could spend that, ending the step
+/// with no tool call.
+const OPENCODE_OUTPUT_TOKEN_MAX_ENV: &str = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX";
+
+/// What Loom sets it to for `zai-coding-plan`: z.ai's documented default
+/// `max_tokens` for GLM-5.x (maximum 131072). Other providers are unchanged.
+const ZAI_CODING_PLAN_OUTPUT_TOKEN_MAX: &str = "65536";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Harness {
     Pi,
@@ -211,6 +221,14 @@ impl Harness {
                     (_, None) => {
                         command.args(["--model", &model]);
                     }
+                }
+                // Keyed on the provider, not the profile, so a model override or
+                // a qualified `provider/model` pin is covered. An inherited
+                // value wins.
+                if selection.provider == "zai-coding-plan"
+                    && super::nonempty_env(OPENCODE_OUTPUT_TOKEN_MAX_ENV).is_none()
+                {
+                    command.env(OPENCODE_OUTPUT_TOKEN_MAX_ENV, ZAI_CODING_PLAN_OUTPUT_TOKEN_MAX);
                 }
                 if options.skip_permissions {
                     if prompt.is_none() {

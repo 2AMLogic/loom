@@ -1598,3 +1598,42 @@ fn replay_qualification_refuses_before_launch_for_either_role() {
         assert!(!gh_calls.exists());
     }
 }
+
+/// #17836: z.ai coding-plan launches raise OpenCode's 32000 per-message output
+/// cap, however the model was chosen; every other launch is left alone.
+#[test]
+fn opencode_zai_coding_plan_launches_raise_the_output_token_cap() {
+    const KEY: &str = "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX";
+    let d = tempfile::tempdir().unwrap();
+    let launch = |runtime: &str, args: &[&str], inherited: Option<&str>| {
+        let mut c = worker(d.path(), runtime);
+        c.env_remove(KEY).env("FIXTURE_PRINT_ENV", KEY).args(args);
+        if let Some(value) = inherited {
+            c.env(KEY, value);
+        }
+        let out = c.args(["-p", "hello"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let carries = |text: &str, value: &str| {
+        let want = format!("child_env {KEY}={value}");
+        assert!(text.lines().any(|line| line == want), "want {want:?} in {text}");
+    };
+
+    // The bundled default profile, and a qualified pin that skips profiles.
+    carries(&launch("opencode", &[], None), "65536");
+    carries(&launch("opencode", &["--model", "zai-coding-plan/glm-5.4"], None), "65536");
+    // Another provider, and another harness on the same z.ai profile.
+    carries(&launch("opencode", &["--model", "example/model-v2"], None), "");
+    carries(&launch("pi", &[], None), "");
+    // An explicit value in the launching environment is not overwritten.
+    carries(&launch("opencode", &[], Some("48000")), "48000");
+
+    config(
+        d.path(),
+        serde_json::json!({"runtimes": {"modelProfileOverrides": {"zai-full": {"model": "glm-5.4"}}}}),
+    );
+    let text = launch("opencode", &["--profile", "zai-full"], None);
+    assert!(text.contains("arg=\"zai-coding-plan/glm-5.4\""), "{text}");
+    carries(&text, "65536");
+}
