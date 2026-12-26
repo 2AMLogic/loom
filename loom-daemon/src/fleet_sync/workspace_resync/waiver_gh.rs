@@ -488,12 +488,14 @@ fn pin_blob(
     mut read_link: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let mut dirs = vec![root.to_string()];
+    // Only components introduced by a link must exist. Once a linked .loom
+    // directory resolves, its listing can still omit the optional pin file.
     let mut pending: Vec<_> = crate::resync_pin::IGNORE_FILE
         .rsplit('/')
-        .map(str::to_owned)
+        .map(|name| (name.to_owned(), false))
         .collect();
     let mut links = 0;
-    while let Some(name) = pending.pop() {
+    while let Some((name, required)) = pending.pop() {
         match name.as_str() {
             "" | "." => continue,
             ".." => {
@@ -507,10 +509,10 @@ fn pin_blob(
         }
         let tree = dirs.last().expect("root tree is always in the stack");
         let Some(entry) = tree_entry(read_tree(tree)?, &name)? else {
-            return if links == 0 {
-                Ok(None)
-            } else {
+            return if required {
                 Err("pin file symlink is dangling".into())
+            } else {
+                Ok(None)
             };
         };
         if entry.sha.is_empty() {
@@ -529,7 +531,7 @@ fn pin_blob(
                         "pin file symlink has an invalid target within the commit tree".into()
                     );
                 }
-                pending.extend(target.rsplit('/').map(str::to_owned));
+                pending.extend(target.rsplit('/').map(|name| (name.to_owned(), true)));
             }
             ("blob", "100644" | "100755") if pending.is_empty() => return Ok(Some(entry.sha)),
             _ => return Err("pin file does not resolve to a regular file".into()),
@@ -845,6 +847,34 @@ exit 1
             assert!(tree_mode("old", "tag", |_| Ok(listing.clone())).is_err(), "{listing}");
         }
         assert!(tree_mode("old", "tag", |_| Err("HTTP 404".into())).is_err());
+    }
+
+    #[test]
+    fn linked_pin_directory_distinguishes_an_optional_file_from_a_dangling_link() {
+        let resolve = |entries: serde_json::Value| {
+            pin_blob(
+                "head",
+                |tree| match tree {
+                    "head" => Ok(json!({"truncated": false, "tree": [
+                        {"path": ".loom", "type": "blob", "mode": "120000", "sha": "dir-link"},
+                        {"path": "managed", "type": "tree", "mode": "040000", "sha": "managed-tree"}
+                    ]})),
+                    "managed-tree" => Ok(json!({"truncated": false, "tree": entries})),
+                    _ => Err(format!("unexpected tree {tree}")),
+                },
+                |oid| match oid {
+                    "dir-link" => Ok("managed".into()),
+                    "pin-link" => Ok("pins.txt".into()),
+                    _ => Err(format!("unexpected link {oid}")),
+                },
+            )
+        };
+        assert_eq!(resolve(json!([])), Ok(None));
+        let link =
+            json!({"path": "resync-ignore", "type": "blob", "mode": "120000", "sha": "pin-link"});
+        assert_eq!(resolve(json!([link])), Err("pin file symlink is dangling".into()));
+        let file = json!({"path": "pins.txt", "type": "blob", "mode": "100644", "sha": "pin"});
+        assert_eq!(resolve(json!([link, file])), Ok(Some("pin".into())));
     }
 
     #[test]

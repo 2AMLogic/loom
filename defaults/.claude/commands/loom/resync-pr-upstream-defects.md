@@ -82,13 +82,23 @@ _resync_blob_mode() {
   [[ "$t" == blob ]] && printf '%s\n' "$m"
 }
 
-# Read a regular pin file, resolving any symlink inside the commit tree.
-_resync_pin_contents() {
+# Resolve a path inside the commit to a tree or blob.
+_resync_pin_object() {
   local entry oid kind
-  entry="$(printf '%s\n' "$2:.loom/resync-ignore" \
-    | git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' --follow-symlinks)" || return 1
+  entry="$(git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' --follow-symlinks <<<"$2")" || return 1
   read -r oid kind <<<"$entry"
-  [[ "$oid" =~ ^[0-9a-f]{40,64}$ && "$kind" == blob ]] || return 1
+  [[ "$oid" =~ ^[0-9a-f]{40,64}$ && "$kind" == "$3" ]] || return 1
+  printf '%s\n' "$oid"
+}
+
+# Git reports "dangling" for both a missing file under a linked directory
+# and a broken pin link. Only the directory listing can prove absence.
+_resync_pin_contents() {
+  local tree entry oid
+  tree="$(_resync_pin_object "$1" "$2:.loom" tree)" || return 1
+  entry="$(git -C "$1" ls-tree "$tree" -- resync-ignore)" || return 1
+  [[ -n "$entry" ]] || return 0
+  oid="$(_resync_pin_object "$1" "$2:.loom/resync-ignore" blob)" || return 1
   git -C "$1" cat-file blob "$oid"
 }
 
@@ -147,7 +157,7 @@ _resync_retired_hit() {
 # every write lands under the scratch directory. Any read, parse or provenance
 # failure fails: the caller reads that as dirty.
 _resync_settings_wiring() {
-  local rel root base lib head hooks scratch name mode rev rc=1
+  local rel root base lib head hooks scratch name mode rev cmp_rc rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
@@ -174,7 +184,13 @@ _resync_settings_wiring() {
         printf '.claude/settings.json: cannot prove symlinked hook .loom/hooks/%s\n' "$name" >&2
         exit 1
       fi
-      if ! cmp -s "$hooks/$name" "$rel/defaults/hooks/$name"; then
+      cmp_rc=0
+      cmp -s "$hooks/$name" "$rel/defaults/hooks/$name" || cmp_rc=$?
+      if (( cmp_rc > 1 )); then
+        printf '.claude/settings.json: could not compare .loom/hooks/%s with the release\n' "$name" >&2
+        exit 1
+      fi
+      if (( cmp_rc == 1 )); then
         # A differing script is the repo's own only if a pin the repo already
         # had (the commit's pin file at the base AND at HEAD, never the
         # checkout's) names it and it is a regular file in both trees: the

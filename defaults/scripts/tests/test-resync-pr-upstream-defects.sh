@@ -191,6 +191,31 @@ last() { printf '%s\n' "$1" | tail -n1 | cut -d= -f2; }
 # cls_of <scope-output> <path> -- the class the classifier gave <path>
 cls_of() { grep -F "	$2" <<<"$1" | head -n1 | cut -f1; }
 
+# A committed directory link may lead to a directory with no optional pin file.
+# Git reports "dangling" for the full path in that case and for a broken pin link.
+linked="$WORKDIR/linked-loom"
+mkdir -p "$linked/managed" "$linked/.claude"
+git -C "$linked" init -q -b main
+ln -s managed "$linked/.loom"
+printf 'managed\n' > "$linked/managed/README.md"
+printf 'old\n' > "$linked/.claude/README.md"
+git -C "$linked" add -A
+git -C "$linked" commit -qm base
+cp "$REL/defaults/.claude/README.md" "$linked/.claude/README.md"
+git -C "$linked" commit -qam resync
+readme_change=$'modified\t.claude/README.md'
+OUT="$(scope "$linked" "$readme_change")"
+assert_eq PAYLOAD "$(cls_of "$OUT" .claude/README.md)" "a linked .loom without a pin file leaves the README as payload"
+assert_eq clean "$(last "$OUT")" "an absent optional pin file under a linked .loom stays clean"
+ln -s missing "$linked/managed/resync-ignore"
+git -C "$linked" add -f managed/resync-ignore
+git -C "$linked" commit -qm "dangling pin link"
+assert_eq dirty "$(last "$(scope "$linked" "$readme_change")")" "a dangling pin link under a linked .loom holds the proof"
+printf '.claude/README.md\n' > "$linked/managed/missing"
+git -C "$linked" add managed/missing
+git -C "$linked" commit -qm "resolve pin link"
+assert_eq REPO_OWNED "$(cls_of "$(scope "$linked" "$readme_change")" .claude/README.md)" "a resolved pin through both links still holds the README"
+
 CLEAN=$'modified\t.loom/hooks/guard.sh\nadded\t.loom/scripts/tool.sh\nremoved\t.loom/scripts/status.sh\nremoved\t.loom/hooks/old.sh\nmodified\t.loom/roles/judge.md\nadded\t.agents/skills/loom-judge/SKILL.md\nmodified\t.claude/README.md\nmodified\t.github/CONFIGURATION.md\nmodified\t.loom/install-metadata.json\nmodified\t.gitignore\nadded\t.loom/AGENTS.md\nmodified\t.loom/CLAUDE.md'
 OUT="$(scope "$HEADROOT" "$CLEAN")"
 assert_eq clean "$(last "$OUT")" "a faithful resync diff is clean"
@@ -452,6 +477,18 @@ JSON
         assert_eq clean "$(last "$OUT")" "$hookpin: the diff is clean"
     done
     pinned_copy pinned "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    # Simulate a release read error for this otherwise admissible pinned hook.
+    OUT="$(
+        cmp() {
+            if [[ "$3" == "$REL6/defaults/hooks/guard-worktree-paths.sh" ]]; then
+                return 2
+            fi
+            command cmp "$@"
+        }
+        swp pinned "$SETLIST"
+    )"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "a pin cannot excuse a failed release hook comparison"
+    assert_eq dirty "$(last "$OUT")" "a comparison error holds the settings proof"
     # The proof must account for an unchanged, differing hook even when the
     # head settings omit its entry and another differing hook has a valid pin.
     variant incomplete 'del(.hooks.SessionStart)'
