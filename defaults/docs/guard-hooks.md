@@ -1254,12 +1254,17 @@ worktree, or under the pin, was allowed before the main-root gate ran. The
 kernel opens the path, though, so a symlink anywhere on it — a directory link
 `escape-link -> <main>`, or a link in the final component — moved the write
 into the main checkout uncaught (`printf x > escape-link/f` created
-`<main>/f`). The Bash check now resolves the target's landing path (ancestors
-through `pwd -P`, a final-component link through `readlink`, and the kernel's
-physical `..` resolution) and, when it lands in the main checkout outside
+`<main>/f`). The Bash check now resolves the target's landing path one
+component at a time, as the kernel does (a link is expanded where it is met,
+and `..` pops the physical directory) and, when it lands in the main checkout
+outside
 every worktree, denies it as the same `worktree-write-confinement` bypass.
 That matches the Edit/Write guard, whose `loom_canonical_path` already saw
-through the link. Only denials are added: a link to a directory in the same
+through the link. A final-component link is followed only by a write that
+goes through it (redirect, `tee`, `cp`, `sed --follow-symlinks`); `mv` and
+`sed -i` replace the entry itself (`mv` onto a link to a directory still
+moves into it). A `..` spelling that collapses out of a worktree but lands
+inside it now allows. A link to a directory in the same
 worktree, or to `/tmp` scratch, keeps allowing, and a link to a *peer*
 worktree stays the cross-worktree limit (the `#694` peer deny under a valid
 pin). The links `loom-daemon worktree-link` provisions (`node_modules`,

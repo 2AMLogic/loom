@@ -166,8 +166,8 @@ assert_deny_tag_env "tee onto a FILE link denies" \
     "$SYM_PIN" 'printf x | tee file-link' worktree-write-confinement "$SYM_WT1"
 assert_deny_tag_env "cp onto a FILE link denies" \
     "$SYM_PIN" 'cp src/existing.txt file-link' worktree-write-confinement "$SYM_WT1"
-assert_deny_tag_env "sed -i on a FILE link denies" \
-    "$SYM_PIN" 'sed -i s/a/b/ file-link' worktree-write-confinement "$SYM_WT1"
+assert_deny_tag_env "sed -i --follow-symlinks on a FILE link denies" \
+    "$SYM_PIN" 'sed -i --follow-symlinks s/a/b/ file-link' worktree-write-confinement "$SYM_WT1"
 
 echo ""
 echo -e "${YELLOW}--- \`..\` through the link: the kernel resolves it PHYSICALLY ---${NC}"
@@ -275,6 +275,52 @@ assert_deny_reason_matches_env "the deny reason names where the write lands and 
     "$SYM_PIN" 'printf x > escape-rel/out.txt' \
     "write to '$SYM_REPO/out.txt' resolves to the main repository checkout .*a symlink on the path lands the write there.*'$SYM_WT1/escape-rel/out.txt'" \
     "$SYM_WT1"
+
+echo ""
+echo -e "${YELLOW}--- replacing a link is not writing through it ---${NC}"
+# =========================================================================
+# rename(2) and \`sed -i\` swap the directory entry; the link's target is left
+# alone. A link ANCESTOR is followed all the same.
+ln -s "$SYM_REPO/node_modules" "$SYM_WT1/dir-link"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    assert_allow_env "$_tag: mv ONTO a file link replaces the local entry" \
+        "$_pin" 'mv src/existing.txt file-link' "$SYM_WT1"
+    assert_allow_env "$_tag: mv OF a file link renames the local entry" \
+        "$_pin" 'mv file-link src/renamed' "$SYM_WT1"
+    assert_allow_env "$_tag: mv OF a directory link renames the local entry" \
+        "$_pin" 'mv dir-link src/renamed-dir' "$SYM_WT1"
+    assert_allow_env "$_tag: sed -i on a file link replaces the local entry" \
+        "$_pin" 'sed -i s/a/b/ file-link' "$SYM_WT1"
+    assert_deny_tag_env "$_tag: mv ONTO a directory link moves INTO the main checkout" \
+        "$_pin" 'mv src/existing.txt dir-link' worktree-write-confinement "$SYM_WT1"
+    assert_deny_tag_env "$_tag: mv OF 'dir-link/' follows the link" \
+        "$_pin" 'mv dir-link/ src/moved' worktree-write-confinement "$SYM_WT1"
+    assert_deny_tag_env "$_tag: mv through a link ancestor denies" \
+        "$_pin" 'mv src/existing.txt escape-abs/README.fixture' worktree-write-confinement "$SYM_WT1"
+    assert_deny_tag_env "$_tag: sed -i through a link ancestor denies" \
+        "$_pin" 'sed -i s/a/b/ escape-abs/README.fixture' worktree-write-confinement "$SYM_WT1"
+    assert_deny_tag_env "$_tag: a redirect after sed -i on the same link still denies" \
+        "$_pin" 'sed -i s/a/b/ src/existing.txt > file-link' worktree-write-confinement "$SYM_WT1"
+done
+
+echo ""
+echo -e "${YELLOW}--- \`..\` is resolved in traversal order: same-worktree spellings allow ---${NC}"
+# =========================================================================
+# A link to a directory two levels down, so lexical and physical \`..\` differ.
+mkdir -p "$SYM_WT1/src/a/deep"
+: > "$SYM_WT1/src/settings"
+ln -s src/a/deep "$SYM_WT1/deep-link"
+ln -s deep-link/../../settings "$SYM_WT1/settings-link"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    assert_allow_env "$_tag: \`..\` after a directory alias in the operand" \
+        "$_pin" 'printf x > deep-link/../../settings' "$SYM_WT1"
+    assert_allow_env "$_tag: \`..\` after a directory alias in a file link's target" \
+        "$_pin" 'printf x > settings-link' "$SYM_WT1"
+    assert_allow_env "$_tag: a \`cd\` argument's \`..\` is logical, as bash's cd is" \
+        "$_pin" 'cd dir-link/.. && printf x > src/out.txt' "$SYM_WT1"
+done
 
 echo ""
 echo -e "${YELLOW}--- characterization: a link staged in the SAME command is not seen (#17922) ---${NC}"

@@ -14710,14 +14710,16 @@ function rw_target(j, rw,   op) {
     return op
 }
 # extra=1 marks a record that does not count toward the consumer target limit.
-function emit_write_target(cwds, raw, extra,   ids, count, k, target) {
+# how is the final-symlink mode appended to the first field (#17917, see
+# _wt_landing_path): "" writes through the link, "d" and "s" replace it.
+function emit_write_target(cwds, raw, extra, how,   ids, count, k, target) {
     target = resolve_var_q(raw)
     if (cwds == UNK || cwds == "") {
-        print extra + 0 SEP cwds SEP target
+        print (extra + 0) how SEP cwds SEP target
         return
     }
     count = split(cwds, ids, " ")
-    for (k = 1; k <= count; k++) print (extra || k > 1) SEP write_path[ids[k]] SEP target
+    for (k = 1; k <= count; k++) print (extra || k > 1) how SEP write_path[ids[k]] SEP target
 }
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
@@ -15723,7 +15725,7 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
 }
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
-function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip) {
+function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how) {
     if (verb == "tee") {
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
@@ -15788,6 +15790,8 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         have_script = 0
         end_opts = 0
         sed_skip = 1
+        # `sed -i` renames a new file over a link unless told to follow it.
+        sed_how = "s"
         nf = 0
         delete nfargs
         for (j = first_operand; j <= m; j++) {
@@ -15808,6 +15812,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 bare_i_pending = 0
                 continue
             }
+            if (toks[j] ~ /^--fo/) sed_how = ""
             if (toks[j] == "-i") { has_i = 1; bare_i_pending = 1; continue }
             if (toks[j] ~ /^-i/) has_i = 1
             # Script options (#11074): `-e`/`-f`/`--expression`/`--file`
@@ -15845,7 +15850,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         # suffix token (sed_skip == 2 -> 1) is left to skip.
         if (have_script) sed_skip = (sed_skip == 2) ? 1 : 0
         if (has_i && nf > sed_skip) {
-            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j])
+            for (j = sed_skip + 1; j <= nf; j++) emit_write_target(curcwd, nfargs[j], 0, sed_how)
         }
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
@@ -15932,13 +15937,13 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
             nfargs[nf] = toks[j]
             nfsuffix[nf] = (j == suffix_at)
         }
-        if (nf >= 2) emit_write_target(curcwd, nfargs[nf])
+        if (nf >= 2) emit_write_target(curcwd, nfargs[nf], 0, verb == "mv" ? "d" : "")
         # `mv` also REMOVES every source, so each is a write target too
         # (#17058); a `cp` source is only read. Sources are marked extra so
         # they never push another target past the limit.
         if (verb == "mv") {
             for (j = 1; j < nf; j++) {
-                if (!nfsuffix[j]) emit_write_target(curcwd, nfargs[j], 1)
+                if (!nfsuffix[j]) emit_write_target(curcwd, nfargs[j], 1, "s")
             }
         }
     } else if (verb == "mkdir") {
@@ -18061,87 +18066,72 @@ if worktree_isolation_guard_enabled && \
     # (#3719); under a valid pin the peer check above already denies it.
     # ---------------------------------------------------------------------
 
-    # Landing path of an absolute, lexically-normalized path: _wt_physical_form
-    # (symlinked ANCESTORS, via `pwd -P`) plus the FINAL component when it is
-    # itself a symlink, followed hop by hop with `readlink <path>` -- not
-    # `readlink -f`, which macOS stock hosts lack -- and resolved again after
-    # each hop. _wt_physical_form walks up only to the deepest existing
-    # DIRECTORY, so a link to a file is otherwise left as an unresolved tail.
-    # Bounded like the kernel's own traversal, so a link loop cannot spin
-    # here. Prints nothing when no ancestor resolves.
-    _wt_landing_path() {
-        local _p="$1" _i=0 _l
-        [[ "$_p" == /* ]] || return 0
-        while [[ $_i -lt 40 ]]; do
-            _p=$(_wt_physical_form "$_p") || _p=""
-            [[ -n "$_p" ]] || return 0
-            # _wt_physical_form re-appends the tail unnormalized (a
-            # root-level ancestor comes back as `//x`).
-            _p=$(normalize_abs_path "$_p")
-            [[ -L "$_p" ]] || break
-            _l=$(readlink "$_p" 2>/dev/null) || _l=""
-            [[ -n "$_l" ]] || break
-            if [[ "$_l" == /* ]]; then _p="$_l"; else _p="${_p%/*}/$_l"; fi
-            _i=$((_i + 1))
-        done
-        printf '%s' "$_p"
-    }
-
-    # True, with the landing path in _WT_ESCAPE, when $1 lands in the MAIN
-    # CHECKOUT, outside every worktree. _WT_ESCAPE is empty whenever this
-    # returns 1.
-    _WT_ESCAPE=""
-    _wt_lands_in_main_checkout() {
-        local _p="$1"
-        _WT_ESCAPE=""
-        _WT_ESCAPE=$(_wt_landing_path "$_p") || _WT_ESCAPE=""
-        [[ -n "$_WT_ESCAPE" ]] || return 1
-        case "$_WT_ESCAPE" in
-            "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) : ;;
-            "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) : ;;
-            *) _WT_ESCAPE=""; return 1 ;;
-        esac
-        if _in_any_managed_worktree "$_WT_ESCAPE" || _wt_under_env_worktree "$_WT_ESCAPE"; then
-            _WT_ESCAPE=""
-            return 1
-        fi
-        return 0
-    }
-
-    # $1 = the lexically-normalized target, $2 = its raw (pre-normalization)
-    # spelling. True, with the landing path in _WT_ESCAPE, when the write
-    # lands in the main checkout outside every worktree -- which, $1 being
-    # inside a worktree or under the pin, only a symlink can bring about.
+    # Landing path of an absolute path AS SPELLED, resolved one component at a
+    # time in the kernel's traversal order: a link is expanded where it is met,
+    # and `..` then pops the PHYSICAL directory reached so far. Never feed it a
+    # normalize_abs_path() result -- lexical `..` collapsing names another file.
     #
-    # The raw spelling is judged too, for the reason the peer check above
-    # judges it (_wt_no_dotdot): the kernel resolves `..` PHYSICALLY, through
-    # any symlink before it, while normalize_abs_path() pops it lexically, so
-    # `escape-link/../<main-basename>/f` is spelled inside the worktree and
-    # lands in the main checkout. That is emulated the same way: `cd -P` to
-    # the raw parent directory (the write itself needs it to exist) and
-    # re-append the final component.
+    # $2 says what the command does with a symlink in the FINAL component
+    # (links before it are always followed, as is one spelled `link/`):
+    #   ''  writes through it (redirect, tee, cp, sed --follow-symlinks)
+    #   d   replaces it, unless it names a directory to move into (mv dest)
+    #   s   replaces or removes the link itself (mv source, sed -i)
+    #
+    # Sets _WT_LANDING, empty on a link loop (bounded like the kernel's own
+    # traversal). Forks only to `readlink` a link -- without `-f`, which macOS
+    # stock hosts lack.
+    _WT_LANDING=""
+    _wt_landing_path() {
+        local _rest="$1" _mode="${2:-}" _out="" _c _more _l _hops=0
+        _WT_LANDING=""
+        [[ "$_rest" == /* ]] || return 0
+        while [[ -n "$_rest" ]]; do
+            _c="${_rest%%/*}"
+            _more=""
+            if [[ "$_rest" == */* ]]; then _rest="${_rest#*/}"; _more=1; else _rest=""; fi
+            case "$_c" in
+                ''|.) continue ;;
+                ..) _out="${_out%/*}"; continue ;;
+            esac
+            if [[ -L "$_out/$_c" ]] && [[ -n "$_more" || -z "$_mode" || ( "$_mode" == d && -d "$_out/$_c" ) ]]; then
+                _hops=$((_hops + 1))
+                [[ $_hops -le 40 ]] || return 0
+                _l=$(readlink "$_out/$_c" 2>/dev/null) || _l=""
+                [[ -n "$_l" ]] || return 0
+                [[ "$_l" == /* ]] && _out=""
+                _rest="$_l${_more:+/$_rest}"
+                continue
+            fi
+            _out="$_out/$_c"
+        done
+        _WT_LANDING="${_out:-/}"
+    }
+
+    # $1 = the target as the kernel receives it, $2 = the final-component mode
+    # above. True, with the landing path in _WT_ESCAPE, when the write lands in
+    # the MAIN CHECKOUT outside every worktree -- which, for a target spelled
+    # inside a worktree or under the pin, only a symlink can bring about.
+    _WT_ESCAPE=""
     _wt_symlink_escape() {
-        local _p="$1" _raw="${2:-$1}" _rd _rp
         _WT_ESCAPE=""
         [[ -n "$_WT_MAIN_ROOT" ]] || return 1
-        if _wt_lands_in_main_checkout "$_p" && [[ "$_WT_ESCAPE" != "$_p" ]]; then
-            return 0
-        fi
-        _WT_ESCAPE=""
-        _wt_no_dotdot "$_raw" && return 1
-        _rd="${_raw%/*}"
-        [[ -n "$_rd" ]] || _rd="/"
-        _rp=$(cd -P "$_rd" 2>/dev/null && pwd -P) || _rp=""
-        [[ -n "$_rp" ]] || return 1
-        _wt_lands_in_main_checkout "${_rp%/}/${_raw##*/}" || return 1
-        return 0
+        _wt_landing_path "$1" "${2:-}"
+        case "$_WT_LANDING" in
+            "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) : ;;
+            "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) : ;;
+            *) return 1 ;;
+        esac
+        _in_any_managed_worktree "$_WT_LANDING" && return 1
+        _wt_under_env_worktree "$_WT_LANDING" && return 1
+        _WT_ESCAPE="$_WT_LANDING"
     }
 
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     _write_target_count=0
     while IFS=$'\037' read -r _write_alt _wcwd _wtarget; do
         # Count each target once, even if several reachable directories emit it.
-        if [[ "$_write_alt" == 0 ]]; then
+        # The first field is that flag plus the final-symlink mode (#17917).
+        if [[ "$_write_alt" == 0* ]]; then
             ((_write_target_count += 1))
             [[ "$_write_target_count" -le 20 ]] || break
         fi
@@ -18498,10 +18488,24 @@ if worktree_isolation_guard_enabled && \
         # the main checkout, outside every worktree, is judged by the
         # main-root gate below on that path instead of being allowed here.
         _wsymnote=""
+        # The kernel's spelling: bash's `cd` is logical, so a `..` in the
+        # tracked cwd collapses lexically; one in the target does not.
+        _wkern="$_wraw"
+        if [[ "$_wclassify" != /* ]] && ! _wt_no_dotdot "$_wcwdclassify"; then
+            _wkern="$(normalize_abs_path "$_wcwdclassify")/$_wclassify"
+        fi
         if _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; then
-            _wt_symlink_escape "$_wabs" "$_wraw" || continue
+            _wt_symlink_escape "$_wkern" "${_write_alt:1}" || continue
             _wsymnote=" (a symlink on the path lands the write there: it is spelled '${_wabs}' inside a worktree, #17917)"
             _wabs="$_WT_ESCAPE"
+        elif ! _wt_no_dotdot "$_wkern"; then
+            # Collapsing `..` lexically can leave the worktree the kernel stays
+            # in (`dir-link/../../f`): allow on where it really lands.
+            _wt_landing_path "$_wkern" "${_write_alt:1}"
+            if [[ -n "$_WT_LANDING" ]] &&
+                { _in_any_managed_worktree "$_WT_LANDING" || _wt_under_env_worktree "$_WT_LANDING"; }; then
+                continue
+            fi
         fi
 
         # Not under any worktree. If it's also not under the main checkout,
