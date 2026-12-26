@@ -2732,6 +2732,10 @@ retire_agent_skills() {
         d="${d%/}"
         [[ -d "$d" && ! -L "$d" ]] || continue
         name="${d##*/}"
+        # A skill whose SKILL.md path holds something other than a regular
+        # file (a directory sits there) is the workspace's, as sync_one treats
+        # it: nothing under it is retired.
+        [[ -e "$d/SKILL.md" && ! -f "$d/SKILL.md" ]] && continue
 
         # #17871: a file beside the SKILL.md. `find` does not follow symlinks,
         # so neither a linked file nor a file under a linked directory is ever

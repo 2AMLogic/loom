@@ -353,7 +353,9 @@ fn a_retired_command_and_its_generated_page_leave_together() {
     assert!(added.is_empty() && changed.is_empty(), "{added:?} {changed:?}");
     let mut removed = removed;
     removed.sort();
-    assert_eq!(removed, strings(&[command, page]));
+    let mut expected = strings(&[command, page]);
+    expected.sort();
+    assert_eq!(removed, expected);
 
     resync_workspace_with(&p, &ws).unwrap();
     assert!(!ws.join(command).exists());
@@ -381,6 +383,42 @@ fn a_payload_whose_skills_cannot_be_generated_removes_no_page() {
     assert!(removed.iter().all(|p| !p.starts_with(".agents/")), "{removed:?}");
     resync_workspace_with(&payload(&defaults), &ws).unwrap();
     assert!(page.exists());
+}
+
+/// The real payload never retires a page it generates (#17871): a resync
+/// into an empty workspace writes every file the generator produces from the
+/// real `defaults/`, and removes nothing under `.agents/skills/`.
+#[test]
+fn the_real_payload_adds_every_generated_page_and_removes_no_skill_file() {
+    let embedded = Payload::embedded().unwrap();
+    let defaults = embedded.defaults();
+    let generated = crate::agent_skills::generate_all(defaults).unwrap();
+    assert!(
+        generated.iter().any(|s| s.name.contains("/references/")),
+        "the fixture needs at least one generated page"
+    );
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(
+        &ws.join(META),
+        "{\n  \"loom_version\": \"0.19.900\",\n  \"installed_files\": []\n}\n",
+    );
+    let diff = materialize_with(&embedded, &ws).unwrap();
+    assert!(
+        diff.removed
+            .iter()
+            .all(|p| !p.starts_with(".agents/skills/")),
+        "{:?}",
+        diff.removed
+    );
+    let missing: Vec<String> = generated
+        .iter()
+        .filter_map(|s| s.out_path.strip_prefix(defaults).ok())
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .filter(|rel| !diff.added.contains(rel))
+        .collect();
+    assert!(missing.is_empty(), "generated files the resync did not add: {missing:?}");
 }
 
 #[test]

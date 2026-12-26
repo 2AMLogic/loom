@@ -651,23 +651,29 @@ fn stage_skills(
     let Ok(entries) = fs::read_dir(&root) else {
         return Ok(());
     };
-    // Every file this payload generates, relative to `.agents/skills/`:
-    // `loom-<name>/SKILL.md` and each `loom-<name>/references/<page>.md`.
-    let generated: BTreeSet<String> = skills
-        .iter()
-        .map(|s| {
-            let page = s
-                .out_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("SKILL.md");
-            format!("loom-{}/{page}", s.name)
-        })
-        .collect();
+    // Every file this payload generates, relative to `.agents/skills/`
+    // (`loom-<name>/SKILL.md`, `loom-<name>/references/<page>.md`), read the
+    // way `install_agent_skills_where` locates it. A generated file that
+    // does not sit under that root means the two disagree about the tree:
+    // then nothing is retired, rather than everything.
+    let skills_root = defaults.join(SKILLS_DIR);
+    let mut generated = BTreeSet::new();
+    for s in &skills {
+        let Ok(rel) = s.out_path.strip_prefix(&skills_root) else {
+            return Ok(());
+        };
+        generated.insert(rel.to_string_lossy().into_owned());
+    }
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("loom-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // A skill whose `SKILL.md` path holds something other than a regular
+        // file is the workspace's, as in the write above: nothing under it is
+        // touched.
+        if not_a_file(&entry.path().join("SKILL.md")).is_some() {
             continue;
         }
         // A `SKILL.md` of a skill this payload no longer generates (#12507),

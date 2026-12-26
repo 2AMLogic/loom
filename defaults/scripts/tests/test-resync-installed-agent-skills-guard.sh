@@ -316,8 +316,9 @@ fi
 echo "Test group 8: a retired marker-carrying references/ page is removed; its skill and every unproven file stay (#17871)"
 REPO9="$(make_fixture)"
 S9="$REPO9/.agents/skills"
-mkdir -p "$REPO9/defaults/.agents/skills/loom-foo/references"
+mkdir -p "$REPO9/defaults/.agents/skills/loom-foo/references" "$REPO9/defaults/.agents/skills/loom-odd"
 printf 'shipped page\n' > "$REPO9/defaults/.agents/skills/loom-foo/references/current.md"
+cp "$REPO9/defaults/.agents/skills/loom-foo/SKILL.md" "$REPO9/defaults/.agents/skills/loom-odd/SKILL.md"
 git -C "$REPO9" add -A >/dev/null 2>&1; git -C "$REPO9" commit -qm "ship a page" >/dev/null 2>&1
 cp "$REPO9/defaults/.agents/skills/loom-foo/SKILL.md" "$S9/loom-foo/SKILL.md"
 mkdir -p "$S9/loom-foo/references" "$S9/loom-gone/references"
@@ -326,6 +327,9 @@ printf 'mine\n' > "$S9/loom-foo/references/mine.md"
 printf '%s\n%s\n' "$MARK" "pinned" > "$S9/loom-foo/references/pinned.md"
 ln -s "$S9/loom-foo/SKILL.md" "$S9/loom-foo/references/linked.md"
 printf 'notes\n' > "$S9/loom-foo/NOTES.md"
+# A shipped skill whose SKILL.md path is a directory holding a marked file.
+mkdir -p "$S9/loom-odd/SKILL.md"
+printf '%s\n%s\n' "$MARK" "the repo's own" > "$S9/loom-odd/SKILL.md/notes.txt"
 printf '%s\n%s\n' "---" "$MARK" > "$S9/loom-gone/SKILL.md"
 printf '%s\n%s\n' "$MARK" "gone page" > "$S9/loom-gone/references/x.md"
 printf 'keep\n' > "$S9/loom-gone/keep.txt"
@@ -383,6 +387,11 @@ if [[ -L "$S9/loom-foo/references/linked.md" && -f "$S9/loom-foo/references/pinn
     pass "(#17871) a symlink and a page pinned in .loom/resync-ignore stay"
 else
     fail "(#17871) a symlink or a pinned page was removed; out=$OUT"
+fi
+if [[ -d "$S9/loom-odd/SKILL.md" ]] && grep -q "the repo's own" "$S9/loom-odd/SKILL.md/notes.txt"; then
+    pass "(#17871) a skill whose SKILL.md path is a directory is the consumer's: nothing under it is retired"
+else
+    fail "(#17871) a skill with an odd SKILL.md path was touched; out=$OUT"
 fi
 if [[ ! -e "$S9/loom-gone/SKILL.md" && ! -d "$S9/loom-gone/references" && -f "$S9/loom-gone/keep.txt" && -d "$S9/loom-gone" ]]; then
     pass "(#17871) a retired skill loses its pages and its emptied references/ dir; an unproven file keeps the dir"
