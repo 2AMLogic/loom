@@ -263,6 +263,7 @@ fn an_unknown_or_conflicting_head_never_loses_the_label() {
 printf '%s\n' "$*" >> '{}'
 {}
 {}
+if [ "$1" = "api" ]; then echo '[]'; fi
 exit 0
 "#,
             log.display(),

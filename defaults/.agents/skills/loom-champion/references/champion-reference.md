@@ -202,21 +202,13 @@ close is a silent, permanent wrong answer.
 
 **Scenario**: PR was mergeable when Judge approved, but another PR merged first causing conflicts.
 
-**Handling**:
-```bash
-MERGEABLE=$(gh pr view "$PR_NUMBER" --json mergeable --jq '.mergeable')
-if [ "$MERGEABLE" != "MERGEABLE" ]; then
-  echo "FAIL: Merge conflicts detected"
-  # Add comment explaining conflict
-  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "Cannot auto-merge: merge conflicts with base branch"
-fi
-```
+**Handling**: the `mergeable` criterion fails with `CONFLICTING`. Post the one `merge-conflict` comment from `champion-pr-merge.md`'s "PR Rejection Workflow", change no labels, and end the PR as `rejected`.
 
-**Decision**: skip and comment — notify only.
+**Decision**: comment once; the daemon hands the PR to Doctor.
 
-**Rationale**: Conflicts require human/Builder resolution. Champion should not attempt to resolve conflicts.
+**Rationale**: Champion does not resolve conflicts, and nothing it can do at this head changes the answer. When such a PR kept `loom:pr`, crews re-ran Champion on it about every two minutes (#17691). The daemon now swaps `loom:pr` for `loom:changes-requested` + `loom:merge-conflict` as soon as the rejection is recorded.
 
-**Next steps**: Builder or Doctor should resolve conflicts and re-request Judge review.
+**Next steps**: Doctor resolves the conflict and a Judge reviews the result. If the conflict clears at the same head, the daemon returns the PR to `loom:review-requested`.
 
 ---
 

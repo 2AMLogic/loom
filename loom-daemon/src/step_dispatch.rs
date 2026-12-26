@@ -25,6 +25,8 @@
 //!   spawn, redrawing on a pass (#11909).
 //! - [`step_end`]: a finished step's forge post-state, classified and
 //!   recorded in the outcome ledger (#11909).
+//! - [`conflict_rejection`]: a Champion merge step's `rejected`, settled
+//!   against the PR: a base conflict goes to Doctor at once (#17691).
 //! - [`gather_budget`]: which repos a tick gathers before its wall-clock
 //!   deadline, and where the next tick resumes (#12074).
 //! - [`hold_release`]: the per-head bound's own `loom:operator` hold, lifted
@@ -49,6 +51,7 @@
 //! This is the work finder's only item dispatch path (#11909): the
 //! `loom:issue`-only sweep finder is no longer called.
 
+pub mod conflict_rejection;
 pub mod doctor_grant;
 pub mod driver;
 pub mod gather;

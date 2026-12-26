@@ -617,6 +617,20 @@ fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
     );
 }
 
+/// #17691: a merge step stopped by a base conflict waits for Doctor: the short
+/// window, and no run toward the repeat cap.
+#[test]
+fn a_base_conflict_is_an_uncharged_short_wait() {
+    let cfg = LedgerConfig::default();
+    let conflict = out(OutcomeClass::Noop, BASE_CONFLICT);
+    assert_eq!(classify(Some(&conflict), Some(PostState::default())), conflict);
+    assert_eq!(
+        effect_of(StepRole::ChampionMerge, &conflict, SLOW, &cfg),
+        Effect::Cooldown(cfg.refusal_cooldown)
+    );
+    assert!(!counts_as_run(&conflict));
+}
+
 /// #16710: a protected merge met in a private seat is the same placement
 /// miss: typed on either stop word, uncharged, cooled for the short window
 /// only, and cooled the same way when the spawn itself was refused. A first

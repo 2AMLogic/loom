@@ -81,6 +81,24 @@ fn flag_is_latest_only_when_our_flag_is_the_newest_state_marker() {
     assert!(!flag_is_latest(&[]));
 }
 
+/// #17691: a flag counts as already posted only while it is the newest state
+/// marker and names the head being flagged.
+#[test]
+fn a_flag_stands_only_at_its_own_head_and_until_a_later_marker() {
+    const NEXT: &str = "4444444444444444444444444444444444444444";
+    let flag = flag_comment_body(SHA);
+    let judge = format!("Approved.\n{VERDICT_MARKER_PREFIX}{SHA} verdict=approved -->");
+    let cleared = format!("{BASE_CONFLICT_CLEARED_MARKER}\nback to review");
+    let chatter = "just a comment".to_string();
+
+    assert!(flag_stands_at(&[judge.clone(), flag.clone(), chatter.clone()], SHA));
+    assert!(!flag_stands_at(std::slice::from_ref(&flag), NEXT), "another head");
+    assert!(!flag_stands_at(&[flag.clone(), cleared], SHA), "the conflict cleared");
+    assert!(!flag_stands_at(&[flag.clone(), judge], SHA), "reviewed again since");
+    assert!(flag_stands_at(&[flag, flag_comment_body(NEXT)], NEXT));
+    assert!(!flag_stands_at(&[chatter], SHA));
+}
+
 #[test]
 fn flag_comment_carries_a_fresh_changes_requested_verdict_marker() {
     // The stale-verdict pass must read our label as Fresh, not anchor it.

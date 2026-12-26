@@ -250,6 +250,13 @@ pub const PROGRESS_OUTCOMES: [&str; 4] = ["verdict", "merged", "moved", "success
 /// ladder, and leaves the streak and the item's other holds alone.
 pub const CI_WAIT_OUTCOME: &str = "ci_wait";
 
+/// The `release` outcome of a `rejected` merge step whose PR could not be
+/// settled yet (#17691). It frees the row, so the repo's one merge at a time
+/// goes on, and holds the item's `champion_merge` for [`Policy::ci_wait`].
+/// The releasing host then speaks for that hold under the same assignment id:
+/// this outcome again renews it, a progressing one lifts it.
+pub const CONFLICT_HOLD_OUTCOME: &str = "base_conflict_hold";
+
 /// Champion placed or kept a hold. Only this outcome lets a new verified
 /// release lift the cooldown when either fingerprint is incomplete.
 pub const CHAMPION_HELD: &str = "champion_held";
@@ -1491,7 +1498,10 @@ impl Table {
             park: false,
         };
         let Some(key) = self.own_key(host, assignment_id) else {
-            return none;
+            return Released {
+                known: self.update_conflict_hold(now, assignment_id, outcome.trim()),
+                park: false,
+            };
         };
         if let Some(wait) = relaunch_in_s.filter(|_| outcome.trim() == RATE_LIMITED_OUTCOME) {
             if let Some(row) = self.rows.get_mut(&key) {
@@ -1519,6 +1529,7 @@ impl Table {
         if [
             HOST_LOST_OUTCOME,
             CI_WAIT_OUTCOME,
+            CONFLICT_HOLD_OUTCOME,
             PROVIDER_EXHAUSTED_OUTCOME,
             RATE_LIMITED_OUTCOME,
             SANDBOX_UNAVAILABLE_OUTCOME,
@@ -1609,6 +1620,27 @@ impl Table {
         {
             return true;
         }
+        if outcome == CONFLICT_HOLD_OUTCOME {
+            let triple = (repo, item, row.step);
+            let until = now.plus(self.policy.ci_wait);
+            let prior = self.cooldowns.get(&triple);
+            // Never shorten a longer hold already in force.
+            if prior.is_none_or(|c| c.until < until) {
+                let streak = prior.map_or(0, |c| c.streak);
+                self.cooldowns.insert(
+                    triple,
+                    Cooldown {
+                        until,
+                        streak,
+                        set_by_outcome: outcome.to_string(),
+                        set_by_assignment_id: assignment_id.to_string(),
+                        inputs: None,
+                        armed_at: now,
+                    },
+                );
+            }
+            return true;
+        }
         if outcome == CI_WAIT_OUTCOME {
             self.arm_ci_wait(now, (repo, item, row.step), assignment_id, inputs);
             return true;
@@ -1642,6 +1674,33 @@ impl Table {
             },
         );
         true
+    }
+
+    /// A later release for the [`CONFLICT_HOLD_OUTCOME`] hold `assignment_id`
+    /// left behind: the same outcome renews it, a progressing one lifts it.
+    /// Whether there was such a hold to act on.
+    fn update_conflict_hold(&mut self, now: Mono, assignment_id: &str, outcome: &str) -> bool {
+        let Some(triple) = self
+            .cooldowns
+            .iter()
+            .find(|(_, c)| {
+                c.set_by_outcome == CONFLICT_HOLD_OUTCOME && c.set_by_assignment_id == assignment_id
+            })
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if outcome == CONFLICT_HOLD_OUTCOME {
+            let until = now.plus(self.policy.ci_wait);
+            if let Some(c) = self.cooldowns.get_mut(&triple) {
+                c.until = until;
+            }
+            true
+        } else if release_progressed(outcome) {
+            self.cooldowns.remove(&triple).is_some()
+        } else {
+            false
+        }
     }
 
     /// Arm the flat [`Policy::ci_wait`] hold on `(repo, item, step)` for the
