@@ -1593,8 +1593,8 @@ pub fn marker_body(
 }
 
 const FIRST_REVIEW_PART: &str = "Review part 1/";
-const EE_NO_RELAXATION: &str = "EE full-review classification: no measured failure relaxed";
-const EE_REVIEW_SHA: &str = "EE review SHA-256: ";
+const EE_NO_RELAXATION: &str = "EE classification: no measured failure relaxed";
+const EE_REVIEW_SHA: &str = "EE SHA-256: ";
 
 /// The digest identifies one multipart EE review even when an earlier
 /// attempt left continuations for the same reviewer and head.
@@ -1639,7 +1639,7 @@ fn marker_comment(
             if let Some(digest) = &review.ee_digest {
                 // The classification word can itself straddle a part boundary.
                 let classification = if is_relax_after_fail(&parts.concat()) {
-                    "EE full-review classification: relax-after-fail"
+                    "EE classification: relax-after-fail"
                 } else {
                     EE_NO_RELAXATION
                 };
