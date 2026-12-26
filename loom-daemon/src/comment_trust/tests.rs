@@ -327,6 +327,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // held handback and reconciliation; neither reads live forge comments.
         ("doctor_handback/held_review/tests.rs", "test fixture"),
         ("claim_reconciliation/verdict_dedup_tests/held_recovery_e2e.rs", "test fixture"),
+        // #17921: fixture only. A recording `gh` serves the grant receipt and
+        // the answered verdict marker to the real hand-back, whose readers
+        // (`fetch_trusted_comments`) filter through `TrustPolicy::for_root`.
+        ("cli/forge_verdict_cmd/contained_handback_tests.rs", "test fixture"),
         // #15068: the daemon port of the shell guard's operator send-back rule.
         // Its marker lookup feeds the comment listing through
         // `TrustPolicy::for_root(root)` before `body_carries_verdict_marker`
@@ -532,5 +536,89 @@ mod operator_authority {
             "user": {"login": "svc", "type": "Bot"}, "author_association": "OWNER"
         });
         assert!(!p.is_operator_json(&typed));
+    }
+}
+
+// ---- #17921: the writer a dispatching host proved for a seat ---------------
+
+mod declared_self {
+    use super::*;
+    use crate::env_test_support::EnvGuard;
+    use serial_test::serial;
+
+    /// A seat's roster: no tier it mounts names a writer.
+    fn seat_roster() -> Roster {
+        Roster::default()
+    }
+
+    #[test]
+    fn a_configured_writer_outranks_a_declared_slug_and_an_empty_roster_takes_the_declared_one() {
+        let declared = Some("loom-fleet-dispatch");
+        assert_eq!(
+            self_login_from(&seat_roster(), declared).as_deref(),
+            Some("loom-fleet-dispatch[bot]")
+        );
+        assert_eq!(self_login_from(&seat_roster(), None), None, "an unknown self is nobody");
+        let configured = Roster {
+            writer: Some(app("acme-writer")),
+            ..Roster::default()
+        };
+        assert_eq!(self_login_from(&configured, declared).as_deref(), Some("acme-writer[bot]"));
+        // A configured writer with no slug of its own: the declared one names it.
+        let mute = Roster {
+            writer: Some(Identity {
+                slug: None,
+                ..app("acme-writer")
+            }),
+            ..Roster::default()
+        };
+        assert_eq!(self_login_from(&mute, declared).as_deref(), Some("loom-fleet-dispatch[bot]"));
+    }
+
+    #[test]
+    fn the_declared_slug_is_read_only_in_a_seat_and_only_when_it_names_something() {
+        assert_eq!(
+            declared_slug_from(true, Some("loom-fleet-dispatch")),
+            Some("loom-fleet-dispatch".into())
+        );
+        assert_eq!(declared_slug_from(true, Some(" App/Fleet-1[bot] ")), Some("fleet-1".into()));
+        for raw in [None, Some(""), Some("  "), Some("[bot]"), Some("app/[bot]")] {
+            assert_eq!(declared_slug_from(true, raw), None, "{raw:?}");
+        }
+        // Outside a seat the variable overrides a configured writer's slug and
+        // declares no identity of its own.
+        assert_eq!(declared_slug_from(false, Some("loom-fleet-dispatch")), None);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_seat_that_was_told_its_writer_resolves_it_as_self_and_nobody_else_does() {
+        let told = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1").and_set(
+            crate::forge_identity::APP_SLUG_ENV,
+            Some(std::ffi::OsStr::new("loom-fleet-dispatch")),
+        );
+        let policy = TrustPolicy::for_root(told.path());
+        assert_eq!(policy.self_login(), Some("loom-fleet-dispatch[bot]"));
+        assert!(policy.is_self("loom-fleet-dispatch[bot]"));
+        assert!(!policy.is_self("rjwalters"));
+        assert!(!policy.is_self("loom-fleet-reader-1[bot]"), "a reader App is never self");
+        assert!(
+            !policy.is_self("loom-fleet-dispatch"),
+            "a user of the App's name is not the App"
+        );
+        // Told nothing: unknown self, as before.
+        let _unset = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "");
+        assert_eq!(TrustPolicy::for_root(tempfile::tempdir().unwrap().path()).self_login(), None);
+        // Outside a seat the same variable declares nobody. A test binary that
+        // itself runs in a seat cannot leave one, so that half is not asked there.
+        if !Path::new("/workspace/identity.json").exists() {
+            let _outside = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "0");
+            let _told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
+            assert_eq!(
+                TrustPolicy::for_root(tempfile::tempdir().unwrap().path()).self_login(),
+                None
+            );
+        }
     }
 }

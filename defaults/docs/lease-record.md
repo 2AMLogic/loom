@@ -876,6 +876,13 @@ only when an App-authored record like this names its session and runtime.
   `branch_creation` activity record, so a rebase or amend counts. An attended
   Doctor that pushes under a person's login (not the writer App) sees its own
   pushes as foreign; it runs with `LOOM_DOCTOR_PUSH_WINDOW_MINUTES=0`.
+  A private-clone seat names no writer of its own — it mounts none of the
+  host's config tiers — so there the dispatching host passes the writer it
+  proved for the job as `LOOM_GITHUB_APP_SLUG` (set only when the token the
+  exec carries was minted as the roster's writer for the repository's owner,
+  #17921), and the guard reads that login as self. A seat told nothing
+  resolves no self and stands down on every push, its own included; outside
+  a seat the variable declares no identity of its own.
   These are evidence beyond the PR's own lease list,
   so an unreadable closing-issue list or activity read proceeds. A fork head
   is not checked. A re-attach to the claimant's own live lease skips the

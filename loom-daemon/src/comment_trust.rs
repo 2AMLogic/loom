@@ -23,7 +23,8 @@
 //!    installation's Apps are not ours**: a foreign fleet emits perfectly
 //!    well-formed markers, and they count for nothing here;
 //! 3. this daemon's own identity, compared with the same account kind (the
-//!    user `x` is never the App `x[bot]`); or
+//!    user `x` is never the App `x[bot]`) — in a private-clone seat, the
+//!    writer the dispatching host proved for the job (#17921); or
 //! 4. an explicit allowlist, `forge.trustedCommenters` (logins, same
 //!    account-kind rule: list `x[bot]` to allow an App); or
 //! 5. a fleet admin from the fleet-store roster `fleet/admins.json`
@@ -186,6 +187,51 @@ pub fn allowlist_from_config(effective: &Value) -> Vec<String> {
     }
 }
 
+/// This workspace's own (writer App) login, as `slug[bot]`: the roster's
+/// writer slug, else `declared` — the slug the dispatching host proved for a
+/// private-clone seat's job (#17921). `None` when neither names one: an
+/// unknown self is nobody (#12105).
+#[must_use]
+fn self_login_from(
+    roster: &crate::forge_identity::Roster,
+    declared: Option<&str>,
+) -> Option<String> {
+    let slug = roster
+        .writer
+        .as_ref()
+        .and_then(|w| w.slug.as_deref())
+        .or(declared)?;
+    Some(format!("{slug}[bot]"))
+}
+
+/// The writer slug a private-clone seat's job was told by the host that
+/// dispatched it (#17921): [`crate::forge_identity::APP_SLUG_ENV`], read only
+/// inside a seat. A seat mounts none of the host's config tiers, so its own
+/// roster names no writer and the Doctor's activity guard read the session's
+/// own push as a peer's. The host sends the slug only when the job's
+/// credential proves it (`private_workspace::transport::carry_writer_login`);
+/// anywhere else the variable keeps its meaning as an override of a configured
+/// writer's slug and declares no identity of its own.
+fn declared_writer_slug() -> Option<String> {
+    declared_slug_from(
+        crate::tokens_pool::private_workspace::in_seat(),
+        std::env::var(crate::forge_identity::APP_SLUG_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// [`declared_writer_slug`] with the seat test and the raw variable supplied:
+/// the slug, normalised, only for a seat and only when the variable names
+/// something.
+fn declared_slug_from(in_seat: bool, raw: Option<&str>) -> Option<String> {
+    if !in_seat {
+        return None;
+    }
+    let slug = normalise_login(raw?.trim());
+    (!slug.is_empty()).then_some(slug)
+}
+
 /// The resolved trust rules for one workspace.
 #[derive(Debug, Clone, Default)]
 pub struct TrustPolicy {
@@ -249,15 +295,10 @@ impl TrustPolicy {
     #[must_use]
     pub fn for_root(root: &Path) -> Self {
         let roster = crate::forge_identity::cached(root);
-        let self_login = roster
-            .writer
-            .as_ref()
-            .and_then(|w| w.slug.as_deref())
-            .map(|s| format!("{s}[bot]"));
         let effective = crate::config_resolver::resolve_effective_config(root);
         Self {
             fleet: FleetLogins::of(&roster),
-            self_login,
+            self_login: self_login_from(&roster, declared_writer_slug().as_deref()),
             allowlist: allowlist_from_config(&effective),
             admins: Vec::new(),
             apps: Vec::new(),

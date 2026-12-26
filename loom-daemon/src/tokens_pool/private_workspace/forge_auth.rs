@@ -79,6 +79,9 @@ pub(super) struct ExecAuth {
     /// (#14936).
     primary: Option<PathBuf>,
     primary_source: &'static str,
+    /// The owner of the GitHub repository the lookup was made for, lowercased;
+    /// `None` when no lookup applied (a forwarded token, another forge).
+    owner: Option<String>,
 }
 
 impl ExecAuth {
@@ -170,6 +173,7 @@ impl ExecAuth {
         if secret.is_some() && !names.contains(&TOKEN_ENV) {
             names.push(TOKEN_ENV);
         }
+        let owner = crate::credential_preflight::owner_of_nwo(&slug).to_ascii_lowercase();
         Self {
             github_unresolved: secret.is_none(),
             expired: choice.dir.is_none() && !choice.expired.is_empty(),
@@ -178,6 +182,7 @@ impl ExecAuth {
             expired_dirs: choice.expired,
             primary,
             primary_source,
+            owner: Some(owner),
             names,
         }
     }
@@ -194,7 +199,23 @@ impl ExecAuth {
             expired_dirs: Vec::new(),
             primary: None,
             primary_source: NO_PRIMARY_ROOT,
+            owner: None,
         }
+    }
+
+    /// The slug of the App this exec's attributed writes carry (#17921): the
+    /// roster's writer for the repository's owner, and only when the token
+    /// this exec read was minted as that same App — the `identity.json`
+    /// beside it says so ([`proven_writer_login`]). `None` when nothing
+    /// proves it: a token forwarded from the process environment, a
+    /// directory without a readable writer sidecar, a sidecar naming another
+    /// App, or a roster that names no slug for its writer. An unproven login
+    /// is nobody's, so the session keeps standing down on every push.
+    pub(super) fn writer_login(&self, roster: &crate::forge_identity::Roster) -> Option<String> {
+        self.secret.as_ref()?;
+        let (dir, _) = self.chosen.as_ref()?;
+        let side = crate::forge_identity::read_sidecar(dir)?;
+        proven_writer_login(roster, self.owner.as_deref()?, &side)
     }
 
     /// `true` when this owner's only published credential is provably
@@ -261,6 +282,35 @@ impl ExecAuth {
     pub(super) fn github_token_missing(&self) -> bool {
         self.github_unresolved
     }
+}
+
+/// Carry the writer login an exec proved ([`ExecAuth::writer_login`]) into its
+/// launch, against the roster at `root`: the variable's name, for argv as a
+/// bare `--env NAME`, and its value, for the `docker` child alone. `None`
+/// when nothing was proved, and then nothing is passed (#17921).
+pub(super) fn writer_login_env(auth: &ExecAuth, root: &Path) -> Option<(&'static str, String)> {
+    let slug = auth.writer_login(&crate::forge_identity::resolve(root))?;
+    Some((crate::forge_identity::APP_SLUG_ENV, slug))
+}
+
+/// [`ExecAuth::writer_login`]'s decision, pure: the roster's writer for
+/// `owner` names the App the token in a directory with sidecar `side` was
+/// minted as, and only then is that writer's slug the login the exec's
+/// attributed writes carry. A reader's or pre-#10571 sidecar (`role`
+/// `reader`), a sidecar naming another App, and a writer the roster gives no
+/// slug each answer `None` (#17921).
+pub(crate) fn proven_writer_login(
+    roster: &crate::forge_identity::Roster,
+    owner: &str,
+    side: &crate::forge_identity::Sidecar,
+) -> Option<String> {
+    if side.role != crate::forge_identity::SidecarRole::Writer {
+        return None;
+    }
+    let writer = crate::forge_identity::writer_for_owner(roster, owner)?;
+    (writer.app_id == side.app_id)
+        .then(|| writer.slug.clone())
+        .flatten()
 }
 
 /// The seat writer state of one workspace for one repository, in non-secret
@@ -2130,5 +2180,108 @@ mod tests {
         );
         assert_eq!(gitea.state, WriterState::NotGithub);
         assert!(gitea.admitted());
+    }
+
+    // ---- #17921: the writer login a seat job is told -----------------------
+
+    fn identity(
+        app_id: &str,
+        slug: Option<&str>,
+        owners: &[&str],
+    ) -> crate::forge_identity::Identity {
+        crate::forge_identity::Identity {
+            app_id: app_id.into(),
+            slug: slug.map(str::to_owned),
+            private_key_path: "/keys/app.pem".into(),
+            owners: Some(owners.iter().map(|o| (*o).to_string()).collect()),
+        }
+    }
+
+    fn sidecar(
+        app_id: &str,
+        role: crate::forge_identity::SidecarRole,
+    ) -> crate::forge_identity::Sidecar {
+        crate::forge_identity::Sidecar {
+            app_id: app_id.into(),
+            // The writer mint never learns its slug (#10571 leaves it null):
+            // only the roster names it.
+            slug: None,
+            installation_id: "2".into(),
+            owner: Some("acme".into()),
+            role,
+            expires_at: "2999-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_writer_login_is_the_rosters_slug_for_the_app_the_token_was_minted_as() {
+        use crate::forge_identity::SidecarRole::{Reader, Writer};
+        let roster = crate::forge_identity::Roster {
+            writer: Some(identity("4486636", Some("loom-fleet-dispatch"), &[])),
+            writers: vec![identity("77", Some("acme-org-writer"), &["acme"])],
+            ..Default::default()
+        };
+        // A per-owner writer covers `acme`; the default writer covers the rest.
+        assert_eq!(
+            proven_writer_login(&roster, "Acme", &sidecar("77", Writer)).as_deref(),
+            Some("acme-org-writer")
+        );
+        assert_eq!(
+            proven_writer_login(&roster, "other", &sidecar("4486636", Writer)).as_deref(),
+            Some("loom-fleet-dispatch")
+        );
+        // Another App's token under the owner's directory is not the writer.
+        assert_eq!(proven_writer_login(&roster, "acme", &sidecar("4486636", Writer)), None);
+        // A reader's sidecar — what every pre-#10571 one reads as — proves no writer.
+        assert_eq!(proven_writer_login(&roster, "acme", &sidecar("77", Reader)), None);
+        // A writer the roster gives no slug, or no roster at all.
+        let mute = crate::forge_identity::Roster {
+            writer: Some(identity("77", None, &["acme"])),
+            ..Default::default()
+        };
+        assert_eq!(proven_writer_login(&mute, "acme", &sidecar("77", Writer)), None);
+        assert_eq!(
+            proven_writer_login(
+                &crate::forge_identity::Roster::default(),
+                "acme",
+                &sidecar("77", Writer)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_exec_is_told_its_writer_login_only_by_the_directory_its_token_was_read_from() {
+        use crate::forge_identity::SidecarRole::Writer;
+        let ws = published_owner_workspace("acme");
+        let dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(ws.path(), "acme");
+        let side_path = dir.join(crate::forge_identity::SIDECAR);
+        crate::forge_identity::sidecar::write_sidecar(&dir, &sidecar("1", Writer)).unwrap();
+        let roster = crate::forge_identity::Roster {
+            writer: Some(identity("1", Some("loom-fleet-dispatch"), &[])),
+            ..Default::default()
+        };
+        let repo = "https://github.com/acme/widget";
+        let env = env_of(&[]);
+        let read = |_: &Path| Some(SECRET.to_owned());
+        let auth = ExecAuth::resolve_with(ws.path(), repo, &env, &read);
+        assert_eq!(auth.writer_login(&roster).as_deref(), Some("loom-fleet-dispatch"));
+        // The token could not be read: a matching directory proves nothing.
+        let unreadable = ExecAuth::resolve_with(ws.path(), repo, &env, &|_| None);
+        assert_eq!(unreadable.writer_login(&roster), None);
+        // A token the process already carried names no App.
+        let forwarded = ExecAuth::resolve_with(
+            ws.path(),
+            repo,
+            &env_of(&[("GH_TOKEN", "ghs_from_process")]),
+            &|_| panic!("read a token the process already carries"),
+        );
+        assert_eq!(forwarded.writer_login(&roster), None);
+        // No sidecar beside the token: unknown, never assumed.
+        std::fs::remove_file(&side_path).unwrap();
+        let bare = ExecAuth::resolve_with(ws.path(), repo, &env, &read);
+        assert!(bare.resolved(), "the token itself is still forwarded");
+        assert_eq!(bare.writer_login(&roster), None);
     }
 }

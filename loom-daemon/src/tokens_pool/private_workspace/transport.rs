@@ -119,6 +119,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
     args.child_env = auth.child_env();
     carry_standing_authorizations(&mut args, &root);
+    carry_writer_login(&mut args, &root, &auth);
     // Resolve hooks on the worker, using its private installed bridge. Never
     // bless hook trust or enable a capability that the manifest rejects.
     args.command.splice(
@@ -262,6 +263,27 @@ fn carry_standing_authorizations(args: &mut crate::session_exec::HostArgs, root:
              session: {error:#}"
         ),
     }
+}
+
+/// Tell the job which login its pushes are attributed to (#17921). A seat
+/// cannot resolve its writer: the roster that names the App is configured in
+/// the host's own tiers, which the seat mounts none of, so there every push —
+/// its own included — read as another actor's and the Doctor's activity gate
+/// stood it down from finishing its own hand-back. The host proves the login
+/// against the very credential this exec carries
+/// ([`ExecAuth::writer_login`]) and passes it by a bare name in argv with the
+/// value on the `docker` child. Unproven, nothing is sent: the seat reads the variable's
+/// absence as "unknown self" and keeps today's stand-down.
+fn carry_writer_login(
+    args: &mut crate::session_exec::HostArgs,
+    root: &Path,
+    auth: &forge_auth::ExecAuth,
+) {
+    let Some((name, slug)) = forge_auth::writer_login_env(auth, root) else {
+        return;
+    };
+    args.env.push(name.to_owned());
+    args.child_env.push((name.to_owned(), slug));
 }
 
 /// The caller context a private-clone exec carries into the container. Data
@@ -618,6 +640,85 @@ mod tests {
         let input = [format!("{SEAT_ENV}=[]")];
         let env = child_env(&input, &config, &job, &config.primary(), &no_auth()).unwrap();
         assert!(!env.iter().any(|item| item.starts_with(SEAT_ENV)), "{env:?}");
+    }
+
+    /// #17921: a job is told the login its pushes carry only when the host
+    /// proves it — the roster's writer for the owner is the App its token was
+    /// minted as — by a bare name in argv with the value on the `docker`
+    /// child. Unproven, nothing crosses: neither the roster's guess nor a
+    /// caller's own value.
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn a_job_is_told_its_writer_login_only_when_the_host_proves_it() {
+        use crate::config_resolver::LEGACY_CONFIG_REL;
+        use crate::env_test_support::EnvGuard;
+        use crate::forge_identity::{Sidecar, SidecarRole, APP_SLUG_ENV};
+
+        let _defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+        let _override = EnvGuard::set(APP_SLUG_ENV, "");
+        let root = forge_auth::published_owner_workspace("acme");
+        std::fs::create_dir_all(root.path().join(".loom")).unwrap();
+        let roster = |app: &str| {
+            format!(
+                r#"{{"forge":{{"githubApp":{{"appId":"{app}","slug":"loom-fleet-dispatch","privateKeyPath":"/keys/app.pem"}}}}}}"#
+            )
+        };
+        std::fs::write(root.path().join(LEGACY_CONFIG_REL), roster("1")).unwrap();
+        let dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(root.path(), "acme");
+        crate::forge_identity::sidecar::write_sidecar(
+            &dir,
+            &Sidecar {
+                app_id: "1".into(),
+                slug: None,
+                installation_id: "2".into(),
+                owner: Some("acme".into()),
+                role: SidecarRole::Writer,
+                expires_at: "2999-01-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        let launched = |token: Option<&str>| {
+            let auth = forge_auth::ExecAuth::resolve_with(
+                root.path(),
+                "https://github.com/acme/widget",
+                &|_| None,
+                &|_| token.map(str::to_owned),
+            );
+            let mut args = host_args(REPO);
+            args.container = "c".into();
+            carry_writer_login(&mut args, root.path(), &auth);
+            let command = crate::session_exec::exec_command(&args, "id-1");
+            let argv: Vec<String> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let value = command
+                .get_envs()
+                .find(|(name, _)| *name == APP_SLUG_ENV)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned());
+            (argv, value)
+        };
+        let (argv, value) = launched(Some("ghs_proved"));
+        assert_eq!(value.as_deref(), Some("loom-fleet-dispatch"));
+        assert!(
+            argv.windows(2)
+                .any(|p| p[0] == "--env" && p[1] == APP_SLUG_ENV),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a.contains("loom-fleet-dispatch")), "{argv:?}");
+
+        // The roster names another App than the token was minted as: unproven.
+        std::fs::write(root.path().join(LEGACY_CONFIG_REL), roster("9")).unwrap();
+        let (argv, value) = launched(Some("ghs_other_app"));
+        assert_eq!(value, None);
+        assert!(!argv.iter().any(|a| a.contains(APP_SLUG_ENV)), "{argv:?}");
+
+        // No token to prove anything with.
+        let (argv, value) = launched(None);
+        assert_eq!(value, None);
+        assert!(!argv.iter().any(|a| a.contains(APP_SLUG_ENV)), "{argv:?}");
     }
 
     /// #17174: a private-clone exec names the step a scratch directory on the

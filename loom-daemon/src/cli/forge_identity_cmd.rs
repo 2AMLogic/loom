@@ -182,6 +182,12 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
     let tokens = published(&ws, &roster);
     let fleet = forge_identity::FleetLogins::of(&roster).names();
     let warnings = forge_identity::config_warnings_for(&ws);
+    // The login this workspace's own writes carry (#17921): the roster's
+    // writer, or in a seat that names none, the writer the dispatching host
+    // proved for the job.
+    let self_login = crate::comment_trust::TrustPolicy::for_root(&ws)
+        .self_login()
+        .map(str::to_owned);
     if as_json {
         let tokens: Vec<Value> = tokens
             .iter()
@@ -189,7 +195,7 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
             .collect();
         println!(
             "{}",
-            json!({"roster": roster, "fleetLogins": fleet, "readerTokens": tokens, "warnings": warnings})
+            json!({"roster": roster, "selfLogin": self_login, "fleetLogins": fleet, "readerTokens": tokens, "warnings": warnings})
         );
         return Ok(());
     }
@@ -202,6 +208,11 @@ pub(crate) fn identities(as_json: bool) -> Result<()> {
             .as_ref()
             .map_or_else(|| "<none: ambient gh auth>".into(), show)
     );
+    if roster.writer.is_none() {
+        if let Some(login) = &self_login {
+            println!("self:    {login} (the writer the dispatching host proved for this seat)");
+        }
+    }
     if roster.readers.is_empty() {
         println!("readers: <none: reads use the writer>");
     }

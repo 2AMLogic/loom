@@ -88,6 +88,15 @@ const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 
+/// Whether this process runs inside a private-clone seat. The identity record
+/// at the seat's root is the seat's own, so a shell that dropped its
+/// environment is still recognised as being in one.
+#[must_use]
+pub fn in_seat() -> bool {
+    std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() == Ok("1")
+        || Path::new("/workspace/identity.json").exists()
+}
+
 fn workspace_volume_name(account: &str) -> String {
     format!("{VOLUME_PREFIX}{account}")
 }

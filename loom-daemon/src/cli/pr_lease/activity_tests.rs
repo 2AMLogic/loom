@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::comment_trust::TrustPolicy;
+use crate::env_test_support::EnvGuard;
 use crate::forge_identity::{FleetLogins, Roster};
+use serial_test::serial;
 
 const SELF_LOGIN: &str = "loom-fleet-dispatch[bot]";
 const HOST: &str = "host-a1b2c3d4";
@@ -205,6 +207,96 @@ fn the_head_and_the_activity_records_parse() {
         ]
     );
     assert_eq!(query_escape("refs/heads/feature/a b&c"), "refs/heads/feature/a%20b%26c");
+}
+
+// ---- #17921: the writer a seat was told by its dispatching host ------------
+
+/// A `Ctx` whose trust policy is the workspace's own, as a dispatched step
+/// resolves it: a seat told its writer by the host resolves that login as
+/// self; a seat told nothing, or a process outside a seat, resolves none.
+fn seat_ctx(dir: &Path, me: Identity) -> Ctx {
+    let mut ctx = ctx(dir, me);
+    ctx.policy = TrustPolicy::for_root(dir);
+    ctx
+}
+
+fn told_seat(app_slug: &str) -> (TempDir, EnvGuard, EnvGuard, EnvGuard) {
+    let dir = TempDir::new().unwrap();
+    let seat = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1");
+    let defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, app_slug);
+    (dir, seat, defaults, told)
+}
+
+/// A Doctor that re-claims only to finish a hand-back its first attempt
+/// failed on the lock is not stood down by its own push once the host has
+/// told the seat the writer the push was attributed to. Untold, the same
+/// push is a peer's and it stands down, exactly as on 2026-12-26.
+#[test]
+#[serial(loom_config_env)]
+fn a_seat_doctor_finishing_its_own_handback_is_not_stood_down_by_its_push_once_told_its_writer() {
+    let (dir, _seat, _defaults, _untold) = told_seat("");
+    fake_gh(dir.path());
+    pushes(dir.path(), &[(4, SELF_LOGIN)]);
+    let me = who(Role::Doctor, "sweep-me");
+    assert_eq!(seat_ctx(dir.path(), me.clone()).claim(), EXIT_ACTIVE);
+    assert!(posted(dir.path()).is_empty(), "untold: nothing written");
+
+    let _told = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
+    assert_eq!(seat_ctx(dir.path(), me.clone()).claim(), EXIT_HELD);
+    assert_eq!(posted(dir.path()), vec![me.lease_marker()]);
+}
+
+/// The told login is the one thing that changes. A push by another login, by
+/// a fleet reader App, or a live peer lease still stands the Doctor down, its
+/// own push beside it or not.
+#[test]
+#[serial(loom_config_env)]
+fn a_told_seat_doctor_still_stands_down_on_another_actor_and_a_peer_lease() {
+    let (dir, _seat, _defaults, _told) = told_seat("loom-fleet-dispatch");
+    fake_gh(dir.path());
+    let me = who(Role::Doctor, "sweep-me");
+    let stands_down = |dir: &Path, why: &str| {
+        assert_eq!(seat_ctx(dir, me.clone()).claim(), EXIT_ACTIVE, "{why}");
+        assert!(posted(dir).is_empty(), "{why}: nothing written");
+    };
+    let dir = dir.path();
+    stands_down_setup(dir, &[(4, "rjwalters"), (1, SELF_LOGIN)]);
+    stands_down(dir, "another login's push beside its own");
+    stands_down_setup(dir, &[(2, "loom-fleet-reader-1[bot]")]);
+    stands_down(dir, "a fleet reader App is never self");
+    stands_down_setup(dir, &[(1, SELF_LOGIN)]);
+    let judge = who(Role::Judge, "sweep-j");
+    fs::write(dir.join("pr_rows"), comment(100, 2, &judge.lease_marker())).unwrap();
+    stands_down(dir, "a live Judge lease beside its own push");
+    // A declaration that names nothing stands the Doctor down as before.
+    let _blank = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, " ");
+    stands_down_setup(dir, &[(1, SELF_LOGIN)]);
+    stands_down(dir, "told nothing usable");
+}
+
+fn stands_down_setup(dir: &Path, list: &[(i64, &str)]) {
+    fs::write(dir.join("pr_rows"), "").unwrap();
+    fs::write(dir.join("posted"), "").unwrap();
+    pushes(dir, list);
+}
+
+/// Outside a seat the same variable is no identity: an unconfigured roster
+/// still resolves no self, and the session's own push still stands it down.
+#[test]
+#[serial(loom_config_env)]
+fn outside_a_seat_the_declared_writer_names_nobody() {
+    // A test binary that itself runs in a seat cannot leave one.
+    if Path::new("/workspace/identity.json").exists() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let _outside = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "0");
+    let _defaults = EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let _declared = EnvGuard::set(crate::forge_identity::APP_SLUG_ENV, "loom-fleet-dispatch");
+    let policy = TrustPolicy::for_root(dir.path());
+    assert_eq!(policy.self_login(), None);
+    assert!(!policy.is_self(SELF_LOGIN));
 }
 
 // ---- claim end to end -----------------------------------------------------
