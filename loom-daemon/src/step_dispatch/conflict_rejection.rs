@@ -15,8 +15,8 @@
 //! |---|---|---|---|
 //! | left `loom:pr`, closed, or merges cleanly | none | `verdict` | as classified |
 //! | conflicts with its base | the conflict pass's own transition ([`route_rejected`]) | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
-//! | `mergeable=UNKNOWN`, or a write failed | none | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
-//! | could not be read | none | `ci_wait` | `probe_failed`, as for any step |
+//! | `mergeable=UNKNOWN`, or a write failed | none | `base_conflict_hold` | `noop` / [`BASE_CONFLICT`] |
+//! | could not be read | none | `base_conflict_hold` | `probe_failed`, as for any step |
 //!
 //! The labels are what hold a conflicting PR: every host reads them, they
 //! survive a captain restart, and neither time nor a base move ends them. The
@@ -25,7 +25,11 @@
 //! from a Judge, whose own verdict clears every hold on the item.
 //!
 //! An unsettled PR is asked again on each later tick for [`RETRY_FOR`]
-//! ([`retry`]), so it reaches Doctor without another Champion session.
+//! ([`retry`]). Its captain hold ([`CONFLICT_HOLD_OUTCOME`], 5 min, no merge
+//! slot) is renewed each time it stays unsettled and lifted as soon as the PR
+//! turns out not to conflict.
+//!
+//! [`CONFLICT_HOLD_OUTCOME`]: crate::fleet_dispatch::table::CONFLICT_HOLD_OUTCOME
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -46,7 +50,14 @@ pub const RETRY_FOR: Duration = Duration::from_secs(3600);
 pub(super) type PrRead = (Vec<String>, bool);
 
 /// Unsettled PRs and when to stop asking, per workspace root.
-type Unsettled = HashMap<PathBuf, BTreeMap<u32, Instant>>;
+type Unsettled = HashMap<PathBuf, BTreeMap<u32, Waiting>>;
+
+/// One unsettled PR: when to stop asking, and the step whose grant speaks for
+/// the captain's hold on it.
+struct Waiting {
+    until: Instant,
+    sweep_id: String,
+}
 
 fn unsettled() -> std::sync::MutexGuard<'static, Unsettled> {
     static UNSETTLED: OnceLock<Mutex<Unsettled>> = OnceLock::new();
@@ -68,7 +79,7 @@ fn route(gh_bin: &Path, root: &Path, item: u32, read: Option<&PrRead>) -> Reject
     match read {
         None => RejectedPr::Unsettled,
         Some((_, true)) => RejectedPr::NoConflict,
-        Some((labels, false)) => route_rejected(gh_bin, root, item, labels),
+        Some((_, false)) => route_rejected(gh_bin, root, item),
     }
 }
 
@@ -89,12 +100,6 @@ pub(super) fn settle(
     } else {
         RejectedPr::NoConflict
     };
-    if found == RejectedPr::Unsettled {
-        unsettled()
-            .entry(root.to_path_buf())
-            .or_default()
-            .insert(step.item, Instant::now() + RETRY_FOR);
-    }
     if found == RejectedPr::NoConflict {
         worker::release_deferred(&step.sweep_id, OutcomeClass::Verdict.as_str());
         return line;
@@ -104,7 +109,18 @@ pub(super) fn settle(
         step.item,
         step.sweep_id
     );
-    worker::release_deferred(&step.sweep_id, CI_WAIT_OUTCOME);
+    if found == RejectedPr::Unsettled {
+        unsettled().entry(root.to_path_buf()).or_default().insert(
+            step.item,
+            Waiting {
+                until: Instant::now() + RETRY_FOR,
+                sweep_id: step.sweep_id.clone(),
+            },
+        );
+        worker::hold_deferred(&step.sweep_id);
+    } else {
+        worker::release_deferred(&step.sweep_id, CI_WAIT_OUTCOME);
+    }
     Some(StepOutcome::new(OutcomeClass::Noop, BASE_CONFLICT))
 }
 
@@ -119,11 +135,27 @@ pub(super) fn has_unsettled(root: &Path) -> bool {
 pub(super) fn retry(gh_bin: &Path, root: &Path, read: impl Fn(u32) -> Option<PrRead>) {
     let waiting = unsettled().remove(root).unwrap_or_default();
     let now = Instant::now();
-    let left: BTreeMap<u32, Instant> = waiting
+    let left: BTreeMap<u32, Waiting> = waiting
         .into_iter()
-        .filter(|(item, until)| {
-            *until > now
-                && route(gh_bin, root, *item, read(*item).as_ref()) == RejectedPr::Unsettled
+        .filter(|(item, w)| {
+            if w.until <= now {
+                return false;
+            }
+            match route(gh_bin, root, *item, read(*item).as_ref()) {
+                RejectedPr::Unsettled => {
+                    worker::hold_deferred(&w.sweep_id);
+                    true
+                }
+                // Lifts the captain's hold: the PR is drawable at once.
+                RejectedPr::NoConflict => {
+                    worker::release_deferred(&w.sweep_id, OutcomeClass::Verdict.as_str());
+                    false
+                }
+                RejectedPr::Conflict => {
+                    worker::release_deferred(&w.sweep_id, CI_WAIT_OUTCOME);
+                    false
+                }
+            }
         })
         .collect();
     if !left.is_empty() {

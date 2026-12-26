@@ -4818,7 +4818,20 @@ conflict_rejection`) re-reads the PR and settles it:
 |---------------------|--------------|
 | Left `loom:pr`, was closed, or is `MERGEABLE` | Released as `verdict` (progress), as before. |
 | `CONFLICTING` | The transition above, through the same code. Released as `ci_wait`, a 5-minute hold for hosts whose PR listing predates the labels. The local ledger records `noop` / `base_conflict`. |
-| `UNKNOWN`, unreadable, or a write failed | No release as progress: `ci_wait`, and the PR is asked again on each step tick for up to an hour. |
+| `UNKNOWN`, unreadable, or a write failed | Released as `base_conflict_hold`, and the PR is asked again on each step tick for up to an hour. |
+
+`base_conflict_hold` holds the PR's `champion_merge` for 5 minutes without
+taking the repo's merge slot. Each tick that stays unsettled renews it; the tick
+that finds no conflict lifts it (`verdict` under the same assignment id). A
+captain older than this outcome treats it as an ordinary no-progress release and
+ignores the later lift.
+
+The settlement decides on one `GET pulls/{n}` read (labels, state, head,
+mergeability) and reads again before writing, so a hold applied or a push made
+meanwhile stops it. The pass and a settlement, on any hosts, post one flag
+between them: the poster first creates the ref
+`refs/loom/conflict-flag/<pr>-<head>-<10-minute bucket>`, which GitHub grants to
+one caller, re-reads the thread, and deletes the ref afterwards.
 
 `LOOM_REVIEW_CONFLICT_RECONCILE=0` turns this off too. A release still kept back
 after 5 minutes is sent as `ci_wait`.

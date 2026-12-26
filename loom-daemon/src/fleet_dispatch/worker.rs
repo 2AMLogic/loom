@@ -337,6 +337,9 @@ struct Assigned {
     /// When the step was noted spawned: ages out a grant whose repo never
     /// recorded a live set (for example, if its reaper never ticked).
     since: Instant,
+    /// #17691: a deferred entry whose row was already traded for the
+    /// captain's conflict hold ([`hold_deferred`]).
+    held: bool,
 }
 
 /// One repo's live steps (by sweep id) and when its reaper last wrote them.
@@ -398,6 +401,8 @@ impl State {
         overdue
             .iter()
             .filter_map(|id| self.deferred.remove(id))
+            // A held one has no row left: its hold lapses on the captain.
+            .filter(|a| !a.held)
             .map(|a| a.grant)
             .collect()
     }
@@ -785,6 +790,7 @@ pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
             root: root.to_path_buf(),
             grant,
             since: Instant::now(),
+            held: false,
         },
     );
 }
@@ -868,6 +874,22 @@ pub fn defer_release(sweep_id: &str) {
         assigned.since = Instant::now();
         s.deferred.insert(sweep_id.to_string(), assigned);
     }
+}
+
+/// The settle of `sweep_id` cannot say yet (#17691): trade its row for the
+/// captain's conflict hold ([`super::table::CONFLICT_HOLD_OUTCOME`]), or renew
+/// that hold. The grant is kept, so [`release_deferred`] can lift it.
+pub fn hold_deferred(sweep_id: &str) {
+    let grant = {
+        let mut s = state();
+        let Some(assigned) = s.deferred.get_mut(sweep_id) else {
+            return;
+        };
+        assigned.since = Instant::now();
+        assigned.held = true;
+        assigned.grant.clone()
+    };
+    send_release(&grant, super::table::CONFLICT_HOLD_OUTCOME, None, None, None);
 }
 
 /// Send the release [`defer_release`] kept back, with no inputs. A no-op for

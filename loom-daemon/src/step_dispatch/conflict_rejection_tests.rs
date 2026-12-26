@@ -15,14 +15,17 @@ use serial_test::serial;
 
 use super::*;
 use crate::claim_reconciliation::review_conflict::{
-    flag_is_latest, reconcile_review_conflicts, BASE_CONFLICT_MARKER, REVIEW_CONFLICT_ENABLED_ENV,
+    flag_is_latest, reconcile_review_conflicts, route_rejected, BASE_CONFLICT_MARKER,
+    REVIEW_CONFLICT_ENABLED_ENV,
 };
 use crate::claim_reconciliation::VERDICT_MARKER_PREFIX;
 use crate::env_test_support::EnvGuard;
 use crate::fleet_dispatch::proto::{
     self, HeartbeatRequest, InputFingerprint, RefusalReason, ReleaseRequest,
 };
-use crate::fleet_dispatch::table::{ClaimDecision, Inputs, Mono, Policy, Table};
+use crate::fleet_dispatch::table::{
+    ClaimDecision, Inputs, Mono, Policy, Table, CONFLICT_HOLD_OUTCOME,
+};
 use crate::fleet_dispatch::test_server::TestServer;
 use crate::step_dispatch::step_end;
 use crate::sweep_registry::step_spawn::capture::StepEnd;
@@ -65,10 +68,23 @@ case "$*" in
     http
     jq -cn --argjson l "$(labels)" --arg h "$(cat "$D/head")" \
       '[{{number: {PR}, labels: $l, head: {{ref: "feature/x", sha: $h}}, base: {{ref: "main"}}}}]' ;;
+  'api repos/'*'/pulls/{PR}')
+    jq -cn --argjson l "$(labels)" --arg h "$(cat "$D/head")" --argjson m "$(cat "$D/mergeable")" \
+      '{{state: "open", labels: $l, head: {{sha: $h}}, mergeable: $m}}' ;;
   api*'/pulls/{PR}'|api*'/pulls/{PR} '*)
     http
     printf '{{"mergeable":%s,"head":{{"sha":"%s"}}}}\n' "$(cat "$D/mergeable")" "$(cat "$D/head")" ;;
-  api*'/issues/{PR}/comments'*) cat "$D/comments" ;;
+  'api --method POST repos/'*'/git/refs '*)
+    mkdir "$D/lock" 2>/dev/null || {{ echo 'Reference already exists (HTTP 422)' >&2; exit 1; }} ;;
+  'api --method DELETE repos/'*'/git/refs/'*) rmdir "$D/lock" ;;
+  api*'/issues/{PR}/comments'*)
+    [ -e "$D/freeze_on_read" ] && echo loom:frozen >> "$D/labels"
+    # Both callers read the thread before either may post.
+    if [ -e "$D/rendezvous" ] && [ "$(wc -l < "$D/rendezvous")" -lt 2 ]; then
+      echo x >> "$D/rendezvous"
+      for _ in $(seq 100); do [ "$(wc -l < "$D/rendezvous")" -ge 2 ] && break; sleep 0.05; done
+    fi
+    cat "$D/comments" ;;
   api*'/issues/{PR}'|api*'/issues/{PR} '*)
     [ -e "$D/unreadable" ] && exit 1
     jq -cn --argjson l "$(labels)" '{{number: {PR}, state: "open", labels: $l, body: ""}}' ;;
@@ -351,9 +367,15 @@ impl Fleet {
     /// Crew A's next step tick settles what ended, and the captain has heard
     /// about every step crew A ran.
     fn tick(&self) {
+        let waiting = has_unsettled(&self.root);
+        let before = self.server.requests_to(proto::RELEASE_PATH).len();
         step_end::settle(&self.root, &self.registry);
-        let released = self.server.wait_for(proto::RELEASE_PATH, self.ran.get());
-        assert_eq!(released.len(), self.ran.get(), "one release per step: {released:?}");
+        // A tick over an unsettled PR sends one more release for its step.
+        let want = if waiting { before + 1 } else { self.ran.get() };
+        let released = self.server.wait_for(proto::RELEASE_PATH, want);
+        assert_eq!(released.len(), want, "{released:?}");
+        // The table applies a release as the request is answered.
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     fn last_release(&self) -> String {
@@ -475,10 +497,11 @@ fn an_unknown_that_turns_out_mergeable_leaves_the_pr_for_champion() {
     fleet.crew_a_ends("rejected");
     fleet.tick();
     assert!(has_unsettled(&fleet.root));
+    assert_eq!(fleet.crew_b(MERGE, "base-1"), Err(RefusalReason::Held));
     fleet.forge.put("mergeable", "true");
     fleet.tick();
     assert!(!has_unsettled(&fleet.root) && !fleet.forge.wrote());
-    fleet.captain.pass(6 * MINUTE);
+    // The hold is lifted on recovery, not left to its timer.
     assert_eq!(fleet.forge.drawn(), Some(Step::ChampionMerge));
     assert!(fleet.crew_b(MERGE, "base-1").is_ok());
 }
@@ -493,7 +516,7 @@ fn a_half_written_transition_is_finished_with_one_comment() {
     fleet.forge.put("unreadable", "");
     fleet.crew_a_ends("rejected");
     fleet.tick();
-    assert_eq!(fleet.last_release(), CI_WAIT_OUTCOME);
+    assert_eq!(fleet.last_release(), CONFLICT_HOLD_OUTCOME);
     assert!(!fleet.forge.wrote());
 
     std::fs::remove_file(fleet.forge.path("unreadable")).unwrap();
@@ -594,4 +617,46 @@ fn the_local_ledger_records_a_wait_for_the_conflict() {
         Some(crate::step_dispatch::outcome_ledger::CooldownCause::Noop)
     );
     assert!(!cooling.is_cooling(PR, StepRole::Doctor, now));
+}
+
+/// Writes keep failing well past one hold's length: every retry renews it.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn the_hold_stands_for_as_long_as_the_transition_keeps_failing() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("edits_fail", "");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    for minute in 1..=8 {
+        fleet.captain.pass(MINUTE);
+        fleet.tick();
+        assert_eq!(fleet.crew_b(MERGE, "base-1"), Err(RefusalReason::Held), "{minute}");
+    }
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_hold_applied_during_settlement_stops_the_relabel() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("freeze_on_read", "");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    assert_eq!(fleet.forge.labels(), labels(&["loom:pr", "loom:frozen"]));
+    assert!(!fleet.forge.wrote(), "{}", fleet.forge.get("calls"));
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn the_pass_and_a_settlement_racing_post_one_flag() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("rendezvous", "");
+    std::thread::scope(|s| {
+        s.spawn(|| reconcile_review_conflicts(&fleet.gh, &fleet.root));
+        s.spawn(|| route_rejected(&fleet.gh, &fleet.root, PR));
+    });
+    assert_eq!(fleet.forge.comments().len(), 1, "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
 }

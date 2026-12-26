@@ -81,6 +81,7 @@ use anyhow::{anyhow, Result};
 
 use super::open_pr_listing::{self, RestPull};
 use super::{forge, gh_call, VERDICT_HOLD_LABELS, VERDICT_MARKER_PREFIX};
+use crate::gh_invocation::AccessIntent;
 use crate::rate_limit_breaker::report::{BreakerHandle, ProbeMode};
 
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
@@ -454,15 +455,37 @@ pub fn conflict_candidates(
 /// touched, so the transition never happens without its audit trail. A flag
 /// already standing at this head ([`flag_stands_at`]: a peer's, or this one's
 /// whose relabel failed) is that trail, so only the labels are written
-/// (#17691). An unreadable thread may hold one: it aborts.
-fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str]) -> Result<()> {
+/// (#17691). An unreadable thread may hold one: it aborts. So does a peer
+/// posting one right now ([`FlagLock`]), and a PR that `unchanged` says has
+/// moved on.
+fn flag(
+    gh_bin: &Path,
+    root: &Path,
+    number: u32,
+    head_sha: &str,
+    removed: &[&str],
+    unchanged: &dyn Fn() -> bool,
+) -> Result<()> {
     let n = number.to_string();
-    let bodies = forge::fetch_comment_bodies(gh_bin, root, number)
-        .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))?;
-    if !flag_stands_at(&bodies, head_sha) {
-        let body = flag_comment_body_removing(head_sha, removed);
-        // Each write is its own retry (#9247): one refresh, one re-run, each.
-        gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+    let stands = || {
+        forge::fetch_comment_bodies(gh_bin, root, number)
+            .map(|bodies| flag_stands_at(&bodies, head_sha))
+            .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))
+    };
+    if !stands()? {
+        let _lock = FlagLock::acquire(gh_bin, root, number, head_sha)?;
+        // Read again under the lock: a peer may have just posted it.
+        if !stands()? {
+            if !unchanged() {
+                return Err(anyhow!("it changed since it was read; nothing written"));
+            }
+            let body = flag_comment_body_removing(head_sha, removed);
+            // Each write is its own retry (#9247): one refresh, one re-run, each.
+            gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+        }
+    }
+    if !unchanged() {
+        return Err(anyhow!("it changed since it was read; labels not written"));
     }
     let mut args = vec!["edit", n.as_str()];
     for label in removed {
@@ -476,6 +499,56 @@ fn flag(gh_bin: &Path, root: &Path, number: u32, head_sha: &str, removed: &[&str
     ]);
     gh_pr_retrying(gh_bin, root, &args)?;
     Ok(())
+}
+
+/// How long one [`FlagLock`] name is in use. A holder that died without
+/// deleting its ref blocks the flag no longer than this.
+const FLAG_LOCK_BUCKET_SECS: i64 = 600;
+
+/// The right to post PR `number`'s flag comment, held across hosts: a git ref,
+/// which GitHub creates for exactly one caller. Deleted on drop.
+struct FlagLock<'a> {
+    gh_bin: &'a Path,
+    root: &'a Path,
+    name: String,
+}
+
+impl<'a> FlagLock<'a> {
+    fn acquire(gh_bin: &'a Path, root: &'a Path, number: u32, head_sha: &str) -> Result<Self> {
+        let bucket = chrono::Utc::now().timestamp() / FLAG_LOCK_BUCKET_SECS;
+        let name = format!("loom/conflict-flag/{number}-{head_sha}-{bucket}");
+        let full = format!("ref=refs/{name}");
+        let sha = format!("sha={head_sha}");
+        let inv = gh_call::write("review_conflict.flag_lock", gh_bin, root);
+        let out = gh_call::output(inv.args([
+            "api",
+            "--method",
+            "POST",
+            "repos/{owner}/{repo}/git/refs",
+            "-f",
+            full.as_str(),
+            "-f",
+            sha.as_str(),
+        ]))?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "the flag lock was not acquired (a peer may hold it): {}",
+                gh_call::stderr(&out)
+            ));
+        }
+        Ok(Self { gh_bin, root, name })
+    }
+}
+
+impl Drop for FlagLock<'_> {
+    fn drop(&mut self) {
+        let url = format!("repos/{{owner}}/{{repo}}/git/refs/{}", self.name);
+        let inv = gh_call::write("review_conflict.flag_unlock", self.gh_bin, self.root);
+        let done = gh_call::output(inv.args(["api", "--method", "DELETE", url.as_str()]));
+        if !done.is_ok_and(|o| o.status.success()) {
+            log::debug!("claim_reconciliation: could not delete refs/{}", self.name);
+        }
+    }
 }
 
 /// Relabel first, then comment — the cleared marker must not land unless the
@@ -570,18 +643,21 @@ pub(super) fn reconcile_review_conflicts_sharing(
         open_pr_listing::mergeable_of(gh_bin, root, n, breaker.as_ref())
     });
     stats.checked = prs.len();
-    let attempted_write = apply(gh_bin, root, prs.values(), &mut stats);
+    let attempted_write = apply(gh_bin, root, prs.values(), &mut stats, &|| true);
     (stats, (!attempted_write).then_some(raw))
 }
 
 /// Carry out [`decide_review_conflict`] on each of `prs`, counting what was
 /// done in `stats`. The one implementation of every transition here, for the
-/// pass and for [`route_rejected`]. Returns whether any write was attempted.
+/// pass and for [`route_rejected`]. `unchanged` is asked right before a
+/// write: `false` leaves that PR alone. Returns whether any write was
+/// attempted.
 fn apply<'a>(
     gh_bin: &Path,
     root: &Path,
     prs: impl IntoIterator<Item = &'a ConflictPr>,
     stats: &mut ReviewConflictStats,
+    unchanged: &dyn Fn() -> bool,
 ) -> bool {
     let mut attempted_write = false;
     for pr in prs {
@@ -599,6 +675,9 @@ fn apply<'a>(
                         gh_bin, root, pr.number, &head_sha,
                     ) {
                         Ok(Some(marker)) => {
+                            if !unchanged() {
+                                continue;
+                            }
                             attempted_write = true;
                             match super::merge_sequence::defer_repair(
                                 gh_bin, root, pr.number, &marker,
@@ -639,7 +718,7 @@ fn apply<'a>(
                     .into_iter()
                     .filter(|l| pr.has(l))
                     .collect();
-                match flag(gh_bin, root, pr.number, &head_sha, &removed) {
+                match flag(gh_bin, root, pr.number, &head_sha, &removed, unchanged) {
                     Ok(()) => {
                         stats.flagged += 1;
                         log::warn!(
@@ -659,6 +738,9 @@ fn apply<'a>(
                 }
             }
             ConflictAction::LabelOnly => {
+                if !unchanged() {
+                    continue;
+                }
                 attempted_write = true;
                 match gh_pr_retrying(
                     gh_bin,
@@ -810,29 +892,49 @@ pub enum RejectedPr {
     Unsettled,
 }
 
+/// PR `number` as one `GET pulls/{n}` answers it, and whether it is open.
+/// Labels, head and mergeability are of the same instant. `None` when it
+/// could not be read.
+fn live_pr(gh_bin: &Path, root: &Path, number: u32) -> Option<(ConflictPr, bool)> {
+    let url = format!("repos/{{owner}}/{{repo}}/pulls/{number}");
+    let inv = gh_call::inv("review_conflict.pr_live", AccessIntent::Read, gh_bin, root);
+    let out = gh_call::output(inv.args(["api", url.as_str()])).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let labels = v["labels"]
+        .as_array()?
+        .iter()
+        .filter_map(|l| l["name"].as_str().map(str::to_string))
+        .collect();
+    let pr = ConflictPr {
+        number,
+        head_sha: v["head"]["sha"].as_str().map(str::to_string),
+        mergeable: Mergeable::from_rest(v["mergeable"].as_bool()),
+        labels,
+        updated_at: None,
+    };
+    Some((pr, v["state"].as_str()? == "open"))
+}
+
 /// Apply the conflict transition to PR `number` right after a Champion merge
 /// step rejected it (#17691), instead of leaving it drawable until the next
-/// pass. `labels` is a read made just now. Idempotent: a repeated call
+/// pass. Decides on one live read ([`live_pr`]) and reads again before writing,
+/// so a hold, a push or a close during settlement stops it. Idempotent: a repeated call
 /// finishes a transition that stopped half way and posts no second comment.
 ///
 /// Only a conflict is acted on. Clearing one stays the pass's.
-pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32, labels: &[String]) -> RejectedPr {
-    if !super::reconciliation_enabled()
-        || !review_conflict_enabled()
-        || !labels.iter().any(|l| l == APPROVED)
-    {
+pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32) -> RejectedPr {
+    if !super::reconciliation_enabled() || !review_conflict_enabled() {
         return RejectedPr::NoConflict;
     }
-    let breaker = BreakerHandle::global(ProbeMode::Inline);
-    let (mergeable, head_sha) =
-        open_pr_listing::mergeable_of(gh_bin, root, number, breaker.as_ref());
-    let pr = ConflictPr {
-        number,
-        head_sha,
-        mergeable,
-        labels: labels.to_vec(),
-        updated_at: None,
+    let Some((pr, open)) = live_pr(gh_bin, root, number) else {
+        return RejectedPr::Unsettled;
     };
+    if !open || !pr.has(APPROVED) {
+        return RejectedPr::NoConflict;
+    }
     match (pr.mergeable, decide_review_conflict(&pr)) {
         (Mergeable::Mergeable, _) => RejectedPr::NoConflict,
         (Mergeable::Unknown, _)
@@ -845,7 +947,17 @@ pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32, labels: &[String]
                 return RejectedPr::Conflict;
             }
             let mut stats = ReviewConflictStats::default();
-            apply(gh_bin, root, [&pr], &mut stats);
+            let unchanged = || {
+                live_pr(gh_bin, root, number).is_some_and(|(now, open)| {
+                    open && now.head_sha == pr.head_sha
+                        && now.mergeable != Mergeable::Mergeable
+                        && decide_review_conflict(&ConflictPr {
+                            mergeable: pr.mergeable,
+                            ..now
+                        }) == decide_review_conflict(&pr)
+                })
+            };
+            apply(gh_bin, root, [&pr], &mut stats, &unchanged);
             if stats.flagged + stats.labeled + stats.deferred > 0 {
                 RejectedPr::Conflict
             } else {
