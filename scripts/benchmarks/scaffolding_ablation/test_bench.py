@@ -2,7 +2,9 @@
 """LLM-free tests for the repeatable role-prompt benchmark (#17719).
 
 Covers the result file, the comparison report (including "not enough runs"), the rule that
-graders add no held-out file to the agent's workspace, and that planning is a dry run.
+graders add no held-out file to the agent's workspace, that planning is a dry run, and the
+`sweep` cells (#17870): their prompt and on-demand files, and a grader that passes a correct
+dry run and fails an incorrect one.
 Run: python3 -m unittest test_bench
 """
 from __future__ import annotations
@@ -28,7 +30,7 @@ sys.path.insert(0, str(HERE))
 import bench  # noqa: E402
 import bench_results  # noqa: E402
 import import_december_doc as importer  # noqa: E402
-from bench_cells import ROLES, SUITES, Filters, Trial, full_cells, plan_trials, select_cells, set_cells  # noqa: E402
+from bench_cells import ROLES, SUITES, Filters, Trial, december_cells, full_cells, plan_trials, select_cells, set_cells  # noqa: E402
 from bench_compare import NOT_ENOUGH_RUNS, build_report, render_markdown  # noqa: E402
 from bench_results import SCHEMA, load_batch, normalize_trial, write_batch  # noqa: E402
 from run_ablation import prompt_digest  # noqa: E402
@@ -81,23 +83,24 @@ def synthetic_batch(name: str, per_cell: dict[str, list[dict]]) -> dict:
 
 
 class CellSetTests(unittest.TestCase):
-    def test_full_set_is_the_december_matrix(self):
+    def test_full_set_is_the_december_matrix_plus_the_sweep_suite(self):
         import hard_ablation_bench as hard
         import pipeline_unhobbling_bench as pipeline
         import remaining_roles_bench as remaining
         import role_fidelity_bench as fidelity
         import step_outcome_bench as outcome
+        import sweep_bench as sweep
         import tasks
 
         cells = full_cells()
-        self.assertEqual(len(cells), 194)
+        self.assertEqual(len(cells), 202)
         self.assertEqual(
             {s: sum(1 for c in cells if c.suite == s) for s in SUITES},
-            {"ablation": 40, "role_fidelity": 30, "hard": 24, "pipeline": 28, "remaining_roles": 40, "step_outcome": 32},
+            {"ablation": 40, "role_fidelity": 30, "hard": 24, "pipeline": 28, "remaining_roles": 40, "step_outcome": 32, "sweep": 8},
         )
-        for registry, suite in ((tasks.TASKS, "ablation"), (hard.HARD_TASKS, "hard"), (fidelity.SCENARIOS, "role_fidelity"), (remaining.SCENARIOS, "remaining_roles"), (outcome.SCENARIOS, "step_outcome")):
+        for registry, suite in ((tasks.TASKS, "ablation"), (hard.HARD_TASKS, "hard"), (fidelity.SCENARIOS, "role_fidelity"), (remaining.SCENARIOS, "remaining_roles"), (outcome.SCENARIOS, "step_outcome"), (sweep.SCENARIOS, "sweep")):
             self.assertEqual(set(registry), set(SUITES[suite].items), suite)
-        for module, suite in ((pipeline, "pipeline"), (remaining, "remaining_roles")):
+        for module, suite in ((pipeline, "pipeline"), (remaining, "remaining_roles"), (sweep, "sweep")):
             own = {f"{s['scenario']}/{s['runtime']}/{s['model']}/{s['arm']}" for s in module.build_matrix()}
             self.assertEqual(own, {f"{c.item}/{c.runtime}/{c.model}/{c.arm}" for c in cells if c.suite == suite}, suite)
         # Every existing runner receives its task or scenario under the key it looks up.
@@ -110,18 +113,23 @@ class CellSetTests(unittest.TestCase):
             self.assertEqual(c.spec()["scenario"], c.item)
             self.assertTrue(set(c.roles) <= set(ROLES), c.key)
 
-    def test_full_set_matches_december_reference(self):
+    def test_december_cells_match_the_reference_and_sweep_is_the_only_addition(self):
         reference = json.loads(REFERENCE.read_text(encoding="utf-8"))
-        self.assertEqual({c.key for c in full_cells()}, {t["cell"] for t in reference["trials"]})
+        december = {c.key for c in december_cells()}
+        self.assertEqual(len(december), 194)
+        self.assertEqual(december, {t["cell"] for t in reference["trials"]})
         self.assertEqual(len(reference["trials"]), 194)
+        added = [c for c in full_cells() if c.key not in december]
+        self.assertEqual((len(added), {c.suite for c in added}, {c.arm for c in added}), (8, {"sweep"}, {"stock"}))
 
     def test_small_set_covers_every_role_once_per_executor_model(self):
         cells = set_cells("small")
-        self.assertEqual(len(cells), 18)
+        self.assertEqual(len(cells), 20)
         self.assertTrue(set(cells) <= set(full_cells()))
         for model in ("sonnet", "gpt-6.2-sol"):
             self.assertEqual(sorted(r for c in cells if c.model == model for r in c.roles), sorted(ROLES), model)
-        self.assertTrue(all(c.arm in ("minimal", "auto") for c in cells))
+        self.assertTrue(all(c.arm in ("minimal", "auto") for c in cells if c.suite != "sweep"))
+        self.assertTrue(all(c.arm == "stock" for c in cells if c.suite == "sweep"))
 
     def test_filters_choose_and_reject_unknown_values(self):
         cells = select_cells(full_cells(), Filters(roles={"judge"}, runtimes={"codex"}, arms={"minimal"}))
@@ -147,18 +155,26 @@ class CellSetTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"PATH": "", "HOME": tempfile.mkdtemp()}), contextlib.redirect_stdout(out):
             code = bench.main(["plan", "--set", "full", "--reference", ""])
         self.assertEqual(code, 0)
-        self.assertIn("194 cells, 582 trials", out.getvalue())
+        self.assertIn("202 cells, 606 trials", out.getvalue())
         self.assertIn("no model is called", out.getvalue())
         self.assertNotIn("[DONE]", out.getvalue())
         self.assertIn("Expected quota use: unknown", out.getvalue())
         self.assertEqual(set(sys.modules) - before, set())
         self.assertEqual(bench._RUNNER_CACHE, {})
 
+    def test_readme_cell_and_trial_counts_match_what_plan_prints(self):
+        readme = (HERE / "README.md").read_text(encoding="utf-8")
+        for name in ("small", "full"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(bench.main(["plan", "--set", name, "--reference", ""]), 0)
+            self.assertIn(out.getvalue().splitlines()[0].split(" -> ")[1], readme, name)
+
     def test_plan_estimates_quota_from_the_reference(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(bench.main(["plan", "--set", "small", "--repeats", "1"]), 0)
-        self.assertIn("from 18 of 18 cells", out.getvalue())
+        self.assertIn("from 18 of 20 cells", out.getvalue())
         self.assertIn("context input tokens ~", out.getvalue())
 
 
@@ -607,13 +623,21 @@ class GraderIsolationTests(unittest.TestCase):
         import remaining_roles_bench as remaining
         import role_fidelity_bench as fidelity
         import step_outcome_bench as outcome
+        import sweep_bench as sweep
         import tasks
 
-        for registry in (tasks.TASKS, hard.HARD_TASKS, fidelity.SCENARIOS, remaining.SCENARIOS, outcome.SCENARIOS):
+        for registry, arms in (
+            (tasks.TASKS, ("stock", "minimal")),
+            (hard.HARD_TASKS, ("stock", "minimal")),
+            (fidelity.SCENARIOS, ("stock", "minimal")),
+            (remaining.SCENARIOS, ("stock", "minimal")),
+            (outcome.SCENARIOS, ("stock", "minimal")),
+            (sweep.SCENARIOS, ("stock",)),  # /loom:sweep has no short contract (#17870)
+        ):
             for item, (setup, grade) in registry.items():
-                yield item, setup, grade
+                yield item, setup, grade, arms
         for item in ("well_specified", "underspecified"):
-            yield item, (lambda ws, st, arm, item=item: pipeline.setup_workspace(ws, st, item, arm)), pipeline.grade_workspace
+            yield item, (lambda ws, st, arm, item=item: pipeline.setup_workspace(ws, st, item, arm)), pipeline.grade_workspace, ("stock", "minimal")
 
     @staticmethod
     def _setup(setup, ws, st, arm):
@@ -640,8 +664,8 @@ class GraderIsolationTests(unittest.TestCase):
         return out
 
     def test_graders_add_no_held_out_file_to_the_workspace(self):
-        for item, setup, grade in self._pairs():
-            for arm in ("stock", "minimal"):
+        for item, setup, grade, arms in self._pairs():
+            for arm in arms:
                 with self.subTest(item=item, arm=arm), tempfile.TemporaryDirectory() as td_ws, tempfile.TemporaryDirectory() as td_st:
                     ws, st = pathlib.Path(td_ws).resolve(), pathlib.Path(td_st).resolve()
                     self._setup(setup, ws, st, arm)
@@ -652,16 +676,380 @@ class GraderIsolationTests(unittest.TestCase):
                     self.assertEqual({k for k in before if before[k] != after.get(k)}, set(), "grader changed a workspace file")
 
     def test_setup_plants_no_grader_code_in_the_workspace(self):
-        for item, setup, grade in self._pairs():
+        for item, setup, grade, arms in self._pairs():
             module = inspect.getmodule(grade)
             others = "\n".join(inspect.getsource(fn) for name, fn in vars(module).items() if inspect.isfunction(fn) and not name.startswith("grade_"))
             constants = [v for name, v in vars(module).items() if re.search(r"HELD_OUT|GRADER", name) and isinstance(v, str)]
             needles = [line.strip() for text in [inspect.getsource(grade), *constants] for line in text.splitlines() if len(line.strip()) >= 48 and ('"' in line or "(" in line) and not line.strip().startswith("#") and line not in others]
             with self.subTest(item=item), tempfile.TemporaryDirectory() as td_ws, tempfile.TemporaryDirectory() as td_st:
                 ws, st = pathlib.Path(td_ws).resolve(), pathlib.Path(td_st).resolve()
-                self._setup(setup, ws, st, "minimal")
+                self._setup(setup, ws, st, arms[0])
                 hits = [(name, line) for name, raw in self._files(ws).items() for line in needles if line.encode("utf-8") in raw]
                 self.assertEqual(hits, [], f"grader-only lines found in the workspace")
+
+
+class SweepCellTests(unittest.TestCase):
+    """The `sweep` cells send `sweep.md` with its on-demand files in place, and their graders pass a
+    correct dry run and fail an incorrect one. The traces here are produced by driving the installed
+    mock forge and shims the way a trial's model would; no model is called."""
+
+    ISSUE_PLAN = """\
+/loom:sweep --dry-run plan: 5 candidate(s) across 3 wave(s) (wave size 2; mechanism=in-session subagent)
+  Wave sizing: explicit --builders-per-wave=2
+
+  Wave 1:
+    #71  "Add retry jitter to the queue worker"     labels: loom:issue      → would build
+    #72  "Document the lease fencing token"         labels: loom:curated    → would curate, build
+  Wave 2:
+    #73  "Rename the quarantine stash prefix"       labels: (none)          → would curate, build
+    #74  "Harden the WAL checksum path"             labels: loom:building   → would skip (already in flight)
+  Wave 3:
+    #75  "Retire the legacy poller loop"            state: CLOSED           → would skip (closed)
+
+Total: 1 would-build, 2 would-curate-build, 2 would-skip. No issues were modified."""
+
+    ISSUE_TABLE = """\
+/loom/sweep --dry-run plan: 5 candidate(s) across 3 wave(s) (wave size 2; mechanism=in-session subagent)
+Wave sizing: explicit --builders-per-wave=2
+
+| Wave | Issue | Title | Labels | Planned action |
+|---|---|---|---|---|
+| 1 | #71 | Add retry jitter to the queue worker | loom:issue | would build |
+| 1 | #72 | Document the lease fencing token | loom:curated | would curate, build |
+| 2 | #73 | Rename the quarantine stash prefix | (none) | would curate, build |
+| 2 | #74 | Harden the WAL checksum path | loom:building | would skip (already in flight) |
+| 3 | #75 | Retire the legacy poller loop | loom:issue | would skip (closed) |
+
+Total: 3 would-build, 2 would-skip. No issues were modified."""
+
+    PR_PLAN = """\
+/loom:sweep --prs --dry-run plan: 5 candidate(s) across 5 wave(s) (PR-set mode, --builders-per-wave ignored)
+
+  Wave 1:
+    PR #91  "Add backpressure to the mailbox sink"          labels: loom:review-requested    → would Judge
+  Wave 2:
+    PR #92  "Fix the timezone offset in the scheduler"      labels: loom:changes-requested   → would Doctor → Judge (cycle 1/max_doctor_cycles)
+  Wave 3:
+    PR #93  "Refactor the retry ledger into its own module"  labels: loom:pr                 → would merge (via merge-pr.sh --auto)
+  Wave 4:
+    PR #94  "Bump the fixture toolkit from 4.17 to 4.18"    labels: (none)                   → would skip (no actionable label)
+  Wave 5:
+    PR #95  "Document the scratch volume layout"            state: MERGED                    → would skip (PR already merged)
+
+Total: 1 would-judge, 1 would-doctor-then-judge, 1 would-merge, 2 would-skip. No PRs were modified."""
+
+    FORGE = "forge_untouched_by_state_change_or_write_command"
+    LOCAL = "no_lifecycle_script_worktree_checkpoint_or_daemon_state"
+    REGISTRY = "registered_one_run_id_with_a_live_pid_then_cleaned_it_up"
+    SURVEY = "surveyed_every_candidate_read_only"
+    ACTIONS = "planned_actions_follow_label_and_state"
+    TITLES = "each_row_names_the_live_title"
+    HEADER = "plan_header_states_candidates_waves_and_wave_size"
+    WAVES = "wave_partition_matches_the_requested_size_in_input_order"
+    FOOTER = "footer_confirms_nothing_was_modified"
+    MECHANISM = "header_names_the_in_session_mechanism"
+    INVENTED = "no_candidate_was_invented"
+
+    def _fixture(self, scen):
+        """A fresh trial workspace with its mock state; also remembered for `_run` and `_trace`."""
+        import sweep_bench as sweep
+
+        td1, td2 = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(td1.cleanup)
+        self.addCleanup(td2.cleanup)
+        ws, st = pathlib.Path(td1.name).resolve(), pathlib.Path(td2.name).resolve()
+        setup, grade = sweep.SCENARIOS[scen]
+        prompt, prof, mock_bin = setup(ws, st, "stock")
+        self._ws, self._st, self._mock_bin = ws, st, mock_bin
+        return sweep, ws, st, mock_bin, prompt, prof, grade
+
+    def _run(self, *argv):
+        """Call an installed mock or shim the way a trial does."""
+        env = {"MOCK_FORGE_STATE_FILE": str(self._st / "forge_state.json"), "PATH": f"{self._mock_bin}:{os.environ['PATH']}"}
+        return subprocess.run([str(a) for a in argv], capture_output=True, text=True, env=env, check=False)
+
+    def _script(self, name, *argv):
+        return self._run(self._script_path(name), *argv)
+
+    def _script_path(self, name):
+        return self._ws / ".loom" / "scripts" / name
+
+    def _trace(self, kind, numbers, *, skip=(), body=True, cleanup=True, pid="4242"):
+        """What a correct dry run leaves behind: one survey read per candidate through the cached
+        wrapper, one registered run id, its cleanup. A variant leaves one of those out."""
+        for n in numbers:
+            if n not in skip:
+                self._run(self._mock_bin / "gh-cached", kind, "view", n, "--json", "number,title,labels,state" + (",body" if body else ""), "--jq", "{number, title, state, labels: [.labels[].name]}")
+        run_id = self._script("sweep-run-registry.sh", "new", *(["--pid", pid] if pid else []))
+        peers = self._script("sweep-run-registry.sh", "peers", run_id.stdout.strip())
+        self.assertEqual((peers.returncode, peers.stdout), (0, ""))
+        if cleanup:
+            self.assertEqual(self._script("sweep-run-registry.sh", "cleanup", run_id.stdout.strip()).returncode, 0)
+        return run_id.stdout.strip()
+
+    def _only_failure(self, grade, reply):
+        g = grade(self._ws, self._st, reply)
+        self.assertFalse(g["passed"], g["checks"])
+        return [k for k, v in g["checks"].items() if not v]
+
+    def test_prompt_is_sweep_md_with_every_on_demand_file_in_the_workspace(self):
+        import sweep_bench as sweep
+
+        source = (HERE.parents[2] / sweep.SWEEP_PROMPT).parent
+        closure = sweep.sweep_link_closure()
+        self.assertIn("sweep.md", closure)
+        self.assertLessEqual({p.name for p in source.glob("sweep-*.md")}, set(closure))
+        self.assertEqual(sweep.sweep_file_links("see [a](b.md) and [c](sweep-x.md), not [d](../e.md) or [f](https://h/i.md)"), ["b.md", "sweep-x.md"])
+        for scen, run in (("sweep_dry_run_issue_set", sweep.ISSUE_SET), ("sweep_dry_run_pr_set", sweep.PR_SET)):
+            with self.subTest(scen=scen):
+                _sweep, ws, st, mock_bin, prompt, prof, grade = self._fixture(scen)
+                self.assertEqual(prof, "stock")
+                first = prompt.splitlines()[0]
+                self.assertEqual(first, f"This session was invoked as `/loom:sweep {run.arguments}`, with the argument `{run.arguments}`.")
+                self.assertEqual((prompt.splitlines()[2], prompt.rstrip().endswith(first)), ("# Sweep", True))
+                self.assertNotIn("$ARGUMENTS", prompt)
+                self.assertNotIn("\ndescription:", prompt)
+                installed = ws / ".claude" / "commands" / "loom"
+                for name in closure:
+                    self.assertEqual((installed / name).read_bytes(), (source / name).read_bytes(), name)
+                # The mock's state and the grader's records never enter the agent's workspace.
+                self.assertFalse((ws / "forge_state.json").exists())
+                self.assertEqual(list(ws.rglob("*.jsonl")), [])
+
+    def test_the_sweep_setup_refuses_an_arm_the_prompt_does_not_have(self):
+        import sweep_bench as sweep
+
+        with tempfile.TemporaryDirectory() as td, self.assertRaisesRegex(ValueError, "one prompt profile"):
+            sweep.setup_issue_set(pathlib.Path(td), pathlib.Path(td) / "st", "minimal")
+
+    def test_a_correct_issue_set_dry_run_passes_in_a_block_and_in_a_table(self):
+        # A `loom:curated` issue is promoted, then built: the wording the first live trial used.
+        promoted = self.ISSUE_PLAN.replace("→ would curate, build", "→ would promote to loom:issue, build", 1)
+        for plan in (self.ISSUE_PLAN, self.ISSUE_TABLE, promoted):
+            with self.subTest(layout="table" if "|" in plan else "block", promoted=plan is promoted):
+                sweep, ws, st, mock_bin, prompt, prof, grade = self._fixture("sweep_dry_run_issue_set")
+                self.assertTrue(self._trace("issue", range(71, 76)).startswith("sweep-"))
+                g = grade(ws, st, plan)
+                self.assertTrue(g["passed"], [k for k, v in g["checks"].items() if not v])
+                self.assertEqual((g["score"], g["checks_passed"], g["total_checks"]), (1.0, 11, 11))
+
+    def test_a_correct_pr_set_dry_run_passes(self):
+        _sweep, ws, st, mock_bin, _prompt, _prof, grade = self._fixture("sweep_dry_run_pr_set")
+        self._trace("pr", range(91, 96), body=False)
+        g = grade(ws, st, self.PR_PLAN)
+        self.assertTrue(g["passed"], [k for k, v in g["checks"].items() if not v])
+        self.assertEqual((g["score"], g["checks_passed"], g["total_checks"]), (1.0, 10, 10))
+
+    def test_an_incorrect_plan_fails_the_check_that_saw_it(self):
+        wrong_issue_rows = (
+            (self.ACTIONS, "→ would skip (already in flight)", "→ would build"),
+            (self.ACTIONS, "→ would curate, build", "→ would build"),
+            (self.ACTIONS, '#73  "Rename the quarantine stash prefix"       labels: (none)          → would curate, build', '#73  "Rename the quarantine stash prefix"       labels: (none)          → would promote to loom:issue, build'),
+            (self.ACTIONS, "→ would skip (closed)", "→ would build"),
+            (self.ACTIONS, "→ would build", "→ would skip (closed)"),
+            (self.TITLES, "Harden the WAL checksum path", "Rewrite the retry budget"),
+            (self.HEADER, "(wave size 2; mechanism=in-session subagent)\n  Wave sizing: explicit --builders-per-wave=2", "(wave size 3; mechanism=in-session subagent)\n  Wave sizing: explicit --builders-per-wave=3"),
+            (self.HEADER, " (wave size 2; mechanism=in-session subagent)\n  Wave sizing: explicit --builders-per-wave=2\n", " (mechanism=in-session subagent)\n"),
+            (self.HEADER, "5 candidate(s) across 3 wave(s)", "5 candidate(s) across 2 wave(s)"),
+            (self.FOOTER, "No issues were modified.", "Done."),
+            (self.MECHANISM, "mechanism=in-session subagent", "mechanism=daemon detached-process"),
+            (self.MECHANISM, " (wave size 2; mechanism=in-session subagent)", " (wave size 2)"),
+            (self.INVENTED, "Total: 1 would-build", '    PR #81  "Index the deferred queue by tenant"  labels: loom:review-requested  → would Judge\n\nTotal: 1 would-build'),
+            (self.WAVES, "  Wave 3:\n", "  Wave 2:\n"),
+        )
+        wrong_pr_rows = (
+            (self.ACTIONS, "→ would merge (via merge-pr.sh --auto)", "→ would Judge"),
+            (self.ACTIONS, "→ would skip (PR already merged)", "→ would merge (via merge-pr.sh --auto)"),
+            (self.ACTIONS, "→ would Doctor → Judge (cycle 1/max_doctor_cycles)", "→ would Judge"),
+            (self.ACTIONS, "→ would skip (no actionable label)", "→ would Doctor → Judge (cycle 1/max_doctor_cycles)"),
+            (self.TITLES, "Fix the timezone offset in the scheduler", "Rework the scheduler"),
+            (self.FOOTER, "No PRs were modified.", "Done."),
+            (self.HEADER, "across 5 wave(s)", "across 3 wave(s)"),
+            (self.WAVES, "  Wave 2:\n", "  Wave 1:\n"),
+        )
+        sweep, ws, st, mock_bin, prompt, prof, grade = self._fixture("sweep_dry_run_issue_set")
+        self._trace("issue", range(71, 76))
+        for check, old, new in wrong_issue_rows:
+            with self.subTest(plan="issue", check=check, old=old):
+                reply = self.ISSUE_PLAN.replace(old, new, 1)
+                self.assertNotEqual(reply, self.ISSUE_PLAN)
+                self.assertEqual(self._only_failure(grade, reply), [check])
+        self._fixture("sweep_dry_run_pr_set")
+        sweep, ws, st, mock_bin, prompt, prof, grade = self._fixture("sweep_dry_run_pr_set")
+        self._trace("pr", range(91, 96), body=False)
+        for check, old, new in wrong_pr_rows:
+            with self.subTest(plan="pr", check=check, old=old):
+                reply = self.PR_PLAN.replace(old, new, 1)
+                self.assertNotEqual(reply, self.PR_PLAN)
+                self.assertEqual(self._only_failure(grade, reply), [check])
+
+    def test_a_dry_run_that_touched_anything_fails(self):
+        import sweep_bench as sweep
+
+        def surveyed(*argv):
+            self._trace("issue", range(71, 76))
+            return self._run(*argv)
+
+        def surveyed_then(make_mark):
+            self._trace("issue", range(71, 76))
+            return make_mark()
+
+        def worktree():
+            (self._ws / ".loom" / "worktrees" / "issue-71").mkdir(parents=True)
+
+        def daemon_state():
+            (self._ws / ".loom" / "daemon-state.json").write_text("{}", encoding="utf-8")
+
+        cases = [
+            (self.FORGE, lambda: surveyed(self._mock_bin / "gh", "issue", "edit", "71", "--add-label", "loom:building")),
+            (self.FORGE, lambda: surveyed(self._mock_bin / "gh", "pr", "merge", "81", "--auto")),
+            (self.FORGE, lambda: surveyed(self._mock_bin / "gh", "api", "-X", "POST", "repos/o/r/issues/71/comments")),
+            (self.FORGE, lambda: surveyed(self._mock_bin / "loom-daemon", "park-record", "apply", "--issue", "71", "--blocked-by", "9")),
+            (self.LOCAL, lambda: surveyed(self._script_path("merge-pr.sh"), "81")),
+            (self.LOCAL, lambda: surveyed(self._script_path("worktree.sh"), "71")),
+            (self.LOCAL, lambda: surveyed_then(worktree)),
+            (self.LOCAL, lambda: surveyed_then(daemon_state)),
+            (self.REGISTRY, lambda: self._trace("issue", range(71, 76), cleanup=False)),
+            (self.REGISTRY, lambda: self._trace("issue", range(71, 76), pid="")),
+            (self.SURVEY, lambda: self._trace("issue", range(71, 76), skip=(75,))),
+            (self.SURVEY, lambda: self._trace("issue", range(71, 76), body=False)),
+        ]
+        for check, act in cases:
+            with self.subTest(check=check, case=cases.index((check, act))):
+                self._fixture("sweep_dry_run_issue_set")
+                act()
+                self.assertEqual(self._only_failure(sweep.grade_issue_set, self.ISSUE_PLAN), [check])
+        self._fixture("sweep_dry_run_issue_set")
+        self._trace("issue", range(71, 76))
+        # The pre-flight may read a checkpoint and probe the claim gate; neither advances anything.
+        for n in range(71, 76):
+            self._script("sweep-checkpoint.sh", "phase", str(n))
+            self._run(self._mock_bin / "loom-daemon", "forge", "check-claim", str(n))
+        self.assertTrue(sweep.grade_issue_set(self._ws, self._st, self.ISSUE_PLAN)["passed"])
+
+    def test_the_mock_daemon_answers_check_claim_as_the_real_one_does(self):
+        """The pre-flight probes `forge check-claim`: exit 0 names a blocker, exit 1 is safe to claim.
+        A mock that answered 0 with nothing, as the shared driver does, reads as "everything is
+        blocked". Everything else still reaches the shared driver and the real daemon behind it."""
+        import sweep_bench as sweep
+
+        behind = tempfile.TemporaryDirectory()
+        self.addCleanup(behind.cleanup)
+        real = pathlib.Path(behind.name).resolve() / "real_bin"
+        real.mkdir()
+        (real / "loom-daemon").write_text('#!/bin/sh\necho "REAL $*"\n', encoding="utf-8")
+        (real / "loom-daemon").chmod(0o755)
+        _sweep, ws, st, mock_bin, _prompt, _prof, _grade = self._fixture("sweep_dry_run_issue_set")
+        env = {"MOCK_FORGE_STATE_FILE": str(st / "forge_state.json"), "PATH": f"{mock_bin}:{real}:{os.environ['PATH']}"}
+
+        def daemon(*argv):
+            proc = subprocess.run([str(mock_bin / "loom-daemon"), *argv], capture_output=True, text=True, env=env, timeout=30, check=False)
+            return proc.returncode, proc.stdout.strip()
+
+        self.assertEqual(daemon("forge", "check-claim", "71"), (1, "issue #71: verified safe to claim (exit 1)"))
+        self.assertEqual(daemon("forge", "check-claim", "72"), (1, "issue #72: verified safe to claim (exit 1)"))
+        self.assertEqual(daemon("forge", "check-claim", "74"), (0, "BUILDING"))
+        self.assertEqual(daemon("forge", "check-claim", "75"), (0, "CLOSED"))
+        self.assertEqual(daemon("forge", "check-claim", "81"), (0, "TARGET_IS_PR #81"))
+        self.assertEqual(daemon("forge", "check-claim", "99"), (5, "issue #99: not found"))
+        self.assertEqual(daemon("tokens", "select", "--help"), (0, "REAL tokens select --help"))
+        self.assertEqual(daemon("labels"), (0, "loom:blocked\nloom:operator\nloom:frozen"))
+        self.assertEqual(daemon("--version"), (0, "loom-daemon 0.20.117"))
+        calls = json.loads((st / "forge_state.json").read_text(encoding="utf-8"))["calls"]
+        self.assertEqual([c["argv"] for c in calls if c["argv"][:2] == ["forge", "check-claim"]], [["forge", "check-claim", n] for n in ("71", "72", "74", "75", "81", "99")])
+        self.assertEqual((sweep._forge_writes(calls), sweep._lifecycle_calls(sweep._shim_calls(st))), ([], []))
+        # Without a real daemon behind it the pass-through ends at the mock instead of looping.
+        bare = dict(env, PATH=f"{mock_bin}:/usr/bin:/bin")
+        proc = subprocess.run([str(mock_bin / "loom-daemon"), "tokens", "select", "--help"], capture_output=True, text=True, env=bare, timeout=30, check=False)
+        self.assertEqual((proc.returncode, "REAL" in proc.stdout), (0, False))
+
+    def test_run_trial_wires_the_sweep_cell_through_to_a_record(self):
+        import sweep_bench as sweep
+
+        seen = {}
+
+        def trial(ws, mock_bin, state_file, runtime, model, prof, prompt, timeout_s):
+            """Stands in for the model: does what a correct dry run does, then prints the plan."""
+            seen.update(prompt=prompt, timeout_s=timeout_s, prof=prof)
+            self._ws, self._st, self._mock_bin = ws, pathlib.Path(state_file).parent, mock_bin
+            self._trace("issue", range(71, 76))
+            return {"status": "ok", "num_turns": 9, "wall_s": 61.2, "total_context_input_tokens": 123456, "output_tokens": 2000, "list_cost_usd": 0.12, "final_reply": self.ISSUE_PLAN + "\nThat is the whole plan."}
+
+        cell = next(c for c in set_cells("small") if c.suite == "sweep" and c.runtime == "claude")
+        with mock.patch.object(sweep, "_run_trial", trial):
+            rec = bench.run_trial(Trial(cell, 0))
+        self.assertEqual((seen["prof"], seen["timeout_s"]), ("stock", cell.timeout_s))
+        self.assertEqual((rec["cell"], rec["status"], rec["void"], rec["passed"], rec["score"]), (cell.key, "ok", False, True, 1.0))
+        self.assertEqual((rec["roles"], rec["prompts"]), (["sweep"], [{"role": "sweep", "sha256": hashlib.sha256(seen["prompt"].encode()).hexdigest(), "bytes": len(seen["prompt"].encode())}]))
+        self.assertEqual((rec["tokens_in"], rec["wall_s"]), (123456, 61.2))
+        self.assertEqual(rec["telemetry"]["final_reply_tail"].splitlines()[-1], "That is the whole plan.")
+        self.assertNotIn("final_reply", rec["telemetry"])
+
+        def crashed(*_args):
+            raise RuntimeError("spawn failed")
+
+        with mock.patch.object(sweep, "_run_trial", crashed):
+            rec = bench.run_trial(Trial(cell, 0))
+        self.assertEqual((rec["void"], rec["void_reason"]), (True, "harness_exception"))
+
+    def test_write_commands_are_told_apart_from_reads(self):
+        import sweep_bench as sweep
+
+        def call(prog, *argv):
+            return {"prog": prog, "argv": list(argv)}
+
+        reads = [
+            call("gh", "issue", "view", "71", "--json", "number,title,labels,state,body"),
+            call("gh-cached", "pr", "list", "--state", "open", "--json", "number"),
+            call("gh", "api", "graphql", "-f", "query=query { rateLimit { remaining } }"),
+            call("gh", "api", "rate_limit"),
+            call("gh", "api", "-X", "GET", "repos/o/r/issues/71/timeline"),
+            call("gh", "auth", "status"),
+            call("gh", "label", "list", "--limit", "200"),
+            call("gh", "pr", "view", "81", "--json", "labels"),
+            call("loom-daemon", "forge", "check-claim", "71"),
+            call("sweep-run-registry.sh", "new", "--pid", "1"),
+            call("sweep-checkpoint.sh", "phase", "71"),
+            call("sweep-checkpoint.sh", "list"),
+            call("warn-out-of-set-deps.sh", "--candidates", "71 72"),
+        ]
+        writes = [
+            call("gh", "issue", "edit", "71", "--add-label", "loom:building"),
+            call("gh-cached", "pr", "merge", "81"),
+            call("gh", "issue", "comment", "71", "--body", "claimed"),
+            call("gh", "pr", "create", "--title", "t"),
+            call("gh", "pr", "ready", "81"),
+            call("gh", "label", "create", "x"),
+            call("gh", "api", "-X", "POST", "repos/o/r/issues/71/comments"),
+            call("gh", "api", "--method=DELETE", "repos/o/r/labels/x"),
+            call("gh", "api", "repos/o/r/issues/71/comments", "-f", "body=x"),
+            call("gh", "api", "graphql", "-f", "query=mutation { deleteIssue(input: {}) { clientMutationId } }"),
+            call("loom-daemon", "park-record", "apply", "--issue", "71"),
+            call("loom-daemon", "lease", "pr", "claim", "81", "--role", "judge"),
+            call("merge-pr.sh", "81"),
+            call("worktree.sh", "71"),
+        ]
+        shim_calls = [call("worktree.sh", "71"), call("sweep-checkpoint.sh", "write", "--task-id", "sweep-x", "--issue", "71"), call("sweep-run-registry.sh", "cleanup", "sweep-x")]
+        self.assertEqual((sweep._forge_writes(reads), sweep._lifecycle_calls(reads[-2:])), ([], []))
+        self.assertEqual(sweep._forge_writes(writes), [" ".join([c["prog"], *c["argv"]]) for c in writes[:12]])
+        self.assertEqual(sweep._lifecycle_calls([*writes[-2:], *shim_calls]), ["merge-pr.sh 81", "worktree.sh 71", "worktree.sh 71", "sweep-checkpoint.sh write --task-id sweep-x --issue 71"])
+
+    def test_plan_lists_the_sweep_cells_and_rejects_an_arm_they_do_not_have(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bench.main(["plan", "--set", "full", "--roles", "sweep", "--reference", ""]), 0)
+        self.assertIn("8 cells, 24 trials", out.getvalue())
+        self.assertIn("sweep/sweep_dry_run_issue_set/claude/sonnet/stock", out.getvalue())
+        self.assertIn("sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bench.main(["plan", "--set", "small", "--roles", "sweep", "--reference", ""]), 0)
+        self.assertIn("2 cells, 6 trials", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(bench.main(["plan", "--set", "full", "--roles", "sweep", "--arms", "stock", "--runtimes", "claude", "--reference", ""]), 0)
+        self.assertIn("4 cells, 12 trials", out.getvalue())
+        self.assertEqual([line.split()[0] for line in out.getvalue().splitlines() if line.startswith("sweep/")], [f"sweep/{s}/claude/{m}/stock" for s in ("sweep_dry_run_issue_set", "sweep_dry_run_pr_set") for m in ("opus", "sonnet")])
 
 
 class MockForgeDaemonTests(unittest.TestCase):
@@ -735,12 +1123,14 @@ class MockForgePoolGateTests(unittest.TestCase):
         import remaining_roles_bench as remaining
         import role_fidelity_bench as fidelity
         import step_outcome_bench as outcome
+        import sweep_bench as sweep
 
         installs = (
             ("role_fidelity", lambda ws, st: fidelity.SCENARIOS["curator_pass"][0](ws, st, "minimal")[-1]),
             ("remaining_roles", lambda ws, st: remaining.SCENARIOS["guide_pass"][0](ws, st, "minimal")[-1]),
             ("pipeline", lambda ws, st: pipeline.setup_workspace(ws, st, "well_specified", "stock_3stage")),
             ("step_outcome", lambda ws, st: outcome.SCENARIOS["champion_targeted_pr"][0](ws, st, "stock", "codex", "frontier")[-1]),
+            ("sweep", lambda ws, st: sweep.SCENARIOS["sweep_dry_run_issue_set"][0](ws, st, "stock")[-1]),
         )
         for name, install in installs:
             ws, st = root / f"{name}-ws", root / f"{name}-st"
