@@ -63,6 +63,39 @@ pub fn configure(dir: &Path) {
     run(dir, &["config", "commit.gpgsign", "false"]);
 }
 
+/// A commit object in `dir`'s store whose parent no store holds: `cat-file`
+/// lists it as a commit, and a history walk that reaches its parent stops
+/// with an error instead of an answer.
+pub fn unwalkable_commit(dir: &Path) -> String {
+    use std::io::Write;
+
+    let tree = run(dir, &["rev-parse", "HEAD^{tree}"]);
+    let parent = "0123456789abcdef0123456789abcdef01234567";
+    let body = format!(
+        "tree {tree}\nparent {parent}\nauthor Loom Test <loom@example.com> 1700000000 +0000\n\
+         committer Loom Test <loom@example.com> 1700000000 +0000\n\nunwalkable\n"
+    );
+    let mut child = git_command(dir, &["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("git must spawn");
+    child
+        .stdin
+        .take()
+        .expect("piped hash-object input")
+        .write_all(body.as_bytes())
+        .expect("hash-object input");
+    let out = child.wait_with_output().expect("git must run");
+    assert!(
+        out.status.success(),
+        "git hash-object failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
 /// Bare `origin` + an `author` clone that builds the stack + the `repo` clone
 /// the pass runs in (which never checked out any of the stack's branches).
 pub struct StackFixture {
