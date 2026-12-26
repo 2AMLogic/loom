@@ -1834,6 +1834,15 @@ carries the same record under `fleet_store`. Both are read host-locally from
 `~/.loom/fleet-sync-status.json`, so they still answer when the daemon does not
 — including when the startup pass itself is what went wrong.
 
+Every pass, startup and timer, is also one `loom.fleet.sync` telemetry record
+(#17854): its outcome, a closed-set reason, whether the store came from the
+cache, and the commit read — so "did this host fail to read the store, and
+why?" is answerable from SigNoz even for a failure that made no forge call,
+and for a startup pass that panicked or blew its cap. The startup record is
+held until the exporters start; a `stopped` host exits before then and exports
+none. See
+[`telemetry-schema.md`](telemetry-schema.md#loomfleetsync--one-fleet-sync-pass).
+
 ### Roster clones (#11218)
 
 Admitting a repo is a fleet-store merge and nothing else. A timer pass with
@@ -13154,13 +13163,14 @@ It never runs automatically and nothing else in this repo invokes it — a bare
 leave in-flight work running exactly as documented above; this is the
 opt-in "actually drain the host" tool an operator reaches for when the ordinary
 stop is not enough (host maintenance, cost, or — the incident's own trigger —
-stopping a host from continuing to draw on an exhausted token pool). Its two
-enumeration mechanisms:
-- **Linux systemd --user**: every active `loom-agent-*.scope` unit — the
-  predictable per-spawn naming (`loom-agent-<pid>-<rand>.scope`, grouped under
-  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129,
-  replacing the opaque `run-r<hex>.scope` name systemd generates by default —
-  via `systemctl --user stop`.
+stopping a host from continuing to draw on an exhausted token pool). Quiesce
+finds workers in two ways.
+
+- **On Linux with systemd**, quiesce calls `systemctl --user stop` on active
+  scopes named `loom-agent-*.scope` or carrying the exact description `Loom agent`.
+  Claude, Codex, tier-3 and native launchers (OpenCode, Pi and Kimi) set this
+  description even when the manager rejects an explicit name or slice and assigns
+  a name such as `run-r<hex>.scope`. The name check also covers older workers.
 - **Every platform** (the *only* mechanism on launchd, which has no
   scope/unit construct): any process whose command line names a
   `claude`/`claude-wrapper.sh` binary AND a `-p /loom:` prompt flag — SIGTERM

@@ -670,12 +670,20 @@ pub struct DispatchContext<'a> {
     /// that consumed capacity would refuse the very dispatch it was asked
     /// about.
     pub intent: Intent,
-    /// Whether this resolution is for a **role tick** (set only by
-    /// `role_runner::runtime_preflight::check`). Only a role-tick walk
+    /// Whether this resolution is gated as a **role run**: set by
+    /// `role_runner::runtime_preflight::check`, for role ticks and stage steps
+    /// alike, and by `step_dispatch`'s exhausted-pool retry probe. Such a walk
     /// consults the per-workspace launch-failure hold
-    /// ([`launch_failure_hold`], #11453); a sweep dispatch and every
-    /// `work_finder::pool_preflight` probe default to `false` and ignore it.
+    /// ([`launch_failure_hold`], #11453) and, on [`Intent::Dispatch`], holds
+    /// the pool slot it picks (#14983). A sweep dispatch and every
+    /// `work_finder::pool_preflight` probe default to `false`. It does not
+    /// choose the draw's attempt: see [`Self::tracked_attempt`].
     pub role_tick: bool,
+    /// Whether a role draw (#11726) takes the role tick's tracked attempt
+    /// ([`role_draw::attempts`]) rather than attempt 1. Set only for a role
+    /// tick. A stage step leaves it `false`, also where its role runs ticks
+    /// too (Champion), and so does everything else (#17838).
+    pub tracked_attempt: bool,
     /// #16802: a Builder draw escalated to Codex. The walk then runs over
     /// that one tap alone — no draw table, no preference list — so it never
     /// lands on Claude; with no Codex headroom it fails closed. An operator
@@ -1130,7 +1138,7 @@ fn resolve_runtime_in(
     // tap, so neither table nor list can offer it Claude. So does a pinned
     // relaunch (#16601).
     let draw_plan = (context.escalation.is_none() && relaunch_pin.is_none())
-        .then(|| role_draw::prepare(root, canonical, now, context.role_tick, exclusions))
+        .then(|| role_draw::prepare(root, canonical, now, context.tracked_attempt, exclusions))
         .flatten();
     let (source, taps) = if context.escalation.is_some() {
         (

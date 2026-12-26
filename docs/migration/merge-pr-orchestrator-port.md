@@ -119,10 +119,12 @@ is `Part of #8191`; only the last closes it.
    review-signal guard (with its hold-state warning and override comment),
    the `--release-hold` decision (which rewrites the label set the
    contradiction guard reads, so the two moved together) and the verdict-label
-   contradiction landed as `merge-pr review-signal-guards`. Still shell: the
-   deferred `--release-hold` write (`_apply_champion_hold_release`, after the
-   required-context gate), `merge.treeChecks`, the merge-time head pin
-   (exit 8), the required-context gate (exit 5) and the `--dry-run` exit.
+   contradiction landed as `merge-pr review-signal-guards`; the fresh head
+   read, the merge-time head pin (exit 8), the required-context gate (exit 5),
+   the deferred `--release-hold` write (`_apply_champion_hold_release`), the
+   parent re-pin and the `--dry-run` exit landed as
+   `merge-pr merge-precondition`. Still shell: `merge.treeChecks` and the
+   partial-increment close-conflict preflight, which run before that block.
 5. **Front end** (arg parsing, forge/`gh` resolution, PR fetch,
    `--expected-head`) and the stub, with `LOOM_SCRIPT_HELPER_MISSING_RC`.
    This slice removes the last source-text dependency and closes #8191.
@@ -449,3 +451,85 @@ fallback posts no duplicate. The skew matrix drives the real wrapper with
 a missing, lacking, muted, crashed, truncated and
 unresolvable binary, a daemon that claims the override comment and then dies,
 and a terminator spelled inside an announced payload.
+
+## Slice 8 status: the merge-precondition gate (`merge-pr merge-precondition`)
+
+What moved: the last steps before the merge call — the fresh uncached head
+read (`MERGE_PRECONDITION_SHA`, #5579), the `--expected-head` pin (exit 8,
+#11859), `_check_required_checks` (the required-context conclusion gate, exit
+1 / exit 5, #10688, with its `--allow-red-required` /
+`--allow-missing-required` audit comment), `_apply_champion_hold_release` (the
+deferred `--release-hold` write, #14101), the `refs/loom/parent/<branch>`
+re-pin (#8010) and the `--dry-run` summary and exit — into
+`loom-daemon/src/merge_pr/merge_precondition.rs`, calling
+`checks_failure::required`'s reads and verdict in-process over a pluggable
+`Host` trait. The shell keeps the six lines and the two functions, unchanged,
+as the fallback, and `_run_merge_precondition`, the wrapper that dispatches.
+`merge.treeChecks` stays where it was: it runs ~260 lines earlier, before the
+partial-increment preflight, so it moves with that preflight, not with this
+block.
+
+Design decisions a later slice should know about:
+
+- **A write claim stops an unresolved run; nothing else does.** Slices 6-7
+  fell back to the shell on any run that ended without a terminator, because
+  every step there was a read or an idempotent write. This block has two
+  writes that are neither: the required-context override audit comment (a
+  second post is a duplicate note) and the hold release (comment, then label
+  removal — a re-run past a half-applied release merges with the hold neither
+  released nor held). So `BYPASS-COMMENT` and `HOLD-RELEASE` are claims,
+  written and flushed BEFORE the write they name. A run that claimed one and
+  then stopped makes the wrapper stop (exit 1) without a second write. Before
+  any claim, an unresolved run still falls back, as before.
+- **The gate's fail-open leg is gone, with its cause.** The shell's
+  `*)` branch — "did not run; proceeding with branch protection as the only
+  check" — existed for a binary predating `merge-pr required-checks`. The
+  verb is that binary, so in-process the only unreadable outcome is the
+  forge read, which refuses (`LOOM-REQUIRED-CHECKS-UNREADABLE` → exit 1), as
+  it already did. A daemon lacking `merge-precondition` is never dispatched
+  and takes the shell steps, whose gate keeps that leg.
+- **Every text record is one logging call, announced by count when it has a
+  newline.** `WARNING`, `STDERR-WARNING`, `INFO`, `SUCCESS`, `PLAIN` (the bare
+  `LOOM-EXPECTED-HEAD-MISMATCH` line) and `STDERR-ERROR` (the exit-8 line,
+  which the shell printed with `echo -e "${RED}Error: …${NC}"`) are replayed
+  by the wrapper through the script's own functions; `LEVEL-LINES<TAB>n`
+  announces n verbatim lines that are ONE call. The single-line shape keeps
+  its bytes (`${line#*"$tab"}`, never `read` with an IFS tab, which would
+  strip a leading tab). `PRECONDITION` hands the merge's precondition SHA
+  back only on the run that goes on to merge.
+- **The pending release's body travels on stdin, and only under
+  `--release-hold-pending`.** Otherwise the verb never reads stdin, which is
+  the caller's. Under `--dry-run` the verb writes no release even if asked:
+  a state the script cannot reach (the review-signal guards never leave one
+  pending in a dry run), pinned by the verb's own unit test and left out of
+  the differential corpus for that reason.
+- **The hold release's helpers keep the caller's stderr.** The shell called
+  `forge_gh_comment_rl_safe` / `forge_gh_remove_label_rl_safe` directly, so
+  their diagnostics reached the operator; the bridge drops only stdout, which
+  the protocol owns. The head read reuses the merge-exec bridge
+  (`forge_get_pr_nocache` with `--gh-cmd` and `--repo-root`).
+- **No version floor.** A daemon lacking the verb is never dispatched; the
+  shell steps it runs instead carry the gate through its own fail-open verb.
+  `test-merge-pr-daemon-version-floor.sh` classifies it `open`.
+
+Suites: all 28 `test-merge-pr-*.sh` suites pass unchanged on this slice (run
+with `LOOM_*` stripped). `test-merge-pr-expected-head.sh` (Parts 3-4) and
+`test-merge-pr-required-checks.sh` (wiring) keep extracting the retained
+lines — they now pin the fallback. Their live-path successor is the
+differential's corpus: every refusal, hold and moved head stops the block
+with no forge write and no return to the merge call, and the hold release is
+written only after the gate passed.
+
+The differential (`loom-daemon/tests/merge_pr_merge_precondition_differential.rs`)
+runs the frozen shell (`tests/fixtures/merge-pr-merge-precondition-retired.sh`),
+the live wrapper, and the live wrapper on a daemon that lacks the verb, against
+the same compiled binary, stub `gh`, recording forge helpers and
+byte-identical repositories (two empty commits at fixed instants, so
+`update-ref` can write the SHAs the corpus names). It compares every logging
+call with its stream, the raw stdout and stderr bytes, every `gh` call in
+order, every forge write in order, the parent pin, the handed-back
+precondition and the exit code: `compared == 3 * corpus.len()`, no slack, and
+every scenario also asserts its own exit and output. The skew matrix drives
+the real wrapper with a missing, lacking, muted, crashed, truncated and
+inconsistent binary, a terminator spelled inside an announced payload, and a
+daemon that claims a write and dies.

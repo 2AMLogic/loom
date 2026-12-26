@@ -3,7 +3,7 @@
 //! several arguments. An unavailable native read must fail closed.
 
 #[cfg(target_os = "linux")]
-pub(super) fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let raw = raw.strip_suffix(&[0])?;
     let argv: Vec<String> = raw
@@ -15,7 +15,7 @@ pub(super) fn process_argv(pid: u32) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let mut mib = [
         libc::CTL_KERN,
         libc::KERN_PROCARGS2,

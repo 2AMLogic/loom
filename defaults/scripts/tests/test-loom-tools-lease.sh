@@ -231,7 +231,7 @@ export SWEEP_LEASE_RENEW_INTERVAL_SECS=1
 unset LOOM_DAEMON_BIN LOOM_TOOLS_BIN LOOM_REPO GH_REPO GH_TOKEN GITHUB_TOKEN LOOM_TERMINAL_ID \
     LOOM_SWEEP_ID LOOM_SWEEP_RUN_ID LOOM_SWEEP_LEASE_RENEW_DISPATCHED LOOM_AGENT_SESSION_PID \
     CLAUDE_PID CLAUDECODE CLAUDE_CODE_ENTRYPOINT ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID \
-    LOOM_GH_GATEWAY_DIR LOOM_GH_READER_ROOT \
+    LOOM_GH_GATEWAY_DIR LOOM_GH_READER_ROOT LOOM_FLEET_REPO LOOM_FLEET_REF \
     LOOM_LEASE_PUBLISH_HOSTNAME LOOM_FORCE_SCOPE LOOM_GUARD_DECISION_LOG GH_CONFIG_DIR \
     LOOM_TEST_PROFILES LOOM_READ_ROUTING LOOM_FACADE_CWD_ROUTING 2> /dev/null || true
 export LOOM_MODE=session
@@ -257,14 +257,17 @@ posts() { count_lines "$FORGE/posts.log"; }
 patches() { count_lines "$FORGE/patches.log"; }
 # Bash children can inherit the start argv while a renewal is in progress.
 # One process snapshot distinguishes the detached roots from their descendants.
+# A root is either the shell loop `start` forks, or (since #17629, when the
+# script execs the native verb) the `lease renewer loop` process that verb forks.
 renewer_roots() {
-    awk -v start="$CO/.loom/scripts/sweep-lease-renew.sh start $ISSUE " '
+    awk -v start="$CO/.loom/scripts/sweep-lease-renew.sh start $ISSUE " -v issue="$ISSUE" '
         {
             parent[$1] = $2
-            if ($3 ~ /^Z/ || $4 !~ /(^|\/)bash$/) next
+            if ($3 ~ /^Z/) next
             command = $0
             sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", command)
-            if (index(command, start) == 1) matching[$1] = 1
+            if ($4 ~ /(^|\/)bash$/ && index(command, start) == 1) matching[$1] = 1
+            if ($4 ~ /(^|\/)loom-(daemon|tools)$/ && command ~ ("^lease renewer loop " issue "( |$)")) matching[$1] = 1
         }
         END {
             for (pid in matching) {
@@ -328,9 +331,13 @@ ROOTS="$(renewer_roots <<EOF
 103 102 S bash $START --watch-pid 42
 201 1 S bash $START --watch-pid 42
 301 1 Z bash $START --watch-pid 42
+401 1 S /opt/bin/loom-tools lease renewer loop $ISSUE --interval 1
+402 401 S /opt/bin/loom-tools lease renewer loop $ISSUE --interval 1
+501 1 S /opt/bin/loom-daemon lease renewer loop 99 --interval 1
+601 1 S /opt/bin/loom-tools lease renewer start $ISSUE --interval 1
 EOF
 )"
-assert_eq $'101\n201' "$ROOTS" "(b) the census detects independent loops and ignores descendants and zombies"
+assert_eq $'101\n201\n401' "$ROOTS" "(b) the census detects independent loops, shell or native, and ignores descendants, zombies and other issues"
 reset_forge
 session
 OUT="$(ensure)"

@@ -17,6 +17,7 @@ mod dispatch_eligibility;
 mod dispatch_state;
 mod executing_host;
 mod fact_id;
+mod fleet_sync;
 mod hold_transition;
 mod host_export;
 mod host_health;
@@ -716,7 +717,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::DaemonExit(_)
         | TelemetryRecord::RunStateRequest(_)
         | TelemetryRecord::ScopeMemory(_)
-        | TelemetryRecord::StepStderr(_) => {
+        | TelemetryRecord::StepStderr(_)
+        | TelemetryRecord::FleetSync(_) => {
             // Issue #9764: the body is the producer-redacted readable text,
             // and these kinds override BOTH timestamps — the source event's
             // time and the producer's read time are separate facts here, and
@@ -741,7 +743,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| merge_queue_observed::log_parts(r))
                 .or_else(|| merge_queue_regime::log_parts(r))
                 .or_else(|| main_ci_watch::log_parts(r))
-                .or_else(|| step_stderr::log_parts(r))?;
+                .or_else(|| step_stderr::log_parts(r))
+                .or_else(|| fleet_sync::log_parts(r))?;
             time_unix_nano = parts.source_at;
             observed_time_unix_nano = parts.observed_at;
             body_override = Some(parts.body);

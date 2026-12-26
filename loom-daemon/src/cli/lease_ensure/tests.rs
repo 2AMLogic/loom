@@ -250,17 +250,40 @@ fn a_refused_renewal_start_is_reported_not_fatal() {
     assert_eq!(args(&dir).ensure(&in_session()), Outcome::RenewalFailed(Some(1)));
 }
 
+/// #17629: an installed tree with no renew script starts this binary's own
+/// loop for the identity publish resolved — the script's argv, the native
+/// verb's flag for flag.
 #[test]
-fn missing_lease_scripts_skip_rather_than_fail() {
+fn without_the_renew_script_ensure_starts_the_native_loop_for_the_same_identity() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join(".git")).unwrap();
-    fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    let scripts = dir.path().join(".loom").join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    write_executable(&scripts.join("sweep-lease-publish.sh"), PUBLISH_OK);
 
     let a = LeaseEnsureArgs {
         workspace: dir.path().to_string_lossy().into_owned(),
         ..args(&checkout(PUBLISH_OK, RENEW_OK))
     };
-    assert!(matches!(a.ensure(&in_session()), Outcome::ScriptsMissing(_)));
+    let forges = native(ForgeLog::default());
+    let outcome = a.ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
+    assert_eq!(
+        outcome,
+        Outcome::Renewing {
+            host: "host-abc12345".to_string(),
+            sweep_id: "sweep-insession-20260918-1234".to_string(),
+            loop_pid: Some("native".to_string()),
+        }
+    );
+    assert_eq!(
+        forges.0.borrow().native_starts,
+        vec![(
+            "host-abc12345".to_string(),
+            "sweep-insession-20260918-1234".to_string(),
+            NO_SUCH_PID
+        )]
+    );
+    assert_eq!(forges.0.borrow().forges, 0, "the installed publisher answered");
 }
 
 #[test]
@@ -363,7 +386,6 @@ fn every_outcome_explains_itself() {
         Outcome::AlreadyDispatched,
         Outcome::NoAgentSession,
         Outcome::NoRepoRoot("why".to_string()),
-        Outcome::ScriptsMissing(PathBuf::from("/tmp/x")),
         Outcome::PublishUnavailable("boom".to_string()),
         Outcome::PublishDeclined(Some(4)),
         Outcome::PublishUnparseable("junk".to_string()),
@@ -535,7 +557,7 @@ fn a_deferred_publisher_publishes_once_the_peer_lease_ages_out() {
 #[test]
 fn a_terminal_prerequisite_never_falls_through_to_publish() {
     let dir = checkout(PUBLISH_OK, RENEW_OK);
-    let missing = Outcome::ScriptsMissing(dir.path().to_path_buf());
+    let missing = Outcome::NoRepoRoot("no checkout".to_string());
     let time = FakeTime::new();
     let end = deferred::retry_loop(
         &args(&dir),
@@ -1475,6 +1497,10 @@ fn checkout_without_publish(renew: &str) -> TempDir {
     dir
 }
 
+/// The native renewal starts a fake factory was asked for, as `(host, sweep,
+/// watch pid)` (#17629).
+type NativeStarts = Vec<(String, String, u32)>;
+
 #[derive(Default)]
 struct ForgeLog {
     /// What each read answers: forge N reads from entry N on, and the last
@@ -1484,6 +1510,8 @@ struct ForgeLog {
     forges: usize,
     posts: usize,
     published: Option<(String, String)>,
+    /// The native renewal starts asked of the factory (#17629).
+    native_starts: NativeStarts,
 }
 
 /// Hands every publish an in-memory forge that shares one log.
@@ -1506,6 +1534,25 @@ impl LeaseForgeFactory for FakeForges {
             first: log.forges - 1,
             reads: 0,
         })
+    }
+
+    fn start_renewal(
+        &mut self,
+        _args: &LeaseEnsureArgs,
+        _root: &Path,
+        host: &str,
+        sweep_id: &str,
+        watch_pid: u32,
+    ) -> Outcome {
+        self.0
+            .borrow_mut()
+            .native_starts
+            .push((host.to_string(), sweep_id.to_string(), watch_pid));
+        Outcome::Renewing {
+            host: host.to_string(),
+            sweep_id: sweep_id.to_string(),
+            loop_pid: Some("native".to_string()),
+        }
     }
 }
 
@@ -1614,16 +1661,32 @@ fn a_failed_native_post_is_exit_two_and_indeterminate() {
     assert!(argv(&dir, "renew-argv").is_none());
 }
 
+/// #17629: with neither lease script installed, ensure reaches this binary's
+/// own publisher AND its own renewal loop; nothing is skipped.
 #[test]
-fn a_missing_renewal_script_skips_before_any_publisher_is_reached() {
+fn without_either_lease_script_ensure_publishes_and_renews_natively() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join(".git")).unwrap();
     fs::create_dir_all(dir.path().join(".loom/scripts")).unwrap();
-    let forges = native(ForgeLog::default());
+    let forges = native(ForgeLog {
+        listings: vec![Some(Vec::new())],
+        ..Default::default()
+    });
     let outcome =
         args(&dir).ensure_with(&in_session(), session::process_proc_info, &mut forges.clone());
-    assert!(matches!(outcome, Outcome::ScriptsMissing(_)));
-    assert_eq!(forges.0.borrow().forges, 0);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Renewing {
+                loop_pid: Some(_),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(forges.0.borrow().forges, 1);
+    assert_eq!(forges.0.borrow().native_starts.len(), 1);
+    assert_eq!(forges.0.borrow().native_starts[0].2, NO_SUCH_PID);
 }
 
 #[test]
