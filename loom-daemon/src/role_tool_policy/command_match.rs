@@ -86,6 +86,11 @@ pub use paths::CREDENTIAL_DIRS;
 #[path = "command_match_paths.rs"]
 mod paths;
 
+pub use find::{disk_wide_find, MAX_BOUNDED_DEPTH};
+
+#[path = "command_match_find.rs"]
+mod find;
+
 /// Shells whose `-c` argument (or here-string) is itself a command line.
 const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"];
 
@@ -140,7 +145,7 @@ pub fn command_hits(command: &str, home: Option<&str>) -> Vec<Hit> {
     reset_generated_text_budget();
     let mut hits = Vec::new();
     analyze_str(command, home, 0, &mut hits);
-    hits.retain(|h| h.capability != GH_PR_MERGE);
+    hits.retain(|h| h.capability != GH_PR_MERGE && h.capability != find::DISK_WIDE_FIND);
     hits
 }
 
@@ -989,15 +994,26 @@ fn analyze_str(command: &str, home: Option<&str>, depth: usize, hits: &mut Vec<H
                 analyze_str(&w.text, home, depth + 1, hits);
             }
         }
+        // `argv_text` prefixes `$()` to a substituted word that would read as
+        // `/` or home. Every rule sees that sentinel, not only the `find` one.
         let argv: Vec<String> = seg
             .iter()
             .filter(|w| w.kind == WordKind::Plain)
-            .map(|w| w.text.clone())
+            .map(|w| find::argv_text(w, home))
             .collect();
         analyze_argv(&argv, home, depth, hits);
     }
     for body in &lexed.nested {
+        let before = hits.len();
         analyze_str(body, home, depth + 1, hits);
+        if find::is_prose_heredoc(&lexed, body) {
+            let found = hits.split_off(before);
+            hits.extend(
+                found
+                    .into_iter()
+                    .filter(|h| h.capability != find::DISK_WIDE_FIND),
+            );
+        }
     }
     // Text an interpreter reads that no static scan of the command words sees:
     // see the "Generated text" section below. It speaks only to `gh pr merge`.
@@ -1715,6 +1731,9 @@ fn analyze_argv(argv: &[String], home: Option<&str>, depth: usize, hits: &mut Ve
         }
         "eval" => analyze_str(&rest.join(" "), home, depth + 1, hits),
         "find" => {
+            if let Some(start) = find::unbounded_start(rest, home) {
+                hits.push(Hit::new(find::DISK_WIDE_FIND, start));
+            }
             let mut k = 0;
             while k < rest.len() {
                 if matches!(rest[k].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
