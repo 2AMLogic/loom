@@ -330,6 +330,14 @@ fn doctor_cli_observer_fixture() {
 /// Exercise a registered launch of OpenCode, including a failure after the
 /// scope accepted the stop request but before it signalled the group.
 pub(crate) fn stop_observed_opencode(scoped: bool, fail_before_signal: bool) -> TeardownReport {
+    stop_observed_opencode_from(scoped, fail_before_signal, |_| ProcSource::system())
+}
+
+fn stop_observed_opencode_from(
+    scoped: bool,
+    fail_before_signal: bool,
+    source: impl FnOnce(&std::path::Path) -> ProcSource,
+) -> TeardownReport {
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join("opencode")).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -383,7 +391,7 @@ esac
     let report = teardown_tree_full(
         &spec,
         Duration::from_secs(1),
-        &ProcSource::system(),
+        &source(dir.path()),
         Some(&ctl),
         Some(dir.path()),
     );
@@ -393,6 +401,27 @@ esac
     }
     assert_eq!(report.scope_stopped, scoped);
     report
+}
+
+/// The CLI's SIGTERM exit is not a confirmed stop when the post-freeze read
+/// fails: a child forked since the first scan could still be running.
+#[test]
+fn a_failed_post_freeze_read_is_reported_as_incomplete_reach() {
+    let report = stop_observed_opencode_from(false, false, |dir| ProcSource {
+        ps: script(
+            dir,
+            "flaky-ps",
+            &format!(
+                "echo x >> '{reads}'\n[ $(wc -l < '{reads}') -eq 2 ] && exit 1\nexec ps \"$@\"",
+                reads = dir.join("reads").display()
+            ),
+        ),
+        timeout: Duration::from_secs(20),
+    });
+    assert!(report.cli_interrupted, "{report:?}");
+    assert!(report.survivors.is_empty(), "{report:?}");
+    let note = report.reach_note.expect("the missed read is reported");
+    assert!(note.contains("after the freeze"), "{note}");
 }
 
 /// Reach (c), for real: a record whose start time is not the live process's

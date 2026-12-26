@@ -1220,17 +1220,31 @@ fn a_replacement_grant_inherits_routing_from_an_unsettled_reservation() {
 
 #[test]
 fn a_replacement_at_the_pushed_head_inherits_the_interrupted_pass_inbox() {
+    // The departing host may publish its roll record before or after a peer
+    // reserves the replacement; the inbox debt survives either order.
+    for roll_first in [true, false] {
+        replacement_inherits_inbox(roll_first);
+    }
+}
+
+fn replacement_inherits_inbox(roll_first: bool) {
     let mut forge = FakeForge::capped(H1);
     let first = consume_with(&mut forge, 21, &grant(3, H1), &policy(), "first").unwrap();
     forge.head = Some(H2.into());
     let roll = format!("<!-- loom:doctor-grant-roll receipt={} head={H2} -->", first.comment);
-    ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
-    let stale = current_work(&forge);
-    assert_eq!(stale.len(), 1);
+    let mut stale = Vec::new();
+    if roll_first {
+        ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
+        stale = current_work(&forge);
+        assert_eq!(stale.len(), 1);
+    }
 
     forge.thread.push(grant_record(100, H2));
     let next = consume_with(&mut forge, 21, &grant(100, H2), &policy(), "next").unwrap();
     assert!(next.restore_routing);
+    if !roll_first {
+        ConsumeForge::comment(&mut forge, 21, &roll).unwrap();
+    }
     apply(Some(&mut forge), &stale);
     assert!(!has(&forge.labels, OPERATOR));
 

@@ -452,14 +452,13 @@ fn consume_with(
             format!("PR #{pr}'s live holds do not admit this cycle"),
         ));
     }
-    // Roll requeue owes the inbox even across a push without handback.
-    // Transfer that debt before the new receipt supersedes its predecessor.
-    let pending_routing = pull.markers.grant_cycle.filter(|cycle| {
-        cycle.routing_removed
-            && (cycle.routing_due_at(Some(&head))
-                || cycle.handed_back_at(Some(&head))
-                || head.eq_ignore_ascii_case(&cycle.head))
-    });
+    // A receipt still marked removed owes the inbox, even across a push
+    // without handback whose roll record has not arrived yet. Transfer that
+    // debt before the new receipt supersedes its predecessor.
+    let pending_routing = pull
+        .markers
+        .grant_cycle
+        .filter(|cycle| cycle.routing_removed);
     let restore_routing = if let Some(cycle) = pending_routing.filter(|_| !routed) {
         !forge
             .routed_since(pr, cycle.comment)

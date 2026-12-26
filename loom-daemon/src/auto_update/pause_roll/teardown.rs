@@ -657,7 +657,14 @@ pub fn teardown_tree_full(
         // The post-freeze re-snapshot must come from the same table source, so
         // a child forked between the scan and the freeze is caught on macOS
         // too (the orphan reaper's own snapshot is `/proc`-only).
-        let snapshot = || as_entries(&source.table().unwrap_or_default());
+        // A failed re-snapshot leaves the tree incomplete: a late child may
+        // be running, so the report must not read as a full stop.
+        let rescan_failed = std::cell::Cell::new(false);
+        let snapshot = || {
+            let table = source.table();
+            rescan_failed.set(table.is_none());
+            as_entries(&table.unwrap_or_default())
+        };
         let signal = |pid: u32, sig: i32| !protected.contains(&pid) && send_signal(pid, sig);
         let hooks = ReapHooks {
             signal: &signal,
@@ -670,6 +677,13 @@ pub fn teardown_tree_full(
         report.cli_interrupted |= tree_cli.zip(doctor_dir).is_some_and(|(cli, dir)| {
             outcome.terminated.contains(&cli.child) && cli.stopped_by_term(dir)
         });
+        if rescan_failed.get() {
+            report.reach_note.get_or_insert_with(|| {
+                "could not re-read the process table after the freeze; a later child may \
+                 have been missed"
+                    .into()
+            });
+        }
         report.pids = pids;
         report.pids.extend(outcome.late_arrivals.iter().copied());
         // `kill(pid, 0)` still succeeds on a zombie, and the tree's leader is
