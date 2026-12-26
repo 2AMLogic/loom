@@ -1111,7 +1111,12 @@ mod key_cols_tests {
     fn a_market_not_applicable_passes_only_beside_the_ee_approve_and_never_under_relax() {
         use crate::champion_hold::ratification::{decide, Action, Verdict};
         let ee = rec(1, "ee", "approve", HEAD, "o/r#7");
-        let na = rec(2, "market", "not-applicable", HEAD, "o/r#7");
+        let mut na = rec(2, "market", "not-applicable", HEAD, "o/r#7");
+        let listed = format!(
+            "{}\nVerdict:\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n",
+            na["body"].as_str().unwrap()
+        );
+        na["body"] = json!(listed);
         let both = [ee.clone(), na.clone()];
         let c = cols(&both, NO_GATE);
         assert!(c.keys.pass && !c.keys.request_changes, "{}", c.gate);

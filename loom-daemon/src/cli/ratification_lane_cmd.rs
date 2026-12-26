@@ -739,6 +739,11 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
              a fresh ee review is needed for market not-applicable)"
                 .into()
         }
+        WaitingOn::MissingRowList => {
+            "market key (the not-applicable review's row list is missing or its parts cannot \
+             be verified; a fresh market review is needed)"
+                .into()
+        }
         WaitingOn::RelaxAfterFail => {
             "market key (verdict not-applicable never clears an ee review that says \
              relax-after-fail: only a scored verdict can)"
@@ -896,6 +901,7 @@ mod tests {
             verdict: None,
             reviewer: None,
             ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,
+            row_list: false,
         }
     }
 

@@ -72,10 +72,15 @@ fn mc(id: u64, body: &str) -> MarkerComment {
 
 /// A canonical marker as a hand-run key-apply posts it.
 fn marker(key: &str, verdict: &str, sha: &str, block: &str) -> String {
-    format!(
+    let mut body = format!(
         "<!-- RATIFY-KEY: {key} verdict={verdict} block={block} sha={sha} reviewer=hand-run \
          date=2026-11-28T12:00:00Z -->\nreviewer=hand-run\n"
-    )
+    );
+    // A market `not-applicable` is evidence only with its row list.
+    if (key, verdict) == ("market", "not-applicable") {
+        body.push_str("\nVerdict:\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n");
+    }
+    body
 }
 
 /// The lane's retired first line.
@@ -730,4 +735,70 @@ fn older_multipart_ee_reviews_cannot_clear_an_unknown_classification() {
         gate(mc(2, &format!("{ee}Relax-After-Fail"))),
         GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail])
     );
+}
+
+/// The gate releases on the row list as the comments stand, not on the token:
+/// with the continuation that carries the table gone or edited, it holds.
+#[test]
+fn a_multipart_not_applicable_holds_once_its_row_list_is_gone() {
+    use super::ratification_markers::post_market_review;
+    use crate::champion_hold::ratification::review_stamp;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_market_review(
+        &sink,
+        &format!(
+            "{}\n\nOut-of-scope rows\n\n|Row|Why|\n|-|-|\n|note|internal|\n",
+            "x".repeat(MAX_VERDICT_CHARS - 10)
+        ),
+    );
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    comments.push(mc(1, &marker("ee", "approve", HEAD, BLOCK)));
+    let status = |history: &[MarkerComment]| resolve_status(HEAD, "o/r", 7, history);
+    let held = GateVerdict::Hold(vec![WaitingOn::MissingRowList]);
+    let before = status(&comments);
+    assert_eq!(evaluate_gate(&before), GateVerdict::Pass);
+
+    let mut edited = comments.clone();
+    edited[0].body = edited[0].body.replace("internal", "visible");
+    assert_eq!(evaluate_gate(&status(&edited)), held);
+    comments.remove(0);
+    let after = status(&comments);
+    assert_eq!(evaluate_gate(&after), held);
+    assert_ne!(review_stamp(Some(&before)), review_stamp(Some(&after)));
+}
+
+#[test]
+fn a_single_comment_not_applicable_without_its_row_list_holds() {
+    let bare = marker("market", "not-applicable", HEAD, BLOCK);
+    let bare = bare.split("\nVerdict:").next().unwrap();
+    let comments = [mc(1, &marker("ee", "approve", HEAD, BLOCK)), mc(2, bare)];
+    assert_eq!(
+        evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)),
+        GateVerdict::Hold(vec![WaitingOn::MissingRowList])
+    );
+}
+
+/// A post interrupted between the continuation and the marker is replayed,
+/// leaving two identical continuations: they are one piece of evidence.
+/// Copies that differ are not.
+#[test]
+fn a_replayed_post_leaves_identical_continuations_that_still_verify() {
+    use super::ratification_markers::post_ee_review;
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let sink = Sink::default();
+    post_ee_review(&sink, &format!("{}\nadministrative", "x".repeat(MAX_VERDICT_CHARS)));
+    let mut comments = posted_as_comments(&sink);
+    assert_eq!(comments.len(), 2);
+    let mut copy = comments[0].clone();
+    copy.id -= 10;
+    comments.push(copy);
+    comments.push(mc(1, &marker("market", "not-applicable", HEAD, BLOCK)));
+    let gate = |history: &[MarkerComment]| evaluate_gate(&resolve_status(HEAD, "o/r", 7, history));
+    assert_eq!(gate(&comments), GateVerdict::Pass);
+
+    let copy = &mut comments[2];
+    copy.body = copy.body.replace("administrative", "something else");
+    assert_eq!(gate(&comments), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
 }

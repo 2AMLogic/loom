@@ -1503,13 +1503,15 @@ it, **`not-applicable`** (approved by the operator on 2026-12-25).
   (`ratification/protocol.md` §3) — the gate holds, and `ratification-lane
   status` says that only a scored verdict clears it. For a multipart EE
   review the lane records the full review's classification in the first
-  comment, including a finding that spans a part boundary. Each part carries
-  the SHA-256 of the full escaped review. The gate checks the current trusted
-  comments for one copy of each continuation from the marker author at this
-  head and verifies the reassembled text against that digest. The gate
-  requires a fresh EE review if the old writer truncated it, a multipart
-  review lacks the digest, parts are missing or ambiguous, or an edit
-  changes the digest. (That §3 asks there for
+  comment, including a finding that spans a part boundary. Each part of a
+  multipart review carries the SHA-256 of the full escaped review. The gate
+  checks the current trusted comments for each continuation from the marker
+  author at this head and verifies the reassembled text against that digest;
+  identical copies (a replayed post) count once. The gate requires a fresh EE
+  review if the old writer truncated it, a multipart review lacks the digest,
+  a part is missing, copies of a part differ, or an edit changes the digest.
+  The market review is read the same way: the gate holds unless its current,
+  verified text still carries the row list. (That §3 asks there for
   `competitive` and Loom's gate also takes `adequate-for-catalog` is a
   separate, existing gap, unchanged here.)
 - **Every reader.** The Champion hold reads the same gate, so its notice

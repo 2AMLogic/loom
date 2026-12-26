@@ -1594,21 +1594,31 @@ pub fn marker_body(
 
 const FIRST_REVIEW_PART: &str = "Review part 1/";
 const EE_NO_RELAXATION: &str = "EE classification: no measured failure relaxed";
+const EE_NO_RELAXATION_LINE: &str = "EE classification: no measured failure relaxed\n";
 const EE_REVIEW_SHA: &str = "EE SHA-256: ";
+const MARKET_REVIEW_SHA: &str = "Market SHA-256: ";
 
-/// The digest identifies one multipart EE review even when an earlier
+/// The header line label carrying a multipart review's digest.
+fn review_sha_label(key: Key) -> &'static str {
+    match key {
+        Key::Ee => EE_REVIEW_SHA,
+        Key::Market => MARKET_REVIEW_SHA,
+    }
+}
+
+/// The digest identifies one multipart review even when an earlier
 /// attempt left continuations for the same reviewer and head.
 struct ReviewParts {
+    key: Key,
     text: Vec<String>,
-    ee_digest: Option<String>,
+    digest: Option<String>,
 }
 
 impl ReviewParts {
     fn new(key: Key, review: &str) -> Self {
         let text = verdict_parts(review);
-        let ee_digest = (key == Key::Ee && text.len() > 1)
-            .then(|| crate::verdict_gate::body_sha(&text.concat()));
-        Self { text, ee_digest }
+        let digest = (text.len() > 1).then(|| crate::verdict_gate::body_sha(&text.concat()));
+        Self { key, text, digest }
     }
 }
 
@@ -1636,15 +1646,16 @@ fn marker_comment(
                 parts.len(),
                 parts.len()
             ));
-            if let Some(digest) = &review.ee_digest {
-                // The classification word can itself straddle a part boundary.
-                let classification = if is_relax_after_fail(&parts.concat()) {
-                    "EE classification: relax-after-fail"
-                } else {
-                    EE_NO_RELAXATION
-                };
-                body.push_str(classification);
-                body.push_str(&format!("\n{EE_REVIEW_SHA}{digest}\n"));
+            if let Some(digest) = &review.digest {
+                if key == Key::Ee {
+                    // The classification word can itself straddle a part boundary.
+                    body.push_str(if is_relax_after_fail(&parts.concat()) {
+                        "EE classification: relax-after-fail\n"
+                    } else {
+                        EE_NO_RELAXATION_LINE
+                    });
+                }
+                body.push_str(&format!("{}{digest}\n", review_sha_label(key)));
             }
         }
         body.push_str("\nVerdict:\n\n");
@@ -1661,19 +1672,20 @@ fn marker_comment(
 /// marker comment says so. The blank line separates this header from the
 /// escaped review text ([`verdict_parts`]).
 fn continuation_header(
+    key: Key,
     reviewer: &str,
     head_sha: &str,
     part: usize,
     of: usize,
-    ee_digest: Option<&str>,
+    digest: Option<&str>,
 ) -> String {
     let mut header = format!(
         "Review part {part}/{of}: continuation of the {reviewer} review.\n\
          reviewer={reviewer}\nReviewed head: {}\n",
         head_sha.to_ascii_lowercase()
     );
-    if let Some(digest) = ee_digest {
-        header.push_str(&format!("{EE_REVIEW_SHA}{digest}\n"));
+    if let Some(digest) = digest {
+        header.push_str(&format!("{}{digest}\n", review_sha_label(key)));
     }
     header.push('\n');
     header
@@ -2049,11 +2061,12 @@ fn publish_review(
     let parts = ReviewParts::new(key, &review.text);
     for (i, part) in parts.text.iter().enumerate().skip(1) {
         let mut body = continuation_header(
+            parts.key,
             reviewer,
             head_sha,
             i + 1,
             parts.text.len(),
-            parts.ee_digest.as_deref(),
+            parts.digest.as_deref(),
         );
         body.push_str(part);
         body.push('\n');
@@ -4174,6 +4187,10 @@ pub struct MarkerLink {
     /// The EE review's measured-failure classification. Market markers do
     /// not classify EE changes and always carry [`EeClassification::Unflagged`].
     pub ee_classification: EeClassification,
+    /// Whether this is a market `not-applicable` whose full review, as the
+    /// comments stand now, carries its row list (#17857). `false` for every
+    /// other marker, and when a part is missing or cannot be verified.
+    pub row_list: bool,
 }
 
 impl MarkerLink {
@@ -4186,6 +4203,7 @@ impl MarkerLink {
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
             ee_classification: EeClassification::of(marker, comment, comments),
+            row_list: has_row_list(marker, comment, comments),
         }
     }
 }
@@ -4233,7 +4251,7 @@ impl EeClassification {
         else {
             return Self::Unknown;
         };
-        match verified_ee_review(marker, comment, comments, part, digest) {
+        match verified_review(marker, comment, comments, part, digest) {
             Some(review) if is_relax_after_fail(&review) => Self::RelaxAfterFail,
             Some(_) => Self::Unflagged,
             None => Self::Unknown,
@@ -4241,11 +4259,34 @@ impl EeClassification {
     }
 }
 
+/// Whether a market `not-applicable` marker's review, read from the current
+/// comments, still carries the row list its verdict requires
+/// ([`check_not_applicable`]).
+fn has_row_list(marker: &MarkerFound, comment: &MarkerComment, comments: &[MarkerComment]) -> bool {
+    if marker.key != Key::Market || marker.verdict.as_deref() != Some(Key::NOT_APPLICABLE) {
+        return false;
+    }
+    let Some((header, rest)) = comment.body.split_once("\nVerdict:\n\n") else {
+        return false;
+    };
+    let mut header = header.lines();
+    let review = match header.find(|line| line.starts_with(FIRST_REVIEW_PART)) {
+        None => Some(posted_part_text(rest).to_owned()),
+        Some(first) => header
+            .next()
+            .and_then(|line| line.strip_prefix(MARKET_REVIEW_SHA))
+            .and_then(|digest| verified_review(marker, comment, comments, first, digest)),
+    };
+    review.is_some_and(|review| check_not_applicable(&review).is_ok())
+}
+
 /// Reassemble the current trusted parts, removing just the newline added by
 /// the writer. A line break at the split itself belongs to the review. Require
-/// one earlier comment from the marker author for each expected header and
-/// check the full text against the digest recorded at publication.
-fn verified_ee_review(
+/// an earlier comment from the marker author for each expected header and
+/// check the full text against the digest recorded at publication. A post
+/// interrupted before its marker is replayed, leaving identical copies of a
+/// continuation: those agree, while copies that differ are no evidence.
+fn verified_review(
     marker: &MarkerFound,
     comment: &MarkerComment,
     comments: &[MarkerComment],
@@ -4264,17 +4305,18 @@ fn verified_ee_review(
     let reviewer = marker.reviewer.as_deref()?;
     let mut review = posted_part_text(comment.body.split_once("\nVerdict:\n\n")?.1).to_owned();
     for part in 2..=count {
-        let header = continuation_header(reviewer, &marker.sha, part, count, Some(digest));
+        let header =
+            continuation_header(marker.key, reviewer, &marker.sha, part, count, Some(digest));
         let mut matches = comments.iter().filter_map(|c| {
             if c.author != comment.author
                 || (c.created_at, c.id) >= (comment.created_at, comment.id)
             {
                 return None;
             }
-            c.body.strip_prefix(&header)
+            c.body.strip_prefix(&header).map(posted_part_text)
         });
-        let text = posted_part_text(matches.next()?);
-        if matches.next().is_some() {
+        let text = matches.next()?;
+        if matches.any(|copy| copy != text) {
             return None;
         }
         review.push_str(text);

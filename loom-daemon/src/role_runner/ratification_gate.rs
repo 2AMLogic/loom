@@ -21,6 +21,9 @@
 //! scope has not found the relaxed value competitive against anything. The
 //! classification includes the ee marker's own comment and requires verified
 //! continuations for a multipart review ([`MarkerLink::ee_classification`]).
+//! The word also needs its evidence still to be there: the effective market
+//! review, continuations included, must carry the row list
+//! ([`MarkerLink::row_list`]).
 //! (That §3 also bars `adequate-for-catalog` there is a separate,
 //! existing gap of this gate, not changed here.)
 //!
@@ -53,6 +56,9 @@ pub enum WaitingOn {
     RelaxAfterFail,
     /// The full EE review is unavailable or its parts cannot be verified.
     UnknownEeClassification,
+    /// The market key says `not-applicable` and its review, as the comments
+    /// stand now, shows no verifiable row list.
+    MissingRowList,
 }
 
 /// The gate's answer at one head.
@@ -94,7 +100,9 @@ fn waiting_on(key: Key, status: &LaneStatus, ee: Option<&MarkerLink>) -> Option<
             .filter(|m| approves(Some(m), Key::Ee))
             .map(|m| m.ee_classification)
         {
-            Some(EeClassification::Unflagged) => None,
+            Some(EeClassification::Unflagged) => {
+                (!marker.is_some_and(|m| m.row_list)).then_some(WaitingOn::MissingRowList)
+            }
             Some(EeClassification::RelaxAfterFail) => Some(WaitingOn::RelaxAfterFail),
             Some(EeClassification::Unknown) => Some(WaitingOn::UnknownEeClassification),
             None => Some(WaitingOn::Key { key, verdict }),

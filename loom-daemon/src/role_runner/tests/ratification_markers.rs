@@ -433,6 +433,21 @@ pub(super) fn post_ee_review(sink: &dyn CommentSink, body: &str) -> LaneResults 
     run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), sink, &mut r)
 }
 
+/// Run the lane for the market key alone (ee is already marked), its session
+/// answering `not-applicable` with `body`, posting through `sink`.
+pub(super) fn post_market_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
+    let feed = Feed::new();
+    feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
+    let mut r = KeyedRunner {
+        ee: String::new(),
+        market: format!(
+            "## Market-key review: sg13g2 comparator\n\n**Overall verdict:** not-applicable\n\n{body}"
+        ),
+        calls: Vec::new(),
+    };
+    run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), sink, &mut r)
+}
+
 /// The review text `post_ee_review` produces for `body`: the valid review,
 /// a blank line, then `body`.
 fn ee_review_text(body: &str) -> String {
