@@ -130,11 +130,11 @@ fn a_read_missing_the_conflict_boundary_cannot_remove_the_new_notice() {
         ),
         Some(vec![])
     );
+    // A later clear does not make a read missing the earlier boundary safe.
     assert_eq!(
         surplus(
             &[
                 notice(50),
-                boundary.clone(),
                 notice(101),
                 cleared(102),
                 notice(103),
@@ -147,6 +147,40 @@ fn a_read_missing_the_conflict_boundary_cannot_remove_the_new_notice() {
         ),
         None
     );
+}
+
+#[test]
+fn a_read_of_a_finished_conflict_only_cleans_up_that_conflict() {
+    let boundary = cleared(51);
+    let next_boundary = cleared(103);
+    let thread = [
+        notice(50),
+        boundary.clone(),
+        notice(101),
+        notice(102),
+        next_boundary.clone(),
+        notice(104),
+        notice(105),
+    ];
+    // The pre-post boundary and our post are both visible. Even after a
+    // newer conflict starts, we can safely delete our conflict's duplicate.
+    assert_eq!(surplus(&thread, HEAD, Some(&boundary), Some(101), |_| true), Some(vec![102]));
+    assert_eq!(surplus(&thread, HEAD, Some(&boundary), Some(102), |_| true), Some(vec![102]));
+    assert_eq!(
+        surplus(&thread, HEAD, Some(&next_boundary), Some(105), |_| true),
+        Some(vec![105])
+    );
+    // A conflict with just one notice needs no deletion, even if the later
+    // conflict has duplicates of its own.
+    let single = [
+        notice(50),
+        boundary.clone(),
+        notice(101),
+        next_boundary,
+        notice(104),
+        notice(105),
+    ];
+    assert_eq!(surplus(&single, HEAD, Some(&boundary), Some(101), |_| true), Some(vec![]));
 }
 
 #[test]
@@ -173,7 +207,8 @@ fn the_posted_id_is_the_one_in_the_url_gh_prints() {
 /// single-PR read, the comments and every write act on the live files.
 ///
 /// Switches, each a file in the state directory (`<h>` is a host number):
-/// `barrier` (N: each post waits for N hosts to attempt posting), `lag-<h>`
+/// `barrier` (N: every host captures its first comments read before any
+/// can post, and every host posts before any can relabel), `lag-<h>`
 /// (N: after its post, the host's next N comments reads answer the pre-post
 /// snapshot or the supplied `stale-thread-<h>`), and `fail-<verb>-<h>` (N: the host's
 /// Nth such call from now fails; the verbs are `pull`, `comments`, `edit` and
@@ -193,6 +228,18 @@ S='@STATE@'; H='@HOST@'
 printf '%s\n' "$H ${*//$'\n'/ }" >> "$S/log"
 lock() { until mkdir "$S/lock" 2>/dev/null; do sleep 0.01; done; }
 unlock() { rmdir "$S/lock"; }
+rendezvous() {
+  [ -e "$S/barrier" ] || return 0
+  local phase="$1" hosts peers
+  hosts=$(cat "$S/barrier")
+  # The caller has made its own marker before arriving. Wait for the other
+  # hosts, without holding the forge lock. The facade bounds each gh call.
+  while :; do
+    peers=("$S/$phase-"*)
+    [ "${#peers[@]}" -ge "$hosts" ] && return 0
+    sleep 0.01
+  done
+}
 fail_once() {
   local f="$S/fail-$1-$H" n
   [ -e "$f" ] || return 0
@@ -230,7 +277,6 @@ case "$*" in
     echo "[$out]"; unlock ;;
   api*'/issues/7/comments?per_page='*)
     fail_once comments
-    if [ -e "$S/stale-first-$H" ]; then cat "$S/stale-first-$H"; rm "$S/stale-first-$H"; exit 0; fi
     if [ -s "$S/lag-$H" ] && [ -e "$S/posted-$H" ]; then
       left=$(cat "$S/lag-$H")
       if [ "$left" -gt 0 ]; then
@@ -239,22 +285,19 @@ case "$*" in
         exit 0
       fi
     fi
-    lock; thread > "$S/now-$H"; unlock
+    if [ -e "$S/stale-first-$H" ]; then
+      mv "$S/stale-first-$H" "$S/now-$H"
+    else
+      lock; thread > "$S/now-$H"; unlock
+    fi
     if [ ! -e "$S/seen-$H" ]; then
       cp "$S/now-$H" "$S/seen-$H"
       if [ -e "$S/after-read-labels-$H" ]; then cp "$S/after-read-labels-$H" "$S/labels"; fi
+      rendezvous seen
     fi
     cat "$S/now-$H" ;;
   'pr comment 7 --body '*)
     fail_once comment
-    if [ -e "$S/barrier" ]; then
-      : > "$S/arrived-$H"
-      for ((i=0; i<500; i++)); do
-        if [ "$(ls "$S" | grep -c '^arrived-')" -ge "$(cat "$S/barrier")" ]; then break; fi
-        sleep 0.01
-      done
-      if [ "$i" = 500 ]; then echo 'timed out waiting for concurrent posts' >&2; exit 1; fi
-    fi
     lock
     id=$(($(cat "$S/next") + 1)); echo "$id" > "$S/next"
     printf '{"id":%s,"user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"body":"%s"}\n' "$id" "${5//$'\n'/\\n}" > "$S/comments/$id"
@@ -262,6 +305,7 @@ case "$*" in
     if [ -e "$S/after-post-labels-$H" ]; then cp "$S/after-post-labels-$H" "$S/labels"; fi
     if [ -e "$S/after-post-head-$H" ]; then cp "$S/after-post-head-$H" "$S/head"; fi
     unlock
+    rendezvous posted
     echo "https://github.com/o/r/pull/7#issuecomment-$id" ;;
   'pr edit 7 '*)
     if [ -e "$S/freeze-on-edit-$H" ]; then
@@ -337,7 +381,7 @@ impl Forge {
     }
 
     /// One pass on each of `hosts` hosts at once; every host reads the thread
-    /// before any of them posts.
+    /// before any of them posts, and posts before any changes the labels.
     fn passes_at_once(&self, hosts: u32) -> Vec<ReviewConflictStats> {
         self.set("barrier", &hosts.to_string());
         let stats = std::thread::scope(|s| {
@@ -345,6 +389,17 @@ impl Forge {
             running.into_iter().map(|t| t.join().unwrap()).collect()
         });
         std::fs::remove_file(self.state("barrier")).unwrap();
+        // Certify that the fixture exercised both rendezvous. Fail with the
+        // actual call trace if a host aborted before reaching either gate.
+        for host in 1..=hosts {
+            for phase in ["seen", "posted"] {
+                assert!(
+                    self.state(&format!("{phase}-{host}")).is_file(),
+                    "host {host} did not reach {phase}:\n{}",
+                    std::fs::read_to_string(self.state("log")).unwrap_or_default()
+                );
+            }
+        }
         stats
     }
 
@@ -428,7 +483,6 @@ fn hosts_that_all_look_before_any_posts_leave_one_notice() {
     for hosts in [2, 4] {
         let forge = Forge::new(&[REVIEW_REQUESTED]);
         let stats = forge.passes_at_once(hosts);
-        assert_eq!(forge.calls("pr comment"), hosts as usize, "the race happened");
         assert_eq!(forge.notices(), [101], "{hosts} hosts");
         assert_eq!(forge.labels(), FLAGGED, "{hosts} hosts");
         assert!(stats.iter().any(|s| s.flagged == 1), "{stats:?}");
@@ -444,7 +498,43 @@ fn a_lagging_comments_read_does_not_leave_a_duplicate() {
     forge.set("lag-1", "2");
     forge.set("lag-2", "2");
     forge.passes_at_once(2);
-    assert_eq!(forge.calls("pr comment"), 2, "the race happened");
+    assert_eq!(forge.notices(), [101]);
+}
+
+/// Inject different first reads for the hosts and then lag each host after
+/// it posts. The snapshots used by lag must be the ones these hosts actually
+/// saw before posting, including the explicitly stale first read.
+#[test]
+#[serial]
+fn concurrent_reads_keep_each_hosts_pre_post_snapshot() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    forge.put(&verdict(99));
+    forge.set("stale-first-1", "[]");
+    forge.set("lag-1", "2");
+    forge.set("lag-2", "2");
+    let live = listed(&forge, &[99]);
+
+    forge.passes_at_once(2);
+    assert_eq!(
+        std::fs::read_to_string(forge.state("seen-1"))
+            .unwrap()
+            .trim(),
+        "[]"
+    );
+    assert_eq!(
+        std::fs::read_to_string(forge.state("seen-2"))
+            .unwrap()
+            .trim(),
+        live
+    );
+    for host in 1..=2 {
+        assert_eq!(
+            std::fs::read_to_string(forge.state(&format!("lag-{host}")))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+    }
     assert_eq!(forge.notices(), [101]);
 }
 
@@ -455,7 +545,6 @@ fn a_failed_delete_or_read_is_tried_again_in_the_same_pass() {
     forge.set("fail-delete-1", "1");
     forge.set("fail-delete-2", "1");
     forge.passes_at_once(2);
-    assert_eq!(forge.calls("pr comment"), 2, "the race happened");
     assert_eq!(forge.notices(), [101]);
 }
 
@@ -490,6 +579,20 @@ fn quoting_a_standing_notice_does_not_make_the_next_pass_post_again() {
     assert_eq!(forge.pass(1).flagged, 1);
     assert_eq!(forge.calls("pr comment"), 0);
     assert_eq!(forge.notices(), [50]);
+    assert_eq!(forge.labels(), FLAGGED);
+}
+
+#[test]
+#[serial]
+fn an_untrusted_notice_cannot_suppress_a_real_flag() {
+    let forge = Forge::new(&[REVIEW_REQUESTED]);
+    let mut forged = notice(50);
+    forged.author = Some("unrelated[bot]".into());
+    forge.put(&forged);
+
+    assert_eq!(forge.pass(1).flagged, 1);
+    assert_eq!(forge.calls("pr comment"), 1);
+    assert_eq!(forge.notices(), [50, 101]);
     assert_eq!(forge.labels(), FLAGGED);
 }
 
@@ -746,7 +849,6 @@ fn a_verdict_the_first_reads_missed_does_not_stop_the_cleanup() {
     forge.set("stale-first-1", "[]");
     forge.set("stale-first-2", "[]");
     forge.passes_at_once(2);
-    assert_eq!(forge.calls("pr comment"), 2, "the race happened");
     assert_eq!(forge.notices(), [101]);
 }
 

@@ -211,7 +211,7 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ),
         (
             "claim_reconciliation/review_conflict.rs",
-            "reader via forge::fetch_comment_bodies",
+            "reader via notice::read, filtered by landing::fetch_thread_as",
         ),
         (
             "claim_reconciliation/review_conflict_notice.rs",
