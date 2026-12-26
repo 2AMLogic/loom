@@ -23,6 +23,7 @@ import itertools
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -106,7 +107,8 @@ def put_mock_first(env: dict[str, str], mock_bin: pathlib.Path) -> None:
         "esac\n",
         encoding="utf-8",
     )
-    env["BASH_ENV"] = str(script)
+    # bash expands the value of `BASH_ENV` before opening it, so a literal `$` or backtick is escaped.
+    env["BASH_ENV"] = re.sub(r"([\\$`])", r"\\\1", str(script))
 
 
 def prompt_digest(prompt: str) -> dict[str, Any]:

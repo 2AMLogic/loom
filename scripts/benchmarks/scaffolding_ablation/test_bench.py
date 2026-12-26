@@ -1158,7 +1158,8 @@ class MockFirstPathTests(unittest.TestCase):
     def test_a_login_shell_resolves_the_mock_not_the_home_decoy(self):
         for name, module_name, launch in self.LAUNCHERS:
             for runtime in ("codex", "claude"):
-                with self.subTest(runner=name, runtime=runtime), tempfile.TemporaryDirectory() as td:
+                # The prefix is a scratch path bash would expand, were it not escaped in `BASH_ENV`.
+                with self.subTest(runner=name, runtime=runtime), tempfile.TemporaryDirectory(prefix='bench $scratch `x` $(x) \\$y "q" ') as td:
                     root = pathlib.Path(td).resolve()
                     mock_bin, decoy_bin, home = self._home_with_decoy(root)
                     env = self._launch_env(module_name, launch, root / "ws", mock_bin, root / "st" / "forge_state.json", runtime)
