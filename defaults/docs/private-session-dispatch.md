@@ -722,6 +722,11 @@ the pushed head. Two things are provisioned for a seat now:
   appears in argv. An ambient token, a sidecar from a different rotation, or
   a legacy sidecar without the digest leaves the job's identity unknown.
   The next writer publication supplies the digest on upgraded hosts.
+  The mint itself selects the writer once, so the reported App ID is the one
+  that signed for the token. A slug is passed only when a single config tier
+  names it together with that App ID and its `privateKeyPath`. A slug left
+  over from a lower tier after a higher tier replaced `appId` (or one set only
+  by `LOOM_GITHUB_APP_SLUG`) leaves the identity unknown.
 
 The seat accepts that slug for the checkout named by `LOOM_PRIVATE_CLONE`
 and its linked worktrees. A sibling checkout or a job without a proved slug

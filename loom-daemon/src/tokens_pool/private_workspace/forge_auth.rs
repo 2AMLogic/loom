@@ -284,7 +284,7 @@ impl ExecAuth {
 /// bare `--env NAME`, and its value, for the `docker` child alone. `None`
 /// when nothing was proved, and then nothing is passed (#17921).
 pub(super) fn writer_login_env(auth: &ExecAuth, root: &Path) -> Option<(&'static str, String)> {
-    let slug = auth.writer_login(&crate::forge_identity::resolve(root))?;
+    let slug = auth.writer_login(&crate::forge_identity::resolve_paired(root))?;
     Some((super::DISPATCHED_WRITER_SLUG, slug))
 }
 

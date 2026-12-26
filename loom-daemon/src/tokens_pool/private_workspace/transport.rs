@@ -705,6 +705,22 @@ mod tests {
         assert_eq!(value, None);
         assert!(!argv.iter().any(|a| a.contains(DISPATCHED_WRITER_SLUG)), "{argv:?}");
 
+        // A higher tier replaces the App and omits the slug: the merged entry
+        // pairs App 9 with App 1's slug, so App 9's own token proves no login.
+        std::fs::write(root.path().join(LEGACY_CONFIG_REL), roster("1")).unwrap();
+        let local = root.path().join(".loom-local");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            local.join("local.json"),
+            r#"{"forge":{"githubApp":{"appId":"9","privateKeyPath":"/keys/other.pem"}}}"#,
+        )
+        .unwrap();
+        forge_auth::publish_test_writer(&dir, "9", "ghs_replaced");
+        let (argv, value) = launched(Some("ghs_replaced"));
+        assert_eq!(value, None);
+        assert!(!argv.iter().any(|a| a.contains(DISPATCHED_WRITER_SLUG)), "{argv:?}");
+        std::fs::remove_file(local.join("local.json")).unwrap();
+
         // No token to prove anything with.
         let (argv, value) = launched(None);
         assert_eq!(value, None);
