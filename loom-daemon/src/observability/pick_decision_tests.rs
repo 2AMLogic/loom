@@ -726,6 +726,7 @@ fn item_draw_record_carries_terms_age_source_and_exclusion_counts() {
     let picked = Candidate {
         workspace_idx: 4,
         item: Item {
+            closes_issue: None,
             issue: Some(7),
             pr: Some(8),
             state: ItemState::ReviewRequested,

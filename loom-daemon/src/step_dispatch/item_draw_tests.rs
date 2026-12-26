@@ -14,6 +14,7 @@ fn now() -> DateTime<Utc> {
 
 fn item(issue: Option<u32>, pr: Option<u32>, verdict: Verdict, lane: Lane) -> Item {
     Item {
+        closes_issue: None,
         issue,
         pr,
         state: ItemState::Ready,
