@@ -2811,39 +2811,72 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 ///    without a clone is re-cloned too, so this order is safe either way;
 /// 3. the renamed directory is deleted. If that fails, the leftover is
 ///    outside every enumeration and the next pass finishes it through
-///    `sweep_abandoned_removals`.
+///    `sweep_abandoned_removals`. [`TREE_EVICTED_MARKER`] goes last, so
+///    what is left still shows that Loom started removing it.
 ///
 /// Nothing here reads the clone before the rename: the caller measures what
 /// the removal frees and reads its budget before it calls, so no walk of the
 /// clone separates that read from the first change (#17653).
 pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<()> {
-    let parent = clone.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
-    })?;
-    let name = clone.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
-    })?;
-    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
+    let removing = removal_path(clone)?;
     std::fs::rename(clone, &removing)?;
     match std::fs::remove_file(record) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::remove_dir_all(&removing)
+    remove_marked_last(&removing)
+}
+
+/// Where [`remove_idle_clone`] renames `clone` to. The rename replaces an
+/// empty directory already there, so a caller guards this path too.
+pub(super) fn removal_path(clone: &Path) -> std::io::Result<PathBuf> {
+    let parent = clone.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
+    })?;
+    let name = clone.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
+    })?;
+    Ok(parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy())))
+}
+
+/// [`std::fs::remove_dir_all`] on `dir`, keeping [`TREE_EVICTED_MARKER`] until
+/// everything else is gone.
+fn remove_marked_last(dir: &Path) -> std::io::Result<()> {
+    let marker = dir.join(TREE_EVICTED_MARKER);
+    if marker.is_file() {
+        remove_all_but(dir, &marker)?;
+    }
+    std::fs::remove_dir_all(dir)
+}
+
+fn remove_all_but(dir: &Path, keep: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            std::fs::remove_file(path)?;
+        } else if keep.starts_with(&path) {
+            remove_all_but(&path, keep)?;
+        } else {
+            std::fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
 /// every `work/.removing-<slug>` directory under `work`. Such a directory is
 /// only ever written by `remove_idle_clone`, after the clone passed every
 /// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed, and a surviving registered
-/// checkout protects its containing directory. A directory that still cannot
-/// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(
-    work: &Path,
-    protected_paths: &std::collections::BTreeSet<PathBuf>,
-) -> u64 {
+/// symlink is never followed and never removed, and `is_protected` keeps a
+/// directory a surviving checkout or an unattributed directory holds. A
+/// directory that still cannot be deleted is left for the next pass. Returns
+/// the bytes freed.
+pub(super) fn sweep_abandoned_removals(work: &Path, is_protected: &dyn Fn(&Path) -> bool) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -2856,7 +2889,7 @@ pub(super) fn sweep_abandoned_removals(
         let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
             continue;
         };
-        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
+        if !safe_segment(slug) || slug.contains("..") || is_protected(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -2866,7 +2899,7 @@ pub(super) fn sweep_abandoned_removals(
             continue;
         }
         let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
-        match std::fs::remove_dir_all(entry.path()) {
+        match remove_marked_last(&entry.path()) {
             Ok(()) => freed += bytes,
             Err(error) => log::debug!(
                 "seat_reclaim: could not finish removing {}: {error}",

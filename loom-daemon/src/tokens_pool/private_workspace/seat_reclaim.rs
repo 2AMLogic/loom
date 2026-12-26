@@ -66,6 +66,11 @@
 //!   the search the worktree path runs: either removal would delete the
 //!   repository with the clone, whether it was there all along or appeared
 //!   in an already evicted clone since.
+//! - **Unattributed directories** (#17848): a checkout under `work/` with no
+//!   identity record, or a name no clone can have, is left in place and
+//!   reported. Nothing it contains, has registered or points at is removed
+//!   ([`unattributed`]); the rest of the seat is evaluated as usual. The pass
+//!   still stops when what it holds cannot be listed.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -202,6 +207,9 @@ use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::PrAtHead;
+
+mod unattributed;
+use unattributed::{Holdings, HELD_REASON};
 
 // ============================================================================
 // The verb (container side)
@@ -371,6 +379,11 @@ pub struct SeatReclaimOutcome {
     /// default), whose `preserved` wording names no checkout.
     #[serde(default)]
     pub checkouts: Vec<CheckoutNote>,
+    /// One record per directory under `work/` that no identity record names
+    /// (#17848): left as it is, with everything it holds, while the rest of
+    /// the seat was evaluated.
+    #[serde(default)]
+    pub unattributed: Vec<CheckoutNote>,
     /// Bytes freed by worktree removals, scratch removals, and clone
     /// working-tree evictions.
     pub bytes: u64,
@@ -536,8 +549,9 @@ fn seat_reclaim_with(
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, budget, &mut outcome);
     match reap_merged_worktrees(&root, args, pr_at_head, pr_by_number, now, budget, &mut outcome) {
-        Ok((clones, surviving_paths)) => {
-            evict_idle_trees(&root, &clones, &surviving_paths, args, now, budget, &mut outcome);
+        Ok((clones, surviving_paths, held)) => {
+            let kept = (&surviving_paths, &held);
+            evict_idle_trees(&root, &clones, kept, args, now, budget, &mut outcome);
         }
         Err(error) => {
             outcome.inspection_error = Some(error);
@@ -772,15 +786,23 @@ struct VolumeInventory {
     /// Bare repositories and their linked checkouts can contain local work.
     /// Neither they nor their containing directories are reclaim candidates.
     protected_paths: BTreeSet<PathBuf>,
+    /// Each unattributed directory, seat-relative, and why it is one.
+    unattributed: Vec<(String, &'static str)>,
+    held: Holdings,
 }
 
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
 /// `work/.identity/<slug>.json` record. Inspect Git metadata regardless of the
 /// directory name: an unrecorded clone can own a checkout inside a recorded
-/// one. A gitfile is allowed only for a verified registration of a known
-/// clone. An incomplete inventory prevents every worktree removal.
-fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, String> {
+/// one, so what such a directory holds is listed and kept ([`Holdings`]). A
+/// gitfile is allowed only for a verified registration of a known clone. An
+/// incomplete inventory prevents every worktree removal.
+fn volume_inventory(
+    root: &Path,
+    account: &str,
+    budget: &Budget,
+) -> Result<VolumeInventory, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
     let mut candidates = vec![(root.join("repo"), Some(root.join("identity.json")), true)];
@@ -816,6 +838,23 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     let mut clones = Vec::new();
     let mut protected_paths = BTreeSet::new();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
+    let mut unattributed = Vec::new();
+    let mut held = Holdings::default();
+    // Only a real directory with a real `.git` directory can be set aside;
+    // any other shape, or one whose holdings are unknown, stops the pass.
+    let mut set_aside = |path: &Path, rel: String, reason: &'static str| -> Result<(), String> {
+        let real = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+        if !real(path)
+            || !real(&path.join(".git"))
+            || path.canonicalize().ok().as_deref() != Some(path)
+        {
+            return Err(stopped_at(&rel, reason));
+        }
+        held.add(path, &|| budget.exhausted())
+            .map_err(|error| stopped_at(&rel, format!("{reason}; {error:#}")))?;
+        unattributed.push((rel, reason));
+        Ok(())
+    };
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -844,7 +883,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         }
         let Some(identity_record) = identity_record else {
             if git_metadata.is_some() && !unregistered_residue(&path) {
-                return Err(stopped_at(&rel, "clone directory name is not a safe segment"));
+                set_aside(&path, rel, "clone directory name is not a safe segment")?;
             }
             continue;
         };
@@ -854,7 +893,12 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             if git_metadata.is_none() {
                 continue;
             }
-            return Err(stopped_at(&rel, "clone identity record missing"));
+            const MISSING: &str = "clone identity record missing";
+            if is_primary {
+                return Err(stopped_at(&rel, MISSING));
+            }
+            set_aside(&path, rel, MISSING)?;
+            continue;
         };
         // Preparation requires a real clone and private Git directory. Do
         // not inventory another repository through a symlink or a gitfile.
@@ -908,6 +952,8 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     Ok(VolumeInventory {
         clones,
         protected_paths,
+        unattributed,
+        held,
     })
 }
 
@@ -938,7 +984,10 @@ fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> an
 }
 
 /// Preparation and interrupted removal use reserved, non-ready paths. They
-/// may be skipped only if their real Git directory holds no registrations.
+/// may be skipped only if their real Git directory holds no registrations and
+/// there is evidence that an interrupted removal left them: the tree-eviction
+/// marker, or nothing but empty directories. Anything else, a repository Git
+/// cannot list included, can be a session's own checkout under such a name.
 fn unregistered_residue(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -959,6 +1008,11 @@ fn unregistered_residue(path: &Path) -> bool {
     {
         return false;
     }
+    // A whole-clone removal only starts on a tree-evicted clone and deletes
+    // the marker last, so no file of its residue outlasts the marker.
+    if !repository::is_tree_evicted(path) && !holds_no_files(path) {
+        return false;
+    }
     let registrations = path.join(".git/worktrees");
     match registrations.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -967,6 +1021,17 @@ fn unregistered_residue(path: &Path) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `dir` is nothing but directories, so removing it loses nothing.
+fn holds_no_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_no_files(&entry.path())
+            })
+        })
+    })
 }
 
 /// Resolve the checkout's reciprocal Git registration. Check that the
@@ -1000,9 +1065,9 @@ fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a V
 /// clean parent with a linked checkout in an ignored directory, even if the
 /// child is locked or registered to a different clone. A failed listing
 /// therefore stops the pass before any worktree removal can take place.
-/// Return the same clone inventory and the protected paths of all
+/// Return the same clone inventory, the protected paths of all
 /// registrations that survived, so clone eviction cannot undo a worktree's
-/// preservation.
+/// preservation, and what the unattributed directories hold.
 fn reap_merged_worktrees(
     root: &Path,
     args: &SeatReclaimArgs,
@@ -1011,11 +1076,24 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
-) -> Result<(Vec<VolumeClone>, BTreeSet<PathBuf>), String> {
+) -> Result<(Vec<VolumeClone>, BTreeSet<PathBuf>, Holdings), String> {
     let VolumeInventory {
         clones,
         protected_paths,
-    } = volume_inventory(root, &args.account)?;
+        unattributed,
+        held,
+    } = volume_inventory(root, &args.account, budget)?;
+    outcome
+        .unattributed
+        .extend(unattributed.into_iter().map(|(path, reason)| CheckoutNote {
+            path,
+            disposition: PRESERVED.into(),
+            reason: reason.into(),
+        }));
+    if held.cut_short {
+        outcome.budget_exhausted = true;
+        return Ok((Vec::new(), BTreeSet::new(), Holdings::default()));
+    }
     let mut inventory = Vec::new();
     let mut checkout_ancestors = protected_paths.clone();
     for clone in &clones {
@@ -1044,6 +1122,7 @@ fn reap_merged_worktrees(
             path: &recorded.path,
             repository: &recorded.repository,
             checkout_ancestors: &checkout_ancestors,
+            held: &held,
         };
         for checkout in checkouts {
             if budget.exhausted() {
@@ -1051,7 +1130,7 @@ fn reap_merged_worktrees(
                 // `surviving_paths`, so it is incomplete: hand back no clone
                 // to evict rather than one an unevaluated checkout may own.
                 outcome.budget_exhausted = true;
-                return Ok((Vec::new(), BTreeSet::new()));
+                return Ok((Vec::new(), BTreeSet::new(), Holdings::default()));
             }
             let removed =
                 inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
@@ -1069,7 +1148,7 @@ fn reap_merged_worktrees(
             }
         }
     }
-    Ok((clones, surviving_paths))
+    Ok((clones, surviving_paths, held))
 }
 
 fn stopped_at(id: &str, error: impl std::fmt::Display) -> String {
@@ -1162,6 +1241,7 @@ struct CloneUnderInspection<'a> {
     path: &'a Path,
     repository: &'a str,
     checkout_ancestors: &'a BTreeSet<PathBuf>,
+    held: &'a Holdings,
 }
 
 struct RegisteredCheckout<'a> {
@@ -1216,6 +1296,10 @@ fn inspect_entry(
         preserve(outcome, id, "worktree outside the private volume");
         return Ok(false);
     }
+    if clone.held.touches(canonical) || clone.held.touches(path) {
+        preserve(outcome, id, HELD_REASON);
+        return Ok(false);
+    }
     // Keep a parent for this pass even if a child is later reaped.
     if clone.checkout_ancestors.contains(canonical) || clone.checkout_ancestors.contains(path) {
         preserve(outcome, id, "contains a registered worktree");
@@ -1252,6 +1336,11 @@ fn inspect_entry(
             return Ok(false);
         }
     };
+    // `git worktree remove` takes the administration directory with it.
+    if clone.held.touches(&admin_dir) {
+        preserve(outcome, id, HELD_REASON);
+        return Ok(false);
+    }
     let head = repository::head_commit(path)?;
     let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
     let kept =
@@ -1400,7 +1489,7 @@ fn inspect_entry(
 fn evict_idle_trees(
     root: &Path,
     clones: &[VolumeClone],
-    surviving_paths: &BTreeSet<PathBuf>,
+    (surviving_paths, held): (&BTreeSet<PathBuf>, &Holdings),
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
     budget: &Budget,
@@ -1418,7 +1507,9 @@ fn evict_idle_trees(
         // A removal whose last step failed left `work/.removing-<slug>`
         // behind (#16145); finish it first, so what this pass frees is
         // reported with everything else.
-        let swept = repository::sweep_abandoned_removals(&root.join("work"), surviving_paths);
+        let swept = repository::sweep_abandoned_removals(&root.join("work"), &|path| {
+            surviving_paths.contains(path) || held.touches(path)
+        });
         if swept > 0 {
             log::debug!(
                 "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
@@ -1485,6 +1576,17 @@ fn evict_idle_trees(
         };
         if let Some(reason) = recently_used_reason(&clone.identity_record, &rel, window, now) {
             preserved.push(reason);
+            continue;
+        }
+        // One form suffices: `canonical == clone.path` was required above.
+        // A whole removal takes the identity record too, and replaces what is
+        // at the path it renames the clone to.
+        let removal_takes_held = || {
+            held.touches(&clone.identity_record)
+                || repository::removal_path(&canonical).map_or(true, |to| held.touches(&to))
+        };
+        if held.touches(&canonical) || (remove_whole && removal_takes_held()) {
+            preserved.push(format!("{HELD_REASON} ({rel})"));
             continue;
         }
         match unclean_reason(root, clone, &rel, surviving_paths, remove_whole) {
@@ -2301,6 +2403,14 @@ pub(super) fn report_seat(
     {
         log::warn!(
             "private_workspace seat_reclaim: seat {account} could not remove {}: {}",
+            note.path.escape_debug(),
+            note.reason.escape_debug()
+        );
+    }
+    for note in &outcome.unattributed {
+        log::info!(
+            "private_workspace seat_reclaim: seat {account} left unattributed directory {} in \
+             place: {}",
             note.path.escape_debug(),
             note.reason.escape_debug()
         );
@@ -3167,6 +3277,8 @@ mod tests {
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
     use chrono::Duration;
     use std::process::Command;
+
+    mod unattributed;
 
     /// The volume fixture: a remote, a prepared primary clone (`repo` with
     /// its identity record), and nothing else — the same shape
@@ -4698,14 +4810,14 @@ mod tests {
         std::fs::create_dir(root.path().join("repo")).unwrap();
         std::fs::create_dir_all(root.path().join("work/notes")).unwrap();
         std::fs::write(root.path().join("work/README"), "notes").unwrap();
-        assert!(volume_inventory(root.path(), "fixture")
+        assert!(volume_inventory(root.path(), "fixture", &Budget(None))
             .unwrap()
             .clones
             .is_empty());
     }
 
     #[test]
-    fn invalid_clone_identity_stops_the_inventory_before_any_worktree_decisions() {
+    fn invalid_clone_identity_stops_the_inventory_and_a_missing_one_is_set_aside() {
         let _fork = super::super::tests::fork_guard();
         for invalid in [
             "missing",
@@ -4767,21 +4879,28 @@ mod tests {
                 &volume.root,
                 &args(0, 0),
                 &|_, _, _, _| panic!("unexpected branch lookup"),
-                &|_, _, _, _| panic!("an incomplete inventory reached the forge"),
+                &|_, _, pr, _| {
+                    assert_eq!((invalid, pr), ("missing", 100), "the forge was reached");
+                    PrAtHead::Merged(merged_days_ago(30))
+                },
                 Utc::now(),
             )
             .unwrap();
 
-            assert_eq!(outcome.worktrees_scanned, 0, "{invalid}: {outcome:?}");
-            assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
-            let error = outcome.inspection_error.as_deref().unwrap();
-            assert!(error.starts_with("work/other: "), "{invalid}: {error}");
             if invalid == "missing" {
-                assert_eq!(error, "work/other: clone identity record missing");
+                assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+                assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+                assert!(!eligible.exists() && other.join(".git").is_dir());
+            } else {
+                assert_eq!(outcome.worktrees_scanned, 0, "{invalid}: {outcome:?}");
+                assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
+                let error = outcome.inspection_error.as_deref().unwrap();
+                assert!(error.starts_with("work/other: "), "{invalid}: {error}");
+                assert_eq!(outcome.inspection_phase(), Some(InspectionPhase::Reap));
+                assert!(outcome.inspection_incomplete());
+                assert!(eligible.is_dir());
             }
-            assert_eq!(outcome.inspection_phase(), Some(InspectionPhase::Reap));
-            assert!(outcome.inspection_incomplete());
-            assert!(parent.is_dir() && eligible.is_dir());
+            assert!(parent.is_dir());
             assert!(repository::worktree_entries(&repo)
                 .unwrap()
                 .iter()
@@ -9530,9 +9649,11 @@ mod tests {
     }
 
     /// A clone with any unsafe name can own a registered child. The parent
-    /// must stay if the seat cannot verify the complete ownership inventory.
+    /// must stay: the pass keeps it beside the owner it sets aside, and stops
+    /// when it cannot list that owner's registrations, as for a name Git's
+    /// listing cannot carry as text.
     #[test]
-    fn inventory_stops_for_unrecorded_owners_regardless_of_name() {
+    fn unrecorded_owners_keep_their_checkouts_regardless_of_name() {
         use std::os::unix::ffi::OsStringExt;
         let _fork = super::super::tests::fork_guard();
         for name in [
@@ -9548,6 +9669,8 @@ mod tests {
             let (other, _, _) = volume.additional_clone("other");
             let hidden = volume.root.join("work").join(&name);
             std::fs::rename(other, &hidden).unwrap();
+            let listable = name.to_str().is_some();
+            let control = detached_review_checkout(&repo, "finished", &tip, 100);
             ignore_locally(&repo, ".loom/worktrees/");
             let parent = detached_review_checkout(&repo, "parent", &tip, 99);
             let child = parent.join(".loom/worktrees/draft");
@@ -9579,13 +9702,19 @@ mod tests {
                 &volume.root,
                 &args(0, 0),
                 &|_, _, _, _| panic!("unexpected branch lookup"),
-                &|_, _, _, _| panic!("an incomplete inventory reached the forge"),
+                &|_, _, pr, _| {
+                    assert_eq!(pr, 100, "a held checkout reached the forge");
+                    PrAtHead::Merged(merged_days_ago(30))
+                },
                 Utc::now(),
             )
             .unwrap();
-            assert!(outcome.inspection_incomplete(), "{name:?}: {outcome:?}");
-            assert_eq!(outcome.worktrees_scanned, 0);
+            assert_eq!(outcome.inspection_incomplete(), !listable, "{name:?}: {outcome:?}");
+            assert_eq!(control.exists(), !listable, "{name:?}: {outcome:?}");
+            assert_eq!(outcome.worktrees_removed, usize::from(listable));
+            assert_eq!(outcome.unattributed.len(), usize::from(listable));
             assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
+            assert!(hidden.join(".git").is_dir(), "{name:?}");
             assert_eq!(std::fs::read_to_string(child.join("draft")).unwrap(), "unpublished draft");
             assert!(repository::worktree_entries(&repo)
                 .unwrap()
@@ -9605,7 +9734,9 @@ mod tests {
         let registration = repo.join(".git/worktrees/review");
         let back = registration.join("gitdir");
         let original = std::fs::read(&back).unwrap();
-        let clones = volume_inventory(&volume.root, "fixture").unwrap().clones;
+        let clones = volume_inventory(&volume.root, "fixture", &Budget(None))
+            .unwrap()
+            .clones;
         assert!(gitfile_owner(&checkout, &clones).is_some());
 
         // A valid-looking registration outside a known clone must never be
@@ -9638,7 +9769,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert!(volume_inventory(&volume.root, "fixture").is_err());
+        assert!(volume_inventory(&volume.root, "fixture", &Budget(None)).is_err());
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's
@@ -9684,6 +9815,8 @@ mod tests {
         let residue = volume.root.join("work/.removing-acme-widget-01234567");
         std::fs::create_dir_all(residue.join(".git/objects")).unwrap();
         std::fs::write(residue.join(".git/objects/pack-1.pack"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(residue.join(".git/info")).unwrap();
+        std::fs::write(residue.join(repository::TREE_EVICTED_MARKER), "1\n").unwrap();
         // A symlink of the same shape is not ours to follow.
         let elsewhere = volume._temp.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -9715,8 +9848,8 @@ mod tests {
         )
         .unwrap();
         assert!(!residue.exists(), "the residue is finished");
-        assert_eq!(on.clone_bytes, 4096, "{on:?}");
-        assert_eq!(on.bytes, 4096);
+        assert_eq!(on.clone_bytes, 4098, "{on:?}");
+        assert_eq!(on.bytes, 4098);
         assert_eq!(on.clones_removed, 0, "no clone was removed this pass");
         assert!(
             volume
@@ -10455,7 +10588,7 @@ mod tests {
         let root = volume.root.canonicalize().unwrap();
         let args = args(24 * 3600, 3600);
         let mut outcome = SeatReclaimOutcome::default();
-        let (clones, surviving_paths) = reap_merged_worktrees(
+        let (clones, surviving_paths, held) = reap_merged_worktrees(
             &root,
             &args,
             &|_, _, _, _| PrAtHead::NoPr,
@@ -10465,7 +10598,8 @@ mod tests {
             &mut outcome,
         )
         .unwrap();
-        evict_idle_trees(&root, &clones, &surviving_paths, &args, now, budget, &mut outcome);
+        let kept = (&surviving_paths, &held);
+        evict_idle_trees(&root, &clones, kept, &args, now, budget, &mut outcome);
         outcome
     }
 
