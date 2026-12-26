@@ -2668,6 +2668,7 @@ fn assert_buckets(o: &TickOutcome, expected: &[(&str, &str)]) {
             "verdict_invalid",
             "verdict_placeholder",
             "post_failed",
+            "read_shed",
             "verdict_too_long",
             "no_verdict",
             "superseded",
@@ -2894,9 +2895,9 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
         (sql_at(&format!("{ee}posted")), sql_at(&format!("{market}posted")));
     let (ee_superseded, market_superseded) =
         (sql_at(&format!("{ee}superseded")), sql_at(&format!("{market}superseded")));
-    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 13, 14, 23));
+    assert_eq!((ee_posted, ee_superseded, market_posted, market_superseded), (4, 14, 15, 25));
     let block = market_posted - ee_posted;
-    assert_eq!(block, 10, "posted, eight withheld classes, superseded");
+    assert_eq!(block, 11, "posted, nine withheld classes, superseded");
     let mut needles = vec![format!(
         "['{KEY_POSTED}', '{KEY_WITHHELD}', '{KEY_SUPERSEDED}'],"
     )];
@@ -2908,6 +2909,9 @@ fn the_retention_query_in_the_doc_follows_the_tick_span_field_order() {
             "- n[{ee_posted}] - n[{market_posted}] - n[{ee_superseded}] - n[{market_superseded}]"
         ),
         "'verdict_too_long', 'no_verdict', 'superseded'] AS outcomes".to_string(),
+        // #17855: the shed re-read is a withheld class of its own, in KEYS'
+        // order inside the query's `outcomes`.
+        "'read_shed', 'verdict_too_long'".to_string(),
     ] {
         needles.push(needle);
     }
@@ -6964,5 +6968,766 @@ mod request {
             &thread,
         );
         assert!(matches!(selected.as_slice(), [Selection::Refused { pr: 7, .. }]));
+    }
+}
+
+// ---- #17855: a finished review survives a shed read ------------------------
+
+mod kept {
+    use super::*;
+    use crate::role_runner::ratification_attempts::{
+        ledger_path, load, save, AttemptRecord, Backoff, KeySlot, LaneMemory, Ledger, LEDGER_RULES,
+    };
+    use crate::role_runner::ratification_kept::{kept_path, KeptReview};
+    use crate::role_runner::ratification_lane::{
+        parse_review, run_lane_stats_with, LanePass, LaneState, TickOutcome, WithheldClass,
+    };
+    use chrono::{DateTime, TimeDelta, Utc};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+
+    const REPO: &str = "o/r";
+    const EE: &str = "ratification-ee";
+    const MARKET: &str = "ratification-market";
+    const MOVED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    /// The router's shed of a comment page, exactly as a `String`-typed
+    /// caller sees it (`forge_etag_store/deferrable.rs`, `ReadShed`).
+    const SHED: &str = "comments could not be read: read shed: no reader can serve it until \
+                        2026-12-25T18:37:04Z; deferred, not sent to the writer (loom-shed)";
+    /// The router's shed of a plain `gh api` read (`cmd_out::Unavailable::Shed`).
+    const HEAD_SHED: &str =
+        "deferred: reader budget low until 2026-12-25T18:37:04+00:00 (loom-shed)";
+    const REFUSED: &str = "comments could not be read: exit 1: gh: Something went wrong (HTTP 502)";
+    const HEAD_REFUSED: &str = "exit 1: gh: Bad gateway (HTTP 502)";
+
+    fn t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-25T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn mins(n: i64) -> DateTime<Utc> {
+        t0() + TimeDelta::minutes(n)
+    }
+
+    /// How a scripted read of the thread fails; an unscripted one is served.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Answer {
+        Shed,
+        Refused,
+    }
+
+    /// A forge whose thread the lane's posts join, with a script for each
+    /// read: PR 7 at a movable head, held by the detector when `declared`,
+    /// and otherwise selected only by an operator's request.
+    struct Forge {
+        head: RefCell<String>,
+        declared: bool,
+        unlisted: std::cell::Cell<bool>,
+        comments: RefCell<Vec<Comment>>,
+        /// What the `n`-th read of the thread this pass answers.
+        thread: RefCell<HashMap<u32, Answer>>,
+        /// What each read of the head answers, in order; the listed head after.
+        heads: RefCell<VecDeque<Result<String, String>>>,
+        /// Posts the forge refuses.
+        refuse_posts: std::cell::Cell<bool>,
+        reads: std::cell::Cell<u32>,
+        head_reads: std::cell::Cell<u32>,
+    }
+
+    impl Forge {
+        fn new(declared: bool, comments: Vec<Comment>) -> Self {
+            Self {
+                head: RefCell::new(HEAD.into()),
+                declared,
+                unlisted: std::cell::Cell::new(false),
+                comments: RefCell::new(comments),
+                thread: RefCell::new(HashMap::new()),
+                heads: RefCell::new(VecDeque::new()),
+                refuse_posts: std::cell::Cell::new(false),
+                reads: std::cell::Cell::new(0),
+                head_reads: std::cell::Cell::new(0),
+            }
+        }
+
+        /// The `n`-th read of the thread this pass fails with `answer`.
+        fn thread_at(&self, read: u32, answer: Answer) {
+            self.thread.borrow_mut().insert(read, answer);
+        }
+
+        /// The next read of the head answers `head`.
+        fn head_answers(&self, head: Result<String, String>) {
+            self.heads.borrow_mut().push_back(head);
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.comments
+                .borrow()
+                .iter()
+                .map(|c| c.body.clone())
+                .collect()
+        }
+
+        fn markers(&self, key: &str) -> usize {
+            self.bodies()
+                .iter()
+                .filter(|b| b.starts_with(&format!("<!-- RATIFY-KEY: {key} ")))
+                .count()
+        }
+
+        /// A new pass: the read counter and the script start over.
+        fn new_pass(&self) {
+            self.reads.set(0);
+            self.thread.borrow_mut().clear();
+        }
+    }
+
+    impl PrSource for Forge {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            if self.unlisted.get() {
+                return Vec::new();
+            }
+            vec![OpenPr {
+                number: 7,
+                author: Some("alice".into()),
+                head_sha: self.head.borrow().clone(),
+                base_ref: Some("main".into()),
+                updated_at: None,
+            }]
+        }
+        fn live_head(&self, _pr: u64) -> Result<String, String> {
+            self.head_reads.set(self.head_reads.get() + 1);
+            self.heads
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(self.head.borrow().clone()))
+        }
+        fn files(
+            &self,
+            _at: PrAt<'_>,
+            _hold: &crate::champion_hold::ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Ok(vec![if self.declared {
+                ChangedFile {
+                    filename: "ratification/requests/a.md".into(),
+                    previous_filename: None,
+                    status: "added".into(),
+                    head_content: Some("Ratified only on operator merge.".into()),
+                }
+            } else {
+                ChangedFile {
+                    filename: "src/lib.rs".into(),
+                    previous_filename: None,
+                    status: "modified".into(),
+                    head_content: Some("fn main() {}".into()),
+                }
+            }])
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            let read = self.reads.get() + 1;
+            self.reads.set(read);
+            match self.thread.borrow().get(&read) {
+                Some(Answer::Shed) => Err(SHED.into()),
+                Some(Answer::Refused) => Err(REFUSED.into()),
+                None => Ok(self.comments.borrow().clone()),
+            }
+        }
+        fn nwo(&self) -> Option<&str> {
+            Some(REPO)
+        }
+    }
+
+    impl CommentSink for Forge {
+        fn post(&self, _pr: u64, body: &str) -> Result<(), String> {
+            if self.refuse_posts.get() {
+                return Err("HTTP 422".into());
+            }
+            self.comments
+                .borrow_mut()
+                .push(Comment::new("loom[bot]", body));
+            Ok(())
+        }
+    }
+
+    /// One workspace's state, as `tick_inner` wires it; `restart` is the same
+    /// workspace after a daemon restart on this host.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        ledger: std::path::PathBuf,
+        memory: std::sync::Mutex<LaneMemory>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                ledger: ledger_path(dir.path()),
+                _dir: dir,
+                memory: std::sync::Mutex::default(),
+            }
+        }
+        fn restart(&self) -> Self {
+            Self {
+                ledger: self.ledger.clone(),
+                _dir: tempfile::tempdir().unwrap(),
+                memory: std::sync::Mutex::default(),
+            }
+        }
+        fn pass(
+            &self,
+            prs: &dyn PrSource,
+            sink: &dyn CommentSink,
+            runner: &mut dyn RoleInvocationRunner,
+            now: DateTime<Utc>,
+        ) -> LanePass {
+            run_lane_stats_with(
+                &cfg(),
+                None,
+                REPO,
+                prs,
+                &CountingInstr::default(),
+                sink,
+                runner,
+                &LaneState {
+                    memory: &self.memory,
+                    ledger: Some(&self.ledger),
+                    clock: &move || now,
+                },
+            )
+        }
+        fn records(&self) -> Vec<AttemptRecord> {
+            load(&self.ledger).unwrap().attempts
+        }
+        fn kept(&self) -> Vec<KeptReview> {
+            crate::role_runner::ratification_kept::load(&kept_path(&self.ledger))
+                .unwrap()
+                .reviews
+        }
+        fn seed(&self, attempts: Vec<AttemptRecord>) {
+            save(
+                &self.ledger,
+                &Ledger {
+                    rules: LEDGER_RULES,
+                    attempts,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    /// Sessions that write a valid review each.
+    #[derive(Default)]
+    struct Reviews {
+        calls: Vec<String>,
+    }
+
+    impl RoleInvocationRunner for Reviews {
+        fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+            self.calls.push(role.to_string());
+            RoleTickOutcome::Success
+        }
+        fn last_output(&self) -> Option<String> {
+            Some(valid_review(match self.calls.last().map(String::as_str) {
+                Some(MARKET) => Key::Market,
+                _ => Key::Ee,
+            }))
+        }
+    }
+
+    /// One pass over `forge`, with the roles its sessions ran as and the
+    /// `(key, outcome)` of every `ratification_lane.key` span it emitted.
+    fn tick(
+        bench: &Bench,
+        forge: &Forge,
+        at: i64,
+        script: &[(u32, Answer)],
+    ) -> (LanePass, Vec<String>, Vec<(String, String)>) {
+        // A new pass: the read counter and the script start over.
+        forge.new_pass();
+        for (read, answer) in script {
+            forge.thread_at(*read, *answer);
+        }
+        let mut runner = Reviews::default();
+        let (pass, captured) = crate::observability::ops::capture::capture(|| {
+            bench.pass(forge, forge, &mut runner, mins(at))
+        });
+        let mut keys: Vec<(String, String)> = captured
+            .spans
+            .iter()
+            .filter(|s| s.name.as_str() == "ratification_lane.key")
+            .map(|s| (s.attributes[KEY_REVIEW_KEY].clone(), s.attributes[KEY_OUTCOME].clone()))
+            .collect();
+        keys.sort();
+        assert!(
+            captured
+                .spans
+                .iter()
+                .all(|s| s.name.as_str() != "ratification_lane.post_failed"
+                    || s.attributes[KEY_OUTCOME] == "post_failed"),
+            "a post-failure span names its class: {:?}",
+            captured.spans
+        );
+        (pass, runner.calls, keys)
+    }
+
+    fn counted(keys: &[(String, String)], outcome: &str) -> usize {
+        keys.iter().filter(|(_, o)| o == outcome).count()
+    }
+
+    fn capped(key: Key, class: &str, at: i64) -> AttemptRecord {
+        AttemptRecord {
+            repo: REPO.into(),
+            pr: 7,
+            head_sha: HEAD.into(),
+            key: key.wire().into(),
+            class: class.into(),
+            at: mins(at),
+        }
+    }
+
+    /// A canonical marker another writer posted for `key` at this PR's head.
+    fn marker_from_elsewhere(key: Key) -> Comment {
+        Comment::new(
+            "fleet-bot[bot]",
+            &format!(
+                "<!-- RATIFY-KEY: {} verdict=approve block=o/r#7 sha={HEAD} \
+                 reviewer=ratification-{} date=2026-12-25T18:30:00Z -->\nreviewer=x\n",
+                key.wire(),
+                key.wire(),
+            ),
+        )
+    }
+
+    fn operator_request(head: &str, key: Option<&str>) -> Comment {
+        let key = key.map(|k| format!(" key={k}")).unwrap_or_default();
+        Comment::by_operator(
+            1,
+            "alice",
+            &format!("<!-- loom:ratification-key-request head={head}{key} -->"),
+        )
+    }
+
+    #[test]
+    fn a_shed_post_time_reread_keeps_the_review_and_a_served_pass_posts_it_after_a_restart() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        // Selection's read and the re-read before the dispatch are served;
+        // the re-read before the ee post is shed. The market post re-read is
+        // served.
+        let (first, roles, keys) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET], "both sessions ran");
+        assert_eq!(first.results.len(), 1);
+        match first.results[0].1.as_slice() {
+            [(Key::Ee, KeyPost::Withheld(WithheldClass::ReadShed, reason)), (Key::Market, KeyPost::Posted)] =>
+            {
+                assert!(reason.contains("not posted blind"), "{reason}");
+                assert!(reason.contains("kept on this host"), "{reason}");
+                assert!(reason.contains("loom-shed"), "{reason}");
+            }
+            other => panic!("expected ee kept and market posted, got {other:?}"),
+        }
+        assert_eq!((forge.markers("ee"), forge.markers("market")), (0, 1));
+        // Nothing was sent, so nothing is counted: no attempt, no cap, no
+        // post-failure event — the shed is its own outcome.
+        assert!(bench.records().is_empty(), "a shed read is no counted attempt");
+        assert_eq!((counted(&keys, "read_shed"), counted(&keys, "post_failed")), (1, 0));
+        let reviews = bench.kept();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        let review = &reviews[0];
+        assert_eq!(
+            (review.repo.as_str(), review.pr, review.head_sha.as_str(), review.key.as_str()),
+            (REPO, 7, HEAD, "ee")
+        );
+        assert_eq!(review.token, "approve");
+        assert_eq!(
+            review.text,
+            parse_review(Key::Ee, &valid_review(Key::Ee)).unwrap().text,
+            "the kept review is the parsed one, whole"
+        );
+        let o = TickOutcome::from_pass(&first);
+        assert_eq!((o.posted, o.withheld, o.superseded), (1, 1, 0));
+        assert_buckets(&o, &[("ee", "read_shed"), ("market", "posted")]);
+
+        // After a daemon restart on this host — a process memory with
+        // nothing in it — the next served pass posts the kept review whole,
+        // after reading the head once more, and runs no session.
+        let after = bench.restart();
+        let (second, roles, keys) = tick(&after, &forge, 5, &[]);
+        assert!(roles.is_empty(), "a kept review posts with no new session: {roles:?}");
+        assert_eq!(forge.head_reads.get(), 1, "the head is read once more before the post");
+        assert_eq!((second.held, second.results.len(), second.capped), (1, 0, 0));
+        assert_eq!(second.held_keys, vec![(Key::Ee, KeyPost::Posted)]);
+        assert_eq!(keys, vec![("ee".to_string(), "posted".to_string())]);
+        assert_eq!(TickOutcome::from_pass(&second).posted, 1);
+        assert!(after.kept().is_empty(), "posted, so no longer kept");
+        assert!(after.records().is_empty(), "nothing was ever counted");
+        assert_eq!(forge.markers("ee"), 1);
+        let ee = forge
+            .bodies()
+            .into_iter()
+            .find(|b| b.starts_with("<!-- RATIFY-KEY: ee "))
+            .unwrap();
+        assert!(
+            ee.starts_with(&format!(
+                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#7 sha={HEAD} reviewer=ratification-ee "
+            )),
+            "{ee}"
+        );
+        assert!(
+            ee.contains("## EE-key review"),
+            "the review text, as a fresh post carries it: {ee}"
+        );
+
+        // Both keys are marked: nothing is left to do.
+        let (third, roles, keys) = tick(&after, &forge, 10, &[]);
+        assert!(
+            roles.is_empty() && third.results.is_empty() && third.held == 0 && keys.is_empty(),
+            "{third:?} {keys:?}"
+        );
+        assert_eq!(forge.bodies().len(), 2);
+    }
+
+    #[test]
+    fn a_kept_review_is_dropped_when_the_pr_moves_on() {
+        // Between passes: the listing shows the PR at another head, so the
+        // review kept for the old one is nobody's, and the new head is
+        // reviewed fresh.
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        assert_eq!(bench.kept().len(), 1);
+        *forge.head.borrow_mut() = MOVED.into();
+        let (_, roles, _) = tick(&bench, &forge, 5, &[]);
+        assert_eq!(roles, [EE, MARKET], "the new head is reviewed fresh");
+        assert!(bench.kept().is_empty(), "dropped against the listing: {:?}", bench.kept());
+        let at_new_head = forge
+            .bodies()
+            .iter()
+            .filter(|b| b.starts_with("<!-- RATIFY-KEY: ") && b.contains(&format!("sha={MOVED} ")))
+            .count();
+        assert_eq!(at_new_head, 2, "both keys were reviewed fresh at the new head");
+
+        // Within a pass: the listing still showed the old head, and the head
+        // read right before the post found the PR had moved.
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        forge.head_answers(Ok(MOVED.into()));
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty(), "nothing runs for a head the PR has left: {roles:?}");
+        assert_eq!((second.held, second.results.len(), second.capped), (1, 0, 0));
+        assert!(
+            second.held_keys.is_empty(),
+            "a stale kept review is no key outcome of the tick: {:?}",
+            second.held_keys
+        );
+        assert_eq!(keys, vec![("ee".to_string(), "stale".to_string())]);
+        assert!(bench.kept().is_empty(), "dropped, not kept");
+        assert!(bench.records().is_empty(), "nothing was refused, so nothing is counted");
+        assert_eq!(forge.markers("ee"), 0);
+        assert_eq!(forge.markers("market"), 1, "the review that posted before is untouched");
+    }
+
+    #[test]
+    fn a_kept_review_is_not_posted_when_the_head_read_is_shed_or_refused() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        assert_eq!(forge.head_reads.get(), 0, "a fresh post does not read the head");
+
+        // Shed: not posted blind, still kept, nothing counted.
+        forge.head_answers(Err(HEAD_SHED.into()));
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty());
+        assert_eq!(second.held_keys.len(), 1, "{:?}", second.held_keys);
+        assert!(matches!(
+            &second.held_keys[..],
+            [(Key::Ee, KeyPost::Withheld(WithheldClass::ReadShed, reason))] if reason.contains("head read was shed")
+        ));
+        assert_eq!(keys, vec![("ee".to_string(), "read_shed".to_string())]);
+        assert!(bench.records().is_empty(), "a shed read is no counted attempt");
+        assert_eq!(bench.kept().len(), 1, "still kept");
+        assert_eq!(forge.markers("ee"), 0);
+
+        // Refused: not posted, one counted attempt, and the review is the
+        // forge's refusal to keep no longer.
+        forge.head_answers(Err(HEAD_REFUSED.into()));
+        let (third, roles, keys) = tick(&bench, &forge, 10, &[]);
+        assert!(roles.is_empty(), "nothing ran: {roles:?}");
+        assert!(matches!(
+            &third.held_keys[..],
+            [(Key::Ee, KeyPost::Withheld(WithheldClass::PostFailed, reason))] if reason.contains("head could not be read")
+        ));
+        assert_eq!(keys, vec![("ee".to_string(), "post_failed".to_string())]);
+        let records = bench.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].class, "post_failed");
+        assert!(bench.kept().is_empty(), "a refusal ends the kept review");
+        assert_eq!(forge.markers("ee"), 0);
+
+        // The key is the cap's again, and an ordinary one: a session runs.
+        let (fourth, roles, _) = tick(&bench, &forge, 15, &[]);
+        assert_eq!(roles, [EE]);
+        assert_eq!(TickOutcome::from_pass(&fourth).posted, 1);
+        assert_eq!(forge.markers("ee"), 1);
+    }
+
+    #[test]
+    fn a_kept_review_whose_key_was_marked_meanwhile_is_dropped_as_superseded() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        // Another writer marks ee at this head while the review is kept.
+        forge
+            .comments
+            .borrow_mut()
+            .push(marker_from_elsewhere(Key::Ee));
+        // Both keys are marked, so selection makes the PR no candidate; the
+        // kept review is offered its reads all the same and stands down.
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty());
+        assert_eq!((second.held, second.results.len()), (1, 0));
+        assert!(matches!(
+            &second.held_keys[..],
+            [(Key::Ee, KeyPost::Superseded(reason))] if reason.contains("verdict=approve")
+        ));
+        assert_eq!(keys, vec![("ee".to_string(), "superseded".to_string())]);
+        assert_eq!(forge.markers("ee"), 1, "the other writer's, and only it");
+        assert_eq!(forge.head_reads.get(), 0, "a marked key needs no head read");
+        assert!(bench.kept().is_empty());
+        assert!(bench.records().is_empty(), "a marker that landed is nobody's failure");
+
+        // A kept review whose key is marked while its sibling is still
+        // missing: the PR stays a candidate, and the marked key's review is
+        // dropped in the dispatch re-read all the same, with no key decision
+        // of its own — only the missing key runs.
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(4, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        assert_eq!(bench.kept().len(), 1, "market is kept");
+        // The ee marker the lane posted is cleaned away, and market is marked
+        // from elsewhere: now ee alone is missing.
+        forge.comments.borrow_mut().retain(|c| {
+            !c.body.starts_with(&format!(
+                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#7 sha={HEAD} "
+            ))
+        });
+        forge
+            .comments
+            .borrow_mut()
+            .push(marker_from_elsewhere(Key::Market));
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert_eq!(roles, [EE], "only the missing key runs");
+        assert!(bench.kept().is_empty(), "the kept market review stood down: {:?}", bench.kept());
+        assert_eq!(keys, vec![("ee".to_string(), "posted".to_string())]);
+        assert_eq!((second.results.len(), second.held), (1, 0));
+        assert_eq!(forge.markers("market"), 1, "the other writer's, and only it");
+    }
+
+    #[test]
+    fn while_the_reads_stay_shed_no_session_runs_and_nothing_is_counted() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (first, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed), (4, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        assert_eq!(bench.kept().len(), 2);
+        assert_eq!((first.results.len(), first.capped, first.deferred), (1, 0, 0));
+
+        // Every later pass has its re-read before the dispatch shed: no
+        // session, no counted attempt, no cap, however many passes go by.
+        let mut last = None;
+        for i in 1..=8 {
+            let (pass, roles, keys) = tick(&bench, &forge, i * 5, &[(2, Answer::Shed)]);
+            assert!(roles.is_empty(), "pass {i} launched a session: {roles:?}");
+            assert_eq!((pass.held, pass.results.len(), pass.capped), (1, 0, 0), "pass {i}");
+            assert_eq!(pass.held_keys.len(), 2, "pass {i}");
+            assert_eq!(counted(&keys, "read_shed"), 2, "pass {i}: {keys:?}");
+            assert!(bench.records().is_empty(), "pass {i}: nothing counted");
+            assert_eq!(bench.kept().len(), 2, "pass {i}: both stay kept");
+            assert_eq!(
+                forge.head_reads.get(),
+                0,
+                "pass {i}: an unread thread never reaches the head read"
+            );
+            last = Some(pass);
+        }
+        let o = TickOutcome::from_pass(&last.unwrap());
+        assert_eq!((o.reason, o.selected, o.ran, o.posted, o.withheld), ("held", 1, 0, 0, 2));
+
+        // Served again: both post, with no session.
+        let (last, roles, keys) = tick(&bench, &forge, 100, &[]);
+        assert!(roles.is_empty(), "{roles:?}");
+        assert_eq!(
+            last.held_keys,
+            vec![(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)]
+        );
+        assert_eq!(counted(&keys, "posted"), 2);
+        assert_eq!(forge.head_reads.get(), 2);
+        assert!(bench.kept().is_empty());
+        assert!(bench.records().is_empty(), "nothing was ever counted");
+        assert_eq!((forge.markers("ee"), forge.markers("market")), (1, 1));
+    }
+
+    #[test]
+    fn a_durable_refusal_still_reaches_the_cap() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        // The forge refuses each post-time re-read: like a refused post, each
+        // is one counted attempt, the review is not kept, and three of them
+        // cap the key.
+        for i in 0..3 {
+            let (pass, roles, keys) =
+                tick(&bench, &forge, i * 5, &[(3, Answer::Refused), (4, Answer::Refused)]);
+            assert_eq!(
+                roles,
+                [EE, MARKET],
+                "a refused re-read keeps nothing: the key is reviewed again"
+            );
+            assert_eq!(counted(&keys, "post_failed"), 2, "pass {i}: {keys:?}");
+            assert_eq!(counted(&keys, "read_shed"), 0, "pass {i}: {keys:?}");
+            assert_eq!(bench.records().len(), 2 * (i as usize + 1));
+            assert!(bench.records().iter().all(|a| a.class == "post_failed"));
+            assert_eq!(TickOutcome::from_pass(&pass).posted, 0);
+        }
+        assert!(bench.kept().is_empty(), "a refusal keeps nothing");
+        let (fourth, roles, _) = tick(&bench, &forge, 20, &[]);
+        assert!(roles.is_empty(), "capped: {roles:?}");
+        assert_eq!((fourth.capped, fourth.held, fourth.results.len()), (2, 1, 0));
+        assert_eq!(bench.records().len(), 6);
+    }
+
+    #[test]
+    fn an_empty_listing_drops_no_kept_review() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        // A listing that is empty — shed, or a failed read — is no evidence
+        // that the PR closed or moved.
+        forge.unlisted.set(true);
+        let (second, roles, _) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty() && second.results.is_empty() && second.held == 0);
+        assert_eq!(bench.kept().len(), 1, "still kept");
+
+        forge.unlisted.set(false);
+        let (third, roles, _) = tick(&bench, &forge, 10, &[]);
+        assert!(roles.is_empty());
+        assert_eq!(third.held_keys, vec![(Key::Ee, KeyPost::Posted)]);
+        assert!(bench.kept().is_empty());
+    }
+
+    #[test]
+    fn a_kept_review_under_a_consumed_operator_request_still_posts() {
+        let bench = Bench::new();
+        // A PR only an operator's request selects.
+        let forge = Forge::new(false, vec![operator_request(HEAD, None)]);
+        // Reads this pass: selection, the dispatch re-read, ee's claim, market's
+        // claim, then the post-time re-read of each key.
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(5, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        let bodies = forge.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.starts_with("<!-- loom:ratification-key-request consumed ")),
+            "the request is consumed once its sessions ran: {bodies:?}"
+        );
+        assert_eq!(bench.kept().len(), 1, "ee's review is kept");
+        assert_eq!((forge.markers("ee"), forge.markers("market")), (0, 1));
+
+        // The request is spent and nothing else selects the PR: the kept
+        // review posts anyway, on the next served pass, with no session.
+        let head_reads = forge.head_reads.get();
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty(), "{roles:?}");
+        assert_eq!((second.held, second.results.len()), (1, 0));
+        assert_eq!(second.held_keys, vec![(Key::Ee, KeyPost::Posted)]);
+        assert_eq!(keys, vec![("ee".to_string(), "posted".to_string())]);
+        assert_eq!(forge.head_reads.get(), head_reads + 1);
+        assert!(bench.kept().is_empty());
+        assert!(bench.records().is_empty());
+        assert_eq!(forge.markers("ee"), 1);
+    }
+
+    #[test]
+    fn a_shed_read_while_claiming_a_requested_key_counts_nothing() {
+        let bench = Bench::new();
+        let forge = Forge::new(false, vec![operator_request(HEAD, Some("ee"))]);
+        // The claim's own read of the thread (the third this pass) is shed.
+        let (first, roles, keys) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert!(roles.is_empty(), "{roles:?}");
+        assert_eq!(counted(&keys, "read_shed"), 1, "{keys:?}");
+        assert_eq!((first.results.len(), first.deferred), (0, 0));
+        assert!(bench.records().is_empty(), "a shed read on the way to a launch counts nothing");
+        assert!(
+            forge
+                .bodies()
+                .iter()
+                .any(|b| { b.starts_with("<!-- loom:ratification-key-request released ") }),
+            "the claim is released: {:?}",
+            forge.bodies()
+        );
+        // Served again, the request still stands and the key runs.
+        let (_, roles, _) = tick(&bench, &forge, 5, &[]);
+        assert_eq!(roles, [EE]);
+    }
+
+    #[test]
+    fn a_kept_review_is_held_by_neither_the_cap_nor_a_backoff() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        // Three counted attempts cap ee and a backoff holds it: neither stops
+        // a post that runs no session.
+        bench.seed(
+            (0..3)
+                .map(|i| capped(Key::Ee, "verdict_invalid", i))
+                .collect(),
+        );
+        let pin = cfg().ee.unwrap();
+        crate::role_runner::ratification_attempts::lock(&bench.memory).back_off(
+            Backoff::Pr,
+            &KeySlot {
+                repo: REPO,
+                pr: 7,
+                head_sha: HEAD,
+                key: Key::Ee,
+                pin: &pin,
+            },
+            mins(1),
+        );
+        let (second, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty(), "{roles:?}");
+        assert_eq!((second.capped, second.deferred, second.held), (0, 0, 1));
+        assert_eq!(keys, vec![("ee".to_string(), "posted".to_string())]);
+        assert_eq!(bench.records().len(), 3, "a post adds no record");
+        assert!(bench.kept().is_empty());
+    }
+
+    #[test]
+    fn a_kept_review_the_forge_refuses_to_take_is_one_counted_attempt_and_is_dropped() {
+        let bench = Bench::new();
+        let forge = Forge::new(true, Vec::new());
+        let (_, roles, _) = tick(&bench, &forge, 0, &[(3, Answer::Shed)]);
+        assert_eq!(roles, [EE, MARKET]);
+        forge.refuse_posts.set(true);
+        let (_, roles, keys) = tick(&bench, &forge, 5, &[]);
+        assert!(roles.is_empty(), "{roles:?}");
+        assert_eq!(keys, vec![("ee".to_string(), "post_failed".to_string())]);
+        let records = bench.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].class, "post_failed");
+        assert!(bench.kept().is_empty(), "a refused post is not retried from the host");
+        assert_eq!(forge.markers("ee"), 0);
+        // The key is reviewed again, as any refused post was.
+        forge.refuse_posts.set(false);
+        let (_, roles, _) = tick(&bench, &forge, 10, &[]);
+        assert_eq!(roles, [EE]);
     }
 }
