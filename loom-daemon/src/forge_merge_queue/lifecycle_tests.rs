@@ -75,6 +75,7 @@ struct Gh {
     entry_reports_group_commit: Cell<bool>,
     /// Whether the protected-file gate holds the PR (#17672).
     kept_set: RefCell<Result<bool, String>>,
+    decision_comment_fails: Cell<bool>,
 }
 
 impl Gh {
@@ -101,6 +102,7 @@ impl Gh {
             calls: Cell::new(0),
             entry_reports_group_commit: Cell::new(false),
             kept_set: RefCell::new(Ok(false)),
+            decision_comment_fails: Cell::new(false),
         }
     }
     fn tick(&self) {
@@ -276,7 +278,9 @@ impl LifecycleForge for Gh {
     }
     fn post_comment(&self, _pr: u32, body: &str) -> Result<(), String> {
         self.tick();
-        if self.comments_down.get() {
+        if self.comments_down.get()
+            || self.decision_comment_fails.get() && body.contains("loom:merge-decision")
+        {
             return Err("HTTP 502".into());
         }
         self.add_comment(body.into(), Some(self.clock.get()));
@@ -1958,4 +1962,14 @@ fn a_broker_required_target_hands_off_only_from_a_checkout_that_resolves_the_bro
         .unwrap();
     let text = std::fs::read_to_string(isolated.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
     assert!(text.contains("\"route\":\"direct\""), "unchanged: {text}");
+}
+
+#[test]
+fn a_missing_merge_decision_record_reaches_the_caller() {
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    gh.decision_comment_fails.set(true);
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0());
+    let mut unrecorded = None;
+    assert!(handoff_noting(&c, PR, SHA1, &required_ok, &mut unrecorded).is_ok());
+    assert!(unrecorded.unwrap().contains("NOT recorded"));
 }

@@ -610,6 +610,22 @@ pub fn handoff(
     approved_sha: &str,
     required_checks: &dyn Fn() -> Result<Vec<String>, String>,
 ) -> Result<EnqueueOutcome, HandoffFailure> {
+    handoff_noting(ctx, pr, approved_sha, required_checks, &mut None)
+}
+
+/// [`handoff`], also telling the caller in `unrecorded` why a queued PR's
+/// merge decision comment is missing. A CLI run has no logger to say it.
+///
+/// # Errors
+///
+/// As [`handoff`].
+pub fn handoff_noting(
+    ctx: &Ctx<'_>,
+    pr: u32,
+    approved_sha: &str,
+    required_checks: &dyn Fn() -> Result<Vec<String>, String>,
+    unrecorded: &mut Option<String>,
+) -> Result<EnqueueOutcome, HandoffFailure> {
     ops::execution_gate(ctx.mode, ctx.execution_enabled).map_err(HandoffFailure::Gate)?;
     ctx.statuses.begin_handoff(pr, approved_sha);
     let required = required_checks().map_err(HandoffFailure::Preflight)?;
@@ -656,9 +672,11 @@ pub fn handoff(
     }
     if matches!(out, EnqueueOutcome::Enqueued { .. }) {
         if let Err(e) = ctx.forge.post_comment(pr, &decision) {
-            log::warn!(
+            let why = format!(
                 "merge-queue: PR #{pr} is queued, but its merge decision was NOT recorded: {e}"
             );
+            log::warn!("{why}");
+            *unrecorded = Some(why);
         }
     }
     Ok(out)

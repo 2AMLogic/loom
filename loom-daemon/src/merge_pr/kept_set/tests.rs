@@ -156,6 +156,9 @@ impl Source for Fake {
         }
         Ok(self.comments.borrow().clone())
     }
+    fn is_operator(&self, comment: &Value) -> bool {
+        comment["user"]["login"] == "operator"
+    }
     fn lineage(&self, _recorded: &str, _pull: &Pull) -> Lineage {
         self.lineage.clone()
     }
@@ -254,7 +257,7 @@ fn two_runtimes_at_the_head_admit_it_and_end_the_gates_hold() {
     let f = Fake::guard();
     f.held();
     f.approve(HEAD, "codex");
-    let Outcome::Admitted { basis, cleanup } = f.run() else {
+    let Outcome::Admitted { basis, cleanup, .. } = f.run() else {
         panic!("two runtimes approved")
     };
     assert_eq!(basis, Basis::TwoRuntimes(vec!["claude".into(), "codex".into()]));
@@ -694,4 +697,32 @@ fn a_pull_object_missing_a_field_is_not_a_pull() {
         v.as_object_mut().unwrap().remove(key);
         assert_eq!(Pull::from_rest(&v), None, "{key}");
     }
+}
+
+#[test]
+fn a_release_marker_from_a_non_operator_is_not_a_release() {
+    let f = Fake::guard();
+    f.say("trusted-service", "User", &format!("<!-- {RELEASED_MARKER} head={HEAD} -->"));
+    assert!(f.basis().is_none());
+}
+
+#[test]
+fn a_permission_increase_is_not_waived() {
+    let mut f = Fake::guard();
+    f.resync = Some("v1.2.3".into());
+    f.grants = Grants::Widening(vec!["contents: write".into()]);
+    assert_eq!(f.held().wait, Wait::Operator);
+    f.grants = Grants::Unreadable("HTTP 502".into());
+    assert!(f.basis().is_none());
+}
+
+#[test]
+fn a_park_added_after_the_early_exception_refuses_the_direct_merge() {
+    let f = Fake::guard();
+    f.held();
+    f.approve(HEAD, "codex");
+    assert!(matches!(f.run().still_own_hold(), Outcome::Admitted { .. }));
+    let park = park_record::render_park(&[], Some("builder"), Some(NOW), Some("waiting"));
+    f.body.borrow_mut().push_str(&format!("\n{park}\n"));
+    assert!(matches!(f.run().still_own_hold(), Outcome::Held { .. }));
 }

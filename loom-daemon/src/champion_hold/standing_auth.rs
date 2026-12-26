@@ -116,6 +116,28 @@ fn seat_value(workspace: &Path, clone: Option<&Path>, passed: Option<&str>) -> S
     }
 }
 
+/// The set this process may act on for the repo at `root`: the dispatcher's in
+/// a seat, the config tiers otherwise. `None` when it cannot be established,
+/// which must confer no authorization.
+#[must_use]
+pub fn resolved(root: &Path) -> Option<Value> {
+    resolved_from(root, in_seat(root))
+}
+
+fn resolved_from(root: &Path, seat: Seat) -> Option<Value> {
+    match seat {
+        Seat::NotASeat => serde_json::from_str(&for_seat(root).ok()?).ok(),
+        Seat::Set(set) => Some(set),
+        Seat::Unresolved(_) => None,
+    }
+}
+
+/// The digest of [`resolved`], for the hold that records it.
+#[must_use]
+pub fn resolved_digest(root: &Path) -> String {
+    resolved(root).map_or_else(|| UNRESOLVED_DIGEST.to_owned(), |set| super::digest_of(Some(&set)))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -123,6 +145,14 @@ mod tests {
     use super::*;
     use crate::config_resolver::{FLEET_REPO_CONFIG_REL, LEGACY_CONFIG_REL, PRIVATE_DEFAULTS_ENV};
     use serial_test::serial;
+
+    #[test]
+    fn a_seat_answers_with_the_dispatchers_set_or_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let set = serde_json::json!([{"id": "from-dispatcher"}]);
+        assert_eq!(resolved_from(tmp.path(), Seat::Set(set.clone())), Some(set));
+        assert_eq!(resolved_from(tmp.path(), Seat::Unresolved("not told".into())), None);
+    }
 
     fn config(id: &str) -> String {
         serde_json::json!({"champion": {"standingAuthorizations": [{"id": id, "filePatterns": ["*"]}]}})

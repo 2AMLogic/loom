@@ -7,6 +7,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::{Basis, Decision, Evaluation, Held, Pull, Source};
+use crate::champion_hold::standing_auth;
 use crate::fleet_sync::workspace_resync::{waiver, waiver_gh};
 use crate::forge_grant_widening::{self, Verdict as Grants};
 use crate::forge_pr_diff::{self, FileEntry, ListError};
@@ -16,6 +17,9 @@ use crate::park_record::apply::{self as park, ParkForge};
 
 /// The `forge_call_stats` operation label of the gate's own reads.
 const OP: &str = "merge_pr.kept_set";
+
+/// Pages of a Gitea file list read before it counts as truncated.
+const GITEA_MAX_PAGES: u32 = 100;
 
 /// One PR on the configured forge.
 pub(crate) struct Forge<'a> {
@@ -108,24 +112,15 @@ impl Source for Forge<'_> {
     }
 
     fn files(&self) -> Result<Vec<FileEntry>, ListError> {
-        let gitea = self.gitea();
+        if self.gitea() {
+            return gitea_files(|page| {
+                let path =
+                    format!("repos/{}/pulls/{}/files?limit=50&page={page}", self.nwo, self.pr);
+                crate::gitea_read::read_page(self.root, &path)
+            });
+        }
         forge_pr_diff::list_files(|page| {
-            if !gitea {
-                return forge_pr_diff::gh_fetch_page(
-                    OP,
-                    Path::new(self.gh),
-                    self.nwo,
-                    self.pr,
-                    page,
-                );
-            }
-            let path = format!(
-                "repos/{}/pulls/{}/files?per_page={}&page={page}",
-                self.nwo,
-                self.pr,
-                forge_pr_diff::PAGE_SIZE
-            );
-            crate::gitea_read::read_page(self.root, &path).map(|v| v.to_string().into_bytes())
+            forge_pr_diff::gh_fetch_page(OP, Path::new(self.gh), self.nwo, self.pr, page)
         })
     }
 
@@ -145,6 +140,10 @@ impl Source for Forge<'_> {
             },
         )
         .ok_or_else(|| "the comment listing is unreadable or incomplete".into())
+    }
+
+    fn is_operator(&self, comment: &Value) -> bool {
+        crate::comment_trust::TrustPolicy::for_root(self.root).is_operator_json(comment)
     }
 
     fn lineage(&self, recorded: &str, pull: &Pull) -> Lineage {
@@ -171,6 +170,11 @@ impl Source for Forge<'_> {
     }
 
     fn resync(&self, head: &str) -> Option<String> {
+        // The waiver reads through GitHub, where a mirror of the same name can
+        // share the head and differ in base and files.
+        if self.gitea() {
+            return None;
+        }
         let src = waiver_gh::Gh::new(self.root, self.nwo);
         // The strict proof also admits the files a release retires; Champion's
         // non-strict one leaves files outside the kept set to the Judge.
@@ -184,10 +188,13 @@ impl Source for Forge<'_> {
     }
 
     fn migrations(&self, pull: &Pull, files: &[FileEntry]) -> Option<String> {
-        let config = crate::config_resolver::resolve_effective_config(self.root);
-        let classes = crate::config_resolver::get_path(&config, "champion.standingAuthorizations")?;
+        // Its content and check reads are GitHub's, as above.
+        if self.gitea() {
+            return None;
+        }
+        let classes = standing_auth::resolved(self.root)?;
         super::additive_class(
-            classes,
+            &classes,
             pull,
             files,
             &|f| forge_pr_diff::read_at(OP, Path::new(self.gh), self.nwo, f, &pull.head),
@@ -206,6 +213,24 @@ impl Source for Forge<'_> {
         };
         forge_grant_widening::run(Path::new(self.gh), self.nwo, &args)
     }
+}
+
+/// Gitea's file list. A server caps a page below what is asked (`limit`, 30 by
+/// default), so a short page does not end the list; only an empty one does.
+fn gitea_files(
+    mut fetch_page: impl FnMut(u32) -> Result<Value, String>,
+) -> Result<Vec<FileEntry>, ListError> {
+    let mut all = Vec::new();
+    for page in 1..=GITEA_MAX_PAGES {
+        let rows = fetch_page(page).map_err(ListError::Fetch)?;
+        let rows: Vec<FileEntry> = serde_json::from_value(rows)
+            .map_err(|e| ListError::Fetch(format!("page {page} did not parse: {e}")))?;
+        if rows.is_empty() {
+            return Ok(all);
+        }
+        all.extend(rows);
+    }
+    Err(ListError::Truncated)
 }
 
 fn eligible(v: waiver::Verdict, head: &str) -> Option<String> {
@@ -289,6 +314,8 @@ pub(crate) enum Outcome {
     Admitted {
         basis: Basis,
         cleanup: super::HoldCleanup,
+        /// `loom:blocked` was on the PR when this was decided.
+        blocked: bool,
     },
     /// Refused. `recorded` says whether the hold stands on the PR.
     Held {
@@ -310,7 +337,7 @@ impl Outcome {
     ) -> Result<String, String> {
         use super::HoldCleanup;
 
-        let Self::Admitted { basis, cleanup } = self else {
+        let Self::Admitted { basis, cleanup, .. } = self else {
             return Err(self.refusal(pr));
         };
         let cannot_end = |e| format!("the protected-file hold could not be ended: {e}");
@@ -324,11 +351,34 @@ impl Outcome {
         Ok(super::decision_comment(&basis, head, false, true))
     }
 
+    /// For a caller that already let the gate's own `loom:blocked` past its
+    /// label guards: refuse when the block on the PR now has another owner.
+    pub(crate) fn still_own_hold(self) -> Self {
+        match self {
+            Self::Admitted {
+                cleanup,
+                blocked: true,
+                ..
+            } if cleanup != super::HoldCleanup::UnblockAndClear => Self::Held {
+                held: Held {
+                    wait: super::Wait::Operator,
+                    files: Vec::new(),
+                    why: "`loom:blocked` is no longer only the protected-file hold".into(),
+                },
+                recorded: Ok(()),
+            },
+            other => other,
+        }
+    }
+
     /// One line for a refusal; empty for an admission.
     pub(crate) fn refusal(&self, pr: u32) -> String {
         match self {
             Outcome::Admitted { .. } => String::new(),
             Outcome::Held { held, recorded } => {
+                if held.files.is_empty() && held.wait == super::Wait::Operator {
+                    return format!("Merge held: PR #{pr} is not merged because {}.", held.why);
+                }
                 let files = if held.files.is_empty() {
                     "its file list was truncated by the forge".to_string()
                 } else {
@@ -385,6 +435,7 @@ pub(crate) fn enforce(
                 return Outcome::Admitted {
                     basis,
                     cleanup: super::HoldCleanup::None,
+                    blocked: false,
                 };
             }
             let bodies = match bodies.map_or_else(
@@ -400,6 +451,7 @@ pub(crate) fn enforce(
             Outcome::Admitted {
                 basis,
                 cleanup: super::hold_cleanup(&pull, &bodies, at, open),
+                blocked: crate::work_finder::is_blocked_hold(&pull.labels),
             }
         }
         (Decision::Hold(held), Some(pull)) => {
@@ -433,4 +485,27 @@ fn record_hold(
         sink.park(plan.reason, at)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod gitea_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_shorter_than_asked_does_not_end_the_list() {
+        let row = |n: &str| serde_json::json!({"filename": n});
+        let list = gitea_files(|page| {
+            Ok(Value::Array(match page {
+                1 => (0..30).map(|i| row(&format!("f{i}"))).collect(),
+                2 => vec![serde_json::json!({
+                    "filename": "new", "previous_filename": ".loom/hooks/guard-destructive.sh",
+                })],
+                _ => Vec::new(),
+            }))
+        })
+        .unwrap();
+        assert_eq!(list.len(), 31);
+        assert_eq!(super::super::kept_files(&list), [".loom/hooks/guard-destructive.sh"]);
+    }
 }

@@ -522,7 +522,7 @@ impl GhLifecycleForge {
             &forge,
             write.then_some(&forge as &dyn Sink),
             head,
-            &crate::champion_hold::standing_auth_digest(root),
+            &crate::champion_hold::standing_auth::resolved_digest(root),
             &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             &|b| forge.is_open(b),
         );

@@ -33,13 +33,16 @@ Checked in this order, at the exact head SHA the merge call is pinned to:
 
 | Basis | What it needs |
 |---|---|
-| `operator-release` | A trusted, non-bot comment recording a release of this head (below), or of a head this one was reached from only by clean merges of the base branch |
+| `operator-release` | An operator's comment (not merely a trusted account) recording a release of this head (below), or of a head this one was reached from only by clean merges of the base branch |
 | `resync-waiver` | `forge resync-waiver` finds the PR a byte-exact Loom resync (#13096) |
 | `additive-migrations` | An opted-in `additiveMigrations` class clears the PR, and migrations are its only protected files (#13102) |
 | `two-runtimes` | Two Judge approvals of this head, bound to sessions on different runtimes (`forge distinct-runtime-approvals`, #16709), and no permission increase |
 
-A permission increase (`forge grant-widening`) is the operator's alone: two
-approvals do not lift it. An approval of an older head never counts. A PR with
+A permission increase (`forge grant-widening`) is the operator's alone: it is
+asked before either waiver, over the whole diff, and two approvals do not lift
+it. Unreadable permission evidence waives nothing. The migrations class comes
+from the dispatcher's policy (none when that is unresolved). Neither waiver is
+available on Gitea. An approval of an older head never counts. A PR with
 no protected file is admitted without any of these reads.
 
 `loom:auto-merge-ok` and `--allow-unapproved` are **not** exceptions, and there
@@ -87,7 +90,7 @@ a comment with this line on its own, then run `merge-pr.sh <N>`:
 <!-- champion:hold-released-by-operator head=<full head SHA> -->
 ```
 
-Only a comment from a trusted, non-bot author counts
+Only an operator's comment counts
 ([comment-trust](comment-trust.md)), and only for that head.
 
 **An operator release is the only way through** where two runtimes cannot
@@ -109,6 +112,6 @@ could not be posted, the merge step prints
 
 ## Rollout
 
-The verb ships in `loom-daemon` 0.20.187. An older daemon refuses **every** merge
+The verb ships in `loom-daemon` 0.20.188. An older daemon refuses **every** merge
 through the new script, protected or not, and prints the roll command, so roll
 the daemon with the scripts.

@@ -54,6 +54,10 @@ pub(crate) struct KeptSetArgs {
     /// Write nothing.
     #[arg(long)]
     dry_run: bool,
+    /// The caller let the gate's own `loom:blocked` past its guards: merge
+    /// only if that hold is still the only one.
+    #[arg(long)]
+    own_hold_admitted: bool,
     /// An operator release of this head was just posted: wait for it to be
     /// readable, and never record a hold over it.
     #[arg(long)]
@@ -93,7 +97,7 @@ impl KeptSetArgs {
                 Err(why) => (format!("LOOM-KEPT-SET-OTHER-HOLD\n{why}"), 1),
             };
         }
-        let auth = crate::champion_hold::standing_auth_digest(&root);
+        let auth = crate::champion_hold::standing_auth::resolved_digest(&root);
         let sink: Option<&dyn Sink> = (!self.dry_run && !self.expect_release).then_some(&forge);
         let ask = || enforce(&forge, sink, &self.head_sha, &auth, &now, &open);
         let mut outcome = ask();
@@ -113,6 +117,9 @@ impl KeptSetArgs {
                 );
             }
         }
+        if self.own_hold_admitted {
+            outcome = outcome.still_own_hold();
+        }
         render(&outcome, self.pr, &self.head_sha)
     }
 }
@@ -120,7 +127,7 @@ impl KeptSetArgs {
 fn render(outcome: &Outcome, pr: u32, head: &str) -> (String, i32) {
     let why = outcome.refusal(pr);
     match outcome {
-        Outcome::Admitted { basis, cleanup } => {
+        Outcome::Admitted { basis, cleanup, .. } => {
             let settles = *cleanup != HoldCleanup::None;
             let record = decision_comment(basis, head, settles, false);
             if !matches!(basis, Basis::NoKeptFile) {

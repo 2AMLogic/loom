@@ -173,7 +173,7 @@ for case in held:10 unreadable:5 moved:3 old:1 silent:1 held_rc0:1; do
                     assert_contains "$LAST_OUT" "changes protected files" "the refusal says why" ;;
         unreadable) assert_contains "$LAST_OUT" "LOOM-KEPT-SET-UNREADABLE pr=7" "the unreadable sentinel names the PR" ;;
         moved)      assert_contains "$LAST_OUT" "stale=deadbeef now=cafef00d" "both heads are named" ;;
-        *)          assert_contains "$LAST_OUT" "first ships in 0.20.187. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
+        *)          assert_contains "$LAST_OUT" "first ships in 0.20.188. ROLL-HINT merge-pr" "$mode -> names the release and the daemon roll" ;;
     esac
 done
 LOOM_DAEMON_BIN="$WORK/no-such-daemon" run_gate
@@ -218,6 +218,10 @@ assert_eq "" "$(written argv)" "a different label that starts the same is not as
 RELEASE_HOLD=true
 assert_eq "loom:pr loom:blocked " "$(labels_after own $'loom:pr\nloom:blocked')" "--release-hold owns the release"
 RELEASE_HOLD=false
+PR_LABELS=$'loom:pr\nloom:blocked'; _KEPT_SET_OWN_HOLD=false
+LOOM_DAEMON_BIN="$(make_stub own)" _admit_kept_set_hold
+LOOM_DAEMON_BIN="$(make_stub ok)" run_gate
+assert_contains "$(written argv)" "--own-hold-admitted" "the final decision is told the gate's block was let past"
 
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"

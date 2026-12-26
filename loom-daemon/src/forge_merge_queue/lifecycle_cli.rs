@@ -27,7 +27,7 @@ use super::github::GhQueueApi;
 use super::grants::CommentGrantStore;
 use super::group_github::{group_transition_line, revoke_for_transition_groups};
 use super::lifecycle::{
-    authorize_check, handoff, reconcile_pr, sweep, Ctx, HandoffFailure, Reconciled,
+    authorize_check, handoff_noting, reconcile_pr, sweep, Ctx, HandoffFailure, Reconciled,
 };
 use super::mode::MergeMode;
 use super::ops::{self, EnqueueOutcome};
@@ -287,8 +287,12 @@ pub fn run(cmd: &MergeQueueCmd, env: &Env, mode: MergeMode) -> Option<Report> {
                     .map(|c| c.required_checks)
                     .map_err(|e| format!("[{}] {e}", e.code()))
             };
-            let r = handoff(&ctx(env, mode, &l), *pr, approved_sha, &required);
-            render_handoff(*pr, approved_sha, &r)
+            let mut unrecorded = None;
+            let c = ctx(env, mode, &l);
+            let r = handoff_noting(&c, *pr, approved_sha, &required, &mut unrecorded);
+            let mut report = render_handoff(*pr, approved_sha, &r);
+            report.stdout.extend(unrecorded);
+            report
         }
         MergeQueueCmd::Step {
             pr,

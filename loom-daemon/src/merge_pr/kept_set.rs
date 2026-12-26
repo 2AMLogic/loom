@@ -42,6 +42,7 @@
 use serde_json::Value;
 
 use super::hold_release::{Lineage, RELEASED_MARKER};
+use crate::champion_hold::standing_auth;
 use crate::champion_hold::{self, HoldKind};
 use crate::fleet_sync::workspace_resync::waiver;
 use crate::forge_grant_widening::Verdict as Grants;
@@ -114,6 +115,8 @@ pub(crate) trait Source {
     fn files(&self) -> Result<Vec<FileEntry>, ListError>;
     /// Trusted comment records, oldest first.
     fn comments(&self) -> Result<Vec<Value>, String>;
+    /// Whether an operator wrote `comment`, which a release needs.
+    fn is_operator(&self, comment: &Value) -> bool;
     /// How `pull.head` relates to the older head `recorded`.
     fn lineage(&self, recorded: &str, pull: &Pull) -> Lineage;
     /// `Some(tag)` when the resync waiver holds at `head`.
@@ -302,14 +305,6 @@ fn decide_protected(
     if let Some(basis) = released(src, pull, comments) {
         return Decision::Admit(basis);
     }
-    if let Some(files) = files {
-        if let Some(tag) = src.resync(&pull.head) {
-            return Decision::Admit(Basis::ResyncWaiver(tag));
-        }
-        if let Some(id) = src.migrations(pull, files) {
-            return Decision::Admit(Basis::AdditiveMigrations(id));
-        }
-    }
     let hold = |wait, why| {
         Decision::Hold(Held {
             wait,
@@ -317,6 +312,8 @@ fn decide_protected(
             why,
         })
     };
+    // Asked before any waiver: a waiver covers the files it proved, not a
+    // permission increase elsewhere in the same diff.
     let grants = match src.grants(&pull.head) {
         Grants::Widening(lines) => {
             return hold(Wait::Operator, format!("it widens a permission: {}", listed(&lines)))
@@ -324,6 +321,14 @@ fn decide_protected(
         Grants::Unreadable(why) => Some(why),
         Grants::NoWidening => None,
     };
+    if let (Some(files), None) = (files, &grants) {
+        if let Some(tag) = src.resync(&pull.head) {
+            return Decision::Admit(Basis::ResyncWaiver(tag));
+        }
+        if let Some(id) = src.migrations(pull, files) {
+            return Decision::Admit(Basis::AdditiveMigrations(id));
+        }
+    }
     let proof = independent::with_labels(
         independent::prove(Some(comments), Some(&pull.head), Some(&pull.head)),
         Some(&pull.labels),
@@ -357,7 +362,11 @@ fn decide_protected(
 /// this head, else the newest one of all when only the base branch was merged
 /// in since.
 fn released(src: &dyn Source, pull: &Pull, comments: &[Value]) -> Option<Basis> {
-    let releases: Vec<(String, String)> = comments.iter().filter_map(release_in).collect();
+    let releases: Vec<(String, String)> = comments
+        .iter()
+        .filter(|c| src.is_operator(c))
+        .filter_map(release_in)
+        .collect();
     let basis = |(by, head): &(String, String)| Basis::OperatorRelease {
         by: by.clone(),
         head: head.clone(),
@@ -528,9 +537,14 @@ fn notice(pull: &Pull, held: &Held, onto: Option<HoldKind>, auth: &str) -> Strin
         }
         Wait::Operator => "Only an operator can approve a permission increase.",
     };
+    let state = if auth == standing_auth::UNRESOLVED_DIGEST {
+        format!("<!-- champion:hold-state head={head} -->\n{}", standing_auth::UNRESOLVED_MARKER)
+    } else {
+        format!("<!-- champion:hold-state head={head} auth={auth} -->")
+    };
     format!(
         "{first}\n\
-         <!-- champion:hold-state head={head} auth={auth} -->\n\
+         {state}\n\
          <!-- champion:protected-merge state={} head={head} -->\n\
          {GATE_MARKER}\n\
          **Merge held: this PR changes protected files (#16708)**\n\n\
