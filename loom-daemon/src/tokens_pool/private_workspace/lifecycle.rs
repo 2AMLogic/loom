@@ -2023,16 +2023,24 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Supervised jobs are mutable work too: carry the same forced guard policy
     // and the bound identity the adapter path carries.
     env.extend(bundle::policy_env());
+    env.push(format!("LOOM_PRIVATE_CLONE={}", target.path));
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
     env.push(UV_PROJECT_ENV.into());
+    // #17921: the login the job's pushes carry, when this exec's credential
+    // proves it, as every dispatched step is told.
+    let mut child_env = auth.child_env();
+    if let Some((name, slug)) = forge_auth::writer_login_env(&auth, workspace) {
+        env.push(name.to_owned());
+        child_env.push((name.to_owned(), slug));
+    }
     docker::recheck_control(&config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
         env,
-        child_env: auth.child_env(),
+        child_env,
         stderr_file: None,
         codex_stdout_id: None,
         command: args.command,

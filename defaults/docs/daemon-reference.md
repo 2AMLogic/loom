@@ -16023,6 +16023,23 @@ releases it explicitly. On daemon startup, `SweepRegistry::reconstruct`
 admits live-lock owners back into the registry and drops stale locks
 whose owner PID is dead.
 
+### Per-PR verdict lock (`forge verdict-lock`, #10581, #17921)
+
+`post-verdict.sh` and `forge doctor-handback` serialize on one directory per
+PR, `mkdir`-acquired and reaped 300 s after a holder that never released.
+The root is `LOOM_VERDICT_LOCK_DIR`, else `~/.loom/locks/post-verdict`, and
+the lock's domain is wherever that path is writable: a host, or one session
+container (each has its own home or volume). A root that cannot be created at
+all — a read-only home — is refused at once as `lock unavailable`, never
+reported as contention and never relocated, because a private fallback would
+let two verdict writers run at once on one PR (#14617). A private-clone seat
+runs `--read-only`, so its launcher sets
+`LOOM_VERDICT_LOCK_DIR=/workspace/cache/verdict-locks` at container create:
+on the seat's cache volume, so the seat is the lock domain and every process
+of its one admitted job — a Judge's `post-verdict.sh`, a Doctor's hand-back —
+resolves the same path. A seat created before that pin keeps the refusal
+until it is recreated.
+
 ### Live-claim guard (#4556)
 
 Lock *existence* is not the same question as "is a sweep for this issue

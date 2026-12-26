@@ -35,6 +35,7 @@ recovery. Nonprivate escape flags and `LOOM_CODEX_NO_EXEC` previews are unchange
 - [Mutable-role admission (issue #8787)](#mutable-role-admission-issue-8787)
 - [Durable state and recovery](#durable-state-and-recovery)
 - [Standing authorizations in a seat (#17695)](#standing-authorizations-in-a-seat-17695)
+- [Verdict locks and writer identity in a seat (#17921)](#verdict-locks-and-writer-identity-in-a-seat-17921)
 - [Rebinding a registration after a repository transfer](#rebinding-a-registration-after-a-repository-transfer)
 - [Credential-free integration evidence](#credential-free-integration-evidence)
 <!-- toc:end -->
@@ -696,6 +697,51 @@ says so at the start of the session's log. A hand-run `session-exec host` into a
 seat, outside a job, is passed nothing either.
 
 Other config keys read inside a seat still come from the clone's own tiers.
+
+## Verdict locks and writer identity in a seat (#17921)
+
+A seat is created `--read-only`, so its `$HOME` is the image's and the default
+root of the per-PR verdict lock (`~/.loom/locks/post-verdict`) can never be
+created there. On 2026-12-26 a granted Doctor step pushed its repair, lost
+`forge doctor-handback` to `lock unavailable`, and the PR kept no receipt of
+the pushed head. Two things are provisioned for a seat now:
+
+- **The lock root.** The launcher sets
+  `LOOM_VERDICT_LOCK_DIR=/workspace/cache/verdict-locks` at container create,
+  on the seat's cache volume. The lock domain is the seat: one account lease
+  admits one job at a time, and every process of that job — a Judge's
+  `post-verdict.sh`, a Doctor's hand-back — resolves the same path. The
+  directory outlives the container, and a lock a killed process leaves behind
+  is reaped by the writers' own 300 s stale timeout. An unusable root is still
+  refused, never relocated (#14617).
+- **The writer identity.** When publishing a writer token, the host records its
+  SHA-256 digest with the App ID and owner in the same atomic `identity.json`
+  write. At dispatch it compares that digest to the exact token captured for
+  the job. A match lets the host pass the corresponding roster writer's slug
+  as `LOOM_DISPATCHED_WRITER_SLUG` on the job's exec. Only the variable name
+  appears in argv. An ambient token, a sidecar from a different rotation, or
+  a legacy sidecar without the digest leaves the job's identity unknown.
+  The next writer publication supplies the digest on upgraded hosts.
+  The mint itself selects the writer once, so the reported App ID is the one
+  that signed for the token. A slug is passed only when a single config tier
+  names it together with that App ID and its `privateKeyPath`. A slug left
+  over from a lower tier after a higher tier replaced `appId` (or one set only
+  by `LOOM_GITHUB_APP_SLUG`) leaves the identity unknown.
+
+The seat accepts that slug for the checkout named by `LOOM_PRIVATE_CLONE`
+and its linked worktrees. A sibling checkout or a job without a proved slug
+has an unknown self login even when its repository config names a writer.
+`forge identities --json` reports the result in `selfLogin`. Fleet agents
+share their writer login, so their leases distinguish concurrent Doctors.
+
+The host daemon and the seat image can differ in age:
+
+| Host | Image | What happens |
+|---|---|---|
+| new | new | The seat gets the lock root and, when proved, its writer login. |
+| new | old | A container the new host (re)created carries the lock root, and the old image already honours the variable. The old image ignores the dispatched writer slug. |
+| old | new | Nothing is passed as the writer. The image honours `LOOM_VERDICT_LOCK_DIR`, but a container the old host created does not carry it, so the hand-back is refused until a new host recreates the seat. |
+| old | old | As before this change. |
 
 ## Rebinding a registration after a repository transfer
 

@@ -300,7 +300,12 @@ _github_app_b64url_decode_to_file() {
 # out, inside GitHub's 10-minute ceiling with headroom for the request
 # round-trip.
 github_app_jwt() {
-  github_app_configured "$_GH_APP_OWNER" || return $?
+  # Sign with the App the caller already selected. Resolving again here could
+  # pick a rotated writer between the cache lookup and the mint, and report one
+  # App's id with another App's token (#17921).
+  if [[ -z "$_GH_APP_ID" || -z "$_GH_APP_KEY_PATH" ]]; then
+    github_app_configured "$_GH_APP_OWNER" || return $?
+  fi
 
   local now iat exp header payload header_b64 payload_b64 signing_input signature_b64
   now=$(date +%s)
@@ -702,7 +707,9 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       # report an empty message (#14680 review).
       _gh_app_out=$(
         if github_app_get_token "$_nwo" "$_gh_app_force"; then
-          printf '%s\n%s\nok' "$GITHUB_APP_INSTALLATION_ID" "$GITHUB_APP_TOKEN_EXPIRES_AT"
+          # The App id is read HERE, from the selection that minted: the
+          # parent shell's own resolve may name an earlier writer (#17921).
+          printf '%s\n%s\n%s\nok' "$GITHUB_APP_INSTALLATION_ID" "$_GH_APP_ID" "$GITHUB_APP_TOKEN_EXPIRES_AT"
         else
           printf 'err\n%s' "$_GH_APP_LAST_ERROR"
         fi
@@ -711,10 +718,12 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
         _gh_app_token="${_gh_app_out%%$'\n'*}"
         _gh_app_rest="${_gh_app_out#*$'\n'}"
         _gh_app_installation_id="${_gh_app_rest%%$'\n'*}"
+        _gh_app_rest="${_gh_app_rest#*$'\n'}"
+        _gh_app_app_id="${_gh_app_rest%%$'\n'*}"
         _gh_app_expires_at="${_gh_app_rest#*$'\n'}"
         _gh_app_expires_at="${_gh_app_expires_at%$'\n'ok}"
         jq -cn --arg token "$_gh_app_token" --arg installation_id "$_gh_app_installation_id" \
-          --arg app_id "$_GH_APP_ID" --arg expires_at "$_gh_app_expires_at" \
+          --arg app_id "$_gh_app_app_id" --arg expires_at "$_gh_app_expires_at" \
           '{status:"ok", token:$token, installation_id:$installation_id, app_id:$app_id, expires_at:$expires_at}'
       else
         jq -cn --arg message "${_gh_app_out#err$'\n'}" '{status:"error", message:$message}'

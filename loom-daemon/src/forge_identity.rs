@@ -68,6 +68,10 @@ pub use withdrawal::{
     MIN_SCOPED_WITHDRAWAL, READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
 };
 
+#[path = "forge_identity/pairing.rs"]
+mod pairing;
+pub(crate) use pairing::resolve_paired;
+
 #[path = "forge_identity/served.rs"]
 pub mod served;
 
