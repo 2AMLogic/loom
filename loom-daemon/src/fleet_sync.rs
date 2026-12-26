@@ -43,6 +43,13 @@
 //!   cloned repo's `repos[].config` is written to its
 //!   `.loom-local/fleet-repo.json` (or that file removed), from the roster's
 //!   fail-closed snapshot, under the same [`Mode`] as the config tiers.
+//! - **One telemetry record per pass** ([`telemetry`], #17854): `report`
+//!   emits a `loom.fleet.sync` log record — the outcome, a closed-set reason,
+//!   whether the store was served from the cache, and the commit read — so a
+//!   failed store read is queryable from the telemetry backend even when it
+//!   made no forge call. The startup pass's record is held for the exporters,
+//!   which start later in boot, and a pass that panics or blows its cap is
+//!   recorded too.
 //!
 //! # Invariants this module keeps
 //!
@@ -109,6 +116,7 @@ pub mod offline_floor;
 pub mod repo_config;
 pub mod roster_clone;
 mod status_lines;
+pub mod telemetry;
 pub mod workspace_resync;
 
 pub use floor_knowledge::{floor_knowledge, floor_wake, FloorKnowledge, FloorWake};
@@ -342,6 +350,11 @@ pub struct ConfigPass {
     pub commit: Option<String>,
     /// Whether the snapshot came from the cache rather than the forge.
     pub cached: bool,
+    /// Why the fetch behind a cached snapshot failed, as the `loom.fleet.sync`
+    /// record's closed reason class (#17854) — classified at the source, so
+    /// the free-text cause never leaves the pass. Never serialized.
+    #[serde(skip)]
+    pub cached_reason: Option<telemetry::FleetSyncReason>,
     /// Per-tier findings.
     pub tiers: Vec<TierReport>,
     /// Why the pass could not be completed, when it could not be.
@@ -394,6 +407,12 @@ pub fn config_pass(
         }
     };
     let cached = matches!(loaded.freshness, Freshness::Cached { .. });
+    // #17854: the class of the fetch failure a cached snapshot stands in
+    // for, kept instead of its text (which can carry paths and `gh` stderr).
+    let cached_reason = match &loaded.freshness {
+        Freshness::Cached { why } => Some(telemetry::classify(why)),
+        Freshness::Live { .. } => None,
+    };
     let commit = Some(loaded.snapshot.manifest.commit.clone());
     let targets = match render::render(&loaded.snapshot, host, machine_path, local_path) {
         Ok(t) => t,
@@ -401,6 +420,7 @@ pub fn config_pass(
             return ConfigPass {
                 commit,
                 cached,
+                cached_reason,
                 tiers: Vec::new(),
                 error: Some(format!("{e:#}")),
                 host_not_in_store: identity::host_not_in_store(&loaded.snapshot, host),
@@ -453,6 +473,7 @@ pub fn config_pass(
     ConfigPass {
         commit,
         cached,
+        cached_reason,
         tiers,
         error,
         host_not_in_store: false,
@@ -1287,8 +1308,9 @@ fn roster_half(
     (roster, repos)
 }
 
-/// Log one pass at the level its findings deserve, and publish a drift record
-/// on the event bus when there is something to say.
+/// Log one pass at the level its findings deserve, publish a drift record on
+/// the event bus when there is something to say, and record the pass itself as
+/// one `loom.fleet.sync` telemetry record ([`telemetry`], #17854).
 fn report(status: &FleetSyncStatus, bus: Option<&crate::event_bus::EventBus>) {
     let summary = render_line(Some(status), status.at).unwrap_or_default();
     if status.config.host_not_in_store {
@@ -1303,6 +1325,7 @@ fn report(status: &FleetSyncStatus, bus: Option<&crate::event_bus::EventBus>) {
     roster_clone::announce(status, bus);
     roster_clone::emit_changes(status);
     loom_ui::report(status); // #11295
+    telemetry::emit_pass(status); // #17854: one `loom.fleet.sync` record per pass
     let (Some(bus), true) = (bus, status.drifted() || status.errored()) else {
         return;
     };
@@ -1500,11 +1523,12 @@ async fn startup_pass(
     gateway: crate::forge_gateway::DaemonPublisher,
 ) -> StatePass {
     let owned = inputs.clone();
+    let started = Utc::now();
     let join = tokio::task::spawn_blocking(move || {
         // Publish from the current config before the first store GET. Version
         // and key probes share the startup time budget with the store fetch.
         gateway.refresh();
-        let mut status = run_pass(&owned, "startup", Mode::Write, Utc::now());
+        let mut status = run_pass(&owned, "startup", Mode::Write, started);
         // #10869: inside the startup pass, so a daemon that just rolled
         // dispatches from the checkout its new installed files are in.
         let moved = checkout_ff::startup(&owned, &mut status);
@@ -1524,6 +1548,12 @@ async fn startup_pass(
         }
         Ok(Err(e)) => {
             log::warn!("fleet_sync: the startup pass panicked: {e}");
+            telemetry::emit_unfinished(
+                inputs,
+                "startup",
+                started,
+                telemetry::FleetSyncReason::PassPanicked,
+            );
             StatePass::default()
         }
         Err(cap) => {
@@ -1535,6 +1565,12 @@ async fn startup_pass(
                  background; its render takes effect on the next start.",
                 cap.as_secs(),
                 inputs.interval.as_secs(),
+            );
+            telemetry::emit_unfinished(
+                inputs,
+                "startup",
+                started,
+                telemetry::FleetSyncReason::StartupTimeout,
             );
             StatePass::default()
         }
@@ -1579,9 +1615,8 @@ fn spawn_timer(
         loop {
             tokio::time::sleep(inputs.interval).await;
             let owned = inputs.clone();
-            match tokio::task::spawn_blocking(move || run_pass(&owned, "timer", mode, Utc::now()))
-                .await
-            {
+            let at = Utc::now();
+            match tokio::task::spawn_blocking(move || run_pass(&owned, "timer", mode, at)).await {
                 Ok(mut status) => {
                     // Enforce BEFORE publishing: `enforce` corrects `enforced`
                     // to what this host actually ended up doing, and the
@@ -1609,7 +1644,15 @@ fn spawn_timer(
                         after,
                     );
                 }
-                Err(e) => log::warn!("fleet_sync: a timer pass panicked: {e}"),
+                Err(e) => {
+                    log::warn!("fleet_sync: a timer pass panicked: {e}");
+                    telemetry::emit_unfinished(
+                        &inputs,
+                        "timer",
+                        at,
+                        telemetry::FleetSyncReason::PassPanicked,
+                    );
+                }
             }
         }
     })

@@ -1506,6 +1506,8 @@ impl SweepRegistry {
             escalation,
             relaunch,
             &exclusions,
+            // A step draws attempt 1, never the role tick's count (#17838).
+            false,
         )
         .map_err(|outcome| {
             if preparer.command.skipped {

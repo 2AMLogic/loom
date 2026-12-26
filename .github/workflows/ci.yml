@@ -1474,6 +1474,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: ./target/debug/loom-daemon check-guard-wiring --repo-root .
 
+      # component: Prompt Size Budget
+      # #17715: caps the total bytes of the short role prompts, the slash
+      # commands and the agent skills. Directory totals only; the numbers and
+      # the reason for each are in .github/prompt-budgets.json.
+      - name: Check prompts and skills are within their total size budgets (#17715)
+        if: ${{ !cancelled() }}
+        run: ./target/debug/loom-daemon check-prompt-budgets --repo-root .
+
       # component: Secret Scan
       # Refuses any commit that ADDS a credential-shaped value, whatever its
       # path (#9133): the same `loom-daemon secret-scan` the PreToolUse guard
