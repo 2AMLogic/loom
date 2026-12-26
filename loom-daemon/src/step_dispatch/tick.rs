@@ -1119,6 +1119,7 @@ pub(crate) fn run_with_role_holds(
                 .unwrap_or_default(),
             cycle_grant: c.item.cycle_grant.clone(),
             host_checkout: c.item.host_checkout,
+            linked_issue: c.item.closes_issue,
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1338,6 +1339,7 @@ pub(crate) fn run_with_role_holds(
                             .unwrap_or_default(),
                         cycle_grant: picked.item.cycle_grant.clone(),
                         host_checkout: picked.item.host_checkout,
+                        linked_issue: picked.item.closes_issue,
                     },
                     key,
                 });

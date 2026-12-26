@@ -511,6 +511,11 @@ pub struct Item {
     /// ([`crate::story_points`]): absent, never `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story_points: Option<u32>,
+    /// The listed open issue the item's PR closes (its lowest closing link),
+    /// set on the item that owns the PR; telemetry only. A mere mention is not
+    /// a link: `None` then, and on an item without a PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes_issue: Option<u32>,
     /// The standing-authorization digest the PR's hold recorded
     /// ([`PullMarkers::hold_auth`]); telemetry only (#13029), never a draw term.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,6 +882,11 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
             (item, Some(issue))
         };
         item.story_points = sized.and_then(story_points);
+        item.closes_issue = joined
+            .get(&n)
+            .and_then(|&p| pr_of(p))
+            .and_then(closes_of)
+            .map(|i| i.number);
         items.push(item);
     }
     for pr in &pulls {
@@ -890,6 +900,7 @@ pub fn classify(inputs: &Inputs) -> Vec<Item> {
                 inputs,
             );
             item.story_points = closes_of(pr).and_then(story_points);
+            item.closes_issue = closes_of(pr).map(|i| i.number);
             items.push(item);
         }
     }
@@ -1019,6 +1030,7 @@ fn classify_item(
         _ => lane,
     };
     Item {
+        closes_issue: None,
         issue: issue.map(|i| i.number),
         pr: pr.map(|p| p.number),
         state,
