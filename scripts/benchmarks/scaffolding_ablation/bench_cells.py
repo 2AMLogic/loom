@@ -2,17 +2,17 @@
 """Cells, sets and trial plans for the repeatable role-prompt benchmark (#17719).
 
 A *cell* is one (suite, item, runtime, model, arm) condition of the December 2026
-ablation campaign, where `suite` names an existing harness script and `item` is one of
-its tasks or scenarios. A *trial* is one run of a cell; `repeat` numbers the trials of a
-cell. Everything here is bookkeeping: no suite runner is imported and no model is called,
-so planning is a true dry run.
+ablation campaign or of a suite added to it since, where `suite` names an existing harness
+script and `item` is one of its tasks or scenarios. A *trial* is one run of a cell; `repeat`
+numbers the trials of a cell. Everything here is bookkeeping: no suite runner is imported
+and no model is called, so planning is a true dry run.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
 
-ROLES = ("builder", "judge", "curator", "doctor", "champion", "guide", "auditor", "architect", "hermit")
+ROLES = ("builder", "judge", "curator", "doctor", "champion", "guide", "auditor", "architect", "hermit", "sweep")
 
 # runtime -> (requested model, tier), in the order each harness script used to hard-code.
 MODELS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -20,7 +20,7 @@ MODELS: dict[str, tuple[tuple[str, str], ...]] = {
     "codex": (("gpt-6.2-astra", "frontier"), ("gpt-6.2-sol", "executor")),
 }
 
-# role -> (suite, item, arm): the cheapest December cell that exercises each role once.
+# role -> (suite, item, arm): the cheapest cell that exercises each role once.
 SMALL_ITEMS: tuple[tuple[str, str, str, str], ...] = (
     ("judge", "step_outcome", "judge_targeted_noop", "auto"),
     ("curator", "role_fidelity", "curator_pass", "minimal"),
@@ -31,8 +31,14 @@ SMALL_ITEMS: tuple[tuple[str, str, str, str], ...] = (
     ("architect", "remaining_roles", "architect_pass", "minimal"),
     ("hermit", "remaining_roles", "hermit_pass", "minimal"),
     ("builder", "hard", "kicad_pcb_drc_routing", "minimal"),
+    ("sweep", "sweep", "sweep_dry_run_issue_set", "stock"),
 )
 SMALL_MODELS: dict[str, tuple[str, ...]] = {"claude": ("sonnet",), "codex": ("gpt-6.2-sol",)}
+
+
+# The suites transcribed in results/december-2026-08.json. A suite added since extends the full
+# set; the reference holds no row for its cells.
+DECEMBER_SUITES = ("ablation", "role_fidelity", "hard", "pipeline", "remaining_roles", "step_outcome")
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,13 @@ SUITES: dict[str, Suite] = {
                 "champion_targeted_pr": ("champion",),
             },
         ),
+        Suite(
+            "sweep",
+            ("sweep_dry_run_issue_set", "sweep_dry_run_pr_set"),
+            {"claude": ("stock",), "codex": ("stock",)},
+            360,
+            {"sweep_dry_run_issue_set": ("sweep",), "sweep_dry_run_pr_set": ("sweep",)},
+        ),
     )
 }
 
@@ -174,7 +187,7 @@ def _make_cell(suite: str, item: str, runtime: str, model: str, tier: str, arm: 
 
 
 def full_cells() -> list[Cell]:
-    """Every cell of the December 2026 campaign, in the order its report tables list them."""
+    """Every cell of the December 2026 campaign and of the suites added since, in table order."""
     cells: list[Cell] = []
     for suite in SUITES.values():
         for item in suite.items:
@@ -185,8 +198,14 @@ def full_cells() -> list[Cell]:
     return cells
 
 
+def december_cells() -> list[Cell]:
+    """The cells `results/december-2026-08.json` holds a row for."""
+    return [c for c in full_cells() if c.suite in DECEMBER_SUITES]
+
+
 def small_cells() -> list[Cell]:
-    """One cell per role on the two executor models with the short prompt profile."""
+    """One cell per role on the two executor models with the shortest prompt profile the role has:
+    `minimal` or `auto` where a short contract exists, `stock` for `/loom:sweep`, which has none."""
     cells: list[Cell] = []
     for _role, suite, item, arm in SMALL_ITEMS:
         for runtime, models in SMALL_MODELS.items():
