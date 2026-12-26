@@ -734,6 +734,11 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
             format!("{} key (its marker is legacy and carries no verdict)", key.wire())
         }
         WaitingOn::Key { key, verdict: None } => format!("{} key", key.wire()),
+        WaitingOn::UnknownEeClassification => {
+            "ee key (the older multipart review has no full-review classification; \
+             a fresh ee review is needed for market not-applicable)"
+                .into()
+        }
         WaitingOn::RelaxAfterFail => {
             "market key (verdict not-applicable never clears an ee review that says \
              relax-after-fail: only a scored verdict can)"
@@ -890,7 +895,7 @@ mod tests {
             format: MarkerFormat::Legacy,
             verdict: None,
             reviewer: None,
-            relax_after_fail: false,
+            ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,
         }
     }
 

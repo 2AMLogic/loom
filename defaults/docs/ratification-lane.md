@@ -582,6 +582,8 @@ A PR no row of the sheet is in scope for has a verdict of its own since
 #17857: a market [`not-applicable`](#a-market-not-applicable-17857), which
 the lane's contract offers from that release on. A reviewer who cannot write
 its row list still stops without a verdict line, and that stays `no_verdict`.
+Parse rules version 2 discards version 1 attempt records, so an earlier
+market `no_verdict` can retry immediately under the new contract.
 
 ### Missing-key retry (#14797)
 
@@ -1472,6 +1474,8 @@ it, **`not-applicable`** (approved by the operator on 2026-12-25).
   | <row the PR adds or changes> | <why a buyer or a connected device cannot observe it> |
   ```
 
+  Outer table pipes are optional. A literal `\|` belongs to its cell, and
+  a repeated separator supplies no data row.
   The lane reads the list from the review's own prose, never from a code
   block or a quote, so a template echoed in a fence is no list. A cell that
   is blank, an angle-bracket placeholder or a bare `n/a`, `-`, `tbd` is an
@@ -1491,7 +1495,12 @@ it, **`not-applicable`** (approved by the operator on 2026-12-25).
   says `relax-after-fail` — in any letter case, anywhere in its body, the
   reading `scripts/ratify-key.sh release` applies in 2AMLogic/2am
   (`ratification/protocol.md` §3) — the gate holds, and `ratification-lane
-  status` says that only a scored verdict clears it. (That §3 asks there for
+  status` says that only a scored verdict clears it. For a multipart EE
+  review the lane records the full review's classification in the first
+  comment, including a finding that spans a part boundary. Older multipart
+  markers without that classification hold for a fresh EE review. Their
+  continuations identify the reviewer and head, which can be shared by
+  several attempts. (That §3 asks there for
   `competitive` and Loom's gate also takes `adequate-for-catalog` is a
   separate, existing gap, unchanged here.)
 - **Every reader.** The Champion hold reads the same gate, so its notice

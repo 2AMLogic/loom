@@ -8,7 +8,8 @@ use super::*;
 use crate::champion_hold::ratification::Comment;
 use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
-    keys_marked, resolve_status, run_lane, Key, MarkerComment, MarkerFormat, MarkerLink,
+    keys_marked, resolve_status, run_lane, EeClassification, Key, MarkerComment, MarkerFormat,
+    MarkerLink,
 };
 use serde_json::json;
 
@@ -552,14 +553,24 @@ fn a_market_not_applicable_clears_only_beside_an_approving_ee_key() {
         format!("change type: relax-after-fail.\n{approve}"),
     ] {
         let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &na), mc(2, &said)]);
-        assert!(status.ee.effective.as_ref().unwrap().relax_after_fail, "{said}");
+        assert_eq!(
+            status.ee.effective.as_ref().unwrap().ee_classification,
+            EeClassification::RelaxAfterFail,
+            "{said}"
+        );
         assert_eq!(evaluate_gate(&status), GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]));
     }
     // The near-miss of a market review's own heading is not the word.
     let said = format!("{na}### Relax-after-measured-FAIL check\nnot applicable here.\n");
     let status = resolve_status(HEAD, "o/r", 7, &[mc(1, &said), mc(2, &approve)]);
-    assert!(!status.market.effective.as_ref().unwrap().relax_after_fail);
-    assert!(!status.ee.effective.as_ref().unwrap().relax_after_fail);
+    assert_eq!(
+        status.market.effective.as_ref().unwrap().ee_classification,
+        EeClassification::Unflagged
+    );
+    assert_eq!(
+        status.ee.effective.as_ref().unwrap().ee_classification,
+        EeClassification::Unflagged
+    );
     assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
     // A newer ee review that does not say it is the effective one.
     let status = resolve_status(
@@ -573,4 +584,55 @@ fn a_market_not_applicable_clears_only_beside_an_approving_ee_key() {
         ],
     );
     assert_eq!(evaluate_gate(&status), GateVerdict::Pass);
+}
+
+#[test]
+fn multipart_ee_reviews_carry_the_full_classification_into_the_gate() {
+    use super::ratification_markers::{post_ee_review, valid_review};
+    use crate::role_runner::ratification_lane::MAX_VERDICT_CHARS;
+    let market = mc(1, &marker("market", "not-applicable", HEAD, BLOCK));
+    // Include a classification entirely in part two and one split across the boundary.
+    let boundary = MAX_VERDICT_CHARS - valid_review(Key::Ee).len() - 1;
+    for (pad, tail, expected) in [
+        (
+            boundary + 100,
+            "Relax-After-Fail",
+            GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]),
+        ),
+        (
+            boundary - 4,
+            "Relax-After-Fail",
+            GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]),
+        ),
+        (boundary + 100, "ordinary change", GateVerdict::Pass),
+    ] {
+        let sink = Sink::default();
+        let posted = post_ee_review(&sink, &format!("{}{tail}", "x".repeat(pad)));
+        assert_eq!(
+            posted[0].1,
+            vec![(Key::Ee, crate::role_runner::ratification_lane::KeyPost::Posted)]
+        );
+        let mut comments = posted_as_comments(&sink);
+        assert_eq!(comments.len(), 2);
+        comments.push(market.clone());
+        assert_eq!(evaluate_gate(&resolve_status(HEAD, "o/r", 7, &comments)), expected);
+    }
+}
+
+#[test]
+fn older_multipart_ee_reviews_cannot_clear_an_unknown_classification() {
+    let market = mc(1, &marker("market", "not-applicable", HEAD, BLOCK));
+    let ee = format!(
+        "{}Reviewed head: {HEAD}\nReview part 1/2; parts 2..2 follow as separate comments.\n\nVerdict:\n\n",
+        marker("ee", "approve", HEAD, BLOCK)
+    );
+    // An apparent all-clear printed in review prose cannot attest to the missing part.
+    let unknown =
+        mc(2, &format!("{ee}EE full-review classification: no measured failure relaxed\n"));
+    let gate = |body| evaluate_gate(&resolve_status(HEAD, "o/r", 7, &[market.clone(), body]));
+    assert_eq!(gate(unknown), GateVerdict::Hold(vec![WaitingOn::UnknownEeClassification]));
+    assert_eq!(
+        gate(mc(2, &format!("{ee}Relax-After-Fail"))),
+        GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail])
+    );
 }

@@ -422,7 +422,7 @@ impl CommentSink for FailAt {
 
 /// Run the lane for the ee key alone (market is already marked), its session
 /// emitting `body` after the verdict line, posting through `sink`.
-fn post_ee_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
+pub(super) fn post_ee_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
     let feed = Feed::new();
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let mut r = KeyedRunner {
@@ -1561,6 +1561,10 @@ fn not_applicable_parses_for_the_market_key_and_no_other() {
         );
         assert_eq!(parse_review(Key::Market, &review).unwrap().token, "not-applicable", "{label}");
     }
+    let without_outer_pipes = not_applicable(
+        "\nOut-of-scope rows\n\nRow | Why\n--- | ---\nMode A \\| Mode B | `internal` flag\n",
+    );
+    assert!(parse_review(Key::Market, &without_outer_pipes).is_ok());
     // The word is the market key's: on the ee key it is an unknown token, list or not.
     let ee = format!("## EE-key review: b\n**Overall verdict:** not-applicable, why.\n{ROWS}");
     let e = parse_review(Key::Ee, &ee).unwrap_err().to_string();
@@ -1587,6 +1591,10 @@ fn a_not_applicable_review_without_its_row_list_is_verdict_invalid() {
     invalid("\n### Out-of-scope rows\n\n| a | b |\n| c | d |\n");
     // A row with no reason, no row, a placeholder cell, or a bare nothing mark.
     for row in [
+        "| Mode A \\| Mode B | |",
+        "| --- | --- |",
+        "| :---: | ---: |",
+        "| row | <!-- invisible --> |",
         "| `spec/pll.md` row 12 | |",
         "| `spec/pll.md` row 12 |",
         "| | internal |",
@@ -1601,6 +1609,7 @@ fn a_not_applicable_review_without_its_row_list_is_verdict_invalid() {
     invalid(&format!(
         "{TABLE}| `spec/pll.md` row 12 | internal |\n| `spec/pll.md` row 13 | |\n"
     ));
+    invalid(&format!("\n<!--\n{TABLE}| invisible | internal |\n\n-->\n"));
     // A template echoed in a fence, or quoted, supplies no list.
     invalid("\n```\n### Out-of-scope rows\n| Row | Why |\n|---|---|\n| a | b |\n```\n");
     invalid("\n> ### Out-of-scope rows\n> | Row | Why |\n> |---|---|\n> | a | b |\n");
@@ -1642,18 +1651,23 @@ fn not_applicable_posts_its_marker_and_without_the_list_posts_nothing() {
     }
     // Without it: `verdict_invalid`, no market marker, no notice — the verdict
     // line was written, so this is malformed output, not a stop.
-    let (results, sink) = run(&not_applicable(""));
-    assert_eq!(results[0].1[0].1, KeyPost::Posted);
-    assert!(matches!(
-        &results[0].1[1].1,
-        KeyPost::Withheld(WithheldClass::VerdictInvalid, r) if r.contains("Out-of-scope rows")
-    ));
-    assert_eq!(sink.posted.borrow().len(), 1, "{:?}", sink.posted.borrow());
-    assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee]);
-    assert_buckets(
-        &TickOutcome::from_run(&results, 0),
-        &[("ee", "posted"), ("market", "verdict_invalid")],
-    );
+    for rows in [
+        "",
+        "\nOut-of-scope rows\n\n| Row | Why |\n| --- | --- |\n| Mode A \\| Mode B | |",
+    ] {
+        let (results, sink) = run(&not_applicable(rows));
+        assert_eq!(results[0].1[0].1, KeyPost::Posted);
+        assert!(matches!(
+            &results[0].1[1].1,
+            KeyPost::Withheld(WithheldClass::VerdictInvalid, r) if r.contains("Out-of-scope rows")
+        ));
+        assert_eq!(sink.posted.borrow().len(), 1, "{:?}", sink.posted.borrow());
+        assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee]);
+        assert_buckets(
+            &TickOutcome::from_run(&results, 0),
+            &[("ee", "posted"), ("market", "verdict_invalid")],
+        );
+    }
     // A stop without a verdict line still posts no verdict and still holds (#17687).
     let (results, sink) = run(NO_ROW_IN_SCOPE);
     assert!(matches!(results[0].1[1].1, KeyPost::Withheld(WithheldClass::NoVerdict, _)));

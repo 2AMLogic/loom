@@ -20,7 +20,7 @@
 //! `competitive` release that case, and a market key that ruled nothing in
 //! scope has not found the relaxed value competitive against anything. The
 //! classification is read off the ee marker's own comment
-//! ([`MarkerLink::relax_after_fail`]), as `scripts/ratify-key.sh release`
+//! ([`MarkerLink::ee_classification`]), as `scripts/ratify-key.sh release`
 //! reads it. (That §3 also bars `adequate-for-catalog` there is a separate,
 //! existing gap of this gate, not changed here.)
 //!
@@ -39,7 +39,7 @@
 //! - A key with no marker, a legacy marker (it carries no verdict), or a
 //!   non-approving verdict holds the gate.
 
-use super::ratification_lane::{Key, LaneStatus, MarkerLink};
+use super::ratification_lane::{EeClassification, Key, LaneStatus, MarkerLink};
 
 /// What the gate is still waiting on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,8 @@ pub enum WaitingOn {
     /// review classifies the case `relax-after-fail` (#17857): a verdict that
     /// nothing was in scope never clears a relaxed measured FAIL.
     RelaxAfterFail,
+    /// A multipart EE marker predates full-review classification.
+    UnknownEeClassification,
 }
 
 /// The gate's answer at one head.
@@ -88,11 +90,14 @@ fn waiting_on(key: Key, status: &LaneStatus, ee: Option<&MarkerLink>) -> Option<
         return None;
     }
     if key == Key::Market && verdict.as_deref() == Some(Key::NOT_APPLICABLE) {
-        let ee_approves = ee.is_some_and(|ee| approves(Some(ee), Key::Ee));
-        return match ee {
-            Some(ee) if ee_approves && ee.relax_after_fail => Some(WaitingOn::RelaxAfterFail),
-            Some(_) if ee_approves => None,
-            _ => Some(WaitingOn::Key { key, verdict }),
+        return match ee
+            .filter(|m| approves(Some(m), Key::Ee))
+            .map(|m| m.ee_classification)
+        {
+            Some(EeClassification::Unflagged) => None,
+            Some(EeClassification::RelaxAfterFail) => Some(WaitingOn::RelaxAfterFail),
+            Some(EeClassification::UnknownMultipart) => Some(WaitingOn::UnknownEeClassification),
+            None => Some(WaitingOn::Key { key, verdict }),
         };
     }
     Some(WaitingOn::Key { key, verdict })

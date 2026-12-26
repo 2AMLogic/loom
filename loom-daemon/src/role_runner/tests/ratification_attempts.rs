@@ -74,6 +74,28 @@ fn a_ledger_under_other_rules_counts_nothing_and_a_corrupt_one_is_an_error() {
 }
 
 #[test]
+fn a_market_no_verdict_under_the_pre_not_applicable_rules_does_not_hold_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = ledger_path(dir.path());
+    let attempt = AttemptRecord {
+        class: "no_verdict".into(),
+        ..rec(7, HEAD, Key::Market, 0)
+    };
+    let mut old = ledger(vec![attempt]);
+    old.rules = 1;
+    assert!(old
+        .capped_until("o/r", 7, HEAD, Key::Market, t0())
+        .is_some());
+    save(&path, &old).unwrap();
+    assert_eq!(
+        load(&path)
+            .unwrap()
+            .capped_until("o/r", 7, HEAD, Key::Market, t0()),
+        None
+    );
+}
+
+#[test]
 fn count_ignores_other_head_key_pr_repo_and_aged_records() {
     let other_head = "f".repeat(40);
     let mut foreign = rec(7, HEAD, Key::Ee, 0);

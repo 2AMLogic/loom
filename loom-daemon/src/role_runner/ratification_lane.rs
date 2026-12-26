@@ -1108,34 +1108,60 @@ fn check_not_applicable(review: &str) -> Result<(), String> {
         "a not-applicable verdict needs an `Out-of-scope rows` table: a header row, \
                         a separator row, then one row for every row the PR adds or changes, each \
                         with why it is out of scope";
-    let shown = blank_block_code(review);
-    let lines: Vec<&str> = review.lines().collect();
-    let Some(label) = shown.lines().position(is_out_of_scope_rows_label) else {
-        return Err(format!("{NEED}; the review has no `Out-of-scope rows` line"));
-    };
-    // The table directly under the label (blank lines aside), in the review's
-    // own lines.
-    let table: Vec<&str> = shown
-        .lines()
-        .zip(&lines)
-        .skip(label + 1)
-        .skip_while(|(shown, _)| shown.trim().is_empty())
-        .take_while(|(shown, _)| shown.trim_start().starts_with('|'))
-        .map(|(_, line)| *line)
-        .collect();
-    if table.len() < 3 || !is_table_rule(table[1]) {
-        return Err(format!("{NEED}; the table under that line has no row"));
-    }
-    for (n, row) in table.iter().enumerate().skip(2) {
-        let cells = table_cells(row);
-        let missing = if cells.first().is_some_and(|c| cell_filled(c)) {
-            "reason"
-        } else {
-            "row"
-        };
-        if cells.len() < 2 || !cells.iter().take(2).all(|c| cell_filled(c)) {
-            return Err(format!("{NEED}; row {} of the table names no {missing}", n - 1));
+    // Locate the label in prose, then parse the original Markdown after it.
+    // Blanking preserves byte offsets, including for multibyte code and quotes.
+    let mut table = review;
+    for line in blank_block_code(review).split_inclusive('\n') {
+        table = &table[line.len()..];
+        if is_out_of_scope_rows_label(line) {
+            let header_at = review.len() - table.trim_start().len();
+            return check_row_table(review, header_at).map_err(|why| format!("{NEED}; {why}"));
         }
+    }
+    Err(format!("{NEED}; the review has no `Out-of-scope rows` line"))
+}
+
+/// Validate the first block under the label using the same GFM table grammar
+/// as the renderer. Escaped pipes stay in their cell, and an omitted trailing
+/// cell is rendered empty.
+fn check_row_table(review: &str, header_at: usize) -> Result<(), String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    // Parse the complete review so a table inside an HTML comment or another
+    // block cannot become visible just because we sliced away its opening.
+    let mut events = Parser::new_ext(review, Options::ENABLE_TABLES).into_offset_iter();
+    if !events.any(|(event, span)| {
+        span.start == header_at
+            && matches!(event, Event::Start(Tag::Table(cols)) if cols.len() >= 2)
+    }) {
+        return Err("expected a table with columns for the row and reason".into());
+    }
+    events.find(|(event, _)| *event == Event::End(TagEnd::TableHead));
+    let mut rows = 0;
+    let mut column = 0;
+    let mut cell = String::new();
+    for (event, _) in events {
+        match event {
+            Event::Start(Tag::TableRow) => {
+                rows += 1;
+                column = 0;
+            }
+            Event::Start(Tag::TableCell) => cell.clear(),
+            Event::Text(text) | Event::Code(text) => cell.push_str(&text),
+            Event::End(TagEnd::TableCell) => {
+                if let Some(field) = ["row", "reason"].get(column) {
+                    if !cell_filled(&cell) {
+                        return Err(format!("row {rows} of the table names no {field}"));
+                    }
+                }
+                column += 1;
+            }
+            Event::End(TagEnd::Table) => break,
+            _ => {}
+        }
+    }
+    if rows == 0 {
+        return Err("the table under that line has no row".into());
     }
     Ok(())
 }
@@ -1153,36 +1179,17 @@ fn is_out_of_scope_rows_label(line: &str) -> bool {
             .is_empty()
 }
 
-/// The trimmed cells of a Markdown table row, its outer pipes dropped.
-fn table_cells(line: &str) -> Vec<&str> {
-    let t = line.trim();
-    let t = t.strip_prefix('|').unwrap_or(t);
-    let t = t.strip_suffix('|').unwrap_or(t);
-    t.split('|').map(str::trim).collect()
-}
-
-/// Whether `line` is a Markdown table's separator row (`|---|---|`,
-/// `| :--- | :---: |`): every cell a run of dashes between optional colons.
-fn is_table_rule(line: &str) -> bool {
-    let cells = table_cells(line);
-    !cells.is_empty()
-        && cells.iter().all(|c| {
-            let c = c.trim_matches(':');
-            !c.is_empty() && c.bytes().all(|b| b == b'-')
-        })
-}
-
 /// Whether a table cell says something: not blank once its backticks and
 /// emphasis are off, not the template's `<...>` placeholder, and not a bare
 /// "nothing" mark — a dash, a question mark, `n/a`, `tbd`.
 fn cell_filled(cell: &str) -> bool {
-    let c = cell.trim_matches(['`', '*', '_']).trim();
+    let c = cell.trim().trim_matches(['`', '*', '_']).trim();
     !(c.is_empty()
+        || c.trim_matches(':').bytes().all(|b| b == b'-')
         || (c.starts_with('<') && c.ends_with('>'))
         || matches!(
             c.to_ascii_lowercase().as_str(),
-            "-" | "--"
-                | "\u{2014}"
+            "\u{2014}"
                 | "\u{2013}"
                 | "?"
                 | "??"
@@ -1586,6 +1593,9 @@ pub fn marker_body(
     marker_comment(key, verdict, block, head_sha, reviewer, date, &parts)
 }
 
+const FIRST_REVIEW_PART: &str = "Review part 1/";
+const EE_NO_RELAXATION: &str = "EE full-review classification: no measured failure relaxed";
+
 /// [`marker_body`] for a review already split into `parts`.
 fn marker_comment(
     key: Key,
@@ -1605,10 +1615,20 @@ fn marker_comment(
     if let Some((first, rest)) = parts.split_first() {
         if !rest.is_empty() {
             body.push_str(&format!(
-                "Review part 1/{}; parts 2..{} follow as separate comments.\n",
+                "{FIRST_REVIEW_PART}{}; parts 2..{} follow as separate comments.\n",
                 parts.len(),
                 parts.len()
             ));
+            if key == Key::Ee {
+                // The classification word can itself straddle a part boundary.
+                let classification = if is_relax_after_fail(&parts.concat()) {
+                    "EE full-review classification: relax-after-fail"
+                } else {
+                    EE_NO_RELAXATION
+                };
+                body.push_str(classification);
+                body.push('\n');
+            }
         }
         body.push_str("\nVerdict:\n\n");
         body.push_str(first);
@@ -4114,15 +4134,9 @@ pub struct MarkerLink {
     pub verdict: Option<String>,
     /// The marker's `reviewer=`, when it carries one.
     pub reviewer: Option<String>,
-    /// Whether the comment says `relax-after-fail` anywhere in its body, in
-    /// any ASCII case — the ee key's own Step-1 change classification, the
-    /// one word 2AMLogic/2am `scripts/ratify-key.sh release` reads off the
-    /// ee review body to apply `ratification/protocol.md` §3 (the
-    /// relax-after-measured-FAIL gate). Read for an ee marker's comment
-    /// only; `false` for a market marker's, whatever it says. Loom's gate
-    /// applies it to a market `not-applicable` (#17857), which never clears
-    /// such a finding.
-    pub relax_after_fail: bool,
+    /// The EE review's measured-failure classification. Market markers do
+    /// not classify EE changes and always carry [`EeClassification::Unflagged`].
+    pub ee_classification: EeClassification,
 }
 
 impl MarkerLink {
@@ -4134,8 +4148,38 @@ impl MarkerLink {
             format: marker.format,
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
-            relax_after_fail: marker.key == Key::Ee && is_relax_after_fail(&comment.body),
+            ee_classification: EeClassification::of(marker.key, &comment.body),
         }
+    }
+}
+
+/// What the effective EE marker establishes about a measured failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum EeClassification {
+    Unflagged,
+    RelaxAfterFail,
+    /// Old multipart markers have no full-review classification. Their
+    /// continuations have no attempt ID to distinguish retries at one head.
+    UnknownMultipart,
+}
+
+impl EeClassification {
+    fn of(key: Key, body: &str) -> Self {
+        if key != Key::Ee {
+            return Self::Unflagged;
+        }
+        if is_relax_after_fail(body) {
+            return Self::RelaxAfterFail;
+        }
+        // Only the posting header can attest to the full review. An example
+        // of the classification line inside the review itself cannot.
+        let mut header = body.lines().take_while(|line| *line != "Verdict:");
+        if header.any(|line| line.starts_with(FIRST_REVIEW_PART))
+            && header.next() != Some(EE_NO_RELAXATION)
+        {
+            return Self::UnknownMultipart;
+        }
+        Self::Unflagged
     }
 }
 
