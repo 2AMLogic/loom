@@ -633,8 +633,123 @@ jobs:
       # `.config/nextest.toml`'s `slow-timeout` only bounds running tests, not
       # discovery. Compile time varies with cache state, so it stays under the
       # job-level timeout.
+      #
+      # #17913: swap headroom for the compile below. Measured by the readings
+      # in that step (run 51956725357, all four shards, `ubuntu-latest`: 4
+      # vCPU, 15983 MB RAM, 3071 MB swap): the one rustc building the
+      # `loom-daemon` lib-test target reaches 14.8-15.0 GB RSS, the step
+      # fills 15.5 GB of RAM (404-489 MB left) and 2.9-3.0 GB of the 3 GB
+      # swap (one shard: all of it), while free disk never drops below 81.9
+      # GB. The exit-143 kills fit exhaustion at that margin, and their
+      # signature matches systemd's default `OOMPolicy=stop`: an OOM-killed
+      # process in the runner's service unit makes the manager terminate the
+      # unit, and the step ends on SIGTERM with no compiler diagnostic. No
+      # killed shard has been read with these lines in place yet.
+      #
+      # The peak is not movable from the build side. Run 51959649372 compiled
+      # one shard per variant: `-j1`, `-j2`, `-j3` and `debuginfo=0` all land
+      # at 14.7-15.0 GB for that rustc and 386-537 MB of free RAM
+      # (`-j1` took 519 s against 363-461 s; `debuginfo=0` saves about 1 GB of
+      # swap and the line numbers #9065 keeps). rustc holds the whole crate's
+      # MIR and the LLVM IR of every codegen unit at once, so the headroom has
+      # to come from the machine: 16 GB more swap on the same disk (85 GB free
+      # before it). The step's demand exceeds the image's swap: with the file
+      # in place (runs 51963224224, 51965566955 and 51968114216, twelve
+      # shards) the compile uses 3.6-4.5 GB of swap, RAM fills as before
+      # (15.5-15.7 GB used, 292-486 MB left) and at least 14.9 GB of swap
+      # stays free where the baseline had 0-144 MB. The price is the paging
+      # itself: the step takes 315-548 s (mean 443 s) against 363-461 s (mean
+      # 413 s), and memory-stall time rises to 9-62 s from 9-13 s, in the two
+      # shards read line by line while the two rustc processes overlap and
+      # again in the lib test's late codegen. Free disk bottoms out at 65.6 GB.
+      #
+      # Best effort. A runner image that refuses the swap file must not turn
+      # every PR red over a mitigation, so the step warns and continues; the
+      # `swap_total_mb` in the compile step's first reading shows what the
+      # compile actually had.
+      - name: Add swap headroom for the unit-test compile (#17913)
+        run: |
+          set -euo pipefail
+          swapfile=/swapfile-loom
+          before_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          if swap_err="$({
+            sudo -n fallocate -l 16G "$swapfile" &&
+              sudo -n chmod 600 "$swapfile" &&
+              sudo -n mkswap "$swapfile" > /dev/null &&
+              sudo -n swapon "$swapfile"
+          } 2>&1)"; then
+            echo "swap: $(swapon --show=NAME,SIZE --noheadings | tr -s ' ' | tr '\n' ';')"
+          else
+            echo "::warning::could not add ${swapfile} (${swap_err//$'\n'/; }) -- the unit-test compile runs on the image's swap only (#17913)"
+            sudo -n rm -f "$swapfile" || true
+          fi
+          after_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          echo "swap_total_mb: before=$((before_kb / 1024)) after=$((after_kb / 1024))"
+      # #17913: resource readings, logged from inside this step. Shards on
+      # `ubuntu-latest` have been killed by a runner shutdown (exit 143, no
+      # compiler diagnostic) about six minutes into this compile, on `main` as
+      # well as on PRs: runs 51952419902, 51913521201 (two shards) and
+      # 51604147634. A shutdown skips every later step of the job, `if:
+      # always()` included (in job 160627200526 `Upload per-test timings` never
+      # ran), so a post-step diagnostic cannot capture one: the readings have
+      # to be in the log before the kill. The background loop below writes each
+      # reading straight to the step log as it is taken: every 10 s, on every
+      # new memory peak, and every 2 s under 1 GiB available. Memory is
+      # system-wide (`MemTotal - MemAvailable`; the hosted runner has no cgroup
+      # limit), with the compile's own process tree beside it so a peak can be
+      # attributed to one rustc unit or to the link. `oom_kill` is the kernel's
+      # cumulative OOM-killer count (`/proc/vmstat`) and `psi_mem_ms` the
+      # cumulative memory-stall time (`/proc/pressure/memory`), each as read at
+      # that moment; `disk_free` is the free space of the workspace filesystem.
+      # Diagnostic only: the loop is killed when this step ends and cannot
+      # change its exit status, so a real compile error still fails the first
+      # attempt. Grep a job log for `compile-resources:` to read one.
       - name: Compile unit tests (no run)
-        run: cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run
+        run: |
+          (
+            set +e
+            summarize() {
+              echo "compile-resources: summary elapsed_s=$((SECONDS - start)) samples=$tick peak_mem_used_mb=$((peak_used / 1024)) min_mem_avail_mb=$((min_avail / 1024)) peak_tree_rss_mb=$((peak_tree / 1024)) min_disk_free_mb=$min_disk oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - $psi_start) / 1000 )) target_mb=$(timeout 20 du -sm target 2>/dev/null | cut -f1)"
+            }
+            trap 'summarize; exit 0' TERM INT
+            meminfo_kb() { awk -v k="$1" '$1 == k":" { print $2; exit }' /proc/meminfo; }
+            disk_free_mb() { df -B1 --output=avail "$1" 2>/dev/null | awk 'END { print int($1 / 1048576) }'; }
+            total_kb="$(meminfo_kb MemTotal)"
+            swap_total_kb="$(meminfo_kb SwapTotal)"
+            workspace="${GITHUB_WORKSPACE:-.}"
+            oom_kill="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
+            psi="$(awk '/^some/ { print substr($0, index($0, "total=") + 6) }' /proc/pressure/memory 2>/dev/null)"
+            psi_start="${psi:-0}"
+            start=$SECONDS tick=0 last_print=-100 printed_avail=0
+            peak_used=0 peak_tree=0 min_avail=$total_kb min_disk=0
+            echo "compile-resources: start nproc=$(nproc) mem_total_mb=$((total_kb / 1024)) swap_total_mb=$((swap_total_kb / 1024)) kernel=$(uname -r) disk_free_mb=$(disk_free_mb "$workspace") oom_kill=${oom_kill:-unreadable} psi_mem_ms=$((psi_start / 1000))"
+            while :; do
+              read -r avail_kb swap_free_kb <<<"$(awk '/^MemAvailable:/ { a = $2 } /^SwapFree:/ { s = $2 } END { print a, s }' /proc/meminfo)"
+              read -r load _ < /proc/loadavg
+              [[ -n "$oom_kill" ]] && oom_kill="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
+              [[ -n "$psi" ]] && psi="$(awk '/^some/ { print substr($0, index($0, "total=") + 6) }' /proc/pressure/memory 2>/dev/null)"
+              disk_mb="$(disk_free_mb "$workspace")"
+              read -r tree_kb top <<<"$(ps -eo rss=,args= --sort=-rss | awk '
+                { n = split($2, p, "/"); exe = p[n]; name = exe
+                  if (exe == "rustc" && match($0, /--crate-name [A-Za-z0-9_]+/)) { name = substr($0, RSTART + 13, RLENGTH - 13); if ($0 ~ / --test( |$)/) name = name "(test)" }
+                  if (exe ~ /^(rustc|cargo|cargo-nextest|build-script-build|clang|cc1|collect2|ld\.lld|ld|rust-lld)$/) { sum += $1; if (count++ < 3) top = top (count > 1 ? "," : "") name ":" int($1 / 1024) "M" } }
+                END { printf "%d %s\n", sum, top }')"
+              used_kb=$((total_kb - avail_kb))
+              ((used_kb > peak_used)) && peak_used=$used_kb
+              ((tree_kb > peak_tree)) && peak_tree=$tree_kb
+              ((avail_kb < min_avail)) && min_avail=$avail_kb
+              ((min_disk == 0 || (disk_mb && disk_mb < min_disk))) && min_disk=$disk_mb
+              if ((avail_kb < 1048576 || avail_kb < printed_avail - 262144 || tick - last_print >= 5)); then
+                echo "compile-resources: +$((SECONDS - start))s mem_used=$((used_kb / 1024))M avail=$((avail_kb / 1024))M swap_used=$(((swap_total_kb - swap_free_kb) / 1024))M disk_free=${disk_mb:-?}M load=$load oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - psi_start) / 1000 )) tree_rss=$((tree_kb / 1024))M top=${top:-none}"
+                last_print=$tick printed_avail=$avail_kb
+              fi
+              tick=$((tick + 1))
+              sleep 2
+            done
+          ) &
+          sampler_pid=$!
+          trap 'kill "$sampler_pid" 2>/dev/null || true; wait "$sampler_pid" 2>/dev/null || true' EXIT
+          cargo nextest run --workspace --lib --bins --features loom-daemon/otlp --profile ci --no-run
       # Discovery on its own named step (#14066). The #11121 cap bounds the run
       # step, but a discovery stall (the per-binary `--list` pass hanging before
       # nextest prints `Starting N tests`) and a real test failure both just
