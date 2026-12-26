@@ -654,11 +654,14 @@ jobs:
       # MIR and the LLVM IR of every codegen unit at once, so the headroom has
       # to come from the machine: 16 GB more swap on the same disk (85 GB free
       # before it). The step's demand exceeds the image's swap: with the file
-      # in place (run 51963224224, all four shards) the same compile uses
-      # 4.0-4.4 GB of swap, RAM fills as before (15.5-15.6 GB used, 364-486 MB
-      # left) and 15.1-15.4 GB of swap stays free where the baseline had
-      # 0-144 MB. Compile time is unchanged within the shard-to-shard spread
-      # (315-510 s against 363-461 s); free disk bottoms out at 66 GB.
+      # in place (runs 51963224224, 51965566955 and 51968114216, twelve
+      # shards) the compile uses 3.6-4.5 GB of swap, RAM fills as before
+      # (15.5-15.7 GB used, 292-486 MB left) and at least 14.9 GB of swap
+      # stays free where the baseline had 0-144 MB. The price is the paging
+      # itself: the step takes 315-548 s (mean 443 s) against 363-461 s (mean
+      # 413 s), and memory-stall time rises to 9-62 s from 9-13 s, in the two
+      # shards read line by line while the two rustc processes overlap and
+      # again in the lib test's late codegen. Free disk bottoms out at 65.6 GB.
       #
       # Best effort. A runner image that refuses the swap file must not turn
       # every PR red over a mitigation, so the step warns and continues; the
