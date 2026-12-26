@@ -474,6 +474,12 @@ mod tests {
             ("no merged PR at this commit", "not_merged"),
             ("merged PR grace period not passed", "grace"),
             ("worktree locked (in use)", "in_use"),
+            // #17893: a checkout at an earlier commit of its merged PR,
+            // kept because Git could not place it in the PR's history.
+            ("commit not in the merged PR's history", "not_merged"),
+            ("PR status unknown (merged PR head commit missing from the clone)", "pr_unknown"),
+            ("PR status unknown (merged PR history check inconclusive)", "pr_unknown"),
+            ("PR status unknown (unusable merged PR head commit)", "pr_unknown"),
         ] {
             assert_eq!(preserve_reason(wording), want, "{wording}");
             assert!(PRESERVE_REASONS.contains(&preserve_reason(wording)));

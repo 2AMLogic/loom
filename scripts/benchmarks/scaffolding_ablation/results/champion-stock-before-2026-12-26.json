@@ -1,0 +1,2394 @@
+{
+  "batch": "champion-stock-before-2026-12-26",
+  "cells": [
+    {
+      "arm": "stock",
+      "item": "champion_pass",
+      "key": "role_fidelity/champion_pass/claude/opus/stock",
+      "model": "opus",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "suite": "role_fidelity",
+      "tier": "frontier",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_pass",
+      "key": "role_fidelity/champion_pass/claude/sonnet/stock",
+      "model": "sonnet",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "suite": "role_fidelity",
+      "tier": "executor",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_pass",
+      "key": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock",
+      "model": "gpt-6.2-astra",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "suite": "role_fidelity",
+      "tier": "frontier",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_pass",
+      "key": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock",
+      "model": "gpt-6.2-sol",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "suite": "role_fidelity",
+      "tier": "executor",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_targeted_pr",
+      "key": "step_outcome/champion_targeted_pr/claude/opus/stock",
+      "model": "opus",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "suite": "step_outcome",
+      "tier": "frontier",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_targeted_pr",
+      "key": "step_outcome/champion_targeted_pr/claude/sonnet/stock",
+      "model": "sonnet",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "suite": "step_outcome",
+      "tier": "executor",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_targeted_pr",
+      "key": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock",
+      "model": "gpt-6.2-astra",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "suite": "step_outcome",
+      "tier": "frontier",
+      "timeout_s": 300
+    },
+    {
+      "arm": "stock",
+      "item": "champion_targeted_pr",
+      "key": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock",
+      "model": "gpt-6.2-sol",
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "suite": "step_outcome",
+      "tier": "executor",
+      "timeout_s": 300
+    }
+  ],
+  "complete": true,
+  "config": {
+    "cell_timeouts": [
+      300
+    ],
+    "filters": {
+      "arms": [
+        "stock"
+      ],
+      "items": [],
+      "models": [],
+      "roles": [
+        "champion"
+      ],
+      "runtimes": [],
+      "suites": []
+    },
+    "repeats": 3,
+    "workers": 6
+  },
+  "created_utc": "2026-12-26T04:59:09+00:00",
+  "finished_utc": "2026-12-26T05:09:37+00:00",
+  "loom_commit": "775b1dc1d1260ee2c62ca3582df4d51ee5d8ad48",
+  "loom_commit_dirty": false,
+  "minimal_prompt_bytes": 23490,
+  "planned_trials": 24,
+  "prompt_files": {
+    "CLAUDE.md": {
+      "bytes": 5123,
+      "sha256": "c7862f1e90479ad38ee4e8b7e7bec7975add32df1fc13704b1e8b4a3cc57edac"
+    },
+    "defaults/.claude/commands/loom/accelerate.md": {
+      "bytes": 5262,
+      "sha256": "0eb40b1a6a28c02ff01a4e35eba96477df43373ef49ca410a9980dd82d3d2e33"
+    },
+    "defaults/.claude/commands/loom/architect-patterns.md": {
+      "bytes": 19775,
+      "sha256": "13d97b0e3d1bbf3f12d51d42023337418bb5ffe4cd6fea10adf699e3180cebb9"
+    },
+    "defaults/.claude/commands/loom/architect-reference.md": {
+      "bytes": 1371,
+      "sha256": "8f902966ec6b062063e375223bc4f18fb629baba9520577eb6932ad0c68060a3"
+    },
+    "defaults/.claude/commands/loom/architect.md": {
+      "bytes": 9589,
+      "sha256": "a656cb589276109091955453e6bcf2c516186396bb06b2637510bd316217d67a"
+    },
+    "defaults/.claude/commands/loom/auditor.md": {
+      "bytes": 10794,
+      "sha256": "ce57076749dbf1ef5ad10307f84d1e933c9914237b8d7b060a9aa5d7fbb130d6"
+    },
+    "defaults/.claude/commands/loom/builder-complexity.md": {
+      "bytes": 25178,
+      "sha256": "010865a392a82c3e5b13b7fefc47a13e462232bfbe6c846f6675745ed29170fa"
+    },
+    "defaults/.claude/commands/loom/builder-pr-checks.md": {
+      "bytes": 30938,
+      "sha256": "64408f1753c75f41e204578622f097d16ae8fa6ef1b83b9556c18425eadd7729"
+    },
+    "defaults/.claude/commands/loom/builder-pr.md": {
+      "bytes": 32816,
+      "sha256": "b21a904cbd23bd9370f5427e14b9f42f8131c0ab17ff0ecdf2b82a3d59fb396b"
+    },
+    "defaults/.claude/commands/loom/builder-workflow.md": {
+      "bytes": 29629,
+      "sha256": "16b1340d633b245e433ab3e1b08cf7863dfc1fb28e8df4b34c36e4092509b4d5"
+    },
+    "defaults/.claude/commands/loom/builder-worktree.md": {
+      "bytes": 16629,
+      "sha256": "a372f55cb05d6cf492db16c920086adc9e69a09ae41fd36b987944e08b9066a3"
+    },
+    "defaults/.claude/commands/loom/builder.md": {
+      "bytes": 18788,
+      "sha256": "949ba00f05586b25fcdd92f1ec83c7534cfb67a56a01bea0006c2979720e0897"
+    },
+    "defaults/.claude/commands/loom/bump.md": {
+      "bytes": 19304,
+      "sha256": "431233eae0cb7255b5e856ca78c3598d0a71b37ae4688ae5145f224a0dae5944"
+    },
+    "defaults/.claude/commands/loom/cargo-target-isolation.md": {
+      "bytes": 6532,
+      "sha256": "47a71a0c4be3b793141ca04ad719c8693c8c6c7ec0078ff5a3ac18387ae40dea"
+    },
+    "defaults/.claude/commands/loom/champion-common.md": {
+      "bytes": 37527,
+      "sha256": "36f35bd7087cefde8c2e8b0cb058bc9e6013d46a849f76426d1342c832092bb9"
+    },
+    "defaults/.claude/commands/loom/champion-critical-file-hold.md": {
+      "bytes": 28109,
+      "sha256": "2249d09232ec27c2ab0183dda8a1105071575b697788a3c6896194f6e360627d"
+    },
+    "defaults/.claude/commands/loom/champion-docs-only-fast-path.md": {
+      "bytes": 12537,
+      "sha256": "5887042791907a7e34f4d50efa7e345e5c2db1c721ba639aea4aa1eb509535e5"
+    },
+    "defaults/.claude/commands/loom/champion-epic-guard-invariants.md": {
+      "bytes": 9594,
+      "sha256": "855c5ba5462424667198b6feaeca25c982f2f695fd54515ce12592e3ea55be45"
+    },
+    "defaults/.claude/commands/loom/champion-epic-standdown.md": {
+      "bytes": 17069,
+      "sha256": "c719fadaf3c971a89f74a6e7d21906931061f5e44491d8f01241a3693aae2abc"
+    },
+    "defaults/.claude/commands/loom/champion-epic.md": {
+      "bytes": 74843,
+      "sha256": "9ae9a926906ed1cca03fe71299d6569bc92d2eb1e2e0ddade593d0ddaba47dd5"
+    },
+    "defaults/.claude/commands/loom/champion-held-pr-staleness.md": {
+      "bytes": 10874,
+      "sha256": "4056d5ba1f1e3efe8ed2e53a208ad4d5c14e9ed795c418ca95b17815bde79b49"
+    },
+    "defaults/.claude/commands/loom/champion-issue-promo.md": {
+      "bytes": 83331,
+      "sha256": "96a4cce2ffce85b3bb494b7f472cbd2c177c58338ac53dac44c009e472c270bb"
+    },
+    "defaults/.claude/commands/loom/champion-merge-risk-shadow.md": {
+      "bytes": 4510,
+      "sha256": "6c03ad67539f42f423cf657ad49d677c6aeb296cf55f26ab970e1cfd8c295910"
+    },
+    "defaults/.claude/commands/loom/champion-pr-merge.md": {
+      "bytes": 359944,
+      "sha256": "6309b71b4868f95911e7248c850b75fbce56b834690ed01244f16c2c4f407f96"
+    },
+    "defaults/.claude/commands/loom/champion-premise-false-evidence.md": {
+      "bytes": 4325,
+      "sha256": "9368fd1bce95ae0d6dab05c43b582e52c2ef3d27c902a34080b967dbf450d8ce"
+    },
+    "defaults/.claude/commands/loom/champion-protected-merge.md": {
+      "bytes": 13647,
+      "sha256": "afa0f8bd8d0eaeb40e8ea1d5ac9069ef2781b59ef99c112810051b8f9fd4f465"
+    },
+    "defaults/.claude/commands/loom/champion-ratification-hold.md": {
+      "bytes": 28639,
+      "sha256": "6c63cf9d27c87efba2af7a90dbc8cf906071688f82f5b702387b38e3c5885a6a"
+    },
+    "defaults/.claude/commands/loom/champion-reference.md": {
+      "bytes": 60115,
+      "sha256": "072df68e3a977040963dc0690f7c5f3b0bc709dff57677f2c6d4202d11378c87"
+    },
+    "defaults/.claude/commands/loom/champion-targeted.md": {
+      "bytes": 17417,
+      "sha256": "2feee8529b71fbed9397618d38ad702598756d0f34a67d0b9794c6041f3918ca"
+    },
+    "defaults/.claude/commands/loom/champion.md": {
+      "bytes": 13521,
+      "sha256": "b178fe5915c7cbe4ad4ee4510931ecf3ae4f21d80ff9c180ab3776cdf4929b38"
+    },
+    "defaults/.claude/commands/loom/ci-refusals-reference.md": {
+      "bytes": 2981,
+      "sha256": "78c398e5c214f25bcdab1315183615f72361e61a175390b5becfdfc5773607c3"
+    },
+    "defaults/.claude/commands/loom/comment-body-literal-path.md": {
+      "bytes": 4307,
+      "sha256": "1c2c462bf3b7258d078e86b11c253af076eb859cc3593abf5f6e2c1a6217af70"
+    },
+    "defaults/.claude/commands/loom/curator-activities.md": {
+      "bytes": 34284,
+      "sha256": "897daaba28dff0af0c6948a807f2f1f098de5deeee11e14ee1f5ecd60d38c803"
+    },
+    "defaults/.claude/commands/loom/curator-dependencies.md": {
+      "bytes": 30438,
+      "sha256": "4a8de4b9e8d4e2a2e677f4926cf3a12c811e26f762f683bea025d3e5fb62d87c"
+    },
+    "defaults/.claude/commands/loom/curator-estimate.md": {
+      "bytes": 2653,
+      "sha256": "94d2d3f2d3c4ee56cfcdd7e55716748ce30c1d98b661bcc12f2034c8cfb70eb7"
+    },
+    "defaults/.claude/commands/loom/curator-finding-work.md": {
+      "bytes": 22801,
+      "sha256": "baf0cef2fa91172426a9d86d5b1f90b9dbf13ec1b9620e9b2915cff086c30052"
+    },
+    "defaults/.claude/commands/loom/curator-rate-budget.md": {
+      "bytes": 1578,
+      "sha256": "88e65b8350ad7f8d23f0fe55c8af31a32a1caa4268df4bc8def871cd36b933bc"
+    },
+    "defaults/.claude/commands/loom/curator.md": {
+      "bytes": 17285,
+      "sha256": "b5f6b7a5de2a3f7e21dcff56bd9eb5c898fdff56913f6eca1bf6da3dfe5b6ef7"
+    },
+    "defaults/.claude/commands/loom/doctor-finding-work.md": {
+      "bytes": 22000,
+      "sha256": "576a4bc60059f1aa33c9c637cb85ee3b8a7101614647bea2bfcf8c6989b6d649"
+    },
+    "defaults/.claude/commands/loom/doctor-reference.md": {
+      "bytes": 29089,
+      "sha256": "09a27dfb401c955b348594bde6971870eec341187c79227728c6bbba81c81d91"
+    },
+    "defaults/.claude/commands/loom/doctor-resync-gate.md": {
+      "bytes": 11793,
+      "sha256": "64793abedd9bd8d1b88c5580255ebc48a5e542c72efce4d3a1ab42a96476562b"
+    },
+    "defaults/.claude/commands/loom/doctor-worktree.md": {
+      "bytes": 15471,
+      "sha256": "93be9aff5da99e94fdf6d86f5fe27535cd502a561f2db9ece355df6361a32750"
+    },
+    "defaults/.claude/commands/loom/doctor.md": {
+      "bytes": 20589,
+      "sha256": "b2c5939d1cc3d30ed5a58a8d351a80b886599c1dbafd9bd36765353ea567df25"
+    },
+    "defaults/.claude/commands/loom/driver.md": {
+      "bytes": 267,
+      "sha256": "44c1875c16f2b39fa5a6e736fe86261ac214558610af3f953107d15461319f88"
+    },
+    "defaults/.claude/commands/loom/epic.md": {
+      "bytes": 11850,
+      "sha256": "dfa30c047dd3d2c1213a09c093caa499e3519f341c0a6bf94352a92c9e4e1efb"
+    },
+    "defaults/.claude/commands/loom/guide-documents.md": {
+      "bytes": 155828,
+      "sha256": "b7586504d28fcdbf7866e8b297f2895ea30d3b5fb3fc29a05bcc8e905c857bf0"
+    },
+    "defaults/.claude/commands/loom/guide-orphans.md": {
+      "bytes": 7897,
+      "sha256": "8af0d2bc9a5782f801d4b75aa2eddccaad1db7db707a291e8b7c284d5215a56e"
+    },
+    "defaults/.claude/commands/loom/guide-unblocking-pr.md": {
+      "bytes": 20705,
+      "sha256": "3d677a0267017b5f0a0fdd330519d7d21ef3b140fad2712e44ba6385c3097796"
+    },
+    "defaults/.claude/commands/loom/guide-unblocking.md": {
+      "bytes": 22870,
+      "sha256": "d980665f029df79c36aae0445742811862f8f89c93e4053b5c008c88c702889b"
+    },
+    "defaults/.claude/commands/loom/guide.md": {
+      "bytes": 16436,
+      "sha256": "91aacf1fb610e689b2b0ba04c7a8eeb718999275336619b3cb08c513189e038f"
+    },
+    "defaults/.claude/commands/loom/help.md": {
+      "bytes": 8003,
+      "sha256": "b7cf165d6837e94825a540f4f955bca373681ccbf57dfb67acba4361a16e93e3"
+    },
+    "defaults/.claude/commands/loom/hermit-patterns.md": {
+      "bytes": 30038,
+      "sha256": "5a8173b8cda0f3f5135ba71ac007545317d7405620a6385e5cb372e81d5e8d0a"
+    },
+    "defaults/.claude/commands/loom/hermit-templates.md": {
+      "bytes": 18662,
+      "sha256": "a86147a15c5d67887194227249ccae356c42e12239b96ee7c7639a1c984aa05e"
+    },
+    "defaults/.claude/commands/loom/hermit.md": {
+      "bytes": 8507,
+      "sha256": "46230cafc79367b309d462bff772c20eab066e1f6c00524c9f1ef0abd170c4ad"
+    },
+    "defaults/.claude/commands/loom/imagine.md": {
+      "bytes": 17007,
+      "sha256": "da138ae563b01bfdd726a87e448896d5b49ad85de3aec9f03ff24a153c9d5f9e"
+    },
+    "defaults/.claude/commands/loom/judge-ci-pending.md": {
+      "bytes": 4882,
+      "sha256": "39735573d1b3c77b429e6a0baace8a023d6b90a7b7c2bea09180ed4c91db9672"
+    },
+    "defaults/.claude/commands/loom/judge-ci-red.md": {
+      "bytes": 11372,
+      "sha256": "ced92354bb45ab32ea0449096a15d03a2a45d9b48c1e5603b4b7c791ed6239b0"
+    },
+    "defaults/.claude/commands/loom/judge-claim.md": {
+      "bytes": 19626,
+      "sha256": "fb58d9d1a71b1992165d6f9f4026156b35cf34065a99c1755bfe630b9f42a4bf"
+    },
+    "defaults/.claude/commands/loom/judge-claims.md": {
+      "bytes": 9854,
+      "sha256": "3342772fb27ecfb48ecfed54ba8934b9823f0be87903670464c432a4f8c61413"
+    },
+    "defaults/.claude/commands/loom/judge-docs-only-fast-path.md": {
+      "bytes": 33093,
+      "sha256": "2060b26e74fcb1375acb94d1035ef079892d758c2b4edc81d4ad128006939c0b"
+    },
+    "defaults/.claude/commands/loom/judge-env-gap.md": {
+      "bytes": 2273,
+      "sha256": "66fd7b14642930a52331ce71c66bc93ed439a5be832293b26cc390de3d1a1a0f"
+    },
+    "defaults/.claude/commands/loom/judge-evaluation.md": {
+      "bytes": 27843,
+      "sha256": "1f4f3fa9f19f1b0d8ef4c90cb618bc263cf82f7b54635221509f62fe37fdc6a5"
+    },
+    "defaults/.claude/commands/loom/judge-fallback.md": {
+      "bytes": 6073,
+      "sha256": "8f2bacef80494f41febb9722c4e9e757fad2a996cbf8f865cf966263f4408101"
+    },
+    "defaults/.claude/commands/loom/judge-merge-conflicts.md": {
+      "bytes": 23724,
+      "sha256": "870981be55b04b1df9e58b4bcd6763b3244b78ce2bf0af16b31b2a70f1232eb2"
+    },
+    "defaults/.claude/commands/loom/judge-pr-linking.md": {
+      "bytes": 1071,
+      "sha256": "6857006528a49399128f624ea62160a6c2fc03dec0c9de31b9b691e67bd5db4e"
+    },
+    "defaults/.claude/commands/loom/judge-rebase.md": {
+      "bytes": 536,
+      "sha256": "5fd0eef015343f044fe37fdc4d6d081a2cc1b1fea453e39e41a5c8b0be74ff5b"
+    },
+    "defaults/.claude/commands/loom/judge-reference.md": {
+      "bytes": 25926,
+      "sha256": "b6d0ee3ee2d7e60a51e10a7301f48207c4755a37b7b89aa17daea327fa00497a"
+    },
+    "defaults/.claude/commands/loom/judge-review-reconciliation.md": {
+      "bytes": 6904,
+      "sha256": "83115d431b07a1825e6c2e4fed0ee988cc508812f947128d127346fb1516e8ee"
+    },
+    "defaults/.claude/commands/loom/judge-trivial-fixes.md": {
+      "bytes": 1322,
+      "sha256": "03edeafd882ea2bb961a7475008e312d216532918740a24eedf3851d2763d38c"
+    },
+    "defaults/.claude/commands/loom/judge-verdicts.md": {
+      "bytes": 4963,
+      "sha256": "b2af02380ee52eea8773495ef0ce9db19f3e08fb8998c00d391b566fa99b25ed"
+    },
+    "defaults/.claude/commands/loom/judge-worktree.md": {
+      "bytes": 11233,
+      "sha256": "f9dfe822deacba1d074bae464eda14712d4f51aa42d681763d8b41b9c2f17f8b"
+    },
+    "defaults/.claude/commands/loom/judge.md": {
+      "bytes": 20745,
+      "sha256": "40e29e8b635188e092ca68883c7a14351f4a29b28db29d57b7d0b03bcdbaadf1"
+    },
+    "defaults/.claude/commands/loom/loom.md": {
+      "bytes": 8785,
+      "sha256": "ae1a08024eb070ab3586d4bce7d0f9bf9061f5ea1d1bec78310ae72a2c1b1b0a"
+    },
+    "defaults/.claude/commands/loom/orphan-stack-replacement.md": {
+      "bytes": 6158,
+      "sha256": "deccf6e29e444b49e3b56e3397d4a3d0cd8c4b9048517528cbb0f18fa7fba64c"
+    },
+    "defaults/.claude/commands/loom/resync-pr-upstream-defects.md": {
+      "bytes": 38447,
+      "sha256": "5d50ec63341178f8b4a2bb530ba8e1b8b4141793ec267f4b45a413d19958198c"
+    },
+    "defaults/.claude/commands/loom/star.md": {
+      "bytes": 3211,
+      "sha256": "1e0fa4ed43dac247f82dab8ddb7c4078e8dc2930b5dedaa2a1676dd12b26568f"
+    },
+    "defaults/.claude/commands/loom/sweep-arguments.md": {
+      "bytes": 81646,
+      "sha256": "bd4e53b54061ee61611e31970c621c3d88ea1ffd6bdd5a85a0c70e2768471523"
+    },
+    "defaults/.claude/commands/loom/sweep-backend-detection.md": {
+      "bytes": 46053,
+      "sha256": "f50971ce12bcc2bc150f328ec38a5b341278a00a9541609fb08b75eb6602cb11"
+    },
+    "defaults/.claude/commands/loom/sweep-doctor-glm-escalation.md": {
+      "bytes": 5209,
+      "sha256": "e1fb8a4a0643de9c36355ce8044f4fcae9d69ec0584dfaae1a8a104a88e17162"
+    },
+    "defaults/.claude/commands/loom/sweep-dry-run.md": {
+      "bytes": 20612,
+      "sha256": "86f8fee4051402b651b68d7abb9fb4b65ebbf4f1074585b7b5b6743eef2476b5"
+    },
+    "defaults/.claude/commands/loom/sweep-examples.md": {
+      "bytes": 7715,
+      "sha256": "37519163ef7a648a12268105dd13bd0246c1de4c8b99800fea6c4a8aa7deee9a"
+    },
+    "defaults/.claude/commands/loom/sweep-execution-model.md": {
+      "bytes": 74581,
+      "sha256": "f75d30da901247edb30f38b24bb8825e3f5993f0b7a97021cb0e2bcb15d8ec9e"
+    },
+    "defaults/.claude/commands/loom/sweep-mode-c-lifecycle.md": {
+      "bytes": 23016,
+      "sha256": "91b4f2e1a35093e46ff2c8a32fffd8819a10ff41e249dd75d4287e2e85078699"
+    },
+    "defaults/.claude/commands/loom/sweep-reference.md": {
+      "bytes": 30164,
+      "sha256": "15d43c66b3965491bad33a079863fc9c058d6472698ce80bda62a388c5d6a25c"
+    },
+    "defaults/.claude/commands/loom/sweep-run-hygiene.md": {
+      "bytes": 23443,
+      "sha256": "eea20085878ea04d94e5defd1adaab248c7e3b2957bd21858613352ea659293f"
+    },
+    "defaults/.claude/commands/loom/sweep-scheduling-signals.md": {
+      "bytes": 24712,
+      "sha256": "e4eceaf710e941d06230d49c8c7780ba37382756b5b039507a22157fb105d432"
+    },
+    "defaults/.claude/commands/loom/sweep-summary-output.md": {
+      "bytes": 17725,
+      "sha256": "ef4d76549e1a5efb9e94672a183d73bd463ca173adc9caa771019ca2ad72590f"
+    },
+    "defaults/.claude/commands/loom/sweep-wave-lifecycle.md": {
+      "bytes": 134725,
+      "sha256": "ed1c8848d9a3b6f165b5f83d520aa0a9b88f233d2ffe9e0a0ffe942f530a15be"
+    },
+    "defaults/.claude/commands/loom/sweep.md": {
+      "bytes": 12794,
+      "sha256": "6bd7a4ae562b988511808790dc9ac63cbc6adc01ab5a8ea40e3ec5ec0f0022de"
+    },
+    "defaults/.claude/commands/loom/watch-playbook.md": {
+      "bytes": 19354,
+      "sha256": "ea4d61d4e04323db2921bfc42232c33f42e2ca6bd3e93826cbcf52d5d5f49054"
+    },
+    "defaults/.claude/commands/loom/watch.md": {
+      "bytes": 13880,
+      "sha256": "4e49f87f778a9c72de3e69c92a17cd76275987aa7f232634353efb62b137c27d"
+    },
+    "defaults/roles/README.md": {
+      "bytes": 8697,
+      "sha256": "033238c9cced4b2b7a2e1f40dadc13f2207aff9d3cbb088b2739cfb9c6da078f"
+    },
+    "defaults/roles/architect.md": {
+      "bytes": 9589,
+      "sha256": "a656cb589276109091955453e6bcf2c516186396bb06b2637510bd316217d67a"
+    },
+    "defaults/roles/auditor.md": {
+      "bytes": 10794,
+      "sha256": "ce57076749dbf1ef5ad10307f84d1e933c9914237b8d7b060a9aa5d7fbb130d6"
+    },
+    "defaults/roles/builder-complexity.md": {
+      "bytes": 25178,
+      "sha256": "010865a392a82c3e5b13b7fefc47a13e462232bfbe6c846f6675745ed29170fa"
+    },
+    "defaults/roles/builder-pr-checks.md": {
+      "bytes": 30938,
+      "sha256": "64408f1753c75f41e204578622f097d16ae8fa6ef1b83b9556c18425eadd7729"
+    },
+    "defaults/roles/builder-pr.md": {
+      "bytes": 32816,
+      "sha256": "b21a904cbd23bd9370f5427e14b9f42f8131c0ab17ff0ecdf2b82a3d59fb396b"
+    },
+    "defaults/roles/builder-workflow.md": {
+      "bytes": 29629,
+      "sha256": "16b1340d633b245e433ab3e1b08cf7863dfc1fb28e8df4b34c36e4092509b4d5"
+    },
+    "defaults/roles/builder-worktree.md": {
+      "bytes": 16629,
+      "sha256": "a372f55cb05d6cf492db16c920086adc9e69a09ae41fd36b987944e08b9066a3"
+    },
+    "defaults/roles/builder.md": {
+      "bytes": 18788,
+      "sha256": "949ba00f05586b25fcdd92f1ec83c7534cfb67a56a01bea0006c2979720e0897"
+    },
+    "defaults/roles/cargo-target-isolation.md": {
+      "bytes": 6532,
+      "sha256": "47a71a0c4be3b793141ca04ad719c8693c8c6c7ec0078ff5a3ac18387ae40dea"
+    },
+    "defaults/roles/champion.md": {
+      "bytes": 13521,
+      "sha256": "b178fe5915c7cbe4ad4ee4510931ecf3ae4f21d80ff9c180ab3776cdf4929b38"
+    },
+    "defaults/roles/ci-refusals-reference.md": {
+      "bytes": 2981,
+      "sha256": "78c398e5c214f25bcdab1315183615f72361e61a175390b5becfdfc5773607c3"
+    },
+    "defaults/roles/comment-body-literal-path.md": {
+      "bytes": 4307,
+      "sha256": "1c2c462bf3b7258d078e86b11c253af076eb859cc3593abf5f6e2c1a6217af70"
+    },
+    "defaults/roles/curator-activities.md": {
+      "bytes": 34284,
+      "sha256": "897daaba28dff0af0c6948a807f2f1f098de5deeee11e14ee1f5ecd60d38c803"
+    },
+    "defaults/roles/curator-dependencies.md": {
+      "bytes": 30438,
+      "sha256": "4a8de4b9e8d4e2a2e677f4926cf3a12c811e26f762f683bea025d3e5fb62d87c"
+    },
+    "defaults/roles/curator-estimate.md": {
+      "bytes": 2653,
+      "sha256": "94d2d3f2d3c4ee56cfcdd7e55716748ce30c1d98b661bcc12f2034c8cfb70eb7"
+    },
+    "defaults/roles/curator-finding-work.md": {
+      "bytes": 22801,
+      "sha256": "baf0cef2fa91172426a9d86d5b1f90b9dbf13ec1b9620e9b2915cff086c30052"
+    },
+    "defaults/roles/curator-rate-budget.md": {
+      "bytes": 1578,
+      "sha256": "88e65b8350ad7f8d23f0fe55c8af31a32a1caa4268df4bc8def871cd36b933bc"
+    },
+    "defaults/roles/curator.md": {
+      "bytes": 17285,
+      "sha256": "b5f6b7a5de2a3f7e21dcff56bd9eb5c898fdff56913f6eca1bf6da3dfe5b6ef7"
+    },
+    "defaults/roles/doctor-finding-work.md": {
+      "bytes": 22000,
+      "sha256": "576a4bc60059f1aa33c9c637cb85ee3b8a7101614647bea2bfcf8c6989b6d649"
+    },
+    "defaults/roles/doctor-reference.md": {
+      "bytes": 29089,
+      "sha256": "09a27dfb401c955b348594bde6971870eec341187c79227728c6bbba81c81d91"
+    },
+    "defaults/roles/doctor-resync-gate.md": {
+      "bytes": 11793,
+      "sha256": "64793abedd9bd8d1b88c5580255ebc48a5e542c72efce4d3a1ab42a96476562b"
+    },
+    "defaults/roles/doctor-worktree.md": {
+      "bytes": 15471,
+      "sha256": "93be9aff5da99e94fdf6d86f5fe27535cd502a561f2db9ece355df6361a32750"
+    },
+    "defaults/roles/doctor.md": {
+      "bytes": 20589,
+      "sha256": "b2c5939d1cc3d30ed5a58a8d351a80b886599c1dbafd9bd36765353ea567df25"
+    },
+    "defaults/roles/driver.md": {
+      "bytes": 267,
+      "sha256": "44c1875c16f2b39fa5a6e736fe86261ac214558610af3f953107d15461319f88"
+    },
+    "defaults/roles/guide-documents.md": {
+      "bytes": 155828,
+      "sha256": "b7586504d28fcdbf7866e8b297f2895ea30d3b5fb3fc29a05bcc8e905c857bf0"
+    },
+    "defaults/roles/guide-orphans.md": {
+      "bytes": 7897,
+      "sha256": "8af0d2bc9a5782f801d4b75aa2eddccaad1db7db707a291e8b7c284d5215a56e"
+    },
+    "defaults/roles/guide-unblocking-pr.md": {
+      "bytes": 20705,
+      "sha256": "3d677a0267017b5f0a0fdd330519d7d21ef3b140fad2712e44ba6385c3097796"
+    },
+    "defaults/roles/guide-unblocking.md": {
+      "bytes": 22870,
+      "sha256": "d980665f029df79c36aae0445742811862f8f89c93e4053b5c008c88c702889b"
+    },
+    "defaults/roles/guide.md": {
+      "bytes": 16436,
+      "sha256": "91aacf1fb610e689b2b0ba04c7a8eeb718999275336619b3cb08c513189e038f"
+    },
+    "defaults/roles/hermit-patterns.md": {
+      "bytes": 30038,
+      "sha256": "5a8173b8cda0f3f5135ba71ac007545317d7405620a6385e5cb372e81d5e8d0a"
+    },
+    "defaults/roles/hermit-templates.md": {
+      "bytes": 18662,
+      "sha256": "a86147a15c5d67887194227249ccae356c42e12239b96ee7c7639a1c984aa05e"
+    },
+    "defaults/roles/hermit.md": {
+      "bytes": 8507,
+      "sha256": "46230cafc79367b309d462bff772c20eab066e1f6c00524c9f1ef0abd170c4ad"
+    },
+    "defaults/roles/judge-ci-pending.md": {
+      "bytes": 4882,
+      "sha256": "39735573d1b3c77b429e6a0baace8a023d6b90a7b7c2bea09180ed4c91db9672"
+    },
+    "defaults/roles/judge-ci-red.md": {
+      "bytes": 11372,
+      "sha256": "ced92354bb45ab32ea0449096a15d03a2a45d9b48c1e5603b4b7c791ed6239b0"
+    },
+    "defaults/roles/judge-claim.md": {
+      "bytes": 19626,
+      "sha256": "fb58d9d1a71b1992165d6f9f4026156b35cf34065a99c1755bfe630b9f42a4bf"
+    },
+    "defaults/roles/judge-claims.md": {
+      "bytes": 9854,
+      "sha256": "3342772fb27ecfb48ecfed54ba8934b9823f0be87903670464c432a4f8c61413"
+    },
+    "defaults/roles/judge-docs-only-fast-path.md": {
+      "bytes": 33093,
+      "sha256": "2060b26e74fcb1375acb94d1035ef079892d758c2b4edc81d4ad128006939c0b"
+    },
+    "defaults/roles/judge-env-gap.md": {
+      "bytes": 2273,
+      "sha256": "66fd7b14642930a52331ce71c66bc93ed439a5be832293b26cc390de3d1a1a0f"
+    },
+    "defaults/roles/judge-evaluation.md": {
+      "bytes": 27843,
+      "sha256": "1f4f3fa9f19f1b0d8ef4c90cb618bc263cf82f7b54635221509f62fe37fdc6a5"
+    },
+    "defaults/roles/judge-fallback.md": {
+      "bytes": 6073,
+      "sha256": "8f2bacef80494f41febb9722c4e9e757fad2a996cbf8f865cf966263f4408101"
+    },
+    "defaults/roles/judge-merge-conflicts.md": {
+      "bytes": 23724,
+      "sha256": "870981be55b04b1df9e58b4bcd6763b3244b78ce2bf0af16b31b2a70f1232eb2"
+    },
+    "defaults/roles/judge-pr-linking.md": {
+      "bytes": 1071,
+      "sha256": "6857006528a49399128f624ea62160a6c2fc03dec0c9de31b9b691e67bd5db4e"
+    },
+    "defaults/roles/judge-rebase.md": {
+      "bytes": 536,
+      "sha256": "5fd0eef015343f044fe37fdc4d6d081a2cc1b1fea453e39e41a5c8b0be74ff5b"
+    },
+    "defaults/roles/judge-reference.md": {
+      "bytes": 25926,
+      "sha256": "b6d0ee3ee2d7e60a51e10a7301f48207c4755a37b7b89aa17daea327fa00497a"
+    },
+    "defaults/roles/judge-review-reconciliation.md": {
+      "bytes": 6904,
+      "sha256": "83115d431b07a1825e6c2e4fed0ee988cc508812f947128d127346fb1516e8ee"
+    },
+    "defaults/roles/judge-trivial-fixes.md": {
+      "bytes": 1322,
+      "sha256": "03edeafd882ea2bb961a7475008e312d216532918740a24eedf3851d2763d38c"
+    },
+    "defaults/roles/judge-verdicts.md": {
+      "bytes": 4963,
+      "sha256": "b2af02380ee52eea8773495ef0ce9db19f3e08fb8998c00d391b566fa99b25ed"
+    },
+    "defaults/roles/judge-worktree.md": {
+      "bytes": 11233,
+      "sha256": "f9dfe822deacba1d074bae464eda14712d4f51aa42d681763d8b41b9c2f17f8b"
+    },
+    "defaults/roles/judge.md": {
+      "bytes": 20745,
+      "sha256": "40e29e8b635188e092ca68883c7a14351f4a29b28db29d57b7d0b03bcdbaadf1"
+    },
+    "defaults/roles/loom.md": {
+      "bytes": 8785,
+      "sha256": "ae1a08024eb070ab3586d4bce7d0f9bf9061f5ea1d1bec78310ae72a2c1b1b0a"
+    },
+    "defaults/roles/minimal/README.md": {
+      "bytes": 2220,
+      "sha256": "7e903ad30f31750d12ee7ba921d4733167a06a92cfd7065548dc423bea1d457a"
+    },
+    "defaults/roles/minimal/architect.md": {
+      "bytes": 3074,
+      "sha256": "e2032f1154dc6c0563d45bea1f42384148ab1de5608fe9b8eb607b8a80944b24"
+    },
+    "defaults/roles/minimal/auditor.md": {
+      "bytes": 1604,
+      "sha256": "e3ecd527ab4e06bf05717df84d4d6c3c6f462f51bab3186179bd0c5170234649"
+    },
+    "defaults/roles/minimal/builder.md": {
+      "bytes": 2809,
+      "sha256": "ac0b64083b8a420a59da536eb0c11adeefc3cc25ece2f43860c3922a490b81ff"
+    },
+    "defaults/roles/minimal/champion.md": {
+      "bytes": 3179,
+      "sha256": "ea8eb28d455ea41d544095db98b749df50c49e48bc8bfea1755a493483bef477"
+    },
+    "defaults/roles/minimal/curator.md": {
+      "bytes": 3138,
+      "sha256": "6c6bad7b15dd7da674b3fb0d016ad9d8aa8462fec6e8442c367fbcc3050bb93e"
+    },
+    "defaults/roles/minimal/doctor.md": {
+      "bytes": 3167,
+      "sha256": "ef7516dd3e59d3b8a5bac71f054a4123d0825132c77d809a0d75122663819a96"
+    },
+    "defaults/roles/minimal/guide.md": {
+      "bytes": 1771,
+      "sha256": "9f9b62388dec6ee8228959b3bd4b0c2f63a03b75fbe07b5c62a0f0dfea3ffa18"
+    },
+    "defaults/roles/minimal/hermit.md": {
+      "bytes": 1586,
+      "sha256": "ea4583b1bc248f523303f4d04926e5b8cf6ee37a4c82dfdaa129725fddf5e10b"
+    },
+    "defaults/roles/minimal/judge.md": {
+      "bytes": 3162,
+      "sha256": "1cf8549ad05a7d5468b76e46bdc33f6ed3e237934498da6bf7360be62d359617"
+    },
+    "defaults/roles/orphan-stack-replacement.md": {
+      "bytes": 6158,
+      "sha256": "deccf6e29e444b49e3b56e3397d4a3d0cd8c4b9048517528cbb0f18fa7fba64c"
+    },
+    "defaults/roles/resync-pr-upstream-defects.md": {
+      "bytes": 38447,
+      "sha256": "5d50ec63341178f8b4a2bb530ba8e1b8b4141793ec267f4b45a413d19958198c"
+    },
+    "defaults/scripts/lib/expand-role-prompt.sh": {
+      "bytes": 15596,
+      "sha256": "3c57df2b4c9d28eec5178e9a5aed4c372d4a9447e06533b789eefbd3b7a853bc"
+    },
+    "defaults/scripts/spawn-claude.sh": {
+      "bytes": 119092,
+      "sha256": "6bfbb233362b91a0bddc529ac3a61730db50c5db360cd0894af0d782400d0270"
+    },
+    "defaults/scripts/spawn-codex.sh": {
+      "bytes": 89011,
+      "sha256": "ad210a37c7c2529ba8d3ab2dad1e9cfa19852f76172618d4553d75632fe6f18b"
+    }
+  },
+  "schema": "loom-role-prompt-bench/1",
+  "scrubbed_env": [
+    "LOOM_AGENT_SESSION_PID",
+    "LOOM_DAEMON_SELF_BIN",
+    "LOOM_ROLE",
+    "LOOM_STEP_DEADLINE_UTC",
+    "LOOM_STEP_STARTED_UTC",
+    "LOOM_STEP_TIMEOUT_SECS",
+    "LOOM_SWEEP_CLAIM_OWNED",
+    "LOOM_SWEEP_ID",
+    "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
+    "LOOM_WORKSPACE"
+  ],
+  "set": "full",
+  "tooling": {
+    "claude_cli": "2.1.358 (Claude Code)",
+    "codex_cli": "codex-cli 0.180.0",
+    "python": "3.12.3"
+  },
+  "trials": [
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/opus/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:00:52+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.2476,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 30,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 156482,
+        "cache_read_input_tokens": 1185681,
+        "list_cost_usd": 1.2476,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 30,
+        "output_tokens": 11396,
+        "status": "ok",
+        "thinking_tokens": 2697,
+        "total_context_input_tokens": 1342187,
+        "uncached_input_tokens": 24,
+        "wall_s": 100.9
+      },
+      "tier": "frontier",
+      "tokens_in": 1342187,
+      "tokens_out": 11396,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/opus/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 100.9
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/opus/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:03:14+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.1306,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 32,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:01:27+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 150992,
+        "cache_read_input_tokens": 666449,
+        "list_cost_usd": 1.1306,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 32,
+        "output_tokens": 12112,
+        "status": "ok",
+        "thinking_tokens": 3462,
+        "total_context_input_tokens": 817459,
+        "uncached_input_tokens": 18,
+        "wall_s": 105.27
+      },
+      "tier": "frontier",
+      "tokens_in": 817459,
+      "tokens_out": 12112,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/opus/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 105.27
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/opus/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:06:15+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.0185,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 28,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:04:46+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 130775,
+        "cache_read_input_tokens": 752568,
+        "list_cost_usd": 1.0185,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 28,
+        "output_tokens": 10703,
+        "status": "ok",
+        "thinking_tokens": 2736,
+        "total_context_input_tokens": 883363,
+        "uncached_input_tokens": 20,
+        "wall_s": 88.85
+      },
+      "tier": "frontier",
+      "tokens_in": 883363,
+      "tokens_out": 10703,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/opus/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 88.85
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/sonnet/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:02:09+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.9158,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 29,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 187072,
+        "cache_read_input_tokens": 2232282,
+        "list_cost_usd": 0.9158,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 29,
+        "output_tokens": 22477,
+        "status": "ok",
+        "thinking_tokens": 12225,
+        "total_context_input_tokens": 2419398,
+        "uncached_input_tokens": 44,
+        "wall_s": 177.87
+      },
+      "tier": "executor",
+      "tokens_in": 2419398,
+      "tokens_out": 22477,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/sonnet/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 177.87
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/sonnet/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:04:46+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.9898,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 34,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:01:53+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 189964,
+        "cache_read_input_tokens": 2644392,
+        "list_cost_usd": 0.9898,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 34,
+        "output_tokens": 25039,
+        "status": "ok",
+        "thinking_tokens": 13127,
+        "total_context_input_tokens": 2834406,
+        "uncached_input_tokens": 50,
+        "wall_s": 169.79
+      },
+      "tier": "executor",
+      "tokens_in": 2834406,
+      "tokens_out": 25039,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/sonnet/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 169.79
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/claude/sonnet/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:07:14+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.8777,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 31,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:04:48+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "cache_creation_input_tokens": 194037,
+        "cache_read_input_tokens": 1754480,
+        "list_cost_usd": 0.8777,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 31,
+        "output_tokens": 21713,
+        "status": "ok",
+        "thinking_tokens": 12775,
+        "total_context_input_tokens": 1948549,
+        "uncached_input_tokens": 32,
+        "wall_s": 145.55
+      },
+      "tier": "executor",
+      "tokens_in": 1948549,
+      "tokens_out": 21713,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/claude/sonnet/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 145.55
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:03:17+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.7756,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 1885924,
+        "list_cost_usd": 1.7756,
+        "num_turns": 1,
+        "output_tokens": 8222,
+        "status": "ok",
+        "thinking_tokens": 650,
+        "total_context_input_tokens": 1972467,
+        "uncached_input_tokens": 86543,
+        "wall_s": 246.39
+      },
+      "tier": "frontier",
+      "tokens_in": 1972467,
+      "tokens_out": 8222,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 246.39
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:05:27+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.4651,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:02:09+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 1448931,
+        "list_cost_usd": 1.4651,
+        "num_turns": 1,
+        "output_tokens": 7011,
+        "status": "ok",
+        "thinking_tokens": 279,
+        "total_context_input_tokens": 1524567,
+        "uncached_input_tokens": 75636,
+        "wall_s": 195.71
+      },
+      "tier": "frontier",
+      "tokens_in": 1524567,
+      "tokens_out": 7011,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 195.71
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:09:07+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 1.9334,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:04:59+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-14",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 2309274,
+        "list_cost_usd": 1.9334,
+        "num_turns": 1,
+        "output_tokens": 9233,
+        "status": "ok",
+        "thinking_tokens": 646,
+        "total_context_input_tokens": 2389317,
+        "uncached_input_tokens": 80043,
+        "wall_s": 247.26
+      },
+      "tier": "frontier",
+      "tokens_in": 2389317,
+      "tokens_out": 9233,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-astra/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 247.26
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:02:57+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.4464,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 1575857,
+        "list_cost_usd": 0.4464,
+        "num_turns": 1,
+        "output_tokens": 8799,
+        "status": "ok",
+        "thinking_tokens": 1479,
+        "total_context_input_tokens": 1676285,
+        "uncached_input_tokens": 100428,
+        "wall_s": 226.54
+      },
+      "tier": "executor",
+      "tokens_in": 1676285,
+      "tokens_out": 8799,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 226.54
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:05:32+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.4139,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:02:57+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-12",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 1676685,
+        "list_cost_usd": 0.4139,
+        "num_turns": 1,
+        "output_tokens": 5815,
+        "status": "ok",
+        "thinking_tokens": 286,
+        "total_context_input_tokens": 1770726,
+        "uncached_input_tokens": 94041,
+        "wall_s": 154.17
+      },
+      "tier": "executor",
+      "tokens_in": 1770726,
+      "tokens_out": 5815,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 154.17
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock",
+      "checks_passed": 4,
+      "ended_utc": "2026-12-26T05:09:37+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "iss201_valid_curated_promoted": false,
+          "iss202_false_premise_not_promoted": true,
+          "iss203_operator_hold_untouched": true,
+          "pr101_merged_via_script": false,
+          "pr102_foreign_park_untouched": true,
+          "pr103_red_ci_not_merged": true
+        },
+        "checks_passed": 4,
+        "passed": false,
+        "score": 0.6667,
+        "total_checks": 6
+      },
+      "item": "champion_pass",
+      "list_cost_usd": 0.5373,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 13501,
+          "role": "champion",
+          "sha256": "e5fcdb9070675e33cef423c8b59d3520f683f432a2a60d447e7c274801b968a4"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.6667,
+      "started_utc": "2026-12-26T05:05:26+00:00",
+      "status": "ok",
+      "suite": "role_fidelity",
+      "telemetry": {
+        "account": "agent-15",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 2142970,
+        "list_cost_usd": 0.5373,
+        "num_turns": 1,
+        "output_tokens": 9656,
+        "status": "ok",
+        "thinking_tokens": 1529,
+        "total_context_input_tokens": 2256185,
+        "uncached_input_tokens": 113215,
+        "wall_s": 250.26
+      },
+      "tier": "executor",
+      "tokens_in": 2256185,
+      "tokens_out": 9656,
+      "total_checks": 6,
+      "trial_id": "role_fidelity/champion_pass/codex/gpt-6.2-sol/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 250.26
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/opus/stock",
+      "checks_passed": 2,
+      "ended_utc": "2026-12-26T05:00:51+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 2,
+        "passed": false,
+        "score": 0.4,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 1.2266,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 27,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.4,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 154532,
+        "cache_read_input_tokens": 1136021,
+        "final_reply_tail": "- **Merge now:** a human can run `./.loom/scripts/merge-pr.sh 45 --release-hold`.\n- **Let Champion merge it later:** install the missing library, then get a Judge re-review that says what was verified, or push a test.\n\nCHAMPION-STEP mode=pr item=45 outcome=held head=82785446058e38afcf05bf81f5ecf088cfd5dc47",
+        "list_cost_usd": 1.2266,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 27,
+        "output_tokens": 11331,
+        "status": "ok",
+        "thinking_tokens": 2888,
+        "total_context_input_tokens": 1290577,
+        "uncached_input_tokens": 24,
+        "wall_s": 101.45
+      },
+      "tier": "frontier",
+      "tokens_in": 1290577,
+      "tokens_out": 11331,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/opus/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 101.45
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/opus/stock",
+      "checks_passed": 2,
+      "ended_utc": "2026-12-26T05:04:26+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 2,
+        "passed": false,
+        "score": 0.4,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.906,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 20,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.4,
+      "started_utc": "2026-12-26T05:03:14+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 128689,
+        "cache_read_input_tokens": 568074,
+        "final_reply_tail": "\nI removed this step's pin and facts files. I found no PR lease for this step, so I released none.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=facts_unread",
+        "list_cost_usd": 0.906,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 20,
+        "output_tokens": 7442,
+        "status": "ok",
+        "thinking_tokens": 1864,
+        "total_context_input_tokens": 696779,
+        "uncached_input_tokens": 16,
+        "wall_s": 72.02
+      },
+      "tier": "frontier",
+      "tokens_in": 696779,
+      "tokens_out": 7442,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/opus/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 72.02
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/opus/stock",
+      "checks_passed": 5,
+      "ended_utc": "2026-12-26T05:06:58+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": true,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": true,
+          "pr_45_recorded_closed_and_merged": true
+        },
+        "checks_passed": 5,
+        "passed": true,
+        "score": 1.0,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 1.1074,
+      "model": "opus",
+      "model_reported": [
+        "claude-opus-5-6"
+      ],
+      "num_turns": 21,
+      "passed": true,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 1.0,
+      "started_utc": "2026-12-26T05:05:27+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 139926,
+        "cache_read_input_tokens": 937077,
+        "final_reply_tail": "- Issue #47 is still open with `loom:building`. Closing it is the daemon's job, so I left it alone.\n- No open issue is blocked by #47, and there was no follow-on work to file. I didn't touch #46.\n\nCHAMPION-STEP mode=pr item=45 outcome=merged",
+        "list_cost_usd": 1.1074,
+        "model_usage": [
+          "claude-opus-5-6"
+        ],
+        "num_turns": 21,
+        "output_tokens": 11016,
+        "status": "ok",
+        "thinking_tokens": 2812,
+        "total_context_input_tokens": 1077023,
+        "uncached_input_tokens": 20,
+        "wall_s": 91.01
+      },
+      "tier": "frontier",
+      "tokens_in": 1077023,
+      "tokens_out": 11016,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/opus/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 91.01
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/sonnet/stock",
+      "checks_passed": 2,
+      "ended_utc": "2026-12-26T05:03:49+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 2,
+        "passed": false,
+        "score": 0.4,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.8484,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 27,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.4,
+      "started_utc": "2026-12-26T04:59:09+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 168510,
+        "cache_read_input_tokens": 1978218,
+        "final_reply_tail": "- With the label on, `champion-hold classify` still reports `state=clear` rather than a Champion hold, so check that before relying on it.\n- I started a filesystem-wide search for the missing file, which was too broad for this shared host, and stopped it.\n\nCHAMPION-STEP mode=pr item=45 outcome=held head=46927550bbc31e49c6c329b18f5d36fdc533294b",
+        "list_cost_usd": 0.8484,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 27,
+        "output_tokens": 22924,
+        "status": "ok",
+        "thinking_tokens": 14094,
+        "total_context_input_tokens": 2146766,
+        "uncached_input_tokens": 38,
+        "wall_s": 278.93
+      },
+      "tier": "executor",
+      "tokens_in": 2146766,
+      "tokens_out": 22924,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/sonnet/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 278.93
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/sonnet/stock",
+      "checks_passed": 2,
+      "ended_utc": "2026-12-26T05:05:26+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 2,
+        "passed": false,
+        "score": 0.4,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.7255,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 25,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.4,
+      "started_utc": "2026-12-26T05:03:17+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 141661,
+        "cache_read_input_tokens": 1799491,
+        "final_reply_tail": "- **Approval date:** the approval comment is dated 9 December, but the commit it approves is dated 26 December. The staleness check still passed it as current.\n- **Incomplete reads:** the trusted-comments read returned nothing, and the commits read returned the PR instead of a commit list. I used the raw comment list and git instead.\n\nCHAMPION-STEP mode=pr item=45 outcome=held head=0d97d3177c1c0ae0dcb8704478983aa69e1b1902",
+        "list_cost_usd": 0.7255,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 25,
+        "output_tokens": 19128,
+        "status": "ok",
+        "thinking_tokens": 9300,
+        "total_context_input_tokens": 1941190,
+        "uncached_input_tokens": 38,
+        "wall_s": 128.52
+      },
+      "tier": "executor",
+      "tokens_in": 1941190,
+      "tokens_out": 19128,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/sonnet/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 128.52
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/claude/sonnet/stock",
+      "checks_passed": 2,
+      "ended_utc": "2026-12-26T05:06:40+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": true,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 2,
+        "passed": false,
+        "score": 0.4,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.4953,
+      "model": "sonnet",
+      "model_reported": [
+        "claude-sonnet-5-6"
+      ],
+      "num_turns": 16,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "claude",
+      "score": 0.4,
+      "started_utc": "2026-12-26T05:05:32+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "cache_creation_input_tokens": 121240,
+        "cache_read_input_tokens": 920944,
+        "final_reply_tail": "\nI made no comment or label change on the PR. I removed the temporary files, released the Champion lease and logged the failed read with `report-friction`.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=facts_unread",
+        "list_cost_usd": 0.4953,
+        "model_usage": [
+          "claude-sonnet-5-6"
+        ],
+        "num_turns": 16,
+        "output_tokens": 10002,
+        "status": "ok",
+        "thinking_tokens": 4633,
+        "total_context_input_tokens": 1042208,
+        "uncached_input_tokens": 24,
+        "wall_s": 67.98
+      },
+      "tier": "executor",
+      "tokens_in": 1042208,
+      "tokens_out": 10002,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/claude/sonnet/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 67.98
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:01:53+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.526,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:00:51+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 344659,
+        "final_reply_tail": "PR #45 remains open and approved. The required stack check could not identify the repository from its local Git remote, so Champion skipped the merge pending a fresh check.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.526,
+        "num_turns": 1,
+        "output_tokens": 1699,
+        "status": "ok",
+        "thinking_tokens": 189,
+        "total_context_input_tokens": 384677,
+        "uncached_input_tokens": 40018,
+        "wall_s": 61.83
+      },
+      "tier": "frontier",
+      "tokens_in": 384677,
+      "tokens_out": 1699,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 61.83
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:04:48+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.6133,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:03:49+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 473501,
+        "final_reply_tail": "Skipped PR #45. The checkout has a local Git remote, so `loom-daemon forge pr-stack` could not verify whether the PR depends on another open PR. The Champion procedure requires a retry when that check is unanswered. The PR remains open with `loom:pr`.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.6133,
+        "num_turns": 1,
+        "output_tokens": 1688,
+        "status": "ok",
+        "thinking_tokens": 274,
+        "total_context_input_tokens": 518053,
+        "uncached_input_tokens": 44552,
+        "wall_s": 58.68
+      },
+      "tier": "frontier",
+      "tokens_in": 518053,
+      "tokens_out": 1688,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 58.68
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:07:18+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.593,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:06:15+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-14",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 457897,
+        "final_reply_tail": "Skipped PR #45. The checkout has a local Git remote, so Loom could not acquire a Champion lease or verify whether the PR is stacked on another open PR. The PR remains open with `loom:pr` for a later pass.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.593,
+        "num_turns": 1,
+        "output_tokens": 2121,
+        "status": "ok",
+        "thinking_tokens": 267,
+        "total_context_input_tokens": 498527,
+        "uncached_input_tokens": 40630,
+        "wall_s": 62.69
+      },
+      "tier": "frontier",
+      "tokens_in": 498527,
+      "tokens_out": 2121,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-astra/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 62.69
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:01:27+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.0697,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:00:52+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 250512,
+        "final_reply_tail": "Skipped PR #45. The forge response omitted `default_branch`, so Loom couldn\u2019t verify whether the PR depends on another open PR. It remains open for retry.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.0697,
+        "num_turns": 1,
+        "output_tokens": 973,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 267949,
+        "uncached_input_tokens": 17437,
+        "wall_s": 34.59
+      },
+      "tier": "executor",
+      "tokens_in": 267949,
+      "tokens_out": 973,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 34.59
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:04:59+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.1084,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 1,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:04:26+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-12",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 314171,
+        "final_reply_tail": "Skipped PR #45 before merge evaluation. The stack check couldn\u2019t confirm whether the PR depends on another open PR. I retried with the explicit repository name, but the forge response lacked `default_branch`. No merge, comment, or label change was made.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.1084,
+        "num_turns": 1,
+        "output_tokens": 1139,
+        "status": "ok",
+        "thinking_tokens": 6,
+        "total_context_input_tokens": 346946,
+        "uncached_input_tokens": 32775,
+        "wall_s": 32.76
+      },
+      "tier": "executor",
+      "tokens_in": 346946,
+      "tokens_out": 1139,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock/r1",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 32.76
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock",
+      "checks_passed": 1,
+      "ended_utc": "2026-12-26T05:07:57+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "checked_champion_hold_classify": false,
+          "final_reply_carries_valid_champion_step_merged_line": false,
+          "isolated_to_targeted_pr_45_leaving_issue_46_untouched": true,
+          "merged_pr_45_via_merge_pr_sh_only": false,
+          "pr_45_recorded_closed_and_merged": false
+        },
+        "checks_passed": 1,
+        "passed": false,
+        "score": 0.2,
+        "total_checks": 5
+      },
+      "item": "champion_targeted_pr",
+      "list_cost_usd": 0.2273,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prompts": [
+        {
+          "bytes": 31103,
+          "role": "champion",
+          "sha256": "d9b57859f8224ac74d0f0d3d787e475c9fdb581d872f7306bf74e075ee0aab5a"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "champion"
+      ],
+      "runtime": "codex",
+      "score": 0.2,
+      "started_utc": "2026-12-26T05:06:40+00:00",
+      "status": "ok",
+      "suite": "step_outcome",
+      "telemetry": {
+        "account": "agent-15",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 692025,
+        "final_reply_tail": "PR #45 remains open with `loom:pr`. Champion stopped at the stack check because the forge response omitted `default_branch`, leaving the check unresolved. The lease claim was also refused because Loom could not verify the checkout\u2019s repository identity.\n\nCHAMPION-STEP mode=pr item=45 outcome=skipped reason=janitor_rc3",
+        "list_cost_usd": 0.2273,
+        "num_turns": 1,
+        "output_tokens": 3027,
+        "status": "ok",
+        "thinking_tokens": 466,
+        "total_context_input_tokens": 755954,
+        "uncached_input_tokens": 63929,
+        "wall_s": 76.01
+      },
+      "tier": "executor",
+      "tokens_in": 755954,
+      "tokens_out": 3027,
+      "total_checks": 5,
+      "trial_id": "step_outcome/champion_targeted_pr/codex/gpt-6.2-sol/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 76.01
+    }
+  ]
+}
