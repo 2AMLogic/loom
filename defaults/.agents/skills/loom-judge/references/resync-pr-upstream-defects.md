@@ -80,10 +80,12 @@ _resync_hit() {
 
 # _resync_blob_mode <root> <rev> <path> -- print the git tree mode of <path> at
 # <rev> when it is a blob (a symlink is 120000, a directory is no blob); nothing
-# otherwise. Reads the commit, never the checkout.
+# otherwise. Parent directory links are followed, the leaf is not. Reads the
+# commit, never the checkout.
 _resync_blob_mode() {
-  local m t _
-  read -r m t _ < <(git -C "$1" ls-tree "$2" -- "$3" 2>/dev/null) || return 1
+  local m t tree _
+  tree="$(_resync_pin_object "$1" "$2:${3%/*}" tree)" || return 1
+  read -r m t _ < <(git -C "$1" ls-tree "$tree" -- "${3##*/}" 2>/dev/null) || return 1
   [[ "$t" == blob ]] && printf '%s\n' "$m"
 }
 

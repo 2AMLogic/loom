@@ -476,6 +476,27 @@ JSON
         assert_eq MANAGED "$(cls_of "$OUT" .claude/settings.json)" "a wired script that differs from the release but is pinned ($hookpin) -> MANAGED"
         assert_eq clean "$(last "$OUT")" "$hookpin: the diff is clean"
     done
+    # The installer also works through a committed `.loom -> managed` link, so
+    # the pinned hook's mode is read through it in both commits.
+    pinned_copy pinned-linked "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    hk="$WORKDIR/hp-pinned-linked"
+    # relink <rev> -- print <rev> rewritten with .loom/ moved behind a link.
+    relink() {
+        local idx="$WORKDIR/link-index" mode oid path link tree
+        rm -f "$idx"; GIT_INDEX_FILE="$idx" git -C "$hk" read-tree "$1"
+        while IFS=$' \t' read -r mode _ oid path; do
+            GIT_INDEX_FILE="$idx" git -C "$hk" update-index --force-remove "$path"
+            GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "$mode,$oid,managed/${path#.loom/}"
+        done < <(git -C "$hk" ls-tree -r "$1" -- .loom)
+        link="$(printf managed | git -C "$hk" hash-object -w --stdin)"
+        GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "120000,$link,.loom"
+        tree="$(GIT_INDEX_FILE="$idx" git -C "$hk" write-tree)"
+        git -C "$hk" -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$BASE" -m linked
+    }
+    relink "$(<"$WORKDIR/hp-pinned-linked.base")" > "$WORKDIR/hp-pinned-linked.base"
+    git -C "$hk" update-ref HEAD "$(relink HEAD)"
+    mv "$hk/.loom" "$hk/managed"; ln -s managed "$hk/.loom"
+    assert_eq MANAGED "$(cls_of "$(swp pinned-linked "$SETLIST")" .claude/settings.json)" "a pinned hook under a linked .loom -> MANAGED"
     pinned_copy pinned "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
     # Simulate a release read error for this otherwise admissible pinned hook.
     OUT="$(

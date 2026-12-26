@@ -1000,6 +1000,24 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
 }
 
 #[test]
+fn a_pinned_settings_json_is_not_waived_in_either_mode() {
+    let mut pinned_both = pinned_hook_pr();
+    pin(&mut pinned_both, &format!("hooks/{PINNED}\n{SETTINGS}"));
+    // Pinned at the base only: the installer starting there skips the file.
+    let mut base_only = pinned_hook_pr();
+    base_only.texts.push((
+        crate::resync_pin::IGNORE_FILE.into(),
+        BASE.into(),
+        Some(format!("hooks/{PINNED}\n{SETTINGS}\n")),
+    ));
+    base_only.set_pin_file(&format!("hooks/{PINNED}\n"));
+    for f in [pinned_both, base_only] {
+        holds(&f, ".claude/settings.json is pinned");
+        assert_ne!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
+    }
+}
+
+#[test]
 fn incomplete_settings_replay_holds_when_a_present_hook_lacks_provenance() {
     let mut f = pinned_hook_pr();
     pin(&mut f, &format!("hooks/{PINNED}"));

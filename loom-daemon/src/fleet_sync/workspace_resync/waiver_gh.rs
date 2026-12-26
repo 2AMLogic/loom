@@ -223,6 +223,28 @@ fn encode_path(path: &str) -> String {
         .join("/")
 }
 
+impl Gh<'_> {
+    fn read_tree(&self, tree: &str) -> Result<Value, String> {
+        self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))
+    }
+
+    fn read_blob(&self, oid: &str) -> Result<String, String> {
+        self.gh_utf8(
+            "resync_waiver.resync_ignore",
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                &format!("repos/{}/git/blobs/{oid}", self.nwo),
+            ],
+        )
+    }
+
+    fn hook_entry(&self, path: &str, sha: &str) -> Result<Option<TreeEntry>, String> {
+        linked_entry(sha, path, false, |tree| self.read_tree(tree), |oid| self.read_blob(oid))
+    }
+}
+
 impl Source for Gh<'_> {
     fn pr(&self, number: u32) -> Result<Pr, String> {
         let v = self.json("resync_waiver.pr", &format!("repos/{}/pulls/{number}", self.nwo))?;
@@ -402,29 +424,9 @@ impl Source for Gh<'_> {
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
         if path == crate::resync_pin::IGNORE_FILE {
-            let read_blob = |oid: &str| {
-                self.gh_utf8(
-                    "resync_waiver.resync_ignore",
-                    &[
-                        "api",
-                        "-H",
-                        "Accept: application/vnd.github.raw+json",
-                        &format!("repos/{}/git/blobs/{oid}", self.nwo),
-                    ],
-                )
-            };
-            return pin_blob(
-                sha,
-                |tree| {
-                    self.json(
-                        "resync_waiver.repo_mode",
-                        &format!("repos/{}/git/trees/{tree}", self.nwo),
-                    )
-                },
-                read_blob,
-            )?
-            .map(|oid| read_blob(&oid))
-            .transpose();
+            return pin_blob(sha, |tree| self.read_tree(tree), |oid| self.read_blob(oid))?
+                .map(|oid| self.read_blob(&oid))
+                .transpose();
         }
         self.optional_get(
             "resync_waiver.repo_text",
@@ -455,6 +457,17 @@ impl Source for Gh<'_> {
             self.json("resync_waiver.repo_mode", &format!("repos/{}/git/trees/{tree}", self.nwo))
         })
     }
+
+    fn hook_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .hook_entry(path, sha)?
+            .filter(|e| e.kind == "blob")
+            .map(|e| e.sha))
+    }
+
+    fn hook_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        Ok(self.hook_entry(path, sha)?.map(|e| e.mode))
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -480,17 +493,20 @@ fn tree_entry(listing: Value, name: &str) -> Result<Option<TreeEntry>, String> {
     Ok(listing.tree.into_iter().find(|e| e.path == name))
 }
 
-/// Resolve the pin file inside the given commit, like Git's
-/// `cat-file --follow-symlinks`. Only a regular file supplies pin contents.
-fn pin_blob(
+/// Resolve `path` inside the given commit, like Git's
+/// `cat-file --follow-symlinks`. A link among the parent directories is
+/// always followed; the leaf only with `follow_leaf`.
+fn linked_entry(
     root: &str,
+    path: &str,
+    follow_leaf: bool,
     mut read_tree: impl FnMut(&str) -> Result<Value, String>,
     mut read_link: impl FnMut(&str) -> Result<String, String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<TreeEntry>, String> {
     let mut dirs = vec![root.to_string()];
     // Only components introduced by a link must exist. Once a linked .loom
-    // directory resolves, its listing can still omit the optional pin file.
-    let mut pending: Vec<_> = crate::resync_pin::IGNORE_FILE
+    // directory resolves, its listing can still omit the optional leaf.
+    let mut pending: Vec<_> = path
         .rsplit('/')
         .map(|name| (name.to_owned(), false))
         .collect();
@@ -500,7 +516,7 @@ fn pin_blob(
             "" | "." => continue,
             ".." => {
                 if dirs.len() == 1 {
-                    return Err("pin file symlink leaves the commit tree".into());
+                    return Err(format!("{path}: symlink leaves the commit tree"));
                 }
                 dirs.pop();
                 continue;
@@ -510,7 +526,7 @@ fn pin_blob(
         let tree = dirs.last().expect("root tree is always in the stack");
         let Some(entry) = tree_entry(read_tree(tree)?, &name)? else {
             return if required {
-                Err("pin file symlink is dangling".into())
+                Err(format!("{path}: symlink is dangling"))
             } else {
                 Ok(None)
             };
@@ -518,26 +534,41 @@ fn pin_blob(
         if entry.sha.is_empty() {
             return Err(format!("git tree entry {name} lacks an object ID"));
         }
+        if pending.is_empty() && !(follow_leaf && entry.mode == SYMLINK_MODE) {
+            return Ok(Some(entry));
+        }
         match (entry.kind.as_str(), entry.mode.as_str()) {
             ("tree", "040000") => dirs.push(entry.sha),
             ("blob", SYMLINK_MODE) => {
                 links += 1;
                 if links > 40 {
-                    return Err("too many symlinks resolving the pin file".into());
+                    return Err(format!("{path}: too many symlinks"));
                 }
                 let target = read_link(&entry.sha)?;
                 if target.is_empty() || target.starts_with('/') || target.contains('\0') {
-                    return Err(
-                        "pin file symlink has an invalid target within the commit tree".into()
-                    );
+                    return Err(format!("{path}: symlink has an invalid target"));
                 }
                 pending.extend(target.rsplit('/').map(|name| (name.to_owned(), true)));
             }
-            ("blob", "100644" | "100755") if pending.is_empty() => return Ok(Some(entry.sha)),
-            _ => return Err("pin file does not resolve to a regular file".into()),
+            _ => return Err(format!("cannot traverse tree entry {name}")),
         }
     }
-    Err("pin file does not resolve to a regular file".into())
+    Err(format!("{path}: does not resolve to a tree entry"))
+}
+
+/// The committed pin file's blob. Only a regular file supplies pin contents.
+fn pin_blob(
+    root: &str,
+    read_tree: impl FnMut(&str) -> Result<Value, String>,
+    read_link: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    match linked_entry(root, crate::resync_pin::IGNORE_FILE, true, read_tree, read_link)? {
+        None => Ok(None),
+        Some(e) if e.kind == "blob" && matches!(e.mode.as_str(), "100644" | "100755") => {
+            Ok(Some(e.sha))
+        }
+        Some(_) => Err("pin file does not resolve to a regular file".into()),
+    }
 }
 
 /// Follow the tagged or base tree one directory at a time. Only a complete
@@ -768,7 +799,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{pin_blob, tree_mode, Gh, Source};
+    use super::{linked_entry, pin_blob, tree_mode, Gh, Source};
     use serde_json::json;
     use serial_test::serial;
 
@@ -872,7 +903,7 @@ exit 1
         assert_eq!(resolve(json!([])), Ok(None));
         let link =
             json!({"path": "resync-ignore", "type": "blob", "mode": "120000", "sha": "pin-link"});
-        assert_eq!(resolve(json!([link])), Err("pin file symlink is dangling".into()));
+        assert_eq!(resolve(json!([link])), Err(".loom/resync-ignore: symlink is dangling".into()));
         let file = json!({"path": "pins.txt", "type": "blob", "mode": "100644", "sha": "pin"});
         assert_eq!(resolve(json!([link, file])), Ok(Some("pin".into())));
     }
@@ -908,5 +939,36 @@ exit 1
         ] {
             assert!(resolve(target).is_err(), "{target}");
         }
+    }
+
+    #[test]
+    fn a_hook_under_a_linked_directory_resolves_but_its_own_link_does_not() {
+        let entry = |path: &str| {
+            linked_entry(
+                "head",
+                path,
+                false,
+                |tree| match tree {
+                    "head" => Ok(json!({"truncated": false, "tree": [
+                        {"path": ".loom", "type": "blob", "mode": "120000", "sha": "dir-link"},
+                        {"path": "managed", "type": "tree", "mode": "040000", "sha": "managed"}
+                    ]})),
+                    "managed" => Ok(json!({"truncated": false, "tree": [
+                        {"path": "hooks", "type": "tree", "mode": "040000", "sha": "hooks"}
+                    ]})),
+                    "hooks" => Ok(json!({"truncated": false, "tree": [
+                        {"path": "a.sh", "type": "blob", "mode": "100755", "sha": "a"},
+                        {"path": "l.sh", "type": "blob", "mode": "120000", "sha": "l"}
+                    ]})),
+                    _ => Err(format!("unexpected tree {tree}")),
+                },
+                |_| Ok("managed".into()),
+            )
+            .map(|e| e.map(|e| (e.mode, e.sha)))
+        };
+        let found = |mode: &str, sha: &str| Ok(Some((mode.to_string(), sha.to_string())));
+        assert_eq!(entry(".loom/hooks/a.sh"), found("100755", "a"));
+        assert_eq!(entry(".loom/hooks/l.sh"), found("120000", "l"));
+        assert_eq!(entry(".loom/hooks/absent.sh"), Ok(None));
     }
 }

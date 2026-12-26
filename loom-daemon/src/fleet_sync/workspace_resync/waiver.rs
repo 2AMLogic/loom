@@ -525,6 +525,16 @@ pub trait Source {
     /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
     /// that path. `Err` on any other failure.
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// [`Source::repo_blob`] for a hook script: parent directory links inside
+    /// the commit are followed, the leaf is not (a linked leaf yields the
+    /// link's own blob).
+    fn hook_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        self.repo_blob(path, sha)
+    }
+    /// [`Source::repo_mode`] with parent directory links followed likewise.
+    fn hook_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        self.repo_mode(path, sha)
+    }
 }
 
 /// What the proof concluded.
@@ -695,7 +705,7 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     // Absent, an entry runs its script directly (checked below); present, the
     // launcher every entry routes through must be the tag's.
     if let Some(sha) = src
-        .repo_blob(LAUNCHER, head)
+        .hook_blob(LAUNCHER, head)
         .map_err(|e| format!("{LAUNCHER} unreadable at head: {e}"))?
     {
         match src.upstream_blob(Kind::Loom, &defaults_hook("hook-wiring.sh"), tag) {
@@ -719,6 +729,16 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     // otherwise vouch for its own hook. The installer starting from the base
     // would not have had that pin.
     let base_pins = pin_text(base, "base")?;
+    // The installer leaves a pinned settings.json alone, so a change to it is
+    // not the installer's, in either waiver mode. A veto matches leniently.
+    for text in [&pins, &base_pins] {
+        let entries: Vec<String> = crate::resync_pin::pin_entries(text)
+            .map(str::to_owned)
+            .collect();
+        if pinned(&entries, SETTINGS) {
+            return Err(format!("{SETTINGS} is pinned in {}", crate::resync_pin::IGNORE_FILE));
+        }
+    }
     let expected = expectation(src, head, base, tag, &declared, &base_text, (&pins, &base_pins))?;
     if same_wiring(&head_text, &expected)? {
         return Ok(());
@@ -799,7 +819,7 @@ fn verified_scripts<'w>(
         }
         let path = format!(".loom/hooks/{name}");
         let Some(sha) = src
-            .repo_blob(&path, head)
+            .hook_blob(&path, head)
             .map_err(|e| format!("{path} unreadable at head: {e}"))?
         else {
             continue;
@@ -814,7 +834,7 @@ fn verified_scripts<'w>(
             for (rev, which, pins) in [(base_sha, "base", base_pins), (head, "head", pins)] {
                 let regular = pinned_exact(pins, &path)
                     && src
-                        .repo_mode(&path, rev)
+                        .hook_mode(&path, rev)
                         .map_err(|e| format!("{path} unreadable at {which}: {e}"))?
                         .is_some_and(|mode| REGULAR.contains(&mode.as_str()));
                 if !regular {
