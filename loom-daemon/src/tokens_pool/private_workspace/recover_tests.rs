@@ -167,7 +167,8 @@ impl Engine {
                 Ok(self.attached(source))
             }
             ["top", container, "-o", "pid,args"] => {
-                let processes = self.processes.get(*container).context("not running")?;
+                let name = self.find_name(container).context("no such container")?;
+                let processes = self.processes.get(&name).context("not running")?;
                 let mut out = String::from("PID ARGS\n");
                 for (i, p) in processes.iter().enumerate() {
                     out.push_str(&format!("{} {p}\n", i + 1));
@@ -314,7 +315,8 @@ impl Engine {
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
                 let name = self.find_name(target).unwrap_or_default();
                 let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
-                let mut report = json!({"sealed_trust": supported});
+                let mut report =
+                    json!({"sealed_trust": supported, "checked_branch_recovery": true});
                 if !self.stale_standing_auth.contains(&name) {
                     report["dispatched_standing_auth"] = json!(true);
                 }
@@ -1454,6 +1456,13 @@ fn recover_session(
     }
 }
 
+/// The clone a faked `private-workspace recover` exec was addressed to:
+/// `Some(slug)` for an additional clone, `None` for the primary.
+fn addressed_slug<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let at = args.iter().position(|arg| *arg == "--slug")?;
+    args.get(at + 1).copied()
+}
+
 /// What `session recover` (#14030) asks under the job's guard policy: the
 /// exclusive lease is held for the whole call, a stopped or busy session is
 /// refused before any exec, and every registered clone of the account is
@@ -1501,7 +1510,7 @@ fn session_recover_follows_the_job_guard_policy_and_scopes_every_clone() {
     env.with(|e| {
         e.recover_response = Some(
             json!({
-                "protocol": PROTOCOL,
+                "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                 "outcome": {
                     "repository": "https://forge.example/a/b",
                     "cloned": true,
@@ -1618,7 +1627,7 @@ fn session_recover_publish_without_a_github_credential_is_refused_before_exec() 
     });
     save(&env.dir.join("workspace.json"), &config).unwrap();
     let reported = json!({
-        "protocol": PROTOCOL,
+        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
         "outcome": {
             "repository": "https://github.com/acme/widget",
             "cloned": true,
@@ -1735,35 +1744,77 @@ fn session_recover_publish_with_only_an_expired_credential_names_the_expiry() {
     drop(guard);
 }
 
+/// #17868: a scopeless `--discard` is the usage error the worker always
+/// refused, refused by the host before any exec — not, now that every clone
+/// is asked, every clone reported as one that could not be recovered.
+#[test]
+#[serial]
+fn a_scopeless_discard_is_refused_by_the_host_before_any_exec() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.recover_response = Some(
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "discard requires an explicit scope"})
+                .to_string(),
+        )
+    });
+    let error = message(
+        &session_recover(env.workspace.path(), "alice", RecoverAction::Discard, None, &[], &[])
+            .unwrap_err(),
+    );
+    assert_eq!(
+        error,
+        "discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)"
+    );
+    assert!(
+        env.engine()
+            .calls
+            .iter()
+            .all(|c| !c.iter().any(|a| a == "recover")),
+        "refused before any exec"
+    );
+}
+
 #[test]
 #[serial]
 fn session_recover_surfaces_worker_refusals_and_scoped_noops() {
     let env = setup();
     env.seed_volume();
     env.seed_container(CONTAINER_ID, true);
-    // A worker-side refusal surfaces with its message (#14030).
+    // A worker-side refusal surfaces with its message (#14030), beside the
+    // clone it came from, and fails the command (#17868).
     env.with(|e| {
         e.recover_response = Some(
-            json!({"protocol": PROTOCOL, "error": "discard requires an explicit branch scope"})
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "discard requires an explicit branch scope"})
                 .to_string(),
         )
     });
-    let error = recover_session(
+    let report = recover_session(
         env.workspace.path(),
         "alice",
         RecoverAction::Discard,
         Some(7),
         &["feature/issue-7".into()],
     )
-    .unwrap_err();
-    assert!(message(&error).contains("explicit branch scope"), "{error:#}");
+    .unwrap();
+    assert!(report.clones.is_empty(), "{report:?}");
+    assert_eq!(
+        report.failed,
+        vec![FailedClone {
+            repository: "https://forge.example/a/b".to_owned(),
+            path: REPO.to_owned(),
+            error: "discard requires an explicit branch scope".to_owned(),
+        }]
+    );
+    assert!(report.failure_summary().is_some());
 
     // A clone that was never materialized reports cloned=false and is
     // skipped; a scoped action that acted nowhere is refused, not silent.
     env.with(|e| {
         e.recover_response = Some(
             json!({
-                "protocol": PROTOCOL,
+                "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                 "outcome": {
                     "repository": "https://forge.example/a/b",
                     "cloned": false,
@@ -1820,8 +1871,10 @@ fn session_recover_carries_broken_worktrees_from_the_worker_listing() {
             if let Some(broken) = broken {
                 outcome["broken_worktrees"] = broken;
             }
-            e.recover_response =
-                Some(json!({"protocol": PROTOCOL, "outcome": outcome}).to_string());
+            e.recover_response = Some(
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": outcome})
+                    .to_string(),
+            );
         });
     };
     respond(Some(json!([{
@@ -1868,10 +1921,10 @@ fn a_worktree_refusal_in_a_second_clone_prevents_any_discard_exec() {
             assert!(args.contains(&"--validate-worktrees"), "removal ran before validation");
             engine.recover_response = Some(
                 if args.contains(&"--slug") {
-                    json!({"protocol": PROTOCOL, "error": "the main checkout is ineligible"})
+                    json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "the main checkout is ineligible"})
                 } else {
                     json!({
-                        "protocol": PROTOCOL,
+                        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
                         "outcome": {
                             "repository": "https://forge.example/a/b", "cloned": true,
                             "ignored": ["/workspace/work/second"], "branches": [],
@@ -1903,6 +1956,559 @@ fn a_worktree_refusal_in_a_second_clone_prevents_any_discard_exec() {
         .iter()
         .filter(|args| args.iter().any(|arg| arg == "--validate-worktrees"));
     assert_eq!(validations.count(), 2);
+}
+
+/// #17868: a clone that refuses no longer ends the walk unnamed. Every other
+/// clone is still reported — and, under `--publish`, acted on — the failed
+/// one is named by repository and clone path with its cause, and the report
+/// carries what fails the command. An exec that answers nothing usable is
+/// named the same way.
+#[test]
+#[serial]
+fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    config.schema_version = 2;
+    let dirty = identify("https://forge.example/a/dirty").unwrap();
+    let broken = identify("https://forge.example/a/broken").unwrap();
+    config.repositories = vec![
+        Registered {
+            repository: dirty.url.clone(),
+            base: "main".into(),
+            slug: dirty.slug.clone(),
+        },
+        Registered {
+            repository: broken.url.clone(),
+            base: "main".into(),
+            slug: broken.slug.clone(),
+        },
+    ];
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+
+    let (dirty_slug, broken_slug) = (dirty.slug.clone(), broken.slug.clone());
+    let refusal = format!(
+        "/workspace/work/{broken_slug}: workspace Git for-each-ref failed (exit status: 128); work \
+         is retained for recovery"
+    );
+    // Whether the dirty clone's exec answers a report or unusable text.
+    let garbled = Rc::new(RefCell::new(false));
+    let engine = env.engine.clone();
+    let flag = garbled.clone();
+    let worker_refusal = refusal.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let slug = addressed_slug(args);
+            let published = args.contains(&"--publish");
+            let answer = |outcome: Value| {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": outcome})
+                    .to_string()
+            };
+            engine.recover_response = Some(match slug {
+                Some(slug) if slug == broken_slug => {
+                    json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": worker_refusal}).to_string()
+                }
+                Some(slug) if slug == dirty_slug && *flag.borrow() => "not a report".to_owned(),
+                Some(slug) if slug == dirty_slug => answer(json!({
+                    "repository": "https://forge.example/a/dirty",
+                    "cloned": true,
+                    "branches": [],
+                    "published": if published { json!(["feature/issue-1"]) } else { json!([]) },
+                    "discarded": [],
+                    "ignored": [],
+                    "detached": [],
+                    "dirty_worktrees": [{
+                        "path": format!("/workspace/work/{dirty_slug}/.loom/worktrees/issue-3"),
+                        "branch": "feature/issue-3",
+                        "tracked": 1,
+                        "untracked": 0,
+                        "unpublished": 0,
+                        "discardable": true
+                    }]
+                })),
+                _ => answer(json!({
+                    "repository": "https://forge.example/a/b",
+                    "cloned": true,
+                    "branches": [],
+                    "published": if published { json!(["feature/issue-1"]) } else { json!([]) },
+                    "discarded": [],
+                    "ignored": [],
+                    "detached": []
+                })),
+            });
+        }
+        engine.handle(args)
+    }));
+    let recover_calls = |env: &Env| {
+        env.engine()
+            .calls
+            .iter()
+            .filter(|c| c.iter().any(|a| a == "recover"))
+            .count()
+    };
+    let failed = FailedClone {
+        repository: broken.url.clone(),
+        path: format!("{}/{}", WORK_ROOT, broken.slug),
+        error: refusal.clone(),
+    };
+
+    // The listing: the clean primary and the dirty clone are both reported,
+    // the refusing one is named with its cause, and all three were asked.
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(
+        report
+            .clones
+            .iter()
+            .map(|clone| clone.repository.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://forge.example/a/b", dirty.url.as_str()]
+    );
+    assert_eq!(report.clones[1].dirty_worktrees.len(), 1);
+    assert_eq!(report.failed, vec![failed.clone()]);
+    assert_eq!(recover_calls(&env), 3);
+    assert_eq!(
+        failed.describe(),
+        format!("clone {} at {}/{}: {refusal}", broken.url, WORK_ROOT, broken.slug)
+    );
+    let summary = report.failure_summary().unwrap();
+    assert!(summary.starts_with("1 clone(s) could not be recovered"), "{summary}");
+
+    // `--publish` still acts on the clones that answered; the refused one is
+    // reported as failed, never as done.
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::Publish, None, &[]).unwrap();
+    assert_eq!(recover_calls(&env), 6);
+    assert_eq!(
+        report
+            .clones
+            .iter()
+            .map(|clone| clone.published.as_slice())
+            .collect::<Vec<_>>(),
+        vec![
+            ["feature/issue-1"].as_slice(),
+            ["feature/issue-1"].as_slice()
+        ]
+    );
+    assert_eq!(report.failed, vec![failed.clone()]);
+
+    // A scoped discard that acted nowhere in the clones that answered is
+    // the failure's to report, not a "no clone has unpublished commits" no-op.
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::Discard, Some(7), &[])
+            .unwrap();
+    assert_eq!(recover_calls(&env), 9);
+    assert!(report.clones.iter().all(|clone| clone.discarded.is_empty()));
+    assert_eq!(report.failed, vec![failed.clone()]);
+
+    // An exec that answers unusable text fails its clone the same way, and
+    // the rest of the walk is unchanged.
+    *garbled.borrow_mut() = true;
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(recover_calls(&env), 12);
+    assert_eq!(report.clones.len(), 1, "only the primary answered");
+    assert_eq!(report.failed.len(), 2);
+    let garbled = &report.failed[0];
+    assert_eq!(garbled.repository, dirty.url);
+    assert_eq!(garbled.path, format!("{}/{}", WORK_ROOT, dirty.slug));
+    const UNUSABLE: &str =
+        "private workspace endpoint unavailable; update the session image before reuse";
+    assert!(garbled.error.starts_with(UNUSABLE), "{}", garbled.error);
+    assert_eq!(report.failed[1], failed);
+    assert!(report
+        .failure_summary()
+        .unwrap()
+        .starts_with("2 clone(s) could not be recovered"));
+
+    // The report round-trips with its failures, and one written before
+    // #17868 (no `failed`) still decodes as having none.
+    let encoded = serde_json::to_value(&report).unwrap();
+    assert_eq!(encoded["failed"][1]["path"], format!("{}/{}", WORK_ROOT, broken.slug));
+    assert_eq!(serde_json::from_value::<RecoverReport>(encoded).unwrap(), report);
+    let before = serde_json::from_value::<RecoverReport>(
+        json!({"account": "alice", "clones": [{"repository": "https://forge.example/a/b", "cloned": false,
+            "branches": [], "published": [], "discarded": [], "ignored": [], "detached": []}]}),
+    )
+    .unwrap();
+    assert!(before.failed.is_empty() && before.failure_summary().is_none());
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// #17868: `--discard --worktree` still removes nothing when a clone cannot
+/// say what it owns. Every clone is still asked, so one run names each that
+/// refused, by repository and clone path.
+#[test]
+#[serial]
+fn a_worktree_refusal_in_the_first_clone_removes_nothing_and_names_every_refusal() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    let second = identify("https://forge.example/a/c").unwrap();
+    config.schema_version = 2;
+    config.repositories.push(Registered {
+        repository: second.url.clone(),
+        base: "main".into(),
+        slug: second.slug.clone(),
+    });
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+
+    let engine = env.engine.clone();
+    let second_path = format!("{}/{}", WORK_ROOT, second.slug);
+    let second_slug = second.slug.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let slug = addressed_slug(args);
+            engine.recover_response = Some(
+                match slug {
+                    Some(slug) if slug == second_slug => json!({
+                        "protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                        "error": format!(
+                            "/workspace/work/{second_slug} exists but is not a Git repository; \
+                             recover read nothing in it and changed nothing"
+                        )
+                    }),
+                    _ => json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "the main checkout is ineligible"}),
+                }
+                .to_string(),
+            );
+        }
+        engine.handle(args)
+    }));
+
+    let result = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[PathBuf::from("/workspace/leftover")],
+    );
+    let text = message(&result.unwrap_err());
+    assert!(
+        text.starts_with(&format!(
+            "no worktree was removed: clone https://forge.example/a/b at {REPO}: the main checkout \
+             is ineligible; clone https://forge.example/a/c at "
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&second_path), "{text}");
+    assert!(text.ends_with("rerun once every clone can be read"), "{text}");
+    // Both clones were asked to validate; no removal exec ran.
+    let engine = env.engine();
+    let recover_calls: Vec<_> = engine
+        .calls
+        .iter()
+        .filter(|args| args.iter().any(|arg| arg == "recover"))
+        .collect();
+    assert_eq!(recover_calls.len(), 2);
+    assert!(recover_calls
+        .iter()
+        .all(|call| call.iter().any(|arg| arg == "--validate-worktrees")));
+}
+
+/// #17868: ownership can fail after the preflight passed. Once a clone fails
+/// while removals run, no later clone is sent a `--discard`, and the path left
+/// in place is reported.
+#[test]
+#[serial]
+fn a_failure_during_removal_stops_every_later_removal() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    let second = identify("https://forge.example/a/c").unwrap();
+    config.schema_version = 2;
+    config.repositories.push(Registered {
+        repository: second.url.clone(),
+        base: "main".into(),
+        slug: second.slug.clone(),
+    });
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let additional = addressed_slug(args).is_some();
+            let validating = args.contains(&"--validate-worktrees");
+            // Each clone owns one of the two paths.
+            let other = if additional {
+                "/workspace/first"
+            } else {
+                "/workspace/second"
+            };
+            engine.recover_response = Some(if !additional && !validating {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "named worktree can no longer be read"})
+                    .to_string()
+            } else {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": {
+                    "repository": "https://forge.example/a/c", "cloned": true,
+                    "branches": [], "published": [], "discarded": [],
+                    "ignored": if validating { json!([other]) } else { json!([]) },
+                    "detached": []
+                }})
+                .to_string()
+            });
+        }
+        engine.handle(args)
+    }));
+
+    let report = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[
+            PathBuf::from("/workspace/first"),
+            PathBuf::from("/workspace/second"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.withheld, vec!["/workspace/second".to_owned()]);
+    assert!(report
+        .failure_summary()
+        .unwrap()
+        .contains("no worktree removal was issued"));
+    let engine = env.engine();
+    let removals: Vec<_> = engine
+        .calls
+        .iter()
+        .filter(|call| {
+            call.iter().any(|a| a == "--discard")
+                && !call.iter().any(|a| a == "--validate-worktrees")
+        })
+        .collect();
+    assert_eq!(removals.len(), 1, "only the failing clone was sent a removal");
+}
+
+/// #17868: a rejected report names no value the container sent.
+#[test]
+#[serial]
+fn a_malformed_report_keeps_the_rejected_value_out_of_the_failure() {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env.with(|e| {
+        e.recover_response = Some(
+            json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": {
+                "repository": "https://forge.example/a/b", "cloned": "rejected-sentinel"}})
+            .to_string(),
+        )
+    });
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(report.failed[0].error, "private workspace recover returned an invalid report");
+}
+
+fn two_clone_recovery_session() -> (Env, RepoId) {
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let mut config = env.config.clone();
+    let second = identify("https://forge.example/a/c").unwrap();
+    config.schema_version = 2;
+    config.repositories.push(Registered {
+        repository: second.url.clone(),
+        base: "main".into(),
+        slug: second.slug.clone(),
+    });
+    save(&env.dir.join("workspace.json"), &config).unwrap();
+    (env, second)
+}
+
+/// #17868: a session image older than the host. Its "owns nothing" answer
+/// moves no removal to the clone beside it, and its refusal text is not shown.
+#[test]
+#[serial]
+fn an_older_images_replies_authorize_no_removal_and_are_not_quoted() {
+    let (env, _) = two_clone_recovery_session();
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let legacy = addressed_slug(args).is_some();
+            let validating = args.contains(&"--validate-worktrees");
+            let outcome = json!({
+                "repository": "https://forge.example/a/b", "cloned": !legacy,
+                "branches": [], "published": [], "discarded": [],
+                "ignored": if legacy { json!(["/workspace/first"]) } else { json!([]) },
+                "detached": []
+            });
+            engine.recover_response = Some(
+                match (legacy, validating) {
+                    (true, true) => json!({"protocol": PROTOCOL, "outcome": outcome}),
+                    (true, false) => json!({"protocol": PROTOCOL, "error": "rejected-sentinel"}),
+                    _ => json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                            "outcome": outcome}),
+                }
+                .to_string(),
+            );
+        }
+        engine.handle(args)
+    }));
+
+    let error = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[PathBuf::from("/workspace/first")],
+    )
+    .unwrap_err();
+    assert!(message(&error).contains("no worktree was removed"), "{error:#}");
+    assert!(message(&error).contains("too old to confirm"), "{error:#}");
+    assert!(env.engine().calls.iter().all(|call| {
+        !call.iter().any(|a| a == "--discard") || call.iter().any(|a| a == "--validate-worktrees")
+    }));
+
+    let report =
+        recover_session(env.workspace.path(), "alice", RecoverAction::List, None, &[]).unwrap();
+    assert_eq!(report.clones.len(), 1, "{report:?}");
+    assert!(!report.failed[0].error.contains("sentinel"), "{report:?}");
+    assert!(report.failed[0].error.contains("too old"), "{report:?}");
+}
+
+/// A synthetic worker outcome that records which branch action it received.
+fn branch_recovery_reply(args: &[&str], cloned: bool) -> Value {
+    let repository = args
+        .windows(2)
+        .find(|pair| pair[0] == "--repository")
+        .unwrap()[1];
+    let acted_on = |flag| {
+        if cloned && args.contains(&flag) {
+            vec!["topic"]
+        } else {
+            Vec::new()
+        }
+    };
+    json!({"protocol": PROTOCOL, "outcome": {
+        "repository": repository, "cloned": cloned, "branches": [],
+        "published": acted_on("--publish"), "discarded": acted_on("--discard"),
+        "ignored": [], "detached": []
+    }})
+}
+
+/// Until the worker distinguishes a damaged directory from a missing clone,
+/// a negative answer is ambiguous, even alongside a completed branch action.
+#[test]
+#[serial]
+fn legacy_absence_fails_the_report_and_preserves_the_sibling_outcome() {
+    let (env, second) = two_clone_recovery_session();
+    let primary = env.config.repository.clone();
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let reply = branch_recovery_reply(args, addressed_slug(args).is_none());
+            engine.recover_response = Some(reply.to_string());
+        }
+        engine.handle(args)
+    }));
+    for action in [
+        RecoverAction::List,
+        RecoverAction::Publish,
+        RecoverAction::Discard,
+    ] {
+        let report =
+            recover_session(env.workspace.path(), "alice", action, None, &["topic".into()])
+                .unwrap();
+        assert_eq!(report.clones.len(), 1, "{report:?}");
+        let clone = &report.clones[0];
+        assert_eq!(clone.repository, primary);
+        assert_eq!(clone.published == ["topic"], action == RecoverAction::Publish);
+        assert_eq!(clone.discarded == ["topic"], action == RecoverAction::Discard);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].repository, second.url);
+        assert_eq!(report.failed[0].path, format!("{WORK_ROOT}/{}", second.slug));
+        assert!(report.failed[0]
+            .error
+            .contains("cannot distinguish an absent clone"));
+        assert!(report.failure_summary().is_some());
+    }
+}
+
+/// The host must learn the running worker's capability before sending an
+/// action a legacy host would have stopped. Capture the actual exec order.
+#[test]
+#[serial]
+fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
+    let (env, second) = two_clone_recovery_session();
+    for supported in [false, true] {
+        for action in [RecoverAction::Publish, RecoverAction::Discard] {
+            let engine = env.engine.clone();
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorded = calls.clone();
+            let _wrap = docker::fake::install(Box::new(move |args| {
+                let mut engine = engine.borrow_mut();
+                if args.contains(&"capabilities") {
+                    assert_eq!(args[1], CONTAINER_ID);
+                    recorded.borrow_mut().push("probe");
+                    let capabilities = if supported {
+                        json!({"checked_branch_recovery": true})
+                    } else {
+                        json!({})
+                    };
+                    return Ok(capabilities.to_string());
+                }
+                if args.contains(&"recover") {
+                    assert!(args
+                        .windows(2)
+                        .any(|pair| pair == [CONTAINER_ID, "loom-daemon"]));
+                    let operation = if args.contains(&"--publish") {
+                        "publish"
+                    } else if args.contains(&"--discard") {
+                        "discard"
+                    } else {
+                        "list"
+                    };
+                    recorded.borrow_mut().push(operation);
+                    let mut reply = if addressed_slug(args).is_none() {
+                        json!({"protocol": PROTOCOL, "error": "first clone refused"})
+                    } else {
+                        branch_recovery_reply(args, true)
+                    };
+                    if supported {
+                        reply["recover_checks"] = json!(RECOVER_CHECKS);
+                    }
+                    engine.recover_response = Some(reply.to_string());
+                }
+                engine.handle(args)
+            }));
+            let report =
+                recover_session(env.workspace.path(), "alice", action, Some(7), &[]).unwrap();
+            let requested = if action == RecoverAction::Publish {
+                "publish"
+            } else {
+                "discard"
+            };
+            let last = if supported { requested } else { "list" };
+            assert_eq!(*calls.borrow(), [requested, "probe", last]);
+            assert_eq!(report.clones[0].repository, second.url);
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(
+                report.clones[0].published == ["topic"],
+                supported && action == RecoverAction::Publish
+            );
+            assert_eq!(
+                report.clones[0].discarded == ["topic"],
+                supported && action == RecoverAction::Discard
+            );
+            if supported {
+                assert!(report.withheld_branch_actions.is_empty());
+            } else {
+                assert_eq!(report.withheld_branch_actions, [second.url.as_str()]);
+                assert!(report.failure_summary().unwrap().contains("only listed"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

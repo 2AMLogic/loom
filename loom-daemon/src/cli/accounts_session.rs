@@ -3,6 +3,8 @@ use anyhow::Result;
 use clap::Subcommand;
 use std::path::PathBuf;
 
+use crate::tokens_pool::private_workspace::RecoverReport;
+
 /// Sub-actions for `loom-daemon accounts session` (issue #6925).
 #[derive(Subcommand)]
 pub(crate) enum SessionAction {
@@ -447,82 +449,6 @@ pub(crate) fn handle_session_command(
         }
         Ok(())
     }
-    fn print_recover(report: &private::RecoverReport, json: bool) -> Result<()> {
-        if json {
-            println!("{}", serde_json::to_string_pretty(report)?);
-            return Ok(());
-        }
-        for clone in &report.clones {
-            if !clone.cloned {
-                println!(
-                    "{}: {} is registered but not cloned yet; nothing to recover",
-                    report.account, clone.repository
-                );
-                continue;
-            }
-            for branch in &clone.published {
-                println!("{}: published {}", report.account, branch);
-            }
-            for branch in &clone.discarded {
-                println!("{}: discarded {}", report.account, branch);
-            }
-            for name in &clone.ignored {
-                println!(
-                    "{}: no unpublished commits on {} in this clone; it was not touched",
-                    report.account, name
-                );
-            }
-            for branch in &clone.branches {
-                println!(
-                    "{}: still unpublished: {} ({} ahead)",
-                    report.account, branch.branch, branch.ahead
-                );
-            }
-            for head in &clone.detached {
-                println!(
-                    "{}: stranded on a detached HEAD: {} at {} ({} unpushed); \
-                     name it with a branch (git switch -c) — recover cannot clear it",
-                    report.account, head.path, head.revision, head.ahead
-                );
-            }
-            for path in &clone.removed_worktrees {
-                println!("{}: removed worktree {}", report.account, path);
-            }
-            for dirty in &clone.dirty_worktrees {
-                println!(
-                    "{}: dirty worktree {} ({}): {} tracked, {} untracked, {} unpublished; {}",
-                    report.account,
-                    dirty.path,
-                    dirty.branch.as_deref().unwrap_or("detached HEAD"),
-                    dirty.tracked,
-                    dirty.untracked,
-                    dirty.unpublished,
-                    dirty.recovery_guidance(&report.account)
-                );
-            }
-            for broken in &clone.broken_worktrees {
-                println!(
-                    "{}: broken worktree {} ({}); registered on {} — nothing was read inside it, \
-                     and recover neither repairs nor removes it",
-                    report.account,
-                    broken.path,
-                    broken.reason,
-                    broken.branch.as_deref().unwrap_or("a detached HEAD")
-                );
-            }
-            if clone.published.is_empty()
-                && clone.discarded.is_empty()
-                && clone.removed_worktrees.is_empty()
-                && clone.branches.is_empty()
-                && clone.detached.is_empty()
-                && clone.dirty_worktrees.is_empty()
-                && clone.broken_worktrees.is_empty()
-            {
-                println!("{}: {} has no unpublished work", report.account, clone.repository);
-            }
-        }
-        Ok(())
-    }
     match action {
         SessionAction::Start {
             name,
@@ -736,5 +662,188 @@ pub(crate) fn handle_session_command(
             }
             Ok(())
         }
+    }
+}
+
+/// The whole report is printed first, in either form; a clone that refused
+/// or failed is named beside the others and fails the command (#17868).
+fn print_recover(report: &RecoverReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        for line in recover_lines(report) {
+            println!("{line}");
+        }
+    }
+    if let Some(summary) = report.failure_summary() {
+        anyhow::bail!("{summary}");
+    }
+    Ok(())
+}
+
+/// The text listing: every clone that answered, in walk order, then each one
+/// that could not be recovered, by repository, clone path and cause.
+fn recover_lines(report: &RecoverReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for clone in &report.clones {
+        if !clone.cloned {
+            lines.push(format!(
+                "{}: {} is registered but not cloned yet; nothing to recover",
+                report.account, clone.repository
+            ));
+            continue;
+        }
+        for branch in &clone.published {
+            lines.push(format!("{}: published {}", report.account, branch));
+        }
+        for branch in &clone.discarded {
+            lines.push(format!("{}: discarded {}", report.account, branch));
+        }
+        for name in &clone.ignored {
+            lines.push(format!(
+                "{}: no unpublished commits on {} in this clone; it was not touched",
+                report.account, name
+            ));
+        }
+        for branch in &clone.branches {
+            lines.push(format!(
+                "{}: still unpublished: {} ({} ahead)",
+                report.account, branch.branch, branch.ahead
+            ));
+        }
+        for head in &clone.detached {
+            lines.push(format!(
+                "{}: stranded on a detached HEAD: {} at {} ({} unpushed); \
+                 name it with a branch (git switch -c) — recover cannot clear it",
+                report.account, head.path, head.revision, head.ahead
+            ));
+        }
+        for path in &clone.removed_worktrees {
+            lines.push(format!("{}: removed worktree {}", report.account, path));
+        }
+        for dirty in &clone.dirty_worktrees {
+            lines.push(format!(
+                "{}: dirty worktree {} ({}): {} tracked, {} untracked, {} unpublished; {}",
+                report.account,
+                dirty.path,
+                dirty.branch.as_deref().unwrap_or("detached HEAD"),
+                dirty.tracked,
+                dirty.untracked,
+                dirty.unpublished,
+                dirty.recovery_guidance(&report.account)
+            ));
+        }
+        for broken in &clone.broken_worktrees {
+            lines.push(format!(
+                "{}: broken worktree {} ({}); registered on {} — nothing was read inside it, \
+                 and recover neither repairs nor removes it",
+                report.account,
+                broken.path,
+                broken.reason,
+                broken.branch.as_deref().unwrap_or("a detached HEAD")
+            ));
+        }
+        if clone.published.is_empty()
+            && clone.discarded.is_empty()
+            && clone.removed_worktrees.is_empty()
+            && clone.branches.is_empty()
+            && clone.detached.is_empty()
+            && clone.dirty_worktrees.is_empty()
+            && clone.broken_worktrees.is_empty()
+        {
+            lines.push(format!("{}: {} has no unpublished work", report.account, clone.repository));
+        }
+    }
+    for failed in &report.failed {
+        lines.push(format!(
+            "{}: clone {} at {} could not be recovered: {}",
+            report.account, failed.repository, failed.path, failed.error
+        ));
+    }
+    for repository in &report.withheld_branch_actions {
+        lines.push(format!(
+            "{}: branch action withheld for {repository} after a clone failed. \
+             The worker could not confirm that it verifies the clone's registered origin",
+            report.account
+        ));
+    }
+    for path in &report.withheld {
+        lines.push(format!(
+            "{}: worktree {path} was not removed: a clone earlier in the walk failed",
+            report.account
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens_pool::private_workspace::{FailedClone, RecoverOutcome};
+
+    fn outcome(repository: &str, cloned: bool) -> RecoverOutcome {
+        serde_json::from_value(serde_json::json!({
+            "repository": repository,
+            "cloned": cloned,
+            "branches": [],
+            "published": [],
+            "discarded": [],
+            "ignored": [],
+            "detached": [],
+        }))
+        .unwrap()
+    }
+
+    /// #17868: the listing keeps every clone that answered and names the one
+    /// that could not be recovered by repository, clone path and cause; the
+    /// command then exits non-zero. A report with no failure exits zero.
+    #[test]
+    fn a_failed_clone_is_named_beside_the_others_and_fails_the_command() {
+        let failed = FailedClone {
+            repository: "https://forge.example/a/broken".to_owned(),
+            path: "/workspace/work/owner-broken-22222222".to_owned(),
+            error: "/workspace/work/owner-broken-22222222: workspace Git for-each-ref failed \
+                    (exit status: 128); work is retained for recovery"
+                .to_owned(),
+        };
+        let clean = RecoverReport {
+            account: "alice".to_owned(),
+            clones: vec![outcome("https://forge.example/a/b", true)],
+            failed: Vec::new(),
+            withheld: Vec::new(),
+            withheld_branch_actions: Vec::new(),
+        };
+        assert_eq!(
+            recover_lines(&clean),
+            vec!["alice: https://forge.example/a/b has no unpublished work".to_owned()]
+        );
+        assert!(print_recover(&clean, false).is_ok());
+
+        let report = RecoverReport {
+            failed: vec![failed.clone()],
+            ..clean
+        };
+        assert_eq!(
+            recover_lines(&report),
+            vec![
+                "alice: https://forge.example/a/b has no unpublished work".to_owned(),
+                format!(
+                    "alice: clone {} at {} could not be recovered: {}",
+                    failed.repository, failed.path, failed.error
+                ),
+            ]
+        );
+        let error = print_recover(&report, false).unwrap_err();
+        assert_eq!(error.to_string(), report.failure_summary().unwrap());
+        assert!(
+            error
+                .to_string()
+                .starts_with("1 clone(s) could not be recovered"),
+            "{error:#}"
+        );
+        // The JSON form carries the same failure beside the clones.
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["failed"][0]["path"], failed.path);
+        assert!(print_recover(&report, true).is_err());
     }
 }

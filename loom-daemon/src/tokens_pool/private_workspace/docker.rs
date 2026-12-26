@@ -1146,6 +1146,12 @@ pub(super) fn supports_dispatched_standing_auth(id: &str) -> bool {
     capability(id, "dispatched_standing_auth")
 }
 
+/// The worker verifies a clone's registered origin and publish destination
+/// before acting on its branches.
+pub(super) fn supports_checked_branch_recovery(id: &str) -> bool {
+    capability(id, "checked_branch_recovery")
+}
+
 fn capability(id: &str, name: &str) -> bool {
     let Ok(output) = command(&[
         "exec",
@@ -1260,11 +1266,17 @@ pub(super) fn prepare_target(
     prepare_with(config, target, id, branch, &auth, relay.as_ref())
 }
 
+/// The account and inspected container shared by every exec in one recovery.
+pub(super) struct RecoverySession<'a> {
+    pub(super) account: &'a str,
+    pub(super) id: &'a str,
+}
+
 /// Drive one clone's `private-workspace recover` verb under the job's auth
 /// context (#14030): the exec carries the same repository-scoped credential
 /// env as preparation, so a publish pushes only through that clone's helper.
 pub(super) fn recover_target(
-    config: &Config,
+    session: &RecoverySession<'_>,
     target: &Target,
     action: RecoverAction,
     issue: Option<u64>,
@@ -1279,12 +1291,12 @@ pub(super) fn recover_target(
         args.extend(["--env", name]);
     }
     args.extend([
-        &config.container,
+        session.id,
         "loom-daemon",
         "private-workspace",
         "recover",
         "--account",
-        &config.account,
+        session.account,
         "--repository",
         &target.repository,
         "--base",
@@ -1317,11 +1329,38 @@ pub(super) fn recover_target(
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
     }
+    let checked = result["recover_checks"].as_u64() >= Some(RECOVER_CHECKS);
+    // The worker's own refusal, verbatim: the caller names the clone beside
+    // it (#17868). A fixed, non-secret cause, never Git's stderr (#17224).
+    // An older image's diagnostic can quote what it rejected: withhold it.
     if let Some(error) = result["error"].as_str() {
-        bail!("private clone recovery refused: {error}");
+        if !checked {
+            bail!(
+                "private workspace recover refused; the session image is too old for its \
+                 diagnostic to be shown, so update it"
+            );
+        }
+        bail!("{error}");
     }
-    serde_json::from_value(result["outcome"].clone())
-        .context("private workspace recover returned an invalid report")
+    // An older image also answers "owns nothing" for a clone it could not
+    // inspect, which would hand a removal to another clone.
+    if !checked && action == RecoverAction::ValidateWorktrees {
+        bail!(
+            "the session image is too old to confirm which worktrees this clone owns, so \
+             update it"
+        );
+    }
+    // Serde's own message quotes the value it rejected: drop it, so nothing
+    // the container sent reaches the report (#17224).
+    let outcome: RecoverOutcome = serde_json::from_value(result["outcome"].clone())
+        .map_err(|_| anyhow::anyhow!("private workspace recover returned an invalid report"))?;
+    if !checked && !outcome.cloned {
+        bail!(
+            "the session image cannot distinguish an absent clone from a damaged one. \
+             Update the image and run the listing again"
+        );
+    }
+    Ok(outcome)
 }
 
 /// The clone-eviction flags the host drives the in-container

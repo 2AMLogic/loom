@@ -82,6 +82,8 @@ struct Capabilities {
     /// dispatching host passed, never the clone's own tiers (#17695), so a
     /// host may run Champion on this image.
     dispatched_standing_auth: bool,
+    /// Recovery validates the live origin and the effective publish destination.
+    checked_branch_recovery: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
@@ -90,6 +92,7 @@ fn capabilities() -> Capabilities {
     Capabilities {
         sealed_trust: true,
         dispatched_standing_auth: true,
+        checked_branch_recovery: true,
     }
 }
 
@@ -222,12 +225,16 @@ impl WorkerCommand {
                 repository_url(&args.repository)?;
                 valid_base(&args.base)?;
                 match recover(Path::new(ROOT), &args) {
-                    Ok(outcome) => {
-                        println!("{}", json!({"protocol": PROTOCOL, "outcome": outcome}))
-                    }
-                    Err(error) => {
-                        println!("{}", json!({"protocol": PROTOCOL, "error": error.to_string()}))
-                    }
+                    Ok(outcome) => println!(
+                        "{}",
+                        json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                               "outcome": outcome})
+                    ),
+                    Err(error) => println!(
+                        "{}",
+                        json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS,
+                               "error": error.to_string()})
+                    ),
                 }
             }
             Self::Rebind(args) => {
@@ -408,6 +415,29 @@ fn git_output(command: &mut Command, args: &[&str]) -> Result<String> {
 
 pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
     Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
+}
+
+/// `repo` is a canonical path holding its own `.git` directory, with no
+/// symlink at the root, at `.git` or anywhere in the Git metadata.
+fn verify_real_clone(repo: &Path) -> Result<()> {
+    if !repo.join(".git").is_dir()
+        || repo.canonicalize()? != repo
+        || repo.join(".git").canonicalize()? != repo.join(".git")
+    {
+        bail!("workspace must own a real clone and private Git objects, without symlinks");
+    }
+    private_metadata(&repo.join(".git"))
+}
+
+/// An identity record as `recover` reads it. A decoding failure is fixed text:
+/// serde's own message quotes the value it rejected (#17868).
+fn recover_identity(bytes: &[u8], clone: &Path) -> Result<Identity> {
+    serde_json::from_slice(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "{}: invalid private clone identity; preserve state for operator recovery",
+            clone.display()
+        )
+    })
 }
 
 /// Whether Git, run in the canonical path `checkout`, works on that
@@ -652,13 +682,7 @@ fn prepare_revision(
         )?;
     }
     let borrow = args.mirror_objects.clone();
-    if !repo.join(".git").is_dir()
-        || repo.canonicalize()? != repo
-        || repo.join(".git").canonicalize()? != repo.join(".git")
-    {
-        bail!("workspace must own a real clone and private Git objects, without symlinks");
-    }
-    private_metadata(&repo.join(".git"))?;
+    verify_real_clone(&repo)?;
     // A clone borrowing its own canonical mirror while the host bound none
     // (#17459) is made self-owned below instead of refused for good; every
     // other alternate keeps its refusal.
@@ -2420,11 +2444,17 @@ impl std::error::Error for CheckoutFailure {
     }
 }
 
-/// A read scoped to one registered checkout: a Git failure it raises names
+/// A Git call scoped to one registered checkout: a failure it raises names
 /// that checkout, so a refusal says which entry stopped it (#17224, as
-/// `seat-reclaim` does since #17485).
+/// `seat-reclaim` does since #17485). A failure that already names a
+/// checkout passes through unchanged — a linked checkout read inside the
+/// clone, or the clone's own reads under `recover` — so the innermost one
+/// is the one named (#17868).
 fn in_checkout<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
     read().map_err(|source| {
+        if source.is::<CheckoutFailure>() {
+            return source;
+        }
         anyhow::Error::new(CheckoutFailure {
             path: path.to_path_buf(),
             source,
@@ -2554,10 +2584,10 @@ fn recover_paths(root: &Path, args: &RecoverArgs) -> Result<(PathBuf, PathBuf)> 
             if !safe_segment(slug) || slug.contains("..") {
                 bail!("additional repository directory name is unsafe");
             }
-            let primary: Identity =
-                serde_json::from_slice(&std::fs::read(root.join("identity.json")).context(
-                    "the account's primary workspace is not prepared; start the session first",
-                )?)?;
+            let bytes = std::fs::read(root.join("identity.json")).context(
+                "the account's primary workspace is not prepared; start the session first",
+            )?;
+            let primary = recover_identity(&bytes, &root.join("work").join(slug))?;
             if primary.protocol != PROTOCOL || primary.account != args.account {
                 bail!("private workspace account identity mismatch; do not reset or remove unknown work");
             }
@@ -2587,6 +2617,53 @@ fn empty_outcome(repository: &str) -> RecoverOutcome {
     }
 }
 
+/// What sits at a registered clone's location (#17868).
+enum CloneLocation {
+    /// A `.git` directory is there.
+    Clone,
+    /// Confirmed missing, or an empty directory: never materialized.
+    Absent,
+    /// Anything else: nothing of the account's can be read there, and nothing
+    /// in it is this verb's to change.
+    NotARepository,
+}
+
+/// Only a confirmed missing or empty location is `Absent`. One that cannot be
+/// inspected is an error: it may hold work, so it must not answer as owning
+/// nothing.
+fn clone_location(repo: &Path) -> Result<CloneLocation> {
+    use std::io::ErrorKind;
+    // The kind alone: a fixed cause beside the clone's path.
+    let unreadable = |error: std::io::Error| {
+        anyhow::anyhow!(
+            "{} could not be inspected ({}); recover cannot tell what it holds, so it changed \
+             nothing there",
+            repo.display(),
+            error.kind()
+        )
+    };
+    let meta = match std::fs::symlink_metadata(repo) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(CloneLocation::Absent),
+        Err(error) => return Err(unreadable(error)),
+    };
+    match std::fs::metadata(repo.join(".git")) {
+        Ok(git_dir) if git_dir.is_dir() => return Ok(CloneLocation::Clone),
+        Ok(_) => return Ok(CloneLocation::NotARepository),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(error) => return Err(unreadable(error)),
+    }
+    if !meta.is_dir() {
+        return Ok(CloneLocation::NotARepository);
+    }
+    // One entry is enough to ask: the question is only whether anything is there.
+    Ok(match std::fs::read_dir(repo).map_err(unreadable)?.next() {
+        None => CloneLocation::Absent,
+        Some(Ok(_)) => CloneLocation::NotARepository,
+        Some(Err(error)) => return Err(unreadable(error)),
+    })
+}
+
 /// List, publish or discard the clone's unpublished branches (#14030).
 /// Publish only ever fast-forwards `origin`; discard requires an explicit
 /// branch scope, deletes only branches it was named for, and never removes
@@ -2595,8 +2672,24 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     if !args.worktree.is_empty() && (!args.branch.is_empty() || args.issue.is_some()) {
         bail!("discard accepts a worktree scope or a branch/issue scope, separately");
     }
+    if args.discard && args.branch.is_empty() && args.issue.is_none() && args.worktree.is_empty() {
+        bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
+    }
+    // Canonical, as preparation has it: a clone path is compared with its own
+    // resolution.
+    let root = &root.canonicalize()?;
     let (repo, record) = recover_paths(root, args)?;
-    if !repo.join(".git").is_dir() {
+    let location = clone_location(&repo)?;
+    if matches!(location, CloneLocation::NotARepository) {
+        bail!(
+            "{} exists but is not a Git repository; recover read nothing in it and changed \
+             nothing — inspect it by hand on the host (`docker exec <session container> \
+             ls -la {}`) and move it aside once its contents are accounted for",
+            repo.display(),
+            repo.display()
+        );
+    }
+    if matches!(location, CloneLocation::Absent) {
         let mut outcome = empty_outcome(&args.repository);
         if args.validate_worktrees {
             outcome.ignored = args
@@ -2609,28 +2702,64 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         }
         return Ok(outcome);
     }
-    let identity: Identity = serde_json::from_slice(&std::fs::read(&record)?)?;
+    // Every read and action below is the clone's own: a failure names it, so
+    // one clone's refusal is never mistaken for another's (#17868).
+    in_checkout(&repo, || recover_clone(root, &repo, &record, args))
+}
+
+/// The reads and actions of one materialized clone.
+fn recover_clone(
+    root: &Path,
+    repo: &Path,
+    record: &Path,
+    args: &RecoverArgs,
+) -> Result<RecoverOutcome> {
+    // The identity record lives outside the clone and still matches when the
+    // location has been re-pointed at another repository: nothing is read or
+    // changed until the clone is shown to be its own (#17868).
+    verify_real_clone(repo)?;
+    if !resolves_to_itself(repo)? {
+        bail!("workspace clone is not its own independent Git root");
+    }
+    // The path `in_checkout` adds names the clone here.
+    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?).map_err(|_| {
+        anyhow::anyhow!("invalid private clone identity; preserve state for operator recovery")
+    })?;
     if identity.protocol != PROTOCOL
         || identity.account != args.account
         || identity.repository != args.repository
     {
         bail!("private clone identity mismatch; do not reset or remove unknown work");
     }
+    // The record says what was registered; only the clone's own origin says
+    // whose branches these are.
+    if !origin_matches(repo, &args.repository)? {
+        bail!("private clone origin changed; preserve work and restore its verified identity");
+    }
+    if args.publish {
+        let push = git(repo, &["remote", "get-url", "--push", "--all", "origin"])?;
+        if push.trim() != args.repository {
+            bail!(
+                "private clone push destination differs from its registration; nothing was \
+                 published"
+            );
+        }
+    }
     let mut outcome = RecoverOutcome {
         repository: args.repository.clone(),
         cloned: true,
-        branches: unpublished_branches(&repo)?,
+        branches: unpublished_branches(repo)?,
         published: Vec::new(),
         discarded: Vec::new(),
         ignored: Vec::new(),
-        detached: stranded_heads(&repo)?,
+        detached: stranded_heads(repo)?,
         dirty_worktrees: Vec::new(),
-        broken_worktrees: broken_worktrees(&repo)?,
+        broken_worktrees: broken_worktrees(repo)?,
         removed_worktrees: Vec::new(),
     };
     if !args.worktree.is_empty() {
         let targets =
-            named_worktrees(root, &repo, &args.worktree, &mut outcome.ignored, &args.account)?;
+            named_worktrees(root, repo, &args.worktree, &mut outcome.ignored, &args.account)?;
         if args.validate_worktrees {
             return Ok(outcome);
         }
@@ -2641,23 +2770,21 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             );
         }
         for path in targets {
-            git(&repo, &["worktree", "remove", "--force", &path.display().to_string()])?;
-            outcome.removed_worktrees.push(path.display().to_string());
+            let named = path.display().to_string();
+            in_checkout(&path, || git(repo, &["worktree", "remove", "--force", &named]))?;
+            outcome.removed_worktrees.push(named);
         }
     }
     let mut scope = args.branch.clone();
     if let Some(issue) = args.issue {
         let name = format!("feature/issue-{issue}");
-        git(&repo, &["check-ref-format", "--branch", &name])?;
+        git(repo, &["check-ref-format", "--branch", &name])?;
         scope.push(name);
     }
     scope.sort();
     scope.dedup();
-    if args.discard && scope.is_empty() && args.worktree.is_empty() {
-        bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
-    }
     if !scope.is_empty() {
-        let local = local_branch_refs(&repo)?;
+        let local = local_branch_refs(repo)?;
         for name in &scope {
             if !local.iter().any(|(_, local)| local == name) {
                 outcome.ignored.push(name.clone());
@@ -2679,7 +2806,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
                 .collect::<Vec<_>>()
         };
         for name in &targets {
-            publish(&repo, name)?;
+            publish(repo, name)?;
             outcome.published.push(name.clone());
         }
     } else if args.discard && !scope.is_empty() {
@@ -2698,18 +2825,18 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
         // Validate every holding checkout and resolve the discard base
         // before mutating any of them, so a dirty worktree or an
         // unresolvable base cannot leave a half-done discard behind.
-        let holds = holds_of(&repo, &targets, &args.account)?;
+        let holds = holds_of(repo, &targets, &args.account)?;
         let main_target = if holds.main.is_empty() {
             None
         } else {
-            Some(discard_target(&repo, &args.base)?)
+            Some(discard_target(repo, &args.base)?)
         };
         for name in &targets {
-            discard_branch(&repo, &holds, name, main_target.as_deref())?;
+            discard_branch(repo, &holds, name, main_target.as_deref())?;
             outcome.discarded.push(name.clone());
         }
     }
-    let remaining = inspect_recoverable_work(root, &repo)?;
+    let remaining = inspect_recoverable_work(root, repo)?;
     outcome.branches = remaining.branches;
     outcome.detached = remaining.detached;
     outcome.dirty_worktrees = remaining.dirty_worktrees;
@@ -4165,7 +4292,7 @@ mod capabilities_tests {
         let report = serde_json::to_value(capabilities()).unwrap();
         assert_eq!(
             report,
-            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true, "checked_branch_recovery": true})
         );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.
