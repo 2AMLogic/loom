@@ -137,11 +137,15 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The Champion prompt's Capped-PR Recovery Pass routes a held PR on
 /// `champion-hold capped-routing` (#17616). Daemon 0.20.177 lacks the verb,
 /// so the provisional floor is 0.20.178 (`VERSION` + 1, #14985).
+/// The short Champion contract (`defaults/roles/minimal/champion.md`), the
+/// one the default `auto` profile runs, gates every merge on
+/// `champion-hold recency` (#17869). Daemon 0.20.187 lacks the verb, so the
+/// provisional floor is 0.20.188 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.178";
+pub const REQUIRES_DAEMON: &str = "0.20.188";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -493,6 +497,7 @@ pub const TOOLS_COMMANDS: &[&str] = &[
     "champion-hold capped-routing",
     "champion-hold classify",
     "champion-hold merge-failed-marker",
+    "champion-hold recency",
     "champion-hold ratification",
     "champion-hold self-release-calibration",
     "curation-complete",

@@ -17,6 +17,10 @@
 #             allowed.
 #   Doctor  - `forge pr view <N>` before the claim: its non-zero exit refuses
 #             an issue number, then state and the skip labels refuse (#14939).
+#   Champion - the short contract the default `auto` profile runs states the
+#             merge-risk judgement and gates the merge on the daemon's
+#             recency check (#17869). A Rust pin in `champion_hold::recency`
+#             reads the same text; this is the shell side.
 #
 # On a Gitea checkout `gh` cannot read the remote, so Judge and Doctor read
 # the gate through `loom-daemon forge pr view`, which serves the Gitea API
@@ -54,6 +58,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 present=0
 first_missing=""
 for f in "$CMDS/judge.md" "$CMDS/curator.md" "$CMDS/builder.md" "$CMDS/doctor.md" "$DOC" "$MINIMAL/curator.md" \
+    "$MINIMAL/champion.md" \
     "$SKILLS/loom-judge/SKILL.md" "$SKILLS/loom-curator/SKILL.md" \
     "$SKILLS/loom-builder/SKILL.md" "$SKILLS/loom-doctor/SKILL.md" \
     "$doctor_wrapper" "$judge_wrapper" "$sweep_lifecycle" "${judge_prompts[@]}"; do
@@ -128,6 +133,42 @@ check_doctor() {
     expect "$where doctor: the gate names the inherited credential" "$D" "$GITEA_CRED"
     expect "$where doctor: outcome line"                       "$D" "LOOM_STEP_OUTCOME role=doctor"
     before "$where doctor: the gate precedes the claim"         "$D" "$GITEA_VIEW" "Claim the PR exactly as in Work Process step 2"
+}
+
+# check_champion <text> <where> - the two merge gates the short contract
+# lacked (#17869). The merge-risk judgement is prose only Champion reads, and
+# recency is a daemon verb the same text must call before the merge, so a
+# trim that drops either one is invisible to every other test.
+check_champion() {
+    local C="$1" where="$2"
+    for axis in "diff composition" "blast radius" "Judge review depth" "revertability"; do
+        expect "$where champion: merge-risk judges $axis"          "$C" "$axis"
+    done
+    expect "$where champion: an unsure axis holds"                 "$C" "Any axis red or unsure"
+    expect "$where champion: a merge-risk hold is the marker plus its head" "$C" "<!-- champion:merge-risk-hold -->\` + \`<!-- champion:hold-state head=<EVALUATED_SHA> -->"
+    expect "$where champion: the hold is parked by the daemon"     "$C" 'loom-daemon park-record apply --pr <PR> --reason "champion merge-risk hold" --by champion'
+    expect "$where champion: size alone never holds"               "$C" "Size alone never holds"
+    expect "$where champion: a hold is sticky"                    "$C" "a re-read never releases it"
+    expect "$where champion: an open operator release condition holds" "$C" \
+        "An open operator release condition (a trusted \`<!-- loom:release-condition -->\`"
+    expect "$where champion: Champion never decides a condition is met" "$C" \
+        "Champion never decides a condition is met"
+    expect "$where champion: a released hold posts its reversal"   "$C" "<!-- champion:merge-risk-hold-cleared -->"
+    expect "$where champion: loom:auto-merge-ok waives merge-risk alone" "$C" "\`loom:auto-merge-ok\` waives merge-risk alone"
+    expect "$where champion: the recency gate"                    "$C" "loom-daemon champion-hold recency <PR>"
+    expect "$where champion: only a fresh PR merges"              "$C" "\`fresh\` from \`loom-daemon champion-hold recency <PR>\` (anything else: \`skipped\`"
+    expect "$where champion: stale is 24 h without real activity" "$C" \
+        "over 24 h since a commit or a trusted comment other than Champion's own and lease records"
+    expect "$where champion: a stale PR is commented on once and routed to Doctor" "$C" \
+        "post once \`<!-- champion:stale-pr-notice:<last> -->\`"
+    expect "$where champion: the stale route swaps loom:pr for loom:changes-requested" "$C" \
+        "gh pr edit <PR> --remove-label loom:pr --add-label loom:changes-requested"
+    expect "$where champion: a hold-only stale PR keeps its labels" "$C" \
+        "\`<!-- champion:held-stale-suspended -->\`, no label change"
+    before "$where champion: classify precedes recency"           "$C" "champion-hold classify <PR>" "champion-hold recency <PR>"
+    before "$where champion: recency binds held PRs too"          "$C" "Then, held or not:" "champion-hold recency <PR>"
+    before "$where champion: recency precedes the merge"          "$C" "champion-hold recency <PR>" "merge-pr.sh <PR> --expected-head"
+    before "$where champion: the merge-risk judgement precedes the merge" "$C" "revertability" "merge-pr.sh <PR> --expected-head"
 }
 
 check_curator() {
@@ -254,6 +295,10 @@ if grep -qF -- '--timeout 1800' <<< "$minimal_judge"; then
 else
     pass "minimal judge: no long CI wait"
 fi
+
+echo ""
+echo "Minimal Champion contract: the merge-risk and recency merge gates (#17869)"
+check_champion "$(<"$MINIMAL/champion.md")" "minimal"
 doc_text="$(<"$DOC")"
 expect "targeted-role-invocation doc: names --protected-second-review gate" "$doc_text" 'loom-daemon forge verdict-proof <N> --protected-second-review'
 expect "targeted-role-invocation doc: names awaiting-second-runtime branch" "$doc_text" "awaiting-second-runtime"

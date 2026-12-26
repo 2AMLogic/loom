@@ -12,6 +12,8 @@
 //! | `classify`, a clear PR's base unreadable | (nothing) | 3 |
 //! | `capped-routing --pr N` (#17616) | `route`, `routed`, `restoring`, `granted` or `ineligible` | 0 |
 //! | `capped-routing`, the pull or the comments unreadable | (nothing) | 3 |
+//! | `recency --pr N` (#17869) | `LOOM-CHAMPION-RECENCY state=<fresh|stale> pr=<N> last=<RFC 3339> age=<seconds>` | 0 |
+//! | `recency`, the pull, the commits or the comments unreadable, or a date that does not parse | (nothing) | 3 |
 //! | `merge-failed-marker --pr N --head SHA`, notice due | the marker line | 0 |
 //! | `merge-failed-marker`, notice already posted for this head | (nothing) | 1 |
 //! | `merge-failed-marker`, comments unreadable or no head | (nothing) | 3 |
@@ -74,6 +76,15 @@ pub enum ChampionHoldCommand {
         #[arg(long, value_name = "SHA")]
         head: String,
     },
+
+    /// Champion's `recency` criterion (#17869): the age of the PR's last real
+    /// activity, the latest of a commit, a trusted comment that is neither
+    /// Champion's own output nor a PR-lease record, and the PR's creation.
+    /// `updatedAt` is never read. Prints `LOOM-CHAMPION-RECENCY
+    /// state=<fresh|stale> pr=<N> last=<RFC 3339> age=<seconds>`: stale is
+    /// strictly more than 24 h. Exit 3 with no stdout when a read failed or a
+    /// date did not parse, so a failed read is never `fresh`.
+    Recency(TargetArgs),
 
     /// Decide the ratification hold's tick for a PR (#12992): reads the head
     /// contents of every spec/decision file the PR changes and the trusted
@@ -328,6 +339,10 @@ impl ChampionHoldCommand {
                 println!("{}", ratification_line(&t, &root));
                 Ok(())
             }
+            ChampionHoldCommand::Recency(t) => {
+                println!("{}", recency_line(&t, &root));
+                Ok(())
+            }
             ChampionHoldCommand::MergeFailedMarker { target, head } => {
                 let trusted = target
                     .trusted_bodies(&root)
@@ -346,6 +361,27 @@ impl ChampionHoldCommand {
                 }
             }
         }
+    }
+}
+
+/// The recency verb's stdout line; exits 3 on any failed read.
+fn recency_line(t: &TargetArgs, root: &Path) -> String {
+    use crate::champion_hold::recency;
+    let repo = t.repo();
+    let fail = |what: &str| -> ! { unreadable("recency", t.pr, what) };
+    let pull = TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), root)
+        .unwrap_or_else(|| fail("pull"));
+    // A listing cut short (the endpoint stops at 250 commits) can only date
+    // the PR too early, never too late, so it errs toward stale.
+    let path = format!("repos/{repo}/pulls/{}/commits", t.pr);
+    let listing = read("champion_hold.recency_commits", repo, &["api", &path, "--paginate"], root);
+    let listing = listing.ok_output().unwrap_or_else(|| fail("commits"));
+    let commits = parse_records(&listing.stdout).unwrap_or_else(|| fail("commits"));
+    let records = trusted_comments(repo, t.pr, root, &TrustPolicy::for_root(root))
+        .unwrap_or_else(|| fail("trusted comments"));
+    match recency::evaluate(&pull, &commits, &records, chrono::Utc::now()) {
+        Ok(verdict) => verdict.line(t.pr),
+        Err(what) => fail(what),
     }
 }
 
