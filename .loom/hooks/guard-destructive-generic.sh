@@ -14713,14 +14713,15 @@ function rw_target(j, rw,   op) {
 # how is the final-symlink mode appended to the first field (#17917, see
 # _wt_landing_path): "" writes through the link, "d" and "s" replace it. A
 # cp/mv record may add "/name", the entry written if the target is a directory.
-function emit_write_target(cwds, raw, extra, how,   ids, count, k, target) {
+# An optional source makes the replacement mode conditional on copying a link.
+function emit_write_target(cwds, raw, extra, how, source,   ids, count, k, target) {
     target = resolve_var_q(raw)
     if (cwds == UNK || cwds == "") {
-        print (extra + 0) how SEP cwds SEP target
+        print (extra + 0) how SEP cwds SEP source SEP target
         return
     }
     count = split(cwds, ids, " ")
-    for (k = 1; k <= count; k++) print (extra || k > 1) how SEP write_path[ids[k]] SEP target
+    for (k = 1; k <= count; k++) print (extra || k > 1) how SEP write_path[ids[k]] SEP source SEP target
 }
 # The operator prefix (#16826) is an optional fd number OR the `&` of the
 # combined stdout+stderr redirect (`&>`, `&>>`) -- never both: bash has no fd
@@ -15726,7 +15727,9 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
 }
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
-function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how) {
+function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how,
+                         arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_uncertain,
+                         cp_source_uncertain, short_flags, dest_how, how, emitted, src_name, src_link) {
     if (verb == "tee") {
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
@@ -15856,31 +15859,12 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
     } else if (verb == "cp" || verb == "mv") {
         nf = 0
         delete nfargs
-        delete nfsuffix
-        suffix_at = 0
-        opts_done = 0
-        # #17917: options that change which entry is written. `-T` never
-        # moves into a directory; `cp --remove-destination` / `--backup`
-        # replace a destination link instead of writing through it.
+        # #17917: -T never places the source inside a destination directory.
         into_dir = 1
-        no_tdir = 0
-        replaces = 0
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
             if (j in numfd_redir) continue
-            # Note the word `-S` / `--suffix` takes, so the mv source loop
-            # below does not judge a backup suffix as a file (#17058).
-            if (!opts_done && j != suffix_at) {
-                if (toks[j] == "--") opts_done = 1
-                else if (toks[j] ~ /^(--suffix|-[^St-]*S)$/) suffix_at = j + 1
-            }
-            if (!opts_done && j != suffix_at && toks[j] ~ /^-/) {
-                if (toks[j] ~ /^(-[^-St]*T|--no-t)/) { no_tdir = 1; into_dir = 0 }
-                else if (toks[j] ~ /^(-[^-St]*t|--t)/) into_dir = 0
-                if (verb == "cp" && (toks[j] ~ /^(-[^-St]*b|--rem)/ || (toks[j] ~ /^--b/ && toks[j] !~ /=(none|off)$/))) replaces = 1
-            }
-            if (toks[j] ~ /^-/) continue
-            if (toks[j] == "") continue
+            if (j == suffix_at || toks[j] == "") continue
             # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
             # attached to the command is a REDIRECTION OPERATOR (plus, in
             # the spaced form, its own operand), never a cp/mv operand:
@@ -15945,30 +15929,75 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (toks[j] == "<<" || toks[j] == "<<-" || toks[j] == "<<<") j++
                 continue
             }
-            nf++
-            nfargs[nf] = toks[j]
-            nfsuffix[nf] = (j == suffix_at)
+            arg = strip_cd_quoting(toks[j])
+            if (!opts_done && arg == "--") { opts_done = 1; continue }
+            if (!opts_done && verb == "cp" && toks[j] ~ /[][\\$`*?{}~]/) cp_uncertain = 1
+            if (!opts_done && arg ~ /^-/ && arg != "-") {
+                # A separate suffix is data, including when it begins with "-".
+                if (arg ~ /^(--su[a-z]*|-[^St-]*S)$/) suffix_at = j + 1
+                if (arg ~ /^(-[^-St]*T|--no-t)/) { no_tdir = 1; into_dir = 0 }
+                else if (arg ~ /^(-[^-St]*t|--t)/) {
+                    # Use the legacy operand scan for an explicit target directory.
+                    into_dir = 0
+                    cp_uncertain = 1
+                }
+                if (verb == "cp") {
+                    if (arg ~ /^--rem/) cp_remove_dest = 1
+                    # A bare backup flag leaves the policy to the command
+                    # environment. Only an explicit enabling policy proves
+                    # replacement. The last option with a value wins.
+                    if (arg ~ /^--b[a-z]*=/) {
+                        cp_backup = arg ~ /=(numbered|t|existing|nil|simple|never)$/
+                    }
+                    # The last source dereference option applies. macOS
+                    # cp -r follows links and takes no argument for -S.
+                    # GNU cp takes a suffix for -S, so its source mode can
+                    # differ when that flag occurs.
+                    short_flags = arg ~ /^-[^-]/ ? arg : ""
+                    if (short_flags ~ /^[^t]*S/) cp_source_uncertain = 1
+                    sub(/[St].*$/, "", short_flags)
+                    if (arg ~ /^--(ar|no-d)/ || short_flags ~ /[aPd][^HLr]*$/) cp_noderef = 1
+                    else if (arg ~ /^--der/ || short_flags ~ /[HLr]/) cp_noderef = 0
+                    if (arg ~ /^--pa/) cp_uncertain = 1
+                }
+                continue
+            }
+            nfargs[++nf] = toks[j]
         }
         if (nf >= 2) {
-            dest_how = (verb == "mv" || replaces) ? (no_tdir ? "s" : "d") : ""
-            named = 0
+            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_uncertain)) ? (no_tdir ? "s" : "d") : ""
             # Into a directory, each source lands at dest/basename.
-            for (j = 1; into_dir && j < nf; j++) {
-                if (nfsuffix[j]) continue
-                src_name = strip_cd_quoting(resolve_var_q(nfargs[j]))
-                sub(/\/+$/, "", src_name)
-                sub(/.*\//, "", src_name)
-                if (src_name == "" || src_name == "." || src_name == "..") continue
-                emit_write_target(curcwd, nfargs[nf], named++ > 0, dest_how "/" src_name)
+            for (j = 1; j < nf; j++) {
+                src_name = ""
+                if (into_dir) {
+                    src_name = strip_cd_quoting(resolve_var_q(nfargs[j]))
+                    sub(/\/+$/, "", src_name)
+                    sub(/.*\//, "", src_name)
+                    if (src_name == "" || src_name == "." || src_name == "..") continue
+                    src_name = "/" src_name
+                }
+                how = dest_how
+                src_link = ""
+                if (how == "" && cp_noderef && !cp_uncertain && !cp_source_uncertain) {
+                    arg = strip_cd_quoting(nfargs[j])
+                    # Probe only a literal source. A trailing slash
+                    # dereferences the source even in no-dereference mode.
+                    if (arg != "" && arg !~ /\/$/ && nfargs[j] !~ /[][\\$`*?{}~[:cntrl:]]/) {
+                        src_link = arg
+                        how = no_tdir ? "s" : "d"
+                    }
+                }
+                emit_write_target(curcwd, nfargs[nf], emitted++ > 0, how src_name, src_link)
+                if (!into_dir) break
             }
-            if (!named) emit_write_target(curcwd, nfargs[nf], 0, dest_how)
+            if (!emitted) emit_write_target(curcwd, nfargs[nf], 0, dest_how)
         }
         # `mv` also REMOVES every source, so each is a write target too
         # (#17058); a `cp` source is only read. Sources are marked extra so
         # they never push another target past the limit.
         if (verb == "mv") {
             for (j = 1; j < nf; j++) {
-                if (!nfsuffix[j]) emit_write_target(curcwd, nfargs[j], 1, "s")
+                emit_write_target(curcwd, nfargs[j], 1, "s")
             }
         }
     } else if (verb == "mkdir") {
@@ -18153,7 +18182,7 @@ if worktree_isolation_guard_enabled && \
 
     WRITE_TARGETS=$(extract_write_targets "$COMMAND_ASK_SCAN" "$CWD") || _mask_failed extract_write_targets "$?" WRITE_TARGETS
     _write_target_count=0
-    while IFS=$'\037' read -r _write_alt _wcwd _wtarget; do
+    while IFS=$'\037' read -r _write_alt _wcwd _wsource _wtarget; do
         # Count each target once, even if several reachable directories emit it.
         # The first field is that flag plus the final-symlink mode (#17917).
         if [[ "$_write_alt" == 0* ]]; then
@@ -18515,16 +18544,29 @@ if worktree_isolation_guard_enabled && \
         _wsymnote=""
         # The kernel's spelling: bash's `cd` is logical, so a `..` in the
         # tracked cwd collapses lexically; one in the target does not.
-        _wkern="$_wraw"
-        if [[ "$_wclassify" != /* ]] && ! _wt_no_dotdot "$_wcwdclassify"; then
-            _wkern="$(normalize_abs_path "$_wcwdclassify")/$_wclassify"
+        _wkernel_cwd="$_wcwdclassify"
+        if [[ ( "$_wclassify" != /* || -n "$_wsource" ) && -n "$_wkernel_cwd" ]] &&
+            ! _wt_no_dotdot "$_wkernel_cwd"; then
+            _wkernel_cwd="$(normalize_abs_path "$_wkernel_cwd")"
         fi
+        _wkern="$_wraw"
+        [[ "$_wclassify" == /* ]] || _wkern="$_wkernel_cwd/$_wclassify"
         _wmode="${_write_alt:1}"
+        _wname=""
         if [[ "$_wmode" == */* ]]; then
-            # A cp/mv destination that is a directory: judge the entry inside.
-            # One spelled outside every worktree keeps naming the directory.
             _wname="${_wmode#*/}"
             _wmode="${_wmode%%/*}"
+        fi
+        if [[ -n "$_wsource" ]]; then
+            if [[ "$_wsource" != /* ]]; then
+                _wsource="${_wkernel_cwd:+$_wkernel_cwd/}$_wsource"
+            fi
+            # An unproven source keeps the usual write-through semantics.
+            [[ "$_wsource" == /* && -L "$_wsource" ]] || _wmode=""
+        fi
+        if [[ -n "$_wname" ]]; then
+            # A cp/mv destination that is a directory: judge the entry inside.
+            # One spelled outside every worktree keeps naming the directory.
             if [[ -d "$_wkern" ]] && { _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; }; then
                 _wkern="${_wkern%/}/$_wname"
                 _wabs="${_wabs%/}/$_wname"

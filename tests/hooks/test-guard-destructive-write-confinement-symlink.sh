@@ -347,14 +347,36 @@ echo -e "${YELLOW}--- options that replace a local link ---${NC}"
 # =========================================================================
 for _pin in "$SYM_PIN" ""; do
     _tag="$(sym_pin_state "$_pin")"
-    for _cmd in 'cp --remove-destination cache file-link' 'cp --backup cache file-link' \
-        'cp -b cache file-link' 'cp --remove-destination cache pkg/' \
+    for _cmd in 'cp --remove-destination cache file-link' 'cp --backup=simple cache file-link' \
+        'cp --backup=off --backup=numbered cache file-link' 'cp --remove-destination cache pkg/' \
         'mv -T src/new dir-link' 'mv --no-target-directory src/new dir-link'; do
-        assert_allow_env "$_tag: $_cmd replaces the local entry" "$_pin" "$_cmd" "$SYM_WT1"
+        VERSION_CONTROL=off assert_allow_env "$_tag: $_cmd replaces the local entry" "$_pin" "$_cmd" "$SYM_WT1"
     done
     for _cmd in 'cp -f cache file-link' 'cp -T cache file-link' 'cp --backup=none cache file-link' \
         'cp --remove-destination cache dir-link' 'mv -T src/new escape-abs/README.fixture'; do
         assert_deny_tag_env "$_tag: $_cmd still lands in the main checkout" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+    for _cmd in 'cp --backup cache file-link' 'cp -b cache file-link'; do
+        VERSION_CONTROL=off assert_deny_tag_env "$_tag: the effective backup policy is disabled" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+
+echo ""
+echo -e "${YELLOW}--- cp checks source link preservation for each destination entry ---${NC}"
+ln -s cache "$SYM_WT1/source-link"
+ln -s cache "$SYM_WT1/source link"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/pkg/source-link"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp -a source-link file-link' 'cp -P source-link file-link' \
+        'cp -La source-link file-link' 'cp -a source-link pkg/' "cp -P 'source link' file-link"; do
+        assert_allow_env "$_tag: $_cmd copies a link into the local entry" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in 'cp -a cache file-link' 'cp -aL source-link file-link' \
+        'cp -PH source-link file-link' 'cp -a source-link cache pkg/'; do
+        assert_deny_tag_env "$_tag: $_cmd includes a write through the destination link" \
             "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
     done
 done

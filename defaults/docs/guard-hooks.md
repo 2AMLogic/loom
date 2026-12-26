@@ -1264,10 +1264,14 @@ through the link. A final-component link is followed only by a write that
 goes through it (redirect, `tee`, `cp`, `sed --follow-symlinks`); `mv` and
 `sed -i` replace the entry itself (`mv` onto a link to a directory still
 moves into it). A `cp`/`mv` into a directory is judged on each
-`<dir>/<source name>`; `mv -T`, `cp --remove-destination` and `cp --backup`
-replace a final link. A `..` spelling that collapses out of a worktree but lands
-inside it now allows. A link to a directory in the same
-worktree, or to `/tmp` scratch, keeps allowing, and a link to a *peer*
+`<dir>/<source name>`. `mv -T`, `cp --remove-destination` and an explicit
+enabling policy such as `cp --backup=simple` replace a final link. A bare backup
+flag leaves the policy to the command environment, so the guard checks the
+referent. With a source-preserving option such as `cp -a` or `cp -P`, the
+guard checks each source and treats its corresponding destination as a link
+replacement only when the source itself is a symlink. A `..` spelling that
+collapses out of a worktree but lands inside it now allows. A link to a directory
+in the same worktree, or to `/tmp` scratch, keeps allowing, and a link to a *peer*
 worktree stays the cross-worktree limit (the `#694` peer deny under a valid
 pin). The links `loom-daemon worktree-link` provisions (`node_modules`,
 `.mcp.json`, `worktree.linkPaths`) point into the main checkout, so a Bash
