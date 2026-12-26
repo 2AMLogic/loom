@@ -34,7 +34,7 @@ use crate::champion_hold::classify::{
 };
 use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
-use crate::comment_trust::{records::parse_records, TrustPolicy};
+use crate::comment_trust::{parse_listing, records::parse_records, TrustPolicy};
 use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
 use anyhow::Result;
 use serde_json::Value;
@@ -376,7 +376,8 @@ fn recency_line(t: &TargetArgs, root: &Path) -> String {
     let path = format!("repos/{repo}/pulls/{}/commits", t.pr);
     let listing = read("champion_hold.recency_commits", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("commits"));
-    let commits = parse_records(&listing.stdout).unwrap_or_else(|| fail("commits"));
+    // A REST listing, so an empty one prints `[]`: no output is a failed read.
+    let commits = parse_listing(&listing.stdout).unwrap_or_else(|| fail("commits"));
     let records = trusted_comments(repo, t.pr, root, &TrustPolicy::for_root(root))
         .unwrap_or_else(|| fail("trusted comments"));
     match recency::evaluate(&pull, &commits, &records, chrono::Utc::now()) {

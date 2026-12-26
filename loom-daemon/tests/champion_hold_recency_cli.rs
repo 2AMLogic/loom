@@ -269,6 +269,21 @@ fn an_unreadable_input_fails_safe() {
         assert_eq!(out.status.code(), Some(3), "{env:?}");
         assert_eq!(stdout(&out), "", "a failed read never prints a state: {env:?}");
     }
+    // A listing with nothing in it prints `[]`, so no output at all is a
+    // failed read, even when the PR would be fresh without it.
+    for silent in ["", " \n"] {
+        let mut fx = quiet_pr();
+        fx.pull = pull(&ago(Duration::hours(1)), &ago(Duration::hours(1)));
+        fx.commits = silent.to_string();
+        let (out, _) = run(&fx, &[]);
+        assert_eq!(out.status.code(), Some(3), "{silent:?}");
+        assert_eq!(stdout(&out), "", "{silent:?}");
+    }
+    // A short page that does hold a recent commit still proves activity.
+    let mut fx = quiet_pr();
+    fx.commits = commits(&[&ago(Duration::minutes(5))]);
+    let (out, _) = run(&fx, &[]);
+    assert_eq!(verdict(&out).0, "fresh");
     // A commit that cannot be dated may be the latest activity: no verdict.
     let mut fx = quiet_pr();
     fx.commits = commits(&[&ago(Duration::minutes(5)), "yesterday"]);

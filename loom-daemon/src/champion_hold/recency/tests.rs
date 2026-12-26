@@ -136,10 +136,11 @@ fn the_creation_time_is_the_floor() {
 #[test]
 fn updated_at_is_never_read() {
     // #6843: GitHub bumps it on any write, Champion's own included.
-    assert!(stale(&pull(&at(Duration::days(-3))), &[], &[]));
-    let bumped =
-        json!({"created_at": at(Duration::days(-3)), "updated_at": at(Duration::seconds(-1))});
-    assert!(stale(&bumped, &[], &[]));
+    let mut pull = pull(&at(Duration::days(-3)));
+    for updated in [at(Duration::days(-3)), at(Duration::seconds(-1))] {
+        pull["updated_at"] = json!(updated);
+        assert!(stale(&pull, &[], &[]), "updated_at {updated}");
+    }
 }
 
 #[test]
