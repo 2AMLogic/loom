@@ -58,9 +58,9 @@ printf '{}\n201'
 const DRIVER: &str = r#"
 set -euo pipefail
 PR_NUMBER=42 PR_HEAD_SHA="$HEAD_SHA" REPO_NWO=o/r REPO_ROOT="${ROOT:-$D}"
-GH="$D/gh-cached" DEFAULT_BRANCH_NAME="$DEFAULT_BRANCH"
+GH="${ROOT:-$D}/.loom/scripts/gh-cached" DEFAULT_BRANCH_NAME="$DEFAULT_BRANCH"
 PR_JSON="$(cat "$D/pr.json")"
-export LOOM_DAEMON_BIN="$D/daemon" LOOM_GH_BIN="$D/gh"
+export LOOM_DAEMON_BIN="$D/daemon" LOOM_GH_BIN="${ROOT:-$D}/gh"
 warning() { printf 'WARN <%s>\n' "$*"; }
 error() { printf 'ERROR <%s>\n' "$*" >&2; exit 1; }
 forge_pr_close_targets() { "$2" pr view "$1" --json closingIssuesReferences --jq '.closingIssuesReferences[].number' | sort -un || true; }
@@ -113,7 +113,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        fs::create_dir(d.join(".loom")).unwrap();
+        fs::create_dir_all(d.join(".loom/scripts")).unwrap();
         git(d, &["init", "-q", "-b", "trunk"]);
         git(
             d,
@@ -136,7 +136,7 @@ impl Fixture {
             ("curl", CURL),
             ("daemon", DAEMON),
             ("gh", GH),
-            ("gh-cached", GH),
+            (".loom/scripts/gh-cached", GH),
         ] {
             fs::write(d.join(name), script).unwrap();
             fs::set_permissions(d.join(name), fs::Permissions::from_mode(0o755)).unwrap();
@@ -507,6 +507,27 @@ fn installed_dependencies_resolve_from_a_relative_checkout_root() {
             assert_eq!(seen.trace, "", "{mode} {relative_root:?}");
         }
     }
+}
+
+#[test]
+fn relative_executables_resolve_from_the_callers_directory() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.dir.path().join("sub")).unwrap();
+    // As in a linked worktree: the wrapper's root, and so its reader path,
+    // is relative to the directory it was started in.
+    let case = Case {
+        body: "Part of #3",
+        config: RED,
+        allow: true,
+        relative_root: Some(("..", "sub")),
+        ..Case::default()
+    };
+    let expected = fixture.run(&case, "frozen", "", 0);
+    assert!(expected.stdout.contains("open=<3> conflict=<3>"), "{expected:?}");
+    let seen = fixture.run(&case, "live", "", 0);
+    assert_eq!((seen.code, &seen.stdout), (expected.code, &expected.stdout), "{seen:?}");
+    assert_eq!(seen.trace.matches("COMMENT ").count(), 1, "{seen:?}");
+    assert!(seen.trace.contains("gh-cached pr view 42"), "{seen:?}");
 }
 
 #[test]

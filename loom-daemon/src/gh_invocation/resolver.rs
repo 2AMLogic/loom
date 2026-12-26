@@ -8,6 +8,20 @@
 //!    returned as-is, a non-UTF-8 value is treated as unset).
 //! 2. Bare `"gh"`, resolved from `PATH` by the OS at spawn time.
 
+use std::path::{Path, PathBuf};
+
+/// What to spawn for `program` when the child runs in `cwd`. A relative path
+/// with a directory component was chosen against this process's directory, so
+/// anchor it there before the child moves. A bare name keeps its `PATH` lookup.
+pub(super) fn spawn_program(program: &str, cwd: Option<&Path>) -> PathBuf {
+    if cwd.is_some() && program.contains(std::path::MAIN_SEPARATOR) {
+        if let Ok(absolute) = std::path::absolute(program) {
+            return absolute;
+        }
+    }
+    PathBuf::from(program)
+}
+
 /// Which rung of the precedence ladder produced the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GhBinSource {

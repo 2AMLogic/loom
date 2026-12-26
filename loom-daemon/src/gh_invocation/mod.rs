@@ -1092,7 +1092,7 @@ impl GhInvocation {
 
     /// Assemble the child. Private: the facade owns execution.
     fn command(&self, program: &str, child_context: Option<&TraceContext>) -> Command {
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::new(resolver::spawn_program(program, self.cwd.as_deref()));
         cmd.args(self.spawn_args());
         cmd.env(BOOKED_ENV, "1");
         if self.permit.is_some() {
