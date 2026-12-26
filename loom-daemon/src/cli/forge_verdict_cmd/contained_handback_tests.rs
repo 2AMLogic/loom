@@ -344,19 +344,14 @@ impl Fixture {
             .to_owned()
     }
 
-    /// The PR's labels as the recording forge now reports them.
+    /// The PR's labels after the writes the forge recorded.
     fn labels(&self) -> Vec<String> {
-        let pull = std::process::Command::new(&self.gh)
-            .args(["api", &format!("repos/{REPO}/pulls/{PR}")])
-            .output()
-            .unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_slice(&pull.stdout).expect("the forge answers the PR read");
-        doc["labels"]
-            .as_array()
-            .unwrap()
+        let removed = self.lines("removed");
+        BASE_LABELS
             .iter()
-            .map(|l| l["name"].as_str().unwrap().to_owned())
+            .map(|label| (*label).to_owned())
+            .chain(self.lines("added"))
+            .filter(|label| !removed.contains(label))
             .collect()
     }
 
@@ -374,11 +369,12 @@ struct Run {
 }
 
 impl Run {
-    /// The hand-back's own line: the test harness prints around it.
+    /// The hand-back's own answer: the test harness prints around it, and on
+    /// a single test thread puts `test <name> ... ` on the same line.
     fn answer(&self) -> &str {
         self.stdout
             .lines()
-            .find(|line| line.starts_with(SENTINEL))
+            .find_map(|line| line.find(SENTINEL).map(|at| &line[at..]))
             .unwrap_or("")
     }
 }
