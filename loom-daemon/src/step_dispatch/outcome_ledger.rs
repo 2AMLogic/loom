@@ -967,7 +967,14 @@ pub fn parse_champion_line(
     target: u32,
 ) -> Option<(StepOutcome, Option<String>)> {
     let reply = champion_reply(output, output)?;
-    parse_champion_reply(&reply, step, target)
+    parse_champion_reply(&reply, step, target).map(|report| (report.outcome, report.reason))
+}
+
+pub(crate) struct ChampionReply {
+    pub(crate) outcome: StepOutcome,
+    /// The reported word, including when the outcome folds to a placement miss.
+    pub(crate) word: String,
+    pub(crate) reason: Option<String>,
 }
 
 /// Interpret one already decoded reply line. Its contents may themselves be
@@ -976,7 +983,7 @@ pub(crate) fn parse_champion_reply(
     line: &str,
     step: StepRole,
     target: u32,
-) -> Option<(StepOutcome, Option<String>)> {
+) -> Option<ChampionReply> {
     let status = champion_status_line(line, step.acts_on_pr(), target)?;
     let mut outcome = champion_outcome(step.acts_on_pr(), &status.outcome)?;
     if step.acts_on_pr() && outcome.reason == "held" {
@@ -989,7 +996,11 @@ pub(crate) fn parse_champion_reply(
             outcome = StepOutcome::new(OutcomeClass::Noop, miss);
         }
     }
-    Some((outcome, status.reason))
+    Some(ChampionReply {
+        outcome,
+        word: status.outcome,
+        reason: status.reason,
+    })
 }
 
 /// The post-state a classifier reads after the session exits

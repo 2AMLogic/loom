@@ -89,8 +89,12 @@ suspect_critical_diff() {
   case "${file##*/}" in Cargo.toml|package.json) ;; *) return 1 ;; esac
   errf=$(mktemp); CRITERION3_SUSPECT_ERROR=""
   out=$(loom-daemon forge suspect-critical-diff "$number" "$file" ${LOOM_REPO:+--repo "$LOOM_REPO"} 2>"$errf"); rc=$?
-  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'SUSPECT=0'; then rm -f "$errf"; return 0; fi
-  CRITERION3_SUSPECT_ERROR=$(head -c 600 "$errf" | tr '\n' ' '); rm -f "$errf"
+  if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx 'SUSPECT=0'; then
+    if [ -f "$errf" ]; then rm -- "$errf"; fi
+    return 0
+  fi
+  CRITERION3_SUSPECT_ERROR=$(head -c 600 "$errf" | tr '\n' ' ')
+  if [ -f "$errf" ]; then rm -- "$errf"; fi
   CRITERION3_SUSPECT_LINE=$(printf '%s\n' "$out" | sed -n 's/^SUSPECT_LINE=//p' | head -1)
   CRITERION3_SUSPECT_SECTION=$(printf '%s\n' "$out" | sed -n 's/^SUSPECT_SECTION=//p' | head -1)
   return 1
@@ -432,7 +436,8 @@ read_ci_checks() {
     err_file=$(mktemp)
     out=$(gh pr checks "$number" --json bucket,name 2>"$err_file")
     rc=$?
-    err=$(cat "$err_file"); rm -f "$err_file"
+    err=$(cat "$err_file")
+    if [ -f "$err_file" ]; then rm -- "$err_file"; fi
 
     # Non-empty stdout with real content: checks exist, use them. NOTE: pipe
     # raw `gh --json` output to jq via `printf '%s\n' "$VAR" | jq`, never

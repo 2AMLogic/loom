@@ -2079,6 +2079,7 @@ mod champion {
         SectionOutcome {
             outcome: StepOutcome::new(class, reason),
             gate: gate.map(str::to_string),
+            lease_outcome: None,
         }
     }
 

@@ -439,31 +439,54 @@ the `judge-approval` criterion refuses a file older than 30 minutes. The merge i
 re-checks with single targeted reads (Step 3's hold classify and
 `--expected-head`, and `gh pr checks`).
 
+Run the definition and call below in the same shell. `read_pr_facts` returns a
+nonzero status and prints a skip reason if cleanup, setup or a read fails.
+Only run the remaining criteria after exit 0. For a standalone tool call,
+inspect its exit status. When running the criteria in the same shell, replace
+the final call with `read_pr_facts || exit 1` for a single PR, or
+`read_pr_facts || continue` inside the batch's PR loop. In either case, record
+the skipped PR in the pass summary. A single-PR step finishes with
+`outcome=skipped reason=facts_unread` and its normal lease release.
+
 ```bash
 PR_NUMBER=<number>
 # Pin and facts files live under a per-repo dir in `/tmp`, never under `.git`: a guard that
 # refuses writes into the main checkout's `.git` (Repo Skills') would otherwise end the
 # step `guard_refused` (#13200). The dir is computed in its own plain assignment and
 # the PR number is written out as digits in the written/removed paths below.
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
-mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY"
-rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
-# gh's `--json` shape, so every reader below is unchanged. Comments: TRUSTED
-# authors only (#9548). Any failed read -> skip the PR this pass.
-P=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER") &&
-K=$(gh api --paginate "repos/{owner}/{repo}/pulls/$PR_NUMBER/commits?per_page=100") &&
-C=$(loom-daemon forge trusted-comments --fetch "$PR_NUMBER" --gh-shape) &&
-printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name}], headRefOid: $p.head.sha,
-  mergeable: (if $p.mergeable == true then "MERGEABLE" elif $p.mergeable == false then "CONFLICTING" else "UNKNOWN" end),
-  createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
-  commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
-  || { rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
+# Remove existing files and dangling symlinks with `rm --`. Codex's command
+# review can refuse force-style `rm` (#17033).
+read_pr_facts() {
+  local P K C
+  CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+  mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || { echo "SKIP #$PR_NUMBER: PR facts directory unavailable"; return 1; }
+  if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
+    rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || { echo "SKIP #$PR_NUMBER: stale PR facts could not be removed"; return 1; }
+  fi
+  # gh's `--json` shape, so every reader below is unchanged. Comments: TRUSTED
+  # authors only (#9548). Any failed read -> skip the PR this pass.
+  P=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER") &&
+  K=$(gh api --paginate "repos/{owner}/{repo}/pulls/$PR_NUMBER/commits?per_page=100") &&
+  C=$(loom-daemon forge trusted-comments --fetch "$PR_NUMBER" --gh-shape) &&
+  printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name}], headRefOid: $p.head.sha,
+    mergeable: (if $p.mergeable == true then "MERGEABLE" elif $p.mergeable == false then "CONFLICTING" else "UNKNOWN" end),
+    createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
+    commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
+    || {
+      if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
+        rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || true
+      fi
+      echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"
+      return 1
+    }
+}
+read_pr_facts
 ```
 
 The other blocks re-derive the path with the same `PR_FACTS=` line, because
 shell variables do not survive between tool calls. After the PR's last step
 (merged, held, rejected or skipped), remove it with
-`rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"` (`CHAMPION_KEY` as defined above).
+`if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; fi` (`CHAMPION_KEY` as defined above).
 
 ### `judge-approval`: Label Check
 - [ ] PR has `loom:pr` label (Judge approval)
@@ -627,36 +650,3 @@ orthogonal to two other mechanisms and must not be folded into either:
   that is safe for every repo. A standing authorization is operator-declared
   per repo and can name genuinely risky-looking files (e.g. guard hooks)
   that this repo's operator has decided are safe *given stated conditions*.
-
-**Config** (optional; absent entirely by default). `champion.standingAuthorizations`,
-an array of classes, read from the **resolved effective config**
-(`loom-daemon config get champion.standingAuthorizations --json`, #12591), so a
-class declared only in the fleet / repo-class tier is honoured and a class in the
-committed `.loom/config.json` still works; if the verb is missing or fails the
-committed file is read directly. In a private-clone seat (`LOOM_PRIVATE_WORKSPACE=1`,
-#17695) the clone lacks the fleet tiers, so only the set the dispatching host passed
-counts (`"tier": "dispatcher"`). Without it the set is **unresolved**: no class
-waives a criterion in this run, the committed file is not read, the loader prints
-why, and a hold records no `auth=` digest:
-
-```json
-{
-  "champion": {
-    "standingAuthorizations": [
-      {
-        "id": "guard-hooks",
-        "description": "Guard hook script changes, given Judge approval and green CI",
-        "filePatterns": [
-          ".loom/hooks/guard-*.sh",
-          "defaults/hooks/guard-*.sh"
-        ],
-        "conditions": ["judgeApproval", "greenCi"]
-      }
-    ]
-  }
-}
-```
-
-**No `champion.standingAuthorizations` key, an empty array, or a missing
-`.loom/config.json`** — this whole section is a no-op and the `merge-risk` criterion's
-behavior is byte-for-byte unchanged from before #6850.

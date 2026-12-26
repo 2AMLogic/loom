@@ -149,7 +149,7 @@ fn a_reaped_second_review_records_the_reason_with_the_miss() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     held_pr(dir.path(), &second_judge(), owed_thread(), THREAD + 1);
-    assert_eq!(ctx(dir.path(), second_judge()).reap("exited"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), second_judge()).reap("exited", None, None), EXIT_HELD);
 
     let patch = patched(dir.path());
     assert!(
@@ -183,7 +183,7 @@ fn a_second_review_the_session_never_reached_leaves_its_reason_and_no_hold() {
         let dir = TempDir::new().unwrap();
         fake_gh(dir.path());
         held_pr(dir.path(), &second_judge(), owed_thread(), THREAD + 1);
-        assert_eq!(ctx(dir.path(), second_judge()).reap(reason), EXIT_HELD);
+        assert_eq!(ctx(dir.path(), second_judge()).reap(reason, None, None), EXIT_HELD);
 
         let patch = patched(dir.path());
         assert!(
@@ -321,7 +321,7 @@ fn a_late_second_review_cannot_charge_a_newly_held_head() {
         );
 
         let end = if reaped {
-            claimant.reap("exited")
+            claimant.reap("exited", None, None)
         } else {
             claimant.release(None, None, None)
         };
@@ -344,7 +344,7 @@ fn an_unbound_second_review_lease_cannot_charge_a_miss() {
             .unwrap();
         let claimant = ctx(dir.path(), judge);
         let end = if reaped {
-            claimant.reap("exited")
+            claimant.reap("exited", None, None)
         } else {
             claimant.release(None, None, None)
         };
@@ -413,7 +413,7 @@ fn repeated_second_review_misses_hold_the_pr_for_the_operator() {
         ) + &row_at(302, now - chrono::Duration::hours(1), &first_line_of(&earlier_miss(2, "")));
     let thread = earlier + &owed_thread();
     held_pr(dir.path(), &second_judge(), thread, THREAD + 3);
-    assert_eq!(ctx(dir.path(), second_judge()).reap("exited"), EXIT_HELD);
+    assert_eq!(ctx(dir.path(), second_judge()).reap("exited", None, None), EXIT_HELD);
     assert!(patched(dir.path()).contains(&format!(
         "head={HEAD_SHA} verdict=none labels=blocked,pr reaped=exited review=second -->"
     )));
@@ -485,7 +485,7 @@ fn pruning_keeps_confirmed_misses_past_the_cooldown_window() {
     let rows = refresh_comment_count(dir.path());
     assert_eq!(rows.matches("verdict=none").count(), 2, "{rows}");
     assert_eq!(rows.matches("reaped=probefailed").count(), 3, "{rows}");
-    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert_eq!(claimant.reap("exited", None, None), EXIT_HELD);
     assert!(posted(dir.path())
         .iter()
         .any(|body| body.starts_with("Operator reason: decision — 3 review passes")));
@@ -513,7 +513,7 @@ fn reacquired_leases_record_one_miss_per_dispatch_on_release_or_reap() {
 
         let end = || {
             if reaped {
-                claimant.reap("exited")
+                claimant.reap("exited", None, None)
             } else {
                 claimant.release(None, None, None)
             }
@@ -578,7 +578,7 @@ fn old_duplicate_misses_do_not_extend_the_window_or_trip_the_per_head_limit() {
     let claimant = ctx(dir.path(), second_judge());
     assert_eq!(claimant.claim(), EXIT_HELD, "one earlier miss has finished cooling");
     refresh_comment_count(dir.path());
-    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert_eq!(claimant.reap("exited", None, None), EXIT_HELD);
     assert!(!label_writes(dir.path())
         .iter()
         .any(|l| l.contains("labels[]=loom:operator")));
@@ -598,7 +598,7 @@ fn a_losing_second_review_claim_reaps_without_spending_an_attempt() {
 
     let loser = ctx(dir.path(), judge);
     assert_eq!(loser.claim(), EXIT_PEER);
-    assert_eq!(loser.reap(crate::pr_lease_reap::REASON_CLAIMED), EXIT_HELD);
+    assert_eq!(loser.reap(crate::pr_lease_reap::REASON_CLAIMED, None, None), EXIT_HELD);
     let rows = refresh_comment_count(dir.path());
     assert!(rows.contains("reaped=claimed -->"), "{rows}");
     assert!(!rows.contains("verdict=none"), "{rows}");
@@ -634,7 +634,7 @@ fn removing_only_the_operator_label_admits_one_more_second_review() {
     let claimant = ctx(dir.path(), second_judge());
     assert_eq!(claimant.claim(), EXIT_HELD, "old misses cannot block the one-more-look release");
     refresh_comment_count(dir.path());
-    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert_eq!(claimant.reap("exited", None, None), EXIT_HELD);
     assert!(posted(dir.path())
         .iter()
         .any(|body| body.starts_with("Operator reason: decision — 4 review passes")));
@@ -725,7 +725,7 @@ fn a_rejected_operator_label_does_not_reset_the_cooldown() {
     let rows = owed_thread() + &earlier_miss(10, "") + &earlier_miss(11, "");
     held_pr(d, &second_judge(), rows, THREAD + 3);
     fs::write(d.join("fail_label"), "").unwrap();
-    assert_eq!(ctx(d, second_judge()).reap("exited"), EXIT_HELD);
+    assert_eq!(ctx(d, second_judge()).reap("exited", None, None), EXIT_HELD);
     assert!(label_writes(d)
         .iter()
         .any(|l| l.contains("labels[]=loom:operator")));

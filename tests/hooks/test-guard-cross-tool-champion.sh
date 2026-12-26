@@ -44,22 +44,23 @@ fi
 TEMPLATES="$(mktemp)"
 cat >"$TEMPLATES" <<'T'
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
-mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY"
-rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
-  commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
-  || { rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
+mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || exit 1
 PR_FACTS="/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
 MERGEABLE=$(jq -r '.mergeable' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json")
-rm -f "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"
-[ -n "$EVALUATED_SHA" ] && printf '%s %s\n' "$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"
+if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1; fi
+printf '%s %s\n' "$EVALUATED_SHA" "$PPID" > "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1
 PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read -r PIN PIN_PID < "$PF"; } 2>/dev/null
 { [ -n "$(find "$PF" -mmin -60)" ] || { [ "${PIN_PID:-0}" -gt 1 ] && kill -0 "$PIN_PID" && [ -n "$(find "$PF" -mmin -1440)" ]; } || PIN=; } 2>/dev/null
 T
 
-# The facts write is a multi-line pipeline in the doc; its two continuation
-# lines above are drift-checked verbatim, and the replay wraps them in the head
-# of that pipeline so the redirect-to-/tmp is exercised as one command.
-FACTS_HEAD='printf '"'"'%s\n'"'"' "$P" "$K" "$C" | jq -s '"'"'.[0] as $p | {labels: [$p.labels[] | {name}], headRefOid: $p.head.sha,'
+# Replay the directory setup, cleanup and conditional write together as in Step 1.
+PIN_BLOCK=$(awk '/^   CHAMPION_KEY=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$DOC_TARGETED")
+[[ "$PIN_BLOCK" == *'echo "EVALUATED_SHA=${EVALUATED_SHA:-none}"' ]] || { echo "FAIL: could not extract pin setup"; exit 1; }
+
+# Replay the full facts operation directly from the doc, including its
+# cleanup and write pipeline, in the same shell as its documented callers.
+FACTS_BLOCK=$(awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$DOC_MERGE")
+[[ "$FACTS_BLOCK" == *$'\nread_pr_facts' ]] || { echo "FAIL: could not extract PR facts operation"; exit 1; }
 
 NUM=4242
 expand() { # <template> -> command with the docs' placeholders replaced by digits
@@ -113,17 +114,23 @@ replay() { # <label> <hook> <command> <cwd>
 
 echo -e "${YELLOW}--- Replay through Loom's hooks and the Repo Skills guard (cwd: main checkout and worktree) ---${NC}"
 COMMANDS="$(mktemp)"
-while IFS= read -r tpl; do
+{
+  while IFS= read -r tpl; do
     [[ -z "$tpl" ]] && continue
-    # The two redirect/continuation lines only make sense inside their pipeline.
-    case "$tpl" in
-        "  commits:"*) expand "$FACTS_HEAD
-$tpl" ;;
-        "  || {"*) expand "true $tpl" ;;
-        *) expand "$tpl" ;;
-    esac
+    expand "$tpl"
     printf '\0'
-done <"$TEMPLATES" >"$COMMANDS"
+  done <"$TEMPLATES"
+  expand "$PIN_BLOCK"
+  printf '\0'
+  expand "$FACTS_BLOCK"
+  printf '\0'
+  expand "$FACTS_BLOCK || exit 1"
+  printf '\0'
+  expand "for number in $NUM; do
+$FACTS_BLOCK || continue
+done"
+  printf '\0'
+} >"$COMMANDS"
 
 for cwd in "$REPO" "$REPO/.loom/worktrees/issue-1"; do
     where="main"; [[ "$cwd" != "$REPO" ]] && where="worktree"
