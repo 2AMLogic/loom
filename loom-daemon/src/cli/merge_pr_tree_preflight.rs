@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+use crate::forge_cmd::{detect_forge, ForgeType};
 use crate::merge_pr::tree_preflight::{self, Inputs};
 
 #[derive(clap::Args)]
@@ -20,8 +21,8 @@ pub(crate) struct TreePreflightArgs {
     repo_root: PathBuf,
     #[arg(long, default_value = "main")]
     default_branch: String,
-    #[arg(long, default_value = "github")]
-    forge_type: String,
+    #[arg(long)]
+    forge_type: Option<String>,
     #[arg(long, default_value = "gh")]
     gh_cmd: PathBuf,
     #[arg(long)]
@@ -49,7 +50,11 @@ impl TreePreflightArgs {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.default_branch),
             body: pr.get("body").and_then(Value::as_str).unwrap_or_default(),
-            github: self.forge_type == "github",
+            forge: match self.forge_type.as_deref() {
+                Some(name) => ForgeType::parse(name)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported forge: {name}"))?,
+                None => detect_forge(Some(&self.repo_root)),
+            },
             gh_cmd: &self.gh_cmd,
             dry_run: self.dry_run,
             allow_red_tree: self.allow_red_tree,

@@ -46,6 +46,15 @@ case "$*" in
 esac
 "#;
 
+const CURL: &str = r#"#!/bin/bash
+set -eu
+cat >/dev/null
+[[ "$*" == *" -X POST "* ]] || exit 99
+while [[ "$1" != --data-binary ]]; do shift; done
+printf 'GITEA %s %s\n' "$3" "$(cat "${2#@}")" >> "$D/trace"
+printf '{}\n201'
+"#;
+
 const DRIVER: &str = r#"
 set -euo pipefail
 PR_NUMBER=42 PR_HEAD_SHA="$HEAD_SHA" REPO_NWO=o/r REPO_ROOT="$D"
@@ -121,7 +130,12 @@ impl Fixture {
         git(d, &["branch", "release"]);
         git(d, &["update-ref", "refs/pull/42/head", "HEAD"]);
         let head = git(d, &["rev-parse", "HEAD"]);
-        for (name, script) in [("daemon", DAEMON), ("gh", GH), ("gh-cached", GH)] {
+        for (name, script) in [
+            ("curl", CURL),
+            ("daemon", DAEMON),
+            ("gh", GH),
+            ("gh-cached", GH),
+        ] {
             fs::write(d.join(name), script).unwrap();
             fs::set_permissions(d.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -176,6 +190,7 @@ impl Fixture {
             .env("REAL", env!("CARGO_BIN_EXE_loom-daemon"))
             .env("HEAD_SHA", if case.moved { "bad" } else { &self.head })
             .env("FORGE_TYPE", if case.gitea { "gitea" } else { "github" })
+            .env("GITEA_TOKEN", "fake-test-token")
             .env("DRY_RUN", case.dry.to_string())
             .env("ALLOW_RED_TREE", case.allow.to_string())
             .env(
@@ -231,9 +246,16 @@ const GREEN: &str = r#"{"merge":{"treeChecks":["test \"$LOOM_MERGE_TREE_CHECK\" 
 fn tree_verdict_precedes_partial_reads_and_writes_once() {
     let fixture = Fixture::new();
     let mut corpus = vec![];
+    let bom_enabled = format!("\u{feff}{GREEN}");
     for dry in [true, false] {
         for allow in [true, false] {
-            for (config, moved) in [(RED, false), (GREEN, false), (GREEN, true), ("{bad", false)] {
+            for (config, moved) in [
+                (RED, false),
+                (GREEN, false),
+                (GREEN, true),
+                ("{bad", false),
+                (bom_enabled.as_str(), false),
+            ] {
                 corpus.push(Case {
                     body: REFS,
                     config,
@@ -247,6 +269,7 @@ fn tree_verdict_precedes_partial_reads_and_writes_once() {
         }
         // The opt-in test in the wrapper was jq's (.merge.treeChecks // []) | length.
         for config in [
+            "\u{feff}{\"merge\":{\"treeChecks\":[]}}",
             r#"{"merge":{"treeChecks":false}}"#,
             r#"{"merge":{"treeChecks":""}}"#,
             r#"{"merge":{"treeChecks":0}}"#,
@@ -285,7 +308,7 @@ fn tree_verdict_precedes_partial_reads_and_writes_once() {
         }
         corpus.push(Case {
             body: REFS,
-            config: RED,
+            config: GREEN,
             gitea: true,
             dry,
             ..Case::default()
@@ -295,7 +318,11 @@ fn tree_verdict_precedes_partial_reads_and_writes_once() {
     for case in &corpus {
         let expected = fixture.run(case, "frozen", "", 0);
         let red = case.config == RED;
-        let blocked = !case.dry && (case.moved || case.config == "{bad" || (red && !case.allow));
+        let blocked = !case.dry
+            && (case.moved
+                || case.config == "{bad"
+                || case.config == bom_enabled
+                || (red && !case.allow));
         assert_eq!(expected.code, i32::from(blocked), "{case:?} {expected:?}");
         assert_eq!(
             expected.trace.matches("COMMENT ").count(),
@@ -338,7 +365,61 @@ fn tree_verdict_precedes_partial_reads_and_writes_once() {
             comparisons += 1;
         }
     }
-    assert_eq!(comparisons, 92);
+    assert_eq!(comparisons, 104);
+}
+
+#[test]
+fn gitea_tree_comments_go_only_to_the_target_checkout() {
+    let fixture = Fixture::new();
+    let caller = tempfile::tempdir().unwrap();
+    git(caller.path(), &["init", "-q"]);
+    let mut config: serde_json::Value = serde_json::from_str(RED).unwrap();
+    config["forge"] = json!({"type":"gitea","gitea":{"url":"https://target.invalid"}});
+    let target = config.to_string();
+    // An explicitly selected Gitea forge also works when checkout detection
+    // alone would default to GitHub.
+    config["forge"]["type"] = json!("auto");
+    let auto = config.to_string();
+    for (mode, caller_checkout, config) in [
+        ("live", Some(caller.path()), target.as_str()),
+        ("live", Some(caller.path()), auto.as_str()),
+        ("old", None, target.as_str()),
+    ] {
+        for allow in [false, true] {
+            for dry in [false, true] {
+                let case = Case {
+                    caller_checkout,
+                    config,
+                    body: REFS,
+                    gitea: true,
+                    dry,
+                    allow,
+                    ..Case::default()
+                };
+                let seen = fixture.run(&case, mode, "", 0);
+                assert_eq!(seen.code, i32::from(!dry && !allow), "{seen:?}");
+                if dry {
+                    assert_eq!(seen.trace, "");
+                    continue;
+                }
+                let payload = seen
+                    .trace
+                    .strip_prefix(
+                        "GITEA https://target.invalid/api/v1/repos/o/r/issues/42/comments ",
+                    )
+                    .unwrap_or_else(|| {
+                        panic!("{mode}: expected one POST to the target Gitea PR, got {seen:?}")
+                    });
+                let comment: serde_json::Value = serde_json::from_str(payload).unwrap();
+                let title = if allow {
+                    "Red Merge Tree Override Recorded"
+                } else {
+                    "Merge Blocked: Tree Check Failed"
+                };
+                assert!(comment["body"].as_str().unwrap().contains(title), "{seen:?}");
+            }
+        }
+    }
 }
 
 #[test]

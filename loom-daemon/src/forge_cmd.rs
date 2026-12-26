@@ -123,7 +123,7 @@ impl ForgeType {
         }
     }
 
-    fn parse(s: &str) -> Option<ForgeType> {
+    pub(crate) fn parse(s: &str) -> Option<ForgeType> {
         match s.trim().to_ascii_lowercase().as_str() {
             "github" => Some(ForgeType::GitHub),
             "gitea" => Some(ForgeType::Gitea),

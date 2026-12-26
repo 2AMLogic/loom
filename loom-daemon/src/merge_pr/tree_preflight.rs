@@ -17,7 +17,7 @@ pub struct Inputs<'a> {
     pub head_sha: &'a str,
     pub base_ref: &'a str,
     pub body: &'a str,
-    pub github: bool,
+    pub forge: crate::forge_cmd::ForgeType,
     /// The optional cached reader is used only for closingIssuesReferences.
     pub gh_cmd: &'a Path,
     pub dry_run: bool,
@@ -38,7 +38,7 @@ pub fn run(input: &Inputs<'_>) -> Result<Evidence, String> {
     let pr = input.pr;
     let report = check_tree(input).report(pr, input.head_sha, input.allow_red_tree, |body| {
         if !input.dry_run {
-            tree_checks::post_comment(input.repo, pr, body);
+            tree_checks::post_comment(input.root, input.forge, input.repo, pr, body);
         }
     });
     let refusal = match report {
@@ -60,7 +60,7 @@ pub fn run(input: &Inputs<'_>) -> Result<Evidence, String> {
             .warnings
             .push(format!("[dry-run] Would BLOCK merge of PR #{pr}: {reason}"));
     }
-    if input.github && !input.body.is_empty() {
+    if input.forge == crate::forge_cmd::ForgeType::GitHub && !input.body.is_empty() {
         inspect_references(input, &mut evidence);
     }
     Ok(evidence)
@@ -79,7 +79,10 @@ fn check_tree(input: &Inputs<'_>) -> tree_checks::Outcome {
     // nonzero length for (.merge.treeChecks // []). Keep that opt-in
     // boundary here, including false and empty legacy values. Invalid JSON
     // must reach the evaluator so it reports the original parse error.
-    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&config) {
+    // jq accepts a leading UTF-8 BOM. Only the probe gets that concession:
+    // declared checks still use the original file, just like tree-checks.
+    let probe = config.strip_prefix('\u{feff}').unwrap_or(&config);
+    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(probe) {
         use serde_json::Value;
         let empty = match doc.pointer("/merge/treeChecks") {
             None | Some(Value::Null | Value::Bool(false)) => true,

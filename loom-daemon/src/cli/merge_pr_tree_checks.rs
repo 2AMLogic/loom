@@ -70,7 +70,8 @@ impl TreeChecksArgs {
         );
         let report = outcome.report(&self.pr, &self.head_sha, self.allow_red_tree, |body| {
             if !self.dry_run {
-                tree_checks::post_comment(&self.repo, &self.pr, body);
+                let forge = crate::forge_cmd::detect_forge(Some(&root));
+                tree_checks::post_comment(&root, forge, &self.repo, &self.pr, body);
             }
         });
         match report {

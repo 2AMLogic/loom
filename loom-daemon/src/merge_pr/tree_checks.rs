@@ -388,11 +388,15 @@ pub fn bypass_comment(head_sha: &str, check: &str) -> String {
     )
 }
 
-/// Post the audit/refusal comment through the one counted comment POST
-/// (`forge_comment::post_comment`, #10089): `gh api --input <file>` under the
-/// `gh` facade, booked as `comment.post` / `comment.create`.
-pub(crate) fn post_comment(repo: &str, pr: &str, body: &str) {
-    if let Err(e) = crate::forge_comment::post_comment("gh", None, repo, pr, true, body) {
+/// Keep the refusal and override on the forge selected for this merge.
+pub(crate) fn post_comment(
+    root: &Path,
+    forge: crate::forge_cmd::ForgeType,
+    repo: &str,
+    pr: &str,
+    body: &str,
+) {
+    if let Err(e) = crate::forge_comment::post_pr_comment_on_forge(root, forge, repo, pr, body) {
         eprintln!("Warning: could not post the tree-check comment on PR #{pr}: {e}");
     }
 }
