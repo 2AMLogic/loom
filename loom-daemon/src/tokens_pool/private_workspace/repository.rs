@@ -1913,6 +1913,70 @@ fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
     Ok(ahead.trim().is_empty())
 }
 
+/// Where a checkout's `tip` stands in the history of the final `head` of its
+/// merged PR (#17893). The seat pass removes a checkout left at an earlier
+/// commit of a merged PR only on [`MergedHistory::Within`]; every other
+/// answer keeps the checkout, each naming its own uncertainty.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MergedHistory {
+    /// `tip` is `head` or one of its ancestors.
+    Within,
+    /// Both are commits the clone holds, and the history of `head` does not
+    /// reach `tip`.
+    Divergent,
+    /// The clone does not hold `head`, or holds it as something other than a
+    /// commit.
+    MissingHead,
+    /// `head` is not an object ID Git can be asked about.
+    UnusableHead,
+    /// Git did not answer.
+    Inconclusive,
+}
+
+/// Whether the history of the merged PR's final `head` contains `tip`
+/// (#17893), read in the checkout `path`. Neither replace refs nor grafts
+/// take part, as in [`contains_all`], and nothing is fetched: a head the
+/// clone never received is [`MergedHistory::MissingHead`], never a guess.
+pub(super) fn merged_history(path: &Path, tip: &str, head: &str) -> MergedHistory {
+    if !is_object_id(head.as_bytes()) {
+        return MergedHistory::UnusableHead;
+    }
+    if tip == head {
+        return MergedHistory::Within;
+    }
+    match all_existing_commits(path, &[tip.to_owned(), head.to_owned()]) {
+        Ok(true) => {}
+        Ok(false) => return MergedHistory::MissingHead,
+        Err(_) => return MergedHistory::Inconclusive,
+    }
+    let mut command = git_command(
+        path,
+        &[
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            "--",
+            tip,
+            head,
+        ],
+    );
+    command.env("GIT_GRAFT_FILE", "/dev/null");
+    let Ok(output) = command.output() else {
+        return MergedHistory::Inconclusive;
+    };
+    // Git exits 1 for a commit outside the history and, when it cannot read
+    // a parent on the way, for a history it did not finish walking. Only
+    // its own complaint tells the two apart, and it is never ignored.
+    let unreadable = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .any(|line| line.starts_with("error:") || line.starts_with("fatal:"));
+    match (output.status.code(), unreadable) {
+        (Some(0), false) => MergedHistory::Within,
+        (Some(1), false) => MergedHistory::Divergent,
+        _ => MergedHistory::Inconclusive,
+    }
+}
+
 /// The recorded origin's live advertisement, read once and only when some
 /// candidate is not reachable from the checkout's own HEAD.
 pub(super) struct LiveOrigin<'a> {
@@ -4297,5 +4361,62 @@ mod admin_roots_tests {
         assert!(all_existing_commits(repo, &objects).unwrap());
         objects.push(A.to_owned());
         assert!(!all_existing_commits(repo, &objects).unwrap());
+    }
+}
+
+/// #17893: the history question the seat pass asks before it removes a
+/// checkout left at an earlier commit of its merged PR.
+#[cfg(test)]
+mod merged_history_tests {
+    use super::*;
+    use crate::test_git_helpers::{commit_file, configure, run, unwalkable_commit};
+
+    const ABSENT: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn only_a_tip_the_merged_head_reaches_is_within() {
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run(repo, &["init", "-b", "main"]);
+        configure(repo);
+        let base = commit_file(repo, "base", "base", "base");
+        let earlier = commit_file(repo, "earlier", "earlier", "earlier");
+        let final_head = commit_file(repo, "final", "final", "final");
+        run(repo, &["checkout", "-q", "-b", "beside", &base]);
+        let beside = commit_file(repo, "beside", "beside", "beside");
+
+        // The merged head itself, and an earlier commit of the same PR.
+        assert_eq!(merged_history(repo, &final_head, &final_head), MergedHistory::Within);
+        assert_eq!(merged_history(repo, &earlier, &final_head), MergedHistory::Within);
+        // A commit on another line, and a merged head the checkout moved past.
+        assert_eq!(merged_history(repo, &beside, &final_head), MergedHistory::Divergent);
+        assert_eq!(merged_history(repo, &final_head, &earlier), MergedHistory::Divergent);
+
+        // A head the clone lacks, holds as something else, or never named
+        // as an object: nothing is fetched and nothing is guessed.
+        assert_eq!(merged_history(repo, &earlier, ABSENT), MergedHistory::MissingHead);
+        let tree = run(repo, &["rev-parse", "HEAD^{tree}"]);
+        assert_eq!(merged_history(repo, &earlier, &tree), MergedHistory::MissingHead);
+        assert_eq!(merged_history(repo, &earlier, "final"), MergedHistory::UnusableHead);
+        assert_eq!(merged_history(repo, &earlier, "--end-of-options"), MergedHistory::UnusableHead);
+
+        // A history Git cannot walk is no answer, and neither is a directory
+        // that is not a repository.
+        let unwalkable = unwalkable_commit(repo);
+        assert_eq!(merged_history(repo, &earlier, &unwalkable), MergedHistory::Inconclusive);
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(
+            merged_history(elsewhere.path(), &earlier, &final_head),
+            MergedHistory::Inconclusive
+        );
+
+        // A replaced commit and a graft both make `beside` descend from
+        // `earlier`; neither is history.
+        run(repo, &["replace", "--graft", &beside, &earlier]);
+        assert_eq!(merged_history(repo, &earlier, &beside), MergedHistory::Divergent);
+        std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+        std::fs::write(repo.join(".git/info/grafts"), format!("{beside} {earlier}\n")).unwrap();
+        assert_eq!(merged_history(repo, &earlier, &beside), MergedHistory::Divergent);
     }
 }
