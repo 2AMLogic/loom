@@ -914,6 +914,22 @@ pub fn gate_root_with(root: &Path, gh: &Path, what: &str) -> bool {
     gate(root.display().to_string(), root, &root_decision_with(root, gh), what)
 }
 
+/// [`gate_root_with`] for a caller that treats an unverifiable probe apart from
+/// a refusal: `None` to proceed, else why not.
+pub(crate) fn gate_root_refusal_with(root: &Path, gh: &Path, what: &str) -> Option<RefusalClass> {
+    let decision = root_decision_with(root, gh);
+    if gate(root.display().to_string(), root, &decision, what) {
+        None
+    } else {
+        // A refusal always carries its class; an unnamed one is not retried.
+        Some(
+            decision
+                .class
+                .unwrap_or(RefusalClass::InsufficientPermission),
+        )
+    }
+}
+
 /// [`repo_writable_with`] as a gate, for a pass that writes through `gh`.
 pub fn gate_repo_with(root: &Path, repo: &str, gh: &Path, what: &str) -> bool {
     gate(

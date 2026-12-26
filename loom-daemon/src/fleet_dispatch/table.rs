@@ -254,7 +254,8 @@ pub const CI_WAIT_OUTCOME: &str = "ci_wait";
 /// settled yet (#17691). It frees the row, so the repo's one merge at a time
 /// goes on, and holds the item's `champion_merge` for [`Policy::ci_wait`].
 /// The releasing host then speaks for that hold under the same assignment id:
-/// this outcome again renews it, a progressing one lifts it.
+/// this outcome again renews it, a progressing one lifts it, and
+/// [`CI_WAIT_OUTCOME`] restarts it as that hold. No other host may.
 pub const CONFLICT_HOLD_OUTCOME: &str = "base_conflict_hold";
 
 /// Champion placed or kept a hold. Only this outcome lets a new verified
@@ -636,6 +637,10 @@ pub struct Cooldown {
     pub set_by_outcome: String,
     /// The assignment whose release set the hold (#12707).
     pub set_by_assignment_id: String,
+    /// The host of that release, for a [`CONFLICT_HOLD_OUTCOME`] hold: the
+    /// only one that may still act on it once the row is gone. `None` on
+    /// every other hold.
+    pub held_by: Option<String>,
     /// What that release saw (#16722); `None` keeps the hold time-only.
     pub inputs: Option<Inputs>,
     /// When this hold was armed by a release (#16722). Re-arming it on
@@ -1499,7 +1504,7 @@ impl Table {
         };
         let Some(key) = self.own_key(host, assignment_id) else {
             return Released {
-                known: self.update_conflict_hold(now, assignment_id, outcome.trim()),
+                known: self.update_conflict_hold(now, host, assignment_id, outcome.trim()),
                 park: false,
             };
         };
@@ -1634,6 +1639,7 @@ impl Table {
                         streak,
                         set_by_outcome: outcome.to_string(),
                         set_by_assignment_id: assignment_id.to_string(),
+                        held_by: row.host.clone(),
                         inputs: None,
                         armed_at: now,
                     },
@@ -1669,6 +1675,7 @@ impl Table {
                 streak,
                 set_by_outcome: outcome.to_string(),
                 set_by_assignment_id: assignment_id.to_string(),
+                held_by: None,
                 inputs,
                 armed_at: now,
             },
@@ -1677,23 +1684,34 @@ impl Table {
     }
 
     /// A later release for the [`CONFLICT_HOLD_OUTCOME`] hold `assignment_id`
-    /// left behind: the same outcome renews it, a progressing one lifts it.
-    /// Whether there was such a hold to act on.
-    fn update_conflict_hold(&mut self, now: Mono, assignment_id: &str, outcome: &str) -> bool {
+    /// left behind, from the `host` that left it: the same outcome renews it, a
+    /// progressing one lifts it, and [`CI_WAIT_OUTCOME`] (the conflict is now
+    /// routed) turns it into that hold, its window starting now. Whether there
+    /// was such a hold to act on.
+    fn update_conflict_hold(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+    ) -> bool {
         let Some(triple) = self
             .cooldowns
             .iter()
             .find(|(_, c)| {
-                c.set_by_outcome == CONFLICT_HOLD_OUTCOME && c.set_by_assignment_id == assignment_id
+                c.set_by_outcome == CONFLICT_HOLD_OUTCOME
+                    && c.set_by_assignment_id == assignment_id
+                    && c.held_by.as_deref() == Some(host)
             })
             .map(|(k, _)| k.clone())
         else {
             return false;
         };
-        if outcome == CONFLICT_HOLD_OUTCOME {
+        if outcome == CONFLICT_HOLD_OUTCOME || outcome == CI_WAIT_OUTCOME {
             let until = now.plus(self.policy.ci_wait);
             if let Some(c) = self.cooldowns.get_mut(&triple) {
                 c.until = until;
+                c.set_by_outcome = outcome.to_string();
             }
             true
         } else if release_progressed(outcome) {
@@ -1745,6 +1763,7 @@ impl Table {
                         streak,
                         set_by_outcome: CI_WAIT_OUTCOME.to_string(),
                         set_by_assignment_id: assignment_id.to_string(),
+                        held_by: None,
                         inputs,
                         armed_at: now,
                     },

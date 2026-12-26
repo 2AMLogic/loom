@@ -473,6 +473,12 @@ fn flag(
             .ok_or_else(|| anyhow!("its comments could not be read; nothing written"))
     };
     if !stands()? {
+        // The pass and a settlement share this process, so this orders them
+        // even where the ref lock cannot be created.
+        static POSTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _posting = POSTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _lock = FlagLock::acquire(gh_bin, root, number, head_sha)?;
         // Read again under the lock: a peer may have just posted it.
         if !stands()? {
@@ -958,18 +964,22 @@ pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32) -> RejectedPr {
         }
         (Mergeable::Conflicting, ConflictAction::Keep(_)) => RejectedPr::Conflict,
         (Mergeable::Conflicting, _) => {
-            if !crate::write_scope::gate_root_with(root, gh_bin, "conflict rejection") {
-                return RejectedPr::Conflict;
+            use crate::telemetry::kinds::write_scope_refused::RefusalClass;
+            use crate::write_scope::gate_root_refusal_with;
+            match gate_root_refusal_with(root, gh_bin, "conflict rejection") {
+                None => {}
+                // The probe could not answer: ask again once it can.
+                Some(RefusalClass::Unverifiable) => return RejectedPr::Unsettled,
+                Some(_) => return RejectedPr::Conflict,
             }
             let mut stats = ReviewConflictStats::default();
             let unchanged = || {
                 live_pr(gh_bin, root, number).is_some_and(|(now, open)| {
                     open && now.head_sha == pr.head_sha
-                        && now.mergeable != Mergeable::Mergeable
-                        && decide_review_conflict(&ConflictPr {
-                            mergeable: pr.mergeable,
-                            ..now
-                        }) == decide_review_conflict(&pr)
+                        && now.mergeable == Mergeable::Conflicting
+                        && now.has(APPROVED)
+                        && now.has(REVIEW_REQUESTED) == pr.has(REVIEW_REQUESTED)
+                        && decide_review_conflict(&now) == decide_review_conflict(&pr)
                 })
             };
             apply(gh_bin, root, [&pr], &mut stats, &unchanged);

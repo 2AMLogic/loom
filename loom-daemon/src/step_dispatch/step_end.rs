@@ -436,7 +436,11 @@ pub fn settle(root: &Path, registry: &Arc<Mutex<SweepRegistry>>) {
             .and_then(read_object)
     };
     // #17691: rejections an earlier tick could not settle.
-    conflict_rejection::retry(&gh_bin, &root, read_now);
+    conflict_rejection::retry(&gh_bin, &root, read_now, |item| {
+        if let Ok(mut reg) = registry.lock() {
+            reg.clear_conflict_wait(item);
+        }
+    });
     for step in steps {
         // The claim release's own read, taken before its restore write; else
         // one read now (nothing restored the claim, so nothing moved it).

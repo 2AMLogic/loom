@@ -1860,6 +1860,15 @@ impl OutcomeLedger {
             .is_some()
     }
 
+    /// #17691: end `(item, step)`'s local `noop` wait, once what it waited for
+    /// is observed. Whether there was one. Other windows stand.
+    pub(crate) fn clear_noop_wait(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.until.take_if(|(_, cause)| *cause == CooldownCause::Noop))
+            .is_some()
+    }
+
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
     #[must_use]
     pub fn cooling_until(

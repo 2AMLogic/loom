@@ -80,6 +80,8 @@ case "$*" in
   'api --method DELETE repos/'*'/git/refs/'*) rmdir "$D/lock" ;;
   api*'/issues/{PR}/comments'*)
     [ -e "$D/freeze_on_read" ] && echo loom:frozen >> "$D/labels"
+    [ -e "$D/null_on_read" ] && echo null > "$D/mergeable"
+    [ -e "$D/rereview_on_read" ] && echo loom:review-requested > "$D/labels"
     # Both callers read the thread before either may post.
     if [ -e "$D/rendezvous" ] && [ "$(wc -l < "$D/rendezvous")" -lt 2 ]; then
       echo x >> "$D/rendezvous"
@@ -671,4 +673,153 @@ fn a_flag_lock_that_cannot_be_created_does_not_stop_the_flag() {
     reconcile_review_conflicts(&fleet.gh, &fleet.root);
     assert_eq!(fleet.forge.comments().len(), 1, "{}", fleet.forge.get("calls"));
     assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+}
+
+/// Mergeability goes back to `UNKNOWN` while the thread is read: nothing is
+/// written, and the PR is asked about again.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn an_unknown_that_appears_during_settlement_stops_the_flag() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("null_on_read", "");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    assert!(!fleet.forge.wrote(), "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.forge.labels(), labels(&["loom:pr"]));
+    assert!(has_unsettled(&fleet.root));
+    assert_eq!(fleet.last_release(), CONFLICT_HOLD_OUTCOME);
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_requeue_during_settlement_stops_the_flag() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("rereview_on_read", "");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    assert!(!fleet.forge.wrote(), "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.forge.labels(), labels(&["loom:review-requested"]));
+}
+
+/// Routing that succeeds late in the conflict hold starts its own five
+/// minutes, so a crew with an older listing is still refused.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_late_routing_holds_stale_listings_past_the_first_expiry() {
+    let fleet = Fleet::new(&["loom:pr"], "null");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    fleet.captain.pass(299);
+    fleet.forge.put("mergeable", "false");
+    fleet.tick();
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+    assert_eq!(fleet.last_release(), "ci_wait");
+    for pass in [2, 297] {
+        fleet.captain.pass(pass);
+        assert_eq!(fleet.crew_b(MERGE, "base-1"), Err(RefusalReason::Held), "{pass}");
+    }
+    fleet.captain.pass(1);
+    assert!(fleet.crew_b(MERGE, "base-1").is_ok());
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_recovery_ends_this_hosts_own_wait() {
+    let fleet = Fleet::new(&["loom:pr"], "null");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    let cooling = || {
+        let now = chrono::Utc::now();
+        let registry = fleet.registry.lock().unwrap();
+        registry
+            .step_cooldowns(now)
+            .is_cooling(PR, StepRole::ChampionMerge, now)
+    };
+    assert!(cooling());
+    fleet.forge.put("mergeable", "true");
+    fleet.tick();
+    assert!(!cooling());
+}
+
+/// A permission probe that cannot answer refuses the write, and is asked again.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn an_unverifiable_permission_is_retried_until_it_answers() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    let script = std::fs::read_to_string(&fleet.gh).unwrap();
+    let down = fleet.forge.path("probe_down");
+    let failing = format!(
+        "#!/bin/sh\nif [ -e '{}' ] && [ \"$2\" = 'repos/{}' ]; then echo 'HTTP 502' >&2; exit 1; fi",
+        down.display(),
+        fleet.repo
+    );
+    std::fs::write(&fleet.gh, script.replacen("#!/bin/sh", &failing, 1)).unwrap();
+    // Drops the cached answer, so the next gate really probes.
+    let forget = || {
+        use crate::write_scope::probe;
+        let dir = crate::credential_preflight::gh_config_dir_for_root(&fleet.root);
+        let key = probe::cache_key(dir.as_deref(), &probe::CacheScope::GitHub, &fleet.repo);
+        let _ = std::fs::remove_file(probe::cache_dir().join(format!("{}.json", key.unwrap())));
+        probe::clear_memory();
+    };
+
+    fleet.crew_a_ends("rejected");
+    fleet.forge.put("probe_down", "");
+    forget();
+    fleet.tick();
+    assert!(!fleet.forge.wrote(), "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.last_release(), CONFLICT_HOLD_OUTCOME);
+    assert!(has_unsettled(&fleet.root));
+
+    std::fs::remove_file(down).unwrap();
+    forget();
+    fleet.tick();
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn one_flag_is_posted_when_the_ref_lock_is_denied_to_both_callers() {
+    let fleet = Fleet::new(&["loom:pr"], "false");
+    fleet.forge.put("no_refs", "");
+    fleet.forge.put("rendezvous", "");
+    std::thread::scope(|s| {
+        s.spawn(|| reconcile_review_conflicts(&fleet.gh, &fleet.root));
+        s.spawn(|| route_rejected(&fleet.gh, &fleet.root, PR));
+    });
+    assert_eq!(fleet.forge.comments().len(), 1, "{}", fleet.forge.get("calls"));
+    assert_eq!(fleet.forge.labels(), labels(&ROUTED));
+}
+
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn only_the_owning_host_may_renew_or_lift_a_conflict_hold() {
+    let fleet = Fleet::new(&["loom:pr"], "null");
+    fleet.crew_a_ends("rejected");
+    fleet.tick();
+    let release = fleet.server.requests_to(proto::RELEASE_PATH);
+    let id = release.last().unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let send = |host: &str, outcome: &str| {
+        let mut table = fleet.captain.table.lock().unwrap();
+        table.release_outcome(fleet.captain.at(), host, &id, outcome)
+    };
+    fleet.captain.pass(MINUTE);
+    for outcome in ["verdict", "ci_wait", CONFLICT_HOLD_OUTCOME] {
+        assert!(!send(CREW_B, outcome), "{outcome}");
+    }
+    assert_eq!(fleet.crew_b(MERGE, "base-1"), Err(RefusalReason::Held));
+    // Nothing of crew B's renewed it: it lapses on its first window.
+    let owner = crate::host_identity::host_identity();
+    assert!(send(&owner, "verdict"));
+    assert!(fleet.crew_b(MERGE, "base-1").is_ok());
 }

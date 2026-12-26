@@ -21,7 +21,11 @@
 //! - **Worktrees**: linked checkouts under `repo` and `work/<slug>` that are
 //!   clean, fully published, and whose branch has a confirmed **merged** PR
 //!   at that exact tip past the existing reaper grace
-//!   (`autonomous.worktreeReaper.gracePeriodSecs`). A **detached** checkout
+//!   (`autonomous.worktreeReaper.gracePeriodSecs`) — or, for a checkout on
+//!   its branch, a merged PR whose final head Git proves reaches the
+//!   checked-out commit, at the same grace (#17893). A commit the merged
+//!   head's history does not reach keeps the checkout, and so does a head
+//!   the clone cannot be asked about. A **detached** checkout
 //!   is a candidate only when Loom's own review helper made it
 //!   (`pr-worktree.sh`'s `.loom-managed` marker naming the PR, #17485): the
 //!   forge must then confirm that PR merged in the clone's own repository at
@@ -201,7 +205,7 @@ use serde::{Deserialize, Serialize};
 use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
 use crate::worktree_ops::clean::check_grace_period;
-use crate::worktree_ops::clean_owner::PrAtHead;
+use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
 // ============================================================================
 // The verb (container side)
@@ -1092,6 +1096,12 @@ const MARKER_READ_LIMIT: u64 = 4096;
 const INDEX_FLAGS_REASON: &str = "Git index flags can hide tracked changes";
 const RESOLVES_ELSEWHERE: &str = "Git resolves the checkout to another directory";
 const UNRESOLVED: &str = "Git cannot resolve the checkout's own directory";
+// A checkout at another commit than its merged PR's final head (#17893).
+const DIVERGENT_FROM_MERGED_PR: &str = "commit not in the merged PR's history";
+const MERGED_PR_HEAD_MISSING: &str =
+    "PR status unknown (merged PR head commit missing from the clone)";
+const MERGED_PR_HEAD_UNUSABLE: &str = "PR status unknown (unusable merged PR head commit)";
+const MERGED_PR_HISTORY_UNKNOWN: &str = "PR status unknown (merged PR history check inconclusive)";
 
 /// Why `git status` in the canonical path `checkout` cannot vouch for that
 /// directory, or `None` when it can (#17693). No answer from Git is a reason
@@ -1179,6 +1189,46 @@ impl RegisteredCheckout<'_> {
             ancestors.extend(canonical.ancestors().skip(1).map(Path::to_path_buf));
         }
     }
+}
+
+/// Why none of the branch's merged PRs clears the checkout of `tip`, or
+/// `None` when one does: past grace by its own merge time, with a final head
+/// whose history reaches `tip`. With none, the reason is the one that could
+/// still change or is least certain: divergence only when every merge proves
+/// it.
+fn unmerged_reason(
+    path: &Path,
+    tip: &str,
+    merges: &[MergedPr],
+    grace_secs: i64,
+    now: DateTime<Utc>,
+) -> Option<&'static str> {
+    let mut kept: Option<(u8, &'static str)> = None;
+    for merge in merges {
+        let why = match DateTime::parse_from_rfc3339(&merge.merged_at) {
+            Err(_) => (0, "PR status unknown (unparseable merge time)"),
+            Ok(merged) if !check_grace_period(merged.with_timezone(&Utc), grace_secs, now).0 => {
+                (1, "merged PR grace period not passed")
+            }
+            Ok(_) => match merge
+                .head
+                .as_deref()
+                .map_or(repository::MergedHistory::UnusableHead, |head| {
+                    repository::merged_history(path, tip, head)
+                }) {
+                repository::MergedHistory::Within => return None,
+                repository::MergedHistory::Inconclusive => (2, MERGED_PR_HISTORY_UNKNOWN),
+                repository::MergedHistory::MissingHead => (3, MERGED_PR_HEAD_MISSING),
+                repository::MergedHistory::UnusableHead => (4, MERGED_PR_HEAD_UNUSABLE),
+                repository::MergedHistory::Divergent => (5, DIVERGENT_FROM_MERGED_PR),
+            },
+        };
+        if kept.is_none_or(|(rank, _)| why.0 < rank) {
+            kept = Some(why);
+        }
+    }
+    // An empty list is no evidence of a merge.
+    Some(kept.map_or("PR status unknown", |(_, reason)| reason))
 }
 
 /// One worktree's gates and, when every gate passes, its removal. Preserve
@@ -1318,62 +1368,76 @@ fn inspect_entry(
         PrTarget::Branch(branch) => pr_at_head(repo, clone.repository, branch, &tip),
         PrTarget::Number(pr) => pr_by_number(repo, clone.repository, pr, &tip),
     };
-    match state {
-        PrAtHead::Open => preserve(outcome, id, "PR still open"),
+    // A merge at the tip is confirmed as it stands. A merge beyond it
+    // (#17893) names its final head, and Git must prove that history reaches
+    // the checkout before any removal: a commit beside it is work the PR did
+    // not take, published or not.
+    let merges = match state {
+        PrAtHead::Open => {
+            preserve(outcome, id, "PR still open");
+            return Ok(false);
+        }
         PrAtHead::ClosedNoMerge => {
             preserve(outcome, id, "PR closed without merging (not merged)");
+            return Ok(false);
         }
-        PrAtHead::NoPr => preserve(
-            outcome,
-            id,
-            if matches!(target, PrTarget::Number(_)) {
-                "no merged PR at this commit"
-            } else {
-                "no merged PR for the branch at this tip"
-            },
-        ),
-        PrAtHead::Unknown => preserve(outcome, id, "PR status unknown"),
-        PrAtHead::Merged(merged_at) => {
-            let Ok(merged) = DateTime::parse_from_rfc3339(&merged_at) else {
-                preserve(outcome, id, "PR status unknown (unparseable merge time)");
-                return Ok(false);
-            };
-            let (past, _) = check_grace_period(merged.with_timezone(&Utc), args.grace_secs, now);
-            if !past {
-                preserve(outcome, id, "merged PR grace period not passed");
-                return Ok(false);
-            }
-            // What status cannot see (#17651): a repository under an ignored
-            // directory is deleted with the checkout and exists nowhere
-            // else. The search reads every directory of the checkout, so it
-            // runs last, for a checkout the size walk below reads anyway.
-            if let Some(reason) = nested_repository_reason(canonical) {
-                preserve(outcome, id, &reason);
-                return Ok(false);
-            }
-            let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
-            match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
-                Ok(_) => {
-                    outcome.worktrees_removed += 1;
-                    outcome.bytes += held;
-                    outcome.removed.push(RemovedItem {
-                        kind: "worktree".into(),
-                        path: id.clone(),
-                        branch,
-                        tip: Some(tip),
-                        bytes: Some(held),
-                    });
-                    return Ok(true);
-                }
-                Err(error) => {
-                    outcome.worktrees_failed += 1;
-                    outcome.checkouts.push(CheckoutNote {
-                        path: id.clone(),
-                        disposition: REMOVAL_FAILED.into(),
-                        reason: error.to_string(),
-                    });
-                }
-            }
+        PrAtHead::NoPr => {
+            preserve(
+                outcome,
+                id,
+                if matches!(target, PrTarget::Number(_)) {
+                    "no merged PR at this commit"
+                } else {
+                    "no merged PR for the branch at this tip"
+                },
+            );
+            return Ok(false);
+        }
+        PrAtHead::Unknown => {
+            preserve(outcome, id, "PR status unknown");
+            return Ok(false);
+        }
+        PrAtHead::Merged(merged_at) => vec![MergedPr {
+            merged_at,
+            head: Some(tip.clone()),
+        }],
+        PrAtHead::MergedBeyond(merges) => merges,
+    };
+    if let Some(reason) = unmerged_reason(path, &tip, &merges, args.grace_secs, now) {
+        // A checkout the pass cannot place is kept on its own: the pass goes
+        // on to the next one.
+        preserve(outcome, id, reason);
+        return Ok(false);
+    }
+    // What status cannot see (#17651): a repository under an ignored
+    // directory is deleted with the checkout and exists nowhere
+    // else. The search reads every directory of the checkout, so it
+    // runs last, for a checkout the size walk below reads anyway.
+    if let Some(reason) = nested_repository_reason(canonical) {
+        preserve(outcome, id, &reason);
+        return Ok(false);
+    }
+    let held = crate::fs_util::dir_size_bytes(canonical).unwrap_or(0);
+    match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
+        Ok(_) => {
+            outcome.worktrees_removed += 1;
+            outcome.bytes += held;
+            outcome.removed.push(RemovedItem {
+                kind: "worktree".into(),
+                path: id.clone(),
+                branch,
+                tip: Some(tip),
+                bytes: Some(held),
+            });
+            return Ok(true);
+        }
+        Err(error) => {
+            outcome.worktrees_failed += 1;
+            outcome.checkouts.push(CheckoutNote {
+                path: id.clone(),
+                disposition: REMOVAL_FAILED.into(),
+                reason: error.to_string(),
+            });
         }
     }
     Ok(false)
@@ -1751,7 +1815,9 @@ fn github_repository(repository: &str) -> Option<(String, String)> {
 /// host/slug of the clone's own repository URL, then asks
 /// [`crate::worktree_ops::clean_owner::pr_at_head`] with the clone as the
 /// probe's working directory. A repository on any other forge answers
-/// [`PrAtHead::Unknown`] — preserved, never removed on a guess.
+/// [`PrAtHead::Unknown`] — preserved, never removed on a guess. A merge the
+/// forge reports beyond the tip comes back as [`PrAtHead::MergedBeyond`]
+/// (#17893); [`inspect_entry`] asks Git whether that history reaches the tip.
 pub(super) fn github_pr_at_head(
     repo: &Path,
     repository: &str,
@@ -3163,7 +3229,9 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_git_helpers::{configure, git_command, git_out, run as raw_git};
+    use crate::test_git_helpers::{
+        configure, git_command, git_out, run as raw_git, unwalkable_commit,
+    };
     use crate::worktree_ops::clean_owner::pr_at_head_in_rows;
     use chrono::Duration;
     use std::process::Command;
@@ -3237,6 +3305,38 @@ mod tests {
                 raw_git(&path, &["fetch", "origin"]);
             }
             path
+        }
+
+        /// A linked worktree left at an earlier commit of its branch
+        /// (#17893): the branch gains two commits, the remote and the
+        /// clone's tracking ref name the second, and the checkout goes back
+        /// to the first. Returns the path, the checked-out commit and the
+        /// branch's final commit — its merged PR's head.
+        fn worktree_at_earlier_commit(&self, name: &str) -> (PathBuf, String, String) {
+            let branch = format!("feature/{name}");
+            let path = self.repo().join(".loom/worktrees").join(name);
+            raw_git(
+                &self.repo(),
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    path.to_string_lossy().as_ref(),
+                ],
+            );
+            std::fs::write(path.join(name), "earlier").unwrap();
+            raw_git(&path, &["add", "."]);
+            raw_git(&path, &["commit", "-q", "-m", "earlier"]);
+            let tip = raw_git(&path, &["rev-parse", "HEAD"]);
+            std::fs::write(path.join(format!("{name}-final")), "final").unwrap();
+            raw_git(&path, &["add", "."]);
+            raw_git(&path, &["commit", "-q", "-m", "final"]);
+            let head = raw_git(&path, &["rev-parse", "HEAD"]);
+            raw_git(&path, &["push", self.remote.to_string_lossy().as_ref(), &branch]);
+            raw_git(&path, &["fetch", "origin"]);
+            raw_git(&path, &["reset", "--hard", &tip]);
+            (path, tip, head)
         }
     }
 
@@ -3432,6 +3532,228 @@ mod tests {
                 .len()
                 == 40
         );
+    }
+
+    // ===================================================================
+    // #17893: a checkout left at an earlier commit of its merged PR. The
+    // forge names the PR's final head; Git decides whether that history
+    // reaches the checked-out commit.
+    // ===================================================================
+
+    fn merged_pr(days: i64, head: Option<&str>) -> MergedPr {
+        MergedPr {
+            merged_at: merged_days_ago(days),
+            head: head.map(str::to_owned),
+        }
+    }
+
+    fn beyond(days: i64, head: &str) -> PrAtHead {
+        PrAtHead::MergedBeyond(vec![merged_pr(days, Some(head))])
+    }
+
+    /// A reused branch: the older merge's head holds the checkout, the newer
+    /// one is on another line, past grace or not.
+    #[test]
+    fn any_merged_head_that_reaches_the_checkout_clears_it() {
+        let _fork = super::super::tests::fork_guard();
+        for newer_age in [10, 0] {
+            let volume = Volume::new();
+            let (earlier, _, head) = volume.worktree_at_earlier_commit("issue-28");
+            let beside = commit_beside(&volume, "feature/issue-28-reused");
+            let state = PrAtHead::MergedBeyond(vec![
+                merged_pr(newer_age, Some(&beside)),
+                merged_pr(30, Some(&head)),
+            ]);
+            let lookup = move |_: &Path, _: &str, _: &str, _: &str| state.clone();
+            let outcome =
+                seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+            assert!(!earlier.exists(), "{outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        }
+    }
+
+    /// A merged row without a head SHA is a merge the pass cannot use, not
+    /// an empty listing.
+    #[test]
+    fn a_merged_row_without_a_head_is_reported_as_unusable() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (earlier, tip, _) = volume.worktree_at_earlier_commit("issue-29");
+        let row = serde_json::from_value(serde_json::json!({
+            "state": "closed",
+            "merged_at": "2020-01-01T00:00:00Z",
+            "head": {"ref": "feature/issue-29", "repo": {"full_name": "Owner/Repo"}},
+            "base": {"repo": {"full_name": "Owner/Repo"}},
+        }))
+        .unwrap();
+        let state = pr_at_head_in_rows(&[row], "Owner/Repo", "feature/issue-29", &tip);
+        let lookup = move |_: &Path, _: &str, _: &str, _: &str| state.clone();
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(earlier.exists());
+        assert_eq!(outcome.preserved, ["PR status unknown (unusable merged PR head commit)"]);
+    }
+
+    /// A commit on another line of the clone, on the remote too.
+    fn commit_beside(volume: &Volume, name: &str) -> String {
+        let tree = raw_git(&volume.repo(), &["rev-parse", "main^{tree}"]);
+        let commit = raw_git(&volume.repo(), &["commit-tree", &tree, "-p", "main", "-m", name]);
+        raw_git(
+            &volume.repo(),
+            &[
+                "push",
+                volume.remote.to_string_lossy().as_ref(),
+                &format!("{commit}:refs/heads/{name}"),
+            ],
+        );
+        commit
+    }
+
+    #[test]
+    fn an_earlier_commit_of_a_merged_pr_is_removed_past_grace() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (earlier, tip, head) = volume.worktree_at_earlier_commit("issue-20");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |_: &Path, _: &str, branch: &str, at: &str| -> PrAtHead {
+            asked.borrow_mut().push((branch.to_owned(), at.to_owned()));
+            beyond(30, &head)
+        };
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert_eq!(
+            asked.into_inner(),
+            [("feature/issue-20".to_owned(), tip.clone())],
+            "the lookup is asked about the checked-out commit under its true branch"
+        );
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.worktrees_failed, 0, "{outcome:?}");
+        assert!(!earlier.exists(), "the checkout at the earlier commit must disappear");
+        let repo = volume.repo();
+        let listed = raw_git(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("issue-20"), "Git must deregister the checkout: {listed}");
+        assert_eq!(
+            raw_git(&repo, &["rev-parse", "--verify", "refs/heads/feature/issue-20"]),
+            tip,
+            "the branch ref stays where the checkout left it"
+        );
+        assert_eq!(outcome.removed.len(), 1);
+        assert_eq!(outcome.removed[0].tip.as_deref(), Some(tip.as_str()));
+    }
+
+    #[test]
+    fn a_commit_outside_the_merged_pr_history_is_preserved() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        // Published on its own remote branch, and not a commit the merged
+        // PR took: its head is another line's.
+        let published = volume.worktree("issue-21", true);
+        let beside = commit_beside(&volume, "feature/issue-21-final");
+        let lookup = move |_: &Path, _: &str, _: &str, _: &str| beyond(30, &beside);
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(published.exists(), "a commit the merged PR did not take is kept");
+        assert_eq!(outcome.worktrees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.preserved, ["commit not in the merged PR's history"]);
+    }
+
+    #[test]
+    fn an_open_pr_keeps_a_checkout_at_an_earlier_commit() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (earlier, tip, head) = volume.worktree_at_earlier_commit("issue-22");
+        // The branch's rows: an earlier merge, then a PR still open at its
+        // own tip. Read by the production classifier, the open PR wins.
+        let row = |state: &str, merged_at: Option<&str>, sha: &str| {
+            serde_json::from_value::<crate::worktree_ops::clean_owner::PrRowRest>(serde_json::json!({
+                "state": state,
+                "merged_at": merged_at,
+                "closed_at": merged_at,
+                "head": {"ref": "feature/issue-22", "sha": sha, "repo": {"full_name": "Owner/Repo"}},
+                "base": {"repo": {"full_name": "Owner/Repo"}},
+            }))
+            .unwrap()
+        };
+        let rows = vec![
+            row("closed", Some("2020-01-01T00:00:00Z"), &head),
+            row("open", None, &tip),
+        ];
+        let state = pr_at_head_in_rows(&rows, "Owner/Repo", "feature/issue-22", &tip);
+        assert_eq!(state, PrAtHead::Open);
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 3600),
+            &|_, _, _, _| state.clone(),
+            &no_pr,
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert!(earlier.exists(), "an open PR keeps its branch's checkout");
+        assert_eq!(outcome.worktrees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.preserved, ["PR still open"]);
+    }
+
+    #[test]
+    fn an_earlier_commit_of_a_recently_merged_pr_stays_inside_grace() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (earlier, _, head) = volume.worktree_at_earlier_commit("issue-23");
+        let lookup = move |_: &Path, _: &str, _: &str, _: &str| beyond(0, &head);
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        assert!(earlier.exists(), "the merge is inside its grace period");
+        assert_eq!(outcome.preserved, ["merged PR grace period not passed"]);
+    }
+
+    /// What the pass cannot place it keeps, each with the reason it could
+    /// not — and it goes on to the checkout after them.
+    #[test]
+    fn an_earlier_commit_the_pass_cannot_place_is_preserved_and_the_pass_goes_on() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (absent, _, _) = volume.worktree_at_earlier_commit("issue-24");
+        let (unwalkable, _, _) = volume.worktree_at_earlier_commit("issue-25");
+        let (unusable, _, _) = volume.worktree_at_earlier_commit("issue-26");
+        let unwalkable_head = unwalkable_commit(&volume.repo());
+        let eligible = volume.worktree("issue-27", true);
+        let lookup = move |_: &Path, _: &str, branch: &str, _: &str| -> PrAtHead {
+            match branch {
+                "feature/issue-24" => beyond(30, "2222222222222222222222222222222222222222"),
+                "feature/issue-25" => beyond(30, &unwalkable_head),
+                "feature/issue-26" => beyond(30, "not-an-object-id"),
+                "feature/issue-27" => PrAtHead::Merged(merged_days_ago(30)),
+                _ => PrAtHead::NoPr,
+            }
+        };
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &lookup, &no_pr, Utc::now()).unwrap();
+
+        for kept in [&absent, &unwalkable, &unusable] {
+            assert!(kept.exists(), "{} must stay", kept.display());
+        }
+        assert!(!eligible.exists(), "the pass evaluates the checkout after the kept ones");
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert_eq!(outcome.worktrees_failed, 0, "{outcome:?}");
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        let notes: Vec<(String, String)> = outcome
+            .checkouts
+            .iter()
+            .map(|note| (note.path.clone(), note.reason.clone()))
+            .collect();
+        for (name, reason) in [
+            ("issue-24", "PR status unknown (merged PR head commit missing from the clone)"),
+            ("issue-25", "PR status unknown (merged PR history check inconclusive)"),
+            ("issue-26", "PR status unknown (unusable merged PR head commit)"),
+        ] {
+            let path = format!("repo/.loom/worktrees/{name}");
+            assert!(notes.contains(&(path, reason.to_owned())), "{notes:?}");
+        }
     }
 
     /// PR-fetch residue shadowing a merged branch: the pass must hand the
@@ -6126,10 +6448,40 @@ mod tests {
             pr_at_head_in_rows(&[closed], "Owner/Repo", "feature/x", "tip"),
             PrAtHead::ClosedNoMerge
         );
-        // A merge at a different tip leaves no merge at this tip.
+        // #17893: a merge at another commit than the tip is the seat pass's
+        // ancestry question, with the PR's final head to ask it about.
+        let pr = |merged_at: &str, head: Option<&str>| MergedPr {
+            merged_at: merged_at.into(),
+            head: head.map(str::to_owned),
+        };
+        let (old, new) = ("2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z");
         assert_eq!(
             pr_at_head_in_rows(&[merged("older")], "Owner/Repo", "feature/x", "tip"),
-            PrAtHead::NoPr
+            PrAtHead::MergedBeyond(vec![pr(old, Some("older"))])
+        );
+        // The merge at the tip itself still comes first, and otherwise every
+        // merge beyond it is kept with its own time.
+        assert_eq!(
+            pr_at_head_in_rows(&[merged("older"), merged("tip")], "Owner/Repo", "feature/x", "tip"),
+            PrAtHead::Merged(old.into())
+        );
+        let later = row("closed", Some(new), Some(new), "newer");
+        assert_eq!(
+            pr_at_head_in_rows(&[later, merged("older")], "Owner/Repo", "feature/x", "tip"),
+            PrAtHead::MergedBeyond(vec![pr(new, Some("newer")), pr(old, Some("older"))])
+        );
+        // A merge with no head SHA is still reported, as unusable.
+        let headless: crate::worktree_ops::clean_owner::PrRowRest =
+            serde_json::from_value(serde_json::json!({
+                "state": "closed",
+                "merged_at": old,
+                "head": {"ref": "feature/x", "repo": {"full_name": "Owner/Repo"}},
+                "base": {"repo": {"full_name": "Owner/Repo"}},
+            }))
+            .unwrap();
+        assert_eq!(
+            pr_at_head_in_rows(&[headless], "Owner/Repo", "feature/x", "tip"),
+            PrAtHead::MergedBeyond(vec![pr(old, None)])
         );
         // A truncated or foreign record is never evidence.
         assert_eq!(

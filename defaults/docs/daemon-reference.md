@@ -2455,7 +2455,10 @@ retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
 path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
 (#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors
 from the `<!-- loom-managed-skill -->` ownership marker without listing them in
-`defaults/.loom-retired.list` (#16670). For a listed payload path, the proof
+`defaults/.loom-retired.list` (#16670). Since #17871 that pass also derives a
+retired `references/` page of a skill that still ships, by the same marker;
+the proof admits only the `SKILL.md` shape below, so a PR that removes such a
+page is handed to the ordinary lane. For a listed payload path, the proof
 requires an entry in `defaults/.loom-retired.list` **at the tag** that resolves to
 the exact installed destination (for example,
 `commands/loom/<f>` maps to `.claude/commands/loom/<f>`), a complete Git tree
@@ -4827,11 +4830,14 @@ conflict_rejection`) re-reads the PR and settles it:
 |---------------------|--------------|
 | Left `loom:pr`, was closed, or is `MERGEABLE` | Released as `verdict` (progress), as before. |
 | `CONFLICTING` | The transition above, through the same code. Released as `ci_wait`, a 5-minute hold for hosts whose PR listing predates the labels. The local ledger records `noop` / `base_conflict`. |
-| `UNKNOWN`, unreadable, or a write failed | Released as `base_conflict_hold`, and the PR is asked again on each step tick for up to an hour. |
+| `UNKNOWN`, unreadable, write permission unverifiable, or a write failed | Released as `base_conflict_hold`, and the PR is asked again on each step tick for up to an hour. |
 
 `base_conflict_hold` holds the PR's `champion_merge` for 5 minutes without
 taking the repo's merge slot. Each tick that stays unsettled renews it; the tick
-that finds no conflict lifts it (`verdict` under the same assignment id). A
+that finds no conflict lifts it (`verdict` under the same assignment id) and
+ends this host's own `base_conflict` wait. A tick that routes the PR sends
+`ci_wait`, which restarts the 5 minutes as that hold. Only the host that
+released the row may do any of these. A
 captain older than this outcome treats it as an ordinary no-progress release and
 ignores the later lift.
 
@@ -4841,7 +4847,8 @@ meanwhile stops it. The pass and a settlement, on any hosts, post one flag
 between them: the poster first creates the ref
 `refs/loom/conflict-flag/<pr>-<head>-<10-minute bucket>`, which GitHub grants to
 one caller, re-reads the thread, and deletes the ref afterwards. Where the ref
-cannot be created for any other reason, the flag is posted without it.
+cannot be created for any other reason, the flag is posted without it: one
+daemon's pass and settlement still post one, but two hosts may each post.
 
 `LOOM_REVIEW_CONFLICT_RECONCILE=0` turns this off too. A release still kept back
 after 5 minutes is sent as `ci_wait`.

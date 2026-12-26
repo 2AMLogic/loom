@@ -15,7 +15,7 @@
 //! |---|---|---|---|
 //! | left `loom:pr`, closed, or merges cleanly | none | `verdict` | as classified |
 //! | conflicts with its base | the conflict pass's own transition ([`route_rejected`]) | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
-//! | `mergeable=UNKNOWN`, or a write failed | none | `base_conflict_hold` | `noop` / [`BASE_CONFLICT`] |
+//! | `mergeable=UNKNOWN`, permission unverifiable, or a write failed | none | `base_conflict_hold` | `noop` / [`BASE_CONFLICT`] |
 //! | could not be read | none | `base_conflict_hold` | `probe_failed`, as for any step |
 //!
 //! "Could not be read" means the step's post-state read failed. A merge step
@@ -30,7 +30,8 @@
 //! An unsettled PR is asked again on each later tick for [`RETRY_FOR`]
 //! ([`retry`]). Its captain hold ([`CONFLICT_HOLD_OUTCOME`], 5 min, no merge
 //! slot) is renewed each time it stays unsettled and lifted as soon as the PR
-//! turns out not to conflict.
+//! turns out not to conflict, with this host's own ledger wait. A retry that
+//! routes it turns that hold into a `ci_wait` one, starting then.
 //!
 //! [`CONFLICT_HOLD_OUTCOME`]: crate::fleet_dispatch::table::CONFLICT_HOLD_OUTCOME
 
@@ -134,8 +135,14 @@ pub(super) fn has_unsettled(root: &Path) -> bool {
 
 /// Ask again about each unsettled rejection of `root`, `read` giving the PR as
 /// it is now. One that is settled, or was asked about for [`RETRY_FOR`], is
-/// dropped.
-pub(super) fn retry(gh_bin: &Path, root: &Path, read: impl Fn(u32) -> Option<PrRead>) {
+/// dropped. `recovered` is told each PR that turned out not to conflict, so
+/// this host's own wait for the rejection can end too.
+pub(super) fn retry(
+    gh_bin: &Path,
+    root: &Path,
+    read: impl Fn(u32) -> Option<PrRead>,
+    mut recovered: impl FnMut(u32),
+) {
     let waiting = unsettled().remove(root).unwrap_or_default();
     let now = Instant::now();
     let left: BTreeMap<u32, Waiting> = waiting
@@ -152,6 +159,7 @@ pub(super) fn retry(gh_bin: &Path, root: &Path, read: impl Fn(u32) -> Option<PrR
                 // Lifts the captain's hold: the PR is drawable at once.
                 RejectedPr::NoConflict => {
                     worker::release_deferred(&w.sweep_id, OutcomeClass::Verdict.as_str());
+                    recovered(*item);
                     false
                 }
                 RejectedPr::Conflict => {
