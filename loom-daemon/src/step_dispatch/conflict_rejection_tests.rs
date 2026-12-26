@@ -663,6 +663,8 @@ fn the_pass_and_a_settlement_racing_post_one_flag() {
 }
 
 #[test]
+#[serial]
+#[serial(loom_config_env)]
 fn a_flag_lock_that_cannot_be_created_does_not_stop_the_flag() {
     let fleet = Fleet::new(&["loom:pr"], "false");
     fleet.forge.put("no_refs", "");
