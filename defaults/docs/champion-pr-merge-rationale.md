@@ -1,6 +1,6 @@
 # Champion PR auto-merge: why the rules read as they do
 
-History for [`champion-pr-merge.md`](.claude/commands/loom/champion-pr-merge.md):
+History for `champion-pr-merge.md` (under `.claude/commands/loom/`):
 the incidents, the rejected alternatives and the trade-offs behind its rules,
 moved out of the prompt in #17874 so that a Champion pass loads rules, commands
 and markers only. No role loads this file, and nothing here modifies a rule in

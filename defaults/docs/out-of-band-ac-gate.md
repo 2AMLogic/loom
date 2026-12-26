@@ -4,10 +4,9 @@ The contract behind `champion.outOfBandAcGate` (#12703) and
 `<!-- loom:ac-verified sha=<head> -->` (#6883), as Champion's prompt stated it
 before #17874 moved it here. Champion's own duties, the read-only Step 4 check and
 staying out of the daemon's way, are in
-[`champion-pr-merge.md`](.claude/commands/loom/champion-pr-merge.md); the
-classifier is [`classify-ac-verification.sh`](.loom/scripts/classify-ac-verification.sh)
-and the hold is `merge_observation.rs` in `loom-daemon`. Keep this file, the
-script and the prompt's summary in sync.
+`champion-pr-merge.md` (under `.claude/commands/loom/`); the classifier is
+`.loom/scripts/classify-ac-verification.sh` and the hold is `merge_observation.rs`
+in `loom-daemon`. Keep this file, the script and the prompt's summary in sync.
 
 **The incident this closes.** In a consumer repo an input filter silently dropped
 items — nothing errored, so a filtered run and a genuinely empty one looked
@@ -53,7 +52,7 @@ continuation lines, joined into one line.
 
 `## Test Plan` and `## Dependencies` checklists are deliberately **not** swept.
 Test-plan execution is Judge's, and its posture there is explicitly non-blocking
-([Test Plan Execution](.claude/commands/loom/judge-evaluation.md#test-plan-execution)); folding it in here would hold issues on steps
+([Test Plan Execution](https://github.com/2AMLogic/loom/blob/main/defaults/.claude/commands/loom/judge-evaluation.md#test-plan-execution)); folding it in here would hold issues on steps
 this gate has no standing to gate. **An issue with no AC heading at all yields no
 items (exit `10`) and the issue is handled exactly as it was before this gate existed**
 — that is the common case and it must stay a no-op.
@@ -85,7 +84,7 @@ output"), `production` ("production build"), `manual`, `observe`, and
 ordinary acceptance-criteria prose constantly, so a bare-substring vocabulary
 would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
-to its own `PHRASES` (see [Operator-gate advisory scan](.claude/commands/loom/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
+to its own `PHRASES` (see [Operator-gate advisory scan](https://github.com/2AMLogic/loom/blob/main/defaults/.claude/commands/loom/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
 **Contextual exemptions for run mentions (#17510).** The classifier scans the
 rest of the criterion after removing the recognized wording or run phrase. A
