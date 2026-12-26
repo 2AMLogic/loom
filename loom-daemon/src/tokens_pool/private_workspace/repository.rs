@@ -410,6 +410,29 @@ pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
     Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
 }
 
+/// `repo` is a canonical path holding its own `.git` directory, with no
+/// symlink at the root, at `.git` or anywhere in the Git metadata.
+fn verify_real_clone(repo: &Path) -> Result<()> {
+    if !repo.join(".git").is_dir()
+        || repo.canonicalize()? != repo
+        || repo.join(".git").canonicalize()? != repo.join(".git")
+    {
+        bail!("workspace must own a real clone and private Git objects, without symlinks");
+    }
+    private_metadata(&repo.join(".git"))
+}
+
+/// An identity record as `recover` reads it. A decoding failure is fixed text:
+/// serde's own message quotes the value it rejected (#17868).
+fn recover_identity(bytes: &[u8], clone: &Path) -> Result<Identity> {
+    serde_json::from_slice(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "{}: invalid private clone identity; preserve state for operator recovery",
+            clone.display()
+        )
+    })
+}
+
 /// Whether Git, run in the canonical path `checkout`, works on that
 /// directory. `core.worktree` can name another one, and `git status` then
 /// answers for that one (#17693). Git exits 0 even when the last component
@@ -652,13 +675,7 @@ fn prepare_revision(
         )?;
     }
     let borrow = args.mirror_objects.clone();
-    if !repo.join(".git").is_dir()
-        || repo.canonicalize()? != repo
-        || repo.join(".git").canonicalize()? != repo.join(".git")
-    {
-        bail!("workspace must own a real clone and private Git objects, without symlinks");
-    }
-    private_metadata(&repo.join(".git"))?;
+    verify_real_clone(&repo)?;
     // A clone borrowing its own canonical mirror while the host bound none
     // (#17459) is made self-owned below instead of refused for good; every
     // other alternate keeps its refusal.
@@ -2475,10 +2492,10 @@ fn recover_paths(root: &Path, args: &RecoverArgs) -> Result<(PathBuf, PathBuf)> 
             if !safe_segment(slug) || slug.contains("..") {
                 bail!("additional repository directory name is unsafe");
             }
-            let primary: Identity =
-                serde_json::from_slice(&std::fs::read(root.join("identity.json")).context(
-                    "the account's primary workspace is not prepared; start the session first",
-                )?)?;
+            let bytes = std::fs::read(root.join("identity.json")).context(
+                "the account's primary workspace is not prepared; start the session first",
+            )?;
+            let primary = recover_identity(&bytes, &root.join("work").join(slug))?;
             if primary.protocol != PROTOCOL || primary.account != args.account {
                 bail!("private workspace account identity mismatch; do not reset or remove unknown work");
             }
@@ -2566,6 +2583,9 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
     if args.discard && args.branch.is_empty() && args.issue.is_none() && args.worktree.is_empty() {
         bail!("discard requires an explicit scope (--branch BRANCH, --issue N or --worktree PATH)");
     }
+    // Canonical, as preparation has it: a clone path is compared with its own
+    // resolution.
+    let root = &root.canonicalize()?;
     let (repo, record) = recover_paths(root, args)?;
     let location = clone_location(&repo)?;
     if matches!(location, CloneLocation::NotARepository) {
@@ -2602,7 +2622,17 @@ fn recover_clone(
     record: &Path,
     args: &RecoverArgs,
 ) -> Result<RecoverOutcome> {
-    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?)?;
+    // The identity record lives outside the clone and still matches when the
+    // location has been re-pointed at another repository: nothing is read or
+    // changed until the clone is shown to be its own (#17868).
+    verify_real_clone(repo)?;
+    if !resolves_to_itself(repo)? {
+        bail!("workspace clone is not its own independent Git root");
+    }
+    // The path `in_checkout` adds names the clone here.
+    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?).map_err(|_| {
+        anyhow::anyhow!("invalid private clone identity; preserve state for operator recovery")
+    })?;
     if identity.protocol != PROTOCOL
         || identity.account != args.account
         || identity.repository != args.repository

@@ -2699,7 +2699,7 @@ fn recover_names_a_clone_whose_own_reads_fail_and_leaves_its_neighbours_alone() 
         let error = repository::recover(&f.root, args).unwrap_err().to_string();
         assert!(
             error.starts_with(&format!(
-                "{}: workspace Git for-each-ref failed (exit status: 128)",
+                "{}: workspace Git rev-parse failed (exit status: 128)",
                 broken.display()
             )),
             "{error}"
@@ -2794,6 +2794,74 @@ fn recover_reports_a_clone_directory_that_is_not_a_repository_by_path() {
         error.starts_with(&format!("{} could not be inspected", stray.display())),
         "{error}"
     );
+}
+
+/// #17868: a location re-pointed at another repository, by a linked clone root
+/// or a linked `.git`, still matches its identity record. Nothing there is
+/// listed or discarded.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_refuses_a_linked_clone_root_or_git_directory() {
+    let _fork = fork_guard();
+    let (f, repo, issue3, _issue4) = two_unpublished_branches();
+    let remote = f.second_remote("two");
+    let slug = "owner-two-12345678";
+    repository::prepare(&f.root, &f.additional_args(&remote.to_string_lossy(), slug)).unwrap();
+    let registered = f.root.join("work").join(slug);
+    let mut args = recover_args(&remote);
+    args.slug = Some(slug.into());
+    args.discard = true;
+    args.branch = vec!["issue-3".into()];
+    let refused = |args: &repository::RecoverArgs| {
+        let error = repository::recover(&f.root, args).unwrap_err().to_string();
+        assert!(
+            error
+                .starts_with(&format!("{}: workspace must own a real clone", registered.display())),
+            "{error}"
+        );
+        assert_eq!(git(&repo, &["rev-parse", "issue-3"]), issue3);
+    };
+
+    std::fs::remove_dir_all(&registered).unwrap();
+    std::os::unix::fs::symlink(&repo, &registered).unwrap();
+    refused(&args);
+
+    std::fs::remove_file(&registered).unwrap();
+    std::fs::create_dir(&registered).unwrap();
+    std::os::unix::fs::symlink(repo.join(".git"), registered.join(".git")).unwrap();
+    refused(&args);
+}
+
+/// #17868: a rejected identity value never reaches a recovery refusal.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_keeps_rejected_identity_values_out_of_the_refusal() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let slug = "owner-two-12345678";
+    let remote = f.second_remote("two");
+    repository::prepare(&f.root, &f.additional_args(&remote.to_string_lossy(), slug)).unwrap();
+    let mut args = recover_args(&remote);
+    args.slug = Some(slug.into());
+    let refused = |record: PathBuf| {
+        let original = std::fs::read(&record).unwrap();
+        std::fs::write(&record, r#""sentinel-rejected-value""#).unwrap();
+        let error = format!("{:#}", repository::recover(&f.root, &args).unwrap_err());
+        assert!(
+            error.starts_with(&format!(
+                "{}: invalid private clone identity",
+                f.root.join("work").join(slug).display()
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("sentinel"), "{error}");
+        std::fs::write(&record, original).unwrap();
+    };
+    refused(f.root.join("work/.identity").join(format!("{slug}.json")));
+    refused(f.root.join("identity.json"));
 }
 
 /// #17224: preparation's holder lookup skips a checkout that can no longer be

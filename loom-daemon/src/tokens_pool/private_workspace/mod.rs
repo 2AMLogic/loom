@@ -578,9 +578,12 @@ impl RecoverReport {
                  after the first failure"
             };
             format!(
-                "{} clone(s) could not be recovered (see above); {rest} — rerun once each \
-                 failed clone can be read",
-                self.failed.len()
+                "{} clone(s) could not be recovered (see above); {rest} — before retrying, \
+                 run the listing form again (`accounts session recover {}`), inspect each \
+                 failed clone, and name with --worktree only paths that still exist and \
+                 should be removed",
+                self.failed.len(),
+                self.account
             )
         })
     }

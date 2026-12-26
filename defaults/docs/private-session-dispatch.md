@@ -269,7 +269,16 @@ with one error that names nothing:
 what it owns, nothing is removed. Every clone is still asked, so one run names
 each that refused. If a clone first fails after that check, while removals are
 running, no further removal is issued: the remaining clones are only listed,
-and each path left in place is reported (`withheld` under `--json`). Causes stay fixed and non-secret, never Git's stderr
+and each path left in place is reported (`withheld` under `--json`).
+
+Do not repeat a partly completed command as it was: a path already removed is no
+longer owned by any clone, so the check above refuses the whole request. A clone
+that failed may also have removed paths it could not report. List again, inspect
+each failed clone, and name only paths that still exist and should be removed.
+
+A clone is read only when its location and its `.git` are real directories with
+no symlinks in the Git metadata, and Git resolves it to itself; anything else is
+a failure of that clone. Causes stay fixed and non-secret, never Git's stderr
 (#17224); a Git failure in a clone's own reads now names the clone it stopped
 in, as one inside a linked checkout already named that checkout.
 
