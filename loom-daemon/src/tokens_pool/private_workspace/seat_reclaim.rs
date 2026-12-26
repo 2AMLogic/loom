@@ -798,7 +798,11 @@ struct VolumeInventory {
 /// one, so what such a directory holds is listed and kept ([`Holdings`]). A
 /// gitfile is allowed only for a verified registration of a known clone. An
 /// incomplete inventory prevents every worktree removal.
-fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, String> {
+fn volume_inventory(
+    root: &Path,
+    account: &str,
+    budget: &Budget,
+) -> Result<VolumeInventory, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
     let mut candidates = vec![(root.join("repo"), Some(root.join("identity.json")), true)];
@@ -846,7 +850,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         {
             return Err(stopped_at(&rel, reason));
         }
-        held.add(path)
+        held.add(path, &|| budget.exhausted())
             .map_err(|error| stopped_at(&rel, format!("{reason}; {error:#}")))?;
         unattributed.push((rel, reason));
         Ok(())
@@ -1072,7 +1076,7 @@ fn reap_merged_worktrees(
         protected_paths,
         unattributed,
         held,
-    } = volume_inventory(root, &args.account)?;
+    } = volume_inventory(root, &args.account, budget)?;
     outcome
         .unattributed
         .extend(unattributed.into_iter().map(|(path, reason)| CheckoutNote {
@@ -1080,6 +1084,10 @@ fn reap_merged_worktrees(
             disposition: PRESERVED.into(),
             reason: reason.into(),
         }));
+    if held.cut_short {
+        outcome.budget_exhausted = true;
+        return Ok((Vec::new(), BTreeSet::new(), Holdings::default()));
+    }
     let mut inventory = Vec::new();
     let mut checkout_ancestors = protected_paths.clone();
     for clone in &clones {
@@ -1559,6 +1567,7 @@ fn evict_idle_trees(
             preserved.push(reason);
             continue;
         }
+        // One form suffices: `canonical == clone.path` was required above.
         if held.touches(&canonical) {
             preserved.push(format!("{HELD_REASON} ({rel})"));
             continue;
@@ -4784,7 +4793,7 @@ mod tests {
         std::fs::create_dir(root.path().join("repo")).unwrap();
         std::fs::create_dir_all(root.path().join("work/notes")).unwrap();
         std::fs::write(root.path().join("work/README"), "notes").unwrap();
-        assert!(volume_inventory(root.path(), "fixture")
+        assert!(volume_inventory(root.path(), "fixture", &Budget(None))
             .unwrap()
             .clones
             .is_empty());
@@ -9708,7 +9717,9 @@ mod tests {
         let registration = repo.join(".git/worktrees/review");
         let back = registration.join("gitdir");
         let original = std::fs::read(&back).unwrap();
-        let clones = volume_inventory(&volume.root, "fixture").unwrap().clones;
+        let clones = volume_inventory(&volume.root, "fixture", &Budget(None))
+            .unwrap()
+            .clones;
         assert!(gitfile_owner(&checkout, &clones).is_some());
 
         // A valid-looking registration outside a known clone must never be
@@ -9741,7 +9752,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert!(volume_inventory(&volume.root, "fixture").is_err());
+        assert!(volume_inventory(&volume.root, "fixture", &Budget(None)).is_err());
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's

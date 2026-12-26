@@ -32,6 +32,9 @@ pub(super) struct Holdings {
     /// held path goes through. Removing something that contains one breaks
     /// the lookup; what sits beside it inside them is not held.
     through: BTreeSet<PathBuf>,
+    /// The verb's budget ran out during a walk, so the holdings are
+    /// incomplete and nothing may be removed on their strength.
+    pub(super) cut_short: bool,
 }
 
 impl Holdings {
@@ -47,7 +50,9 @@ impl Holdings {
 
     /// Add everything the unattributed directory `dir` holds. An error means
     /// that could not be established, so nothing on the seat may be removed.
-    pub(super) fn add(&mut self, dir: &Path) -> Result<()> {
+    /// `spent` is asked before each directory the walk reads; once it says
+    /// so the walk ends and [`Holdings::cut_short`] is set.
+    pub(super) fn add(&mut self, dir: &Path, spent: &dyn Fn() -> bool) -> Result<()> {
         self.hold(dir.to_path_buf())?;
         // Git's own view first: it fails on a damaged repository.
         let entries = repository::worktree_entries(dir).context("list its Git registrations")?;
@@ -67,16 +72,20 @@ impl Holdings {
                 self.hold(PathBuf::from(top.strip_suffix('\n').unwrap_or(&top)))?;
             }
         }
-        self.walk(dir)
+        self.walk(dir, spent)
     }
 
     /// Find what anything inside `dir` points at elsewhere: a symlink, a
     /// gitfile or `commondir`, borrowed object stores, and the checkouts
     /// registered by it or by any repository nested in it. Symlinks are never
     /// traversed.
-    fn walk(&mut self, dir: &Path) -> Result<()> {
+    fn walk(&mut self, dir: &Path, spent: &dyn Fn() -> bool) -> Result<()> {
         let mut pending = vec![dir.to_path_buf()];
         while let Some(current) = pending.pop() {
+            if spent() {
+                self.cut_short = true;
+                break;
+            }
             for entry in std::fs::read_dir(&current).context("read a directory inside it")? {
                 let entry = entry?;
                 let path = entry.path();

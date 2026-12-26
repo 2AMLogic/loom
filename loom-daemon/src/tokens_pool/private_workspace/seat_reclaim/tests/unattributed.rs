@@ -335,6 +335,20 @@ fn a_checkout_an_unattributed_directory_contains_or_registers_is_kept() {
     }
 }
 
+/// A walk the verb's budget cuts short says so, so that nothing is removed on
+/// holdings it did not finish listing.
+#[test]
+fn a_spent_budget_cuts_the_holdings_walk_short() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let directory = scratch(&volume, "notes").canonicalize().unwrap();
+    for spent in [false, true] {
+        let mut held = Holdings::default();
+        held.add(&directory, &|| spent).unwrap();
+        assert_eq!(held.cut_short, spent);
+    }
+}
+
 /// What a directory holds cannot always be established; the pass then stops
 /// as it did before, with nothing removed.
 #[test]

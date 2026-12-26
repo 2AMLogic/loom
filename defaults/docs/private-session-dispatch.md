@@ -384,7 +384,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   sits inside, one of those paths is kept as `an unattributed directory
   contains, owns or depends on it`. If that list cannot be built, because the
   repository or a registration is damaged, a directory cannot be read, or a
-  path is not UTF-8 in Git's listing, inspection stops as above. A linked checkout at a top-level
+  path is not UTF-8 in Git's listing, inspection stops as above. A budget
+  spent during that listing ends the pass with `budget_exhausted` before any
+  checkout is removed. Scratch removal runs before the listing, so objects an
+  unattributed directory borrows from a repository under scratch are not
+  protected. A linked checkout at a top-level
   `work/` path is recognized by its reciprocal Git registration regardless of
   its name. Bare repositories under `work/` also contribute their checkout
   registrations. These protect both the checkout and its containing directories.
