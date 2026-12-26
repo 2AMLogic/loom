@@ -640,16 +640,17 @@ jobs:
       # `loom-daemon` lib-test target reaches 14.8-15.0 GB RSS, the step
       # fills 15.5 GB of RAM (404-489 MB left) and 2.9-3.0 GB of the 3 GB
       # swap (one shard: all of it), while free disk never drops below 81.9
-      # GB. That is the resource exhaustion behind the exit-143 kills, which
-      # match systemd's default `OOMPolicy=stop`: an OOM-killed process in the
-      # runner's service unit makes the manager terminate the unit, and the
-      # step ends on SIGTERM with no compiler diagnostic.
+      # GB. The exit-143 kills fit exhaustion at that margin, and their
+      # signature matches systemd's default `OOMPolicy=stop`: an OOM-killed
+      # process in the runner's service unit makes the manager terminate the
+      # unit, and the step ends on SIGTERM with no compiler diagnostic. No
+      # killed shard has been read with these lines in place yet.
       #
       # The peak is not movable from the build side. Run 51959649372 compiled
       # one shard per variant: `-j1`, `-j2`, `-j3` and `debuginfo=0` all land
       # at 14.7-15.0 GB for that rustc and 386-537 MB of free RAM
-      # (`-j1` costs 2.5 min more; `debuginfo=0` saves about 1 GB of swap and
-      # the line numbers #9065 keeps). rustc holds the whole crate's MIR and
+      # (`-j1` took 519 s against 363-461 s; `debuginfo=0` saves about 1 GB of
+      # swap and the line numbers #9065 keeps). rustc holds the whole crate's MIR and
       # the LLVM IR of every codegen unit at once, so the headroom has to come
       # from the machine: 16 GB more swap on the same disk (85 GB free before
       # it). The step's demand exceeds the image's swap: with the file in
