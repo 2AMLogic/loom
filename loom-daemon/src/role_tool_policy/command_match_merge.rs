@@ -37,7 +37,7 @@
 //! is read as having run and succeeded; what is not modelled is a `cd` that
 //! fails, or one named through an alias or a function.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     basename, is_assignment, Hit, Link, Word, ANALYSIS_BUDGET_EXHAUSTED, GH_PR_MERGE, KEYWORDS,
@@ -100,6 +100,15 @@ pub(super) fn aim(
         },
         Err(()) => GH_PR_MERGE.to_string(),
     }
+}
+
+/// `hit` with its aim forgotten: the merge takes operands that are not in the
+/// command line.
+pub(super) fn unaimed(mut hit: Hit) -> Hit {
+    if hit.capability == GH_PR_MERGE && hit.evidence != ANALYSIS_BUDGET_EXHAUSTED {
+        hit.evidence = GH_PR_MERGE.to_string();
+    }
+    hit
 }
 
 /// The aim a hit records: `None` for anything but a merge hit.
@@ -435,19 +444,28 @@ fn cd_target(word: &Word, dir: &Dir, home: Option<&str>) -> Dir {
     let path = Path::new(&path);
     let joined = if path.is_absolute() {
         path.to_path_buf()
+    } else if !matches!(path.components().next(), Some(Component::CurDir | Component::ParentDir)) {
+        // `CDPATH` may send a bare relative name anywhere.
+        return Dir::Unknown;
     } else {
         match dir {
             Dir::Known(d) => d.join(path),
             Dir::Unknown => return Dir::Unknown,
         }
     };
-    Dir::Known(lexical(&joined))
+    let logical = lexical(&joined);
+    // Through a symlink, `..` differs between `cd -L` and `cd -P`/`set -P`.
+    if joined.components().any(|c| c == Component::ParentDir)
+        && joined.canonicalize().ok() != logical.canonicalize().ok()
+    {
+        return Dir::Unknown;
+    }
+    Dir::Known(logical)
 }
 
 /// `.` and `..` resolved without touching the file system, the way `cd -L`
 /// (the default) builds the logical path.
 fn lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

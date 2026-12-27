@@ -135,7 +135,7 @@ fn a_literal_shell_payload_is_seen_twice_and_the_views_must_agree() {
         ("bash -c 'gh pr merge 1'", dir(CWD)),
         ("eval 'gh pr merge 1'", dir(CWD)),
         ("cd /other && bash -c 'gh pr merge 1'", dir("/other")),
-        ("bash -c 'cd other && gh pr merge 1'", dir("/home/u/proj/other")),
+        ("bash -c 'cd ./other && gh pr merge 1'", dir("/home/u/proj/other")),
     ] {
         let found = aims(command);
         assert_eq!(found, [known.clone(), MergeAim::Unknown], "{command:?}");
@@ -155,7 +155,7 @@ fn a_literal_cd_is_followed() {
         ("true && cd /other || gh pr merge 1", CWD),
         ("cd ../other && gh pr merge 1", "/home/u/other"),
         ("cd . && gh pr merge 1", CWD),
-        ("cd sub/.. && gh pr merge 1", CWD),
+        ("cd ./sub/.. && gh pr merge 1", CWD),
         ("cd ~ && gh pr merge 1", HOME),
         ("cd ~/other && gh pr merge 1", "/home/u/other"),
         ("cd \"$HOME/other\" && gh pr merge 1", "/home/u/other"),
@@ -244,7 +244,9 @@ fn a_cd_the_shell_may_skip_is_not_followed() {
     assert_eq!(aims("cd /other && gh pr merge 1"), [dir("/other")]);
     assert_eq!(aims("cd /other && make; gh pr merge 1"), [dir("/other")]);
     assert_eq!(aims("cd /other && ( gh pr merge 1 )"), [dir("/other")]);
-    assert_eq!(aims("cd /other && cd sub && gh pr merge 1"), [dir("/other/sub")]);
+    assert_eq!(aims("cd /other && cd ./sub && gh pr merge 1"), [dir("/other/sub")]);
+    // `CDPATH` may send a bare name elsewhere.
+    assert_eq!(aims("cd /other && cd sub && gh pr merge 1"), [MergeAim::Unknown]);
     assert_eq!(aims("cd /other && make; gh pr merge 1"), [dir("/other")]);
     assert_eq!(aims("cd /other || true; gh pr merge 1"), [dir("/other")]);
     assert_eq!(aims("cd /other && gh pr merge 1 || echo failed"), [dir("/other")]);

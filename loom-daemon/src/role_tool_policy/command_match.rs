@@ -201,12 +201,12 @@ pub fn merge_aims(command: &str, home: Option<&str>, cwd: &Path) -> Vec<MergeAim
     reset_generated_text_budget();
     let mut hits = Vec::new();
     analyze_str(command, home, &Dir::Known(cwd.to_path_buf()), 0, &mut hits);
-    // `GH_REPO=x/y gh pr merge 1` (also through `export` or `env`) retargets
+    // `GH_REPO=x/y gh pr merge 1` (also `export`, `env`, `unset`) retargets
     // every merge with no `--repo`, wherever it runs. The walk does not follow
     // variables, so such a merge's aim is unknown rather than its directory's.
     // The substring test is deliberately coarse (it also fires inside a quoted
     // string or a comment): it can only err toward unknown, never over-name.
-    let gh_repo_assigned = command.contains("GH_REPO=");
+    let gh_repo_assigned = command.contains("GH_REPO");
     hits.iter()
         .filter_map(merge::parse)
         .map(|aim| match aim {
@@ -1727,7 +1727,13 @@ fn analyze_argv(
                 "--auth-type",
             ],
         );
-        recurse(j, dir, hits);
+        // `sudo -D`/`-i`/`-R` run the command in another directory (#17950).
+        let moves = rest[..j.min(rest.len())].iter().any(|w| {
+            w.starts_with("--ch")
+                || w.starts_with("--login")
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['D', 'i', 'R']))
+        });
+        recurse(j, if moves { &Dir::Unknown } else { dir }, hits);
         return;
     }
     match prog {
@@ -1748,31 +1754,40 @@ fn analyze_argv(
             let mut elsewhere: Option<Dir> = None;
             while j < rest.len() {
                 let w = rest[j].as_str();
-                if w == "-S" || w == "--split-string" {
-                    analyze_str(&rest[j + 1..].join(" "), home, dir, depth + 1, hits);
-                    return;
-                }
-                if let Some(s) = w
+                // The first value-taking flag of a short cluster (`-iC/x`).
+                let short = w
+                    .strip_prefix('-')
+                    .filter(|c| !c.starts_with('-'))
+                    .and_then(|c| {
+                        c.find(['u', 'C', 'S'])
+                            .map(|at| (&c[at..=at], &c[at + 1..]))
+                    });
+                let split = w
                     .strip_prefix("--split-string=")
-                    .or_else(|| w.strip_prefix("-S").filter(|s| !s.is_empty()))
-                {
+                    .or_else(|| short.filter(|(f, _)| *f == "S").map(|(_, tail)| tail))
+                    .or_else(|| (w == "--split-string").then_some(""));
+                if let Some(s) = split {
                     let mut line = s.to_string();
                     for more in &rest[j + 1..] {
                         line.push(' ');
                         line.push_str(more);
                     }
-                    analyze_str(&line, home, dir, depth + 1, hits);
+                    let at = elsewhere.as_ref().unwrap_or(dir);
+                    analyze_str(line.trim_start(), home, at, depth + 1, hits);
                     return;
                 }
-                if matches!(w, "-u" | "--unset") {
-                    // The next word is the variable's name, not the command.
+                if let Some((flag, tail)) = short {
+                    if flag == "C" {
+                        elsewhere = Some(Dir::Unknown);
+                    }
+                    // A detached value is the next word, not the command.
+                    j += if tail.is_empty() { 2 } else { 1 };
+                } else if w == "--unset" {
                     j += 2;
-                } else if matches!(w, "-C" | "--chdir") {
+                } else if w.starts_with("--ch") {
+                    // `--chdir`, also abbreviated.
                     elsewhere = Some(Dir::Unknown);
-                    j += 2;
-                } else if w.starts_with("--chdir=") {
-                    elsewhere = Some(Dir::Unknown);
-                    j += 1;
+                    j += if w.contains('=') { 1 } else { 2 };
                 } else if w == "--" {
                     j += 1;
                     break;
@@ -1850,7 +1865,11 @@ fn analyze_argv(
                     "--process-slot-var",
                 ],
             );
-            recurse(j, dir, hits);
+            // `xargs` appends operands nothing here can see, and one may be a
+            // PR URL that selects another repository (#17950).
+            let mut fed = Vec::new();
+            recurse(j, dir, &mut fed);
+            hits.extend(fed.into_iter().map(merge::unaimed));
         }
         "unbuffer" => {
             // `-p` (pipeline mode) and `-a` are plain flags here, not sudo's value-taking ones.

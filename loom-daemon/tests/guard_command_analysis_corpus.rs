@@ -180,6 +180,18 @@ impl Fixture {
         bin: &str,
         log: Option<&Path>,
     ) -> (String, String) {
+        self.run_env(cwd, command, bin, log, &[])
+    }
+
+    /// [`Self::run_with`], with `env` added to the hook's environment.
+    fn run_env(
+        &self,
+        cwd: &Path,
+        command: &str,
+        bin: &str,
+        log: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> (String, String) {
         let input = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd});
         let mut hook = Command::new("bash");
         hook.arg(Path::new(HOOK))
@@ -190,7 +202,9 @@ impl Fixture {
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env_remove("LOOM_ROLE")
             .env_remove("LOOM_WORKTREE_PATH")
-            .env_remove("GH_REPO");
+            .env_remove("GH_REPO")
+            .env_remove("CDPATH")
+            .envs(env.iter().copied());
         match log {
             Some(path) => hook
                 .env("LOOM_GUARD_DECISION_LOG", "1")
@@ -470,6 +484,92 @@ fn a_subdirectory_uses_the_enclosing_checkout_for_membership() {
     }
     let cmd = format!("cd {} && gh pr merge 12", other_subdir.display());
     assert!(fx.unmanaged(&cmd, "someone/other"));
+}
+
+/// The denial is the ordinary redirect, not the unmanaged message.
+fn assert_redirect(fx: &Fixture, cwd: &Path, command: &str, env: &[(&str, &str)]) {
+    let (decision, text) = fx.run_env(cwd, command, BIN, None, env);
+    assert_eq!(decision, "deny", "{command:?}: {text}");
+    assert!(text.contains("merge-pr.sh") && !text.contains(UNMANAGED), "{command:?}: {text}");
+}
+
+#[test]
+fn every_selector_uses_the_same_membership_decision() {
+    let fx = Fixture::new();
+    let session = fx.root.path().join("unregistered");
+    fx.git_repo(&session, "o/unregistered", ".loom");
+    let other = fx.other().display().to_string();
+    let cmd = format!("cd {other} && gh pr merge 12");
+    assert_redirect(&fx, &session, &format!("{cmd} -R o/unregistered"), &[]);
+    assert_redirect(&fx, &session, &cmd, &[("GH_REPO", "o/unregistered")]);
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            &other,
+            "config",
+            "remote.origin.gh-resolved",
+            "o/unregistered"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert_redirect(&fx, &session, &cmd, &[]);
+    // Where the merge runs is unresolved: that checkout may manage the target.
+    let cmd = "cd \"$CHECKOUT\" && gh pr merge 12 -R o/unregistered";
+    assert_redirect(&fx, &fx.repo(), cmd, &[]);
+}
+
+#[test]
+fn a_changeable_environment_or_unseen_operand_keeps_the_redirect() {
+    let fx = Fixture::new();
+    let env = [("GH_REPO", "someone/elsewhere")];
+    for cmd in [
+        "env -u GH_REPO gh pr merge 12",
+        "unset GH_REPO && gh pr merge 12",
+        "env -i gh pr merge 12",
+        "sudo gh pr merge 12",
+    ] {
+        assert_redirect(&fx, &fx.repo(), cmd, &env);
+    }
+    let cmd = "echo https://github.com/o/s/pull/12 | xargs -n1 gh pr merge";
+    assert_redirect(&fx, &fx.other(), cmd, &[]);
+}
+
+#[test]
+fn unsupported_directory_semantics_keep_the_redirect() {
+    let fx = Fixture::new();
+    let root = fx.root.path().display().to_string();
+    let repo = fx.repo().display().to_string();
+    let other = fx.other();
+    std::fs::create_dir_all(fx.repo().join("src")).unwrap();
+    std::os::unix::fs::symlink(fx.repo().join("src"), other.join("link")).unwrap();
+    assert_redirect(&fx, &other, "cd src && gh pr merge 12", &[("CDPATH", &repo)]);
+    for cmd in [
+        "cd -P link/.. && gh pr merge 12".to_string(),
+        "cd ./link && gh pr merge 12".to_string(),
+        format!("env -C{repo} gh pr merge 12"),
+        format!("env -iC {repo} gh pr merge 12"),
+        format!("env -C {repo} -S 'gh pr merge 12'"),
+        format!("sudo -D {repo} gh pr merge 12"),
+    ] {
+        assert_redirect(&fx, &other, &cmd, &[]);
+    }
+    // No `origin`, only an `upstream`: not a readable origin.
+    let fork = fx.root.path().join("fork");
+    fx.git_repo(&fork, "someone/other", "");
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            &fork.display().to_string(),
+            "remote",
+            "rename",
+            "origin",
+            "upstream"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert_redirect(&fx, &fx.repo(), &format!("cd {root}/fork && gh pr merge 12"), &[]);
 }
 
 #[test]
