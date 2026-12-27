@@ -1455,17 +1455,29 @@ assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file lis
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
 assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET"' "hands the classifier the PR's diff base (#16491)"
 assert_contains "$JCMD" '.merge_base_commit.sha' "takes the diff base as the merge base the file list is measured from"
-# The destination fetch, run for real: a same-named tag must not stand in for
-# the branch, and no base ref must not fetch the remote's default branch.
-FETCH_LINE="$(grep -F 'git fetch -q origin' <<<"$JCMD")"
+# Run the recipe's base-ref lookup and fetch with a stub forge and real Git.
+FETCH_RECIPE="$WORKDIR/fetch-target.sh"
+sed -n '/^BASE_REF=/p; /git fetch -q origin/p' <<<"$JCMD" > "$FETCH_RECIPE"
 FO="$WORKDIR/fetch-origin"; FC="$WORKDIR/fetch-clone"
 git init -q -b main "$FO" && git -C "$FO" commit -q --allow-empty -m tagged && git -C "$FO" tag series
 git -C "$FO" commit -q --allow-empty -m tip && git -C "$FO" branch series
 git clone -q "$FO" "$FC"
-fetched() { (cd "$FC" && BASE_REF="$1" && eval "$FETCH_LINE" 2>/dev/null; printf '%s' "$TARGET"); }
-assert_eq "$(git -C "$FO" rev-parse refs/heads/series)" "$(fetched series)" "the target is the branch, not a same-named tag"
-assert_eq "" "$(fetched '')" "no base ref -> no target"
-assert_eq "" "$(fetched no-such-branch)" "a missing base branch -> no target"
+fetched() (
+    local base_ref="$1" lookup_status="${2:-0}"
+    cd "$FC" || exit 1
+    gh() {
+        printf '%s\n' "$base_ref"
+        return "$lookup_status"
+    }
+    TARGET=stale
+    # shellcheck source=/dev/null
+    PR_NUMBER=1 source "$FETCH_RECIPE" 2>/dev/null
+    printf '%s:%s' "$?" "$TARGET"
+)
+assert_eq "0:$(git -C "$FO" rev-parse refs/heads/series)" "$(fetched series)" "the target is the branch, not a same-named tag"
+assert_eq "0:" "$(fetched '')" "no base ref -> no target"
+assert_eq "0:" "$(fetched no-such-branch)" "a missing base branch -> no target"
+assert_eq "0:" "$(fetched series 1)" "a failed forge lookup clears even a nonempty base ref"
 assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
 # Condition 1 is run, not eyeballed (#17039): the recipe reads the title
 # through the shipped trigger and prints its verdict like the scope verdict.

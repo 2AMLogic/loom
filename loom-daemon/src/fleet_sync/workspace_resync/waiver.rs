@@ -545,6 +545,8 @@ pub enum Verdict {
     Eligible {
         tag: String,
         head: String,
+        /// The branch and live tip used by the strict proof.
+        target: Option<(String, String)>,
         /// One `(path, blob sha)` per kept-set file.
         record: Vec<(String, String)>,
         /// Whether a merge-gate path is among the byte-checked files
@@ -1248,6 +1250,14 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         // never an absence, and must not read as one in Champion's hold.
         Err(e) => return no(format!("tag {tag} lookup unresolved upstream: {e}")),
     }
+    let target = if strict {
+        match src.base_tip(&pr.base_ref) {
+            Ok(tip) => tip,
+            Err(_) => return no("target branch tip unreadable"),
+        }
+    } else {
+        String::new()
+    };
     let Ok(files) = src.files(number) else {
         return no("files unreadable");
     };
@@ -1265,12 +1275,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // lands a resync that touches one (#13665). The target branch can gain a
     // pin while the PR is open, so its live tip is read as well as the head,
     // and the removal proofs below read their evidence from that same commit.
-    let mut target = String::new();
     if strict {
-        match src.base_tip(&pr.base_ref) {
-            Ok(tip) => target = tip,
-            Err(_) => return no("target branch tip unreadable"),
-        }
         let mut ignore = Vec::new();
         for sha in [&pr.head_sha, &target] {
             let Ok(entries) = src.resync_ignore(sha) else {
@@ -1501,8 +1506,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             }
         }
     }
-    // The merge enforces the head only, so this narrows the window for a new
-    // target pin to the merge call itself; it cannot close it.
+    // The changed-file list and the strict proof must describe the same tip.
     if strict && src.base_tip(&pr.base_ref).ok().as_ref() != Some(&target) {
         return no("target branch moved while reading");
     }
@@ -1512,6 +1516,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         Ok(again) if again.head_sha == pr.head_sha => Verdict::Eligible {
             tag,
             head: pr.head_sha,
+            target: strict.then_some((pr.base_ref, target)),
             record,
             gate_paths_included,
             meta_admitted,
@@ -2075,32 +2080,25 @@ pub fn record_comment(
     )
 }
 
-/// What a strict proof is about: the PR head, its destination branch and that
-/// branch's tip. `None` when any of them cannot be read.
-fn destination(src: &dyn Source, number: u32) -> Option<(String, String, String)> {
-    let pr = src.pr(number).ok()?;
-    let tip = src.base_tip(&pr.base_ref).ok()?;
-    Some((pr.head_sha, pr.base_ref, tip))
-}
-
 /// Run the strict proof (every changed file, not only the kept set) and, if it
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let Some(bound) = destination(src, number) else {
-        return Waived::Lane("could not read the PR's destination branch".to_string());
-    };
-    let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
-        Verdict::Eligible {
-            tag,
-            head,
-            record,
-            gate_paths_included,
-            meta_admitted,
-            retired_removed,
-        } => (tag, head, record, gate_paths_included, meta_admitted, retired_removed),
-        Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
-    };
+    let (tag, head, target, record, gate, meta_admitted, retired_removed) =
+        match prove(src, number, true) {
+            Verdict::Eligible {
+                tag,
+                head,
+                target,
+                record,
+                gate_paths_included,
+                meta_admitted,
+                retired_removed,
+            } => (tag, head, target, record, gate_paths_included, meta_admitted, retired_removed),
+            Verdict::NotEligible(why) => {
+                return Waived::Lane(format!("waiver proof failed: {why}"))
+            }
+        };
     if let Checks::NotGreen(why) = landing.checks(number, &head) {
         return Waived::Lane(format!("checks not green on {head}: {why}"));
     }
@@ -2115,9 +2113,16 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             return Waived::Lane(format!("could not label loom:pr: {e}"));
         }
     }
-    // The merge helper is pinned to the head alone, so a retarget or a new
-    // target commit since the proof began is caught here.
-    let merged = if destination(src, number).as_ref() == Some(&bound) {
+    // The merge helper enforces the head alone. Compare the destination
+    // with the proof immediately before calling it.
+    let same_destination = target.is_some_and(|(branch, tip)| {
+        src.pr(number).is_ok_and(|live| {
+            live.head_sha == head
+                && live.base_ref == branch
+                && src.base_tip(&branch).is_ok_and(|live_tip| live_tip == tip)
+        })
+    });
+    let merged = if same_destination {
         landing
             .merge(number, &head)
             .map_err(|e| format!("merge-pr.sh refused: {e}"))

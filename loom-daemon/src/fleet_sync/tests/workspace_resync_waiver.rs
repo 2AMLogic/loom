@@ -279,6 +279,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -390,6 +391,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -433,6 +435,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -709,6 +712,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1325,6 +1329,7 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (LABELS.to_string(), "l1".to_string()),
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
@@ -1481,6 +1486,7 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1593,6 +1599,7 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
             Verdict::Eligible {
                 tag: "v1.2.3".to_string(),
                 head: HEAD.to_string(),
+                target: None,
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
@@ -1777,6 +1784,7 @@ fn an_agents_hooks_json_that_is_the_base_plus_the_releases_bundle_is_eligible() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (BRIDGE.to_string(), BRIDGE_BLOB.to_string()),
@@ -2091,11 +2099,25 @@ fn a_pr_retargeted_while_the_head_and_tip_stay_put_holds() {
     assert_eq!(why(&evaluate_strict(&f, 1)), "PR retargeted while reading");
     // After the proof, before the merge: the label it added comes back off.
     let f = Fake::ok();
-    *f.bases.borrow_mut() = bases(&["main", "main", "main", "release"]);
+    *f.bases.borrow_mut() = bases(&["main", "main", "release"]);
     let fx = Fx::new(Checks::Green, Ok(()));
     let out = land(&f, &fx, 1);
     assert_ne!(out.word(), "landed-by-daemon", "{out:?}");
     assert!(format!("{out:?}").contains("destination branch"), "{out:?}");
+    assert_eq!(fx.merged.take(), None);
+}
+
+#[test]
+fn landing_refuses_when_the_target_tip_moves_away_and_back() {
+    let f = Fake::ok();
+    // Two outer snapshots could agree while the proof reads a different tip.
+    *f.tips.borrow_mut() = [BASE, "b001", "b001", BASE]
+        .into_iter()
+        .map(|tip| Ok(tip.to_string()))
+        .collect();
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(out.reason().contains("target branch moved"), "{out:?}");
     assert_eq!(fx.merged.take(), None);
 }
 
@@ -2262,6 +2284,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: Some(("main".into(), BASE.into())),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -2534,6 +2557,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
@@ -2677,6 +2701,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (".loom/scripts/merge-pr.sh".to_string(), "g1".to_string()),
                 (".claude/commands/loom/champion-pr-merge.md".to_string(), "g4".to_string()),
@@ -2753,19 +2778,20 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
             .enumerate()
             .map(|(i, (installed, _))| ((*installed).to_string(), format!("s{}", i + 1))),
     );
-    let eligible = |record| Verdict::Eligible {
+    let eligible = |record, target| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        target,
         record,
         gate_paths_included: false,
         meta_admitted: None,
         retired_removed: Vec::new(),
     };
-    assert_eq!(evaluate_strict(&f, 1), eligible(record));
+    assert_eq!(evaluate_strict(&f, 1), eligible(record, Some(("main".into(), BASE.into()))));
     // The non-strict proof byte-checks only the kept set (#13668).
     assert_eq!(
         evaluate(&f, 1),
-        eligible(vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())])
+        eligible(vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())], None)
     );
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
@@ -3079,6 +3105,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
     let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        target: Some(("main".into(), BASE.into())),
         record: record.clone(),
         gate_paths_included: false,
         meta_admitted: None,
@@ -3093,6 +3120,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -3701,6 +3729,7 @@ fn a_retired_generated_skill_page_lands_strict_with_its_marker_proof_in_the_reco
     let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        target: Some(("main".into(), BASE.into())),
         record: vec![
             (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
             (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -4032,6 +4061,7 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: Some(("main".into(), BASE.into())),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -4402,6 +4432,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
             Verdict::Eligible {
                 tag: TAG.to_string(),
                 head: PR_HEAD.to_string(),
+                target: None,
                 record: vec![(UPDATER.to_string(), UPDATER_BLOB.to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
