@@ -615,6 +615,12 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
     value["consumer"] = serde_json::json!(true);
     fs::write(&config, serde_json::to_string_pretty(&value).unwrap()).unwrap();
     fs::write(ws.join(".loom/CLAUDE.md"), "# consumer notes\n").unwrap();
+    // A file that only quotes the marker is the consumer's too (#17962): it is
+    // no materialized skill, so the link takes nothing from it.
+    let quoted = ws.join(".agents/skills/loom-builder/references/note.md");
+    let quoted_text =
+        format!("# Note\n\nThe installer keys on\n\n```\n{}\n```\n", crate::agent_skills::MARKER);
+    fs::write(&quoted, &quoted_text).unwrap();
     commit(&ws);
     let host_before = snapshot(&fx.root);
 
@@ -656,7 +662,23 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         "the materialized skills are reported removed: {:?}",
         report.removed
     );
-    assert!(!ws.join(".agents/skills/loom-builder").exists());
+    assert!(
+        !ws.join(".agents/skills/loom-builder/SKILL.md").exists(),
+        "the materialized skill copy is gone"
+    );
+    assert!(
+        !report
+            .removed
+            .iter()
+            .any(|p| p.ends_with("references/note.md")),
+        "the consumer's note is not reported removed: {:?}",
+        report.removed
+    );
+    assert_eq!(
+        read(&quoted),
+        quoted_text,
+        "a file that only quotes the marker is kept (#17962)"
+    );
 
     // What the consumer changed stays exactly as it was.
     assert_eq!(read(&ws.join(".loom/CLAUDE.md")), "# consumer notes\n");

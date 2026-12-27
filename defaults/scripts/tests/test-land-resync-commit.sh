@@ -940,7 +940,8 @@ Q_SOURCE="$WORKDIR/skill-source"
 mkdir -p "$Q_SOURCE/defaults/hooks" "$Q_SOURCE/defaults/${Q_SKILL%/*}" "$Q/${Q_SKILL%/*}"
 printf '.loom/loom-source-path\n' >> "$Q/.git/info/exclude"
 printf '%s\n' "$Q_SOURCE" > "$Q/.loom/loom-source-path"
-printf '<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q_SOURCE/defaults/$Q_SKILL"
+# The generator's real shape (#17962): a closed frontmatter, then the marker.
+printf -- '---\nname: loom-builder-pr\n---\n<!-- loom-managed-skill -->\nbuilder skill\n' > "$Q_SOURCE/defaults/$Q_SKILL"
 Q_GUIDE="${Q_SKILL%/*}/"'guide\notes.md'
 printf 'shipped reference\n' > "$Q_SOURCE/defaults/$Q_GUIDE"
 git -C "$Q_SOURCE" init -q -b main
@@ -1038,6 +1039,36 @@ if [[ $RC -eq 0 && "$OUT" == *"Would commit 1 resync-managed path(s)"* && "$OUT"
 else
     fail "refused a released skill retirement (rc=$RC, out=$OUT)"
 fi
+
+# (#17962) The same predicate, both ways. A skill whose HEAD copy only QUOTES
+# the marker is not the installer's retirement, so its deletion is never
+# resync output -- here beside a genuine one, which it takes down with it.
+# A genuine one checked out with CRLF still is.
+git -C "$Q" restore -- "$Q_SKILL"
+Q_NOTE=.agents/skills/loom-notes/SKILL.md
+Q_CRLF=.agents/skills/loom-crlf/SKILL.md
+mkdir -p "$Q/${Q_NOTE%/*}" "$Q/${Q_CRLF%/*}"
+printf '%s\n' '---' 'name: loom-notes' '---' '# My notes' '' '```' '<!-- loom-managed-skill -->' '```' > "$Q/$Q_NOTE"
+printf '%s\r\n' '---' 'name: loom-crlf' '---' '<!-- loom-managed-skill -->' 'crlf skill' > "$Q/$Q_CRLF"
+git -C "$Q" add -- "$Q_NOTE" "$Q_CRLF"
+git -C "$Q" commit -qm 'a consumer note quoting the marker, and a CRLF copy of a generated skill'
+rm "$Q/$Q_NOTE"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_NOTE"* ]]; then
+    pass "a deleted skill whose HEAD copy only quotes the marker is refused as non-resync dirt"
+else
+    fail "accepted the deletion of a skill that only quotes the marker (rc=$RC, out=$OUT)"
+fi
+git -C "$Q" restore -- "$Q_NOTE"
+rm "$Q/$Q_CRLF"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"Would commit 1 resync-managed path(s)"* && "$OUT" == *"$Q_CRLF"* ]]; then
+    pass "a deleted skill whose HEAD copy is a CRLF generated file is accepted as the installer's retirement"
+else
+    fail "refused a CRLF generated skill retirement (rc=$RC, out=$OUT)"
+fi
+git -C "$Q" restore -- "$Q_CRLF"
+rm "$Q/$Q_SKILL"
 
 git -C "$Q" add -u -- "$Q_SKILL"
 OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" 2>&1)"; RC=$?

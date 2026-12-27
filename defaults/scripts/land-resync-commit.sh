@@ -504,8 +504,35 @@ is_guide_backfill() {
     GUIDE_VERIFIED_OID="$(git -C "$REPO_ROOT" hash-object -w --path="$path" -- "$template")" || return 1
 }
 
+# The ownership marker of a generated skill file, the line
+# resync-installed.sh names as AGENT_SKILL_MARKER.
+AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
+
+# generated_skill_md  (stdin: a SKILL.md's bytes) -- succeed only when the
+# bytes have the generator's SKILL.md shape: `---` on line 1, the frontmatter
+# closed by the next `---` line, and the marker as the WHOLE line right after
+# it. This is resync-installed.sh's agent_skill_is_generated for a SKILL.md
+# and no looser (#17962), so a deletion is vouched for exactly when the
+# installer makes it: a file that merely quotes the marker, in a fence or
+# mid-line, is the consumer's. One trailing CR ends a line, so a CRLF copy
+# still qualifies. Read from stdin, so the HEAD blob needs no checkout.
+generated_skill_md() {
+    local line="" closed=0
+    IFS= read -r line || true
+    [[ "${line%$'\r'}" == "---" ]] || return 1
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ "$closed" -eq 1 ]]; then
+            [[ "$line" == "$AGENT_SKILL_MARKER" ]]
+            return
+        fi
+        [[ "$line" == "---" ]] && closed=1
+    done
+    return 1
+}
+
 is_agent_skill_resync() {
-    local path="$1" code="$2" marker='<!-- loom-managed-skill -->'
+    local path="$1" code="$2"
     local file="$REPO_ROOT/$path" skill
     if [[ -z "$RELEASE_DEFAULTS" || ! -d "$RELEASE_DEFAULTS/.agents/skills" ]]; then
         err "Cannot verify $(printf '%q' "$path") against the release. Use the daemon release or --source checkout that performed the resync."
@@ -516,18 +543,20 @@ is_agent_skill_resync() {
             [[ -f "$file" && ! -L "$file" && -f "$RELEASE_DEFAULTS/$path" ]] || return 1
             if [[ "$code" == ' M' || "$code" == M* ]]; then
                 # An installed skill without the marker was detached by its owner.
-                git --literal-pathspecs -C "$REPO_ROOT" grep -Fq "$marker" HEAD -- "$path" || return 1
+                git --literal-pathspecs -C "$REPO_ROOT" grep -Fq "$AGENT_SKILL_MARKER" HEAD -- "$path" || return 1
             fi
             matches_resync_file "$path" "$code" "$RELEASE_DEFAULTS/$path"
             ;;
         ' D'|'D ')
-            # The writer retires only top-level loom-*/SKILL.md entries with
-            # a marker, with no source directory, in a populated skill release.
+            # The writer retires only top-level loom-*/SKILL.md entries whose
+            # HEAD copy is proven generated (the marker as a whole line after
+            # the closed frontmatter), with no source directory, in a skill
+            # release that itself ships a generated skill.
             [[ "$path" == .agents/skills/loom-*/SKILL.md && "${path#.agents/skills/}" != */*/SKILL.md \
                 && ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
-            git --literal-pathspecs -C "$REPO_ROOT" grep -Fq "$marker" HEAD -- "$path" || return 1
+            git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md || return 1
             for skill in "$RELEASE_DEFAULTS"/.agents/skills/loom-*/SKILL.md; do
-                [[ -f "$skill" ]] && grep -Fq "$marker" "$skill" && return 0
+                [[ -f "$skill" ]] && generated_skill_md < "$skill" && return 0
             done
             return 1
             ;;

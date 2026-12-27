@@ -288,34 +288,58 @@ _resync_agents_hooks_wiring() {
   return "$rc"
 }
 
+# _resync_generated_skill_md (stdin: a SKILL.md's bytes) -- succeed only when
+# the bytes have the generator's SKILL.md shape: `---` on line 1, the
+# frontmatter closed by the next `---` line, and the `<!-- loom-managed-skill
+# -->` marker as the WHOLE line right after it. The installer's own rule
+# (agent_skill_is_generated in resync-installed.sh, #17962) and no looser: a
+# file that merely quotes the marker, in a fence or mid-line, is the
+# consumer's, and the installer never removes it. One trailing CR ends a line,
+# so a CRLF copy still qualifies.
+_resync_generated_skill_md() {
+  local line='' closed=0
+  IFS= read -r line || true
+  [[ "${line%$'\r'}" == "---" ]] || return 1
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    if [[ "$closed" -eq 1 ]]; then
+      [[ "$line" == '<!-- loom-managed-skill -->' ]]
+      return
+    fi
+    [[ "$line" == "---" ]] && closed=1
+  done
+  return 1
+}
+
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
 # <path> -- succeed only when <path> is a removal the RELEASE's installer makes
 # itself: what its retire_agent_skills() (#12507) deletes. That set is derived
 # (installed minus shipped) and never listed in .loom-retired.list (#16670),
-# because ownership is proven by the marker in the file -- so this is the
-# installer's own predicate, read where the installer reads it: the path is
-# `.agents/skills/loom-<name>/SKILL.md`; the release ships no
-# `defaults/.agents/skills/<name>/` and holds at least one marker-carrying
-# skill (it removes nothing otherwise); the copy at <diff-base-commit> carries
-# the `<!-- loom-managed-skill -->` marker; and no .loom/resync-ignore pin
-# holds it, in any spelling the installer honours (_resync_pins). Nothing
-# from the checkout is executed and nothing is written; one git grep reads
-# the base commit.
+# because ownership is proven by the marker in the file -- as a whole line
+# after the closed frontmatter, never by its mere presence (#17962) -- so this
+# is the installer's own predicate, read where the installer reads it: the
+# path is `.agents/skills/loom-<name>/SKILL.md`; the release ships no
+# `defaults/.agents/skills/<name>/` and holds at least one generated skill
+# (it removes nothing otherwise); the copy at <diff-base-commit> has the
+# generated SKILL.md shape (_resync_generated_skill_md); and no
+# .loom/resync-ignore pin holds it, in any spelling the installer honours
+# (_resync_pins). Nothing from the checkout is executed and nothing is
+# written; one git read looks at the base commit, naming the blob as
+# <commit>:<path> so the path is never a pathspec.
 # Any read failure fails: the caller reads that as not retired.
 _resync_retired_skill() {
   local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
-  local marker='<!-- loom-managed-skill -->'
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/SKILL\.md$ ]] || return 1
   name="${BASH_REMATCH[1]}"
   [[ -d "$rel/defaults/.agents/skills" ]] || return 1
   [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
   for s in "$rel"/defaults/.agents/skills/loom-*/SKILL.md; do
-    [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
+    [[ -f "$s" && -r "$s" ]] && _resync_generated_skill_md < "$s" && { valid=1; break; }
   done
   [[ "$valid" -eq 1 ]] || return 1
   _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
-  git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
+  git -C "$root" cat-file blob "$base:$p" 2>/dev/null | _resync_generated_skill_md
 }
 
 # _resync_upstream_path <installed-path> <mappings...> -- print its defaults/
@@ -562,16 +586,21 @@ reads `OFF_SURFACE` and blocks. A pin on the file in any spelling
 `.agents/skills/loom-<name>/SKILL.md` once the release stops shipping the
 skill, and `.loom-retired.list` carries no entry for it (#16670): the set is
 derived, installed minus shipped, because ownership is proven by the
-`<!-- loom-managed-skill -->` marker in the file itself. Since #17871 the same
+`<!-- loom-managed-skill -->` marker in the file itself — as a whole line right
+after the closed frontmatter, never by its mere presence (#17962): a file that
+only quotes the marker, in a fence or mid-line, is the consumer's, and the
+installer keeps it. Since #17871 the same
 pass also deletes a `references/` page of a skill the release still ships, on
 the same marker; `_resync_retired_skill` vouches for the `SKILL.md` shape
 only, so a removed page stays `OFF_SURFACE` and blocks. The classifier mirrors
 that predicate (`_resync_retired_skill`) and reads `PAYLOAD` when the release
-ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` carried
-the marker, and no pin holds it — in any spelling the installer's
+ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` has
+the generated shape (`_resync_generated_skill_md`, the installer's own rule),
+and no pin holds it — in any spelling the installer's
 `is_ignored()` honours, which are the spellings `_resync_pins` reads (#17293).
-A release that still ships the skill, a base copy without the marker (a
-consumer-authored or detached skill), or a missing `DIFF_BASE` leaves it
+A release that still ships the skill, a base copy not proven generated (a
+consumer-authored or detached skill, or one that only quotes the marker), or a
+missing `DIFF_BASE` leaves it
 `OFF_SURFACE`, and a pin on it keeps it the repo's — `REPO_OWNED` in the
 repo-relative spelling and in every spelling the installer honours alike
 (#17295); either way it blocks, as before — the bytes proof alone cannot

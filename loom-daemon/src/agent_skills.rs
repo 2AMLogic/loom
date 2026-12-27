@@ -30,7 +30,8 @@
 //! its YAML frontmatter; `references/*.md` on line 1). Install/resync tooling
 //! MUST check for that marker before overwriting or retiring an installed
 //! file — a file without the marker is consumer-authored and must be left
-//! alone.
+//! alone. A removal MUST prove it by position ([`is_generated`]): a file that
+//! merely quotes the marker is the consumer's too (#17962).
 
 mod links;
 #[cfg(test)]
@@ -47,7 +48,59 @@ use regex::Regex;
 /// immediately after YAML frontmatter; `references/*.md` on line 1).
 /// Install/resync tooling gates overwrites and retirements on this marker's
 /// presence in the DESTINATION file — never on the source being generated.
+/// A retirement proves it by position: [`is_generated`].
 pub const MARKER: &str = "<!-- loom-managed-skill -->";
+
+/// Where the generator writes [`MARKER`] in a generated file. The line is
+/// the file's ownership signal only there ([`is_generated`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerSite {
+    /// A skill's own `SKILL.md`: the line right after its closed YAML
+    /// frontmatter (`---` on line 1, closing on the next `---` line).
+    SkillMd,
+    /// A page beside the skill (`references/*.md`): line 1.
+    Page,
+}
+
+impl MarkerSite {
+    /// The site of the file at `path`, by its file name alone.
+    #[must_use]
+    pub fn of(path: &Path) -> Self {
+        if path.file_name().is_some_and(|name| name == "SKILL.md") {
+            Self::SkillMd
+        } else {
+            Self::Page
+        }
+    }
+}
+
+/// Whether `text` has the shape the generator writes: [`MARKER`] as a whole
+/// line at `site`. That position, not the marker's presence, is what lets
+/// tooling remove a file as Loom's own: a consumer's note may quote the
+/// marker in a fence or mid-line. A CRLF checkout of a generated file still
+/// qualifies, since one trailing `\r` ends the line and is not content;
+/// nothing else is trimmed, and a `SKILL.md` needs its closed frontmatter —
+/// the generator writes neither a bare marker on line 1 nor an unclosed `---`.
+#[must_use]
+pub fn is_generated(text: &str, site: MarkerSite) -> bool {
+    let mut lines = text.split('\n').map(bare_line);
+    match site {
+        MarkerSite::Page => lines.next() == Some(MARKER),
+        MarkerSite::SkillMd => {
+            if lines.next() != Some("---") {
+                return false;
+            }
+            // The frontmatter closes on the next `---` line; the marker
+            // follows it.
+            lines.any(|line| line == "---") && lines.next() == Some(MARKER)
+        }
+    }
+}
+
+/// The line without the `\r` a CRLF checkout leaves on it.
+fn bare_line(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
 
 /// Maximum byte size for a top-level `SKILL.md` (below Antigravity's 24 KB
 /// `/skill` preload limit, leaving headroom).
@@ -1399,6 +1452,75 @@ claude --print '/loom:sweep 42'
         let second_delim_idx = rendered.match_indices("---\n").nth(1).unwrap().0;
         let between = &rendered[second_delim_idx + 4..marker_idx];
         assert!(between.trim().is_empty());
+    }
+
+    #[test]
+    fn the_generator_writes_only_what_proves_generated() {
+        for (text, site) in [
+            (
+                render_skill_md("builder", "Implements issues", "# Development Worker\n\nBody.\n"),
+                MarkerSite::SkillMd,
+            ),
+            (
+                render_skill_md("sweep", "a `---` mid-line is not a delimiter", "---\n# Body\n"),
+                MarkerSite::SkillMd,
+            ),
+            (render_reference_md("builder", "builder-pr", "# Builder PR\n"), MarkerSite::Page),
+        ] {
+            assert!(is_generated(&text, site), "{text}");
+        }
+    }
+
+    #[test]
+    fn is_generated_goes_by_position_not_by_substring() {
+        let page = |text: &str| is_generated(text, MarkerSite::Page);
+        let skill = |text: &str| is_generated(text, MarkerSite::SkillMd);
+
+        // A page: the marker is line 1, under LF or CRLF, with or without a
+        // final newline.
+        assert!(page(&format!("{MARKER}\nbody\n")));
+        assert!(page(&format!("{MARKER}\r\nbody\r\n")));
+        assert!(page(MARKER));
+        // Quoted in a fence, mid-line, or as an indented or padded line.
+        assert!(!page(&format!("# Notes\n\n```\n{MARKER}\n```\n")));
+        assert!(!page(&format!("see {MARKER} above\n")));
+        assert!(!page(&format!("  {MARKER}\n")));
+        assert!(!page(&format!("{MARKER} \n")));
+        assert!(!page(""));
+
+        // A SKILL.md: the marker is the first line after the closed frontmatter.
+        let generated = format!("---\nname: loom-x\ndescription: \"D\"\n---\n{MARKER}\nbody\n");
+        assert!(skill(&generated));
+        assert!(skill(&generated.replace('\n', "\r\n")));
+        assert!(skill(&format!("---\n---\n{MARKER}\n")));
+        assert!(skill(&format!("---\nname: a\n---\n{MARKER}")));
+        // The marker inside the frontmatter, or a line after its close.
+        assert!(!skill(&format!("---\n{MARKER}\n---\nbody\n")));
+        assert!(!skill(&format!("---\nname: a\n---\n\n{MARKER}\n")));
+        // An unclosed frontmatter, or none at all: neither is generated.
+        assert!(!skill(&format!("---\n{MARKER}\n")));
+        assert!(!skill(&format!("{MARKER}\nbody\n")));
+        // Quoted in the body.
+        assert!(!skill(&format!("---\nname: a\n---\n# T\n\n```\n{MARKER}\n```\n")));
+        assert!(!skill(&format!("---\nname: a\n---\nsee {MARKER}\n{MARKER} x\n")));
+        assert!(!skill(""));
+
+        // Each site is judged by its own line.
+        assert!(!page(&generated));
+    }
+
+    #[test]
+    fn marker_site_is_the_file_name() {
+        for path in [".agents/skills/loom-x/SKILL.md", "SKILL.md", "sub/SKILL.md"] {
+            assert_eq!(MarkerSite::of(Path::new(path)), MarkerSite::SkillMd, "{path}");
+        }
+        for path in [
+            ".agents/skills/loom-x/references/a.md",
+            "loom-x/NOTES.md",
+            "skill.md",
+        ] {
+            assert_eq!(MarkerSite::of(Path::new(path)), MarkerSite::Page, "{path}");
+        }
     }
 
     #[test]

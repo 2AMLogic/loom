@@ -101,15 +101,17 @@ impl AgentSkillsArgs {
             eprintln!("generate-agent-skills: wrote {}", skill.out_path.display());
         }
 
-        // Remove orphaned generated files that carry our ownership marker
-        // (e.g. retired sub-doc skills or stale chunks), then prune empty dirs.
+        // Remove orphaned generated files (e.g. retired sub-doc skills or
+        // stale chunks), then prune empty dirs. Only a file proven generated
+        // by position goes (#17962): a draft that quotes the marker is kept.
         let skills_root = defaults_dir.join(".agents").join("skills");
         let orphans =
             agent_skills::find_orphans(&defaults_dir, &skills).map_err(|e| anyhow::anyhow!(e))?;
         for orphan in orphans {
-            let carries_marker = fs::read_to_string(&orphan)
-                .is_ok_and(|content| content.contains(agent_skills::MARKER));
-            if !carries_marker {
+            let generated = fs::read_to_string(&orphan).is_ok_and(|content| {
+                agent_skills::is_generated(&content, agent_skills::MarkerSite::of(&orphan))
+            });
+            if !generated {
                 continue;
             }
             fs::remove_file(&orphan)
