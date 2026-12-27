@@ -14,9 +14,9 @@
 //!   by the time the merge does. The `&&`/`||` chain a `cd` sits in is read
 //!   for what it is ([`Walk`]); a `cd` under `if`/`while`/`for`/… or in a
 //!   function body may be skipped and ends the walk, and one in a subshell, a
-//!   pipeline stage or a backgrounded segment changes nothing outside it.
+//!   pipeline stage or a backgrounded list changes nothing outside it.
 //! - [`MergeAim::Unknown`]: anything else — a value or path built from a
-//!   variable or a substitution, an inline `GH_REPO=` assignment (see
+//!   variable or a substitution, a PR URL, an inline `GH_REPO=` assignment (see
 //!   [`super::merge_aims`]), a directory an earlier `pushd`/`popd`/`eval` or
 //!   variable command word may have changed, a merge in a `$( )` body, a
 //!   heredoc or text assembled at run time (none of those carries a
@@ -73,19 +73,23 @@ pub enum MergeAim {
     Unknown,
 }
 
-/// The evidence a live `gh pr merge` in `gh <rest…>` records. `substituted`
+/// The evidence a live `gh pr merge` in `gh <rest…>` records. `subcommands`
+/// gives the detected positions of `pr` and `merge`. `substituted`
 /// is parallel to `rest`: that word had a `$( )` or backtick in it, so its
 /// text is not all `gh` will read.
-pub(super) fn aim(rest: &[String], substituted: &[bool], dir: &Dir) -> String {
-    match gh_repo_arg(rest, substituted) {
-        Some((text, false)) if is_plain(&text) => format!("{AIM_REPO}{text}"),
-        // A `--repo` overrides the directory, so an unreadable one is unknown
-        // even where the directory is known.
-        Some(_) => GH_PR_MERGE.to_string(),
-        None => match dir {
+pub(super) fn aim(
+    rest: &[String],
+    substituted: &[bool],
+    subcommands: [usize; 2],
+    dir: &Dir,
+) -> String {
+    match gh_repo_arg(rest, substituted, subcommands) {
+        Ok(Some(text)) => format!("{AIM_REPO}{text}"),
+        Ok(None) => match dir {
             Dir::Known(path) => format!("{AIM_DIR}{}", path.display()),
             Dir::Unknown => GH_PR_MERGE.to_string(),
         },
+        Err(()) => GH_PR_MERGE.to_string(),
     }
 }
 
@@ -106,27 +110,104 @@ pub(super) fn parse(hit: &Hit) -> Option<MergeAim> {
     })
 }
 
-/// The value of `-R`/`--repo` in `gh <rest…>` as written (`-R o/r`,
-/// `--repo=o/r`, `-Ro/r`), before or after the subcommand, and whether the
-/// shell builds part of it. The last one wins, as in `gh`.
-fn gh_repo_arg(words: &[String], substituted: &[bool]) -> Option<(String, bool)> {
-    let mut found = None;
-    let mut takes_value = false;
-    for (k, w) in words.iter().enumerate() {
-        let built = substituted.get(k) == Some(&true);
-        if takes_value {
-            found = Some((w.clone(), built));
-            takes_value = false;
-        } else if w == "-R" || w == "--repo" {
-            takes_value = true;
-        } else if let Some(v) = w.strip_prefix("--repo=") {
-            found = Some((v.to_string(), built));
-        } else if let Some(v) = w.strip_prefix("-R").filter(|v| !v.is_empty()) {
-            found = Some((v.strip_prefix('=').unwrap_or(v).to_string(), built));
+/// The last literal repository flag, if there is one. A URL can select a
+/// different repo even with a repository flag present, so keep the ordinary
+/// redirect for URLs and for argument lists we cannot interpret.
+fn gh_repo_arg<'a>(
+    words: &'a [String],
+    substituted: &[bool],
+    subcommands: [usize; 2],
+) -> Result<Option<&'a str>, ()> {
+    if subcommands.iter().any(|&i| substituted[i]) {
+        return Err(());
+    }
+    let mut words = words
+        .iter()
+        .zip(substituted)
+        .enumerate()
+        .filter_map(|(i, (word, &built))| {
+            (!subcommands.contains(&i)).then_some((word.as_str(), built))
+        });
+    let mut repo = None;
+    let mut options = true;
+    while let Some((word, built)) = words.next() {
+        if built || may_expand(word) {
+            return Err(());
+        }
+        if options && word == "--" {
+            options = false;
+        } else if options && word.starts_with('-') && word != "-" {
+            let flag = merge_flag(word).ok_or(())?;
+            let attached = match flag {
+                MergeFlag::Switch => continue,
+                MergeFlag::Value(value) | MergeFlag::Repo(value) => value,
+            };
+            let (value, built) = match attached {
+                Some(value) => (value, false),
+                None => words.next().ok_or(())?,
+            };
+            if built || may_expand(value) {
+                return Err(());
+            }
+            if matches!(flag, MergeFlag::Repo(_)) {
+                if !is_plain(value) {
+                    return Err(());
+                }
+                repo = Some(value);
+            }
+        } else {
+            let url = word.split_once(':').is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            });
+            if url {
+                return Err(());
+            }
         }
     }
-    // A dangling `-R` names nothing `gh` could use.
-    found.or_else(|| takes_value.then(|| (String::new(), false)))
+    Ok(repo)
+}
+
+enum MergeFlag<'a> {
+    Switch,
+    Value(Option<&'a str>),
+    Repo(Option<&'a str>),
+}
+
+/// Value-taking flags consume the rest of a short cluster or the next
+/// argument. In either form, the value is never a second flag.
+fn merge_flag(word: &str) -> Option<MergeFlag<'_>> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        return match name {
+            "repo" => Some(MergeFlag::Repo(value)),
+            "body" | "body-file" | "subject" | "match-head-commit" | "author-email" => {
+                Some(MergeFlag::Value(value))
+            }
+            "admin" | "delete-branch" | "merge" | "rebase" | "squash" | "auto" | "disable-auto" => {
+                Some(MergeFlag::Switch)
+            }
+            _ => None,
+        };
+    }
+    let mut short = word[1..].chars();
+    while let Some(flag) = short.next() {
+        let tail = short.as_str();
+        let value = (!tail.is_empty()).then(|| tail.strip_prefix('=').unwrap_or(tail));
+        match flag {
+            'R' => return Some(MergeFlag::Repo(value)),
+            'b' | 'F' | 't' | 'A' => return Some(MergeFlag::Value(value)),
+            'd' | 'm' | 'r' | 's' if tail.starts_with('=') => break,
+            'd' | 'm' | 'r' | 's' => {}
+            _ => return None,
+        }
+    }
+    Some(MergeFlag::Switch)
+}
+
+fn may_expand(word: &str) -> bool {
+    word.contains(['$', '`', '{', '}', '*', '?', '[', ']', '~'])
 }
 
 /// A word with nothing the shell would expand: no variable, glob, brace or
@@ -210,6 +291,8 @@ pub(super) fn after(words: &[&Word], dir: &Dir, home: Option<&str>) -> Dir {
 pub(super) struct Walk {
     /// The directory after the last segment, as far as it is known.
     dir: Dir,
+    /// The parent directory before the current AND/OR list started.
+    list_start: Dir,
     /// Nothing more is followed in this command: it has control flow or a
     /// function definition, and a `cd` was met.
     lost: bool,
@@ -229,6 +312,7 @@ pub(super) struct Walk {
 impl Walk {
     pub(super) fn new(dir: Dir, control_flow: bool) -> Self {
         Self {
+            list_start: dir.clone(),
             dir,
             lost: false,
             control_flow,
@@ -242,7 +326,7 @@ impl Walk {
 
     /// The directory the segment joined to the one before it by `link` runs
     /// in.
-    pub(super) fn before(&mut self, link: Link) -> Dir {
+    pub(super) fn before(&mut self, link: Link, piped: bool) -> Dir {
         if self.lost {
             return Dir::Unknown;
         }
@@ -272,9 +356,23 @@ impl Walk {
                 self.last_changed = false;
                 self.conditional = false;
                 self.or = false;
+                if !piped {
+                    self.list_start = self.dir.clone();
+                }
             }
         }
         self.dir.clone()
+    }
+
+    /// A trailing `&` runs the entire AND/OR list in a subshell. Changes
+    /// remain visible to commands in the list, then disappear together.
+    pub(super) fn end_background_list(&mut self, uncertain: bool) {
+        let parent = if uncertain || self.lost {
+            Dir::Unknown
+        } else {
+            self.list_start.clone()
+        };
+        *self = Self::new(parent, self.control_flow);
     }
 
     /// The segment joined by `link` ran in `before` and leaves `next`.

@@ -354,8 +354,15 @@ pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
                     return MergeTarget::Unknown;
                 };
                 let via = format!("from {} via {}", path.display(), t.via);
-                let origin = target::origin_nwo(&remotes);
-                classify_target(&path, origin.as_deref(), &t.nwo, via)
+                // Resolve the command's remote from its directory and check
+                // membership at the checkout root used by the write gate.
+                let checkout = checkout_root(&path);
+                let origin = if checkout == path {
+                    target::origin_nwo(&remotes)
+                } else {
+                    target::origin_nwo(&target::read_remotes(&checkout))
+                };
+                classify_target(&checkout, origin.as_deref(), &t.nwo, via)
             }
             MergeAim::Unknown => MergeTarget::Unknown,
         })

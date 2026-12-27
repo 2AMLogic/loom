@@ -297,15 +297,14 @@ struct Lexed {
     heredocs: Vec<(usize, String)>,
     /// Bodies of heredocs that never reach their delimiter line.
     unterminated: Vec<String>,
-    /// Each subshell `(`/`)` with the index of the segment that follows it
-    /// (#17950): a `cd` between a pair does not outlive the pair.
-    parens: Vec<(usize, char)>,
+    /// Subshell delimiters and background operators, in source order with
+    /// the index of the segment that follows each one.
+    scopes: Vec<(usize, char)>,
+    /// Syntax that the lexer splits or omits from the simple command list.
+    approximate_lists: bool,
     /// Parallel to `segments`: how the segment is joined to the one before
     /// it (#17950), so whether it runs depends on that one's status.
     links: Vec<Link>,
-    /// Parallel to `segments`: the segment is followed by a lone `&`
-    /// (#17950), so it runs in a background subshell.
-    background: Vec<bool>,
 }
 
 /// Split a command line into simple commands (word lists).
@@ -319,9 +318,9 @@ fn lex(input: &str) -> Lexed {
         piped: Vec::new(),
         heredocs: Vec::new(),
         unterminated: Vec::new(),
-        parens: Vec::new(),
+        scopes: Vec::new(),
+        approximate_lists: false,
         links: Vec::new(),
-        background: Vec::new(),
     };
     let mut seg: Vec<Word> = Vec::new();
     let mut cur = String::new();
@@ -361,7 +360,6 @@ fn lex(input: &str) -> Lexed {
                 out.piped.push(std::mem::take(&mut pipe_pending));
                 out.links.push(link_pending);
                 link_pending = Link::Seq;
-                out.background.push(false);
             }
         };
     }
@@ -521,6 +519,7 @@ fn lex(input: &str) -> Lexed {
                 // that does not close as `))` is nested subshells and lexes normally.
                 let (body, end) = take_balanced(&c, i + 2);
                 if c.get(end) == Some(&')') {
+                    out.approximate_lists = true;
                     out.nested.push(body);
                     i = end + 1;
                     continue;
@@ -542,26 +541,22 @@ fn lex(input: &str) -> Lexed {
                 }
             }
             '\n' | ';' | '&' | '(' | ')' => {
-                let before = out.segments.len();
                 // `2>&1` duplicates a descriptor: the `&` is not an operator.
                 let duplication = pending == WordKind::Redirect && !in_word;
-                end_segment!();
-                if matches!(ch, '(' | ')') {
-                    out.parens.push((out.segments.len(), ch));
+                if ch == '&' && (duplication || next == Some('>')) {
+                    // These redirects can split a simple command here.
+                    out.approximate_lists = true;
                 }
-                // A lone `&` backgrounds the segment; `&&` and the `&>`/
-                // `&>>` redirections do not.
-                if ch == '&'
-                    && !matches!(next, Some('&' | '>'))
-                    && !duplication
-                    && out.segments.len() > before
-                {
-                    *out.background
-                        .last_mut()
-                        .expect("segments and background are parallel") = true;
+                end_segment!();
+                // A lone `&` backgrounds an AND/OR list; `&&` and `&>`
+                // redirections do not.
+                let background = ch == '&' && !matches!(next, Some('&' | '>')) && !duplication;
+                if matches!(ch, '(' | ')') || background {
+                    out.scopes.push((out.segments.len(), ch));
                 }
                 if ch == '&' && next == Some('&') {
                     link_pending = Link::And;
+                    i += 1;
                 }
                 if ch == '\n' {
                     line_start = out.segments.len();
@@ -1058,23 +1053,37 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
         .any(|w| merge::CONTROL_FLOW.contains(&w.text.as_str()))
         // `name() { …; }`: an empty paren pair is a function definition.
         || lexed
-            .parens
+            .scopes
             .iter()
             .filter(|(_, ch)| *ch == '(')
-            .any(|(at, _)| lexed.parens.contains(&(*at, ')')));
+            .any(|(at, _)| lexed.scopes.contains(&(*at, ')')));
+    // Backgrounding needs a reliable list start to restore the parent's cwd.
+    let uncertain_background = control_flow
+        || (lexed.scopes.iter().any(|&(_, ch)| ch == '&')
+            && (lexed.approximate_lists
+                || lexed.scopes.iter().any(|&(_, ch)| ch == '(')
+                || lexed.segments.iter().any(|seg| {
+                    seg.first()
+                        .is_some_and(|word| matches!(word.text.as_str(), "{" | "}"))
+                })));
     let mut walk = merge::Walk::new(dir.clone(), control_flow);
-    let mut outer: Vec<merge::Walk> = Vec::new();
+    let mut outer = Vec::new();
+    let mut scopes = lexed.scopes.iter().peekable();
     for (i, seg) in lexed.segments.iter().enumerate() {
-        // A subshell's `cd` ends with the subshell.
-        for (_, paren) in lexed.parens.iter().filter(|(at, _)| *at == i) {
-            if *paren == '(' {
-                outer.push(walk.clone());
-            } else if let Some(w) = outer.pop() {
-                walk = w;
+        while let Some(&(_, ch)) = scopes.next_if(|&&(at, _)| at == i) {
+            match ch {
+                '(' => outer.push(walk.clone()),
+                ')' => {
+                    if let Some(parent) = outer.pop() {
+                        walk = parent;
+                    }
+                }
+                '&' => walk.end_background_list(uncertain_background),
+                _ => unreachable!(),
             }
         }
         let link = lexed.links[i];
-        let before = walk.before(link);
+        let before = walk.before(link, lexed.piped[i]);
         let pattern_word = search_pattern_word(seg);
         for (idx, w) in seg.iter().enumerate() {
             // `GIT_SSH_COMMAND=…` (prefix, `env`, `export`) makes the next
@@ -1111,14 +1120,12 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
         // reads this; the other rules keep parsing the text as before.
         let substituted: Vec<bool> = words.iter().map(|w| !w.subs.is_empty()).collect();
         analyze_argv(&argv, &substituted, home, &before, depth, hits);
-        // A pipeline stage and a backgrounded segment run in a subshell:
-        // their `cd` changes nothing here.
-        let next =
-            if !lexed.piped[i] && lexed.piped.get(i + 1) != Some(&true) && !lexed.background[i] {
-                merge::after(&words, &before, home)
-            } else {
-                before.clone()
-            };
+        // A pipeline stage's cd changes nothing outside that stage.
+        let next = if !lexed.piped[i] && lexed.piped.get(i + 1) != Some(&true) {
+            merge::after(&words, &before, home)
+        } else {
+            before.clone()
+        };
         walk.changed_to(link, &before, next);
     }
     for body in &lexed.nested {
@@ -1902,9 +1909,10 @@ fn analyze_argv(
                 hits.push(Hit::new("forge-secrets", evidence));
             }
             if let Some((k, _)) = gh_operand(rest, &["pr"]) {
-                if gh_operand(&rest[k + 1..], &["merge"]).is_some() {
-                    let flags = substituted.get(i + 1..).unwrap_or_default();
-                    hits.push(Hit::new(GH_PR_MERGE, merge::aim(rest, flags, dir)));
+                if let Some((j, _)) = gh_operand(&rest[k + 1..], &["merge"]) {
+                    let flags = &substituted[i + 1..];
+                    let subcommands = [k, k + 1 + j];
+                    hits.push(Hit::new(GH_PR_MERGE, merge::aim(rest, flags, subcommands, dir)));
                 }
             }
         }

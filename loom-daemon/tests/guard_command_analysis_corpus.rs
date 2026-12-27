@@ -169,17 +169,21 @@ impl Fixture {
     /// Run the real hook on `command` with `bin` as the daemon; returns the
     /// decision and the whole hook stdout.
     fn run(&self, command: &str, bin: &str) -> (String, String) {
-        self.run_with(command, bin, None)
+        self.run_with(&self.repo(), command, bin, None)
     }
 
-    /// [`Self::run`], additionally writing the guard decision log to `log`
-    /// when given.
-    fn run_with(&self, command: &str, bin: &str, log: Option<&Path>) -> (String, String) {
-        let input =
-            json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo()});
+    /// Run the hook from `cwd`, writing the guard decision log to `log` when given.
+    fn run_with(
+        &self,
+        cwd: &Path,
+        command: &str,
+        bin: &str,
+        log: Option<&Path>,
+    ) -> (String, String) {
+        let input = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd});
         let mut hook = Command::new("bash");
         hook.arg(Path::new(HOOK))
-            .current_dir(self.repo())
+            .current_dir(cwd)
             .env("LOOM_DAEMON_SELF_BIN", bin)
             .env("HOME", self.root.path())
             .env("LOOM_WORKSPACES_PATH", self.root.path().join("workspaces.json"))
@@ -248,7 +252,7 @@ impl Fixture {
     /// it logged none).
     fn decision_tag(&self, command: &str, bin: &str) -> String {
         let log = self.root.path().join("guard-decisions.log");
-        let _ = self.run_with(command, bin, Some(&log));
+        let _ = self.run_with(&self.repo(), command, bin, Some(&log));
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         text.trim()
             .lines()
@@ -383,6 +387,82 @@ fn a_merge_aimed_at_a_managed_repository_keeps_the_redirect() {
     ] {
         assert!(fx.redirected(&cmd), "{cmd:?}: a managed target keeps today's denial");
     }
+}
+
+#[test]
+fn a_pr_url_does_not_inherit_the_checkout_or_repo_flag() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    let url = "https://github.com/o/s/pull/12";
+    for cmd in [
+        format!("cd {other} && gh pr merge {url}"),
+        format!("gh pr merge -R someone/other {url}"),
+        format!("cd {other} && gh pr merge -- {url}"),
+    ] {
+        assert!(fx.redirected(&cmd), "{cmd:?}: the URL selects the managed repository");
+    }
+}
+
+#[test]
+fn merge_option_values_and_operands_are_not_repo_flags() {
+    let fx = Fixture::new();
+    for cmd in [
+        "gh pr merge 12 --body '--repo=someone/other'",
+        "gh pr merge -sb '-Rsomeone/other' 12",
+        "gh pr merge -- --repo=someone/other",
+    ] {
+        assert!(fx.redirected(cmd), "{cmd:?}: the merge is aimed at the session repository");
+    }
+    assert!(fx.unmanaged("gh pr merge --body '-Ro/s' 12 -R someone/other", "someone/other"));
+    assert!(fx.unmanaged("gh pr merge -sb '-Ro/s' -R someone/other -- 12", "someone/other"));
+    assert!(fx.unmanaged(
+        "gh pr merge -R someone/other --subject=https://github.com/o/s/pull/12 12 2>/dev/null",
+        "someone/other"
+    ));
+}
+
+#[test]
+fn a_background_list_does_not_change_the_foreground_merge_directory() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    for cmd in [
+        format!("cd {other} && make & wait; gh pr merge 12"),
+        format!("cd {other} || make & wait; gh pr merge 12"),
+        format!("cd {other} && make | cat & wait; gh pr merge 12"),
+        format!("cd {other} && (make) & wait; gh pr merge 12"),
+        format!("{{ cd {other}; }} && make & wait; gh pr merge 12"),
+        format!("cd {other} && (( 1 )) & wait; gh pr merge 12"),
+        format!("cd {other} 2>&1 && make & wait; gh pr merge 12"),
+        format!("cd {other} &>/dev/null && make & wait; gh pr merge 12"),
+    ] {
+        assert!(fx.redirected(&cmd), "{cmd:?}: the foreground directory stays managed");
+    }
+    let cmd = format!("cd {other} && gh pr merge 12 & wait");
+    assert!(fx.unmanaged(&cmd, "someone/other"));
+    let repo = fx.repo().display().to_string();
+    let cmd = format!("cd {other}; cd {repo} && make & wait; gh pr merge 12");
+    assert!(fx.unmanaged(&cmd, "someone/other"));
+}
+
+#[test]
+fn a_subdirectory_uses_the_enclosing_checkout_for_membership() {
+    let fx = Fixture::new();
+    let managed = fx.root.path().join("unregistered");
+    fx.git_repo(&managed, "o/unregistered", ".loom");
+    let managed_subdir = managed.join("src");
+    let other_subdir = fx.other().join("src");
+    for dir in [&managed_subdir, &other_subdir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&managed, &managed_subdir] {
+        let cmd = format!("cd {} && gh pr merge 12", dir.display());
+        assert!(fx.redirected(&cmd), "{cmd:?}: the checkout carries its own .loom");
+        let (decision, text) = fx.run_with(dir, "gh pr merge 12", BIN, None);
+        assert_eq!(decision, "deny", "{text}");
+        assert!(text.contains("merge-pr.sh") && !text.contains(UNMANAGED), "{text}");
+    }
+    let cmd = format!("cd {} && gh pr merge 12", other_subdir.display());
+    assert!(fx.unmanaged(&cmd, "someone/other"));
 }
 
 #[test]
