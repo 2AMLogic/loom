@@ -1252,6 +1252,55 @@ fn a_claims_inputs_ride_its_no_progress_release_only() {
     }
 }
 
+/// #17966: a claim and a work request name this daemon's version, and a
+/// Champion stop's gate rides its release beside the outcome word, which on
+/// its own says only `noop`: the captain reads a `skipped reason=facts_unread`
+/// merge as the worker's doing, holds it for the first rung only and ends
+/// that hold for a newer daemon. The release sends no inputs at that gate,
+/// so nothing else changes on the wire.
+#[test]
+#[serial]
+fn a_release_carries_its_gate_and_every_request_its_daemon_version() {
+    use crate::fleet_dispatch::worker::DAEMON_VERSION;
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = TestServer::start(|path, _| match path {
+        proto::CLAIM_PATH => (
+            200,
+            json!({"server_epoch":"e1","granted":true,"assignment_id":"a-1","ttl_s":1200}),
+        ),
+        proto::NEXT_PATH => (200, json!({"server_epoch":"e1","assignments":[]})),
+        _ => (200, json!({"server_epoch":"e1"})),
+    });
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 9, StepRole::ChampionMerge, None, false) else {
+        panic!("granted");
+    };
+    assert_eq!(
+        server.requests_to(proto::CLAIM_PATH)[0]["daemon_version"],
+        json!(DAEMON_VERSION)
+    );
+    assert_eq!(
+        request_next(dir.path(), 2, &["champion".to_string()]),
+        NextOutcome::Answered {
+            candidates: vec![],
+            epoch_changed: false,
+            queue_age_s: None
+        }
+    );
+    assert_eq!(server.requests_to(proto::NEXT_PATH)[0]["daemon_version"], json!(DAEMON_VERSION));
+
+    note_spawned(dir.path(), "step-champion_merge-9-1", grant);
+    release_with_gate("step-champion_merge-9-1", "noop", Some("skipped"), Some("facts_unread"));
+    let released = server.wait_for(proto::RELEASE_PATH, 1);
+    let r = &released[0];
+    assert_eq!(r["outcome"], json!("noop"), "the outcome word, as before");
+    assert_eq!(r["gate"], json!("facts_unread"));
+    assert_eq!(r["daemon_version"], json!(DAEMON_VERSION));
+    assert!(r.get("kind").is_none(), "time-only: no inputs at that gate");
+    assert!(r.get("fingerprint").is_none());
+}
+
 #[test]
 #[serial]
 fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {

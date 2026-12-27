@@ -137,6 +137,12 @@ pub const ENABLED_KEY: &str = "fleetDispatch.enabled";
 /// The server's base URL (`http://<captain tailnet address>:<port>`).
 pub const URL_KEY: &str = "fleetDispatch.url";
 
+/// This binary's version (`MAJOR.MINOR.PATCH`), as every claim and release
+/// names it (#17966): the captain ends a hold a worker caused for a claim
+/// from a newer daemon. A build whose version does not parse is sent as is,
+/// and the captain keeps to time alone.
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The least time between two heartbeats from this host. A little under the
 /// reaper's 30 s, so every reaper round sends one even with jitter, while
 /// the reapers of a host's other repos in the same round do not.
@@ -498,6 +504,7 @@ pub fn claim(root: &Path, item: u32, role: StepRole, inputs: Option<&Inputs>, de
         defer_lease: defer.then_some(true),
         fingerprint: inputs.map(|i| i.fingerprint.clone()),
         kind: inputs.map(|i| i.kind.clone()),
+        daemon_version: Some(DAEMON_VERSION.to_string()),
     };
     // The captain already granted this item in answer to a `next`: the grant
     // stands in for the claim, and the step goes on through the same gates,
@@ -776,6 +783,11 @@ pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, ga
 /// host — until the refused key is selectable again — so the relaunch runs
 /// here, in the worktree the refused launch left, and no other host draws
 /// the item meanwhile. `None` on every other release.
+///
+/// `gate` rides the release beside `outcome` (#17966): a Champion stop at
+/// a gate the worker caused (`facts_unread`, `pin_missing`, ...) then holds
+/// its triple for the captain's first rung only, ends for a newer daemon,
+/// and never climbs.
 pub fn release_with_relaunch(
     sweep_id: &str,
     outcome: &str,
@@ -820,7 +832,7 @@ pub fn release_with_relaunch(
     } else {
         outcome
     };
-    send_release(&assigned.grant, outcome, inputs, Some(assigned.root), relaunch_in_s);
+    send_release(&assigned.grant, outcome, gate, inputs, Some(assigned.root), relaunch_in_s);
 }
 
 /// Add only this dispatch's successful evidence posts for this repo, PR and
@@ -966,27 +978,47 @@ pub fn release_all(outcome: &str) -> usize {
             .collect()
     };
     for grant in &grants {
-        send_release(grant, outcome, None, None, None);
+        send_release(grant, outcome, None, None, None, None);
     }
     grants.len()
+}
+
+/// The `POST /v1/release` body for the assignment `assignment_id` that ended
+/// `outcome`: what [`release_with_relaunch`] worked out, as the wire carries
+/// it. `gate` is the bounded gate a Champion stop named, sent beside the
+/// outcome word so the captain can tell a stop the worker caused from one
+/// the PR did (#17966); every release names this daemon's version, which the
+/// captain keeps only on such a hold. Pure.
+#[must_use]
+pub fn release_body(
+    assignment_id: &str,
+    outcome: &str,
+    gate: Option<&str>,
+    inputs: Option<Inputs>,
+    relaunch_in_s: Option<u64>,
+) -> ReleaseRequest {
+    let (fingerprint, kind) = inputs.map(|i| (i.fingerprint, i.kind)).unzip();
+    ReleaseRequest {
+        host_id: host_id(),
+        assignment_id: assignment_id.to_string(),
+        outcome: outcome.to_string(),
+        fingerprint,
+        kind,
+        relaunch_in_s,
+        gate: gate.map(str::to_string),
+        daemon_version: Some(DAEMON_VERSION.to_string()),
+    }
 }
 
 fn send_release(
     grant: &Grant,
     outcome: &str,
+    gate: Option<&str>,
     inputs: Option<Inputs>,
     root: Option<PathBuf>,
     relaunch_in_s: Option<u64>,
 ) {
-    let (fingerprint, kind) = inputs.map(|i| (i.fingerprint, i.kind)).unzip();
-    let body = ReleaseRequest {
-        host_id: host_id(),
-        assignment_id: grant.assignment_id.clone(),
-        outcome: outcome.to_string(),
-        fingerprint,
-        kind,
-        relaunch_in_s,
-    };
+    let body = release_body(&grant.assignment_id, outcome, gate, inputs, relaunch_in_s);
     let facts = CallFacts {
         endpoint: proto::RELEASE_PATH,
         reason: Some(outcome.to_string()),
@@ -1132,7 +1164,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         (vanished, heartbeat)
     };
     for grant in &vanished {
-        send_release(grant, "failed", None, None, None);
+        send_release(grant, "failed", None, None, None, None);
     }
     if let Some((url, mut request)) = heartbeat {
         // Read registered workspaces outside the worker state mutex.
@@ -1324,6 +1356,7 @@ pub fn request_next(root: &Path, free_slots: u32, roles_ok: &[String]) -> NextOu
         // #17576: this build starts a merge, a review or a fix without its
         // lease comment; the captain offers only those while the gate stands.
         defer_lease: Some(true),
+        daemon_version: Some(DAEMON_VERSION.to_string()),
     };
     let started = Instant::now();
     let answer = client::post_blocking::<_, NextResponse>(&url, proto::NEXT_PATH, &request);

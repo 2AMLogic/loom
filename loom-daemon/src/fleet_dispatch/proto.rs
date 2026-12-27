@@ -346,6 +346,13 @@ pub struct ClaimRequest {
     /// which several kinds share (#16722).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// This worker's daemon version (`MAJOR.MINOR.PATCH`, #17966): a
+    /// no-progress hold a worker caused ends for a daemon newer than the one
+    /// whose release armed it. Absent from an older worker, and sent as
+    /// nothing the captain can order (a dev build, say); the claim is then
+    /// decided by time alone. An older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// Why a claim was refused.
@@ -579,6 +586,20 @@ pub struct ReleaseRequest {
     /// other release and on a rate limit with no key mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_in_s: Option<u64>,
+    /// The bounded gate a Champion `requeued` / `skipped` stop named beside
+    /// its outcome word (#17966; `step_verdict::champion::stop_reason`), which
+    /// the outcome word alone does not carry: the captain reads that a
+    /// `noop` release stopped on the worker (`facts_unread`,
+    /// `pin_missing`, ...) rather than on the PR. Absent on every other
+    /// release and from an older worker; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// The releasing worker's daemon version
+    /// ([`ClaimRequest::daemon_version`], #17966): stored on a worker-caused
+    /// hold, so a claim from a newer daemon ends it. Absent from an older
+    /// worker; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order
@@ -891,6 +912,12 @@ pub struct NextRequest {
     /// answers empty to a worker that cannot start one without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defer_lease: Option<bool>,
+    /// This worker's daemon version, as [`ClaimRequest::daemon_version`]
+    /// (#17966): an offer is granted as a claim would be, so a hold a worker
+    /// caused ends for a newer daemon here too. Absent from an older worker
+    /// and ignored by an older captain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
 }
 
 /// One item the captain offers a host. A candidate, never a reason to skip

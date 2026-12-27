@@ -72,6 +72,20 @@
 //! Soft, like every row: a captain restart forgets the holds, and the hosts'
 //! local ledgers are the only brake until the next no-progress release.
 //!
+//! # A hold the worker caused (#17966)
+//!
+//! A no-progress release whose stop gate names the worker, not the PR
+//! ([`WORKER_CAUSED_GATES`]: a read that failed, a pin or guard the host
+//! lacked, a session placed where its step cannot complete) says nothing
+//! about the item. It arms the ladder's first rung whatever the streak and
+//! leaves the streak as it was, so such releases never climb: the 30 min is
+//! only the fleet's brake on hosts that would fail the same way. The hold
+//! records the gate and the releasing daemon's version, and a claim from a
+//! daemon **newer** than that ends the hold at once (the cause is gone on
+//! that host) without touching the streak. An ordinary hold records neither,
+//! so no version lifts it; and a release or a claim that names no version
+//! keeps the time-only rule.
+//!
 //! # Inputs, not just time (#16722)
 //!
 //! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
@@ -163,6 +177,7 @@ use chrono::{DateTime, Utc};
 use super::proto::{
     HeartbeatRequest, InputFingerprint, LiveStep, ParkEndCause, RefusalReason, REFUSE_CLAIM_LOST,
 };
+use crate::install_compat::Version;
 use crate::step_dispatch::input_fingerprint::{self, Comparison};
 use crate::step_role::StepRole;
 
@@ -333,6 +348,36 @@ pub const HOST_CHECKOUT_REQUIRED_OUTCOME: &str =
 /// time-only, so equal inputs never stretch a hold the item did not earn.
 /// [`CI_WAIT_OUTCOME`] stores them on its own flat hold.
 pub const INPUT_HOLD_OUTCOMES: [&str; 2] = ["noop", "refused"];
+
+/// The Champion stop gates whose cause was the worker, not the PR (#17966):
+/// a read the host could not complete (`facts_unread`), a pin or a guard the
+/// host lacked (`pin_missing`, `guard_refused`), or a session placed where
+/// its step cannot complete (`broker_unavailable`, `host_checkout_required`).
+/// A `noop` release that carries one of these as its `gate` arms the first
+/// rung whatever the streak and records the releasing daemon's version
+/// (module docs). Only the bounded gates a `requeued` / `skipped` line names
+/// travel as a gate; `requeued` is [`CI_WAIT_OUTCOME`], and a placement miss
+/// that is the line's own reason releases as its neutral outcome, so in
+/// practice this is a `skipped` stop. The two placement gates are listed for
+/// the day a line names one as a gate.
+pub const WORKER_CAUSED_GATES: [&str; 5] = [
+    "facts_unread",
+    "broker_unavailable",
+    "pin_missing",
+    "guard_refused",
+    "host_checkout_required",
+];
+
+/// Whether a no-progress `release` of `outcome` that stopped at `gate` was
+/// the worker's doing ([`WORKER_CAUSED_GATES`], module docs): only a release
+/// that would climb the ladder ([`INPUT_HOLD_OUTCOMES`]) is marked, since a
+/// `ci_wait` hold never climbs and an environment release holds nothing.
+/// Pure.
+#[must_use]
+pub fn worker_caused_gate(outcome: &str, gate: Option<&str>) -> bool {
+    INPUT_HOLD_OUTCOMES.contains(&outcome.trim())
+        && gate.is_some_and(|g| WORKER_CAUSED_GATES.contains(&g.trim()))
+}
 
 /// Default [`Policy::ci_wait`]: long enough that the fleet does not redraw
 /// the item every ~90 s while CI runs, short enough that its next step is
@@ -635,6 +680,13 @@ pub struct Cooldown {
     /// unchanged inputs keeps the stamp, so it bounds how long equal inputs
     /// can keep a `ci_wait` hold standing ([`CI_WAIT_INPUT_CAP`]).
     pub armed_at: Mono,
+    /// The worker-caused gate that armed this hold (#17966, module docs);
+    /// `None` for a hold the item earned, which no daemon version lifts.
+    pub worker_gate: Option<String>,
+    /// The daemon version of the release that armed a `worker_gate` hold,
+    /// when it named one: a claim from a newer daemon ends that hold. `None`
+    /// on every other hold, and for a release whose version does not parse.
+    pub daemon_version: Option<Version>,
 }
 
 /// A step's kind and the inputs it saw (#16722, module docs).
@@ -1120,8 +1172,25 @@ impl Table {
         step: &str,
         inputs: Option<&Inputs>,
     ) -> (ClaimDecision, Option<Cooldown>) {
+        self.claim_with_version(now, host, repo, item, step, inputs, None)
+    }
+
+    /// [`Self::claim_with_inputs`] for a claim from daemon `version`
+    /// (#17966, module docs): a worker-caused hold armed by an older daemon
+    /// ends for it, and the claim goes on. `None` decides by inputs and time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_with_version(
+        &mut self,
+        now: Mono,
+        host: &str,
+        repo: &str,
+        item: u64,
+        step: &str,
+        inputs: Option<&Inputs>,
+        version: Option<Version>,
+    ) -> (ClaimDecision, Option<Cooldown>) {
         let mut cooled = None;
-        let d = self.decide_claim(now, host, repo, item, step, inputs, &mut cooled);
+        let d = self.decide_claim(now, host, repo, item, step, inputs, version, &mut cooled);
         (d, cooled)
     }
 
@@ -1164,12 +1233,14 @@ impl Table {
                 // changes the inputs on its own schedule, and a refused host
                 // re-checks only when this retry ends (module docs).
                 let ci_wait = c.set_by_outcome == CI_WAIT_OUTCOME;
+                // So does a hold the worker caused (#17966): it never climbs.
+                let worker_caused = c.worker_gate.is_some();
                 // The backoff is bounded (module docs): a hold that was
                 // already at the last rung ends by time, so the item gets
                 // the run the time-only ladder gives it there.
                 let at_cap =
                     usize::try_from(c.streak).is_ok_and(|s| s >= self.policy.no_progress.len());
-                if !ci_wait && at_cap {
+                if !ci_wait && !worker_caused && at_cap {
                     return InputCheck::Unknown;
                 }
                 // A `ci_wait` hold is bounded too, by its total time on the
@@ -1180,6 +1251,8 @@ impl Table {
                 }
                 let (streak, hold) = if ci_wait {
                     (c.streak, self.policy.ci_wait)
+                } else if worker_caused {
+                    (c.streak, self.policy.no_progress[0])
                 } else {
                     let streak = c.streak.saturating_add(1);
                     (streak, self.policy.no_progress_hold(streak))
@@ -1207,6 +1280,7 @@ impl Table {
         item: u64,
         step: &str,
         inputs: Option<&Inputs>,
+        version: Option<Version>,
         cooled: &mut Option<Cooldown>,
     ) -> ClaimDecision {
         self.expire(now);
@@ -1279,6 +1353,10 @@ impl Table {
             let retry = now.secs_until(until, 1);
             return refused(RefusalReason::Held, None, retry);
         }
+        // A hold a worker caused ends for a daemon newer than the one that
+        // armed it (#17966, module docs), before its inputs are compared: an
+        // ended hold keeps nothing a claim could be refused `unchanged` on.
+        self.end_worker_caused_hold(now, repo, item, step, version);
         // Equal inputs to the last no-progress run refuse; changed ones lift
         // the hold (#16722).
         if let InputCheck::Unchanged(c) = self.check_inputs(now, repo, item, step, inputs) {
@@ -1454,7 +1532,7 @@ impl Table {
         assignment_id: &str,
         outcome: &str,
     ) -> Released {
-        self.release_with_inputs(now, host, assignment_id, outcome, None)
+        self.release_for_relaunch(now, host, assignment_id, outcome, None, None, None, None)
     }
 
     /// [`Self::release_ordered`] for a release that says what the run saw
@@ -1468,7 +1546,7 @@ impl Table {
         outcome: &str,
         inputs: Option<Inputs>,
     ) -> Released {
-        self.release_for_relaunch(now, host, assignment_id, outcome, inputs, None)
+        self.release_for_relaunch(now, host, assignment_id, outcome, inputs, None, None, None)
     }
 
     /// [`Self::release_with_inputs`] for a release that may also ask the
@@ -1477,6 +1555,13 @@ impl Table {
     /// in the worktree the refused launch left. The row stays the host's,
     /// reserved through the cooldown and a bounded pickup window. The host
     /// may reclaim it after the cooldown. `host_lost` ends it immediately.
+    ///
+    /// `gate` is the bounded gate a Champion `requeued` / `skipped` stop
+    /// named (#17966): a no-progress release at one of
+    /// [`WORKER_CAUSED_GATES`] arms the first rung whatever the streak and
+    /// records `daemon_version`, so a claim from a newer daemon ends it.
+    /// `None` for either keeps the release as before.
+    #[allow(clippy::too_many_arguments)]
     pub fn release_for_relaunch(
         &mut self,
         now: Mono,
@@ -1485,6 +1570,8 @@ impl Table {
         outcome: &str,
         inputs: Option<Inputs>,
         relaunch_in_s: Option<u64>,
+        gate: Option<&str>,
+        daemon_version: Option<Version>,
     ) -> Released {
         let none = Released {
             known: false,
@@ -1507,7 +1594,16 @@ impl Table {
         };
         let park = self.note_fast_fail(&key, now, outcome);
         Released {
-            known: self.finish_release(now, key, row, assignment_id, outcome, inputs),
+            known: self.finish_release(
+                now,
+                key,
+                row,
+                assignment_id,
+                outcome,
+                inputs,
+                gate,
+                daemon_version,
+            ),
             park,
         }
     }
@@ -1575,6 +1671,7 @@ impl Table {
         known
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_release(
         &mut self,
         now: Mono,
@@ -1583,6 +1680,8 @@ impl Table {
         assignment_id: &str,
         outcome: &str,
         inputs: Option<Inputs>,
+        gate: Option<&str>,
+        daemon_version: Option<Version>,
     ) -> bool {
         let outcome = outcome.trim();
         let host_lost = outcome == HOST_LOST_OUTCOME;
@@ -1621,12 +1720,22 @@ impl Table {
         let triple = (repo, item, row.step);
         let inputs =
             inputs.filter(|_| outcome == CHAMPION_HELD || INPUT_HOLD_OUTCOMES.contains(&outcome));
-        let streak = self
-            .cooldowns
-            .get(&triple)
-            .map_or(0, |c| c.streak)
-            .saturating_add(1);
-        let hold = self.policy.no_progress_hold(streak);
+        let prior_streak = self.cooldowns.get(&triple).map_or(0, |c| c.streak);
+        // A release the worker caused (#17966) is no verdict on the item: the
+        // first rung whatever the streak, and the streak as it was, so the
+        // item's own climb resumes where it stopped. The hold keeps the gate
+        // and the releasing daemon's version for `end_worker_caused_hold`.
+        let worker_gate = gate
+            .filter(|g| worker_caused_gate(outcome, Some(g)))
+            .map(str::to_string);
+        let daemon_version = daemon_version.filter(|_| worker_gate.is_some());
+        let (streak, hold) = match worker_gate {
+            Some(_) => (prior_streak, self.policy.no_progress[0]),
+            None => {
+                let streak = prior_streak.saturating_add(1);
+                (streak, self.policy.no_progress_hold(streak))
+            }
+        };
         if hold.is_zero() {
             return true;
         }
@@ -1639,8 +1748,45 @@ impl Table {
                 set_by_assignment_id: assignment_id.to_string(),
                 inputs,
                 armed_at: now,
+                worker_gate,
+                daemon_version,
             },
         );
+        true
+    }
+
+    /// End, for a claim from daemon `version`, a worker-caused hold on
+    /// `(repo, item, step)` that an older daemon armed (#17966, module docs).
+    /// The hold ends now and keeps its streak, and keeps neither its gate nor
+    /// its inputs: nothing remains for a later comparison to refuse on. A
+    /// hold that already ended, one the item earned, or a claim that names no
+    /// version (or one not newer than the release) leaves everything as it
+    /// was. Whether a hold ended.
+    fn end_worker_caused_hold(
+        &mut self,
+        now: Mono,
+        repo: &str,
+        item: u64,
+        step: &str,
+        version: Option<Version>,
+    ) -> bool {
+        let Some(version) = version else {
+            return false;
+        };
+        let triple = (repo.to_string(), item, step.to_string());
+        let Some(c) = self
+            .cooldowns
+            .get_mut(&triple)
+            .filter(|c| c.until > now && c.worker_gate.is_some())
+        else {
+            return false;
+        };
+        if !c.daemon_version.is_some_and(|armed_by| version > armed_by) {
+            return false;
+        }
+        c.until = now;
+        c.worker_gate = None;
+        c.inputs = None;
         true
     }
 
@@ -1688,6 +1834,8 @@ impl Table {
                         set_by_assignment_id: assignment_id.to_string(),
                         inputs,
                         armed_at: now,
+                        worker_gate: None,
+                        daemon_version: None,
                     },
                 );
             }

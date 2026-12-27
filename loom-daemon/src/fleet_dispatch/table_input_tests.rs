@@ -1069,3 +1069,61 @@ fn a_doctor_stop_beside_ci_that_is_not_green_is_retried_on_the_timer() {
     let (reason, _) = refused_as(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&green)));
     assert_eq!(reason, RefusalReason::Unchanged);
 }
+
+// ---- #17966: a hold the worker caused ----------------------------------------
+
+/// A worker-caused hold never climbs, not even on unchanged inputs, and a
+/// newer daemon ends it whatever the claim's inputs say. No release sends
+/// inputs at such a gate today (`facts_unread` is no `INPUT_RELEASES`), so
+/// the hold is armed here with a complete fingerprint on purpose: the first
+/// rung and the streak it kept, where an ordinary hold would climb.
+#[test]
+fn a_worker_caused_hold_rearms_flat_on_unchanged_inputs_and_ends_for_a_newer_daemon() {
+    let a = Version::parse("0.20.187").unwrap();
+    let b = Version::parse("0.20.192").unwrap();
+    let mut t = table(100);
+    let inp = inputs("champion_merge", fp());
+    let id = granted(&claim(&mut t, 100, A, 9, "champion_merge", None));
+    assert!(
+        t.release_for_relaunch(
+            at(100),
+            A,
+            &id,
+            "noop",
+            Some(inp.clone()),
+            None,
+            Some("facts_unread"),
+            Some(a)
+        )
+        .known
+    );
+    let c = stored(&t, 9, "champion_merge").unwrap();
+    assert_eq!(
+        (c.streak, c.worker_gate.clone(), c.daemon_version),
+        (0, Some("facts_unread".into()), Some(a))
+    );
+
+    // Equal inputs after the rung ended: refused `unchanged`, re-armed at the
+    // first rung with no streak, where an ordinary hold takes the second.
+    assert_eq!(
+        refused_as(&claim(&mut t, 100 + 1800, B, 9, "champion_merge", Some(&inp))),
+        (RefusalReason::Unchanged, 1800)
+    );
+    let c = stored(&t, 9, "champion_merge").unwrap();
+    assert_eq!(
+        (c.streak, c.until, c.worker_gate.as_deref()),
+        (0, at(100 + 3600), Some("facts_unread"))
+    );
+
+    // A newer daemon is admitted whatever its inputs, and the hold keeps
+    // nothing another claim could be refused on.
+    granted(
+        &t.claim_with_version(at(100 + 1800 + 1), C, R, 9, "champion_merge", Some(&inp), Some(b))
+            .0,
+    );
+    let c = stored(&t, 9, "champion_merge").unwrap();
+    assert_eq!(
+        (c.until, c.worker_gate, c.inputs, c.streak),
+        (at(100 + 1800 + 1), None, None, 0)
+    );
+}
