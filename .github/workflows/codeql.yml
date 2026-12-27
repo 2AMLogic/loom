@@ -28,6 +28,10 @@ jobs:
       # runs, so building/uploading them is wasted work (#9565).
       # NOTE: action-internal override; a codeql-action bump could rename it.
       CODEQL_ACTION_OVERLAY_ANALYSIS: "false"
+      # #17942: leave `#[cfg(test)]` modules out of the Rust database. The
+      # extractor enables cargo's `test` cfg by default; `-test` removes it.
+      # Read at extraction, which `build-mode: none` does in the analyze step.
+      CODEQL_EXTRACTOR_RUST_CARGO_CFG_OVERRIDES: "-test"
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +46,58 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{ matrix.language }}"
+
+  # #17942: the per-rule alert counts of what the scan just uploaded, in the run
+  # summary. On a branch it also lists the default branch, so a before/after is
+  # readable without the code-scanning API.
+  alerts:
+    name: Open code-scanning alerts
+    needs: analyze
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: read
+    steps:
+      - name: Count open alerts per rule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          # One line per open alert: number, rule, path, line.
+          list() {
+            for _ in 1 2 3; do
+              if gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&per_page=100&ref=$1" \
+                --jq '.[] | [.number, .rule.id, .most_recent_instance.location.path,
+                              (.most_recent_instance.location.start_line | tostring)] | @tsv'; then
+                return 0
+              fi
+              sleep 15
+            done
+            return 1
+          }
+          # The upload ended with `analyze`, but alert creation is asynchronous.
+          sleep 30
+          refs=("$GITHUB_REF")
+          [ "$GITHUB_REF" != "$DEFAULT_REF" ] && refs+=("$DEFAULT_REF")
+          for ref in "${refs[@]}"; do
+            list "$ref" > "$RUNNER_TEMP/alerts.tsv"
+            {
+              echo "## Open code-scanning alerts on \`$ref\`"
+              echo
+              echo "| Rule | Open |"
+              echo "| --- | ---: |"
+              cut -f2 "$RUNNER_TEMP/alerts.tsv" | sort | uniq -c | sort -rn \
+                | awk '{ printf "| `%s` | %s |\n", $2, $1 }'
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$ref" = "$GITHUB_REF" ]; then
+              echo "Open alerts on $ref (number, rule, path:line):"
+              cat "$RUNNER_TEMP/alerts.tsv"
+            fi
+          done
