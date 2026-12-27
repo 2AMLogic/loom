@@ -1165,20 +1165,29 @@ pub(super) fn supports_dispatched_standing_auth(id: &str) -> bool {
     capability(id, "dispatched_standing_auth")
 }
 
+/// Whether the running container's `loom-daemon` answers that it cannot renew
+/// a job's token (#17933). No answer is not that: the exec may just have
+/// failed, and the host tries again.
+pub(super) fn lacks_job_token_renewal(id: &str) -> bool {
+    capabilities(id).is_some_and(|report| report["job_token_renewal"] != true)
+}
+
 fn capability(id: &str, name: &str) -> bool {
-    let Ok(output) = command(&[
+    capabilities(id)
+        .and_then(|report| report[name].as_bool())
+        .unwrap_or(false)
+}
+
+fn capabilities(id: &str) -> Option<Value> {
+    let output = command(&[
         "exec",
         id,
         "loom-daemon",
         "private-workspace",
         "capabilities",
-    ]) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&output)
-        .ok()
-        .and_then(|report| report[name].as_bool())
-        .unwrap_or(false)
+    ])
+    .ok()?;
+    serde_json::from_str(&output).ok()
 }
 
 /// Verify the session's versioned control boundary and return the identity to

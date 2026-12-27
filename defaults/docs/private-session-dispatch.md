@@ -36,6 +36,7 @@ recovery. Nonprivate escape flags and `LOOM_CODEX_NO_EXEC` previews are unchange
 - [Durable state and recovery](#durable-state-and-recovery)
 - [Standing authorizations in a seat (#17695)](#standing-authorizations-in-a-seat-17695)
 - [Verdict locks and writer identity in a seat (#17921)](#verdict-locks-and-writer-identity-in-a-seat-17921)
+- [Renewing a job's GitHub token (#17933)](#renewing-a-jobs-github-token-17933)
 - [Rebinding a registration after a repository transfer](#rebinding-a-registration-after-a-repository-transfer)
 - [Credential-free integration evidence](#credential-free-integration-evidence)
 <!-- toc:end -->
@@ -742,6 +743,41 @@ The host daemon and the seat image can differ in age:
 | new | old | A container the new host (re)created carries the lock root, and the old image already honours the variable. The old image ignores the dispatched writer slug. |
 | old | new | Nothing is passed as the writer. The image honours `LOOM_VERDICT_LOCK_DIR`, but a container the old host created does not carry it, so the hand-back is refused until a new host recreates the seat. |
 | old | old | As before this change. |
+
+## Renewing a job's GitHub token (#17933)
+
+A job starts with an installation token in `GH_TOKEN`, which lasts about an
+hour. While a leased job runs, dispatched or started with `accounts session
+job`, the host process that holds its lease keeps it supplied:
+
+1. Once the job's token has under 30 minutes left, the host looks each minute
+   for a newer token from the daemon's refresh ticks. It must be bound to the
+   same owner and the same App as the first one.
+2. It sends that token to the container with `docker exec … private-workspace
+   renew-token`. Only a variable name is in argv.
+3. The seat writes it to `/tmp/loom-job-token-<id>/token` (directory `0700`,
+   file `0600`, on the container's tmpfs, never the volume).
+4. Every `loom-daemon` process starts by taking the token from that file in
+   place of the job's earlier one. The `gh` front and git's credential helper
+   are such processes, so the next `gh` or `git push` uses it with no restart.
+
+The session's supervisor removes the directory when the job's processes are
+gone, and renewals stop when the exec returns or the lease record is no longer
+this job's. A renewal never creates the directory, so one that arrives late
+writes nothing. A supervisor that was killed leaves the directory until the
+next job on the seat starts, which removes it before the job runs. Inside the
+container the file is readable by the job's own user, like the job's
+environment.
+
+If a renewal fails, the job keeps its token until it expires and the session
+log says why, once per cause: `private session: GitHub token for <owner> not
+renewed (<reason>)`.
+
+Not renewed: a `GH_TOKEN` or `GITHUB_TOKEN` forwarded from the host process's
+own environment, a token without a bound sidecar, other forges, an exec without
+a lease, and a process that calls `/usr/bin/gh` directly or runs with
+`LOOM_GH_SHIM=0`. A seat whose image predates this keeps today's behavior, and
+the log says to recreate it.
 
 ## Rebinding a registration after a repository transfer
 

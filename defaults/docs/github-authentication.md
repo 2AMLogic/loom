@@ -382,7 +382,8 @@ token until it ends, so this gives a new job at least 45 minutes: 45, plus the
 5-minute tick, plus 2 minutes of slack. That is about 6 mints an hour per owner
 and host. If renewal fails, the valid published token stays in use. Each job
 logs what it started with: `GitHub token for <owner> at job start: <n> min left`.
-Nothing renews the token during a job.
+While the job runs, the host renews it: see
+[private-session-dispatch.md](private-session-dispatch.md#renewing-a-jobs-github-token-17933).
 
 **Delivery mechanism (#4458).** Earlier releases exported the minted token as
 this process's own `GH_TOKEN` on every refresh — a `std::env::set_var` from a

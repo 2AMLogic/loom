@@ -2038,7 +2038,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         child_env.push((name.to_owned(), slug));
     }
     docker::recheck_control(&config, id, &job.control)?;
-    let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
+    let exec = crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
@@ -2047,7 +2047,17 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         stderr_file: None,
         codex_stdout_id: None,
         command: args.command,
-    })?;
+    };
+    // The job's token is renewed while it runs, and not after (#17933).
+    let code = super::job_token::supervise(
+        exec,
+        &auth,
+        workspace,
+        &target.repository,
+        &lease.dir,
+        &job,
+        crate::session_exec::run_host,
+    )?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;
     if after["Id"] != id || !docker::idle(Some(&after), &config.container)? {

@@ -61,6 +61,12 @@ pub enum WorkerCommand {
     /// clean, published, merged-past-grace linked worktrees inside this
     /// volume. Host-driven, under the seat lease, while the seat is idle.
     SeatReclaim(super::seat_reclaim::SeatReclaimArgs),
+    /// Replace the running job's GitHub token with the one in this process's
+    /// environment (#17933). Host-driven; refused once the job has ended.
+    RenewToken {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Git credential-helper protocol; output goes only to Git's private pipe.
     Credential {
         operation: String,
@@ -82,6 +88,9 @@ struct Capabilities {
     /// dispatching host passed, never the clone's own tiers (#17695), so a
     /// host may run Champion on this image.
     dispatched_standing_auth: bool,
+    /// A running job's GitHub token can be renewed (#17933): this binary has
+    /// `renew-token`, and its `gh` front and credential helper use the result.
+    job_token_renewal: bool,
 }
 
 /// This binary's own capabilities. Nothing here probes the environment:
@@ -90,6 +99,7 @@ fn capabilities() -> Capabilities {
     Capabilities {
         sealed_trust: true,
         dispatched_standing_auth: true,
+        job_token_renewal: true,
     }
 }
 
@@ -261,6 +271,7 @@ impl WorkerCommand {
                     }
                 }
             }
+            Self::RenewToken { dir } => job_token::receive(&dir)?,
             Self::Credential { operation } => credential(&operation)?,
         }
         Ok(())
