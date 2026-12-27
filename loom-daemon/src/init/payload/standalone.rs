@@ -74,6 +74,12 @@ impl Changes {
         self.added.len() + self.changed.len() + self.removed.len()
     }
 
+    /// No installed file is named: nothing to add, update or remove.
+    #[must_use]
+    pub fn no_files(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+
     /// No file is named, no manifest entry would be pruned, and no floor
     /// would be raised. A resync can still be owed with none: an earlier run
     /// that never reached its stamp.
@@ -194,7 +200,7 @@ impl Report {
                      would stamp {v}. Nothing was written."
                 );
             }
-            (Some(c), true) if c.len() == 0 && c.pruned.is_empty() => {
+            (Some(c), true) if c.no_files() && c.pruned.is_empty() => {
                 let _ = writeln!(
                     out,
                     "resync-payload: DRY RUN: no installed file would change; requires_daemon \
@@ -210,7 +216,7 @@ impl Report {
                     c.len()
                 );
             }
-            (Some(c), false) if c.len() == 0 && c.pruned.is_empty() && c.floor.is_some() => {
+            (Some(c), false) if c.no_files() && c.pruned.is_empty() && c.floor.is_some() => {
                 let _ = writeln!(
                     out,
                     "resync-payload: no installed file changed; requires_daemon raised to {}. \
