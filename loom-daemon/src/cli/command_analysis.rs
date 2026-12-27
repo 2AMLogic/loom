@@ -145,7 +145,7 @@ fn unmanaged_reason(targets: &[MergeTarget]) -> Option<String> {
         (named.join(", "), "none of them a repository")
     };
     Some(format!(
-        "BLOCKED [gh-pr-merge-unmanaged]: 'gh pr merge' here is aimed at {list}, {is} this \
+        "BLOCKED [gh-pr-merge-unmanaged]: this pull-request merge is aimed at {list}, {is} this \
          installation manages (not the origin of a registered workspace or of this Loom \
          checkout). Loom's merge script is no route to it either: it merges only the \
          repository of the checkout it runs in, and only one this installation manages. To \

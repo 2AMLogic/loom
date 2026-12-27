@@ -2082,6 +2082,33 @@ assert_merge_unmanaged() {
     fi
 }
 
+# Like assert_merge_unmanaged, for a shape only the daemon's lexer sees as a
+# merge. The hook's fallback grep wants `gh pr merge` adjacent, so with no
+# daemon that answers `gh-pr-merge` the command is not denied, with or without
+# #17950. A daemon with that verb but not `gh-pr-merge-target` still denies it.
+assert_merge_unmanaged_lexer_only() {
+    local description="$1"
+    local cmd="$2"
+    local nwo="$3"
+    if "$MERGE_DAEMON_BIN" command-analysis gh-pr-merge --command "$cmd" >/dev/null 2>&1; then
+        assert_merge_unmanaged "$description" "$cmd" "$nwo"
+        return
+    fi
+    TOTAL=$((TOTAL + 1))
+    local output rc=0
+    output=$(run_guard_uma "$cmd") || rc=$?
+    if [[ $rc -eq 0 && -z "$output" ]]; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description [no gh-pr-merge lexer: not seen by the fallback grep]"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: allow (fallback grep)"
+        echo -e "       Got (exit $rc): $output"
+    fi
+}
+
 echo "--- merge aimed at an unmanaged repository (#17950) ---"
 UMA_RC=0
 LOOM_WORKSPACES_PATH="$UMA_DIR/workspaces.json" "$MERGE_DAEMON_BIN" command-analysis gh-pr-merge-target \
@@ -2107,7 +2134,7 @@ assert_merge_unmanaged "A merge with --repo naming an unmanaged repository names
     "gh pr merge 1 --repo someone/other" "someone/other"
 assert_merge_unmanaged "A merge with -R naming an unmanaged repository names the target" \
     "gh pr merge 1 -R someone/other" "someone/other"
-assert_merge_unmanaged "-R before the subcommand names the target" \
+assert_merge_unmanaged_lexer_only "-R before the subcommand names the target" \
     "gh -R someone/other pr merge 1" "someone/other"
 assert_merge_unmanaged "--repo=value names the target" \
     "gh pr merge 1 --repo=someone/other" "someone/other"

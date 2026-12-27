@@ -203,6 +203,8 @@ pub fn merge_aims(command: &str, home: Option<&str>, cwd: &Path) -> Vec<MergeAim
     // `GH_REPO=x/y gh pr merge 1` (also through `export` or `env`) retargets
     // every merge with no `--repo`, wherever it runs. The walk does not follow
     // variables, so such a merge's aim is unknown rather than its directory's.
+    // The substring test is deliberately coarse (it also fires inside a quoted
+    // string or a comment): it can only err toward unknown, never over-name.
     let gh_repo_assigned = command.contains("GH_REPO=");
     hits.iter()
         .filter_map(merge::parse)
