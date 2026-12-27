@@ -44,6 +44,35 @@ impl ContainmentPreparer for StepPreparer<'_> {
         self.seats.release();
     }
 
+    fn environment(&self, admitted: &ResolvedRuntime) -> crate::capability::LaunchEnvironment {
+        use crate::capability::LaunchEnvironment;
+        if admitted.runtime != "claude" {
+            return self.seats.environment(admitted);
+        }
+        // A resumed session re-enters where it ran: its recorded account's
+        // seat, else the host.
+        if let Some(resume) = &self.command.resume {
+            let in_seat = claude_seat::seat_root().is_some_and(|dir| {
+                resume
+                    .account
+                    .as_deref()
+                    .is_some_and(|account| claude_seat::is_seat(&dir, account))
+            });
+            return if in_seat {
+                LaunchEnvironment::Seat
+            } else {
+                LaunchEnvironment::Host
+            };
+        }
+        // The account `reserve_seat` selected decides between a seat and the
+        // host; before it, the answer is the fail-closed one.
+        claude_seat::launch_environment(
+            &self.config.workspace_root,
+            &admitted.adapter,
+            self.command.account.as_deref(),
+        )
+    }
+
     fn reserve_seat(
         &mut self,
         admitted: &ResolvedRuntime,
@@ -74,7 +103,8 @@ impl ContainmentPreparer for StepPreparer<'_> {
         // A seat's view is fixed when its container is created. Pin the draw
         // so admission checks the same seat that the adapter will enter.
         let inside = std::env::var_os("LOOM_SPAWN_CONTAINERIZED").is_some_and(|v| !v.is_empty());
-        let seat_root = claude_seat::seat_root().filter(|dir| !inside && has_seats(dir));
+        let seat_root =
+            claude_seat::seat_root().filter(|dir| !inside && claude_seat::has_seats(dir));
         if seat_root.is_some() {
             self.command.account =
                 crate::worker_spawn::step_claude_account(root, admitted, model.as_deref())
@@ -247,14 +277,6 @@ fn seat_has_command(
     ProcessContainerRunner
         .exec_capture(container_id, &argv, Duration::from_secs(15))
         .is_ok_and(|result| result.success)
-}
-
-fn has_seats(root: &Path) -> bool {
-    std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| crate::tokens_pool::session_lifecycle::is_session_managed(&entry.path()))
 }
 
 /// Follow `path` (a child-side path) one component at a time, translating each

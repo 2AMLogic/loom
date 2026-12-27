@@ -219,6 +219,12 @@ pub struct StepSpawnRequest {
     /// the PR lock for `scope.memory`. `None` for an issue step, whose item
     /// is the issue, and when the link is unknown.
     pub linked_issue: Option<u32>,
+    /// #17963: the host credentials the item declares
+    /// (`<!-- loom:capability=<name> -->`, ANDed). The launch lands only on a
+    /// runtime whose execution environment holds every one; a pin, an
+    /// escalation or a relaunch onto one that does not is refused
+    /// `capability_missing`. Empty for an unmarked item, which changes nothing.
+    pub required_capabilities: Vec<String>,
 }
 
 impl StepSpawnRequest {
@@ -240,6 +246,7 @@ impl StepSpawnRequest {
             cycle_grant: None,
             host_checkout: false,
             linked_issue: None,
+            required_capabilities: Vec::new(),
         }
     }
 
@@ -745,7 +752,14 @@ pub(crate) fn refusal_of(outcome: &crate::role_runner::RoleTickOutcome) -> StepR
             )
         }
         O::RuntimeRejected(rejection) => {
-            StepRefusal::new("runtime_rejected", rejection.refusal_line())
+            if crate::runtime_preference::is_capability_missing(rejection) {
+                StepRefusal::new(
+                    crate::capability::CAPABILITY_MISSING_REASON,
+                    rejection.refusal_line(),
+                )
+            } else {
+                StepRefusal::new("runtime_rejected", rejection.refusal_line())
+            }
         }
         O::ModelRuntimeMismatch(mismatch) => {
             StepRefusal::new("model_runtime_mismatch", mismatch.detail())
@@ -766,7 +780,9 @@ pub(crate) fn launch_refusal(
     host_checkout: bool,
 ) -> StepRefusal {
     let line = rejection.refusal_line();
-    if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
+    if crate::runtime_preference::is_capability_missing(rejection) {
+        StepRefusal::new(crate::capability::CAPABILITY_MISSING_REASON, line)
+    } else if broker_target.is_some() && line.contains(HOST_BROKER_CONTAINMENT_NOTE) {
         StepRefusal::new(status_route::BROKER_UNAVAILABLE_REASON, line)
     } else if host_checkout && line.contains(placement::HOST_CHECKOUT_CONTAINMENT_NOTE) {
         StepRefusal::new(placement::HOST_CHECKOUT_REQUIRED_REASON, line)
@@ -1507,6 +1523,7 @@ impl SweepRegistry {
             &exclusions,
             // A step draws attempt 1, never the role tick's count (#17838).
             false,
+            &request.required_capabilities,
         )
         .map_err(|outcome| {
             if preparer.command.skipped {

@@ -1323,6 +1323,7 @@ fn the_step_tick_runs_the_intake_reconcile_for_every_root() {
             second_review: None,
             host_checkout: false,
             cycle_grant: None,
+            required_capabilities: Vec::new(),
         },
         labels: vec![label.to_string()],
         host_constraint: Default::default(),

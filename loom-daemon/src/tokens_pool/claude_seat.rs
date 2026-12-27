@@ -105,6 +105,57 @@ pub fn container_name(name: &str) -> String {
     format!("{CONTAINER_PREFIX}{name}")
 }
 
+/// Whether `root` holds any registered Claude seat (`spawn-claude.sh`'s own
+/// test: a `.session-managed.json` marker under the seat root).
+#[must_use]
+pub fn has_seats(root: &Path) -> bool {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| super::session_lifecycle::is_session_managed(&entry.path()))
+}
+
+/// Where a Claude launch on `adapter` for `root` runs, by the transport
+/// `spawn-claude.sh` picks (#14371, #17963): a seat when the host has seats
+/// and the launch's `account` is an adopted one, an ephemeral container when
+/// containment is on, else the host. With seats on the host and no account
+/// named yet, the answer is the fail-closed one: the account decides.
+#[must_use]
+pub fn launch_environment(
+    root: &Path,
+    adapter: &Path,
+    account: Option<&str>,
+) -> crate::capability::LaunchEnvironment {
+    use crate::capability::LaunchEnvironment;
+    let inside = std::env::var_os("LOOM_SPAWN_CONTAINERIZED").is_some_and(|v| !v.is_empty());
+    if inside {
+        return LaunchEnvironment::Seat;
+    }
+    if let Some(seat_root) = seat_root().filter(|dir| has_seats(dir)) {
+        return match account {
+            Some(account) if !is_seat(&seat_root, account) => {
+                if ephemeral(adapter, root) {
+                    LaunchEnvironment::Seat
+                } else {
+                    LaunchEnvironment::Host
+                }
+            }
+            _ => LaunchEnvironment::Seat,
+        };
+    }
+    if ephemeral(adapter, root) {
+        LaunchEnvironment::Seat
+    } else {
+        LaunchEnvironment::Host
+    }
+}
+
+/// `spawn-claude.sh`'s ephemeral `docker run`: the two inputs it reads.
+fn ephemeral(adapter: &Path, root: &Path) -> bool {
+    crate::observability::agent_relay::containerized(&std::process::Command::new(adapter), root)
+}
+
 /// The directory mounted at [`CONTAINER_CLAUDE_HOME`]: the seat's whole
 /// Claude state, disjoint from every other seat's.
 #[must_use]

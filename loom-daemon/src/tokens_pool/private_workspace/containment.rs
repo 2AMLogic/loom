@@ -716,6 +716,26 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
     fn release(&mut self) {
         self.held = None;
     }
+
+    fn environment(&self, admitted: &ResolvedRuntime) -> crate::capability::LaunchEnvironment {
+        use crate::capability::LaunchEnvironment;
+        match admitted.runtime.as_str() {
+            // Every Codex launch this preparer knows enters a managed seat:
+            // the private clone it just proved, or the session seat reserved
+            // for it. Neither mounts the host's credentials.
+            "codex" => LaunchEnvironment::Seat,
+            // No account is selected on this path: with seats on the host the
+            // answer stays fail-closed until the adapter picks one.
+            "claude" => crate::tokens_pool::claude_seat::launch_environment(
+                &self.root,
+                &admitted.adapter,
+                None,
+            ),
+            // A transport this walk does not place (opencode, pi, ...):
+            // credited with its seat's declarations only.
+            _ => LaunchEnvironment::Seat,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

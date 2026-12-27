@@ -8,6 +8,27 @@ pub(crate) struct PreparedLaunch {
     pub selection: Option<Selection>,
 }
 
+/// The host capabilities issue `issue` declares in its body
+/// ([`crate::capability::required_for_launch`], #17963), read through `gh_bin`
+/// without the registry mutex. A body that could not be read declares nothing
+/// here, as the park guard treats an unreadable body: the claim that follows
+/// fails on its own when `gh` is down.
+pub(crate) fn declared_capabilities(
+    gh_bin: &Path,
+    root: &Path,
+    slug: &str,
+    issue: u32,
+) -> Vec<String> {
+    use crate::claim_reconciliation::gh_call;
+    let path = format!("repos/{slug}/issues/{issue}");
+    gh_call::ok_stdout(
+        gh_call::read("dispatch.capabilities", gh_bin, root).args(["api", &path, "--jq", ".body"]),
+    )
+    .and_then(|out| String::from_utf8(out).ok())
+    .map(|body| crate::capability::required_for_launch(&body))
+    .unwrap_or_default()
+}
+
 /// The selection the preference walk left held, and the model it was selected
 /// for, for the launch to use. A contained admission always holds one; a
 /// host-admitted Codex candidate can too (`reserve_seat`, #14481), and is
@@ -29,15 +50,27 @@ pub(crate) fn prepare(
     idempotency_key: Option<&str>,
     model: DispatchModel<'_>,
 ) -> Result<Option<PreparedLaunch>> {
-    let config = {
+    let (config, required_capabilities) = {
         let registry = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if idempotency_key.is_some_and(|key| registry.find_running_by_key(key).is_some()) {
             return Ok(None);
         }
-        registry.config.clone()
+        let target = match kind {
+            SweepKind::Issue(issue) => registry
+                .open_pr_listing_target()
+                .map(|(gh_bin, root, slug)| (gh_bin, root, slug, *issue)),
+            _ => None,
+        };
+        (registry.config.clone(), target)
     };
+    // #17963: the issue's declared host credentials, read here — outside the
+    // registry mutex, like the rest of this preparation — so the admission
+    // below lands a marked issue only on a runtime that holds them.
+    let required_capabilities = required_capabilities
+        .map(|(gh_bin, root, slug, issue)| declared_capabilities(&gh_bin, &root, &slug, issue))
+        .unwrap_or_default();
     if config.skip_label_flip {
         return Ok(None);
     }
@@ -78,6 +111,7 @@ pub(crate) fn prepare(
         "sweep-lifecycle",
         None,
         &mut containment,
+        &required_capabilities,
     ) {
         Ok(admission) => admission,
         Err(rejection) => {

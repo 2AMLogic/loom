@@ -704,3 +704,52 @@ fn start_verifies_configured_override_image_before_creating_and_skips_mismatch()
     assert!(unconfigured.runner.probed_images.lock().unwrap().is_empty());
     assert_eq!(unconfigured.runner.creates.lock().unwrap().len(), 1);
 }
+
+/// #17963: where a Claude launch runs, by `spawn-claude.sh`'s own transport
+/// choice — the host, an adopted account's seat, or the ephemeral container.
+#[test]
+#[serial_test::serial]
+fn launch_environment_follows_the_adapters_transport() {
+    use crate::capability::LaunchEnvironment;
+    let root = tempfile::tempdir().unwrap();
+    let adapter = root.path().join("spawn-claude.sh");
+    std::fs::write(&adapter, "#!/bin/sh\n").unwrap();
+    let _env = crate::env_test_support::EnvGuard::clear(&[
+        "LOOM_CLAUDE_SEAT_ROOT",
+        "LOOM_SPAWN_CONTAINERIZED",
+    ])
+    .and_set("LOOM_CLAUDE_SEAT_ROOT", Some(root.path().join("seats").as_os_str()));
+    // No seats registered, containment off: the host, with or without an account.
+    assert_eq!(launch_environment(root.path(), &adapter, None), LaunchEnvironment::Host);
+    assert_eq!(launch_environment(root.path(), &adapter, Some("any")), LaunchEnvironment::Host);
+    // `runtimes.containment.enabled` puts every launch in the ephemeral container.
+    std::fs::create_dir_all(root.path().join(".loom")).unwrap();
+    std::fs::write(
+        root.path().join(".loom/config.json"),
+        r#"{"runtimes":{"containment":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    assert_eq!(launch_environment(root.path(), &adapter, Some("any")), LaunchEnvironment::Seat);
+    std::fs::write(root.path().join(".loom/config.json"), "{}").unwrap();
+    // One adopted account: its own launch enters the seat, another's stays on
+    // the host, and with no account named yet the answer fails closed.
+    let seat = root.path().join("seats/adopted");
+    std::fs::create_dir_all(&seat).unwrap();
+    std::fs::write(seat.join(super::super::session_lifecycle::SESSION_MARKER_FILE), "{}").unwrap();
+    assert!(has_seats(&root.path().join("seats")));
+    assert_eq!(
+        launch_environment(root.path(), &adapter, Some("adopted")),
+        LaunchEnvironment::Seat
+    );
+    assert_eq!(
+        launch_environment(root.path(), &adapter, Some("plain")),
+        LaunchEnvironment::Host
+    );
+    assert_eq!(launch_environment(root.path(), &adapter, None), LaunchEnvironment::Seat);
+    // A daemon that is itself containerized launches nothing on the host.
+    std::env::set_var("LOOM_SPAWN_CONTAINERIZED", "1");
+    assert_eq!(
+        launch_environment(root.path(), &adapter, Some("plain")),
+        LaunchEnvironment::Seat
+    );
+}

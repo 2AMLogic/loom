@@ -667,6 +667,11 @@ pub fn disposition_of(reason: &str) -> Qd {
         REFUSAL_HOST_CHECKOUT_REQUIRED => Qd::HostConstraint,
         // The installed helper may have changed since the pool was shaped.
         REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
+        // #17963: no runtime this host can launch holds the item's declared
+        // capability — this host's constraint, not a pool fact: the item is
+        // drawn again once a runtime that holds it is free, or another host
+        // takes it.
+        crate::capability::CAPABILITY_MISSING_REASON => Qd::HostConstraint,
         // #16709: an independent second review refused because this draw
         // admitted a runtime the first approval already used
         // (`runtime_excluded`) waits for another runtime or host, like
@@ -770,7 +775,10 @@ pub fn exclude_builders(w: &mut Weighing) -> usize {
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
         Qd::LeaseHeld => PickSkipReason::InFlight,
-        Qd::HostConstraint if reason == REFUSAL_INSTALL_INCOMPATIBLE => {
+        Qd::HostConstraint
+            if reason == REFUSAL_INSTALL_INCOMPATIBLE
+                || reason == crate::capability::CAPABILITY_MISSING_REASON =>
+        {
             PickSkipReason::HostConstraint
         }
         Qd::HostConstraint => PickSkipReason::Quota,
@@ -1120,6 +1128,7 @@ pub(crate) fn run_with_role_holds(
             cycle_grant: c.item.cycle_grant.clone(),
             host_checkout: c.item.host_checkout,
             linked_issue: c.item.closes_issue,
+            required_capabilities: c.item.required_capabilities.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1340,6 +1349,7 @@ pub(crate) fn run_with_role_holds(
                         cycle_grant: picked.item.cycle_grant.clone(),
                         host_checkout: picked.item.host_checkout,
                         linked_issue: picked.item.closes_issue,
+                        required_capabilities: picked.item.required_capabilities.clone(),
                     },
                     key,
                 });

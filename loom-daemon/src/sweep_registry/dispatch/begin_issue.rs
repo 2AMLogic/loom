@@ -164,6 +164,12 @@ impl SweepRegistry {
             } else {
                 // The admitted runtime and optional backstop reservation travel
                 // together through begin/poll/finish; early returns release the slot.
+                // The lock-held compatibility path (watchdog/reaper callers):
+                // it cannot read the issue body without holding the registry
+                // mutex across a forge call, so an issue's declared
+                // capabilities (#17963) are gated on the unlocked preparation
+                // (`private_dispatch::prepare`) that IPC and scheduled
+                // dispatch pass through, not here.
                 match crate::runtime_preference::resolve_for_dispatch(
                     &sr.config.workspace_root,
                     "sweep-lifecycle",

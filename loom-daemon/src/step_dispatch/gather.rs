@@ -87,7 +87,7 @@
 //! step 1).
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -109,7 +109,7 @@ use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::work_finder::step_item::{
     self, HostInput, Inputs, IssueInput, IssueMarkers, Item, ItemState, LinkKind, MergedLink,
-    ParkKind, PassReason, PullInput, PullMarkers, RepoInput, Step, TrustedComments, Verdict,
+    PassReason, PullInput, PullMarkers, RepoInput, Step, TrustedComments, Verdict,
 };
 use crate::worktree_ops::linked_pr_listing::linked_issues;
 
@@ -411,14 +411,19 @@ pub fn build_inputs(
         .filter(|r| !r.is_pull_request)
         .map(|r| {
             let park = step_item::park_kind(&r.labels, r.body.as_deref());
+            // #17963: the declaration is read on an unblocked issue too; the
+            // classifier decides what it means for the item's row.
+            let declaration = r
+                .body
+                .as_deref()
+                .map(step_item::declared_capability_set)
+                .unwrap_or_default();
             IssueInput {
                 number: r.number,
                 labels: r.labels.clone(),
                 park,
-                capabilities: match (park, r.body.as_deref()) {
-                    (ParkKind::Capability, Some(body)) => step_item::declared_capabilities(body),
-                    _ => Vec::new(),
-                },
+                capabilities: declaration.required.into_iter().collect(),
+                unknown_capabilities: declaration.unknown.into_iter().collect(),
                 merged_links: facts
                     .landed
                     .get(&r.number)
@@ -1461,11 +1466,11 @@ pub fn gather(
     registry: &Arc<Mutex<SweepRegistry>>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
-    held_capabilities: &BTreeSet<String>,
+    capabilities: &crate::capability::HostCapabilities,
     provider: &mut StageEntryProvider,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<Gathered>> {
-    Ok(list(root, registry, snapshot, main_red, held_capabilities)?
+    Ok(list(root, registry, snapshot, main_red, capabilities)?
         .map(|l| finish(l, root, provider, now)))
 }
 
@@ -1540,7 +1545,7 @@ pub fn list(
     registry: &Arc<Mutex<SweepRegistry>>,
     snapshot: &TickSnapshot,
     main_red: impl FnOnce(Vec<crate::work_finder::WorkItem>) -> bool,
-    held_capabilities: &BTreeSet<String>,
+    capabilities: &crate::capability::HostCapabilities,
 ) -> anyhow::Result<Option<Listed>> {
     let target = registry
         .lock()
@@ -1704,7 +1709,8 @@ pub fn list(
             main_red,
         },
         HostInput {
-            held_capabilities: held_capabilities.clone(),
+            held_capabilities: capabilities.host.clone(),
+            held_in_seats: capabilities.seats.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
                 &crate::work_finder::read_work_finder_config(root),
             ),

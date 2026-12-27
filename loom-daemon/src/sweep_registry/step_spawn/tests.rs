@@ -824,6 +824,63 @@ fn a_runtime_rejected_refusal_carries_the_one_line_candidate_rendering() {
     assert_eq!(refusal.detail, "unmet capabilities: worktreeIsolation");
 }
 
+/// #17963: the walk's capability refusal reaches the step as
+/// `capability_missing`, one line naming the capability and the runtime, and
+/// is never read as a wait for Codex headroom that escalation would report.
+#[test]
+fn a_capability_refusal_keeps_its_reason_and_is_not_a_codex_wait() {
+    use crate::capability::CAPABILITY_MISSING_REASON;
+    let rejection = crate::runtime_admission::RuntimeRejection {
+        role: "builder".into(),
+        runtime: String::new(),
+        source: crate::runtime_admission::RuntimeSource::Preference,
+        unmet_capabilities: vec![],
+        reason: format!("{CAPABILITY_MISSING_REASON}: no runtime on this host can serve"),
+        exhausted_summary_line: Some(
+            format!("{CAPABILITY_MISSING_REASON} role=builder: codex -> {CAPABILITY_MISSING_REASON}(cloud-profile:x not held by codex (seat))").into_boxed_str(),
+        ),
+    };
+    let refusal = refusal_of(&RoleTickOutcome::RuntimeRejected(rejection.clone()));
+    assert_eq!(refusal.reason, CAPABILITY_MISSING_REASON);
+    assert!(refusal.detail.starts_with(CAPABILITY_MISSING_REASON), "{}", refusal.detail);
+    assert!(!refusal.detail.contains('\n'));
+    assert!(!refusal.detail.contains("runtime_rejected"));
+    assert_eq!(launch_refusal(&rejection, None, false).reason, CAPABILITY_MISSING_REASON);
+    // The escalation pins Codex; a Codex seat that lacks the capability is
+    // not headroom to wait for.
+    assert!(!crate::step_dispatch::glm_escalation::is_codex_wait_unless_pinned(
+        &RoleTickOutcome::RuntimeRejected(rejection),
+        false,
+    ));
+    // An ordinary preference rejection is still the wait.
+    let wait = crate::runtime_admission::RuntimeRejection {
+        reason: "No runtime in the preference list can serve".into(),
+        exhausted_summary_line: None,
+        ..crate::runtime_admission::RuntimeRejection {
+            role: "builder".into(),
+            runtime: String::new(),
+            source: crate::runtime_admission::RuntimeSource::Preference,
+            unmet_capabilities: vec![],
+            reason: String::new(),
+            exhausted_summary_line: None,
+        }
+    };
+    assert!(crate::step_dispatch::glm_escalation::is_codex_wait_unless_pinned(
+        &RoleTickOutcome::RuntimeRejected(wait),
+        false,
+    ));
+    // A refusal at spawn cools down like a pool gate, never the doubling
+    // admission streak, and is this host's constraint on `pick.decision`.
+    assert_eq!(
+        crate::step_dispatch::step_end::ledger_reason(CAPABILITY_MISSING_REASON),
+        Some("pool_gate")
+    );
+    assert_eq!(
+        crate::step_dispatch::tick::disposition_of(CAPABILITY_MISSING_REASON),
+        crate::types::QueueDisposition::HostConstraint
+    );
+}
+
 // ---- B1: the claim --------------------------------------------------------
 
 /// The pre-claim takes the role-keyed lease with the step, under the step's

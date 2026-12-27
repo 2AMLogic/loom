@@ -2474,7 +2474,7 @@ esac
                 &registry,
                 &snapshot,
                 |_| false,
-                &BTreeSet::new(),
+                &Default::default(),
                 &mut StageEntryProvider::load(None, 0),
                 now(),
             )
@@ -2616,7 +2616,7 @@ esac
         &registry,
         &snapshot,
         |_| false,
-        &BTreeSet::new(),
+        &Default::default(),
         &mut StageEntryProvider::load(None, 0),
         now(),
     )
@@ -2713,7 +2713,7 @@ esac
         &registry,
         &snapshot,
         |_| false,
-        &BTreeSet::new(),
+        &Default::default(),
         &mut StageEntryProvider::load(None, 0),
         now(),
     )

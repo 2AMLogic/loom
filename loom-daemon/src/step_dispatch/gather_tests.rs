@@ -399,8 +399,8 @@ mod ladder_head_scope {
             &WeighContext {
                 now: incident(),
                 build_backoff_engaged: false,
-                pool_exhausted_roles: BTreeSet::new(),
-                parked_roles: BTreeSet::new(),
+                pool_exhausted_roles: std::collections::BTreeSet::new(),
+                parked_roles: std::collections::BTreeSet::new(),
                 host_id: "host-a".into(),
                 workspace_idx: 0,
                 cooldowns,
