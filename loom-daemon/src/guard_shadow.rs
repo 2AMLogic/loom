@@ -326,8 +326,8 @@ const STATE_RECORDING: u8 = 2;
 const STATE_DONE: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(STATE_READING);
 
-/// The evaluation under way, for the deadline record. Set once, before the
-/// state leaves [`STATE_READING`].
+/// The shadow evaluation under way, for the deadline record. Set once, before
+/// the state leaves [`STATE_READING`]; never set when the guard is enforcing.
 static EVALUATION: OnceLock<Evaluation> = OnceLock::new();
 
 /// What a shadow evaluation has when it starts: everything a record of it
