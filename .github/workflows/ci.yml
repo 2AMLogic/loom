@@ -646,8 +646,8 @@ jobs:
       # unit, and the step ends on SIGTERM with no compiler diagnostic. No
       # killed shard has been read with these lines in place yet.
       #
-      # The peak is not movable from the build side. Run 51959649372 compiled
-      # one shard per variant: `-j1`, `-j2`, `-j3` and `debuginfo=0` all land
+      # No build flag tried lowers the peak (reducing it stays open on
+      # #17913). Run 51959649372 compiled one shard per variant: `-j1`, `-j2`, `-j3` and `debuginfo=0` all land
       # at 14.7-15.0 GB for that rustc and 386-537 MB of free RAM
       # (`-j1` took 519 s against 363-461 s; `debuginfo=0` saves about 1 GB of
       # swap and the line numbers #9065 keeps). rustc holds the whole crate's
@@ -693,8 +693,9 @@ jobs:
       # always()` included (in job 160627200526 `Upload per-test timings` never
       # ran), so a post-step diagnostic cannot capture one: the readings have
       # to be in the log before the kill. The background loop below writes each
-      # reading straight to the step log as it is taken: every 10 s, on every
-      # new memory peak, and every 2 s under 1 GiB available. Memory is
+      # reading straight to the step log as it is taken: every 10 s, each time
+      # available memory falls another 256 MiB, and every 2 s under 1 GiB of
+      # available memory or free disk. Memory is
       # system-wide (`MemTotal - MemAvailable`; the hosted runner has no cgroup
       # limit), with the compile's own process tree beside it so a peak can be
       # attributed to one rustc unit or to the link. `oom_kill` is the kernel's
@@ -709,11 +710,12 @@ jobs:
           (
             set +e
             summarize() {
-              echo "compile-resources: summary elapsed_s=$((SECONDS - start)) samples=$tick peak_mem_used_mb=$((peak_used / 1024)) min_mem_avail_mb=$((min_avail / 1024)) peak_tree_rss_mb=$((peak_tree / 1024)) min_disk_free_mb=$min_disk oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - $psi_start) / 1000 )) target_mb=$(timeout 20 du -sm target 2>/dev/null | cut -f1)"
+              echo "compile-resources: summary elapsed_s=$((SECONDS - start)) samples=$tick peak_mem_used_mb=$((peak_used / 1024)) min_mem_avail_mb=$((min_avail / 1024)) peak_tree_rss_mb=$((peak_tree / 1024)) min_disk_free_mb=${min_disk:-?} oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - $psi_start) / 1000 )) target_mb=$(timeout 20 du -sm target 2>/dev/null | cut -f1)"
             }
             trap 'summarize; exit 0' TERM INT
             meminfo_kb() { awk -v k="$1" '$1 == k":" { print $2; exit }' /proc/meminfo; }
-            disk_free_mb() { df -B1 --output=avail "$1" 2>/dev/null | awk 'END { print int($1 / 1048576) }'; }
+            # Prints nothing when `df` fails, so a failed read is never a zero.
+            disk_free_mb() { df -B1 --output=avail "$1" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ { mb = int($1 / 1048576) } END { if (mb != "") print mb }'; }
             total_kb="$(meminfo_kb MemTotal)"
             swap_total_kb="$(meminfo_kb SwapTotal)"
             workspace="${GITHUB_WORKSPACE:-.}"
@@ -721,7 +723,7 @@ jobs:
             psi="$(awk '/^some/ { print substr($0, index($0, "total=") + 6) }' /proc/pressure/memory 2>/dev/null)"
             psi_start="${psi:-0}"
             start=$SECONDS tick=0 last_print=-100 printed_avail=0
-            peak_used=0 peak_tree=0 min_avail=$total_kb min_disk=0
+            peak_used=0 peak_tree=0 min_avail=$total_kb min_disk=
             echo "compile-resources: start nproc=$(nproc) mem_total_mb=$((total_kb / 1024)) swap_total_mb=$((swap_total_kb / 1024)) kernel=$(uname -r) disk_free_mb=$(disk_free_mb "$workspace") oom_kill=${oom_kill:-unreadable} psi_mem_ms=$((psi_start / 1000))"
             while :; do
               read -r avail_kb swap_free_kb <<<"$(awk '/^MemAvailable:/ { a = $2 } /^SwapFree:/ { s = $2 } END { print a, s }' /proc/meminfo)"
@@ -738,8 +740,8 @@ jobs:
               ((used_kb > peak_used)) && peak_used=$used_kb
               ((tree_kb > peak_tree)) && peak_tree=$tree_kb
               ((avail_kb < min_avail)) && min_avail=$avail_kb
-              ((min_disk == 0 || (disk_mb && disk_mb < min_disk))) && min_disk=$disk_mb
-              if ((avail_kb < 1048576 || avail_kb < printed_avail - 262144 || tick - last_print >= 5)); then
+              [[ -n "$disk_mb" ]] && ((disk_mb < ${min_disk:-disk_mb + 1})) && min_disk=$disk_mb
+              if ((${disk_mb:-1024} < 1024 || avail_kb < 1048576 || avail_kb < printed_avail - 262144 || tick - last_print >= 5)); then
                 echo "compile-resources: +$((SECONDS - start))s mem_used=$((used_kb / 1024))M avail=$((avail_kb / 1024))M swap_used=$(((swap_total_kb - swap_free_kb) / 1024))M disk_free=${disk_mb:-?}M load=$load oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - psi_start) / 1000 )) tree_rss=$((tree_kb / 1024))M top=${top:-none}"
                 last_print=$tick printed_avail=$avail_kb
               fi

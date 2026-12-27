@@ -489,3 +489,64 @@ fn unit_test_compile_keeps_its_gate_and_logs_readings_from_inside() {
         "the compile is the step's last command, unpartitioned, so its exit status is the step's"
     );
 }
+
+/// #17913. A full disk is the reading a killed step must leave behind: a zero
+/// is logged when observed and kept as the minimum, while a failed `df` read
+/// is not mistaken for one. Runs the step's own script with stubbed `df`,
+/// `sleep` and `cargo`; the sampler reads `/proc`, hence Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn unit_test_compile_readings_keep_a_full_disk_apart_from_a_failed_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (ci, _) = workflows();
+    let run = at(&ci, &["jobs", "backend-tests", "steps"])
+        .items()
+        .iter()
+        .find(|step| step.get("name").and_then(Node::as_str) == Some("Compile unit tests (no run)"))
+        .and_then(|step| step.get("run"))
+        .and_then(Node::as_str)
+        .unwrap();
+
+    // The second `df` call of the loop reports `second`; the start line takes
+    // the first call, and every later one reports 50 MiB.
+    let log_of = |second: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "df",
+            &format!(
+                "echo >> df.calls\necho Avail\ncase $(wc -l < df.calls) in\n\
+                 1|2) echo 104857600 ;;\n3) {second} ;;\n*) echo 52428800 ;;\nesac"
+            ),
+        );
+        stub("sleep", "exec /bin/sleep 0.05");
+        stub(
+            "cargo",
+            "for _ in {1..600}; do (($(wc -l < df.calls) >= 6)) && break; /bin/sleep 0.05; done\n\
+             echo cargo-done\nexit 101",
+        );
+        let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+        let output = std::process::Command::new("bash")
+            .args(["-e", "-c", run])
+            .current_dir(dir.path())
+            .env("PATH", path)
+            .env("GITHUB_WORKSPACE", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "the compile's status is the step's");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let full = log_of("echo 0");
+    let (before_exit, after_exit) = full.split_once("cargo-done").expect("cargo ran");
+    assert!(before_exit.contains("disk_free=0M"), "{full}");
+    assert!(after_exit.contains("min_disk_free_mb=0 "), "{full}");
+
+    let failed = log_of("exit 1");
+    assert!(failed.contains("min_disk_free_mb=50 "), "{failed}");
+}
