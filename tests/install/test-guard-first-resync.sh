@@ -34,7 +34,7 @@ printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
 
 # Observe the installed dispatcher immediately after its atomic rename, while
 # the old resync is still in its hooks loop. Only that rename triggers a probe.
-fixture_env=(env -i HOME="$scratch/home" PATH="$PATH" LOOM_PROJECT_ROOT="$repo")
+fixture_env=(env -i HOME="$scratch/home" PATH="$PATH" LOOM_PROJECT_ROOT="$repo" LOOM_GUARD_ENGINE=bash)
 "${fixture_env[@]}" bash <<'SH'
 mv() {
     command mv "$@" || return 1

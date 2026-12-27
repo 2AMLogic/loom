@@ -46,6 +46,9 @@ _guard_dispatcher_matches_probes "$HOOKS_SRC/guard-destructive.sh" || {
 # Hermetic env: ambient overrides must not steer either engine or the sandbox.
 unset LOOM_FORCE_SCOPE LOOM_GUARD_OVERRIDE LOOM_GUARD_DECISION_LOG LOOM_HOOKS_HOME \
       LOOM_PROJECT_ROOT LOOM_WORKTREE_PATH LOOM_ROLE LOOM_GUARD_WORKTREE_ISOLATION
+# These cases test the bash guards; the Rust guard (#17242) would answer first.
+export LOOM_GUARD_ENGINE=bash
+unset REPO_GUARD_ENGINE
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

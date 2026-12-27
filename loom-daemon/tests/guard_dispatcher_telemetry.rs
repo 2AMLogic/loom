@@ -10,8 +10,9 @@
 //! probe and records nothing. With this repository's own `.loom/config.json`
 //! (`guards.genericGuard: "vendored"`) the vendored engine must still answer
 //! and both `guard.verdict` and `guard.shadow` must reach the trace journal
-//! (the soak evidence of #17242); without that key the linked guard still
-//! answers, as before.
+//! when a bash guard decides; without that key the linked guard answers. Those
+//! tests select the bash guard; the last one runs the default, the Rust guard
+//! (#17242).
 
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -122,6 +123,12 @@ impl Checkout {
     /// Run the project's first `PreToolUse` Bash hook on `command`, inside a
     /// traced execution. Returns `(decision, reason)`.
     fn project_hook(&self, command: &str) -> (String, String) {
+        self.project_hook_with(command, "bash")
+    }
+
+    /// [`Checkout::project_hook`] with `engine` as `LOOM_GUARD_ENGINE`; empty
+    /// is the shipped default (#17242).
+    fn project_hook_with(&self, command: &str, engine: &str) -> (String, String) {
         let dir = self.dir();
         let settings: Value =
             serde_json::from_slice(&std::fs::read(dir.join(".claude/settings.json")).unwrap())
@@ -144,6 +151,8 @@ impl Checkout {
             .env("LOOM_TRACE_CONTEXT_FILE", self.root.path().join("trace/context.json"))
             .env("LOOM_TRACEPARENT", TRACEPARENT)
             .env("LOOM_GUARD_SHADOW_DEADLINE_MS", "500")
+            .env("LOOM_GUARD_ENGINE", engine)
+            .env_remove("REPO_GUARD_ENGINE")
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env("LOOM_GUARD_DECISION_LOG", "0")
             .env("LOOM_ROLE", "builder")
@@ -256,6 +265,24 @@ fn a_pinned_repository_without_the_vendored_engine_falls_back_to_the_linked_guar
     std::fs::remove_file(c.dir().join(".loom/hooks/guard-destructive-generic.sh")).unwrap();
     let (decision, reason) = c.project_hook("git stash pop");
     assert_eq!((decision.as_str(), reason.as_str()), ("deny", STUB_REASON));
+}
+
+/// The shipped default (#17242): the Rust guard decides, ahead of either bash
+/// guard, and its denies and logged allows reach the journal.
+#[test]
+fn by_default_the_rust_guard_decides_and_records() {
+    for pinned in [true, false] {
+        let c = Checkout::new(pinned, None);
+        assert_eq!(c.project_hook_with("git stash pop", "").0, "allow");
+        let (decision, reason) = c.project_hook_with(&format!("rm -rf {}", "/"), "");
+        assert_eq!(decision, "deny");
+        assert!(reason.contains("loom-guard rule"), "{reason}");
+        let verdicts = c.spans("guard.verdict");
+        assert_eq!(verdicts.len(), 2, "{verdicts:?}");
+        assert_eq!(verdicts[0]["loom.guard.would"], "ask");
+        assert_eq!(verdicts[1]["loom.guard.rule"], "catastrophic:rm-root");
+        assert!(c.spans("guard.shadow").is_empty());
+    }
 }
 
 /// The committed link itself, on a host whose link root is installed. A host
