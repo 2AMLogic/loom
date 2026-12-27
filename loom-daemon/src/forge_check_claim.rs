@@ -70,6 +70,16 @@
 //! re-promotion states that scope remains, and `worktree.sh` already claims on
 //! a fresh branch. An unreadable events answer exits [`EX_PROBE_FAILED`].
 //!
+//! Saturated feed (#17946): the events feed stops growing at about 310 events
+//! per issue, so on an old, much-relabeled issue its newest `loom:issue`
+//! labeling can predate a PR that a later re-promotion in fact cleared. There
+//! the labeling is only a lower bound on the promotion time — raised by Loom's
+//! own trusted `## Partial Increment Merged` record — and a candidate the
+//! bound does not clear exits [`EX_PROBE_FAILED`] instead of `MERGED_PR`: the
+//! "close the issue" remedy needs a promotion history known to be complete.
+//! A prose partial declaration (`Partial increment toward #N`) counts as a
+//! partial reference only from a trusted author.
+//!
 //! `TRIAGE` (#12713) is read off the same snapshot: the issue still carries
 //! `loom:triage`, so Curator has not yet decided it (the landed-route
 //! pre-filter parks a merged-PR issue there). A Builder claim on it is the
@@ -149,7 +159,8 @@
 //! unchanged repo, at most 10 pages otherwise, with the GraphQL closes-graph
 //! and REST timeline as the fallback); leg 1b is one server-side-filtered
 //! REST read (`pulls?state=closed&head=<owner>:feature/issue-N`), plus one
-//! events read when a merged candidate exists; legs 2 and 3 are one read each
+//! events read when a merged candidate exists, plus one comments read when
+//! that feed is saturated (#17946); legs 2 and 3 are one read each
 //! (leg 3 paginates only over the target issue's own comments); leg 4 is one
 //! `git ls-remote`. That is 4 forge reads + 1 `git ls-remote` on the all-clear
 //! path with a warm listing — the 3-read budget #9453's design fixed, plus
@@ -1421,6 +1432,254 @@ mod tests {
         assert!(v.stdout.is_empty());
     }
 
+    // --- Leg 1b: a saturated events feed (#17946) ----------------------------
+
+    use std::cell::{OnceCell, RefCell};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    use crate::cmd_out::CmdOutcome;
+    use crate::comment_trust::TrustPolicy;
+    use crate::forge_identity::{FleetLogins, Roster};
+    use crate::worktree_ops::gh::probe_merged_branch_pr_with;
+
+    const FLEET: &str =
+        r#""user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"author_association":"NONE""#;
+    const OUTSIDER: &str =
+        r#""user":{"login":"outsider","type":"User"},"author_association":"NONE""#;
+
+    fn pr(number: u32, merged_at: &str, body: &str, author: &str) -> String {
+        format!(r#"{{"number":{number},"merged_at":"{merged_at}","body":"{body}",{author}}}"#)
+    }
+
+    /// The vibesql#6174 reads as the forge served them on 2026-12-27. #6628 is
+    /// the PR the old leg reported: merged, headed `feature/issue-6174`, its
+    /// declaration in prose the canonical phrases do not cover. #6739 is one
+    /// of the family's plain-bodied merges. #6785 carries the canonical phrase.
+    fn listing_6174() -> String {
+        listing(&[
+            pr(
+                6785,
+                "2026-10-03T21:33:17Z",
+                "Part of #6174  Extends the ALTER ... RENAME precheck",
+                FLEET,
+            ),
+            pr(
+                6739,
+                "2026-09-25T15:50:44Z",
+                "## Summary\\n\\n- `ALTER TABLE ... RENAME COLUMN` resolves",
+                FLEET,
+            ),
+            pr(
+                6628,
+                "2026-08-27T12:16:30Z",
+                "## Summary\\n\\nPartial increment toward #6174 (ALTER TABLE semantics conformance family, part of epic #5779).",
+                FLEET,
+            ),
+        ])
+    }
+
+    /// One REST page of the closed-PR listing.
+    fn listing(prs: &[String]) -> String {
+        format!("[{}]", prs.join(","))
+    }
+
+    /// The events feed of vibesql#6174: 310 events, the ceiling, newest
+    /// `loom:issue` labeling 2026-07-28 — two months before #6628 merged.
+    const SATURATED_EVENTS: &str = concat!(
+        "{\"events\":100,\"promotion\":\"2026-07-26T20:03:25Z\"}\n",
+        "{\"events\":100,\"promotion\":\"2026-07-28T04:20:54Z\"}\n",
+        "{\"events\":100,\"promotion\":\"2026-07-28T06:18:44Z\"}\n",
+        "{\"events\":10,\"promotion\":\"2026-07-28T06:28:40Z\"}\n"
+    );
+
+    /// The 2026-10-03T21:33:21Z partial-reset comment on vibesql#6174: Loom's
+    /// own record that #6785's merge returned the issue to `loom:issue`.
+    const RECORD_1003: &str = concat!(
+        "{\"created_at\":\"2026-10-03T21:33:21Z\",\"heading\":\"## Partial Increment Merged\",",
+        "\"user\":{\"login\":\"loom-fleet-dispatch[bot]\",\"type\":\"Bot\"},\"author_association\":\"NONE\"}\n"
+    );
+
+    /// Run leg 1b's real walk over canned forge answers and report which reads
+    /// it made, in order.
+    fn walk(
+        issue: u32,
+        listing: &str,
+        events: &str,
+        records: &str,
+    ) -> (MergedBranchPrProbe, Vec<&'static str>) {
+        let policy = OnceCell::new();
+        policy
+            .set(TrustPolicy::new(FleetLogins::of(&Roster::default()), None, Vec::new()))
+            .expect("a fresh cell takes a policy");
+        let reads = RefCell::new(Vec::new());
+        let probe = probe_merged_branch_pr_with(
+            "2AMLogic",
+            "vibesql",
+            issue,
+            Path::new("/unused-by-the-walk"),
+            &policy,
+            |op, _| {
+                reads.borrow_mut().push(op);
+                let stdout = match op {
+                    "worktree.merged_branch_pr" => listing,
+                    "worktree.merged_branch_pr_promotion" => events,
+                    "worktree.merged_branch_pr_repromotion" => records,
+                    other => panic!("leg 1b made no such read: {other}"),
+                };
+                CmdOutcome::Ran(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            },
+        );
+        (probe, reads.into_inner())
+    }
+
+    /// #17946, criterion 2 — the repro. The feed is saturated, so it cannot
+    /// clear #6739 by itself; the trusted re-promotion record after every
+    /// candidate's merge does, and #6628's own declaration needs no feed at
+    /// all. The issue ends claimable: exit 1, with nothing to close.
+    #[test]
+    fn saturated_feed_with_a_trusted_repromotion_record_leaves_the_issue_claimable() {
+        let (probe, reads) = walk(6174, &listing_6174(), SATURATED_EVENTS, RECORD_1003);
+        assert_eq!(
+            reads,
+            [
+                "worktree.merged_branch_pr",
+                "worktree.merged_branch_pr_promotion",
+                "worktree.merged_branch_pr_repromotion"
+            ],
+            "a candidate survives the listing, the feed saturates, the records are read"
+        );
+        assert_eq!(probe, MergedBranchPrProbe::NoneMerged);
+        let v = decide(6174, &with_merged(probe), false);
+        assert_eq!(v.code, EX_SAFE_TO_CLAIM);
+        assert!(v.stdout.is_empty(), "{:?}", v.stdout);
+        assert!(!v.stderr.contains("Close the issue instead"), "{}", v.stderr);
+        assert!(!v.stderr.contains("NOT an all-clear"), "{}", v.stderr);
+    }
+
+    /// #17946, criteria 1 and 3 — the same feed with no evidence of remaining
+    /// scope. The old leg called this `MERGED_PR #6628` and told the caller to
+    /// close the issue; the promotion that would settle it is the one event
+    /// the feed dropped, so the leg answers nothing and fails closed.
+    #[test]
+    fn saturated_feed_without_evidence_fails_closed_and_never_says_close_the_issue() {
+        let (probe, _) = walk(6174, &listing_6174(), SATURATED_EVENTS, "");
+        assert_ne!(probe, MergedBranchPrProbe::Merged(6739));
+        assert_eq!(probe, MergedBranchPrProbe::ProbeFailed);
+        let v = decide(6174, &with_merged(probe), false);
+        assert_eq!(v.code, EX_PROBE_FAILED);
+        assert!(v.stdout.is_empty(), "{:?}", v.stdout);
+        assert!(v.stderr.contains("NOT an all-clear"), "{}", v.stderr);
+        assert!(!v.stderr.contains("Close the issue instead"), "{}", v.stderr);
+    }
+
+    /// #17946, criterion 4 — a prose declaration or a record is evidence only
+    /// from a trusted author. An outsider's "partial increment" is still a
+    /// candidate, and an outsider's well-formed record clears nothing.
+    #[test]
+    fn saturated_feed_evidence_counts_only_from_trusted_authors() {
+        let outsider_partial = listing(&[pr(
+            6628,
+            "2026-08-27T12:16:30Z",
+            "## Summary\\n\\nPartial increment toward #6174.",
+            OUTSIDER,
+        )]);
+        let (probe, reads) = walk(6174, &outsider_partial, SATURATED_EVENTS, "");
+        assert_eq!(
+            reads.len(),
+            3,
+            "an untrusted declaration leaves a candidate, so the feed is consulted: {reads:?}"
+        );
+        assert_eq!(probe, MergedBranchPrProbe::ProbeFailed);
+
+        let outsider_record = RECORD_1003.replace(
+            r#""user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"author_association":"NONE""#,
+            OUTSIDER,
+        );
+        assert_ne!(outsider_record, RECORD_1003);
+        let (probe, _) = walk(6174, &listing_6174(), SATURATED_EVENTS, &outsider_record);
+        assert_eq!(probe, MergedBranchPrProbe::ProbeFailed);
+
+        // The held variant is Loom's, but it applied loom:operator: no promotion.
+        let held = RECORD_1003.replace(
+            "## Partial Increment Merged\"",
+            "## Partial Increment Merged (remainder held)\"",
+        );
+        assert!(held.contains("(remainder held)"));
+        let (probe, _) = walk(6174, &listing_6174(), SATURATED_EVENTS, &held);
+        assert_eq!(probe, MergedBranchPrProbe::ProbeFailed);
+
+        // The fleet's own declaration needs neither feed nor records.
+        let fleet_partial = listing(&[pr(
+            6628,
+            "2026-08-27T12:16:30Z",
+            "## Summary\\n\\nPartial increment toward #6174.",
+            FLEET,
+        )]);
+        let (probe, reads) = walk(6174, &fleet_partial, SATURATED_EVENTS, "");
+        assert_eq!(reads, ["worktree.merged_branch_pr"], "no candidate, no further read");
+        assert_eq!(probe, MergedBranchPrProbe::NoneMerged);
+        assert_eq!(decide(6174, &with_merged(probe), false).code, EX_SAFE_TO_CLAIM);
+    }
+
+    /// A record only clears a candidate that merged **before** it: the #13053
+    /// ordering, with the record standing in for the dropped event.
+    #[test]
+    fn a_repromotion_record_clears_only_the_merges_before_it() {
+        let august = RECORD_1003.replace("2026-10-03T21:33:21Z", "2026-08-27T14:17:11Z");
+        assert!(august.contains("2026-08-27T14:17:11Z"));
+        // #6739 merged 2026-09-25, after that record: still unanswerable.
+        let (probe, _) = walk(6174, &listing_6174(), SATURATED_EVENTS, &august);
+        assert_eq!(probe, MergedBranchPrProbe::ProbeFailed);
+        // With only #6628 left (unlinked by an outsider, so still a candidate),
+        // the August record follows its merge and clears it.
+        let outsider_6628 = listing(&[pr(
+            6628,
+            "2026-08-27T12:16:30Z",
+            "## Summary\\n\\nPartial increment toward #6174.",
+            OUTSIDER,
+        )]);
+        let (probe, _) = walk(6174, &outsider_6628, SATURATED_EVENTS, &august);
+        assert_eq!(probe, MergedBranchPrProbe::NoneMerged);
+    }
+
+    /// #17946, criterion 5 — an unsaturated feed decides exactly as before,
+    /// and the records are never read.
+    #[test]
+    fn unsaturated_feed_keeps_the_merged_and_repromoted_verdicts() {
+        let short_after = concat!(
+            "{\"events\":11,\"promotion\":\"2026-10-03T21:33:21Z\"}\n",
+            "{\"events\":0,\"promotion\":null}\n"
+        );
+        let (probe, reads) = walk(6174, &listing_6174(), short_after, RECORD_1003);
+        assert_eq!(
+            reads,
+            [
+                "worktree.merged_branch_pr",
+                "worktree.merged_branch_pr_promotion"
+            ]
+        );
+        assert_eq!(probe, MergedBranchPrProbe::NoneMerged);
+
+        let short_before = "{\"events\":11,\"promotion\":\"2026-07-28T06:28:40Z\"}\n";
+        let (probe, reads) = walk(6174, &listing_6174(), short_before, RECORD_1003);
+        assert_eq!(
+            reads,
+            [
+                "worktree.merged_branch_pr",
+                "worktree.merged_branch_pr_promotion"
+            ]
+        );
+        assert_eq!(probe, MergedBranchPrProbe::Merged(6739));
+        let v = decide(6174, &with_merged(probe), false);
+        assert_eq!(v.code, 0);
+        assert_eq!(v.stdout, "MERGED_PR #6739");
+        assert!(v.stderr.contains("Close the issue instead"), "{}", v.stderr);
+    }
     // --- Leg 2: BUILDING ----------------------------------------------------
 
     #[test]
