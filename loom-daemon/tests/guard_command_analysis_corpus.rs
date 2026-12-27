@@ -334,6 +334,9 @@ fn a_found_merge_keeps_the_redirect_over_budget_exhaustion() {
     ] {
         assert!(fx.merge_denied(&cmd, BIN), "a real merge must stay a merge redirect");
     }
+    // Even one aimed at an unmanaged repository: the unread rest may not be.
+    let cmd = format!("gh pr merge 12 -R someone/other; {}", budget_exhausting_command(""));
+    assert!(fx.redirected(&cmd), "an unfinished analysis names no target");
 }
 
 // #17950: merge-pr.sh refuses a repository this installation does not manage
@@ -457,6 +460,10 @@ fn a_subdirectory_uses_the_enclosing_checkout_for_membership() {
     for dir in [&managed, &managed_subdir] {
         let cmd = format!("cd {} && gh pr merge 12", dir.display());
         assert!(fx.redirected(&cmd), "{cmd:?}: the checkout carries its own .loom");
+        for flag in ["--repo o/unregistered", "-R o/unregistered"] {
+            let spelled = format!("{cmd} {flag}");
+            assert!(fx.redirected(&spelled), "{spelled:?}: spelling the origin changes nothing");
+        }
         let (decision, text) = fx.run_with(dir, "gh pr merge 12", BIN, None);
         assert_eq!(decision, "deny", "{text}");
         assert!(text.contains("merge-pr.sh") && !text.contains(UNMANAGED), "{text}");

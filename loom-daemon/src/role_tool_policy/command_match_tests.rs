@@ -58,6 +58,8 @@ fn remote_shell_through_wrappers_compounds_and_substitutions() {
         "env FOO=1 ssh host",
         "env -i ssh host",
         "env -S 'ssh host'",
+        "env -u NAME ssh host",
+        "env --unset NAME ssh host",
         "FOO=bar ssh host",
         "nohup ssh host &",
         "timeout 5 ssh host",

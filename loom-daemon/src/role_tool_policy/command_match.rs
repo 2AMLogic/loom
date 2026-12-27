@@ -192,7 +192,8 @@ pub fn check_gh_pr_merge(command: &str) -> GhPrMergeCheck {
 }
 
 /// Where each `gh pr merge` the command line would execute is aimed
-/// (#17950), in source order; empty when it executes none. `cwd` is the
+/// (#17950), in source order; empty when it executes none and the analysis
+/// finished (an unfinished one adds a [`MergeAim::Unknown`]). `cwd` is the
 /// directory the command starts in and `home` the user's home directory, for
 /// the `cd`s the aim is followed through. See [`merge`].
 #[must_use]
@@ -1763,7 +1764,10 @@ fn analyze_argv(
                     analyze_str(&line, home, dir, depth + 1, hits);
                     return;
                 }
-                if matches!(w, "-C" | "--chdir") {
+                if matches!(w, "-u" | "--unset") {
+                    // The next word is the variable's name, not the command.
+                    j += 2;
+                } else if matches!(w, "-C" | "--chdir") {
                     elsewhere = Some(Dir::Unknown);
                     j += 2;
                 } else if w.starts_with("--chdir=") {

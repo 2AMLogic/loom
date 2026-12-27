@@ -6,8 +6,16 @@ use crate::role_tool_policy::command_match::{
 const HOME: &str = "/home/u";
 const CWD: &str = "/home/u/proj";
 
+/// The aims, without the directory a `--repo` aim carries: it has its own
+/// test, and a payload's two views differ in it.
 fn aims(command: &str) -> Vec<MergeAim> {
     merge_aims(command, Some(HOME), Path::new(CWD))
+        .into_iter()
+        .map(|aim| match aim {
+            MergeAim::Repo(nwo, _) => MergeAim::Repo(nwo, None),
+            other => other,
+        })
+        .collect()
 }
 
 fn dir(path: &str) -> MergeAim {
@@ -15,7 +23,24 @@ fn dir(path: &str) -> MergeAim {
 }
 
 fn repo(nwo: &str) -> MergeAim {
-    MergeAim::Repo(nwo.into())
+    MergeAim::Repo(nwo.into(), None)
+}
+
+#[test]
+fn a_repo_flag_aim_keeps_the_directory_the_merge_runs_in() {
+    for command in [
+        "cd '/else where' && gh pr merge 1 -R o/r",
+        "cd '/else where' && gh pr merge 1 --repo=o/r",
+    ] {
+        assert_eq!(
+            merge_aims(command, Some(HOME), Path::new(CWD)),
+            [MergeAim::Repo(
+                "o/r".into(),
+                Some(PathBuf::from("/else where"))
+            )],
+            "{command:?}"
+        );
+    }
 }
 
 /// Every merge in `command` is aimed at `expected`, and there is at least
@@ -338,8 +363,12 @@ fn an_aimed_merge_is_still_a_merge_and_outranks_budget_exhaustion() {
         assert_eq!(check_gh_pr_merge(&command), GhPrMergeCheck::MergeDetected, "{command:?}");
     }
     assert_eq!(check_gh_pr_merge(&loop_), GhPrMergeCheck::BudgetExhausted);
-    // The exhaustion itself is not a merge, so it has no aim.
-    assert!(merge_aims(&loop_, Some(HOME), Path::new(CWD)).is_empty());
+    // What was not read may hold a merge aimed anywhere: the exhaustion is
+    // an unknown aim, even beside a known merge.
+    all_aimed_at(&loop_, MergeAim::Unknown);
+    let mixed = format!("gh pr merge 1 -R o/r; {loop_}");
+    let found = aims(&mixed);
+    assert!(found.contains(&repo("o/r")) && found.contains(&MergeAim::Unknown));
 }
 
 #[test]

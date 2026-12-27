@@ -326,12 +326,14 @@ pub(crate) enum MergeTarget {
 }
 
 /// The [`MergeTarget`] of every `gh pr merge` in `command`, in source order;
-/// empty when it executes none. `cwd` is the directory the command starts in.
+/// empty when it executes none and the analysis finished. `cwd` is the
+/// directory the command starts in.
 ///
 /// The repository is what `gh` would resolve there ([`target::gh_target`]) or
 /// what `--repo` names, and whether it is managed is [`is_managed`]: the rule
 /// `merge-pr.sh` is held to, so the guard's message and the script's refusal
-/// never disagree on a target. No permission is probed; only the message is
+/// never disagree on a target. A `--repo` target is managed if it is from
+/// either the merge's checkout or the session's. No permission is probed; only the message is
 /// chosen here, the merge is denied either way.
 pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
     use crate::role_tool_policy::command_match::MergeAim;
@@ -342,11 +344,21 @@ pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
     crate::role_tool_policy::command_match::merge_aims(command, home.as_deref(), cwd)
         .into_iter()
         .map(|aim| match aim {
-            MergeAim::Repo(text) => {
+            MergeAim::Repo(text, dir) => {
                 let Some(nwo) = target::nwo_from_repo_arg(&text) else {
                     return MergeTarget::Unknown;
                 };
-                classify_target(&session, session_origin.as_deref(), &nwo, format!("--repo {text}"))
+                let via = format!("--repo {text}");
+                // `merge-pr.sh` may be run where the merge would have run or
+                // from the session: either checkout managing it is a route.
+                if let Some(path) = dir {
+                    let checkout = checkout_root(&path);
+                    let origin = target::origin_nwo(&target::read_remotes(&checkout));
+                    if is_managed(&checkout, origin.as_deref(), &nwo) {
+                        return MergeTarget::Managed { nwo, via };
+                    }
+                }
+                classify_target(&session, session_origin.as_deref(), &nwo, via)
             }
             MergeAim::Dir(path) => {
                 let remotes = target::read_remotes(&path);

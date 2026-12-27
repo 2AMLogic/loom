@@ -8,7 +8,8 @@
 //! redirect sends the agent to a tool that always says no. The lexer records
 //! each merge's aim so the guard can say that instead:
 //!
-//! - [`MergeAim::Repo`]: `--repo`/`-R` with a plain literal value, as written.
+//! - [`MergeAim::Repo`]: `--repo`/`-R` with a plain literal value, as written,
+//!   and the directory the merge runs in when that was followed too.
 //! - [`MergeAim::Dir`]: no such flag, and the directory the merge runs in was
 //!   followed from the session's `cwd` through literal `cd`s that surely ran
 //!   by the time the merge does. The `&&`/`||` chain a `cd` sits in is read
@@ -28,6 +29,9 @@
 //! and again by the generated-text scan, which knows no position. Both views
 //! must agree, which they do exactly when the payload's `cd` is absolute.
 //!
+//! An analysis that ran out of budget adds merge aims of unknown
+//! value: what it did not read may hold a merge aimed anywhere.
+//!
 //! This chooses a message; it is not a gate. Every merge is denied whatever
 //! its aim, so a wrong aim can only pick the wrong message. A followed `cd`
 //! is read as having run and succeeded; what is not modelled is a `cd` that
@@ -40,7 +44,8 @@ use super::{
 };
 
 /// Evidence of a live `gh pr merge` aimed by `--repo`/`-R`: the flag's value,
-/// as written, follows.
+/// as written, follows, then a space and the directory when it is known (the
+/// value is [`is_plain`], so it holds no space).
 const AIM_REPO: &str = "gh-pr-merge --repo ";
 
 /// Evidence of a live `gh pr merge` aimed at whatever `gh` resolves from a
@@ -64,8 +69,9 @@ pub(super) enum Dir {
 /// Where one `gh pr merge` the command line would execute is aimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeAim {
-    /// `--repo`/`-R`, with a plain literal value as written.
-    Repo(String),
+    /// `--repo`/`-R`, with a plain literal value as written, and the directory
+    /// the merge runs in (`None` when it could not be followed).
+    Repo(String, Option<PathBuf>),
     /// No such flag; the directory the merge runs in, followed from the
     /// session's `cwd` through literal `cd`s.
     Dir(PathBuf),
@@ -84,7 +90,10 @@ pub(super) fn aim(
     dir: &Dir,
 ) -> String {
     match gh_repo_arg(rest, substituted, subcommands) {
-        Ok(Some(text)) => format!("{AIM_REPO}{text}"),
+        Ok(Some(text)) => match dir {
+            Dir::Known(path) => format!("{AIM_REPO}{text} {}", path.display()),
+            Dir::Unknown => format!("{AIM_REPO}{text}"),
+        },
         Ok(None) => match dir {
             Dir::Known(path) => format!("{AIM_DIR}{}", path.display()),
             Dir::Unknown => GH_PR_MERGE.to_string(),
@@ -93,15 +102,18 @@ pub(super) fn aim(
     }
 }
 
-/// The aim a hit records: `None` for anything but a live merge.
+/// The aim a hit records: `None` for anything but a merge hit.
 pub(super) fn parse(hit: &Hit) -> Option<MergeAim> {
-    if hit.capability != GH_PR_MERGE || hit.evidence == ANALYSIS_BUDGET_EXHAUSTED {
+    if hit.capability != GH_PR_MERGE {
         return None;
     }
-    Some(if hit.evidence == GH_PR_MERGE {
+    Some(if [GH_PR_MERGE, ANALYSIS_BUDGET_EXHAUSTED].contains(&hit.evidence.as_str()) {
         MergeAim::Unknown
     } else if let Some(text) = hit.evidence.strip_prefix(AIM_REPO) {
-        MergeAim::Repo(text.to_string())
+        match text.split_once(' ') {
+            Some((repo, path)) => MergeAim::Repo(repo.to_string(), Some(PathBuf::from(path))),
+            None => MergeAim::Repo(text.to_string(), None),
+        }
     } else if let Some(path) = hit.evidence.strip_prefix(AIM_DIR) {
         MergeAim::Dir(PathBuf::from(path))
     } else {
