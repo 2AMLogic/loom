@@ -1131,6 +1131,8 @@ life_case "the fallback call returns the valid cached token" 3110 503 ghs_cached
 life_case "an expired token is replaced" -60 200 ghs_new --min-life 3120
 life_case "an expired token is never returned when the mint is refused" -60 503 error
 life_case "a malformed --min-life is refused" 3180 200 error --min-life soon
+life_case "--no-mint returns the valid cached token" 3110 200 ghs_cached --no-mint
+life_case "--no-mint never replaces an expired token" -60 200 error --no-mint
 
 unset -f curl github_app_jwt life_case
 unset LIFE_CODE

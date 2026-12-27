@@ -60,7 +60,7 @@ fn printable(token: &str) -> bool {
 // --- In the seat ---
 
 /// Put the job's current token in this process's environment. Called first
-/// thing in `main`, before any thread exists.
+/// thing by the binary, before any thread could read the environment.
 pub(crate) fn adopt() {
     if let Some((token, digest)) = newer(&|name| std::env::var(name).ok()) {
         std::env::set_var(forge_auth::TOKEN_ENV, token);

@@ -1,13 +1,14 @@
 //! Early renewal of the published writer token, so a seat job starts with a
 //! long-lived one (#17932).
 //!
-//! A job carries the token its launch read from the published directory until
-//! it ends. `github-app-token.sh` reuses a cached token down to its last 10
-//! minutes, so a job could start on a token about to expire and lose every
-//! later GitHub call to `401`. Everything that publishes a writer mints
-//! through [`super::RealGithubAppMinter`], which asks here for a token with
-//! at least [`publish_min_life`] left. Other callers of the script (readers,
-//! CLI reads) keep its 10-minute window and hit the cache this keeps fresh.
+//! A job starts with the token its launch read from the published directory,
+//! and only a seat image with #17933 can be sent a newer one.
+//! `github-app-token.sh` reuses a cached token down to its last 10 minutes, so
+//! a job could start on a token about to expire and lose every later GitHub
+//! call to `401`. Everything that publishes a writer mints through
+//! [`super::RealGithubAppMinter`], which asks here for a token with at least
+//! [`publish_min_life`] left. Other callers of the script (readers, CLI reads)
+//! keep its 10-minute window and hit the cache this keeps fresh.
 //!
 //! Mint rate, per owner and host (one token cache): a mint happens only once
 //! the cached token has under 52 of its 60 minutes left, so the 5-minute tick
@@ -43,37 +44,39 @@ pub const fn publish_min_life() -> Duration {
 }
 
 /// A token for `owner_repo` with [`publish_min_life`] left, renewed if the
-/// cached one has less. When it cannot be renewed (or another caller holds the
-/// renewal past the mint timeout) the answer is the script's ordinary one: a
-/// cached token with over 10 minutes left is still used, exactly as before
-/// #17932.
+/// cached one has less. When it cannot be renewed the answer is the script's
+/// ordinary one: a cached token with over 10 minutes left is still used,
+/// exactly as before #17932. That retry can mint (an empty or expired cache),
+/// so it runs under the same lock as the renewal. A caller that waits past the
+/// mint timeout for the lock gets the cached token or an error, never a mint.
 pub(super) fn mint(minter: &RealGithubAppMinter, owner_repo: &str) -> GithubAppOutcome {
     let lock = lock_path(owner_repo);
-    mint_locked(minter, owner_repo, lock.as_deref())
+    let wait = super::resolve_github_app_mint_timeout(&minter.cwd);
+    mint_locked(minter, owner_repo, lock.as_deref(), wait)
 }
 
 fn mint_locked(
     minter: &RealGithubAppMinter,
     owner_repo: &str,
     lock: Option<&Path>,
+    wait: Duration,
 ) -> GithubAppOutcome {
-    let ordinary = || minter.run_script(owner_repo, &[], GITHUB_APP_MINT_ATTEMPTS);
-    let wait = super::resolve_github_app_mint_timeout(&minter.cwd);
-    let Ok(held) = acquire(lock, wait) else {
-        return ordinary();
+    let script = |flags: &[&str], attempts| minter.run_script(owner_repo, flags, attempts);
+    // Held until return, so no other caller mints during the retry below.
+    let Ok(_held) = acquire(lock, wait) else {
+        return script(&["--no-mint"], GITHUB_APP_MINT_ATTEMPTS);
     };
     let min_life = publish_min_life().as_secs().to_string();
-    // One attempt: `ordinary` below is the retry.
-    let renewed = minter.run_script(owner_repo, &["--min-life", &min_life], 1);
-    drop(held);
+    // One attempt: the ordinary call below is the retry.
+    let renewed = script(&["--min-life", &min_life], 1);
     let GithubAppOutcome::Error(reason) = renewed else {
         return renewed;
     };
-    let outcome = ordinary();
+    let outcome = script(&[], GITHUB_APP_MINT_ATTEMPTS);
     if let GithubAppOutcome::Minted { expires_at, .. } = &outcome {
         log::warn!(
-            "credential_preflight: could not renew the writer token for {owner_repo} early \
-             ({reason}); the valid cached one (expires {expires_at}) stays in use — #17932"
+            "credential_preflight: the early renewal of the writer token for {owner_repo} \
+             failed ({reason}); publishing the ordinary one (expires {expires_at}) — #17932"
         );
     }
     outcome
