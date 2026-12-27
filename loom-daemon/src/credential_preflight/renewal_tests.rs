@@ -7,7 +7,7 @@ use super::*;
 
 /// A stand-in for `github-app-token.sh get-token`. `life` holds the cached
 /// token's remaining seconds; a mint sets it to 3600 and is counted in
-/// `mints`, unless `refuse` exists.
+/// `mints`, unless `refuse` exists. `fail-once` fails one call that would mint.
 fn fake(dir: &Path, life: u64) -> RealGithubAppMinter {
     let script = dir.join("fake.sh");
     std::fs::write(dir.join("life"), life.to_string()).unwrap();
@@ -19,6 +19,15 @@ need=600
 [[ "$2" == --min-life ]] && need="$3"
 life=$(cat life)
 if (( life < need )); then
+  if [[ "$2" == --no-mint ]]; then
+    echo '{"status":"error","message":"minting is off"}'
+    exit 0
+  fi
+  if rm fail-once 2>/dev/null; then
+    sleep 0.2
+    echo '{"status":"error","message":"transient"}'
+    exit 0
+  fi
   if [[ -e refuse ]]; then
     echo '{"status":"error","message":"mint refused"}'
     exit 0
@@ -50,7 +59,8 @@ fn token(outcome: &GithubAppOutcome) -> &str {
 }
 
 fn run(minter: &RealGithubAppMinter) -> GithubAppOutcome {
-    mint_locked(minter, "acme/widget", Some(&minter.cwd.join("lock")))
+    let wait = Duration::from_secs(60);
+    mint_locked(minter, "acme/widget", Some(&minter.cwd.join("lock")), wait)
 }
 
 #[test]
@@ -99,6 +109,35 @@ fn concurrent_callers_mint_once() {
         }
     });
     assert_eq!(mints(dir.path()), 1);
+}
+
+/// The retry after a failed renewal mints under the same lock, so a second
+/// caller finds that token instead of minting its own.
+#[test]
+fn a_failed_first_attempt_still_mints_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let minter = fake(dir.path(), 0);
+    std::fs::write(dir.path().join("fail-once"), "").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| assert_eq!(token(&run(&minter)), "t3600"));
+        }
+    });
+    assert_eq!(mints(dir.path()), 1);
+}
+
+#[test]
+fn a_caller_that_times_out_on_the_lock_never_mints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock");
+    let _held = FileLock::try_lock_exclusive(&path).unwrap().unwrap();
+    let timed_out = |life| {
+        let minter = fake(dir.path(), life);
+        mint_locked(&minter, "acme/widget", Some(&path), Duration::ZERO)
+    };
+    assert_eq!(token(&timed_out(1200)), "t1200");
+    assert_eq!(timed_out(0), GithubAppOutcome::Error("minting is off".into()));
+    assert_eq!(mints(dir.path()), 0);
 }
 
 #[test]

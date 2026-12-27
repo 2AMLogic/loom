@@ -88,6 +88,9 @@ pub(super) struct ExecAuth {
     /// The owner of the GitHub repository the lookup was made for, lowercased;
     /// `None` when no lookup applied (a forwarded token, another forge).
     owner: Option<String>,
+    /// The process environment carries its own GitHub token, which the exec
+    /// forwards unread.
+    ambient: bool,
 }
 
 impl ExecAuth {
@@ -159,7 +162,10 @@ impl ExecAuth {
             .iter()
             .any(|name| env(name).is_some_and(|v| !v.is_empty()));
         if has_token {
-            return Self::forwarded(names);
+            return Self {
+                ambient: true,
+                ..Self::forwarded(names)
+            };
         }
         let gh_host = env("GH_HOST")
             .and_then(|v| v.into_string().ok())
@@ -189,6 +195,7 @@ impl ExecAuth {
             primary,
             primary_source,
             owner: Some(owner),
+            ambient: false,
             names,
         }
     }
@@ -206,6 +213,7 @@ impl ExecAuth {
             primary: None,
             primary_source: NO_PRIMARY_ROOT,
             owner: None,
+            ambient: false,
         }
     }
 
@@ -220,10 +228,18 @@ impl ExecAuth {
     }
 
     /// One log line with the remaining life, in whole minutes, of the token
-    /// this job starts with (#17932); `None` when this host resolved none.
+    /// this job starts with (#17932); `None` when this host resolved none and
+    /// forwards none. A token from the environment has no known expiry.
     /// Never the token, and "unknown" unless a sidecar bound to these exact
     /// bytes states the expiry.
     pub(super) fn job_start_life(&self, now: SystemTime) -> Option<String> {
+        if self.ambient {
+            return Some(
+                "GitHub token forwarded from the environment at job start: \
+                 an unknown remaining life"
+                    .to_owned(),
+            );
+        }
         let token = self.secret.as_deref()?;
         let owner = self.owner.as_deref().unwrap_or("?");
         let left = self
@@ -757,6 +773,10 @@ pub(crate) const NO_PRIMARY_ROOT: &str = "none";
 /// refreshes (the reader pool's `<app-id>/` subdirectories keep the directory
 /// itself looking live), while the live writer token sits in `.loom/gh-config`.
 /// Returning the leftover first handed every exec for that owner a dead token.
+///
+/// A leftover that is merely short-lived must not win either (#17932): when the
+/// first usable candidate has under [`JOB_START_MIN_LIFE`] left, a later one
+/// proven to have that much is chosen instead. With none, the first stays.
 fn config_dir_for(
     workspace: &Path,
     primary: Option<&Path>,
@@ -801,7 +821,8 @@ fn config_dir_for(
                 .map(|d| (Source::PrimaryRoot, d)),
         )
         .chain(root_owned(workspace).map(|d| (Source::WorkspaceRoot, d)));
-    // The first candidate whose token is not provably dead wins. A directory
+    // The first candidate whose token is not provably dead wins, unless it is
+    // provably short-lived and a later one is provably not. A directory
     // that is merely present is NOT enough (#14435): `gh-config-by-owner/
     // <owner>/hosts.yml` outlives its token whenever nothing refreshes it
     // (the workspace-root owner's live token is in `.loom/gh-config`), and
@@ -811,12 +832,24 @@ fn config_dir_for(
         expired: Vec::new(),
     };
     for (source, dir) in candidates {
-        if token_expired(&dir, now) {
-            choice.expired.push((dir, source));
-            continue;
+        match token_life(&dir, now) {
+            Some(left) if left < crate::forge_identity::READER_MIN_REMAINING => {
+                choice.expired.push((dir, source));
+            }
+            Some(left) if left >= JOB_START_MIN_LIFE => {
+                choice.dir = Some((dir, source));
+                break;
+            }
+            // Short-lived: kept unless a later one is proven long-lived.
+            Some(_) => {
+                choice.dir.get_or_insert((dir, source));
+            }
+            None if choice.dir.is_none() => {
+                choice.dir = Some((dir, source));
+                break;
+            }
+            None => {}
         }
-        choice.dir = Some((dir, source));
-        break;
     }
     choice
 }
@@ -828,19 +861,14 @@ struct DirChoice {
     expired: Vec<(PathBuf, Source)>,
 }
 
-/// `true` only when `dir`'s `identity.json` sidecar PROVES the token expired
-/// (or inside [`READER_MIN_REMAINING`] of it). A directory with no readable
-/// sidecar is unknown, not expired: it keeps the pre-sidecar behaviour.
-fn token_expired(dir: &Path, now: SystemTime) -> bool {
-    let Some(side) = crate::forge_identity::read_sidecar(dir) else {
-        return false;
-    };
-    let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&side.expires_at) else {
-        return false;
-    };
+/// The life left in `dir`'s token, zero once past, as its `identity.json`
+/// sidecar states it. `None` with no readable sidecar: unknown, not expired,
+/// which keeps the pre-sidecar behaviour.
+fn token_life(dir: &Path, now: SystemTime) -> Option<Duration> {
+    let side = crate::forge_identity::read_sidecar(dir)?;
+    let exp = chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok()?;
     let exp: SystemTime = exp.with_timezone(&chrono::Utc).into();
-    exp.duration_since(now)
-        .map_or(true, |left| left < crate::forge_identity::READER_MIN_REMAINING)
+    Some(exp.duration_since(now).unwrap_or_default())
 }
 
 /// `hosts.yml`'s mtime under a published owner dir. A metadata error reads as
@@ -1447,6 +1475,29 @@ mod tests {
         assert!(auth.resolved());
         assert!(!auth.expired());
         assert_eq!(seen.borrow().as_deref(), Some(live.as_path()));
+
+        // #17932: both live, but the leftover is about to expire.
+        let chosen = |stale_left: u64, live_left: Option<u64>| {
+            let at = |left: u64| {
+                chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(left))
+                    .to_rfc3339()
+            };
+            write_sidecar(&stale, &at(stale_left));
+            write_sidecar(&live, &live_left.map_or("2020-01-01T00:00:00Z".into(), at));
+            ExecAuth::resolve_with_root(
+                ws.path(),
+                "https://github.com/rootowner14435/second",
+                &env_of(&[]),
+                &read,
+                Some(ws.path()),
+            );
+            seen.borrow().clone().unwrap()
+        };
+        assert_eq!(chosen(599, Some(3299)), live, "the long-lived writer wins");
+        assert_eq!(chosen(3000, Some(3299)), stale, "enough life keeps the order");
+        // Renewal failed: the usable short-lived token is still forwarded.
+        assert_eq!(chosen(599, Some(1200)), stale, "both short keeps the order");
+        assert_eq!(chosen(599, None), stale, "nothing else is usable");
     }
 
     /// #14936 review: an expired `PrimaryOwner` directory AHEAD of a fresh but
@@ -2387,6 +2438,14 @@ mod tests {
         // Bytes the sidecar does not describe have no known expiry.
         let other = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| Some("ghs_x".into()));
         assert!(other.job_start_life(expiry).unwrap().contains("unknown"));
+        // A token from the environment is forwarded unread, its life unknown.
+        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            let env = env_of(&[(name, TOKEN)]);
+            let never = |_: &Path| -> Option<String> { panic!("read a credential") };
+            let ambient = ExecAuth::resolve_with(ws.path(), &repo, &env, &never);
+            let line = ambient.job_start_life(expiry).unwrap();
+            assert!(line.contains("unknown") && !line.contains(TOKEN), "{line}");
+        }
         // Nothing resolved here, nothing to state.
         let none = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| None);
         assert_eq!(none.job_start_life(expiry), None);

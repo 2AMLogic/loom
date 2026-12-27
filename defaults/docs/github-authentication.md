@@ -380,9 +380,11 @@ The writer token the daemon *publishes* is renewed earlier, once it has less
 than 52 minutes left (#17932). A private-clone seat job carries the published
 token until it ends, so this gives a new job at least 45 minutes: 45, plus the
 5-minute tick, plus 2 minutes of slack. That is about 6 mints an hour per owner
-and host. If renewal fails, the valid published token stays in use. Each job
-logs what it started with: `GitHub token for <owner> at job start: <n> min left`.
-Nothing renews the token during a job.
+and host. If renewal fails, the valid published token stays in use. When one
+owner has two published writer copies and the first has under 45 minutes left,
+a job takes the one that has 45. Each job logs what it started with:
+`GitHub token for <owner> at job start: <n> min left` (a token forwarded from
+the environment has an unknown life). Nothing renews the token during a job.
 
 **Delivery mechanism (#4458).** Earlier releases exported the minted token as
 this process's own `GH_TOKEN` on every refresh — a `std::env::set_var` from a

@@ -67,6 +67,8 @@
 #   ./github-app-token.sh get-token --min-life SECONDS OWNER/REPO
 #                                     # reuses the cache only with that much
 #                                     # life left (default and least: 600)
+#   ./github-app-token.sh get-token --no-mint OWNER/REPO
+#                                     # the reusable cached token or an error
 #   ./github-app-token.sh scoped-token OWNER/REPO  # narrow mint: one repo,
 #                                                  # Contents read, evidence
 #                                                  # paired (#14716); never
@@ -541,7 +543,7 @@ _gh_app_emit_unconfigured() {
   jq -cn --arg status "$status" --arg message "$_GH_APP_LAST_ERROR" '{status:$status, message:$message}'
 }
 
-# github_app_get_token <owner/repo> [force] [min_life] -> echoes a valid installation
+# github_app_get_token <owner/repo> [force] [min_life] [no_mint] -> echoes a valid installation
 # token on stdout, minting or reusing the cache as needed. On success also sets
 # GITHUB_APP_INSTALLATION_ID and GITHUB_APP_TOKEN_EXPIRES_AT (non-secret).
 # Returns 1 (with $_GH_APP_LAST_ERROR set) on any failure -- callers MUST
@@ -562,9 +564,10 @@ _gh_app_emit_unconfigured() {
 # recovery is shared with every later caller on this host rather than being
 # re-paid per call site.
 #
-# `min_life` is the _github_app_needs_remint threshold in seconds.
+# `min_life` is the _github_app_needs_remint threshold in seconds. A non-empty
+# `no_mint` fails instead of minting (#17932).
 github_app_get_token() {
-  local nwo="$1" force="${2:-}" min_life="${3:-600}"
+  local nwo="$1" force="${2:-}" min_life="${3:-600}" no_mint="${4:-}"
   local owner="${nwo%%/*}"
   if [[ -z "$owner" || "$owner" == "$nwo" ]]; then
     # Keep the legacy ordering: an unconfigured host reports "not configured".
@@ -605,6 +608,11 @@ github_app_get_token() {
       echo "$token"
       return 0
     fi
+  fi
+
+  if [[ -n "$no_mint" ]]; then
+    _GH_APP_LAST_ERROR="no reusable cached token for installation ${installation_id}, and minting is off"
+    return 1
   fi
 
   local mint_resp
@@ -679,10 +687,12 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       # Options may appear before or after the owner/repo argument (#6074).
       _gh_app_force=""
       _gh_app_min_life="600"
+      _gh_app_no_mint=""
       _nwo=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --force) _gh_app_force="force" ;;
+          --no-mint) _gh_app_no_mint="no-mint" ;;
           --min-life)
             _gh_app_min_life="${2:-}"
             if [[ ! "$_gh_app_min_life" =~ ^[1-9][0-9]{0,5}$ ]]; then
@@ -722,7 +732,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       # `$( )` would kill the error variable again and the envelope would
       # report an empty message (#14680 review).
       _gh_app_out=$(
-        if github_app_get_token "$_nwo" "$_gh_app_force" "$_gh_app_min_life"; then
+        if github_app_get_token "$_nwo" "$_gh_app_force" "$_gh_app_min_life" "$_gh_app_no_mint"; then
           # The App id is read HERE, from the selection that minted: the
           # parent shell's own resolve may name an earlier writer (#17921).
           printf '%s\n%s\n%s\nok' "$GITHUB_APP_INSTALLATION_ID" "$_GH_APP_ID" "$GITHUB_APP_TOKEN_EXPIRES_AT"
@@ -793,7 +803,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
           '{status:"error", message:("scoped mint response for installation " + $installation_id + " did not include a token and repository ids")}'
       ;;
     *)
-      echo "Usage: github-app-token.sh {status|get-token [--force] [--min-life SECONDS] OWNER/REPO|scoped-token OWNER/REPO}" >&2
+      echo "Usage: github-app-token.sh {status|get-token [--force] [--min-life SECONDS] [--no-mint] OWNER/REPO|scoped-token OWNER/REPO}" >&2
       exit 64
       ;;
   esac
