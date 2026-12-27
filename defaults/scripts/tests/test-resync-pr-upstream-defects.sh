@@ -153,9 +153,9 @@ JUDGE_MD="$WORKDIR/judge-bundle.md"
 DOCTOR_MD="$WORKDIR/doctor-bundle.md"
 JUDGE_SKILL="$WORKDIR/judge-skill-bundle.md"
 DOCTOR_SKILL="$WORKDIR/doctor-skill-bundle.md"
-cat "$JUDGE_RAW_MD" "$PROMPT_DIR/judge-rebase.md" > "$JUDGE_MD"
+cp "$JUDGE_RAW_MD" "$JUDGE_MD"
 cat "$DOCTOR_RAW_MD" "$PROMPT_DIR/doctor-worktree.md" "$PROMPT_DIR/doctor-resync-gate.md" > "$DOCTOR_MD"
-cat "$JUDGE_RAW_SKILL" "$SKILLS_DIR/loom-judge/references/judge-rebase.md" > "$JUDGE_SKILL"
+cp "$JUDGE_RAW_SKILL" "$JUDGE_SKILL"
 cat "$DOCTOR_RAW_SKILL" "$SKILLS_DIR/loom-doctor/references/doctor-worktree.md" "$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md" > "$DOCTOR_SKILL"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
