@@ -22,8 +22,9 @@
   against those files' added/removed lines; every hit must match, and the PR
   needs at least one. The kept set still applies to **every** changed file.
   Such a class is **never eligible for the `merge-risk` criterion**: the PR
-  still goes through the four-axis judgment. It implies `coversCriticalFiles`;
-  any other value is malformed and the entry is skipped in both criteria. Use
+  still goes through the four-axis judgment. It implies `coversCriticalFiles`.
+  `false` or absent keeps whole-PR matching; any other value is malformed and
+  the entry is skipped in both criteria. Use
   it for the common mixed PR: one workflow file plus docs or scripts, held
   only by the workflow file.
 - `additiveMigrations` (#13102, optional, default `false`) — makes the class a
@@ -34,7 +35,8 @@
   vocabulary). Any other outcome leaves the kept-set hold as today, and every
   other kept-set pattern still applies to every changed file. The waiver is
   recorded in the pre-merge comment's critical-file bullet (scope `critical,
-  additive-migrations waiver`).
+  additive-migrations waiver`). A non-boolean value is malformed, as for
+  `criticalFilesOnly`.
 - `lockedDepsOnly` (2am#6942 ruling 2026-11-07, optional, default `false`) — a
   `criticalFilesOnly` class that covers a `Cargo.toml` critical-file hit **only
   when** `loom-daemon forge locked-deps-only <pr>` exits 0: the
@@ -44,7 +46,8 @@
   never sees `Cargo.lock`; every hit it covers must be a `Cargo.toml`. A
   non-zero exit, a forge error or an older daemon without the verb leaves the
   hold as today, and the kept set is untouched. The waiver is recorded the same
-  way (scope `critical, locked-deps-only waiver`).
+  way (scope `critical, locked-deps-only waiver`). A non-boolean value is
+  malformed, as for `criticalFilesOnly`.
 - `excludeFilePatterns` (#12528, optional) — globs, matched like
   `filePatterns`. A PR with **any** changed file matching one is disqualified
   from the class (e.g. `.github/workflows/*publish*`, `*release*`,

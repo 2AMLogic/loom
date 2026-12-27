@@ -599,34 +599,30 @@ closed. Everything else is unchanged: the other `merge-risk` axes, `critical-fil
 `judge-approval`, `ci-green` and the ratification hold still run, a standing-authorization class
 still cannot waive the kept set, and `KEPT_SET_PATTERNS` stays hardcoded (no config key).
 
-It is eligible only when **all** hold, each read live in this pass; the rules
-live once in `loom-daemon forge resync-waiver`, whose `RESYNC_WAIVER_REASON`
-names the first one a PR fails:
+The rules live once in `loom-daemon forge resync-waiver`. Its result decides eligibility, and its
+`RESYNC_WAIVER_REASON` names the first rule a PR fails; explain a hold with that reason, not with
+your own reading of the files. The PR title fixes which of two kinds is proved, and nothing else
+the PR carries can name another proof source:
 
-- the PR title is `chore(loom): resync installed Loom to v<X.Y.Z>`, or, for the Repo Skills
-  variant (#13435, operator ruling 2026-11-01), `Bump Repo Skills <from> -> <X.Y.Z>` /
-  `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against the
-  canonical Repo Skills release source `2AMLogic/repo` (#17470). The proof source is fixed by
-  the PR's kind: nothing the PR itself carries — its title, its files, its install metadata —
-  can name another;
-- every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
-  co-owned files a resync rewrites through a managed block, `.github/labels.yml` and
-  `.gitignore`, each proved to be exactly the resync's own rewrite of the base (#16325). A
-  merge-gate path (`champion*`, `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`,
-  comment-trust files, `config.json`) is byte-checked like any kept-set file, and the tag must
-  additionally be a published, non-draft release upstream (operator ruling 2026-11-17,
-  #13982). The gate never waives a change to itself (#12945). A file under
-  `.loom/scripts/tests/` is not a gate path, since no merge path sources it: it is compared byte-for-byte like any kept-set file (#13486);
-- `.loom/install-metadata.json` at the PR head has `loom_version` equal to `<X.Y.Z>`, and
-  `refs/tags/v<X.Y.Z>` exists in `2AMLogic/loom`;
-- the files read is complete (count equals `changed_files`) and at least one changed file is a
-  kept-set path;
-- **every** kept-set file is `added` or `modified` and maps to a `defaults/` counterpart
-  through the installer's own copy lines, and its head blob SHA equals that counterpart's
-  blob SHA at the tag. A removal, rename or copy, a file the installer renders, or a kept-set
-  path with no counterpart (`.claude/settings.json`, `.githooks/*`, `.loom/config.json`)
-  holds;
-- the PR head did not move while it was read.
+| | Loom resync | Repo Skills bump (#13435) |
+|---|---|---|
+| Title | `chore(loom): resync installed Loom to v<X.Y.Z>` | `Bump Repo Skills <from> -> <X.Y.Z>` or `chore(repo-skills): ... v<X.Y.Z>` |
+| Version at the PR head | `loom_version` in `.loom/install-metadata.json` | `version` in `.claude/skills/repo/install-metadata.json` |
+| Tag `v<X.Y.Z>` and file proof from | `2AMLogic/loom` | `2AMLogic/repo`, the canonical Repo Skills release source (#17470) |
+| Merge-gate path (`champion*`, `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`, comment-trust files, `config.json`) | byte-checked, and the tag must be a published, non-draft release (#13982); a file under `.loom/scripts/tests/` is not a gate path and is compared byte-for-byte like any kept-set file (#13486) | **always holds**, even when its bytes match |
+
+For both kinds, **all** of these must also hold, each read live in this pass:
+
+- every changed file is in that kind's install set (Loom: chiefly `.loom/`, `.claude/`,
+  `.agents/skills/`; Repo Skills: its own `repo` paths, `.claude/settings.json`, `.gitignore`,
+  `CLAUDE.md`);
+- the files read is complete, at least one changed file is a kept-set path, and the PR head did
+  not move while it was read;
+- every kept-set file is `added` or `modified` and byte-identical (blob SHA) to its counterpart
+  at the tag, mapped through the installer's own copy lines. A removal, rename or copy, a file
+  the installer renders, or a path with no counterpart holds. For a Loom resync only, a few
+  co-owned files (`.github/labels.yml`, `.gitignore`, the hook wiring) are instead proved to be
+  exactly the installer's own rewrite of the base (#16325).
 
 The Repo Skills reference guides (#17467) map through the same installer's own lines, which
 name no other `.agents/skills/repo*` destination:
