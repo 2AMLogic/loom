@@ -59,8 +59,9 @@ fn printable(token: &str) -> bool {
 
 // --- In the seat ---
 
-/// Put the job's current token in this process's environment. Called first
-/// thing by the binary, before any thread could read the environment.
+/// Put the job's current token in this process's environment. Called before
+/// the binary does any work of its own, so nothing reads the environment
+/// while it is set; the async runtime's idle threads already exist.
 pub(crate) fn adopt() {
     if let Some((token, digest)) = newer(&|name| std::env::var(name).ok()) {
         std::env::set_var(forge_auth::TOKEN_ENV, token);
@@ -131,7 +132,9 @@ pub(super) fn receive(dir: &Path) -> Result<()> {
     store(dir, &token)
 }
 
-/// Replace the token file in `dir`, which must be the running job's own.
+/// Replace the token file in `dir`: any existing directory private to this
+/// user. Where it is, is not checked here, only by [`JobDir::create`]; the
+/// job's user can write its own directories anyway.
 fn store(dir: &Path, token: &str) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     if !printable(token) {

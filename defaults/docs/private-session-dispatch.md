@@ -780,7 +780,8 @@ a lease, and a process that calls `/usr/bin/gh` directly or runs with
 the log says to recreate it. The `job_token_renewal` field of `private-workspace
 capabilities` marks an image that has this: when a delivery fails, a readable
 report without the field means an old image, and no readable report means the
-host tries again.
+host tries again. An image older than `capabilities` itself never gives a
+report, so there the host tries each minute and logs the failure once.
 
 ## Rebinding a registration after a repository transfer
 

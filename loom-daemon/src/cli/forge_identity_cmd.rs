@@ -39,7 +39,13 @@ pub(super) fn workspace_of(start: &Path) -> PathBuf {
         .unwrap_or_else(|| start.to_path_buf())
 }
 
-fn mint_as(ws: &Path, identity: &Identity, repo: &str, force: bool) -> GithubAppOutcome {
+fn mint_as(
+    ws: &Path,
+    identity: &Identity,
+    repo: &str,
+    access: &str,
+    force: bool,
+) -> GithubAppOutcome {
     let Some(script_path) = crate::credential_preflight::resolve_github_app_script(ws) else {
         return GithubAppOutcome::Error("github-app-token.sh not found in this workspace".into());
     };
@@ -50,6 +56,8 @@ fn mint_as(ws: &Path, identity: &Identity, repo: &str, force: bool) -> GithubApp
     };
     if force {
         minter.mint_forced(repo)
+    } else if access == "write" {
+        minter.mint_writer(repo)
     } else {
         minter.mint(repo)
     }
@@ -120,19 +128,21 @@ fn token_report(repo: &str, access: &str, force: bool) -> Option<Value> {
     let mut fallback_reason = None;
     if access == "read" {
         match forge_identity::reader_for(&roster, repo) {
-            Some(reader) => match minted_json(mint_as(&ws, reader, repo, force), reader, "read") {
-                Ok(v) => return Some(v),
-                Err(reason) => {
-                    fallback_reason =
-                        Some(format!("reader {} could not mint: {reason}", reader.app_id))
+            Some(reader) => {
+                match minted_json(mint_as(&ws, reader, repo, "read", force), reader, "read") {
+                    Ok(v) => return Some(v),
+                    Err(reason) => {
+                        fallback_reason =
+                            Some(format!("reader {} could not mint: {reason}", reader.app_id))
+                    }
                 }
-            },
+            }
             None => fallback_reason = Some("no reader configured".to_string()),
         }
     }
     let owner = repo.split_once('/').map_or(repo, |(o, _)| o);
     let writer = forge_identity::writer_for_owner(&roster, owner)?;
-    match minted_json(mint_as(&ws, writer, repo, force), writer, "write") {
+    match minted_json(mint_as(&ws, writer, repo, "write", force), writer, "write") {
         Ok(mut v) => {
             if let Some(r) = fallback_reason {
                 v["fallback_reason"] = json!(r);
@@ -381,7 +391,7 @@ pub(crate) fn may_write(repo: Option<String>) -> Result<()> {
         repo.as_deref(),
         &crate::write_scope::default_gh(),
         &ws,
-        &|identity, nwo| mint_as(&ws, identity, nwo, false),
+        &|identity, nwo| mint_as(&ws, identity, nwo, "write", false),
     );
     match verdict {
         crate::write_scope::Verdict::Allow(nwo) => {
