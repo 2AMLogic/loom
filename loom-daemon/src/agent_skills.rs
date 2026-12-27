@@ -1504,6 +1504,10 @@ claude --print '/loom:sweep 42'
         assert!(!skill(&format!("---\nname: a\n---\n# T\n\n```\n{MARKER}\n```\n")));
         assert!(!skill(&format!("---\nname: a\n---\nsee {MARKER}\n{MARKER} x\n")));
         assert!(!skill(""));
+        // NUL bytes are content: UTF-16LE text holds no marker line.
+        let utf16: String = generated.chars().flat_map(|c| [c, '\0']).collect();
+        assert!(!skill(&utf16));
+        assert!(!page(&format!("{MARKER}\0\n")));
 
         // Each site is judged by its own line.
         assert!(!page(&generated));

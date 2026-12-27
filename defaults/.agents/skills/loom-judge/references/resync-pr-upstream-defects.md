@@ -295,20 +295,26 @@ _resync_agents_hooks_wiring() {
 # (agent_skill_is_generated in resync-installed.sh, #17962) and no looser: a
 # file that merely quotes the marker, in a fence or mid-line, is the
 # consumer's, and the installer never removes it. One trailing CR ends a line,
-# so a CRLF copy still qualifies.
+# so a CRLF copy still qualifies, and a final line needs no LF. NUL is mapped
+# to a byte that matches nothing (`read` would drop it), and stdin is drained
+# so a large blob's producer is not killed by SIGPIPE under pipefail.
 _resync_generated_skill_md() {
-  local line='' closed=0
-  IFS= read -r line || true
-  [[ "${line%$'\r'}" == "---" ]] || return 1
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    if [[ "$closed" -eq 1 ]]; then
-      [[ "$line" == '<!-- loom-managed-skill -->' ]]
-      return
+  local line="" closed=0 found=1
+  LC_ALL=C tr '\000' '\001' | {
+    IFS= read -r line || true
+    if [[ "${line%$'\r'}" == "---" ]]; then
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        if [[ "$closed" -eq 1 ]]; then
+          [[ "$line" == '<!-- loom-managed-skill -->' ]] && found=0
+          break
+        fi
+        [[ "$line" == "---" ]] && closed=1
+      done
     fi
-    [[ "$line" == "---" ]] && closed=1
-  done
-  return 1
+    cat > /dev/null # drain: an early exit would SIGPIPE the producer
+    return "$found"
+  }
 }
 
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
@@ -339,7 +345,7 @@ _resync_retired_skill() {
   done
   [[ "$valid" -eq 1 ]] || return 1
   _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
-  git -C "$root" cat-file blob "$base:$p" 2>/dev/null | _resync_generated_skill_md
+  ( set -o pipefail; git -C "$root" cat-file blob "$base:$p" 2>/dev/null | _resync_generated_skill_md )
 }
 
 # _resync_upstream_path <installed-path> <mappings...> -- print its defaults/

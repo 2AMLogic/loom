@@ -879,6 +879,10 @@ quote_shape() {
         inside)   printf -- '---\n%s\n---\n# Mine\n' "$MARKER" ;;
         genuine)  printf -- '---\nname: loom-old\n---\n%s\nskill\n' "$MARKER" ;;
         crlf)     printf -- '---\r\nname: loom-old\r\n---\r\n%s\r\nskill\r\n' "$MARKER" ;;
+        noeol)    printf -- '---\nname: loom-old\n---\n%s' "$MARKER" ;;
+        # NUL after every byte, as UTF-16LE encodes ASCII: no literal marker.
+        utf16)    quote_shape genuine | LC_ALL=C sed 's/./&~/g' | LC_ALL=C tr '~' '\000' ;;
+        nul)      printf -- '---\nname: loom-old\n---\n<!-- loom-managed\000-skill -->\n' ;;
     esac
 }
 SBASE_QUOTED="$SBASE"
@@ -913,7 +917,7 @@ done
 INSTALLER_MARKER="$(sed -n '/^AGENT_SKILL_MARKER=/p' "$RESYNC")"
 LANDING_MARKER="$(sed -n '/^AGENT_SKILL_MARKER=/p' "$LAND_RESYNC")"
 [[ -n "$INSTALLER_MARKER" && -n "$LANDING_MARKER" ]] || { echo "FATAL: could not read AGENT_SKILL_MARKER from every script" >&2; exit 1; }
-for shape in fence midline bare unclosed inside genuine crlf; do
+for shape in fence midline bare unclosed inside genuine crlf noeol utf16 nul; do
     a="$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape "$shape" | agent_skill_is_generated SKILL.md && echo yes || echo no)"
     b="$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; quote_shape "$shape" | generated_skill_md && echo yes || echo no)"
     c="$(eval "$CLASSIFIER_GENERATED"; quote_shape "$shape" | _resync_generated_skill_md && echo yes || echo no)"
@@ -922,6 +926,20 @@ for shape in fence midline bare unclosed inside genuine crlf; do
 done
 assert_eq yes "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape genuine | agent_skill_is_generated SKILL.md && echo yes || echo no)" "fixture: the genuine shape is generated"
 assert_eq no "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape fence | agent_skill_is_generated SKILL.md && echo yes || echo no)" "fixture: a fenced quote is not"
+for shape in noeol:yes utf16:no nul:no; do
+    assert_eq "${shape#*:}" "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape "${shape%:*}" | agent_skill_is_generated SKILL.md && echo yes || echo no)" "the installer's answer on ${shape%:*}, as the native predicate gives it"
+done
+# A blob far larger than any pipe buffer: the reader stops deciding after the
+# marker, and must still not kill its producer with SIGPIPE under pipefail.
+big_shape() { quote_shape genuine; head -c 1048576 /dev/zero | LC_ALL=C tr '\000' 'x'; }
+BIG_REPO="$WORKDIR/big-blob"; git init -q "$BIG_REPO"
+BIG_OID="$(big_shape | git -C "$BIG_REPO" hash-object -w --stdin)"
+assert_eq 0 "$(set -o pipefail; eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; git -C "$BIG_REPO" cat-file blob "$BIG_OID" | generated_skill_md; echo $?)" "the landing pipeline accepts a genuine blob larger than the pipe"
+assert_eq 0 "$(set -o pipefail; eval "$CLASSIFIER_GENERATED"; git -C "$BIG_REPO" cat-file blob "$BIG_OID" | _resync_generated_skill_md; echo $?)" "the classifier pipeline accepts a genuine blob larger than the pipe"
+big_shape > "$CS/.agents/skills/loom-old/SKILL.md"
+git -C "$CS" add -- .agents/skills/loom-old/SKILL.md
+git -C "$CS" commit -qm "base copy: larger than the pipe" >/dev/null 2>&1
+assert_eq PAYLOAD "$(set -o pipefail; sk_cls "$RM_OLD" "$OLD" "$(git -C "$CS" rev-parse main)")" "a base copy larger than the pipe -> PAYLOAD under pipefail"
 rm -rf "$REL7_QUOTED"
 
 # Fail closed on a diff base it cannot read.
@@ -1021,7 +1039,7 @@ echo "renamed entries (#17374)"
 RELR="$WORKDIR/release-rename"
 mkdir -p "$RELR/defaults/.agents/skills/loom-judge/references" "$RELR/defaults/scripts"
 # The generator's shape for both copies (#17962): the v0.20.125 move was of a
-genuine generated skill, whose marker follows its closed frontmatter.
+# genuine generated skill, whose marker follows its closed frontmatter.
 printf -- '---\nname: loom-judge\n---\n<!-- loom-managed-skill -->\n# judge\n' > "$RELR/defaults/.agents/skills/loom-judge/SKILL.md"
 printf '# judge reference\n' > "$RELR/defaults/.agents/skills/loom-judge/references/judge-reference.md"
 printf 'tool\n' > "$RELR/defaults/scripts/tool.sh"
@@ -1031,6 +1049,7 @@ HR="$WORKDIR/head-rename"
 mkdir -p "$HR/.agents/skills/loom-judge-reference" "$HR/.agents/skills/loom-custom" "$HR/.loom/scripts"
 printf -- '---\nname: loom-judge-reference\n---\n<!-- loom-managed-skill -->\n# judge reference\n' > "$HR/.agents/skills/loom-judge-reference/SKILL.md"
 printf '# consumer-authored skill\n' > "$HR/.agents/skills/loom-custom/SKILL.md"
+printf 'old status\n' > "$HR/.loom/scripts/status.sh"
 git -C "$HR" init -q
 git -C "$HR" add -A
 git -C "$HR" commit -q -m "base"

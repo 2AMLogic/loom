@@ -363,7 +363,9 @@ commit_fixture "$REPO5"
 # installer's own predicate, extracted verbatim, decides.
 AGENT_SKILL_IS_GENERATED="$(sed -n '/^agent_skill_is_generated() {$/,/^}$/p' "$SCRIPT")"
 [[ -n "$AGENT_SKILL_IS_GENERATED" ]] || { echo "FATAL: could not read agent_skill_is_generated() from $SCRIPT" >&2; exit 1; }
-if (eval "$AGENT_SKILL_IS_GENERATED"; AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
+AGENT_SKILL_MARKER_LINE="$(sed -n '/^AGENT_SKILL_MARKER=/p' "$SCRIPT")"
+[[ -n "$AGENT_SKILL_MARKER_LINE" ]] || { echo "FATAL: could not read AGENT_SKILL_MARKER from $SCRIPT" >&2; exit 1; }
+if (eval "$AGENT_SKILL_MARKER_LINE"; eval "$AGENT_SKILL_IS_GENERATED"
     agent_skill_is_generated SKILL.md < "$SOURCE/defaults/.agents/skills/loom-foo/SKILL.md" \
         && agent_skill_is_generated SKILL.md < "$WORKDIR/host5/loom-gone/SKILL.md"); then
     pass "(5) fixture precondition: the release and the retired skill are proven generated, so only the link keeps it"

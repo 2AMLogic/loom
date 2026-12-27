@@ -515,20 +515,27 @@ AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
 # and no looser (#17962), so a deletion is vouched for exactly when the
 # installer makes it: a file that merely quotes the marker, in a fence or
 # mid-line, is the consumer's. One trailing CR ends a line, so a CRLF copy
-# still qualifies. Read from stdin, so the HEAD blob needs no checkout.
+# still qualifies. As there, a final line needs no LF, NUL is kept from
+# vanishing in `read`, and stdin is drained so the producer of a large blob is
+# not killed by SIGPIPE under pipefail. Read from stdin, so the HEAD blob needs
+# no checkout.
 generated_skill_md() {
-    local line="" closed=0
-    IFS= read -r line || true
-    [[ "${line%$'\r'}" == "---" ]] || return 1
-    while IFS= read -r line; do
-        line="${line%$'\r'}"
-        if [[ "$closed" -eq 1 ]]; then
-            [[ "$line" == "$AGENT_SKILL_MARKER" ]]
-            return
+    local line="" closed=0 found=1
+    LC_ALL=C tr '\000' '\001' | {
+        IFS= read -r line || true
+        if [[ "${line%$'\r'}" == "---" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line="${line%$'\r'}"
+                if [[ "$closed" -eq 1 ]]; then
+                    [[ "$line" == "$AGENT_SKILL_MARKER" ]] && found=0
+                    break
+                fi
+                [[ "$line" == "---" ]] && closed=1
+            done
         fi
-        [[ "$line" == "---" ]] && closed=1
-    done
-    return 1
+        cat > /dev/null # drain: an early exit would SIGPIPE the producer
+        return "$found"
+    }
 }
 
 is_agent_skill_resync() {
