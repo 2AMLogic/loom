@@ -70,6 +70,8 @@ pub(super) fn fake_defaults(root: &Path) -> PathBuf {
 }
 
 /// A workspace with Loom installed from `defaults` at version `installed`.
+/// Its stamp records a floor that covers [`stamp`]'s, so a payload equal to
+/// its files is an empty diff; a case that needs another floor writes it.
 pub(super) fn installed_workspace(root: &Path, defaults: &Path, installed: &str) -> PathBuf {
     let ws = root.join("ws");
     fs::create_dir_all(ws.join(".git")).unwrap();
@@ -77,7 +79,8 @@ pub(super) fn installed_workspace(root: &Path, defaults: &Path, installed: &str)
         &ws.join(META),
         &format!(
             "{{\n  \"loom_version\": \"{installed}\",\n  \"loom_commit\": \"old\",\n  \
-             \"install_date\": \"2026-01-01\",\n  \"installed_files\": [\".loom/scripts/lib/b.sh\"]\n}}\n"
+             \"install_date\": \"2026-01-01\",\n  \"installed_files\": [\".loom/scripts/lib/b.sh\"],\n  \
+             \"requires_daemon\": \"0.19.772\"\n}}\n"
         ),
     );
     let mut report = InitReport::default();
@@ -168,6 +171,156 @@ fn identical_payload_is_an_empty_diff_and_writes_nothing() {
     assert_eq!(touched(&ws, &before, &after), Vec::<String>::new());
     // In particular no version bump, though the payload is newer.
     assert_eq!(meta_json(&ws)["loom_version"], "0.19.880");
+}
+
+/// #17974: a copied workspace whose files equal the payload but whose stamp
+/// records a lower floor. The floor is raised and nothing else is written:
+/// no installed file, no version, no other key, no pending marker. A second
+/// pass owes nothing.
+#[test]
+fn a_stale_floor_over_matching_files_is_raised_and_nothing_else_is_written() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.700".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.880"));
+
+    let before = freeze(&ws);
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert!(
+        diff.added.is_empty() && diff.changed.is_empty() && diff.removed.is_empty(),
+        "{diff:?}"
+    );
+    assert_eq!(diff.floor_pending(), Some(v("0.19.772")));
+    assert!(!diff.is_empty(), "{diff:?}");
+    assert_eq!(apply(&ws, &diff).unwrap(), ResyncOutcome::FloorRaised { to: v("0.19.772") });
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+
+    // The floor, and only the floor: the version does not move without a
+    // file (#10718), and no run marker is left behind.
+    let mut expected = meta.clone();
+    expected["requires_daemon"] = "0.19.772".into();
+    assert_eq!(meta_json(&ws), expected);
+    let text = fs::read_to_string(ws.join(META)).unwrap();
+    assert!(!text.contains("resync_pending"), "{text}");
+
+    // The same through the single entry point, from a fresh copy of the
+    // workspace, and then nothing is owed any more.
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    assert_eq!(
+        resync_workspace_with(&payload, &ws).unwrap(),
+        ResyncOutcome::FloorRaised { to: v("0.19.772") }
+    );
+    let before = freeze(&ws);
+    assert_eq!(resync_workspace_with(&payload, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert!(materialize_with(&payload, &ws).unwrap().is_empty());
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+}
+
+/// #17974: no floor on record is no claim at all, in each spelling the
+/// contract treats as none, so over matching files the payload's is written.
+/// An install with no `loom_version` either stays unversioned, and stays
+/// `ResyncOwed` for it (#10718): that field still moves only with a file.
+#[test]
+fn an_unrecorded_floor_over_matching_files_is_written_and_the_version_is_not() {
+    for unversioned in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let defaults = fake_defaults(tmp.path());
+        let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+        let mut meta = meta_json(&ws);
+        let mut floors = vec![None];
+        floors.extend([serde_json::Value::Null, "".into(), "unknown".into()].map(Some));
+        for floor in floors {
+            match &floor {
+                None => {
+                    meta.as_object_mut().unwrap().remove("requires_daemon");
+                }
+                Some(value) => meta["requires_daemon"] = value.clone(),
+            }
+            if unversioned {
+                meta.as_object_mut().unwrap().remove("loom_version");
+            }
+            write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+            // A newer payload version, to show it is not stamped.
+            let payload = Payload::from_defaults(defaults.clone(), stamp("0.19.881"));
+
+            let before = freeze(&ws);
+            assert_eq!(
+                resync_workspace_with(&payload, &ws).unwrap(),
+                ResyncOutcome::FloorRaised { to: v("0.19.772") },
+                "floor={floor:?} unversioned={unversioned}"
+            );
+            assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+            let mut expected = meta.clone();
+            expected["requires_daemon"] = "0.19.772".into();
+            assert_eq!(meta_json(&ws), expected, "floor={floor:?}");
+            assert_eq!(
+                resync_workspace_with(&payload, &ws).unwrap(),
+                ResyncOutcome::Unchanged,
+                "floor={floor:?} unversioned={unversioned}"
+            );
+        }
+    }
+}
+
+/// #17974: a floor above the payload's is the repo's own claim, and a resync
+/// never lowers it. Over matching files nothing is owed; over a changed file
+/// the re-stamp keeps it.
+#[test]
+fn a_floor_above_the_payloads_is_never_lowered() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.800".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults.clone(), stamp("0.19.881"));
+
+    let before = freeze(&ws);
+    assert_eq!(resync_workspace_with(&payload, &ws).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(materialize_with(&payload, &ws).unwrap().floor_pending(), None);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+
+    write(&defaults.join("scripts/a.sh"), "#!/bin/sh\necho a2\n");
+    set_exec(&defaults.join("scripts/a.sh"));
+    let payload = Payload::from_defaults(defaults, stamp("0.19.881"));
+    assert!(matches!(
+        resync_workspace_with(&payload, &ws).unwrap(),
+        ResyncOutcome::Applied { .. }
+    ));
+    let after = meta_json(&ws);
+    assert_eq!(after["requires_daemon"], "0.19.800", "kept through the re-stamp");
+    assert_eq!(after["loom_version"], "0.19.881");
+}
+
+/// #17974: a daemon below a recorded floor never writes to the workspace,
+/// not even to raise it, and not even when the files equal its own payload
+/// and the floor it would stamp is lower than the one on record.
+#[test]
+fn a_daemon_below_the_recorded_floor_is_refused_over_matching_files_too() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.890".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+    let payload = Payload::from_defaults(defaults, stamp("0.19.880"));
+
+    let before = freeze(&ws);
+    let expected = ResyncOutcome::Refused(ResyncRefusal::NeedsNewerDaemon {
+        requires: v("0.19.890"),
+        running: v("0.19.880"),
+    });
+    assert_eq!(resync_workspace_with(&payload, &ws).unwrap(), expected);
+    // Nothing is owed either: the payload's lower floor is not one this
+    // stamp lacks, and an empty diff applied by hand writes nothing.
+    let diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(diff.floor_pending(), None, "a higher floor is not owed");
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(apply(&ws, &diff).unwrap(), ResyncOutcome::Unchanged);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
 }
 
 #[test]

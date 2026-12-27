@@ -17,7 +17,7 @@ pub(super) fn hold_pass(
 }
 
 /// [`hold_pass`] in `mode`, with the pass itself.
-fn hold_pass_in(
+pub(super) fn hold_pass_in(
     host: &Host<'_>,
     mode: Mode,
     floor: Option<&str>,
@@ -128,6 +128,57 @@ fn a_too_old_checkout_is_held_only_while_its_files_differ() {
     git(&host.root, &["checkout", "--", "."]);
     hold_pass(&host, floor, &mut holds);
     assert!(holds.holds().is_empty());
+}
+
+/// #17974, end to end through the dispatch hold. The copied workspace (files
+/// equal to the payload, `requires_daemon` below it) lets a worker between
+/// the two minima in: to it the repo is merely ahead. A host on the release
+/// then makes the one metadata-only commit, and over that same default
+/// branch the worker between the minima is held `daemon-too-old` on both
+/// copies and asked to roll to the payload's floor, while a worker at the
+/// floor clears the check. Neither writes.
+#[test]
+fn a_raised_floor_holds_a_worker_between_the_two_minima_and_clears_one_at_the_floor() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    let old = defaults(&fx.tmp.path().canonicalize().unwrap(), false);
+    let before = fx.origin_head();
+
+    // The hole: before the repair, the worker between the minima is let in.
+    let between = Host::running(&fx, "host-between", BETWEEN, old.clone());
+    let mut holds = Holds::default();
+    let seen = hold_pass(&between, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Clear), "{seen:?}");
+    assert!(holds.holds().is_empty(), "the stale floor vouches for it");
+    assert_eq!(fx.origin_head(), before, "repo-ahead: never written");
+
+    // The repair, by a host on the release.
+    let fixer = Host::new(&fx, "host-fixer");
+    assert_eq!(only(&fixer.pass()).state, WState::W0);
+    let repaired = fx.origin_head();
+    assert_ne!(repaired, before);
+    assert_eq!(origin_metadata(&fx)["requires_daemon"], REQUIRED);
+
+    // The same default branch now: the worker between the minima is held
+    // before it runs a step, on the default-branch copy and on its own
+    // checkout, and the roll demand is the payload's floor.
+    let between = Host::running(&fx, "host-between-after", BETWEEN, old);
+    let mut holds = Holds::default();
+    let seen = hold_pass(&between, None, &mut holds);
+    let w4 = Verdict::Hold(HoldKind::DaemonTooOld);
+    assert_eq!(verdicts(&seen), (w4, w4), "{seen:?}");
+    let hold = holds.holds().into_values().next().unwrap();
+    assert_eq!(hold.kind, HoldKind::DaemonTooOld);
+    assert_eq!(holds.demand().unwrap().version, REQUIRED);
+    assert_eq!(fx.origin_head(), repaired, "W4 is never written");
+
+    // A worker at the payload's floor clears the compatibility check.
+    let at_floor = Host::running(&fx, "host-at-floor", REQUIRED, fx.new_defaults.clone());
+    let mut holds = Holds::default();
+    let seen = hold_pass(&at_floor, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Clear), "{seen:?}");
+    assert!(holds.holds().is_empty());
+    assert!(holds.demand().is_none());
+    assert_eq!(fx.origin_head(), repaired, "ahead and compatible: never written");
 }
 
 /// Install metadata a resync to `pending` was interrupted over: the stamp is

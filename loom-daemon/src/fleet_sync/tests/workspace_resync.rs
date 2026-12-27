@@ -19,6 +19,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::git::{resync_message, WORKTREE_PREFIX};
+use super::memory::Resynced;
 use super::*;
 use crate::fleet_store::resync_claim::test_support::{FakeRefForge, Fault, Shared};
 use crate::fleet_store::resync_claim::{claim_message, CLAIM_REF};
@@ -26,6 +27,7 @@ use crate::fleet_sync::workspace_resync::waiver::Waived;
 use crate::init::payload::{resync_workspace_with, ResyncOutcome, Stamp};
 use crate::install_compat::INSTALL_METADATA_PATH;
 use crate::test_git_helpers::run as git;
+use crate::workspace_hold::{Holds, Verdict};
 
 const RUNNING: &str = "0.19.880";
 const REPO: &str = "acme/app";
@@ -773,42 +775,218 @@ fn committed_stub_gitignore_matches_in_resync_export() {
 }
 
 #[test]
-fn an_empty_diff_is_w0_whatever_the_stamp_says() {
-    // Files equal to the payload under a stamp no resync will ever rewrite:
-    // one with no `requires_daemon` (ResyncOwed), one below the floor (W3 by
-    // version alone). Neither is claimed, and neither loops.
-    for (seed, floor) in [
+fn an_empty_diff_is_w0_whatever_the_version_stamp_says() {
+    // Files equal to the payload under a version stamp no resync will ever
+    // rewrite: one from before the contract, one below the floor (W3 by
+    // version alone). Both record a floor that covers the payload's (#17974
+    // is the case that does not). Neither is claimed, and neither loops. A
+    // floor above the payload's is the repo's own claim, and owes nothing
+    // either.
+    for (version, requires, floor, why) in [
+        ("0.19.800", None, None, ""),
         (
-            Seed {
-                version: "0.19.800",
-                requires: None,
-                current: true,
-                ignore_bin: false,
-            },
-            None,
-        ),
-        (
-            Seed {
-                version: "0.19.800",
-                current: true,
-                ..STALE
-            },
+            "0.19.800",
+            Some(REQUIRED),
             Some("0.19.850"),
+            "files match the payload; the stamp is left as is",
         ),
+        ("0.19.800", Some("0.19.800"), None, ""),
     ] {
-        let fx = Fixture::new(seed);
+        let fx = Fixture::new(Seed {
+            version,
+            requires: requires.or(Some(REQUIRED)),
+            current: true,
+            ignore_bin: false,
+        });
         let host = Host::new(&fx, "host-a");
         let before = fx.origin_head();
         for _ in 0..2 {
             let pass = host.pass_with(Mode::Write, &|| Ok(()), floor);
             let report = only(&pass);
             assert_eq!(report.state, WState::W0, "{report:?}");
-            assert_eq!(reason(report), "files match the payload; the stamp is left as is");
+            assert_eq!((reason(report), report.floor), (why, None), "{report:?}");
         }
         assert!(fx.forge.calls.borrow().is_empty());
         assert_eq!(fx.origin_head(), before);
         assert!(fx.origin_file(INSTALL_METADATA_PATH).contains("0.19.800"), "never re-stamped");
     }
+}
+
+// ----------------------------------------------------------------------------
+// The floor travels with the files (#17974)
+// ----------------------------------------------------------------------------
+
+/// The floor of the payload under test ([`payload_at`]'s stamp): what a
+/// release whose shipped files need that daemon embeds.
+const REQUIRED: &str = "0.19.772";
+/// A recorded floor below it: what an older resync left on a workspace whose
+/// files a later release then matched byte for byte.
+const STALE_FLOOR: &str = "0.19.700";
+/// Between the two minima: a worker this old cleared the gate over the
+/// payload's files, and ran a prompt calling a verb it lacks.
+const BETWEEN: &str = "0.19.750";
+
+/// The copied workspace of #17974: files equal to the release's payload, its
+/// `loom_version`, and the floor `requires` says.
+fn copied(requires: Option<&'static str>) -> Seed {
+    Seed {
+        version: RUNNING,
+        requires,
+        current: true,
+        ignore_bin: false,
+    }
+}
+
+fn origin_metadata(fx: &Fixture) -> serde_json::Value {
+    serde_json::from_str(&fx.origin_file(INSTALL_METADATA_PATH)).unwrap()
+}
+
+/// Paths that differ between two default-branch commits.
+fn changed_paths(fx: &Fixture, from: &str, to: &str) -> Vec<String> {
+    let mut out: Vec<String> = git(&fx.origin, &["diff", "--name-only", from, to, "--"])
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out
+}
+
+/// The copied workspace with a stale floor: Check mode names the repair and
+/// writes nothing; a Write pass makes one metadata-only commit under the
+/// claim, raising `requires_daemon` and touching nothing else; and the next
+/// pass owes nothing.
+#[test]
+fn a_stale_floor_over_the_payloads_files_is_raised_in_one_metadata_only_commit() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    let host = Host::new(&fx, "host-a");
+    let before = fx.origin_head();
+    let commits = fx.origin_commits();
+    let why = "files match the payload; requires_daemon 0.19.700 is below the payload's 0.19.772";
+
+    // Check mode classifies it and stays read-only.
+    let check = host.pass_with(Mode::Check, &|| Ok(()), None);
+    let report = only(&check);
+    assert_eq!(
+        (report.state, report.floor, reason(report)),
+        (WState::W1, Some(v(REQUIRED)), why)
+    );
+    assert_eq!(fx.origin_head(), before);
+    assert!(fx.forge.calls.borrow().is_empty(), "Check mode never claims");
+    assert!(host.resync_worktrees().is_empty());
+
+    // The write pass: one commit, the metadata alone, under one claim.
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(report.requires_daemon.as_deref(), Some(REQUIRED));
+    assert_eq!(
+        report.installed.as_deref(),
+        Some(RUNNING),
+        "no file changed, so the version is the same"
+    );
+    assert!(
+        reason(report).starts_with("requires_daemon raised to 0.19.772 in "),
+        "{}",
+        reason(report)
+    );
+    assert!(pass.alerts.is_empty(), "{pass:?}");
+    assert_eq!(fx.origin_commits(), commits + 1);
+    assert_eq!(
+        changed_paths(&fx, &before, &fx.origin_head()),
+        vec![INSTALL_METADATA_PATH.to_string()]
+    );
+    let meta = origin_metadata(&fx);
+    assert_eq!(meta["requires_daemon"], REQUIRED);
+    assert_eq!(meta["loom_version"], RUNNING, "the version does not move without a file");
+    assert_eq!(meta["install_date"], "2026-01-01", "every other key is kept");
+    let message = git(&fx.origin, &["log", "-1", "--format=%B", "refs/heads/main"]);
+    assert_eq!(
+        message.lines().next(),
+        Some("chore(loom): resync installed Loom to v0.19.880"),
+        "{message}"
+    );
+    for trailer in [
+        "Loom-Resync-Host: host-a",
+        "Loom-Resync-Version: 0.19.880",
+        "Loom-Resync-Floor: 0.19.772",
+    ] {
+        assert!(message.lines().any(|l| l == trailer), "missing {trailer:?} in {message}");
+    }
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "the claim is released");
+    assert!(host.resync_worktrees().is_empty());
+
+    // The next pass owes nothing: no claim, no commit.
+    let calls = fx.forge.calls.borrow().len();
+    for _ in 0..2 {
+        let pass = host.pass();
+        let report = only(&pass);
+        assert_eq!((report.state, reason(report)), (WState::W0, ""), "{report:?}");
+    }
+    assert_eq!(fx.origin_commits(), commits + 1);
+    assert_eq!(fx.forge.calls.borrow().len(), calls, "no repeated claim");
+}
+
+/// The pre-contract stamp (#10716's migration case) over matching files: no
+/// floor on record is no claim, so the payload's is written and nothing
+/// else. The old `loom_version` stays, and the workspace is W0 for good.
+#[test]
+fn an_unrecorded_floor_over_the_payloads_files_is_written_and_the_rest_of_the_stamp_is_not() {
+    let fx = Fixture::new(Seed {
+        version: "0.19.800",
+        ..copied(None)
+    });
+    let host = Host::new(&fx, "host-a");
+    let commits = fx.origin_commits();
+    let before = fx.origin_head();
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(report.installed.as_deref(), Some("0.19.800"), "left as recorded");
+    assert_eq!(report.requires_daemon.as_deref(), Some(REQUIRED));
+    assert_eq!(fx.origin_commits(), commits + 1);
+    assert_eq!(
+        changed_paths(&fx, &before, &fx.origin_head()),
+        vec![INSTALL_METADATA_PATH.to_string()]
+    );
+    let meta = origin_metadata(&fx);
+    assert_eq!(meta["requires_daemon"], REQUIRED);
+    assert_eq!(meta["loom_version"], "0.19.800");
+    // The pass before it named what it owed.
+    let fx = Fixture::new(Seed {
+        version: "0.19.800",
+        ..copied(None)
+    });
+    let host = Host::new(&fx, "host-b");
+    let check = host.pass_with(Mode::Check, &|| Ok(()), None);
+    let report = only(&check);
+    assert_eq!(report.state, WState::W1);
+    assert_eq!(
+        reason(report),
+        "files match the payload; requires_daemon unrecorded is below the payload's 0.19.772"
+    );
+    assert_eq!(fx.origin_commits(), commits, "Check mode wrote nothing");
+}
+
+/// The repair is W1, never W3: the files are this daemon's own, whatever the
+/// version stamp says, so nothing is held on this host before or after. The
+/// floor it raises is for daemons below it (see the hold tests).
+#[test]
+fn a_floor_repair_over_a_too_old_stamp_is_w1_and_holds_nothing() {
+    let fx = Fixture::new(Seed {
+        version: "0.19.800",
+        ..copied(Some(STALE_FLOOR))
+    });
+    let host = Host::new(&fx, "host-a");
+    let floor = Some("0.19.850");
+    let commits = fx.origin_commits();
+    let check = host.pass_with(Mode::Check, &|| Ok(()), floor);
+    assert_eq!(only(&check).state, WState::W1);
+    let mut holds = Holds::default();
+    let seen = hold_pass::hold_pass_in(&host, Mode::Check, floor, &mut holds).1;
+    assert_eq!(hold_pass::verdicts(&seen), (Verdict::Clear, Verdict::Clear));
+    assert!(holds.holds().is_empty());
+    assert_eq!(fx.origin_commits(), commits, "Check mode wrote nothing");
 }
 
 #[test]
@@ -1789,6 +1967,7 @@ fn status_shows_each_workspace_and_an_old_snapshot_still_reads() {
                 reason: Some("claim held by host-b since 2026-10-08T12:00:00Z".to_string()),
                 hold: None,
                 refusal: None,
+                floor: None,
             },
             WorkspaceReport {
                 root: PathBuf::from("/src/lib"),
@@ -1799,6 +1978,7 @@ fn status_shows_each_workspace_and_an_old_snapshot_still_reads() {
                 reason: None,
                 hold: None,
                 refusal: None,
+                floor: None,
             },
         ],
         ..WorkspacePass::default()

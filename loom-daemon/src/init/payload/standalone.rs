@@ -13,7 +13,9 @@
 //! rule there holds on this path too: never a downgrade, only a verified
 //! official release build applies, `.loom/resync-ignore` pins and symlinked
 //! targets are left alone, an empty diff writes nothing (not even the
-//! stamp), and the stamp never records `unknown`.
+//! stamp), a recorded `requires_daemon` below the payload's is raised over
+//! matching files and nothing else is (#17974), and the stamp never records
+//! `unknown`.
 //!
 //! What this adds is the caller: a report of what changed, a `--dry-run`
 //! that stops after the diff, and the release-tag check that the fleet-sync
@@ -59,6 +61,10 @@ pub struct Changes {
     /// them, so they are not counted in [`Self::len`], but they are a change
     /// a dry run must name.
     pub pruned: Vec<String>,
+    /// The `requires_daemon` the metadata would record, when the one on
+    /// record does not cover the payload's (#17974). No installed file is
+    /// written for it; the dry run names it.
+    pub floor: Option<String>,
 }
 
 impl Changes {
@@ -68,11 +74,12 @@ impl Changes {
         self.added.len() + self.changed.len() + self.removed.len()
     }
 
-    /// No file is named and no manifest entry would be pruned. A resync can
-    /// still be owed with none: an earlier run that never reached its stamp.
+    /// No file is named, no manifest entry would be pruned, and no floor
+    /// would be raised. A resync can still be owed with none: an earlier run
+    /// that never reached its stamp.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0 && self.pruned.is_empty()
+        self.len() == 0 && self.pruned.is_empty() && self.floor.is_none()
     }
 }
 
@@ -85,7 +92,8 @@ pub enum Verdict {
     InSync,
     /// `--dry-run`: these would be written. Nothing was.
     WouldChange(Changes),
-    /// These were written, and the metadata re-stamped.
+    /// These were written: the files, with the metadata re-stamped, or the
+    /// floor alone (`changes.floor`).
     Applied(Changes),
 }
 
@@ -164,6 +172,13 @@ impl Report {
             for path in &c.pruned {
                 let _ = writeln!(out, "  {would}prune manifest entry {path}");
             }
+            if let Some(floor) = &c.floor {
+                let _ = writeln!(
+                    out,
+                    "  {would}raise requires_daemon to {floor} in .loom/install-metadata.json \
+                     (the installed files already equal this payload; #17974)"
+                );
+            }
         }
         for skip in &self.skipped {
             let _ = writeln!(out, "  skipped {skip}");
@@ -179,12 +194,28 @@ impl Report {
                      would stamp {v}. Nothing was written."
                 );
             }
+            (Some(c), true) if c.len() == 0 && c.pruned.is_empty() => {
+                let _ = writeln!(
+                    out,
+                    "resync-payload: DRY RUN: no installed file would change; requires_daemon \
+                     would be raised to {}. Nothing was written; run without --dry-run to apply.",
+                    c.floor.as_deref().unwrap_or_default()
+                );
+            }
             (Some(c), true) => {
                 let _ = writeln!(
                     out,
                     "resync-payload: DRY RUN: {} file(s) would change and the install would be \
                      stamped {v}. Nothing was written; run without --dry-run to apply.",
                     c.len()
+                );
+            }
+            (Some(c), false) if c.len() == 0 && c.pruned.is_empty() && c.floor.is_some() => {
+                let _ = writeln!(
+                    out,
+                    "resync-payload: no installed file changed; requires_daemon raised to {}. \
+                     Review and commit .loom/install-metadata.json.",
+                    c.floor.as_deref().unwrap_or_default()
                 );
             }
             (Some(c), false) => {
@@ -255,6 +286,7 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
         changed: diff.changed.clone(),
         removed: diff.removed.clone(),
         pruned: diff.stale.clone(),
+        floor: diff.floor_pending().map(|f| f.to_string()),
     };
     if dry_run {
         report.verdict = Verdict::WouldChange(changes);
@@ -263,7 +295,10 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
     report.verdict = match apply(dest, &diff)? {
         ResyncOutcome::Refused(refusal) => Verdict::Refused(refusal),
         ResyncOutcome::Unchanged => Verdict::InSync,
-        ResyncOutcome::Applied { .. } => Verdict::Applied(changes),
+        // The diff named no file and no prune by then, only the floor.
+        ResyncOutcome::FloorRaised { .. } | ResyncOutcome::Applied { .. } => {
+            Verdict::Applied(changes)
+        }
     };
     Ok(report)
 }

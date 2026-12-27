@@ -37,9 +37,9 @@ the same set CI's `Structural Checks` job runs.
 | `install/` | Installer helpers (label sync, hooks/skills provisioning, branch protection, migration) |
 | `loom/` | Loom CLI entry-point helpers |
 | `setup-mcp.sh` | Demoted MCP bundle-rebuild / legacy-migration tool |
-| `version.sh` | Keep all version-bearing files in sync (release path only; never in a PR) |
+| `version.sh` | Keep all version-bearing files in sync (release path only; never in a PR). Also raises this repo's `requires_daemon` stamp to `REQUIRES_DAEMON`, never lowering it (#17974) |
 | `changelog.sh` | Generate/verify Keep-a-Changelog entries |
-| `test-installer.sh`, `test-install-local-mode.sh`, `test-install-repo-only.sh`, `test-migrate-consumer.sh`, `test-changelog.sh`, `test-daemon-liveness.sh` | Tests for the above |
+| `test-installer.sh`, `test-install-local-mode.sh`, `test-install-repo-only.sh`, `test-migrate-consumer.sh`, `test-changelog.sh`, `test-version-requires-daemon.sh`, `test-daemon-liveness.sh` | Tests for the above |
 
 ### Development / maintenance
 

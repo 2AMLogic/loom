@@ -45,21 +45,63 @@ VERSION_FILES=(
 # installed on its own repo, e.g. this repo) — absent in a normal consumer
 # checkout. It is JSON but deliberately NOT added to VERSION_FILES above:
 # every VERSION_FILES entry is assumed to always exist, whereas this file
-# must be existence-checked everywhere it's touched (#4842). Only the
-# `loom_version` field is managed here; `loom_commit`/`last_resync` remain
-# resync-installed.sh's restamp_metadata() responsibility (defaults/scripts/
-# resync-installed.sh) so the two paths don't fight over the same fields —
-# they compose in either order because each only ever writes the fields it
-# owns.
+# must be existence-checked everywhere it's touched (#4842). Two fields are
+# managed here; `loom_commit`/`last_resync` remain resync-installed.sh's
+# restamp_metadata() responsibility (defaults/scripts/resync-installed.sh) so
+# the two paths don't fight over the same fields — they compose in either
+# order because each only ever writes the fields it owns.
 #
-# This also means `loom_version` is the ONLY field of this file that
-# check_versions()/`./scripts/version.sh check` (and version-check-gate.sh)
-# ever verify. Every other field — `installed_files`, `loom_source_remote`,
-# `install_date`, `last_resync`, etc. — is resync-owned, not gated, and
-# rebase-fragile by design under the file's `.gitattributes` `merge=ours`
-# driver (see the extended comment there, and #7359): never hand-edit them in
-# a feature commit.
+# The second field is `requires_daemon` (#17974). This repo's stamp is never
+# written by a daemon: the Loom source repo installs from its own tree and is
+# refused by the workspace resync (LoomSourceRepo), so before this the floor
+# stayed wherever a fleet resync had last left it while every PR moved the
+# prompts past it. The bump commit is the commit a release is cut from, and
+# its files are this repo's `defaults/`, so its floor is exactly what
+# scripts/install/loom-source-path.sh and resync-installed.sh read with sed:
+# REQUIRES_DAEMON. It is raised to that and never lowered (a floor above the
+# constant is this repo's own claim), and only when the constant is found: a
+# release must not be blocked over this field.
+#
+# This also means `loom_version` and `requires_daemon` are the ONLY fields of
+# this file that check_versions()/`./scripts/version.sh check` (and
+# version-check-gate.sh) ever verify. Every other field — `installed_files`,
+# `loom_source_remote`, `install_date`, `last_resync`, etc. — is
+# resync-owned, not gated, and rebase-fragile by design under the file's
+# `.gitattributes` `merge=ours` driver (see the extended comment there, and
+# #7359): never hand-edit them in a feature commit.
 INSTALL_METADATA_FILE="$REPO_ROOT/.loom/install-metadata.json"
+
+# The one line of the daemon source that names the floor, as the installer
+# and resync-installed.sh read it.
+REQUIRES_DAEMON_SOURCE="$REPO_ROOT/loom-daemon/src/install_compat.rs"
+
+# The shipped floor, or empty when the source line is not where it is read
+# from (renamed constant, a different shape): callers treat that as "leave
+# the stamp alone".
+requires_daemon_from_source() {
+  sed -n 's/^pub const REQUIRES_DAEMON: &str = "\([0-9][0-9.]*\)";$/\1/p' \
+    "$REQUIRES_DAEMON_SOURCE" 2>/dev/null | head -1
+}
+
+# Is version `a` (X.Y.Z) at least `b`? An empty or unparseable `a` is not.
+version_at_least() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort -t . -k1,1n -k2,2n -k3,3n | head -1 | grep -qx -- "$2"
+}
+
+# The requires_daemon this repo's stamp should carry after a bump (#17974):
+# the shipped one when the recorded floor is absent or below it, and nothing
+# when the recorded one already covers it (never lowered) or the constant
+# cannot be read (a release is not blocked over this field). Prints it, or
+# an empty line. Never fails.
+requires_daemon_to_write() {
+  local shipped recorded
+  shipped="$(requires_daemon_from_source)"
+  [[ -n "$shipped" ]] || return 0
+  recorded="$(jq -r '.requires_daemon // ""' "$INSTALL_METADATA_FILE" 2>/dev/null || true)"
+  version_at_least "$recorded" "$shipped" && return 0
+  printf '%s\n' "$shipped"
+}
 
 get_version() {
   jq -r '.version' "$REPO_ROOT/package.json"
@@ -211,11 +253,17 @@ set_version() {
   # absent. Only loom_version is touched; see the field-ownership note above
   # INSTALL_METADATA_FILE's declaration.
   if [ -f "$INSTALL_METADATA_FILE" ]; then
-    local meta_tmp
+    local meta_tmp floor
+    floor="$(requires_daemon_to_write)"
     meta_tmp=$(mktemp)
-    jq --arg v "$new_version" '.loom_version = $v' "$INSTALL_METADATA_FILE" > "$meta_tmp"
+    jq --arg v "$new_version" --arg r "$floor" \
+      '.loom_version = $v | if $r == "" then . else .requires_daemon = $r end' \
+      "$INSTALL_METADATA_FILE" > "$meta_tmp"
     mv "$meta_tmp" "$INSTALL_METADATA_FILE"
     echo "  Updated .loom/install-metadata.json"
+    if [ -n "$floor" ]; then
+      echo "    requires_daemon raised to $floor (REQUIRES_DAEMON, #17974)"
+    fi
   fi
 
   # Cargo.lock — stderr is deliberately NOT swallowed (a prior `2>/dev/null`

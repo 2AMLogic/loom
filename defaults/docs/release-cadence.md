@@ -388,7 +388,7 @@ are constants in `loom-daemon/src/install_compat.rs`:
 | Constant | Meaning | Recorded where |
 |---|---|---|
 | `SUPPORTS_INSTALLED` | the oldest installed Loom (`loom_version`) this daemon works with | in the daemon only |
-| `REQUIRES_DAEMON` | the oldest daemon the installed files this release ships work with | `.loom/install-metadata.json` `requires_daemon`, written by `loom-daemon init` and `scripts/install-loom.sh` |
+| `REQUIRES_DAEMON` | the oldest daemon the installed files this release ships work with | `.loom/install-metadata.json` `requires_daemon`, written by `loom-daemon init` and `scripts/install-loom.sh`, re-stamped by every resync (below) |
 
 **They move only when a change breaks compatibility**, in the PR that breaks
 it, never at release time:
@@ -437,6 +437,52 @@ it, never at release time:
   half applied (a `claim_lost` is how that showed). Raising the value holds
   such a repo until its resync lands. `loom-daemon status` and a once-per-repo
   INFO line show which repos are in that state, but nothing holds them.
+
+### Where `requires_daemon` is written, and who keeps this repo's own (#17974)
+
+`requires_daemon` is a property of the installed files, so it moves with
+them, whoever writes the stamp:
+
+- `loom-daemon init` and `scripts/install-loom.sh` write it at install time.
+- A daemon resync writes it with every file change
+  (`loom-daemon/src/init/payload.rs`), and over files that already equal the
+  payload it writes that field alone, raised to `REQUIRES_DAEMON` and never
+  lowered, as one metadata-only commit
+  ([Workspace resync](daemon-reference.md#workspace-resync-10718)). A
+  workspace can match a release byte for byte and still carry the floor an
+  older resync left behind, or none at all. Without that repair such a
+  workspace is `W0` for good while a daemon between the recorded floor and
+  the payload's clears the compatibility check and is dispatched into files
+  it cannot run; that is the hole #17966's `facts_unread` went through.
+- `resync-installed.sh` rewrites it from the source tree's
+  `install_compat.rs` on every run, a run that changed nothing included
+  (#11680).
+
+**This repository's own stamp is kept by the post-merge version bump.** The
+Loom source repo installs from its own `defaults/` and is never resynced by a
+daemon (`LoomSourceRepo`), so none of the writers above reaches it, and
+before #17974 nothing raised its floor after a fleet resync had written one.
+`scripts/version.sh`, which the bump workflow runs once per release, now
+raises `requires_daemon` in `.loom/install-metadata.json` to
+`REQUIRES_DAEMON` (read from `loom-daemon/src/install_compat.rs` the way the
+installer reads it) and never lowers it. A release's bump commit therefore
+carries the floor its own release ships, the same value every consumer a host
+on that release resyncs gets.
+
+Two things follow for a PR that raises `REQUIRES_DAEMON`:
+
+- Do not hand-raise this repo's stamp to a provisional `VERSION` + 1 value.
+  Until that release exists no worker meets it, and every worker would be
+  held out of this repo until the fleet rolled to it. The stamp is right at
+  the bump commit by construction; between the merge and the bump (at most
+  one release interval) it names the previous release's floor, and that
+  window is one in which `main`'s files need a daemon no release has, which
+  no stamp can express without that hold. A hand raise is for a published
+  release the fleet already runs.
+- The regression check that this repo's stamp covers what its shipped prompts
+  need is #17966's, beside `REQUIRES_DAEMON`'s own unit tests; the copied
+  workspace's repair above is tested on its own, in `payload_tests.rs` and
+  the workspace resync tests, against a synthetic payload.
 
 The `Compatibility contract across adjacent releases` step of CI's
 `Install Surface Checks` job (`loom-daemon install-compat check`) proves both

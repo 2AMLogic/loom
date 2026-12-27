@@ -127,6 +127,49 @@ fn classify_resync_owed() {
     assert_eq!(classify(&InstallMeta::default(), &daemon()), Compat::ResyncOwed);
 }
 
+/// #17974: over files that equal a payload, the recorded floor has to cover
+/// the payload's, or a daemon between the two clears the gate. It is raised,
+/// never lowered, and a value that is not a version is no floor.
+#[test]
+fn floor_owed_raises_to_the_payload_and_never_lowers() {
+    let payload = v("0.20.189");
+    // Below the payload's: owed, by as much as it was behind.
+    assert_eq!(floor_owed(Some("0.20.34"), payload), Some(payload));
+    assert_eq!(floor_owed(Some("0.20.188"), payload), Some(payload));
+    // No floor on record, in each spelling the contract treats as none.
+    for none in [None, Some(""), Some("  "), Some("unknown"), Some("soon")] {
+        assert_eq!(floor_owed(none, payload), Some(payload), "{none:?}");
+    }
+    // Covering it: nothing owed, at or above.
+    assert_eq!(floor_owed(Some("0.20.189"), payload), None);
+    assert_eq!(floor_owed(Some(" v0.20.189\n"), payload), None);
+    assert_eq!(floor_owed(Some("0.20.193"), payload), None);
+    assert_eq!(floor_owed(Some("1.0.0"), payload), None);
+}
+
+/// #17974: what a daemon between the two minima sees. The copied workspace
+/// (`requires_daemon` 0.20.34 over 0.20.189's files) is compatible with a
+/// 0.20.187 host, which then runs a prompt calling a verb it lacks; once the
+/// floor is what the payload stamps, the same host is held as W4, and a
+/// daemon at the floor is dispatched.
+#[test]
+fn a_raised_floor_holds_a_daemon_between_the_two_minima() {
+    let stale = meta(Some("0.20.193"), Some("0.20.34"));
+    let raised = meta(Some("0.20.193"), Some("0.20.189"));
+    let between = DaemonCompat {
+        running: v("0.20.187"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    assert_eq!(classify(&stale, &between), Compat::Compatible);
+    assert_eq!(classify(&raised, &between), Compat::NeedsNewerDaemon);
+    let at_floor = DaemonCompat {
+        running: v("0.20.189"),
+        ..between
+    };
+    assert_eq!(classify(&raised, &at_floor), Compat::Compatible);
+}
+
 #[test]
 fn held_back_paths_make_an_otherwise_compatible_install_owe_a_resync() {
     // #14434: the stamp advanced past a file the resync withheld.

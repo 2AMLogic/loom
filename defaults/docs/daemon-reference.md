@@ -1974,8 +1974,8 @@ workspace's default branch (never the working tree) and classifies it:
 
 | State | Meaning | What the pass does |
 |---|---|---|
-| `W0` | the installed files equal this daemon's payload | nothing |
-| `W1` | compatible, but the files differ | tries the claim |
+| `W0` | nothing is owed: the installed files equal this daemon's payload, and the recorded `requires_daemon` covers the payload's | nothing |
+| `W1` | compatible, and a write is owed: the files differ, or only `requires_daemon` is below the payload's | tries the claim |
 | `W3` | too old for this daemon or the floor, and the files differ | as `W1`, first. Dispatch is held only if nothing vouches for the files (see "Dispatch holds") |
 | `W4` | the installed files need a newer daemon, or record a version that cannot be ordered | reports only |
 | `repo-ahead` | installed by a newer daemon, and still compatible with this one | reports only |
@@ -1994,10 +1994,29 @@ workspace's default branch (never the working tree) and classifies it:
   over it either way; `install.sh --link` repairs it. Its marker holds no
   dispatch; a checkout whose links dangle on this host is still held
   `link-root-missing` (#16408, see "Dispatch holds").
-- **An empty payload diff is `W0`, whatever the stamp says.** A resync that
-  changes no installed file writes nothing, so a daemon-only release makes no
-  claim and no commit, and a stamp that is old or lacks `requires_daemon` over
-  matching files is left alone.
+- **An empty payload diff is `W0`, whatever the version stamp says.** A
+  resync that changes no installed file never rewrites `loom_version`, so a
+  daemon-only release makes no claim and no commit, and a version stamp that
+  is old over matching files is left alone. It must not be waited for.
+- **The floor travels with the files (#17974).** The one field a resync
+  writes over matching files is `requires_daemon`. Installed files that equal
+  the payload need exactly the payload's
+  [`REQUIRES_DAEMON`](release-cadence.md#compatibility-contract-10716),
+  whoever wrote the stamp: a workspace copied together with a stale floor, or
+  stamped by a resync that predates the contract (no `requires_daemon` at
+  all), is otherwise `W0` for good while a daemon between the recorded floor
+  and the payload's clears the compatibility check and is dispatched into
+  files it cannot run (#17966). So, when no installed file differs, no
+  payload tree is held and the recorded floor is absent or below the
+  payload's, the workspace is `W1` and the pass makes one metadata-only
+  commit: `requires_daemon` is raised to the payload's, no installed file is
+  touched, `loom_version` and every other key stay as they are. The next
+  pass finds nothing owed. A floor is never lowered: one above the payload's
+  is the repo's own claim and stays. Check mode names the repair and writes
+  nothing. The repair is never a hold on this host, whose payload the files
+  already are; it holds daemons *below* the floor. The one gap: a repo whose
+  ignore rules exclude a payload file that differs from the payload has a
+  non-empty diff and no floor repair until that file matches again.
 - **Never a downgrade.** `W4` and `repo-ahead` are never claimed or written.
   `W4` holds dispatch and asks for a host roll; `repo-ahead` does neither,
   except that an interrupted resync to a newer release is held (and asks for
@@ -2041,6 +2060,7 @@ cannot work with this daemon. The checkout copy is
 | installed by a newer daemon, `requires_daemon` at or below this one (`repo-ahead`) | not held | | no |
 | a linked consumer (metadata `"mode": "linked"`, #16392): its files are the host's, not this payload's, and no resync of this daemon's would ever clear a hold on it. Its links are judged first (`link-root-missing`, above) | not held by its metadata, layout intact or not | | no |
 | compatible, or a resync owed (no `requires_daemon`) | not held | | no |
+| files equal to the payload and `requires_daemon` below it (`W1`, the floor repair of #17974 is owed) | not held: this daemon runs these files; the floor it raises holds daemons below it | | no |
 | could not be read this pass | the previous verdict stands | | as before |
 
 - **`maintain-only` is the operator's hold (#11186).** A workspace whose
@@ -2285,7 +2305,11 @@ The record is the default branch itself: the last 300 commits are searched for
 `Loom-Resync-Version`. A workspace that is stale again at a version it was
 already resynced to is left alone, reported as `resync-loop`, and alerted once.
 The next release resyncs it. There is no wait between resyncs to different
-versions: a host never installs a version older than the repo's.
+versions: a host never installs a version older than the repo's. The floor
+repair (#17974) is bound the same way, once per version: its commit carries
+`Loom-Resync-Floor` as well, a stamp put back by hand is not repaired again
+at that version, and the version's file resync is still made after it, since
+the floor commit installed no file.
 
 | Outcome | Result |
 |---|---|
@@ -2313,7 +2337,10 @@ does that.
 One table in the daemon (`loom-daemon/src/init/payload/surfaces.rs`) names every
 surface. All of them are diffed against the default branch together, so a
 release that changes none of them makes no claim and no commit in any repo, and
-a second resync at the same release writes nothing.
+a second resync at the same release writes nothing. The one exception is the
+recorded floor (#17974, under "Workspace resync"): a workspace whose
+`requires_daemon` is below what those unchanged files need gets one
+metadata-only commit, and nothing more at that release.
 
 | Surface | Rule |
 |---|---|

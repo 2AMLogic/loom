@@ -9,7 +9,10 @@
 //!   that is behind but compatible ([`behind_compatible`]) is not held
 //!   (#11052); it stays W3, so the pass still resyncs it first. It is
 //!   recorded as behind ([`Finding::behind`]) so `status` shows it and the
-//!   daemon says so once (#14015). A
+//!   daemon says so once (#14015). A W1 that owes only the recorded floor
+//!   (#17974) is clear too, whatever the version stamp says: its files are
+//!   this daemon's own payload, and the floor the pass raises is for daemons
+//!   below it. A
 //!   repo-ahead workspace is clear unless what the gate refused is an
 //!   interrupted newer resync, which holds and asks for no roll.
 //! * **The checkout** is `<root>/.loom/install-metadata.json` in the working

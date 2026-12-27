@@ -41,6 +41,9 @@ const HISTORY_DEPTH: &str = "--max-count=300";
 pub(super) const TRAILER_HOST: &str = "Loom-Resync-Host";
 /// Trailer naming the version a resync commit installed.
 pub(super) const TRAILER_VERSION: &str = "Loom-Resync-Version";
+/// Trailer naming the `requires_daemon` a resync commit that wrote no
+/// installed file raised (#17974); absent from every other resync commit.
+pub(super) const TRAILER_FLOOR: &str = "Loom-Resync-Floor";
 
 /// The remote could not be reached (or did not answer in time). Kept apart
 /// from every other failure so an outage is one host-level alert, not one
@@ -323,6 +326,9 @@ pub(super) struct PastResync {
     pub(super) host: String,
     /// Its `Loom-Resync-Version`.
     pub(super) version: String,
+    /// It only raised `requires_daemon`: it carries `Loom-Resync-Floor`
+    /// (#17974), so it wrote no installed file.
+    pub(super) floor: bool,
 }
 
 /// The message of a resync commit.
@@ -330,6 +336,21 @@ pub(super) fn resync_message(host: &str, version: &str) -> String {
     format!(
         "chore(loom): resync installed Loom to v{version}\n\n{TRAILER_HOST}: {host}\n\
          {TRAILER_VERSION}: {version}\n"
+    )
+}
+
+/// The message of a resync commit that only raises `requires_daemon` to
+/// `floor` (#17974). The subject and the two trailers are
+/// [`resync_message`]'s, so the loop bound, the resync pull-request route
+/// and `resync-installed.sh`'s lineage check all read it as this version's
+/// resync; the body says what it did, and `Loom-Resync-Floor` tells the
+/// loop bound which kind it is.
+pub(super) fn floor_message(host: &str, version: &str, floor: &str) -> String {
+    format!(
+        "chore(loom): resync installed Loom to v{version}\n\nThe installed files already equal \
+         v{version}'s; this commit only raises requires_daemon to {floor}, the oldest daemon \
+         those files work with.\n\n{TRAILER_HOST}: {host}\n{TRAILER_VERSION}: {version}\n\
+         {TRAILER_FLOOR}: {floor}\n"
     )
 }
 
@@ -360,6 +381,7 @@ fn parse_past_resync(record: &str) -> Option<PastResync> {
         commit: commit.trim().to_string(),
         version: trailer(TRAILER_VERSION)?,
         host: trailer(TRAILER_HOST).unwrap_or_else(|| "an unnamed host".to_string()),
+        floor: trailer(TRAILER_FLOOR).is_some(),
     })
 }
 
@@ -631,14 +653,17 @@ pub(super) fn remove_worktree(root: &Path, path: &Path) {
 }
 
 /// Stage exactly `written` in the worktree and commit it. Returns the new
-/// commit, or `None` when no payload file is staged: either the repo ignores
-/// everything the payload would add, or only the metadata stamp changed, and
-/// a resync that changes no installed file writes nothing.
+/// commit, or `None` when nothing of `written` is staged: the repo ignores
+/// it all, or only the metadata stamp changed (`written` is the metadata
+/// alone) on a resync that is allowed to change no installed file, which is
+/// every one but a floor-only commit (#17974): `metadata_alone` says this is
+/// that commit, and then the stamp alone is enough to commit.
 pub(super) fn commit(
     worktree: &Path,
     root: &Path,
     written: &[String],
     message: &str,
+    metadata_alone: bool,
 ) -> Result<Option<String>> {
     let skip = ignored(worktree, root, written);
     let mut args = vec!["add", "-A", "--"];
@@ -652,7 +677,9 @@ pub(super) fn commit(
         ok(worktree, root, &args, QUICK).context("staging the resync")?;
     }
     let staged = ok(worktree, root, &["diff", "--cached", "--name-only"], QUICK)?;
-    if !staged.lines().any(|p| p != INSTALL_METADATA_PATH) {
+    let staged = staged.lines().filter(|p| !p.is_empty()).collect::<Vec<_>>();
+    let payload_file = staged.iter().any(|p| *p != INSTALL_METADATA_PATH);
+    if !payload_file && !(metadata_alone && !staged.is_empty()) {
         return Ok(None);
     }
     // The repo's own identity when it has one (what every sweep commit on
@@ -810,6 +837,29 @@ mod resync_subject_parity_tests {
             let squashed = format!("{subject} (#123)");
             assert!(routine.is_match(&squashed), "{squashed:?} must match too");
         }
+    }
+
+    /// #17974: a floor-only commit reads as this version's resync, with the
+    /// same subject, and its extra trailer is what tells the two apart.
+    #[test]
+    fn a_floor_only_commit_is_the_same_resync_and_names_its_kind() {
+        use super::{floor_message, parse_past_resync, TRAILER_FLOOR, TRAILER_VERSION};
+
+        let floor = floor_message("host-a", "0.19.1021", "0.19.1000");
+        assert_eq!(floor.lines().next(), subject("0.19.1021").lines().next());
+        assert!(script_regex("RESYNC_COMMIT_SUBJECT_RE").is_match(floor.lines().next().unwrap()));
+        let record = format!("{}{1}{floor}", "a".repeat(40), '\u{1f}');
+        let parsed = parse_past_resync(&record).unwrap();
+        assert_eq!(parsed.version, "0.19.1021");
+        assert_eq!(parsed.host, "host-a");
+        assert!(parsed.floor, "{parsed:?}");
+        assert!(floor.contains(&format!("{TRAILER_VERSION}: 0.19.1021\n")));
+        assert!(floor.contains(&format!("{TRAILER_FLOOR}: 0.19.1000\n")));
+
+        let full = resync_message("host-a", "0.19.1021");
+        let record = format!("{}{1}{full}", "a".repeat(40), '\u{1f}');
+        assert!(!parse_past_resync(&record).unwrap().floor, "a file resync");
+        assert!(!full.contains(TRAILER_FLOOR));
     }
 
     #[test]
