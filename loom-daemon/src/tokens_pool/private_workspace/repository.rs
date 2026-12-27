@@ -4176,7 +4176,11 @@ mod capabilities_tests {
         let report = serde_json::to_value(capabilities()).unwrap();
         assert_eq!(
             report,
-            serde_json::json!({"sealed_trust": true, "dispatched_standing_auth": true})
+            serde_json::json!({
+                "sealed_trust": true,
+                "dispatched_standing_auth": true,
+                "job_token_renewal": true,
+            })
         );
         // The compatibility contract of the probe: the report is a NEW
         // endpoint, not a field on the existing control report.

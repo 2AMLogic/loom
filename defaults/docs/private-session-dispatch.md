@@ -777,7 +777,10 @@ Not renewed: a `GH_TOKEN` or `GITHUB_TOKEN` forwarded from the host process's
 own environment, a token without a bound sidecar, other forges, an exec without
 a lease, and a process that calls `/usr/bin/gh` directly or runs with
 `LOOM_GH_SHIM=0`. A seat whose image predates this keeps today's behavior, and
-the log says to recreate it.
+the log says to recreate it. The `job_token_renewal` field of `private-workspace
+capabilities` marks an image that has this: when a delivery fails, a readable
+report without the field means an old image, and no readable report means the
+host tries again.
 
 ## Rebinding a registration after a repository transfer
 
