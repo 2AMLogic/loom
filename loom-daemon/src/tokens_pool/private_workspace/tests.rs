@@ -2664,6 +2664,333 @@ fn holding_worktree_skips_a_checkout_that_can_no_longer_be_read() {
     assert_eq!(repository::holding_worktree(&repo, "issue-9").unwrap(), None);
 }
 
+/// #17940: a linked worktree registered under a directory that no longer
+/// exists — a seat's `/tmp` worktree after its container was recreated —
+/// stopped every preparation with a bare "No such file or directory". Git
+/// lists the record as prunable, its branch and commits stay in the clone,
+/// and nothing can be read inside it, so preparation steps over it.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_worktree_whose_directory_is_gone_does_not_stop_preparation() {
+    let _fork = fork_guard();
+    let mut f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let base = git(&repo, &["rev-parse", "origin/main"]);
+    // The measured shape: a PR checkout a script detached under the seat's
+    // temp directory, then the container was recreated without it.
+    let pr = f.root.join("tmp").join("pr-10240");
+    git(&repo, &["worktree", "add", "--detach", pr.to_str().unwrap(), &base]);
+    broken_worktree(&pr, true);
+    // Beside it, the record of a branch with an unpublished commit.
+    let gone = linked_worktree(&f, "issue-9");
+    std::fs::write(gone.join("fixture"), "committed before the directory went").unwrap();
+    git(&gone, &["commit", "-am", "before the directory went"]);
+    let tip = git(&repo, &["rev-parse", "issue-9"]);
+    broken_worktree(&gone, true);
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("prunable"))
+            .count(),
+        2,
+        "Git itself calls both records prunable"
+    );
+    // A healthy sibling is still inspected beside them.
+    let healthy = linked_worktree(&f, "issue-10");
+
+    // With no requested branch, and with a branch of its own, both prepare.
+    assert_eq!(f.prepare().unwrap(), base);
+    f.args.branch = Some("feature/issue-11".into());
+    f.prepare().unwrap();
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "feature/issue-11");
+
+    // The records are stepped over, not removed: nothing of them changes.
+    for record in [&pr, &gone] {
+        assert!(still_registered(&repo, record), "{}", record.display());
+        assert!(!record.exists());
+    }
+    assert!(healthy.join("fixture").exists(), "a healthy worktree is left alone");
+    assert_eq!(git(&repo, &["rev-parse", "issue-9"]), tip, "its branch keeps its tip");
+    // Nor do they blind the dirty check for the worktrees still there.
+    std::fs::write(healthy.join("stray.txt"), "retain").unwrap();
+    let error = f.prepare().unwrap_err().to_string();
+    assert!(error.contains(SEAT_DIRTY_REASON), "{error}");
+    assert!(error.contains(healthy.to_str().unwrap()), "{error}");
+    assert!(error.contains("stray.txt"), "{error}");
+    assert!(still_registered(&repo, &pr) && still_registered(&repo, &gone));
+}
+
+/// #17940: the branch a gone worktree records is still held for Git — it
+/// refuses `git switch` on it as used by that worktree — though nothing can
+/// be read in it, and the cures for a live holder all remove a worktree. The
+/// switch waives Git's check for that record alone: the branch keeps its
+/// local tip, a live holder is still refused, and the record is left alone.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn preparation_switches_to_the_branch_a_gone_worktree_records_and_keeps_its_tip() {
+    let _fork = fork_guard();
+    let mut f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let gone = linked_worktree(&f, "feature/issue-9");
+    std::fs::write(gone.join("fixture"), "unpublished").unwrap();
+    git(&gone, &["commit", "-am", "unpublished"]);
+    let tip = git(&repo, &["rev-parse", "feature/issue-9"]);
+    broken_worktree(&gone, true);
+    let live = linked_worktree(&f, "feature/issue-10");
+    // Git itself refuses the branch while the record stands, and neither
+    // lookup mistakes the record for a holder that can be dealt with.
+    assert!(!git_ok(&repo, &["switch", "feature/issue-9"]));
+    assert_eq!(repository::holding_worktree(&repo, "feature/issue-9").unwrap(), None);
+    assert_eq!(
+        repository::gone_worktree_on(&repo, "feature/issue-9").unwrap(),
+        Some(gone.clone())
+    );
+    assert_eq!(repository::gone_worktree_on(&repo, "feature/issue-10").unwrap(), None);
+    assert_eq!(repository::gone_worktree_on(&repo, "feature/issue-11").unwrap(), None);
+
+    f.args.branch = Some("feature/issue-9".into());
+    f.prepare().unwrap();
+    // The waiver holds on every later preparation, not only the first.
+    f.prepare().unwrap();
+
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "feature/issue-9");
+    assert_eq!(
+        git(&repo, &["rev-parse", "feature/issue-9"]),
+        tip,
+        "the branch keeps its local tip"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), tip);
+    assert!(still_registered(&repo, &gone), "the record is neither removed nor recreated");
+    assert!(!gone.exists());
+    // A live holder is refused exactly as before: the waiver is for the
+    // record without a directory alone.
+    f.args.branch = Some("feature/issue-10".into());
+    let error = f.prepare().unwrap_err().to_string();
+    assert!(error.contains("linked worktree"), "{error}");
+    assert!(error.contains(live.to_str().unwrap()), "{error}");
+    assert!(live.join("fixture").exists());
+}
+
+/// #17940: a gone worktree whose detached HEAD carries unpublished commits
+/// is the only name of that work. Preparation still refuses — nothing is
+/// pruned — and the refusal names the record's path and a cure that works
+/// without its directory: the clone names the commit, then the record is
+/// retired by hand.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_gone_worktree_with_an_unpublished_detached_head_refuses_and_names_a_cure_without_a_directory()
+{
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let gone = f.root.join("pr-10240");
+    git(&repo, &["worktree", "add", "--detach", gone.to_str().unwrap()]);
+    std::fs::write(gone.join("fixture"), "draft").unwrap();
+    git(&gone, &["commit", "-am", "draft"]);
+    let draft = git(&gone, &["rev-parse", "HEAD"]);
+    std::fs::write(gone.join("fixture"), "unpushed").unwrap();
+    git(&gone, &["commit", "--amend", "-am", "unpushed"]);
+    let stranded = git(&gone, &["rev-parse", "HEAD"]);
+    broken_worktree(&gone, true);
+
+    let error = f.prepare().unwrap_err().to_string();
+    assert!(error.contains("detached"), "{error}");
+    assert!(error.contains(gone.to_str().unwrap()), "{error}");
+    assert!(error.contains(&format!("branch NAME {stranded}")), "{error}");
+    assert!(!error.contains("worktree remove"), "removal drops the reflog: {error}");
+    assert!(!error.contains("session attach"), "private seats reject attach: {error}");
+    assert!(
+        !error.contains("git switch -c NAME"),
+        "no directory can be entered to run that: {error}"
+    );
+    // Nothing was reset, pruned or removed: the registration still names
+    // the commit, so it cannot have become unreferenced.
+    assert!(still_registered(&repo, &gone));
+    assert!(git(&repo, &["worktree", "list", "--porcelain"]).contains(&format!("HEAD {stranded}")));
+    assert!(!gone.exists());
+
+    // The named cure works from outside the clone, and keeps the
+    // registration whose reflog alone holds the replaced draft.
+    run_seat_command(&error);
+    f.prepare().unwrap();
+    assert_eq!(git(&repo, &["rev-parse", "NAME"]), stranded);
+    assert!(still_registered(&repo, &gone));
+    git(&repo, &["reflog", "expire", "--expire=now", "refs/heads/NAME"]);
+    let unreachable = git(&repo, &["fsck", "--unreachable"]);
+    assert!(!unreachable.contains(&draft), "the earlier draft is still held: {unreachable}");
+}
+
+/// Run the host command a refusal quotes, as `docker exec` would: the Git in
+/// the seat, started away from the clone, so the command must select it.
+fn run_seat_command(error: &str) {
+    let command = error
+        .split('`')
+        .find(|part| part.starts_with("docker exec "))
+        .unwrap();
+    let docker = format!("docker exec {} ", crate::shell_quote::shell_quote("test-container"));
+    assert!(command.starts_with(&docker), "{command}");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("sh")
+        .args(["-c", &command.replace(&docker, "")])
+        .current_dir(elsewhere.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
+}
+
+/// #17940: a lookup that fails for any reason but absence proves nothing about
+/// the checkout — it may hold dirty work — so it is neither stepped over nor
+/// has its branch check waived.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_checkout_that_cannot_be_looked_up_is_not_treated_as_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let _fork = fork_guard();
+    let mut f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let parent = f.root.join("sealed");
+    let held = parent.join("wt");
+    git(&repo, &["worktree", "add", "-b", "issue-9", held.to_str().unwrap()]);
+    std::fs::write(held.join("stray.txt"), "retain").unwrap();
+    let mode = |bits| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(bits));
+    mode(0o000).unwrap();
+    // A privileged user searches the directory regardless.
+    if held.symlink_metadata().is_ok() {
+        mode(0o755).unwrap();
+        return;
+    }
+    let waiver = repository::gone_worktree_on(&repo, "issue-9");
+    f.args.branch = Some("issue-9".into());
+    let result = f.prepare();
+    mode(0o755).unwrap();
+
+    assert_eq!(waiver.unwrap(), None);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains(held.to_str().unwrap()), "{error}");
+    assert_ne!(git(&repo, &["branch", "--show-current"]), "issue-9");
+    assert!(held.join("stray.txt").exists() && still_registered(&repo, &held));
+}
+
+/// #17940: the switch's waiver covers every worktree at once, so a live one
+/// that reserves the branch without being on it (bisect, rebase) keeps it
+/// refused even beside a gone registration of the same branch.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_live_bisect_or_rebase_keeps_its_branch_beside_a_gone_registration() {
+    let _fork = fork_guard();
+    let mut f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let live = linked_worktree(&f, "issue-9");
+    let gone = f.root.join("second");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--force",
+            gone.to_str().unwrap(),
+            "issue-9",
+        ],
+    );
+    broken_worktree(&gone, true);
+    f.args.branch = Some("issue-9".into());
+
+    git(&live, &["bisect", "start"]);
+    git(&live, &["checkout", "--detach"]);
+    assert_eq!(repository::gone_worktree_on(&repo, "issue-9").unwrap(), None);
+    assert!(f.prepare().is_err(), "a bisected branch stays reserved");
+    git(&live, &["bisect", "reset"]);
+
+    // Stop a rebase of the branch part-way, with a clean tree.
+    git(&live, &["commit", "--allow-empty", "-m", "replayed"]);
+    assert!(!git_ok(&live, &["rebase", "--force-rebase", "--exec", "false", "HEAD~1"]));
+    assert_eq!(repository::gone_worktree_on(&repo, "issue-9").unwrap(), None);
+    assert!(f.prepare().is_err(), "a rebased branch stays reserved");
+    assert_ne!(git(&repo, &["branch", "--show-current"]), "issue-9");
+}
+
+/// #17940: only a registration without a directory is stepped over. A locked
+/// worktree is inspected as before, and a checkout that lost its `.git` link
+/// but kept its directory — prunable to Git, yet still there — is neither
+/// stepped over nor removed: it still refuses.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_locked_or_still_present_worktree_is_treated_as_before() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let base = git(&repo, &["rev-parse", "origin/main"]);
+    let locked = linked_worktree(&f, "issue-9");
+    git(&repo, &["worktree", "lock", locked.to_str().unwrap()]);
+    assert_eq!(f.prepare().unwrap(), base);
+    assert!(locked.join("fixture").exists() && still_registered(&repo, &locked));
+    // Dirt in it refuses as before: a locked worktree is still inspected.
+    std::fs::write(locked.join("stray.txt"), "retain").unwrap();
+    let error = f.prepare().unwrap_err().to_string();
+    assert!(error.contains(SEAT_DIRTY_REASON), "{error}");
+    assert!(error.contains(locked.to_str().unwrap()), "{error}");
+    std::fs::remove_file(locked.join("stray.txt")).unwrap();
+
+    let unlinked = linked_worktree(&f, "issue-10");
+    broken_worktree(&unlinked, false);
+    assert!(
+        git(&repo, &["worktree", "list", "--porcelain"]).contains("prunable"),
+        "Git would prune this one too, and it is not this change's to step over"
+    );
+    assert!(f.prepare().is_err(), "a still-present checkout is not skipped");
+    assert!(unlinked.is_dir() && !unlinked.join(".git").exists());
+    assert!(still_registered(&repo, &unlinked));
+    assert!(still_registered(&repo, &locked));
+}
+
+/// #17940: a locked record whose directory is gone is neither stepped over
+/// nor removed — Git holds it back from `prune` for the same reason — so it
+/// still refuses, now naming itself and a cure that needs no directory
+/// instead of a bare "No such file or directory".
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn a_locked_worktree_whose_directory_is_gone_refuses_by_name() {
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let gone = linked_worktree(&f, "issue-9");
+    git(&repo, &["worktree", "lock", gone.to_str().unwrap()]);
+    broken_worktree(&gone, true);
+
+    let error = f.prepare().unwrap_err().to_string();
+    assert!(error.contains(gone.to_str().unwrap()), "{error}");
+    assert!(error.contains("locked worktree"), "{error}");
+    assert!(error.contains(repository::CHECKOUT_MISSING), "{error}");
+    assert!(!error.contains("worktree remove"), "removal drops private work: {error}");
+    assert!(!error.contains("session attach"), "private seats reject attach: {error}");
+    assert!(!error.contains("os error 2)"), "the refusal explains itself: {error}");
+    // The record and its lock are left as they were.
+    assert!(still_registered(&repo, &gone));
+    assert!(git(&repo, &["worktree", "list", "--porcelain"])
+        .lines()
+        .any(|line| line == "locked"));
+    assert!(!gone.exists());
+
+    // The named cure works without the directory.
+    run_seat_command(&error);
+    f.prepare().unwrap();
+    assert!(still_registered(&repo, &gone), "unlocked, it is stepped over, not removed");
+}
+
 #[test]
 #[serial_test::serial]
 #[serial_test::serial(private_workspace_fork)]
