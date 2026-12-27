@@ -332,8 +332,10 @@ _resync_generated_skill_md() {
 _resync_retired_skill() {
   local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
-  [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/SKILL\.md$ ]] || return 1
-  name="${BASH_REMATCH[1]}"
+  name="${p#.agents/skills/}"
+  name="${name%%/*}"
+  # Match the exact path even under Bash's nocasematch option.
+  [ "${name#loom-}" != "$name" ] && [ "$p" = ".agents/skills/$name/SKILL.md" ] || return 1
   [[ -d "$rel/defaults/.agents/skills" ]] || return 1
   [[ -e "$rel/defaults/.agents/skills/$name" || -L "$rel/defaults/.agents/skills/$name" ]] && return 1
   for s in "$rel"/defaults/.agents/skills/loom-*/SKILL.md; do

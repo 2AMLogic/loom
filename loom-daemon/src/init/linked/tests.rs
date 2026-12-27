@@ -615,24 +615,33 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
     value["consumer"] = serde_json::json!(true);
     fs::write(&config, serde_json::to_string_pretty(&value).unwrap()).unwrap();
     fs::write(ws.join(".loom/CLAUDE.md"), "# consumer notes\n").unwrap();
-    // A file that only quotes the marker is the consumer's too (#17962): it is
-    // no materialized skill, so the link takes nothing from it.
-    let quoted = ws.join(".agents/skills/loom-builder/references/note.md");
+    commit(&ws);
+    // An untracked note and a local edit at a shipped path both quote the
+    // marker. The linked install must leave their contents and mtime alone.
     let quoted_text =
         format!("# Note\n\nThe installer keys on\n\n```\n{}\n```\n", crate::agent_skills::MARKER);
-    fs::write(&quoted, &quoted_text).unwrap();
-    commit(&ws);
-    // The same prose as an uncommitted edit at a path the release ships: the
-    // scaffolding pass must not turn it into a file that then passes for Loom's.
+    let quoted = ".agents/skills/loom-builder/references/note.md";
     let skill = ".agents/skills/loom-builder/SKILL.md";
     let edited = ".agents/skills/loom-judge/SKILL.md";
     assert!(ws.join(edited).is_file(), "fixture ships {edited}");
-    fs::write(ws.join(edited), &quoted_text).unwrap();
+    let times = fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH);
+    for path in [quoted, edited] {
+        fs::write(ws.join(path), &quoted_text).unwrap();
+        fs::File::open(ws.join(path))
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+    // Unreadable notes do not hold up migration. They cannot be proven generated.
+    let unreadable = ws.join(".agents/skills/loom-builder/references/unreadable.md");
+    fs::write(&unreadable, &quoted_text).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let host_before = snapshot(&fx.root);
 
     let report =
-        consumer::install(&ws, &fx.defaults, InstallMode::Default, false, &fx.opts("stable"))
-            .unwrap();
+        consumer::install(&ws, &fx.defaults, InstallMode::Default, false, &fx.opts("stable"));
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = report.unwrap();
     assert_linked(&fx, &ws, "stable", V1);
     assert_eq!(
         report.replaced,
@@ -648,10 +657,19 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         "every payload directory that held a copy"
     );
 
-    assert_eq!(read(&ws.join(edited)), quoted_text, "the local edit survives");
-    for list in [&report.removed, &report.init.updated, &report.init.removed] {
-        assert!(!list.iter().any(|p| p == edited), "{edited} is reported changed: {list:?}");
+    for path in [quoted, edited] {
+        let file = ws.join(path);
+        assert_eq!(read(&file), quoted_text, "{path} contents changed");
+        assert_eq!(
+            file.metadata().unwrap().modified().unwrap(),
+            SystemTime::UNIX_EPOCH,
+            "{path} was rewritten"
+        );
+        for list in [&report.removed, &report.init.updated, &report.init.removed] {
+            assert!(!list.iter().any(|p| p == path), "{path} is reported changed: {list:?}");
+        }
     }
+    assert_eq!(read(&unreadable), quoted_text);
 
     // Loom's unmodified copies go.
     for path in [
@@ -671,19 +689,6 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         report.removed
     );
     assert!(!ws.join(skill).exists(), "the materialized skill copy is gone");
-    assert!(
-        !report
-            .removed
-            .iter()
-            .any(|p| p.ends_with("references/note.md")),
-        "the consumer's note is not reported removed: {:?}",
-        report.removed
-    );
-    assert_eq!(
-        read(&quoted),
-        quoted_text,
-        "a file that only quotes the marker is kept (#17962)"
-    );
 
     // What the consumer changed stays exactly as it was.
     assert_eq!(read(&ws.join(".loom/CLAUDE.md")), "# consumer notes\n");

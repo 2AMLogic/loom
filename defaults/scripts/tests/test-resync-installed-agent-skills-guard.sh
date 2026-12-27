@@ -521,20 +521,29 @@ else
 fi
 
 QUOTED=(loom-foo/references/tracked.md loom-foo/references/indented.md loom-foo/references/untracked.md loom-notes/SKILL.md loom-bare/SKILL.md)
-BEFORE12="$(cd "$S12" && md5sum "${QUOTED[@]}")"
+BEFORE12="$WORKDIR/before12"
+for path in "${QUOTED[@]}"; do
+    mkdir -p "$BEFORE12/${path%/*}" && cp "$S12/$path" "$BEFORE12/$path" || exit 1
+done
+quoted_files_match() {
+    local path
+    for path in "${QUOTED[@]}"; do
+        cmp -s "$BEFORE12/$path" "$S12/$path" || return 1
+    done
+}
 OUT="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"
 if [[ ! -e "$S12/loom-gone" ]] && grep -q "removed.*agents-skills/loom-gone/SKILL.md .*(retired generated skill, #12507)" <<<"$OUT"; then
     pass "(#17962) a genuine CRLF skill and its CRLF page are still removed"
 else
     fail "(#17962) a genuine CRLF generated file was kept; out=$OUT"
 fi
-if [[ -f "$S12/loom-foo/SKILL.md" ]] && [[ "$BEFORE12" == "$(cd "$S12" && md5sum "${QUOTED[@]}")" ]]; then
+if [[ -f "$S12/loom-foo/SKILL.md" ]] && quoted_files_match; then
     pass "(#17962) tracked and untracked notes quoting the marker, and an unshipped SKILL.md quoting or bare-carrying it, are byte-for-byte intact"
 else
     fail "(#17962) a file that only quotes the marker was removed or changed; out=$OUT"
 fi
 OUT2="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"
-if ! grep -q "retired generated skill" <<<"$OUT2" && [[ "$BEFORE12" == "$(cd "$S12" && md5sum "${QUOTED[@]}")" ]]; then
+if ! grep -q "retired generated skill" <<<"$OUT2" && quoted_files_match; then
     pass "(#17962) a second resync removes none of them either"
 else
     fail "(#17962) second resync not idempotent; out=$OUT2"
@@ -543,12 +552,14 @@ fi
 # A nested SKILL.md is a page (marker on line 1), not a skill entry point, and
 # a caller's `nocasematch` does not make an uppercase marker Loom's.
 printf -- '---\nname: mine\n---\n%s\n' "$MARK" > "$S12/loom-foo/references/SKILL.md"
+mkdir -p "$S12/loom-lower"
+cp "$S12/loom-foo/references/SKILL.md" "$S12/loom-lower/skill.md"
 printf '%s\n' "$MARK" | tr '[:lower:]' '[:upper:]' > "$S12/loom-foo/references/upper.md"
 OUT="$(cd "$REPO12" && bash -O nocasematch "$SCRIPT" 2>&1)"
-if [[ -f "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-foo/references/upper.md" ]]; then
-    pass "(#17962) a nested frontmatter SKILL.md and an uppercase marker survive, also under nocasematch"
+if [[ -f "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-lower/skill.md" && -f "$S12/loom-foo/references/upper.md" ]]; then
+    pass "(#17962) nested and lowercase skill filenames and an uppercase marker survive under nocasematch"
 else
-    fail "(#17962) a nested SKILL.md or an uppercase marker was retired; out=$OUT"
+    fail "(#17962) a nested or lowercase skill filename or an uppercase marker was retired; out=$OUT"
 fi
 printf '%s\n' "$MARK" > "$S12/loom-foo/references/SKILL.md"
 OUT="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"

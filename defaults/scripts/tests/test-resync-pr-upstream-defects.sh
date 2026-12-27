@@ -821,6 +821,9 @@ mkdir -p "$CS/.agents/skills/loom-old" "$CS/.agents/skills/loom-judge" "$CS/.age
 for n in loom-old loom-judge loom-dir; do
     printf -- '---\nname: %s\n---\n%s\nskill\n' "$n" "$MARKER" > "$CS/.agents/skills/$n/SKILL.md"
 done
+LOWER='.agents/skills/loom-lower/skill.md'
+mkdir -p "$CS/${LOWER%/*}"
+cp "$CS/.agents/skills/loom-old/SKILL.md" "$CS/$LOWER"
 printf -- '---\nname: elsewhere\n---\n%s\nskill\n' "$MARKER" > "$CS/.agents/skills/elsewhere/SKILL.md"
 printf 'mine\n' > "$CS/.agents/skills/loom-mine/SKILL.md"
 printf 'detached\n' > "$CS/.agents/skills/loom-detached/SKILL.md"
@@ -829,7 +832,7 @@ git -C "$CS" init -q -b main
 git -C "$CS" add -A >/dev/null 2>&1
 git -C "$CS" commit -qm "chore: install Loom v0.0.0" >/dev/null 2>&1
 git -C "$CS" worktree add -q --detach "$HS" main
-git -C "$HS" rm -rq .agents/skills/loom-old
+git -C "$HS" rm -rq .agents/skills/loom-old "$LOWER"
 git -C "$HS" commit -qm "$T_VERSIONLESS" >/dev/null 2>&1
 SBASE="$(git -C "$HS" rev-parse main)"
 # sk <tsv> [<base> [<release>]] -- the shipped classifier over <tsv>, read from
@@ -934,6 +937,21 @@ done
 assert_eq no "$(shopt -s nocasematch; eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape upper | agent_skill_is_generated SKILL.md && echo yes || echo no)" "the installer rejects an uppercase marker under nocasematch"
 assert_eq no "$(shopt -s nocasematch; eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; quote_shape upper | generated_skill_md && echo yes || echo no)" "the landing script rejects an uppercase marker under nocasematch"
 assert_eq no "$(shopt -s nocasematch; eval "$CLASSIFIER_GENERATED"; quote_shape upper | _resync_generated_skill_md && echo yes || echo no)" "the classifier rejects an uppercase marker under nocasematch"
+# The same bytes under a lowercase filename are a page. Exercise the paths,
+# since testing only the marker readers would bypass the filename checks.
+LANDING_SKILL_RESYNC="$(sed -n '/^is_agent_skill_resync() {$/,/^}$/p' "$LAND_RESYNC")"
+[[ -n "$LANDING_SKILL_RESYNC" ]] || { echo "FATAL: could not read is_agent_skill_resync" >&2; exit 1; }
+i="$(shopt -s nocasematch; eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"
+    agent_skill_is_generated "${LOWER##*/}" < "$CS/$LOWER" && echo yes || echo no)"
+rm "$CS/$LOWER"
+l="$(shopt -s nocasematch; set -o pipefail
+    eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_SKILL_RESYNC"
+    REPO_ROOT="$CS" RELEASE_DEFAULTS="$REL7/defaults" is_agent_skill_resync "$LOWER" ' D' && echo yes || echo no)"
+git -C "$CS" restore -- "$LOWER"
+c="$(shopt -s nocasematch; sk_cls $'removed\t'"$LOWER" "$LOWER")"
+assert_eq no "$i" "the installer treats a lowercase skill.md as a page under nocasematch"
+assert_eq "$i" "$l" "the landing script agrees with the installer about the lowercase filename"
+assert_eq OFF_SURFACE "$c" "the classifier refuses the lowercase filename as a skill retirement"
 # A blob far larger than any pipe buffer: the reader stops deciding after the
 # marker, and must still not kill its producer with SIGPIPE under pipefail.
 big_shape() { quote_shape genuine; head -c 1048576 /dev/zero | LC_ALL=C tr '\000' 'x'; }

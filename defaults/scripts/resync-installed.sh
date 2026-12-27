@@ -2771,7 +2771,7 @@ retire_agent_skills() {
 
     local s rel valid=0
     for rel in ${SHIPPED_AGENT_SKILL_PATHS[@]+"${SHIPPED_AGENT_SKILL_PATHS[@]}"}; do
-        [[ "$rel" == loom-*/* && "${rel#*/}" == SKILL.md ]] || continue
+        [ "${rel#loom-}" != "$rel" ] && [ "${rel#*/}" = SKILL.md ] || continue
         s="$src_dir/$rel"
         if [[ -f "$s" && -r "$s" ]] && agent_skill_is_generated SKILL.md < "$s"; then
             valid=1
@@ -2794,13 +2794,18 @@ retire_agent_skills() {
         # so neither a linked file nor a file under a linked directory is ever
         # a candidate. Before the SKILL.md pass, so a retired skill's last
         # reference goes before the `rmdir` of its dir.
+        dst=
         while IFS= read -r -d '' f; do
             rel="${f#"$dst_dir/"}"
+            # Use the name from the directory walk. A lookup of "$d/SKILL.md"
+            # can also resolve "skill.md" on a case-insensitive filesystem.
+            if [ "$rel" = "$name/SKILL.md" ]; then
+                dst="$f"
+                continue
+            fi
             agent_skill_is_shipped "$rel" && continue
             # Tracked but not on disk (sparse checkout) is not absent.
             agent_skill_is_tracked "$rel" && continue
-            # The skill's own SKILL.md is the pass below; one deeper is a page.
-            [ "$rel" = "$name/SKILL.md" ] && continue
             agent_skill_is_generated "${rel#*/}" 2>/dev/null < "$f" || continue
             retire_agent_skill_file "$f" "$rel" "retired generated skill file, #17871" || continue
             # Up to, never including, the skill dir: a skill that still ships
@@ -2814,8 +2819,7 @@ retire_agent_skills() {
         done < <(find "$d" -type f -print0 2>/dev/null | sort -z)
 
         agent_skill_source_contains "$src_dir" "$name" && continue
-        dst="$d/SKILL.md"
-        [[ -f "$dst" && ! -L "$dst" ]] || continue
+        [[ -n "$dst" && -f "$dst" && ! -L "$dst" ]] || continue
         agent_skill_is_generated SKILL.md 2>/dev/null < "$dst" || continue
         if retire_agent_skill_file "$dst" "$name/SKILL.md" "retired generated skill, #12507"; then
             [[ "$DRY_RUN" -eq 1 ]] || rmdir "$d" 2>/dev/null || true

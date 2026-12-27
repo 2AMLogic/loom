@@ -541,7 +541,7 @@ generated_skill_md() {
 
 is_agent_skill_resync() {
     local path="$1" code="$2"
-    local file="$REPO_ROOT/$path" skill
+    local file="$REPO_ROOT/$path" skill name
     if [[ -z "$RELEASE_DEFAULTS" || ! -d "$RELEASE_DEFAULTS/.agents/skills" ]]; then
         err "Cannot verify $(printf '%q' "$path") against the release. Use the daemon release or --source checkout that performed the resync."
         return 1
@@ -560,8 +560,11 @@ is_agent_skill_resync() {
             # HEAD copy is proven generated (the marker as a whole line after
             # the closed frontmatter), with no source directory, in a skill
             # release that itself ships a generated skill.
-            [[ "$path" == .agents/skills/loom-*/SKILL.md && "${path#.agents/skills/}" != */*/SKILL.md \
-                && ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
+            name="${path#.agents/skills/}"
+            name="${name%%/*}"
+            # Match the exact path even under Bash's nocasematch option.
+            [ "${name#loom-}" != "$name" ] && [ "$path" = ".agents/skills/$name/SKILL.md" ] || return 1
+            [[ ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
             git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md || return 1
             for skill in "$RELEASE_DEFAULTS"/.agents/skills/loom-*/SKILL.md; do
                 [[ -f "$skill" ]] && generated_skill_md < "$skill" && return 0
