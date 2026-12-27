@@ -168,7 +168,7 @@ static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 /// Rules the crate ships in `log` that Loom always enforces, as the bash guard
 /// does, because what they delete cannot be brought back (operator,
 /// 2026-12-27, #17242). Like the catastrophic tier, configuration does not
-/// weaken them.
+/// weaken them. [`rm_scope`] adds deletes outside the repo.
 const KEPT_DENIES: [&str; 3] = [
     "catastrophic:aws-s3-rm-recursive",
     "catastrophic:aws-s3-rb",
@@ -536,11 +536,12 @@ fn read_stdin() -> Option<String> {
     Some(input)
 }
 
-/// The two fields of the hook JSON the guard reads.
+/// The fields of the hook JSON the guard reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HookCall {
     command: String,
     cwd: Option<String>,
+    session_id: Option<String>,
 }
 
 impl HookCall {
@@ -557,7 +558,15 @@ impl HookCall {
                     .ok()
                     .map(|p| p.to_string_lossy().into_owned())
             });
-        Some(Self { command, cwd })
+        let session_id = hook
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some(Self {
+            command,
+            cwd,
+            session_id,
+        })
     }
 }
 
@@ -586,35 +595,38 @@ fn evaluate(
         home: env("HOME"),
         env: req_env,
     };
-    let json = repo_of(hook.cwd.as_deref(), probe).and_then(|info| {
+    let info = repo_of(hook.cwd.as_deref(), probe);
+    let json = info.as_ref().and_then(|info| {
         load_config_json(Path::new(&info.toplevel))
             .or_else(|| load_config_json(Path::new(&info.primary)))
     });
     let cfg = Config::resolve(env, json.as_ref());
     let start = Instant::now();
     let mut verdict = loom_guard::evaluate_with(&req, &cfg, probe);
+    if verdict.decision != Decision::Deny {
+        let sid = hook.session_id.as_deref();
+        let rm = rm_scope::denied_by(&req, &cfg, probe, info.as_ref(), sid, env, &verdict);
+        enforce_kept_denies(&mut verdict, rm);
+    }
     let eval_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    enforce_kept_denies(&mut verdict);
     (verdict, eval_us)
 }
 
-/// Turn a [`KEPT_DENIES`] match into a deny. Applied to the verdict rather
-/// than through `guards.modes`, because the crate returns every standard rule
-/// to `log` when it cannot parse the whole command.
-fn enforce_kept_denies(v: &mut Verdict) {
-    if v.decision == Decision::Deny {
-        return;
-    }
-    let kept = v.matches.iter().find(|m| KEPT_DENIES.contains(&m.rule));
-    let Some(rule) = kept.and_then(|m| loom_guard::rules::rule(m.rule)) else {
+/// Turn a [`KEPT_DENIES`] match, or the rule [`rm_scope::denied_by`] gave,
+/// into a deny. Applied to the verdict rather than through `guards.modes`,
+/// because the crate returns every standard rule to `log` when it cannot parse
+/// the whole command.
+fn enforce_kept_denies(v: &mut Verdict, rm: Option<&'static str>) {
+    let mut fired = v.matches.iter().map(|m| m.rule);
+    let kept = fired.find(|r| KEPT_DENIES.contains(r)).or(rm);
+    let Some(rule) = kept.and_then(loom_guard::rules::rule) else {
         return;
     };
     v.decision = Decision::Deny;
     v.rule = Some(rule.id);
     v.would = None;
     v.reason = Some(format!(
-        "BLOCKED by loom-guard rule {} (deny): {} What it deletes cannot be brought back, so \
-         configuration cannot switch this rule off.",
+        "BLOCKED by loom-guard rule {} (deny): {} What it deletes cannot be brought back.",
         rule.id, rule.reason
     ));
 }
@@ -995,6 +1007,9 @@ pub fn decision_json(v: &Verdict) -> Option<String> {
         .to_string(),
     )
 }
+
+#[path = "guard_shadow/rm_scope.rs"]
+mod rm_scope;
 
 #[cfg(test)]
 #[path = "guard_shadow/tests.rs"]

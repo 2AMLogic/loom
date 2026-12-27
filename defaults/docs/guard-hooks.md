@@ -769,7 +769,9 @@ You can also add project-specific guards to protect read-only directories from a
 
 ### Which guard decides: Rust, with bash as the fallback (`guards.engine` / `LOOM_GUARD_ENGINE`, #17242)
 
-`guard-destructive.sh` asks the Rust guard first ([`2AMLogic/loom-guard`](https://github.com/2AMLogic/loom-guard), linked into `loom-daemon`, run as `loom-daemon guard bash`). This holds in every repo, with or without Repo Skills. Only its catastrophic rules and three AWS deletes (`catastrophic:aws-s3-rm-recursive`, `catastrophic:aws-s3-rb`, `catastrophic:cfn-delete-stack`) block or ask. Every other rule ships in `log` mode: the command runs and the rule is recorded (see "Verdict telemetry" below). One rule can be raised with `guards.modes.<rule-id>` (`log`, `ask`, `deny`) in `.loom/config.json`; configuration cannot weaken the ones above.
+`guard-destructive.sh` asks the Rust guard first ([`2AMLogic/loom-guard`](https://github.com/2AMLogic/loom-guard), linked into `loom-daemon`, run as `loom-daemon guard bash`). This holds in every repo, with or without Repo Skills. Only its catastrophic rules, three AWS deletes (`catastrophic:aws-s3-rm-recursive`, `catastrophic:aws-s3-rb`, `catastrophic:cfn-delete-stack`) and `rm` outside the repo (next paragraph) block or ask. Every other rule ships in `log` mode: the command runs and the rule is recorded (see "Verdict telemetry" below). One rule can be raised with `guards.modes.<rule-id>` (`log`, `ask`, `deny`) in `.loom/config.json`; `guards.modes` cannot weaken the ones above.
+
+**`rm` outside the repo** is denied when the command spells the target out, as in `rm -rf /etc` (`rm-protected-path`) or `rm -rf /Users/x/other` (`rm-scope-outside-repo`). A target the guard cannot resolve (`rm -rf "$UNSET/x"`) is only recorded. The bash guard's allowances hold: temp and scratch directories, the repo's worktrees including a `worktree.root` elsewhere, and what `ssh host '…'` runs on the other machine. `guards.rmScope` / `LOOM_RM_SCOPE` set to `off` turns off `rm-scope-outside-repo` but not `rm-protected-path`.
 
 **To go back to the bash guard**, set `bash`. No release is needed, and the next Bash call uses it:
 

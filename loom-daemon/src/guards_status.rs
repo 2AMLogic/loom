@@ -467,6 +467,7 @@ fn config_value(kind: Kind, v: &Value) -> Option<String> {
             Value::String(s),
         ) if s == "true" || s == "false" => s.as_str(),
         (Kind::RmScope, Value::String(s)) if s == "off" || s == "permissive" => "off",
+        (Kind::Engine, Value::Null) => return None,
         (Kind::Engine, v) => engine(v.as_str().unwrap_or_default()),
         (Kind::ForceScope, Value::String(s)) if s == "protected" || s == "off" => s.as_str(),
         _ => return None,
