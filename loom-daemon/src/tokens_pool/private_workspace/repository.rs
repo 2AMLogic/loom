@@ -4,6 +4,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
@@ -704,8 +705,8 @@ fn prepare_revision(
     git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
     restore_evicted_tree(&repo)?;
     let mut origin = LiveOrigin::new(&repo, &args.repository, relay);
-    reap_finished_worktrees(&root, &mut origin, has_finished_pr, reaped)?;
-    clean_worktrees(&root, &repo, &args.account)?;
+    reap_finished_worktrees(&root, &args.container_id, &mut origin, has_finished_pr, reaped)?;
+    clean_worktrees(&root, &repo, &args.account, &args.container_id)?;
     // Unpublished commits are only stranded when no branch names them:
     // preparation never moves a branch (a resumed one keeps its local tip)
     // and never touches another one, so work carried by a branch ref
@@ -719,11 +720,22 @@ fn prepare_revision(
         let mut detail = String::new();
         for head in &stranded {
             let short = head.revision.get(..8).unwrap_or(&head.revision);
-            detail.push_str(&format!("\n  {} at {} ({} unpushed)", head.path, short, head.ahead));
+            // A checkout whose directory is gone cannot be entered to name
+            // the commit from inside it (#17940): its registration is put on
+            // a branch from the clone, and kept (see [`gone_head_cure`]).
+            let cure = if confirmed_missing(Path::new(&head.path)) {
+                gone_head_cure(&repo, &args.container_id, &args.account, head)?
+            } else {
+                "name it with a branch (git switch -c NAME) in that checkout".to_owned()
+            };
+            detail.push_str(&format!(
+                "\n  {} at {} ({} unpushed): {cure}",
+                head.path, short, head.ahead
+            ));
         }
         let mut message = format!(
             "private work is stranded on a detached HEAD and would be lost by re-preparation{detail}; \
-             name it with a branch (git switch -c NAME) before reuse (nothing was reset)"
+             do this before reuse (nothing was reset)"
         );
         let unpublished = unpublished_branches(&repo)?;
         if !unpublished.is_empty() {
@@ -772,7 +784,16 @@ fn prepare_revision(
             if let Some(holder) = holding_worktree(&repo, branch)? {
                 bail!("{}", held_branch_refusal(&repo, &holder, branch, &args.account)?);
             }
-            git(&repo, &["switch", branch])?;
+            // A registration whose directory is gone (#17940) still holds
+            // the branch for Git. Nothing in it can be read or lost, and the
+            // switch never moves the branch, so Git's check is waived when
+            // such records are all that reserve it.
+            let mut switch = vec!["switch"];
+            if gone_worktree_on(&repo, branch)?.is_some() {
+                switch.push("--ignore-other-worktrees");
+            }
+            switch.push(branch);
+            git(&repo, &switch)?;
         } else {
             let remote_branch = format!("refs/remotes/origin/{branch}");
             let start = if git(&repo, &["show-ref", "--verify", &remote_branch]).is_ok() {
@@ -2448,7 +2469,9 @@ fn in_checkout<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
 /// checkout is skipped — holding the branch there is what preparation itself
 /// establishes, and switching to it is a no-op, not a refusal. A checkout that
 /// can no longer be read is skipped too (#17224): the cures this names remove
-/// a worktree, which recover refuses for a broken one.
+/// a worktree, which recover refuses for a broken one. One whose directory is
+/// gone is among those, though Git still counts it for its branch:
+/// [`gone_worktree_on`] finds that record (#17940).
 pub(super) fn holding_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let main = repo.canonicalize()?;
     for entry in worktree_entries(repo)? {
@@ -3489,10 +3512,167 @@ impl WorktreeEntry {
         }
         match linked_admin_dir(repo, &self.path) {
             Ok(Some(_)) => None,
-            Err(_) if !self.path.is_dir() => Some(CHECKOUT_MISSING),
+            Err(_) if confirmed_missing(&self.path) => Some(CHECKOUT_MISSING),
             _ => Some(CHECKOUT_UNREADABLE),
         }
     }
+}
+
+/// Whether nothing at all is at `path`. A lookup that fails any other way (a
+/// parent that cannot be searched, say) proves nothing about what is there.
+fn confirmed_missing(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The start of a command that runs Git in this seat from the host. A refused
+/// private seat admits no job, shell or attach, so the by-hand cures for a
+/// gone checkout go straight to the running container (#17940).
+fn seat_git(container: &str) -> String {
+    format!("docker exec {} git", crate::shell_quote::shell_quote(container))
+}
+
+/// Every linked worktree registration of `repo` as `(admin directory,
+/// registered checkout)`, read from the admin directories themselves.
+fn registrations(repo: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let admins = repo.join(".git").join("worktrees");
+    if confirmed_missing(&admins) {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&admins)
+        .with_context(|| format!("worktree registrations {}", admins.display()))?
+    {
+        let admin = entry?.path();
+        let link = admin.join("gitdir");
+        if confirmed_missing(&link) {
+            continue;
+        }
+        let bytes = std::fs::read(&link)
+            .with_context(|| format!("worktree registration {}", link.display()))?;
+        let target = admin.join(OsStr::from_bytes(bytes.trim_ascii_end()));
+        if let Some(checkout) = target.parent() {
+            found.push((admin.clone(), checkout.to_path_buf()));
+        }
+    }
+    Ok(found)
+}
+
+/// The cure for a detached, unpublished HEAD on a registration whose directory
+/// is gone (#17940). The registration is kept: its reflog and other private
+/// state may be all that names earlier work, so it is put on a branch instead
+/// of being removed.
+fn gone_head_cure(
+    repo: &Path,
+    container: &str,
+    account: &str,
+    head: &DetachedWork,
+) -> Result<String> {
+    let admin = registrations(repo)?
+        .into_iter()
+        .find(|(_, checkout)| checkout == Path::new(&head.path))
+        .map(|(admin, _)| admin)
+        .with_context(|| format!("no registration found for worktree {}", head.path))?;
+    let git = seat_git(container);
+    Ok(format!(
+        "its directory is gone, so name the commit and put its registration on that branch, from \
+         the host: `{git} -C {clone} branch NAME {revision} && {git} --git-dir={admin} \
+         symbolic-ref HEAD refs/heads/NAME`. Keep the registration (do not remove or prune it: \
+         its reflog may be all that holds earlier work); `loom-daemon accounts session recover \
+         {account} --publish` then pushes the branch",
+        clone = crate::shell_quote::shell_quote(&repo.display().to_string()),
+        revision = head.revision,
+        admin = crate::shell_quote::shell_quote(&admin.display().to_string()),
+        account = crate::shell_quote::shell_quote(account),
+    ))
+}
+
+/// The canonical path of the registered checkout `entry`, for preparation to
+/// inspect — or `None` when its directory is gone (#17940) and it is not
+/// locked. Git lists such a record as prunable: nothing can be read, judged
+/// or reaped inside it, and its branch and every commit stay in the clone,
+/// so preparation steps over it where it failed on the missing path. A
+/// locked record is held back from `prune` on purpose, so it is neither
+/// skipped nor removed: the refusal names it and a cure that needs no
+/// directory. Any other record that cannot be resolved is named as well,
+/// never a bare "not found".
+fn present_worktree(
+    entry: &WorktreeEntry,
+    repo: &Path,
+    container: &str,
+) -> Result<Option<PathBuf>> {
+    if entry.breakage(repo) == Some(CHECKOUT_MISSING) {
+        if !entry.locked {
+            return Ok(None);
+        }
+        let path = crate::shell_quote::shell_quote(&entry.path.display().to_string());
+        let clone = crate::shell_quote::shell_quote(&repo.display().to_string());
+        let git = seat_git(container);
+        bail!(
+            "locked worktree {} can no longer be read ({CHECKOUT_MISSING}); Git holds a locked \
+             record back from `prune`, and preparation neither skips nor removes a locked \
+             worktree: once its lock is no longer needed, unlock it from the host (`{git} -C \
+             {clone} worktree unlock {path}`). Do not remove the registration: its HEAD and \
+             reflog may be all that holds unpublished work, and unlocked it is kept and stepped \
+             over",
+            entry.path.display()
+        );
+    }
+    entry
+        .path
+        .canonicalize()
+        .map(Some)
+        .with_context(|| format!("registered worktree {}", entry.path.display()))
+}
+
+/// The registered checkout whose directory is gone (#17940) and whose
+/// registration puts it on `branch`, if any, **provided nothing else reserves
+/// the branch**. Git still counts that record for the branch — it refuses `git
+/// switch` on it as used there — though nothing can be read inside it, and
+/// none of the cures for a live holder, which remove a worktree, apply to it.
+///
+/// The switch's waiver drops Git's check for every worktree at once, so this
+/// answers `None` if any other one reserves the branch: one that is not a
+/// confirmed-missing, unlocked record, whether it is on the branch or is
+/// bisecting or rebasing it (detached, so its listing names no branch).
+pub(super) fn gone_worktree_on(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let main = repo.canonicalize()?;
+    let mut gone = None;
+    for entry in worktree_entries(repo)? {
+        if entry.branch.as_deref() != Some(branch)
+            || entry.path.canonicalize().is_ok_and(|path| path == main)
+        {
+            continue;
+        }
+        if entry.locked || entry.breakage(&main) != Some(CHECKOUT_MISSING) {
+            return Ok(None);
+        }
+        gone = Some(entry.path);
+    }
+    if gone.is_none() {
+        return Ok(None);
+    }
+    let full = format!("refs/heads/{branch}");
+    for (admin, checkout) in registrations(&main)? {
+        if confirmed_missing(&checkout) && confirmed_missing(&admin.join("locked")) {
+            continue;
+        }
+        for (state, name) in [
+            ("BISECT_START", branch),
+            ("rebase-merge/head-name", full.as_str()),
+            ("rebase-apply/head-name", full.as_str()),
+        ] {
+            let state = admin.join(state);
+            if confirmed_missing(&state) {
+                continue;
+            }
+            let recorded = std::fs::read(&state)
+                .with_context(|| format!("worktree state {}", state.display()))?;
+            if recorded.trim_ascii_end() == name.as_bytes() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(gone)
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
@@ -3676,13 +3856,16 @@ fn has_git_head(dir: &Path, kind: Option<std::fs::FileType>) -> std::io::Result<
             .is_some_and(|name| name.trim_ascii_start().starts_with(b"refs/")))
 }
 
-fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
-    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
-        let canonical = path.canonicalize()?;
+fn clean_worktrees(root: &Path, repo: &Path, account: &str, container: &str) -> Result<()> {
+    for entry in worktree_entries(repo)? {
+        let Some(canonical) = present_worktree(&entry, repo, container)? else {
+            continue;
+        };
         if !canonical.starts_with(root) {
             bail!("worktree points outside the private volume; refuse reuse");
         }
-        let status = worktree_status(&path)?;
+        let path = &entry.path;
+        let status = worktree_status(path)?;
         if status.is_empty() {
             continue;
         }
@@ -3698,7 +3881,7 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
         let guidance = recovery_guidance(
             account,
             &path.display().to_string(),
-            canonical != repo && !locked && ahead_of_origin(&path, "HEAD")? == 0,
+            canonical != repo && !entry.locked && ahead_of_origin(path, "HEAD")? == 0,
         );
         let account = crate::shell_quote::shell_quote(account);
         bail!(
@@ -3830,34 +4013,39 @@ pub(super) fn recorded_identity(record: &Path, account: &str) -> Result<Option<S
 /// whose own repository and branch have a finished PR at that exact tip.
 /// Keep the branch ref and every commit. A missing, open or unreadable PR
 /// leaves the checkout for the usual recovery flow, even if Git ancestry
-/// alone would make its tip look merged.
+/// alone would make its tip look merged. A registration whose directory is
+/// gone has nothing to reclaim and is stepped over (#17940).
 fn reap_finished_worktrees(
     root: &Path,
+    container: &str,
     origin: &mut LiveOrigin<'_>,
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     reaped: &mut Vec<String>,
 ) -> Result<()> {
     let repo = origin.repo;
-    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
-        let canonical = path.canonicalize()?;
-        if locked || canonical == repo || !canonical.starts_with(root) {
-            continue;
-        }
-        let Some(branch) = current_branch(&path)? else {
+    for entry in worktree_entries(repo)? {
+        let Some(canonical) = present_worktree(&entry, repo, container)? else {
             continue;
         };
-        if ahead_of_origin(&path, "HEAD")? > 0 {
+        if entry.locked || canonical == repo || !canonical.starts_with(root) {
             continue;
         }
-        let tip = git(&path, &["rev-parse", "HEAD"])?;
+        let path = &entry.path;
+        let Some(branch) = current_branch(path)? else {
+            continue;
+        };
+        if ahead_of_origin(path, "HEAD")? > 0 {
+            continue;
+        }
+        let tip = git(path, &["rev-parse", "HEAD"])?;
         if !has_finished_pr(repo, origin.expected, &branch, tip.trim()) {
             continue;
         }
         let Some(admin_dir) = linked_admin_dir(repo, &canonical)? else {
             continue;
         };
-        if has_worktree_private_refs(&path)?
-            || unpublished_root_work(&path, &admin_dir, Some(tip.trim()), origin)?.is_some()
+        if has_worktree_private_refs(path)?
+            || unpublished_root_work(path, &admin_dir, Some(tip.trim()), origin)?.is_some()
         {
             continue;
         }

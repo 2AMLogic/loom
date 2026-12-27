@@ -325,6 +325,7 @@ const FORWARDED_CONTEXT: &[&str] = &[
     "LOOM_LEASE_HOST_ID",
     "LOOM_LEASE_PUBLISH_HOSTNAME",
     "LOOM_MERGE_QUEUE_BROKER_REQUIRED",
+    worker_setup::ROLE_SKILLS_ENV,
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
@@ -464,6 +465,7 @@ mod tests {
                 "LOOM_RUN_JOB_HOST=host".into(),
                 "LOOM_ROLE=guide".into(),
                 "LOOM_WORK_ORIGIN=autonomous".into(),
+                "LOOM_CODEX_ROLE_SKILLS=off".into(),
                 "UV_PROJECT_ENVIRONMENT=/host/venv".into(),
             ],
             &config,
@@ -476,6 +478,7 @@ mod tests {
         assert!(env.contains(&"LOOM_PRIVATE_CLONE=/workspace/repo".into()));
         assert!(env.contains(&"LOOM_ROLE=guide".into()));
         assert!(env.contains(&"LOOM_WORK_ORIGIN=autonomous".into()));
+        assert!(env.contains(&"LOOM_CODEX_ROLE_SKILLS=off".into()));
         // The bound control identity and base revision the worker re-checks
         // come from the host lease, never from caller-supplied environment.
         assert!(env.contains(&format!("LOOM_PRIVATE_CONTROL={}", "b".repeat(64))));

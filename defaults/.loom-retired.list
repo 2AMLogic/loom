@@ -278,3 +278,12 @@ docs/unnamed-block-review.md
 # it needs no entry here: retire_agent_skills derives a retired references/
 # file of a skill that still ships from the ownership marker (#17871).
 commands/loom/champion-epic-guard-invariants.md
+
+# #17872 (2026-12-26) — judge-rebase.md was a one-paragraph second pointer to
+# the "Conflict-only re-evaluation" section of judge-reference.md, which
+# judge.md step 4c already links to directly. The command and its roles/
+# symlink go; the generated .agents/skills/loom-judge/references/ copy needs
+# no entry here: retire_agent_skills derives a retired references/ file of a
+# skill that still ships from the ownership marker (#17871).
+commands/loom/judge-rebase.md
+roles/judge-rebase.md
