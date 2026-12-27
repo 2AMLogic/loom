@@ -10,7 +10,7 @@ use crate::agent_skills;
 use crate::repo_root;
 use anyhow::{Context, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(crate) struct AgentSkillsArgs {
@@ -65,8 +65,15 @@ impl AgentSkillsArgs {
             }
             let orphans = agent_skills::find_orphans(&defaults_dir, &skills)
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let skills_root = defaults_dir.join(".agents").join("skills");
             for orphan in orphans {
-                problems.push(("ORPHAN", orphan));
+                // A file the write path keeps is not one to `git rm`.
+                let verb = if proven_generated(&skills_root, &orphan) {
+                    "ORPHAN"
+                } else {
+                    "UNOWNED"
+                };
+                problems.push((verb, orphan));
             }
             if problems.is_empty() {
                 println!(
@@ -78,7 +85,7 @@ impl AgentSkillsArgs {
                 println!("{verb}: {}", path.display());
             }
             anyhow::bail!(
-                "{} generated .agents/skills/loom-*/ file(s) stale, missing or orphaned — run `loom-daemon generate-agent-skills` and commit the result, and `git rm` every ORPHAN (its role/command doc was retired)",
+                "{} generated .agents/skills/loom-*/ file(s) stale, missing, orphaned or unowned — run `loom-daemon generate-agent-skills` and commit the result, and `git rm` every ORPHAN (its role/command doc was retired). An UNOWNED file is not proven generated, so it is never removed for you: move it out of defaults/.agents/skills/ to keep its contents",
                 problems.len()
             );
         }
@@ -108,13 +115,7 @@ impl AgentSkillsArgs {
         let orphans =
             agent_skills::find_orphans(&defaults_dir, &skills).map_err(|e| anyhow::anyhow!(e))?;
         for orphan in orphans {
-            let generated = fs::read_to_string(&orphan).is_ok_and(|content| {
-                agent_skills::is_generated(
-                    &content,
-                    agent_skills::MarkerSite::of(&skills_root, &orphan),
-                )
-            });
-            if !generated {
+            if !proven_generated(&skills_root, &orphan) {
                 continue;
             }
             fs::remove_file(&orphan)
@@ -133,4 +134,13 @@ impl AgentSkillsArgs {
         }
         Ok(())
     }
+}
+
+/// Whether the file at `path` is proven to be the generator's by the marker's
+/// position (#17962). An unreadable file is not.
+fn proven_generated(skills_root: &Path, path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|content| {
+        let site = agent_skills::MarkerSite::of(skills_root, path);
+        agent_skills::is_generated(&content, site)
+    })
 }

@@ -940,12 +940,13 @@ assert_eq no "$(shopt -s nocasematch; eval "$CLASSIFIER_GENERATED"; quote_shape 
 # The same bytes under a lowercase filename are a page. Exercise the paths,
 # since testing only the marker readers would bypass the filename checks.
 LANDING_SKILL_RESYNC="$(sed -n '/^is_agent_skill_resync() {$/,/^}$/p' "$LAND_RESYNC")"
+LANDING_KEEPS="$(sed -n '/^checkout_keeps_bytes() {$/,/^}$/p' "$LAND_RESYNC")"
 [[ -n "$LANDING_SKILL_RESYNC" ]] || { echo "FATAL: could not read is_agent_skill_resync" >&2; exit 1; }
 i="$(shopt -s nocasematch; eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"
     agent_skill_is_generated "${LOWER##*/}" < "$CS/$LOWER" && echo yes || echo no)"
 rm "$CS/$LOWER"
 l="$(shopt -s nocasematch; set -o pipefail
-    eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_SKILL_RESYNC"
+    eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_KEEPS"; eval "$LANDING_SKILL_RESYNC"
     REPO_ROOT="$CS" RELEASE_DEFAULTS="$REL7/defaults" is_agent_skill_resync "$LOWER" ' D' && echo yes || echo no)"
 git -C "$CS" restore -- "$LOWER"
 c="$(shopt -s nocasematch; sk_cls $'removed\t'"$LOWER" "$LOWER")"
@@ -963,6 +964,35 @@ big_shape > "$CS/.agents/skills/loom-old/SKILL.md"
 git -C "$CS" add -- .agents/skills/loom-old/SKILL.md
 git -C "$CS" commit -qm "base copy: larger than the pipe" >/dev/null 2>&1
 assert_eq PAYLOAD "$(set -o pipefail; sk_cls "$RM_OLD" "$OLD" "$(git -C "$CS" rev-parse main)")" "a base copy larger than the pipe -> PAYLOAD under pipefail"
+# A first line of 1 MiB is rejected in linear time, not stripped character by
+# character: every reader, on every resync, sees every unshipped file.
+long_line() { head -c 1048576 /dev/zero | LC_ALL=C tr '\000' 'x'; }
+LONG_START=$SECONDS
+for k in note.md SKILL.md; do
+    assert_eq 1 "$(set -o pipefail; eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; long_line | agent_skill_is_generated "$k"; echo $?)" "the installer rejects a 1 MiB first line in $k"
+done
+assert_eq 1 "$(set -o pipefail; eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; long_line | generated_skill_md; echo $?)" "the landing script rejects a 1 MiB first line"
+assert_eq 1 "$(set -o pipefail; eval "$CLASSIFIER_GENERATED"; long_line | _resync_generated_skill_md; echo $?)" "the classifier rejects a 1 MiB first line"
+assert_eq yes "$([[ $((SECONDS - LONG_START)) -lt 20 ]] && echo yes || echo no)" "the long-line cases finish quickly"
+# A real checkout under working-tree-encoding: the blob has the generated shape,
+# the file the installer reads does not, so neither blob reader vouches for it.
+ENC="$WORKDIR/encoded"; git init -q "$ENC"
+git -C "$ENC" config user.email t@example.com; git -C "$ENC" config user.name t
+mkdir -p "$ENC/.agents/skills/loom-old"
+echo '*.md text working-tree-encoding=UTF-16LE' > "$ENC/.gitattributes"
+quote_shape genuine | iconv -f UTF-8 -t UTF-16LE > "$ENC/$OLD"
+git -C "$ENC" add -A; git -C "$ENC" commit -qm base
+rm "$ENC/$OLD"; git -C "$ENC" checkout -q -- "$OLD"
+assert_eq 1 "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; agent_skill_is_generated SKILL.md < "$ENC/$OLD"; echo $?)" "the installer keeps a UTF-16LE checkout"
+assert_eq 0 "$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; git -C "$ENC" cat-file blob "HEAD:$OLD" | generated_skill_md; echo $?)" "its stored blob has the generated shape"
+rm "$ENC/$OLD"
+ENC_BASE="$(git -C "$ENC" rev-parse HEAD)"
+assert_eq no "$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_KEEPS"; eval "$LANDING_SKILL_RESYNC"
+    REPO_ROOT="$ENC" RELEASE_DEFAULTS="$REL7/defaults" is_agent_skill_resync "$OLD" ' D' && echo yes || echo no)" "the landing script refuses a checkout-converted skill"
+assert_eq 1 "$(_resync_retired_skill "$REL7" "$ENC" "$ENC_BASE" "$OLD"; echo $?)" "the classifier refuses a checkout-converted skill"
+git -C "$ENC" rm -qf .gitattributes  # check-attr also reads the index
+assert_eq 0 "$(_resync_retired_skill "$REL7" "$ENC" "$ENC_BASE" "$OLD"; echo $?)" "and vouches for the same blob without the attribute"
+
 rm -rf "$REL7_QUOTED"
 
 # Fail closed on a diff base it cannot read.

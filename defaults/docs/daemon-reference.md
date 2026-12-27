@@ -2318,7 +2318,7 @@ a second resync at the same release writes nothing.
 | Surface | Rule |
 |---|---|
 | `.loom/{roles,scripts,hooks,docs,runtimes}/`, `.loom/bin/`, `.loom/README.md`, `.loom/pricing.json`, `.loom/biome.jsonc`, `.claude/commands/loom/` | the installer's own payload step: written, and removed only when `installed_files` lists the file |
-| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A skill the release no longer generates is removed only when the marker is a whole line right after the closed frontmatter — the position the generator writes it in (#17962) — so a file that merely quotes the marker is kept |
+| `.agents/skills/loom-<name>/SKILL.md` | written when absent or when the file carries the `<!-- loom-managed-skill -->` marker; one without the marker is never written or removed. A skill the release no longer generates is removed only when the marker is a whole line right after the closed frontmatter — the position the generator writes it in (#17962) — so a file that merely quotes the marker is kept. The landing script, resync classifier and waiver also refuse such a removal when a `working-tree-encoding` or `filter` attribute makes the checkout differ from the stored blob |
 | `.claude/README.md`, `.github/CONFIGURATION.md` | copied, only when the repo already has the file |
 | `.claude/biome.jsonc` | copied, created when absent |
 | `.claude/agents/<name>.md` | each shipped file copied, only when the repo has a real `.claude/agents/` directory (#11033). A symlinked one (this repo's dogfood link) is left alone; a file the release does not ship is the repo's |

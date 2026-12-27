@@ -88,7 +88,7 @@ fn check_fails_and_names_an_orphaned_skill() {
     let orphan = tmp
         .path()
         .join("defaults/.agents/skills/loom-gone/SKILL.md");
-    write(&orphan, "<!-- loom-managed-skill -->\na mirror whose role doc was retired\n");
+    write(&orphan, "---\nname: loom-gone\n---\n<!-- loom-managed-skill -->\nretired\n");
 
     let out = run_check(tmp.path());
 
@@ -108,7 +108,7 @@ fn check_reports_an_orphan_and_a_missing_skill_together() {
     let defaults = tmp.path().join("defaults");
     std::fs::remove_file(defaults.join(".agents/skills/loom-builder/SKILL.md")).unwrap();
     let orphan = defaults.join(".agents/skills/loom-gone/SKILL.md");
-    write(&orphan, "<!-- loom-managed-skill -->\ngone\n");
+    write(&orphan, "---\nname: loom-gone\n---\n<!-- loom-managed-skill -->\ngone\n");
 
     let out = run_check(tmp.path());
 
@@ -350,3 +350,32 @@ fn guide_work_log_and_plan_examples_parse_as_shipped() {
 #[allow(dead_code)]
 #[path = "../src/live_gh_guard.rs"]
 mod live_gh_guard;
+
+/// #17962: the write path keeps a consumer's note, so the check that follows
+/// must not call it an orphan to `git rm`.
+#[test]
+fn generate_then_check_does_not_tell_the_user_to_delete_a_kept_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_in_sync(tmp.path());
+    let note = tmp
+        .path()
+        .join("defaults/.agents/skills/loom-builder/references/consumer-note.md");
+    let body = "my note\n```\n<!-- loom-managed-skill -->\n```\n";
+    write(&note, body);
+
+    let generate = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+        .args(["generate-agent-skills", "--defaults"])
+        .arg(tmp.path().join("defaults"))
+        .output()
+        .unwrap();
+    assert!(generate.status.success(), "{}", describe(&generate));
+    let out = run_check(tmp.path());
+
+    assert!(!out.status.success(), "{}", describe(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("UNOWNED: {}", note.display())), "{stdout}");
+    assert!(!stdout.contains("ORPHAN:"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("to keep its contents"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), body);
+}

@@ -1194,11 +1194,18 @@ pub fn find_orphans(
         if !dir_name.starts_with("loom-") {
             continue;
         }
-        let skill_md = dir.join("SKILL.md");
-        if fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file())
-            && !expected.contains(skill_md.as_path())
-        {
-            orphans.push(skill_md);
+        // The entry's own spelling, never a composed path: on a
+        // case-insensitive filesystem `dir.join("SKILL.md")` resolves a
+        // `skill.md`, which is not a skill's entry point (#17962).
+        for file in fs::read_dir(&dir)? {
+            let file = file?;
+            let path = file.path();
+            if file.file_name() == "SKILL.md"
+                && file.file_type()?.is_file()
+                && !expected.contains(path.as_path())
+            {
+                orphans.push(path);
+            }
         }
         let refs_dir = dir.join("references");
         if fs::symlink_metadata(&refs_dir).is_ok_and(|m| m.is_dir()) {
@@ -1678,6 +1685,17 @@ claude --print '/loom:sweep 42'
         let gone_ref = defaults.join(".agents/skills/loom-builder/references/old-ref.md");
         write(&gone_ref, "stale reference");
         assert_eq!(find_orphans(defaults, &skills).unwrap(), vec![gone_ref, gone]);
+    }
+
+    /// Discovery takes the directory entry's spelling, so a `skill.md` is
+    /// never handed on as the `SKILL.md` a case-insensitive filesystem would
+    /// resolve it to.
+    #[test]
+    fn find_orphans_does_not_report_a_lowercase_skill_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join(".agents/skills/loom-gone/skill.md");
+        write(&lower, &format!("---\nname: a\n---\n{MARKER}\n"));
+        assert!(find_orphans(tmp.path(), &[]).unwrap().is_empty());
     }
 
     #[test]

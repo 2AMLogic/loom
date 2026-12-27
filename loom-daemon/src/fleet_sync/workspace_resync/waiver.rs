@@ -1662,6 +1662,7 @@ fn retired_skill_removal(
         Ok(None) => return Err(format!("{} is removed but absent at the PR base", f.filename)),
         Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
     }
+    refuse_converted_checkout(src, &f.filename, base)?;
     let Some(base_text) = src
         .repo_text(&f.filename, base)
         .map_err(|e| format!("{} unreadable at the PR base: {e}", f.filename))?
@@ -1674,6 +1675,30 @@ fn retired_skill_removal(
             f.filename,
             crate::agent_skills::MARKER
         ));
+    }
+    Ok(())
+}
+
+/// The base copy is read as the repository stores it, the installer reads it
+/// as checked out. A `working-tree-encoding` or `filter` attribute makes the
+/// two differ, so no `.gitattributes` on the way to `path` may name either:
+/// which pattern wins is not re-derived here (#17962).
+fn refuse_converted_checkout(src: &dyn Source, path: &str, base: &str) -> Result<(), String> {
+    let dirs = path.match_indices('/').map(|(i, _)| &path[..=i]);
+    for dir in std::iter::once("").chain(dirs) {
+        let attrs = format!("{dir}.gitattributes");
+        let text = src
+            .repo_text(&attrs, base)
+            .map_err(|e| format!("{attrs} unreadable at the PR base: {e}"))?;
+        let converts = text.iter().flat_map(|t| t.lines()).any(|line| {
+            !line.trim_start().starts_with('#')
+                && (line.contains("working-tree-encoding=") || line.contains("filter="))
+        });
+        if converts {
+            return Err(format!(
+                "{path} is removed but {attrs} at the PR base converts files on checkout"
+            ));
+        }
     }
     Ok(())
 }

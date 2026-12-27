@@ -3423,6 +3423,22 @@ fn a_retired_generated_skill_mirror_lands_strict_with_its_marker_proof_in_the_re
 }
 
 #[test]
+fn a_removed_skill_a_checkout_attribute_would_convert_holds() {
+    for attrs in [".gitattributes", ".agents/skills/.gitattributes"] {
+        let mut f = retired_skill_pr();
+        let base = f.texts[0].1.clone();
+        let text = "*.md text working-tree-encoding=UTF-16LE\n".to_string();
+        f.texts.push((attrs.to_string(), base, Some(text)));
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(
+                "{RETIRED_SKILL} is removed but {attrs} at the PR base converts files on checkout"
+            )
+        );
+    }
+}
+
+#[test]
 fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
     // Consumer-authored or detached SKILL.md (no ownership marker at base).
     let mut f = retired_skill_pr();

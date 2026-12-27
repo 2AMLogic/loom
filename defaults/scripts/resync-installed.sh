@@ -2705,33 +2705,27 @@ retire_agent_skill_file() {
 #   checkout of a generated file still qualifies; nothing else is trimmed,
 #   and a SKILL.md with a bare marker on line 1 or an unclosed `---` is not
 #   generated: the generator writes neither. A final line needs no LF. NUL,
-#   which `read` would silently drop (turning UTF-16 text into the marker),
-#   is mapped to a byte that matches nothing, and all of stdin is consumed so
-#   a `git cat-file` producer never dies of SIGPIPE. Read from stdin, so a Git blob
-#   can be judged without a checkout; a caller redirects the file in with
-#   stderr silenced first, which makes an unreadable file a quiet failure.
+#   which awk may treat as the end of a line (turning UTF-16 text into the
+#   marker), is mapped to a byte that matches nothing. awk, not `read`, so a
+#   very long line costs linear time; it consumes all of stdin, so a
+#   `git cat-file` producer never dies of SIGPIPE, and its comparisons ignore
+#   the caller's `nocasematch`. Read from stdin, so a Git blob can be judged
+#   without a checkout; a caller redirects the file in with stderr silenced
+#   first, which makes an unreadable file a quiet failure.
 #   land-resync-commit.sh and the Doctor/Judge resync classifier carry this
-#   rule too: none of them may retire on less. Strings are compared with `[`,
-#   which, unlike `[[`, stays case-sensitive under a caller's `nocasematch`.
+#   rule too: none of them may retire on less.
 agent_skill_is_generated() {
-    local kind="$1" line="" closed=0 found=1
-    LC_ALL=C tr '\000' '\001' | {
-        IFS= read -r line || true
-        if [ "$kind" != SKILL.md ]; then
-            [ "${line%$'\r'}" = "$AGENT_SKILL_MARKER" ] && found=0
-        elif [ "${line%$'\r'}" = "---" ]; then
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                line="${line%$'\r'}"
-                if [[ "$closed" -eq 1 ]]; then
-                    [ "$line" = "$AGENT_SKILL_MARKER" ] && found=0
-                    break
-                fi
-                [ "$line" = "---" ] && closed=1
-            done
-        fi
-        cat > /dev/null # drain: an early exit would SIGPIPE the producer
-        return "$found"
-    }
+    local page=1
+    [ "$1" = SKILL.md ] && page=0
+    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v page="$page" -v marker="$AGENT_SKILL_MARKER" '
+        done { next }
+        { sub(/\r$/, "") }
+        page { found = ($0 == marker); done = 1; next }
+        NR == 1 { done = ($0 != "---"); next }
+        closed { found = ($0 == marker); done = 1; next }
+        $0 == "---" { closed = 1 }
+        END { exit !found }
+    '
 }
 
 # retire_agent_skills: delete-side counterpart of resync_agent_skills() (#12507),

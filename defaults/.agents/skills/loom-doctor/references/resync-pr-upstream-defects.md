@@ -296,26 +296,18 @@ _resync_agents_hooks_wiring() {
 # file that merely quotes the marker, in a fence or mid-line, is the
 # consumer's, and the installer never removes it. One trailing CR ends a line,
 # so a CRLF copy still qualifies, and a final line needs no LF. NUL is mapped
-# to a byte that matches nothing (`read` would drop it), and stdin is drained
-# so a large blob's producer is not killed by SIGPIPE under pipefail. `[`, not
-# `[[`, so a caller's `nocasematch` cannot loosen a comparison.
+# to a byte that matches nothing, a long line costs linear time, and all of
+# stdin is read, so a large blob's producer is not killed by SIGPIPE under
+# pipefail.
 _resync_generated_skill_md() {
-  local line="" closed=0 found=1
-  LC_ALL=C tr '\000' '\001' | {
-    IFS= read -r line || true
-    if [ "${line%$'\r'}" = "---" ]; then
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%$'\r'}"
-        if [[ "$closed" -eq 1 ]]; then
-          [ "$line" = '<!-- loom-managed-skill -->' ] && found=0
-          break
-        fi
-        [ "$line" = "---" ] && closed=1
-      done
-    fi
-    cat > /dev/null # drain: an early exit would SIGPIPE the producer
-    return "$found"
-  }
+  LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v marker='<!-- loom-managed-skill -->' '
+    done { next }
+    { sub(/\r$/, "") }
+    NR == 1 { done = ($0 != "---"); next }
+    closed { found = ($0 == marker); done = 1; next }
+    $0 == "---" { closed = 1 }
+    END { exit !found }
+  '
 }
 
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
@@ -348,6 +340,13 @@ _resync_retired_skill() {
   done
   [[ "$valid" -eq 1 ]] || return 1
   _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
+  # The installer reads the checked-out file, this reads the stored blob: a
+  # conversion attribute makes the two differ, so it is not vouched for.
+  local attrs s_attr
+  attrs="$(git -C "$root" check-attr working-tree-encoding filter -- "$p" 2>/dev/null)" || return 1
+  while IFS= read -r s_attr; do
+    case "$s_attr" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
+  done <<<"$attrs"
   ( set -o pipefail; git -C "$root" cat-file blob "$base:$p" 2>/dev/null | _resync_generated_skill_md )
 }
 

@@ -515,28 +515,31 @@ AGENT_SKILL_MARKER='<!-- loom-managed-skill -->'
 # and no looser (#17962), so a deletion is vouched for exactly when the
 # installer makes it: a file that merely quotes the marker, in a fence or
 # mid-line, is the consumer's. One trailing CR ends a line, so a CRLF copy
-# still qualifies. As there, a final line needs no LF, NUL is kept from
-# vanishing in `read`, and stdin is drained so the producer of a large blob is
-# not killed by SIGPIPE under pipefail. `[`, not `[[`, so that a caller's
-# `nocasematch` cannot loosen a comparison. Read from stdin, so the HEAD blob needs
-# no checkout.
+# still qualifies. As there, a final line needs no LF, NUL is mapped to a byte
+# that matches nothing, a long line costs linear time, and all of stdin is
+# read, so the producer of a large blob is not killed by SIGPIPE under
+# pipefail. Read from stdin, so the HEAD blob needs no checkout.
 generated_skill_md() {
-    local line="" closed=0 found=1
-    LC_ALL=C tr '\000' '\001' | {
-        IFS= read -r line || true
-        if [ "${line%$'\r'}" = "---" ]; then
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                line="${line%$'\r'}"
-                if [[ "$closed" -eq 1 ]]; then
-                    [ "$line" = "$AGENT_SKILL_MARKER" ] && found=0
-                    break
-                fi
-                [ "$line" = "---" ] && closed=1
-            done
-        fi
-        cat > /dev/null # drain: an early exit would SIGPIPE the producer
-        return "$found"
-    }
+    LC_ALL=C tr '\000' '\001' | LC_ALL=C awk -v marker="$AGENT_SKILL_MARKER" '
+        done { next }
+        { sub(/\r$/, "") }
+        NR == 1 { done = ($0 != "---"); next }
+        closed { found = ($0 == marker); done = 1; next }
+        $0 == "---" { closed = 1 }
+        END { exit !found }
+    '
+}
+
+# checkout_keeps_bytes <repo> <path> -- the installer reads the checked-out
+# file, the proof below reads the stored blob. A `working-tree-encoding` or
+# `filter` attribute makes the two differ, so succeed only when Git says the
+# path has neither (#17962). Line endings need no rule: a CR is tolerated.
+checkout_keeps_bytes() {
+    local attrs line
+    attrs="$(git -C "$1" check-attr working-tree-encoding filter -- "$2" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        case "$line" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
+    done <<<"$attrs"
 }
 
 is_agent_skill_resync() {
@@ -565,6 +568,7 @@ is_agent_skill_resync() {
             # Match the exact path even under Bash's nocasematch option.
             [ "${name#loom-}" != "$name" ] && [ "$path" = ".agents/skills/$name/SKILL.md" ] || return 1
             [[ ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
+            checkout_keeps_bytes "$REPO_ROOT" "$path" || return 1
             git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md || return 1
             for skill in "$RELEASE_DEFAULTS"/.agents/skills/loom-*/SKILL.md; do
                 [[ -f "$skill" ]] && generated_skill_md < "$skill" && return 0
