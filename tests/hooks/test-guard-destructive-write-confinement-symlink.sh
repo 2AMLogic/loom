@@ -382,6 +382,53 @@ for _pin in "$SYM_PIN" ""; do
 done
 
 echo ""
+echo -e "${YELLOW}--- an explicit target directory is the destination ---${NC}"
+# =========================================================================
+mkdir -p "$SYM_WT1/out" "$SYM_WT1/package"
+printf 'shared\n' > "$SYM_REPO/.mcp.fixture"
+ln -s "$SYM_REPO/.mcp.fixture" "$SYM_WT1/.mcp.json"
+: > "$SYM_WT1/package/settings"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/out/settings"   # unrelated to --parents
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp -t out .mcp.json' 'cp -tout .mcp.json' 'cp -ft out .mcp.json' \
+        'cp --target-directory out .mcp.json' 'cp --target-directory=out .mcp.json' \
+        'cp --parents package/settings out' 'cp --parents -t out package/settings'; do
+        assert_allow_env "$_tag: $_cmd only reads through the source link" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in 'cp -t escape-abs cache' 'cp -tescape-abs cache' 'cp --target-directory=escape-abs cache' \
+        'mv --target-directory escape-abs cache' 'cp -t pkg cache' 'cp -t pkg src/existing.txt cache' \
+        'cp package/settings -t out'; do
+        assert_deny_tag_env "$_tag: $_cmd writes into the main checkout" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+mkdir -p "$SYM_WT1/out2"
+ln -s "$SYM_REPO" "$SYM_WT1/out2/package"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    assert_deny_tag_env "$_tag: cp --parents through a linked parent in the destination denies" \
+        "$_pin" 'cp --parents package/settings out2' worktree-write-confinement "$SYM_WT1"
+done
+
+echo ""
+echo -e "${YELLOW}--- a link that cannot be read fails closed ---${NC}"
+# =========================================================================
+# A readlink(1) that always fails, ahead of the real one on PATH.
+mkdir -p "$SYM_BASE/noreadlink"
+printf '#!/bin/sh\nexit 1\n' > "$SYM_BASE/noreadlink/readlink"
+chmod +x "$SYM_BASE/noreadlink/readlink"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'printf x > self-link/out.txt' 'printf x > file-link' 'printf x > self-link/../out.txt'; do
+        PATH="$SYM_BASE/noreadlink:$PATH" assert_deny_tag_env "$_tag: unreadable link: $_cmd" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+    PATH="$SYM_BASE/noreadlink:$PATH" assert_allow_env "$_tag: a path with no link needs no readlink" \
+        "$_pin" 'printf x > src/plain.txt' "$SYM_WT1"
+done
+
+echo ""
 echo -e "${YELLOW}--- characterization: a link staged in the SAME command is not seen (#17922) ---${NC}"
 # =========================================================================
 # The guard judges the filesystem at hook time; the link does not exist yet.

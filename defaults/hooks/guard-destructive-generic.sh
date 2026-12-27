@@ -15729,7 +15729,8 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
 # Return whether the verb was recognized so the legacy match stops at one.
 function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how,
                          arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_uncertain,
-                         cp_source_uncertain, short_flags, dest_how, how, emitted, src_name, src_link) {
+                         cp_source_uncertain, short_flags, dest_how, how, emitted, src_name, src_link,
+                         tdir, tdir_at, raw_opt, cp_parents, nsrc, dest) {
     if (verb == "tee") {
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
@@ -15864,7 +15865,7 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
         for (j = first_operand; j <= m; j++) {
             if (j in stdin_redir) continue
             if (j in numfd_redir) continue
-            if (j == suffix_at || toks[j] == "") continue
+            if (j == suffix_at || j == tdir_at || toks[j] == "") continue
             # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
             # attached to the command is a REDIRECTION OPERATOR (plus, in
             # the spaced form, its own operand), never a cp/mv operand:
@@ -15937,9 +15938,15 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                 if (arg ~ /^(--su[a-z]*|-[^St-]*S)$/) suffix_at = j + 1
                 if (arg ~ /^(-[^-St]*T|--no-t)/) { no_tdir = 1; into_dir = 0 }
                 else if (arg ~ /^(-[^-St]*t|--t)/) {
-                    # Use the legacy operand scan for an explicit target directory.
-                    into_dir = 0
-                    cp_uncertain = 1
+                    # An explicit target directory: every operand is a source.
+                    # Its value is attached (`-tDIR`, `--t...=DIR`) or next.
+                    raw_opt = toks[j] ~ /^-/ ? toks[j] : arg
+                    if (arg ~ /^--/) tdir = index(raw_opt, "=") ? substr(raw_opt, index(raw_opt, "=") + 1) : ""
+                    else tdir = substr(raw_opt, index(raw_opt, "t") + 1)
+                    if (tdir == "" && !(arg ~ /^--/ && index(raw_opt, "="))) {
+                        tdir_at = j + 1
+                        if (tdir_at <= m) tdir = toks[tdir_at]
+                    }
                 }
                 if (verb == "cp") {
                     if (arg ~ /^--rem/) cp_remove_dest = 1
@@ -15958,21 +15965,26 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                     sub(/[St].*$/, "", short_flags)
                     if (arg ~ /^--(ar|no-d)/ || short_flags ~ /[aPd][^HLr]*$/) cp_noderef = 1
                     else if (arg ~ /^--der/ || short_flags ~ /[HLr]/) cp_noderef = 0
-                    if (arg ~ /^--pa/) cp_uncertain = 1
+                    if (arg ~ /^--pa/) cp_uncertain = cp_parents = 1
                 }
                 continue
             }
             nfargs[++nf] = toks[j]
         }
-        if (nf >= 2) {
+        # #17917: the destination is the -t value, else the last operand.
+        if (tdir != "") { nsrc = nf; dest = tdir }
+        else { nsrc = nf - 1; dest = nfargs[nf] }
+        if (tdir != "" || nf >= 2) {
             dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_uncertain)) ? (no_tdir ? "s" : "d") : ""
-            # Into a directory, each source lands at dest/basename.
-            for (j = 1; j < nf; j++) {
+            # Into a directory, each source lands at dest/basename, or at
+            # dest/<source path> under `cp --parents`.
+            for (j = 1; j <= nsrc; j++) {
                 src_name = ""
                 if (into_dir) {
                     src_name = strip_cd_quoting(resolve_var_q(nfargs[j]))
                     sub(/\/+$/, "", src_name)
-                    sub(/.*\//, "", src_name)
+                    if (cp_parents) sub(/^\/+/, "", src_name)
+                    else sub(/.*\//, "", src_name)
                     if (src_name == "" || src_name == "." || src_name == "..") continue
                     src_name = "/" src_name
                 }
@@ -15987,16 +15999,16 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                         how = no_tdir ? "s" : "d"
                     }
                 }
-                emit_write_target(curcwd, nfargs[nf], emitted++ > 0, how src_name, src_link)
+                emit_write_target(curcwd, dest, emitted++ > 0, how src_name, src_link)
                 if (!into_dir) break
             }
-            if (!emitted) emit_write_target(curcwd, nfargs[nf], 0, dest_how)
+            if (!emitted) emit_write_target(curcwd, dest, 0, dest_how)
         }
         # `mv` also REMOVES every source, so each is a write target too
         # (#17058); a `cp` source is only read. Sources are marked extra so
         # they never push another target past the limit.
         if (verb == "mv") {
-            for (j = 1; j < nf; j++) {
+            for (j = 1; j <= nsrc; j++) {
                 emit_write_target(curcwd, nfargs[j], 1, "s")
             }
         }
@@ -18132,12 +18144,16 @@ if worktree_isolation_guard_enabled && \
     #   s   replaces or removes the link itself (mv source, sed -i)
     #
     # Sets _WT_LANDING, empty on a link loop (bounded like the kernel's own
-    # traversal). Forks only to `readlink` a link -- without `-f`, which macOS
+    # traversal; the write itself fails there). A link that cannot be read also
+    # sets _WT_LANDING_UNKNOWN: the caller has no basis to allow that target.
+    # Forks only to `readlink` a link -- without `-f`, which macOS
     # stock hosts lack.
     _WT_LANDING=""
+    _WT_LANDING_UNKNOWN=""
     _wt_landing_path() {
         local _rest="$1" _mode="${2:-}" _out="" _c _more _l _hops=0
         _WT_LANDING=""
+        _WT_LANDING_UNKNOWN=""
         [[ "$_rest" == /* ]] || return 0
         while [[ -n "$_rest" ]]; do
             _c="${_rest%%/*}"
@@ -18151,7 +18167,7 @@ if worktree_isolation_guard_enabled && \
                 _hops=$((_hops + 1))
                 [[ $_hops -le 40 ]] || return 0
                 _l=$(readlink "$_out/$_c" 2>/dev/null) || _l=""
-                [[ -n "$_l" ]] || return 0
+                [[ -n "$_l" ]] || { _WT_LANDING_UNKNOWN=1; return 0; }
                 [[ "$_l" == /* ]] && _out=""
                 _rest="$_l${_more:+/$_rest}"
                 continue
@@ -18164,12 +18180,18 @@ if worktree_isolation_guard_enabled && \
     # $1 = the target as the kernel receives it, $2 = the final-component mode
     # above. True, with the landing path in _WT_ESCAPE, when the write lands in
     # the MAIN CHECKOUT outside every worktree -- which, for a target spelled
-    # inside a worktree or under the pin, only a symlink can bring about.
+    # inside a worktree or under the pin, only a symlink can bring about. Also
+    # true when a link cannot be read (_WT_LANDING_UNKNOWN): fail closed by
+    # judging the target as the main checkout itself.
     _WT_ESCAPE=""
     _wt_symlink_escape() {
         _WT_ESCAPE=""
         [[ -n "$_WT_MAIN_ROOT" ]] || return 1
         _wt_landing_path "$1" "${2:-}"
+        if [[ -n "$_WT_LANDING_UNKNOWN" ]]; then
+            _WT_ESCAPE="$_WT_MAIN_ROOT"
+            return 0
+        fi
         case "$_WT_LANDING" in
             "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*) : ;;
             "$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*) : ;;
@@ -18576,6 +18598,8 @@ if worktree_isolation_guard_enabled && \
         if _in_any_managed_worktree "$_wabs" || _wt_under_env_worktree "$_wabs"; then
             _wt_symlink_escape "$_wkern" "$_wmode" || continue
             _wsymnote=" (a symlink on the path lands the write there: it is spelled '${_wabs}' inside a worktree, #17917)"
+            [[ -z "$_WT_LANDING_UNKNOWN" ]] ||
+                _wsymnote=" (readlink failed on a symlink in '${_wabs}', so where the write lands is unknown, #17917)"
             _wabs="$_WT_ESCAPE"
         elif ! _wt_no_dotdot "$_wkern"; then
             # Collapsing `..` lexically can leave the worktree the kernel stays
@@ -18584,6 +18608,10 @@ if worktree_isolation_guard_enabled && \
             if [[ -n "$_WT_LANDING" ]] &&
                 { _in_any_managed_worktree "$_WT_LANDING" || _wt_under_env_worktree "$_WT_LANDING"; }; then
                 continue
+            fi
+            if [[ -n "$_WT_LANDING_UNKNOWN" && -n "$_WT_MAIN_ROOT" ]]; then
+                _wsymnote=" (readlink failed on a symlink in '${_wabs}', so where the write lands is unknown, #17917)"
+                _wabs="$_WT_MAIN_ROOT"
             fi
         fi
 

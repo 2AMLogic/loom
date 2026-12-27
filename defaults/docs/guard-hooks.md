@@ -1264,7 +1264,10 @@ through the link. A final-component link is followed only by a write that
 goes through it (redirect, `tee`, `cp`, `sed --follow-symlinks`); `mv` and
 `sed -i` replace the entry itself (`mv` onto a link to a directory still
 moves into it). A `cp`/`mv` into a directory is judged on each
-`<dir>/<source name>`. `mv -T`, `cp --remove-destination` and an explicit
+`<dir>/<source name>` (`<dir>/<source path>` under `cp --parents`), and
+`-t DIR` / `--target-directory=DIR` names that directory, leaving every operand
+a source. A link that `readlink` cannot read denies, since where the write
+lands is unknown. `mv -T`, `cp --remove-destination` and an explicit
 enabling policy such as `cp --backup=simple` replace a final link. A bare backup
 flag leaves the policy to the command environment, so the guard checks the
 referent. With a source-preserving option such as `cp -a` or `cp -P`, the
