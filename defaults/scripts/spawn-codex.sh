@@ -1374,24 +1374,19 @@ if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_
                 # The clone's own worker adds the option; an older image ignores this.
                 SESSION_EXTRA_ENV+=(--env LOOM_CODEX_ROLE_SKILLS=off)
             else
+                # Merged with the caller's own skill rules, which Codex would
+                # otherwise lose. A daemon without the action keeps the skills.
+                # requires-daemon: expand-prompt optional   #17934 — see above.
                 _codex_skills=""
-                # Flat in a copied install; under skills/loom/ in a linked one.
-                for _codex_skill in "${WORKSPACE:-$(pwd)}"/.agents/skills/{,loom/}loom-*/SKILL.md; do
-                    [[ -f "$_codex_skill" ]] || continue
-                    _codex_skill="${_codex_skill%/SKILL.md}"
-                    [[ "$_codex_skills" == *"\"${_codex_skill##*/}\""* ]] ||
-                        _codex_skills+="${_codex_skills:+,}{name=\"${_codex_skill##*/}\",enabled=false}"
-                done
-                # Codex keeps only the last `skills.config`, and spells an
-                # override many ways. A caller who passes one keeps theirs as
-                # written, and this launch keeps the loom-* skills.
-                [[ " ${PASSTHROUGH_ARGS[*]-} " != *skills*=* ]] || _codex_skills=""
-                [[ -z "$_codex_skills" ]] || CODEX_ARGS+=(-c "skills.config=[$_codex_skills]")
+                if _codex_skills_bin="$(_loom_expand_prompt_bin "${WORKSPACE:-$(pwd)}")"; then
+                    _codex_skills="$("$_codex_skills_bin" expand-prompt --workspace="${WORKSPACE:-$(pwd)}" codex-skills -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"} 2>/dev/null)" || _codex_skills=""
+                fi
+                [[ -z "$_codex_skills" ]] || CODEX_ARGS+=(-c "$_codex_skills")
             fi
         fi
         [[ -n "${LOOM_RESUME_SESSION_ID:-}" ]] || PROMPT="$_codex_prof_text"
     fi
-    unset _codex_prof_prompt _codex_prof_role _codex_prof_req _codex_prof_eff _codex_prof_text _codex_skills _codex_skill
+    unset _codex_prof_prompt _codex_prof_role _codex_prof_req _codex_prof_eff _codex_prof_text _codex_skills _codex_skills_bin
 fi
 if [[ "$HAS_PROMPT" == "true" ]]; then
     # The replay selector admits one literal prompt, including strings that

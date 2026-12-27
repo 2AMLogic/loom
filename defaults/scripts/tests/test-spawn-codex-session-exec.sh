@@ -691,18 +691,23 @@ assert_not_contains "skills.config" "$line" "…and keeps the skills"
 line="$(skills_line -- -p "look at the last failure")"
 assert_not_contains "skills.config" "$line" "a free-form prompt keeps the skills"
 
-# Codex keeps the last `skills.config`, so beside a caller's own skills
-# override, however spelled, the adapter adds none: theirs applies as written.
+# Codex keeps the last `skills.config`, so the adapter's one array carries the
+# caller's rules after the loom-* exclusions, however they were spelled.
 ACME='skills.config=[{name="acme-lint",enabled=false}]'
 for form in "-c $ACME" "--config $ACME" "-c$ACME" "-c=$ACME" "--config=$ACME" \
-    "--config skills.config = []" '-c skills={config=[{name="acme-lint",enabled=false}]}'; do
+    '-c skills={config=[{name="acme-lint",enabled=false}]}'; do
     case "$form" in
         "-c "* | "--config "*) line="$(skills_line -- "${form%% *}" "${form#* }" -p "/loom:judge 5")" ;;
         *) line="$(skills_line -- "$form" -p "/loom:judge 5")" ;;
     esac
-    assert_contains "short judge contract" "$line" "a caller's skills override launches ($form)"
-    assert_not_contains 'name="loom-' "$line" "…and nothing replaces it ($form)"
+    merged="${line##*-c skills.config=\[}"
+    assert_contains '{name="loom-builder",enabled=false},{name="loom-judge",enabled=false},{' "$merged" \
+        "a caller's skills override keeps the exclusions ($form)"
+    assert_contains 'acme-lint' "$merged" "…and the caller's rule ($form)"
 done
+# A filename that says `skills`, beside an unrelated `key=value`, is no override.
+line="$(skills_line LOOM_EFFORT=high -- -o skills-report.md -p "/loom:judge 5")"
+assert_contains "$SKILLS_OFF" "$line" "an argument that only mentions skills changes nothing"
 
 # A linked install has one `.agents/skills/loom` symlink over the skills.
 LINKED_WS="$TMPROOT/skills-linked-ws"

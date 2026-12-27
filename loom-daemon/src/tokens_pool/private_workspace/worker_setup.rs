@@ -219,30 +219,12 @@ fn setup() -> Result<()> {
 /// image's argument audit would refuse the launch over the option.
 pub(super) const ROLE_SKILLS_ENV: &str = "LOOM_CODEX_ROLE_SKILLS";
 
-/// The Codex option that leaves out every `loom-*` skill `clone` installs:
-/// `skills.config`, <https://developers.openai.com/codex/skills>. A copied
-/// install puts them in `.agents/skills`, a linked one in the `loom` link
-/// inside it.
+/// The option that leaves out every `loom-*` skill `clone` installs. The
+/// argument audit refuses a caller's own `skills.config` here, so there is none
+/// to keep.
 fn role_skills_off(clone: &Path) -> Vec<String> {
-    let mut names: Vec<String> = [".agents/skills", ".agents/skills/loom"]
-        .into_iter()
-        .filter_map(|root| std::fs::read_dir(clone.join(root)).ok())
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().join("SKILL.md").is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with("loom-"))
-        .collect();
-    if names.is_empty() {
-        return Vec::new();
-    }
-    names.sort();
-    names.dedup();
-    let rules: Vec<String> = names
-        .iter()
-        .map(|name| format!("{{name={name:?},enabled=false}}"))
-        .collect();
-    vec!["-c".into(), format!("skills.config=[{}]", rules.join(","))]
+    crate::codex_skills::override_value(clone, &[])
+        .map_or_else(Vec::new, |value| vec!["-c".into(), value])
 }
 
 pub(super) fn execute(command: Vec<String>) -> Result<()> {
