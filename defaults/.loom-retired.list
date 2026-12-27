@@ -287,3 +287,11 @@ commands/loom/champion-epic-guard-invariants.md
 # skill that still ships from the ownership marker (#17871).
 commands/loom/judge-rebase.md
 roles/judge-rebase.md
+
+# #17873 (2026-12-27) — sweep-examples.md was optional worked invocation
+# examples that sweep.md itself said were never required to execute a run
+# (the #17841 inventory decision). The generated
+# .agents/skills/loom-sweep/references/ copy needs no entry here:
+# retire_agent_skills derives a retired references/ file of a skill that
+# still ships from the ownership marker (#17871).
+commands/loom/sweep-examples.md
