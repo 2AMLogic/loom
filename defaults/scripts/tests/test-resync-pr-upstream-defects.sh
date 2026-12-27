@@ -493,7 +493,7 @@ else
 
     assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_ADD" 1)" "fixture: already-wired installer dry-run is a no-op after first-time add"
     BEFORE="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "first-time add of .agents/hooks.json -> MANAGED"
     assert_eq clean "$(last "$OUT")" "first-time add of .agents/hooks.json as sole diff row -> clean"
     AFTER="$(git -C "$AH_ADD" status --short; find "$AH_ADD" -path "$AH_ADD/.git" -prune -o -type f -exec cksum {} + | sort)"
@@ -506,10 +506,10 @@ else
     AH_EXEC_BASE="$(git -C "$AH_EXEC" rev-parse HEAD)"
     git -C "$AH_EXEC" update-index --chmod=+x -- .agents/hooks.json
     git -C "$AH_EXEC" commit -qm "mark registration executable"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "first-time registration committed executable -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "first-time registration committed executable -> dirty"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_EXEC_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC" "$AH_EXEC_BASE" "$AH_EXEC_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mode-only change to an existing registration -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "mode-only change to an existing registration -> dirty"
 
@@ -538,7 +538,7 @@ else
             git -C "$AH_IGNORED" rm -q "$AH_IGNORE_FILE"
         fi
         git -C "$AH_IGNORED" commit -qm "add registration"
-        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORED" "$AH_IGNORED_BASE")"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_IGNORED" "$AH_IGNORED_BASE" "$AH_IGNORED_BASE")"
         assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "add ignored at the base by $AH_IGNORE_FILE -> OFF_SURFACE"
         assert_eq dirty "$(last "$OUT")" "add ignored at the base by $AH_IGNORE_FILE -> dirty"
     done
@@ -546,7 +546,7 @@ else
     # Add with extra sibling key in head -> OFF_SURFACE & dirty
     rm -rf "$WORKDIR/ah-add-extra"; cp -a "$AH_ADD" "$WORKDIR/ah-add-extra"
     jq '. + {"extra": {}}' "$AH_ADD/.agents/hooks.json" > "$WORKDIR/ah-add-extra/.agents/hooks.json"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-add-extra" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-add-extra" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "add with extra sibling key -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "add with extra sibling key -> dirty"
 
@@ -576,7 +576,7 @@ JSON
     git -C "$AH_MOD" commit -qm "chore: resync installed Loom surfaces" >/dev/null 2>&1
 
     assert_eq "" "$(_resync_replay_agents_hooks "$REL_AH" "$AH_MOD" 1)" "fixture: already-wired installer dry-run is a no-op after merge"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "merge preserving sibling bundle -> MANAGED"
     assert_eq clean "$(last "$OUT")" "merge preserving sibling bundle as sole diff row -> clean"
 
@@ -591,14 +591,14 @@ JSON
     _resync_replay_agents_hooks "$REL_AH" "$AH_EXEC_MOD" 0 >/dev/null
     git -C "$AH_EXEC_MOD" add -- .agents/hooks.json
     git -C "$AH_EXEC_MOD" commit -qm "update executable registration"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC_MOD" "$AH_EXEC_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_EXEC_MOD" "$AH_EXEC_MOD_BASE" "$AH_EXEC_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "installer update preserving executable mode -> MANAGED"
     assert_eq clean "$(last "$OUT")" "installer update preserving executable mode -> clean"
 
     # Key order is not a difference
     rm -rf "$WORKDIR/ah-mod-keys"; cp -a "$AH_MOD" "$WORKDIR/ah-mod-keys"
     jq -S . "$AH_MOD/.agents/hooks.json" > "$WORKDIR/ah-mod-keys/.agents/hooks.json"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-mod-keys" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-mod-keys" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq MANAGED "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json: key order is not a difference"
     assert_eq clean "$(last "$OUT")" "agents/hooks.json: key order stays clean"
 
@@ -622,17 +622,17 @@ JSON
     assert_eq 1 "$AH_COPY_RC" "fixture: a failed copy makes replay fail"
     assert_eq "$AH_BEFORE" "$(<"$AH_REFORMAT/.agents/hooks.json")" "fixture: the failed copy leaves the original JSON"
     assert_eq "" "$(find "$AH_REFORMAT/.agents" -name '.hooks.json.*' -print)" "fixture: the failed copy cleans up the staged file"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | with_failed_hooks_copy resync_pr_scope "$REL_AH" "$AH_REFORMAT" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | with_failed_hooks_copy resync_pr_scope "$REL_AH" "$AH_REFORMAT" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "failed installer copy -> OFF_SURFACE even when base and head JSON match"
     assert_eq dirty "$(last "$OUT")" "failed installer copy -> dirty"
 
     # Status 'added' when path already exists at diff base -> OFF_SURFACE & dirty
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "status added when base already has .agents/hooks.json -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "status added when base already has .agents/hooks.json -> dirty"
 
     # Status 'modified' when path is absent at diff base -> OFF_SURFACE & dirty
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "status modified when base lacks .agents/hooks.json -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "status modified when base lacks .agents/hooks.json -> dirty"
 
@@ -640,7 +640,7 @@ JSON
     ah_variant() {
         rm -rf "$WORKDIR/ah-v-$1"; cp -a "$AH_MOD" "$WORKDIR/ah-v-$1"
         jq "$2" "$AH_MOD/.agents/hooks.json" > "$WORKDIR/ah-v-$1/.agents/hooks.json"
-        OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-v-$1" "$AH_MOD_BASE")"
+        OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-v-$1" "$AH_MOD_BASE" "$AH_MOD_BASE")"
         assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json $1 -> OFF_SURFACE"
         assert_eq dirty "$(last "$OUT")" "agents/hooks.json $1 -> dirty"
     }
@@ -652,7 +652,7 @@ JSON
     # Invalid / non-object JSON at head
     rm -rf "$WORKDIR/ah-badjson"; cp -a "$AH_MOD" "$WORKDIR/ah-badjson"
     printf '{not json\n' > "$WORKDIR/ah-badjson/.agents/hooks.json"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badjson" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badjson" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "invalid JSON at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "invalid JSON at head -> dirty"
 
@@ -664,20 +664,20 @@ JSON
     git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
     git -C "$AH_LEADING_ZERO" commit -qm "malformed numeric sibling"
     AH_INVALID_BASE="$(git -C "$AH_LEADING_ZERO" rev-parse HEAD)"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "leading zero at head -> dirty"
 
     cp "$AH_MOD/.agents/hooks.json" "$AH_LEADING_ZERO/.agents/hooks.json"
     git -C "$AH_LEADING_ZERO" add -- .agents/hooks.json
     git -C "$AH_LEADING_ZERO" commit -qm "correct malformed numeric sibling"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_INVALID_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_LEADING_ZERO" "$AH_INVALID_BASE" "$AH_INVALID_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "leading zero at base -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "leading zero at base -> dirty"
 
     rm -rf "$WORKDIR/ah-array"; cp -a "$AH_MOD" "$WORKDIR/ah-array"
     printf '[]\n' > "$WORKDIR/ah-array/.agents/hooks.json"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-array" "$AH_MOD_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-array" "$AH_MOD_BASE" "$AH_MOD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at head -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "non-object JSON at head -> dirty"
 
@@ -691,7 +691,7 @@ JSON
     AH_BADBASE_SHA="$(git -C "$AH_BADBASE" rev-parse HEAD)"
     cp -p "$REL_AH/defaults/hooks/guard-agy-bridge.sh" "$AH_BADBASE/.loom/hooks/guard-agy-bridge.sh"
     cp "$AH_ADD/.agents/hooks.json" "$AH_BADBASE/.agents/hooks.json"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_BADBASE" "$AH_BADBASE_SHA")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_BADBASE" "$AH_BADBASE_SHA" "$AH_BADBASE_SHA")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "non-object JSON at base -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "non-object JSON at base -> dirty"
 
@@ -707,7 +707,7 @@ JSON
         '({first: 1}, {second: 2}) + $registration[0]' > "$AH_STREAM/.agents/hooks.json"
     git -C "$AH_STREAM" add -- .agents/hooks.json
     git -C "$AH_STREAM" commit -qm "add hooks to both objects"
-    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_STREAM" "$AH_STREAM_BASE")"
+    OUT="$(printf 'modified\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_STREAM" "$AH_STREAM_BASE" "$AH_STREAM_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "stream of JSON objects -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "stream of JSON objects -> dirty"
 
@@ -715,20 +715,20 @@ JSON
     rm -rf "$WORKDIR/ah-symfile"; cp -a "$AH_ADD" "$WORKDIR/ah-symfile"
     mv "$WORKDIR/ah-symfile/.agents/hooks.json" "$WORKDIR/ah-symfile/real-hooks.json"
     ln -s ../real-hooks.json "$WORKDIR/ah-symfile/.agents/hooks.json"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symfile" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symfile" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked .agents/hooks.json -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "symlinked .agents/hooks.json -> dirty"
 
     rm -rf "$WORKDIR/ah-symdir"; cp -a "$AH_ADD" "$WORKDIR/ah-symdir"
     mv "$WORKDIR/ah-symdir/.agents" "$WORKDIR/ah-symdir/real-agents"
     ln -s real-agents "$WORKDIR/ah-symdir/.agents"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symdir" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symdir" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked .agents dir -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "symlinked .agents dir -> dirty"
 
     # Missing / unreadable diff base
     for badbase in "" "${AH_ADD_BASE:0:10}" "0000000000000000000000000000000000000000" "--all"; do
-        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$badbase")"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$AH_ADD" "$badbase" "$badbase")"
         assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json bad diff base '$badbase' -> OFF_SURFACE"
         assert_eq dirty "$(last "$OUT")" "agents/hooks.json bad diff base '$badbase' -> dirty"
     done
@@ -736,26 +736,26 @@ JSON
     # Missing, mismatched, or symlinked bridge
     rm -rf "$WORKDIR/ah-nobridge"; cp -a "$AH_ADD" "$WORKDIR/ah-nobridge"
     rm -f "$WORKDIR/ah-nobridge/.loom/hooks/guard-agy-bridge.sh"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-nobridge" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-nobridge" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "missing guard-agy-bridge.sh -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "missing guard-agy-bridge.sh -> dirty"
 
     rm -rf "$WORKDIR/ah-badbridge"; cp -a "$AH_ADD" "$WORKDIR/ah-badbridge"
     printf '# tampered\n' >> "$WORKDIR/ah-badbridge/.loom/hooks/guard-agy-bridge.sh"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badbridge" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-badbridge" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "mismatched guard-agy-bridge.sh -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "mismatched guard-agy-bridge.sh -> dirty"
 
     rm -rf "$WORKDIR/ah-symbridge"; cp -a "$AH_ADD" "$WORKDIR/ah-symbridge"
     mv "$WORKDIR/ah-symbridge/.loom/hooks/guard-agy-bridge.sh" "$WORKDIR/ah-symbridge/real-bridge.sh"
     ln -s ../../real-bridge.sh "$WORKDIR/ah-symbridge/.loom/hooks/guard-agy-bridge.sh"
-    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symbridge" "$AH_ADD_BASE")"
+    OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-symbridge" "$AH_ADD_BASE" "$AH_ADD_BASE")"
     assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "symlinked guard-agy-bridge.sh -> OFF_SURFACE"
     assert_eq dirty "$(last "$OUT")" "symlinked guard-agy-bridge.sh -> dirty"
 
     # Removed registration (and non-add/modify statuses)
     for badst in removed renamed copied changed; do
-        OUT="$(printf '%s\t.agents/hooks.json\n' "$badst" | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE")"
+        OUT="$(printf '%s\t.agents/hooks.json\n' "$badst" | resync_pr_scope "$REL_AH" "$AH_MOD" "$AH_MOD_BASE" "$AH_MOD_BASE")"
         assert_eq OFF_SURFACE "$(cls_of "$OUT" .agents/hooks.json)" "agents/hooks.json $badst -> OFF_SURFACE"
         assert_eq dirty "$(last "$OUT")" "agents/hooks.json $badst -> dirty"
     done
@@ -764,7 +764,7 @@ JSON
     for pin in '.agents/hooks.json' './.agents/hooks.json' '.loom/.agents/hooks.json' './.loom/.agents/hooks.json' 'hooks.json'; do
         rm -rf "$WORKDIR/ah-pin"; cp -a "$AH_ADD" "$WORKDIR/ah-pin"
         printf '%s\n' "$pin" > "$WORKDIR/ah-pin/.loom/resync-ignore"
-        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-pin" "$AH_ADD_BASE")"
+        OUT="$(printf 'added\t.agents/hooks.json\n' | resync_pr_scope "$REL_AH" "$WORKDIR/ah-pin" "$AH_ADD_BASE" "$AH_ADD_BASE")"
         assert_eq REPO_OWNED "$(cls_of "$OUT" .agents/hooks.json)" "pinned .agents/hooks.json ($pin) -> REPO_OWNED"
         assert_eq dirty "$(last "$OUT")" "pinned .agents/hooks.json ($pin) -> dirty"
     done
@@ -1117,7 +1117,12 @@ tip_scope() { printf '%s\n' "$RM_PAGE" | resync_pr_scope "$REL7" "$HS" "$SBASE" 
 assert_eq REPO_OWNED "$(cls_of "$(tip_scope "$PINNED_TIP")" "$PAGE")" "a pin on the target branch alone -> REPO_OWNED"
 for bad in "" 0000000000000000000000000000000000000000 main; do
     assert_eq OFF_SURFACE "$(cls_of "$(tip_scope "$bad")" "$PAGE")" "an unreadable target tip ('$bad') -> OFF_SURFACE"
+    # Unread pins could name a modified payload file as much as a removed one.
+    OUT="$(printf 'modified\t.loom/docs/d.md\n' | resync_pr_scope "$REL" "$HS" "$SBASE" "$bad")"
+    assert_eq dirty "$(last "$OUT")" "an unreadable target tip ('$bad') -> a payload modification is dirty"
 done
+OUT="$(printf 'modified\t.loom/docs/d.md\n' | resync_pr_scope "$REL" "$HS" "$SBASE" "$SBASE")"
+assert_eq clean "$(last "$OUT")" "fixture: the same modification is clean when the target's pins are read"
 
 # Names @tsv escapes: the rows are produced by jq, as the recipe produces them.
 for n in 'notes\draft.md' 'new\nline.md'; do
@@ -1450,6 +1455,17 @@ assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file lis
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
 assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET"' "hands the classifier the PR's diff base (#16491)"
 assert_contains "$JCMD" '.merge_base_commit.sha' "takes the diff base as the merge base the file list is measured from"
+# The destination fetch, run for real: a same-named tag must not stand in for
+# the branch, and no base ref must not fetch the remote's default branch.
+FETCH_LINE="$(grep -F 'git fetch -q origin' <<<"$JCMD")"
+FO="$WORKDIR/fetch-origin"; FC="$WORKDIR/fetch-clone"
+git init -q -b main "$FO" && git -C "$FO" commit -q --allow-empty -m tagged && git -C "$FO" tag series
+git -C "$FO" commit -q --allow-empty -m tip && git -C "$FO" branch series
+git clone -q "$FO" "$FC"
+fetched() { (cd "$FC" && BASE_REF="$1" && eval "$FETCH_LINE" 2>/dev/null; printf '%s' "$TARGET"); }
+assert_eq "$(git -C "$FO" rev-parse refs/heads/series)" "$(fetched series)" "the target is the branch, not a same-named tag"
+assert_eq "" "$(fetched '')" "no base ref -> no target"
+assert_eq "" "$(fetched no-such-branch)" "a missing base branch -> no target"
 assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
 # Condition 1 is run, not eyeballed (#17039): the recipe reads the title
 # through the shipped trigger and prints its verdict like the scope verdict.

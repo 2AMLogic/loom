@@ -22,11 +22,7 @@ verdict; Doctor: before routing to the operator or pinning). Shared by
 
 A resync PR — `chore: resync installed Loom surfaces` or the daemon's
 `chore(loom): resync installed Loom to vX.Y.Z` — copies Loom's own `defaults/`
-tree into this repo; nothing in it is written here. On 2026-11-28 the same
-content drew opposite verdicts in three consumer repos: two requested changes
-for defects **inside the copied files**, which Doctor rightly refused to edit
-(the next resync reverts that), so both sat until they conflicted with `main`.
-A consumer repo cannot act on such a finding, and blocking does not keep the defect out: it arrives with the next
+tree into this repo; nothing in it is written here. A consumer repo cannot act on such a finding, and blocking does not keep the defect out: it arrives with the next
 resync that is approved. Operator ruling (2026-11-29): **a defect in a file
 that matches upstream does not block a resync PR.** File it on
 `2AMLogic/loom` and approve.
@@ -419,7 +415,7 @@ resync_pr_title() {
 # -- stdin: the PR's changed files as jq @tsv "<status>\t<path>" lines (plus
 # "\t<previous_filename>" for GitHub `renamed` rows). <target-tip> is the
 # target branch's current commit: its pins hold too, removals are proven
-# against it, and without it no removal is. Prints "<class>\t<path>"
+# against it; if its pins cannot be read, the scope is dirty. Prints "<class>\t<path>"
 # per file and a final RESYNC_PR_SCOPE=clean|dirty. Fails closed: anything it
 # cannot classify as resync output is dirty.
 #   PAYLOAD      a copy from the release's installed payload, a
@@ -445,7 +441,7 @@ resync_pr_scope() {
   local -a managed_a owned_a map_a
   read -r -a managed_a <<<"$managed"; read -r -a owned_a <<<"$owned"; read -r -a map_a <<<"$map"
   pins="$(_resync_pins "$root/.loom/resync-ignore")"
-  if tpins="$(_resync_target_pins "$root" "$target")"; then pins+=$'\n'"$tpins"; else target=; fi
+  if tpins="$(_resync_target_pins "$root" "$target")"; then pins+=$'\n'"$tpins"; else target=; dirty=1; fi
   retired="$(_resync_list "$rel/defaults/.loom-retired.list")"
   internal="$(_resync_list "$rel/defaults/.loom-internal.list")" || dirty=1
   while IFS=$'\t' read -r st p prev; do
@@ -517,9 +513,10 @@ SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar 
 #    added or modified .agents/hooks.json read it. TARGET is the base branch's
 #    tip now, fetched: removals are proven against it. Either one empty or
 #    unreadable leaves the files that need it OFF_SURFACE.
-BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref)
-DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$BASE_REF...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-git fetch -q origin "$BASE_REF" && TARGET=$(git rev-parse FETCH_HEAD) || TARGET=
+BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref) || BASE_REF=
+# The branch by its full name: a bare one can resolve to a same-named tag.
+[[ -n "$BASE_REF" ]] && git fetch -q origin "refs/heads/$BASE_REF" && TARGET=$(git rev-parse FETCH_HEAD) || TARGET=
+DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$TARGET...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
 gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET"
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;

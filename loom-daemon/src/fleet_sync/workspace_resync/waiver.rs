@@ -1254,6 +1254,13 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     if files.is_empty() || files.len() != pr.changed_files {
         return no("files read incomplete");
     }
+    // Every record is one line per path; the shell classifier refuses these too.
+    if files.iter().any(|f| {
+        let prev = f.previous_filename.as_deref().unwrap_or_default();
+        f.filename.contains(['\t', '\n', '\r']) || prev.contains(['\t', '\n', '\r'])
+    }) {
+        return no("a changed path holds a tab or newline");
+    }
     // A pin is the repo's declaration that a path is its own: the daemon never
     // lands a resync that touches one (#13665). The target branch can gain a
     // pin while the PR is open, so its live tip is read as well as the head,
@@ -1500,6 +1507,8 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         return no("target branch moved while reading");
     }
     match src.pr(number) {
+        // Another destination has pins and ownership evidence nobody read.
+        Ok(again) if again.base_ref != pr.base_ref => no("PR retargeted while reading"),
         Ok(again) if again.head_sha == pr.head_sha => Verdict::Eligible {
             tag,
             head: pr.head_sha,
@@ -2066,10 +2075,21 @@ pub fn record_comment(
     )
 }
 
+/// What a strict proof is about: the PR head, its destination branch and that
+/// branch's tip. `None` when any of them cannot be read.
+fn destination(src: &dyn Source, number: u32) -> Option<(String, String, String)> {
+    let pr = src.pr(number).ok()?;
+    let tip = src.base_tip(&pr.base_ref).ok()?;
+    Some((pr.head_sha, pr.base_ref, tip))
+}
+
 /// Run the strict proof (every changed file, not only the kept set) and, if it
 /// holds with green checks on the same head, merge.
 /// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
 pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
+    let Some(bound) = destination(src, number) else {
+        return Waived::Lane("could not read the PR's destination branch".to_string());
+    };
     let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
         Verdict::Eligible {
             tag,
@@ -2095,7 +2115,16 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
             return Waived::Lane(format!("could not label loom:pr: {e}"));
         }
     }
-    match landing.merge(number, &head) {
+    // The merge helper is pinned to the head alone, so a retarget or a new
+    // target commit since the proof began is caught here.
+    let merged = if destination(src, number).as_ref() == Some(&bound) {
+        landing
+            .merge(number, &head)
+            .map_err(|e| format!("merge-pr.sh refused: {e}"))
+    } else {
+        Err("the PR's head, destination branch or its tip changed".to_string())
+    };
+    match merged {
         Ok(()) => {
             // Record only a merge that happened: a refusal retried every pass
             // must not accumulate "the daemon merges this" comments.
@@ -2122,7 +2151,7 @@ pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
                 // Put the PR back on the ordinary lane's label.
                 let _ = landing.relabel(number, &[], &["loom:pr"]);
             }
-            Waived::Lane(format!("merge-pr.sh refused: {e}"))
+            Waived::Lane(e)
         }
     }
 }

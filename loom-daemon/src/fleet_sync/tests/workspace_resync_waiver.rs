@@ -17,6 +17,8 @@ const TITLE: &str = "chore(loom): resync installed Loom to v1.2.3";
 struct Fake {
     title: String,
     heads: RefCell<Vec<String>>,
+    /// Successive destination branches; `main` once empty.
+    bases: RefCell<Vec<String>>,
     base: String,
     /// Successive reads of the target branch tip (the last repeats); empty
     /// reads as `base`.
@@ -66,6 +68,7 @@ impl Fake {
         Self {
             title: TITLE.to_string(),
             heads: RefCell::new(vec![HEAD.to_string(), HEAD.to_string()]),
+            bases: RefCell::new(Vec::new()),
             base: BASE.to_string(),
             tips: RefCell::new(Vec::new()),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
@@ -110,7 +113,14 @@ impl Source for Fake {
             title: self.title.clone(),
             head_sha,
             base_sha: self.base.clone(),
-            base_ref: "main".to_string(),
+            base_ref: {
+                let mut bases = self.bases.borrow_mut();
+                if bases.len() > 1 {
+                    bases.remove(0)
+                } else {
+                    bases.first().cloned().unwrap_or_else(|| "main".to_string())
+                }
+            },
             changed_files: self.changed,
         })
     }
@@ -2070,6 +2080,30 @@ fn a_head_that_moves_while_reading_holds() {
     let f = Fake::ok();
     *f.heads.borrow_mut() = vec![HEAD.to_string(), "bbbb".to_string()];
     assert_eq!(why(&evaluate(&f, 1)), "head moved while reading");
+}
+
+#[test]
+fn a_pr_retargeted_while_the_head_and_tip_stay_put_holds() {
+    let bases = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // During the proof.
+    let f = Fake::ok();
+    *f.bases.borrow_mut() = bases(&["main", "release"]);
+    assert_eq!(why(&evaluate_strict(&f, 1)), "PR retargeted while reading");
+    // After the proof, before the merge: the label it added comes back off.
+    let f = Fake::ok();
+    *f.bases.borrow_mut() = bases(&["main", "main", "main", "release"]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_ne!(out.word(), "landed-by-daemon", "{out:?}");
+    assert!(format!("{out:?}").contains("destination branch"), "{out:?}");
+    assert_eq!(fx.merged.take(), None);
+}
+
+#[test]
+fn a_changed_path_holding_a_newline_holds() {
+    let mut f = Fake::ok();
+    f.files.as_mut().expect("files")[1].filename = ".loom/docs/a\nb.md".to_string();
+    assert_eq!(why(&evaluate_strict(&f, 1)), "a changed path holds a tab or newline");
 }
 
 struct Fx {
