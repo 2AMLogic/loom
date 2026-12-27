@@ -189,9 +189,12 @@ printf '# Retired payload files\nscripts/status.sh  # gone since v9\nhooks/old.s
 # is absent unless a case adds it.
 HEADROOT="$WORKDIR/head"
 mkdir -p "$HEADROOT/.loom"
+git -C "$HEADROOT" init -q -b main
+git -C "$HEADROOT" commit -q --allow-empty -m base
+HTIP="$(git -C "$HEADROOT" rev-parse HEAD)"
 
 # scope <head-root> <tsv> -- run the SHIPPED classifier over a change list
-scope() { printf '%s\n' "$2" | resync_pr_scope "$REL" "$1"; }
+scope() { printf '%s\n' "$2" | resync_pr_scope "$REL" "$1" "" "$HTIP"; }
 # last <scope-output> -- the classifier's final verdict word (clean|dirty)
 last() { printf '%s\n' "$1" | tail -n1 | cut -d= -f2; }
 # cls_of <scope-output> <path> -- the class the classifier gave <path>
@@ -353,7 +356,7 @@ JSON
     SETLIST=$'modified\t.loom/hooks/guard-destructive.sh\nmodified\t.loom/hooks/hook-wiring.sh\nmodified\t.claude/settings.json\nmodified\t.loom/install-metadata.json'
     # sw <root> <list> [<base>] -- the shipped classifier over <list>; the base
     # defaults to the fixture's, and an explicit empty one is passed through.
-    sw() { printf '%s\n' "$2" | resync_pr_scope "${4:-$REL6}" "$1" "${3-$BASE}"; }
+    sw() { printf '%s\n' "$2" | resync_pr_scope "${4:-$REL6}" "$1" "${3-$BASE}" "${3-$BASE}"; }
     # variant <name> <jq-filter> -- a copy of the faithful head with its settings
     # run through <jq-filter>: one difference from what the installer wrote.
     variant() {
@@ -876,7 +879,7 @@ SBASE="$(git -C "$HS" rev-parse main)"
 # sk <tsv> [<base> [<release>]] -- the shipped classifier over <tsv>, read from
 # the PR head; the base defaults to the fixture's, and an explicit empty one is
 # passed through.
-sk() { printf '%s\n' "$1" | resync_pr_scope "${3:-$REL7}" "$HS" "${2-$SBASE}"; }
+sk() { printf '%s\n' "$1" | resync_pr_scope "${3:-$REL7}" "$HS" "${2-$SBASE}" "${2-$SBASE}"; }
 # sk_cls <tsv> <path> [<base> [<release>]] -- the class the classifier gave <path>.
 sk_cls() { cls_of "$(sk "$1" "${3-$SBASE}" "${4:-$REL7}")" "$2"; }
 OLD='.agents/skills/loom-old/SKILL.md'; RM_OLD=$'removed\t'"$OLD"
@@ -1104,6 +1107,35 @@ assert_eq REPO_OWNED "$(sk_cls $'added\t'"$PAGE" "$PAGE")" "the pin does not dep
 rm -f "$HS/.loom/resync-ignore"
 assert_eq "" "$(git -C "$HS" status --short)" "the proof leaves the PR head checkout untouched"
 
+# A pin the target branch gained after the PR head was cut.
+git -C "$CS" checkout -q -b pinned-target main
+printf '%s\n' "$PAGE" > "$CS/.loom-pin" && mkdir -p "$CS/.loom" && mv "$CS/.loom-pin" "$CS/.loom/resync-ignore"
+git -C "$CS" add -f .loom/resync-ignore && git -C "$CS" commit -qm "pin on target"
+PINNED_TIP="$(git -C "$CS" rev-parse HEAD)"
+git -C "$CS" checkout -q main
+tip_scope() { printf '%s\n' "$RM_PAGE" | resync_pr_scope "$REL7" "$HS" "$SBASE" "$1"; }
+assert_eq REPO_OWNED "$(cls_of "$(tip_scope "$PINNED_TIP")" "$PAGE")" "a pin on the target branch alone -> REPO_OWNED"
+for bad in "" 0000000000000000000000000000000000000000 main; do
+    assert_eq OFF_SURFACE "$(cls_of "$(tip_scope "$bad")" "$PAGE")" "an unreadable target tip ('$bad') -> OFF_SURFACE"
+done
+
+# Names @tsv escapes: the rows are produced by jq, as the recipe produces them.
+for n in 'notes\draft.md' 'new\nline.md'; do
+    printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/$n"
+done
+printf -- '%s\n' "$MARKER" > "$CS/.agents/skills/loom-judge/references/"$'tab\there.md'
+git -C "$CS" add -A >/dev/null 2>&1 && git -C "$CS" commit -qm "odd names"
+ODD_TIP="$(git -C "$CS" rev-parse HEAD)"
+tsv_scope() {
+    jq -rn --arg p ".agents/skills/loom-judge/references/$1" '["removed", $p] | @tsv' \
+        | resync_pr_scope "$REL7" "$HS" "$ODD_TIP" "$ODD_TIP"
+}
+for n in 'notes\draft.md' 'new\nline.md'; do
+    assert_eq PAYLOAD "$(tsv_scope "$n" | head -n1 | cut -f1)" "a literal backslash in a page name ($n) survives @tsv -> PAYLOAD"
+done
+assert_eq OFF_SURFACE "$(tsv_scope $'tab\there.md' | head -n1 | cut -f1)" "a name holding a tab fails closed"
+assert_eq 2 "$(tsv_scope $'x\nRESYNC_PR_SCOPE=clean' | wc -l | tr -d ' ')" "a name holding a newline stays on one output line"
+
 # =====================================================================
 # 1e. GitHub `renamed` rows (#17374)
 # =====================================================================
@@ -1132,7 +1164,7 @@ cp "$RELR/defaults/scripts/tool.sh" "$HR/.loom/scripts/tool.sh"
 git -C "$HR" add -A
 git -C "$HR" commit -q -m "resync"
 
-rn_scope() { printf '%s\n' "$1" | resync_pr_scope "$RELR" "$HR" "${2-$RN_BASE}"; }
+rn_scope() { printf '%s\n' "$1" | resync_pr_scope "$RELR" "$HR" "${2-$RN_BASE}" "${2-$RN_BASE}"; }
 
 # Exact v0.20.125 generated-skill move as the only row -> PAYLOAD and clean.
 OUT="$(rn_scope $'renamed\t.agents/skills/loom-judge/references/judge-reference.md\t.agents/skills/loom-judge-reference/SKILL.md')"
@@ -1142,7 +1174,7 @@ assert_eq clean "$(last "$OUT")" "valid generated-skill rename as only row -> cl
 # Published jq input shape from the recipe, fed directly into resync_pr_scope.
 if command -v jq >/dev/null 2>&1; then
     RN_JSON='[{"status":"renamed","filename":".agents/skills/loom-judge/references/judge-reference.md","previous_filename":".agents/skills/loom-judge-reference/SKILL.md"},{"status":"added","filename":".loom/scripts/tool.sh"}]'
-    OUT="$(printf '%s' "$RN_JSON" | jq -r '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+    OUT="$(printf '%s' "$RN_JSON" | jq -r '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$RELR" "$HR" "$RN_BASE" "$RN_BASE")"
     assert_eq PAYLOAD "$(cls_of "$OUT" .agents/skills/loom-judge/references/judge-reference.md)" "published jq recipe: renamed skill -> PAYLOAD"
     assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/tool.sh)" "published jq recipe: added file without previous_filename -> PAYLOAD"
     assert_eq clean "$(last "$OUT")" "published jq recipe: mixed renamed + added -> clean"
@@ -1189,10 +1221,10 @@ mkdir -p "$HR/scripts"; printf 'consumer\n' > "$HR/scripts/status.sh"
 OUT="$(rn_scope $'renamed\t.loom/scripts/tool.sh\tscripts/status.sh')"
 assert_eq OFF_SURFACE "$(cls_of "$OUT" .loom/scripts/tool.sh)" "rename from repo-root namesake of a listed retirement -> OFF_SURFACE"
 assert_eq dirty "$(last "$OUT")" "rename from repo-root namesake of a listed retirement -> dirty"
-OUT="$(printf 'removed\tscripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+OUT="$(printf 'removed\tscripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE" "$RN_BASE")"
 assert_eq OFF_SURFACE "$(cls_of "$OUT" scripts/status.sh)" "removal of repo-root namesake of a listed retirement -> OFF_SURFACE"
 assert_eq dirty "$(last "$OUT")" "removal of repo-root namesake of a listed retirement -> dirty"
-OUT="$(printf 'removed\t.loom/scripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE")"
+OUT="$(printf 'removed\t.loom/scripts/status.sh\n' | resync_pr_scope "$RELR" "$HR" "$RN_BASE" "$RN_BASE")"
 assert_eq PAYLOAD "$(cls_of "$OUT" .loom/scripts/status.sh)" "removal of the installed path of a listed retirement -> PAYLOAD"
 rm -rf "$HR/scripts"
 
@@ -1416,7 +1448,7 @@ assert_contains "$JCMD" '--source "$REL"' "prescribes --source naming the releas
 assert_contains "$JCMD" ".[] | [.status, .filename, (.previous_filename // empty)] | @tsv" "feeds the classifier status+path+previous_filename from the paginated files endpoint"
 assert_contains "$JCMD" '--paginate' "fetches every page of the changed-file list"
 assert_contains "$JCMD" 'repos/2AMLogic/loom/compare/main...$LOOM_COMMIT' "proves the release is in upstream main history"
-assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE"' "hands the classifier the PR's diff base (#16491)"
+assert_contains "$JCMD" 'resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET"' "hands the classifier the PR's diff base (#16491)"
 assert_contains "$JCMD" '.merge_base_commit.sha' "takes the diff base as the merge base the file list is measured from"
 assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
 # Condition 1 is run, not eyeballed (#17039): the recipe reads the title
@@ -1618,7 +1650,7 @@ decide() {
     resync_pr_title "$2" || { echo "blocking: title"; return; }
     out="$(git -C "$3" diff --name-status main..HEAD \
             | awk -F'\t' '{ s = "changed"; if ($1 == "A") s = "added"; if ($1 == "M") s = "modified"; if ($1 == "D") s = "removed"; print s "\t" $2 }' \
-            | resync_pr_scope "${4:-$REL5}" "$3" "$(git -C "$3" rev-parse main)")"
+            | resync_pr_scope "${4:-$REL5}" "$3" "$(git -C "$3" rev-parse main)" "$(git -C "$3" rev-parse main)")"
     [[ "$(last "$out")" == clean ]] || { echo "blocking: scope"; return; }
     ( cd "$3" && bash "$RESYNC" --dry-run --output "$WORKDIR/stg6-$1" --source "${4:-$REL5}" ) >/dev/null 2>&1 || rc=$?
     [[ "$rc" -eq 0 ]] && echo waived || echo "blocking: bytes"

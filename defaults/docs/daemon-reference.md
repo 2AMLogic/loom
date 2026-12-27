@@ -2437,7 +2437,8 @@ non-draft GitHub Release in `2AMLogic/loom` (a bare ref is not enough). Any
 other outcome keeps the `loom:review-requested` lane: a differing byte, a
 rename, a removal that is not a retirement (next paragraph), an unmapped file
 or one outside the install set, or a path pinned in `.loom/resync-ignore` at
-the PR head (or an unreadable pin file). The
+the PR head or at the target branch's live tip (or an unreadable pin file or
+tip, or a tip that moves during the proof). The
 Repo Skills kind still refuses gate paths. Since operator ruling 2026-11-17
 (#13982) Champion's non-strict `forge resync-waiver` proof applies the same
 gate rule as the strict proof: byte-identical merge-gate, role and skill files
@@ -2450,7 +2451,8 @@ the non-strict proof still byte-checks only the kept set. `forge resync-waiver
 the same fields and `retired_removed`.
 
 A **removal** lands on the strict proof only as a retirement the installer
-itself makes (#16535), and only for the Loom kind. Two installer mechanisms
+itself makes (#16535), and only for the Loom kind. Every "PR base" read below
+is of the target branch's live tip, not the base SHA the PR reports. Two installer mechanisms
 retire files: `resync-installed.sh`'s `remove_retired_files`, which deletes a
 path when `defaults/.loom-retired.list` names it, and `retire_agent_skills`
 (#12507), which derives retired `.agents/skills/loom-<name>/SKILL.md` mirrors

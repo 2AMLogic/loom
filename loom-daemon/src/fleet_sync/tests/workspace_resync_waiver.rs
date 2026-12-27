@@ -18,6 +18,9 @@ struct Fake {
     title: String,
     heads: RefCell<Vec<String>>,
     base: String,
+    /// Successive reads of the target branch tip (the last repeats); empty
+    /// reads as `base`.
+    tips: RefCell<Vec<Result<String, String>>>,
     meta: Result<String, String>,
     tag: Result<bool, ReadFailure>,
     files: Result<Vec<File>, String>,
@@ -64,6 +67,7 @@ impl Fake {
             title: TITLE.to_string(),
             heads: RefCell::new(vec![HEAD.to_string(), HEAD.to_string()]),
             base: BASE.to_string(),
+            tips: RefCell::new(Vec::new()),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
             tag: Ok(true),
             files: Ok(vec![
@@ -106,8 +110,19 @@ impl Source for Fake {
             title: self.title.clone(),
             head_sha,
             base_sha: self.base.clone(),
+            base_ref: "main".to_string(),
             changed_files: self.changed,
         })
+    }
+    fn base_tip(&self, _: &str) -> Result<String, String> {
+        let mut tips = self.tips.borrow_mut();
+        if tips.len() > 1 {
+            tips.remove(0)
+        } else {
+            tips.first()
+                .cloned()
+                .unwrap_or_else(|| Ok(self.base.clone()))
+        }
     }
     fn files(&self, _: u32) -> Result<Vec<File>, String> {
         self.files.clone()
@@ -3891,6 +3906,37 @@ fn every_pin_spelling_blocks_a_retired_generated_skill_page_removal() {
             "{pin}"
         );
     }
+}
+
+#[test]
+fn a_pin_or_stale_evidence_on_the_target_tip_holds_a_retired_page() {
+    const TIP: &str = "c111";
+    let at_tip = |f: &mut Fake| *f.tips.borrow_mut() = vec![Ok(TIP.into())];
+    // The pin exists on the target alone; the head carries none.
+    let mut f = retired_page_pr();
+    at_tip(&mut f);
+    f.texts
+        .push((crate::resync_pin::IGNORE_FILE.into(), TIP.into(), Some(RETIRED_PAGE.into())));
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible(format!("{RETIRED_PAGE} is pinned in .loom/resync-ignore"))
+    );
+    // The page's evidence is the tip's: what only the PR's base SHA held is stale.
+    let mut f = retired_page_pr();
+    at_tip(&mut f);
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::NotEligible(_)));
+    let f = retired_page_pr();
+    *f.tips.borrow_mut() = vec![Err("HTTP 502".into())];
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible("target branch tip unreadable".into())
+    );
+    let f = retired_page_pr();
+    *f.tips.borrow_mut() = vec![Ok(BASE.into()), Ok(TIP.into())];
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible("target branch moved while reading".into())
+    );
 }
 
 #[test]

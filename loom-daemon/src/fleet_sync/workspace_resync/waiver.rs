@@ -417,6 +417,8 @@ pub struct Pr {
     pub head_sha: String,
     /// The base branch tip; empty when the forge did not report one.
     pub base_sha: String,
+    /// The target branch's name.
+    pub base_ref: String,
     pub changed_files: usize,
 }
 
@@ -478,6 +480,8 @@ pub trait Source {
     fn pr(&self, number: u32) -> Result<Pr, String>;
     /// Every changed file, all pages.
     fn files(&self, number: u32) -> Result<Vec<File>, String>;
+    /// The commit `base_ref` points at now. [`Pr::base_sha`] can lag it.
+    fn base_tip(&self, base_ref: &str) -> Result<String, String>;
     /// `kind.meta_path()` at `sha` in the PR's repo.
     fn metadata(&self, kind: Kind, sha: &str) -> Result<String, String>;
     /// Whether `refs/tags/<tag>` exists in `kind.upstream()`. `Ok(false)` is
@@ -1251,11 +1255,22 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         return no("files read incomplete");
     }
     // A pin is the repo's declaration that a path is its own: the daemon never
-    // lands a resync that touches one (#13665).
+    // lands a resync that touches one (#13665). The target branch can gain a
+    // pin while the PR is open, so its live tip is read as well as the head,
+    // and the removal proofs below read their evidence from that same commit.
+    let mut target = String::new();
     if strict {
-        let Ok(ignore) = src.resync_ignore(&pr.head_sha) else {
-            return no(".loom/resync-ignore unreadable");
-        };
+        match src.base_tip(&pr.base_ref) {
+            Ok(tip) => target = tip,
+            Err(_) => return no("target branch tip unreadable"),
+        }
+        let mut ignore = Vec::new();
+        for sha in [&pr.head_sha, &target] {
+            let Ok(entries) = src.resync_ignore(sha) else {
+                return no(".loom/resync-ignore unreadable");
+            };
+            ignore.extend(entries);
+        }
         for f in &files {
             let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
             if pinned(&ignore, &f.filename) || pinned(&ignore, prev) {
@@ -1361,7 +1376,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 {
                     return no(why.clone());
                 }
-                if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
+                if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &target) {
                     return no(why);
                 }
                 retired_removed.push(f.filename.clone());
@@ -1380,8 +1395,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 {
                     return no(why.clone());
                 }
-                if let Err(why) = retired_page_removal(src, f, &page, &skill_md, &tag, &pr.base_sha)
-                {
+                if let Err(why) = retired_page_removal(src, f, &page, &skill_md, &tag, &target) {
                     return no(why);
                 }
                 retired_removed.push(f.filename.clone());
@@ -1398,7 +1412,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                     retired.insert(retired_targets(&raw).collect())
                 }
             };
-            if let Err(why) = retired_removal(src, f, targets, &tag, &pr.base_sha) {
+            if let Err(why) = retired_removal(src, f, targets, &tag, &target) {
                 return no(why);
             }
             retired_removed.push(f.filename.clone());
@@ -1479,6 +1493,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 return no(format!("tag {tag} release lookup unresolved upstream: {e}"));
             }
         }
+    }
+    // The merge enforces the head only, so this narrows the window for a new
+    // target pin to the merge call itself; it cannot close it.
+    if strict && src.base_tip(&pr.base_ref).ok().as_ref() != Some(&target) {
+        return no("target branch moved while reading");
     }
     match src.pr(number) {
         Ok(again) if again.head_sha == pr.head_sha => Verdict::Eligible {
