@@ -41,34 +41,18 @@ VERSION_FILES=(
   "VERSION"
 )
 
-# .loom/install-metadata.json only exists on a dogfooded install (loom
-# installed on its own repo, e.g. this repo) — absent in a normal consumer
-# checkout. It is JSON but deliberately NOT added to VERSION_FILES above:
-# every VERSION_FILES entry is assumed to always exist, whereas this file
-# must be existence-checked everywhere it's touched (#4842). Two fields are
-# managed here; `loom_commit`/`last_resync` remain resync-installed.sh's
-# restamp_metadata() responsibility (defaults/scripts/resync-installed.sh) so
-# the two paths don't fight over the same fields — they compose in either
-# order because each only ever writes the fields it owns.
+# The install stamp is optional (#4842), so handle it separately from
+# VERSION_FILES. Of its fields, `version.sh check` compares only `loom_version`
+# with the package version. version-check-gate.sh uses that same check.
 #
-# The second field is `requires_daemon` (#17974). This repo's stamp is never
-# written by a daemon: the Loom source repo installs from its own tree and is
-# refused by the workspace resync (LoomSourceRepo), so before this the floor
-# stayed wherever a fleet resync had last left it while every PR moved the
-# prompts past it. The bump commit is the commit a release is cut from, and
-# its files are this repo's `defaults/`, so its floor is exactly what
-# scripts/install/loom-source-path.sh and resync-installed.sh read with sed:
-# REQUIRES_DAEMON. It is raised to that and never lowered (a floor above the
-# constant is this repo's own claim), and only when the constant is found: a
-# release must not be blocked over this field.
+# The daemon skips its own source repo during workspace resync. At release
+# time, set_version() writes `loom_version` and raises `requires_daemon`
+# to the shipped REQUIRES_DAEMON when the recorded floor is missing or lower
+# (#17974). A stale floor can therefore pass the version check before a bump.
 #
-# This also means `loom_version` and `requires_daemon` are the ONLY fields of
-# this file that check_versions()/`./scripts/version.sh check` (and
-# version-check-gate.sh) ever verify. Every other field — `installed_files`,
-# `loom_source_remote`, `install_date`, `last_resync`, etc. — is
-# resync-owned, not gated, and rebase-fragile by design under the file's
-# `.gitattributes` `merge=ours` driver (see the extended comment there, and
-# #7359): never hand-edit them in a feature commit.
+# Resync maintains the other fields, including `loom_commit` and `last_resync`.
+# Hand edits to them can be lost on rebase under the file's `merge=ours`
+# driver (see .gitattributes and #7359).
 INSTALL_METADATA_FILE="$REPO_ROOT/.loom/install-metadata.json"
 
 # The one line of the daemon source that names the floor, as the installer
@@ -249,9 +233,6 @@ set_version() {
   printf '%s\n' "$new_version" > "$REPO_ROOT/VERSION"
   echo "  Updated VERSION"
 
-  # .loom/install-metadata.json (#4842) — dogfooded-install-only, no-op if
-  # absent. Only loom_version is touched; see the field-ownership note above
-  # INSTALL_METADATA_FILE's declaration.
   if [ -f "$INSTALL_METADATA_FILE" ]; then
     local meta_tmp floor
     floor="$(requires_daemon_to_write)"

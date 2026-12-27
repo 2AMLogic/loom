@@ -100,8 +100,12 @@ run_set() {
 CONSTANT='pub const REQUIRES_DAEMON: &str = "0.20.189";'
 OLD_STAMP='{"loom_version": "1.0.0", "requires_daemon": "0.20.34", "install_date": "2026-04-21"}'
 
-# T1: a floor below the constant is raised; the version moves; nothing else.
+# T1: check accepts a stale floor. The next bump raises it.
 dir="$(make_repo "$CONSTANT" "$OLD_STAMP")"
+check_status=0
+bash "$dir/scripts/version.sh" check || check_status=$?
+check "T1: matching versions pass check with a stale requires_daemon" "$check_status" "0"
+check "T1: check leaves the install stamp intact" "$(cat "$dir/.loom/install-metadata.json")" "$OLD_STAMP"
 out="$(run_set "$dir" 1.0.1)"
 check "T1: the bump succeeds" "$?" "0"
 check "T1: the floor is raised to REQUIRES_DAEMON" "$(stamp "$dir")" \
