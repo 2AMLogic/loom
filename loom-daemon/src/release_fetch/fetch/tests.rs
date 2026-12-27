@@ -39,23 +39,32 @@ pub(super) fn with_fake_bin<F: FnOnce()>(bindir: &Path, f: F) {
     std::env::set_var("PATH", old);
 }
 
-/// Point `std::env::temp_dir()` at `dir` for the duration of `f`, restoring
-/// the prior value after. nextest runs each test in its own process (see
-/// `.config/nextest.toml`), but every one of those processes still shares the
-/// real OS temp dir -- so a test that scans it for leaked entries can be
-/// fooled by an unrelated sibling test process (e.g.
+/// Routes THIS thread's download scratch directories under `root` until
+/// dropped, then restores the stand-in it replaced -- on a failed assertion
+/// too: `--test-threads=1` runs the next test on this same thread.
+///
+/// A private root, held through the thread's stand-in
+/// ([`set_test_scratch_root`]) and never the process `TMPDIR`, which every
+/// sibling test's `tempfile::tempdir()` follows. nextest runs each test in
+/// its own process (see `.config/nextest.toml`), but every one of those
+/// processes still shares the real OS temp dir -- so a test that scans it for
+/// leaked entries can be fooled by an unrelated sibling test process (e.g.
 /// `successful_fetch_verifies_and_reports_the_artifact`, which legitimately
 /// creates and holds its own `loom-daemon-fetch.*` scratch dir) creating
-/// something there at the same moment. Overriding `TMPDIR` gives
-/// [`ScratchDir::create`] a private root so the leak check only ever sees
-/// this test's own directories.
-fn with_tmp_dir<F: FnOnce()>(dir: &Path, f: F) {
-    let old = std::env::var_os("TMPDIR");
-    std::env::set_var("TMPDIR", dir);
-    f();
-    match old {
-        Some(v) => std::env::set_var("TMPDIR", v),
-        None => std::env::remove_var("TMPDIR"),
+/// something there at the same moment. The stand-in gives [`ScratchDir::create`]
+/// a private root so the leak check only ever sees this test's own
+/// directories.
+struct ScratchRoot(Option<PathBuf>);
+
+impl ScratchRoot {
+    fn hold(root: &Path) -> Self {
+        Self(set_test_scratch_root(Some(root.to_path_buf())))
+    }
+}
+
+impl Drop for ScratchRoot {
+    fn drop(&mut self) {
+        set_test_scratch_root(self.0.take());
     }
 }
 
@@ -74,6 +83,10 @@ fn with_tmp_dir<F: FnOnce()>(dir: &Path, f: F) {
 /// **publishes** but that cannot be **downloaded**. `listing_fails` instead
 /// makes every `release view` exit non-zero -- the "could not read the asset
 /// list at all" case.
+///
+/// Every `release download` appends its `-D` directory to
+/// `<dir>/download-dest.log`, so a test can confirm where the download
+/// really landed (#17927).
 fn write_fake_gh_full(
     dir: &Path,
     assets_dir: &Path,
@@ -87,6 +100,7 @@ fn write_fake_gh_full(
             r#"ASSETS_DIR="{assets}"
 EXTRA_LISTED="{extra}"
 LISTING_FAILS="{fails}"
+DEST_LOG="{dest_log}"
 if [[ "$1" == "release" && "$2" == "view" ]]; then
     if [[ "$LISTING_FAILS" == "1" ]]; then
         echo "gh: could not read release metadata" >&2
@@ -117,6 +131,7 @@ if [[ "$1" == "release" && "$2" == "download" ]]; then
         esac
     done
     mkdir -p "$dest"
+    printf '%s\n' "$dest" >> "$DEST_LOG"
     copied=0
     for pat in "${{patterns[@]}}"; do
         for f in "$ASSETS_DIR"/$pat; do
@@ -132,6 +147,7 @@ exit 1
             assets = assets_dir.display(),
             extra = extra_listed.join(" "),
             fails = if listing_fails { "1" } else { "0" },
+            dest_log = dir.join("download-dest.log").display(),
         ),
     )
 }
@@ -191,6 +207,13 @@ fn successful_fetch_verifies_and_reports_the_artifact() {
             assert!(artifact.bin_path.is_file());
             assert!(checksum_line.contains("Checksum verified"));
             assert!(artifact.tmp_dir.is_dir(), "the scratch dir must survive a verified fetch");
+            // No stand-in is held here: the scratch dir sits under the
+            // OS-selected temp root, as an ordinary fetch's does (#17927).
+            assert!(
+                artifact.tmp_dir.starts_with(std::env::temp_dir()),
+                "an ordinary fetch allocates under the OS temp root: {}",
+                artifact.tmp_dir.display()
+            );
             // No `.sig` was published -- the linux branch's silent skip.
             assert_eq!(artifact.had_authority, None);
             // Clean up what `persist()` deliberately left behind.
@@ -290,18 +313,18 @@ fn checksum_mismatch_fails_closed_and_removes_its_scratch_dir() {
         cosign_oidc_issuer_env: None,
     };
 
-    // A private temp root, isolated via TMPDIR (see `with_tmp_dir`), so the
-    // leak check below only ever sees scratch dirs this test itself created.
+    // A private root for the download's scratch directory, held through THIS
+    // thread's stand-in (see `ScratchRoot`), so the leak check below only ever
+    // sees scratch dirs this test itself created.
     let tmp_root = tempdir();
+    let _scratch_root = ScratchRoot::hold(&tmp_root);
 
     let mut outcome = None;
     let before_entries: Vec<_> = std::fs::read_dir(&tmp_root)
         .map(|it| it.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();
     with_fake_bin(&fakebin, || {
-        with_tmp_dir(&tmp_root, || {
-            outcome = Some(fetch_and_verify(&inputs));
-        });
+        outcome = Some(fetch_and_verify(&inputs));
     });
 
     match outcome.unwrap() {
@@ -320,6 +343,21 @@ fn checksum_mismatch_fails_closed_and_removes_its_scratch_dir() {
         }
     }
 
+    // The fake `gh` downloaded into the private root, so the scan below is of
+    // the directory the scratch dir really lived in -- not an unused one.
+    let dests: Vec<PathBuf> = std::fs::read_to_string(fakebin.join("download-dest.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    assert!(
+        !dests.is_empty() && dests.iter().all(|d| d.starts_with(&tmp_root)),
+        "the download must land under the private root {}: {dests:?}",
+        tmp_root.display()
+    );
+
     // No NEW loom-daemon-fetch.* scratch dir survived the failure.
     let after_entries: Vec<_> = std::fs::read_dir(&tmp_root)
         .map(|it| it.filter_map(|e| e.ok().map(|e| e.path())).collect())
@@ -331,6 +369,33 @@ fn checksum_mismatch_fails_closed_and_removes_its_scratch_dir() {
                 .is_some_and(|n| n.starts_with("loom-daemon-fetch."))
     });
     assert!(!leaked, "a checksum-mismatch abort must not leak its scratch dir");
+}
+
+/// #17927: the scratch-root stand-in is THIS thread's alone -- the thread
+/// that holds it allocates under it, a sibling thread still gets the
+/// OS-selected temp root, and dropping the hold hands that root back.
+#[test]
+fn a_scratch_root_stand_in_belongs_to_the_thread_that_holds_it() {
+    let root = tempdir();
+    let hold = ScratchRoot::hold(&root);
+    assert!(
+        ScratchDir::create().unwrap().path().starts_with(&root),
+        "the holding thread allocates under the stand-in"
+    );
+
+    let sibling = std::thread::spawn(|| ScratchDir::create().unwrap().path().to_path_buf());
+    let sibling = sibling.join().unwrap();
+    assert!(
+        !sibling.starts_with(&root),
+        "a sibling thread still gets the OS temp root: {}",
+        sibling.display()
+    );
+
+    drop(hold);
+    assert!(
+        !ScratchDir::create().unwrap().path().starts_with(&root),
+        "dropping the hold hands the previous root back"
+    );
 }
 
 /// A download failure (no matching release asset) is reported distinctly

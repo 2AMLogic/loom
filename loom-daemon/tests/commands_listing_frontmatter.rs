@@ -126,7 +126,6 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "judge-verdicts",
     "judge-claim",
     "judge-evaluation",
-    "judge-rebase",
     "judge-worktree",
     // sweep-* detail pages
     "sweep-arguments",

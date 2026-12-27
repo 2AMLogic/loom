@@ -720,6 +720,8 @@ async fn handle_client(
             }
         };
         latency.set_kind(&line);
+        // `SendInput.data` is a `RedactedString`, so this line never carries
+        // what an operator typed into a terminal (#17943).
         log::debug!("Request: {request:?}");
 
         // SubscribeEvents is the only structurally-different request: it
@@ -2560,6 +2562,9 @@ fn handle_request(
         }
 
         Request::SendInput { id, data } => {
+            // Wrapped against the `Request:` debug log line (#17943); this arm
+            // is where the input is actually used.
+            let data = data.into_string();
             // Get terminal info to extract role and workspace context
             let mut tm = terminal_manager
                 .lock()

@@ -341,7 +341,8 @@ fn config_github_app_mint_timeout_secs(repo_root: &Path) -> Option<u64> {
 /// Default cadence for the background refresh tick that keeps the daemon's
 /// own `GH_TOKEN` process env current across a token's ~1h lifetime.
 /// Comfortably inside the 10-minute re-mint window the shell helper enforces,
-/// so a tick never arrives after the window has already closed.
+/// so a tick never arrives after the window has already closed. The published
+/// writer is renewed much earlier than that ([`renewal`], #17932).
 pub const GITHUB_APP_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Outcome of one GitHub App mint attempt (`github-app-token.sh get-token`).
@@ -404,30 +405,16 @@ pub struct RealGithubAppMinter {
 }
 
 impl RealGithubAppMinter {
-    /// Shared implementation behind [`GithubAppMinter::mint`] /
-    /// [`GithubAppMinter::mint_forced`] (#6171) — the only difference between
-    /// the two is whether `--force` is passed to the shell helper.
-    fn mint_with_force(&self, owner_repo: &str, force: bool) -> GithubAppOutcome {
+    /// `<args> <owner_repo>` (a subcommand and its flags), tried up to
+    /// `attempts` times. The [`GithubAppMinter`] implementation is in
+    /// [`renewal`] (#17932).
+    fn run_script(&self, owner_repo: &str, args: &[&str], attempts: u32) -> GithubAppOutcome {
         let script_path_str = self.script_path.to_string_lossy().to_string();
         let timeout = resolve_github_app_mint_timeout(&self.cwd);
-        let mut args: Vec<&str> = vec![script_path_str.as_str(), "get-token"];
-        if force {
-            args.push("--force");
-        }
-        args.push(owner_repo);
-        mint_with_retry(GITHUB_APP_MINT_ATTEMPTS, GITHUB_APP_MINT_RETRY_DELAY, |_attempt| {
+        let args = [&[script_path_str.as_str()], args, &[owner_repo]].concat();
+        mint_with_retry(attempts, GITHUB_APP_MINT_RETRY_DELAY, |_attempt| {
             run_capture_with_timeout("bash", &args, &self.cwd, timeout)
         })
-    }
-}
-
-impl GithubAppMinter for RealGithubAppMinter {
-    fn mint(&self, owner_repo: &str) -> GithubAppOutcome {
-        self.mint_with_force(owner_repo, false)
-    }
-
-    fn mint_forced(&self, owner_repo: &str) -> GithubAppOutcome {
-        self.mint_with_force(owner_repo, true)
     }
 }
 
@@ -1977,6 +1964,7 @@ pub mod pool;
 pub use pool::attach as attach_pool;
 mod minted;
 pub mod primary_token;
+pub mod renewal;
 pub use minted::{publish_minted, publish_outcome, Minted, ScopedIssuance};
 
 #[cfg(test)]

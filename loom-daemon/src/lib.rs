@@ -174,6 +174,7 @@ pub mod claude_config;
 pub mod cli;
 pub mod cmd_out;
 pub mod codex_sandbox_noop;
+mod codex_skills;
 pub mod codex_usage;
 pub mod comment_trust;
 pub mod config_resolver;

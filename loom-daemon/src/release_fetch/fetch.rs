@@ -203,9 +203,23 @@ pub enum FetchOutcome {
 /// artifact the shell still has to provision from after this process exits.
 struct ScratchDir(Option<PathBuf>);
 
+/// The root a new [`ScratchDir`] is allocated under: the OS-selected temp
+/// root, or in a test build this thread's stand-in for it
+/// ([`set_test_scratch_root`]).
+fn scratch_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        let stand_in = TEST_SCRATCH_ROOT.with(|slot| slot.borrow().clone());
+        if let Some(root) = stand_in {
+            return root;
+        }
+    }
+    std::env::temp_dir()
+}
+
 impl ScratchDir {
     fn create() -> std::io::Result<Self> {
-        let base = std::env::temp_dir();
+        let base = scratch_root();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -231,6 +245,29 @@ impl Drop for ScratchDir {
             let _ = std::fs::remove_dir_all(p);
         }
     }
+}
+
+// Test builds only: THIS thread's stand-in for the OS temp root, which
+// [`scratch_root`] prefers over `std::env::temp_dir()`.
+#[cfg(test)]
+thread_local! {
+    static TEST_SCRATCH_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test builds only: THIS test thread's stand-in for the OS temp root, for a
+/// test that needs the download scratch directory under a root it owns.
+/// Returns the stand-in it replaces, so a caller can restore it.
+///
+/// `TMPDIR` is process-global, and in a same-process test run every sibling
+/// test's `tempfile::tempdir()` follows it: a test that pointed it at a
+/// directory of its own had the siblings' fixtures created inside that
+/// directory, deleted with it when the test ended (#17927). The stand-in
+/// routes this thread's scratch dirs under such a directory and nothing
+/// else's. This thread's alone, so it needs no `serial` key.
+#[cfg(test)]
+fn set_test_scratch_root(root: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_SCRATCH_ROOT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), root))
 }
 
 /// Download the assets of release `tag` matching `patterns` into `dest`

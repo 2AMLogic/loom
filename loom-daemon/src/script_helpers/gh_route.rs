@@ -347,6 +347,8 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         "recheck.issue_view" | "notify.close_targets" => inv::ISSUE_CLOSED_BY_PULL_REQUESTS,
         "latency.timeline" => inv::TIMELINE_READ,
         "champion_hold.ratify_files" | "validate_phase.pr_files" => inv::PR_DIFF_AND_FILES,
+        // The PR's commit listing for Champion's recency gate (#17869).
+        "champion_hold.recency_commits" => inv::PR_COMMITS_AND_COMPARE,
         "curator.repo_view" | "dep.repo_view" | "premise.repo_view" | "recheck.repo_canonical" => {
             inv::REPO_VIEW
         }
