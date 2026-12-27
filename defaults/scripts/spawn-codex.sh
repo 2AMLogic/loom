@@ -1382,12 +1382,27 @@ if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_
                     [[ "$_codex_skills" == *"\"${_codex_skill##*/}\""* ]] ||
                         _codex_skills+="${_codex_skills:+,}{name=\"${_codex_skill##*/}\",enabled=false}"
                 done
-                [[ -z "$_codex_skills" ]] || CODEX_ARGS+=(-c "skills.config=[$_codex_skills]")
+                if [[ -n "$_codex_skills" ]]; then
+                    # Codex keeps only the last `skills.config`, so carry the
+                    # caller's entries over. They go after Loom's, which keeps
+                    # their trailing commas and comments valid TOML.
+                    _codex_caller="" _codex_prev=""
+                    for _codex_arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+                        case "$_codex_prev $_codex_arg" in
+                            "-c skills.config="* | "--config skills.config="*) _codex_caller="${_codex_arg#*=}" ;;
+                            *" -c=skills.config="* | *" --config=skills.config="*) _codex_caller="${_codex_arg#*=*=}" ;;
+                        esac
+                        _codex_prev="$_codex_arg"
+                    done
+                    [[ "$_codex_caller" != *"["* ]] || _codex_skills+=",${_codex_caller#*\[}"
+                    [[ "$_codex_caller" == *"["* ]] || _codex_skills+="]"
+                    CODEX_ARGS+=(-c "skills.config=[$_codex_skills")
+                fi
             fi
         fi
         [[ -n "${LOOM_RESUME_SESSION_ID:-}" ]] || PROMPT="$_codex_prof_text"
     fi
-    unset _codex_prof_prompt _codex_prof_role _codex_prof_req _codex_prof_eff _codex_prof_text _codex_skills _codex_skill
+    unset _codex_prof_prompt _codex_prof_role _codex_prof_req _codex_prof_eff _codex_prof_text _codex_skills _codex_skill _codex_caller _codex_prev _codex_arg
 fi
 if [[ "$HAS_PROMPT" == "true" ]]; then
     # The replay selector admits one literal prompt, including strings that
