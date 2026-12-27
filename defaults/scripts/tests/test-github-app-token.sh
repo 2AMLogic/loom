@@ -1079,6 +1079,41 @@ done
 unset -f curl jq rotate_writer
 unset ROTATE_REPO ROTATE_KEY ROTATE_AT
 
+# ============================================================================
+# `cached-token` (#17932): the cached token or an error, never a request. The
+# stubbed curl records any call; nothing reaches GitHub.
+# ============================================================================
+echo "Testing cached-token..."
+
+export CURL_LOG="$WORK_DIR/cached-token-curl.log"
+curl() {
+    echo call >> "$CURL_LOG"
+    return 1
+}
+github_app_jwt() { echo "fake.jwt.signature"; }
+export -f curl github_app_jwt
+
+# cached_case <label> <owner> <cached seconds left> <want>
+cached_case() {
+    local label="$1" owner="$2" left="$3" want="$4" got
+    : > "$CURL_LOG"
+    _github_app_write_cache 77 ghs_cached "$(jq -rn --argjson s "$left" 'now + $s | floor | todate')"
+    got=$(LOOM_GITHUB_APP_ID=424242 LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" \
+        bash "$LIB_DIR/github-app-token.sh" cached-token "$owner/repo" | jq -r '.token // .status')
+    if [[ "$got" == "$want" && ! -s "$CURL_LOG" ]]; then
+        pass "$label"
+    else
+        fail "$label" "want $want and no request, got $got"
+    fi
+}
+printf '77' > "$(_GH_APP_ID=424242 _github_app_installation_cache_path cachedowner)"
+cached_case "cached-token returns the valid cached token" cachedowner 1200 ghs_cached
+cached_case "cached-token never replaces a token near its end" cachedowner 599 error
+cached_case "cached-token never looks up an unknown installation" coldowner 1200 error
+
+unset -f curl github_app_jwt cached_case
+unset CURL_LOG
+
 # --- Summary ---
 echo ""
 echo "────────────────────────────────"
