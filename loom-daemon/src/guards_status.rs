@@ -60,6 +60,9 @@ enum Kind {
     /// `force_scope_mode()`. Env: `all|protected|off`.
     /// Config: `protected|off`, anything else => all.
     ForceScope,
+    /// `guards.engine` in `guard-destructive.sh`. Unset or `rust` is the Rust
+    /// guard; any other value is the bash guard.
+    Engine,
 }
 
 const fn tiered_bool(default: bool) -> Kind {
@@ -92,6 +95,14 @@ struct Category {
 }
 
 const CATEGORIES: &[Category] = &[
+    Category {
+        // Which guard decides a Bash call (#17242), read by the dispatcher.
+        key: "engine",
+        env: "LOOM_GUARD_ENGINE",
+        kind: Kind::Engine,
+        tiers: Tiers::ProjectThenLegacy,
+        tags: &[],
+    },
     Category {
         key: "sqlDdl",
         env: "LOOM_GUARD_SQL",
@@ -419,12 +430,23 @@ fn env_value(kind: Kind, raw: &str) -> Option<String> {
             "off" | "0" | "no" | "permissive" => "off",
             _ => return None,
         },
+        Kind::Engine if raw.is_empty() => return None,
+        Kind::Engine => engine(raw),
         Kind::ForceScope => match raw {
             "all" | "protected" | "off" => raw,
             _ => return None,
         },
     };
     Some(v.to_string())
+}
+
+/// The guard a non-empty `guards.engine` value selects.
+fn engine(raw: &str) -> &'static str {
+    if raw == "rust" {
+        "rust"
+    } else {
+        "bash"
+    }
 }
 
 /// The value the hook takes from a config key, or `None` when the hook treats
@@ -445,6 +467,8 @@ fn config_value(kind: Kind, v: &Value) -> Option<String> {
             Value::String(s),
         ) if s == "true" || s == "false" => s.as_str(),
         (Kind::RmScope, Value::String(s)) if s == "off" || s == "permissive" => "off",
+        (Kind::Engine, Value::Null) => return None,
+        (Kind::Engine, v) => engine(v.as_str().unwrap_or_default()),
         (Kind::ForceScope, Value::String(s)) if s == "protected" || s == "off" => s.as_str(),
         _ => return None,
     };
@@ -486,6 +510,7 @@ fn default_of(kind: Kind) -> String {
         Kind::Bool { default, .. } => default.to_string(),
         Kind::RmScope => "repo".into(),
         Kind::ForceScope => "all".into(),
+        Kind::Engine => "rust".into(),
     }
 }
 

@@ -12,11 +12,20 @@
 //! under that owner's App `GH_CONFIG_DIR`, through the one `gh` choke point)
 //! and hands it to the exec. The value is set only on the `docker` client
 //! child's environment and named in argv as a bare `--env GH_TOKEN`, so it
-//! never appears in argv, on disk, in a log, in captured output or on the
-//! container. It is resolved per exec, never cached per container:
-//! installation tokens last about an hour, so each prepare and each job gets
-//! a fresh one.
+//! never appears in argv, on the host's disk, in a log or in captured output.
+//! It is resolved per exec, never cached per container.
+//!
+//! What a job gets is the token already published, not a new one. The refresh
+//! ticks renew that token early enough that it normally has at least
+//! [`JOB_START_MIN_LIFE`] (45 minutes) left (#17932); when renewal fails or
+//! runs late, a job still starts on whatever valid token is published.
+//! [`ExecAuth::job_start_life`] logs what each job really started with.
+//!
+//! During a leased job the host renews it ([`super::job_token`], #17933). A
+//! renewed token is the one that does rest in the container: in a `0600` file
+//! on its tmpfs, for as long as the job runs.
 use super::FORGE_ENV;
+use crate::credential_preflight::renewal::JOB_START_MIN_LIFE;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -79,6 +88,12 @@ pub(super) struct ExecAuth {
     /// (#14936).
     primary: Option<PathBuf>,
     primary_source: &'static str,
+    /// The owner of the GitHub repository the lookup was made for, lowercased;
+    /// `None` when no lookup applied (a forwarded token, another forge).
+    owner: Option<String>,
+    /// The process environment carries its own GitHub token, which the exec
+    /// forwards unread.
+    ambient: bool,
 }
 
 impl ExecAuth {
@@ -150,7 +165,10 @@ impl ExecAuth {
             .iter()
             .any(|name| env(name).is_some_and(|v| !v.is_empty()));
         if has_token {
-            return Self::forwarded(names);
+            return Self {
+                ambient: true,
+                ..Self::forwarded(names)
+            };
         }
         let gh_host = env("GH_HOST")
             .and_then(|v| v.into_string().ok())
@@ -165,11 +183,12 @@ impl ExecAuth {
         // repository would forward the wrong installation's token.
         let (primary, primary_source) = primary_root(env, registered, daemon_root);
         let choice =
-            config_dir_for(workspace, primary.as_deref(), &slug, &gh_host, SystemTime::now());
-        let secret = choice.dir.as_ref().and_then(|(dir, _)| read(dir));
+            config_dir_for(workspace, primary.as_deref(), &slug, &gh_host, read, SystemTime::now());
+        let secret = choice.token;
         if secret.is_some() && !names.contains(&TOKEN_ENV) {
             names.push(TOKEN_ENV);
         }
+        let owner = crate::credential_preflight::owner_of_nwo(&slug).to_ascii_lowercase();
         Self {
             github_unresolved: secret.is_none(),
             expired: choice.dir.is_none() && !choice.expired.is_empty(),
@@ -178,6 +197,8 @@ impl ExecAuth {
             expired_dirs: choice.expired,
             primary,
             primary_source,
+            owner: Some(owner),
+            ambient: false,
             names,
         }
     }
@@ -194,7 +215,80 @@ impl ExecAuth {
             expired_dirs: Vec::new(),
             primary: None,
             primary_source: NO_PRIMARY_ROOT,
+            owner: None,
+            ambient: false,
         }
+    }
+
+    /// The login for this job's captured token. A rotation may have changed
+    /// the directory since resolution. Only a sidecar bound to these exact
+    /// bytes can identify the mint for the roster lookup.
+    pub(super) fn writer_login(&self, roster: &crate::forge_identity::Roster) -> Option<String> {
+        let token = self.secret.as_deref()?;
+        let (dir, _) = self.chosen.as_ref()?;
+        let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, token)?;
+        roster_writer_slug(roster, self.owner.as_deref()?, &side)
+    }
+
+    /// The resolved token as a renewable writer (#17933): `None` unless its
+    /// sidecar binds these exact bytes to a writer App of the owner the lookup
+    /// was made for, with a readable expiry.
+    pub(super) fn writer(&self) -> Option<super::job_token::Writer> {
+        let token = self.secret.clone()?;
+        let owner = self.owner.clone()?;
+        let (dir, _) = self.chosen.as_ref()?;
+        let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, &token)?;
+        if side.role != crate::forge_identity::SidecarRole::Writer
+            || !side
+                .owner
+                .is_some_and(|published| published.eq_ignore_ascii_case(&owner))
+        {
+            return None;
+        }
+        let expires = chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok()?;
+        Some(super::job_token::Writer {
+            token,
+            owner,
+            app_id: side.app_id,
+            expires: expires.with_timezone(&chrono::Utc).into(),
+        })
+    }
+
+    /// One log line with the remaining life, in whole minutes, of the token
+    /// this job starts with (#17932); `None` when this host resolved none and
+    /// forwards none. A token from the environment has no known expiry.
+    /// Never the token, and "unknown" unless a sidecar bound to these exact
+    /// bytes states the expiry.
+    pub(super) fn job_start_life(&self, now: SystemTime) -> Option<String> {
+        if self.ambient {
+            return Some(
+                "GitHub token forwarded from the environment at job start: \
+                 an unknown remaining life"
+                    .to_owned(),
+            );
+        }
+        let token = self.secret.as_deref()?;
+        let owner = self.owner.as_deref().unwrap_or("?");
+        let left = self
+            .chosen
+            .as_ref()
+            .and_then(|(dir, _)| crate::forge_identity::sidecar::read_sidecar_for_token(dir, token))
+            .and_then(|side| life_left(&side, now));
+        let life = match left {
+            None => "an unknown remaining life".to_owned(),
+            Some(left) => {
+                let below = if left < JOB_START_MIN_LIFE {
+                    format!(
+                        ", below the {} min target: its renewal failed or is late",
+                        JOB_START_MIN_LIFE.as_secs() / 60
+                    )
+                } else {
+                    String::new()
+                };
+                format!("{} min left{below}", left.as_secs() / 60)
+            }
+        };
+        Some(format!("GitHub token for {owner} at job start: {life}"))
     }
 
     /// `true` when this owner's only published credential is provably
@@ -261,6 +355,35 @@ impl ExecAuth {
     pub(super) fn github_token_missing(&self) -> bool {
         self.github_unresolved
     }
+}
+
+/// Carry the writer login an exec proved ([`ExecAuth::writer_login`]) into its
+/// launch, against the roster at `root`: the variable's name, for argv as a
+/// bare `--env NAME`, and its value, for the `docker` child alone. `None`
+/// when nothing was proved, and then nothing is passed (#17921).
+pub(super) fn writer_login_env(auth: &ExecAuth, root: &Path) -> Option<(&'static str, String)> {
+    let slug = auth.writer_login(&crate::forge_identity::resolve_paired(root))?;
+    Some((super::DISPATCHED_WRITER_SLUG, slug))
+}
+
+/// Resolve a verified mint to its configured writer slug for this owner.
+fn roster_writer_slug(
+    roster: &crate::forge_identity::Roster,
+    owner: &str,
+    side: &crate::forge_identity::Sidecar,
+) -> Option<String> {
+    if side.role != crate::forge_identity::SidecarRole::Writer
+        || !side
+            .owner
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case(owner))
+    {
+        return None;
+    }
+    let writer = crate::forge_identity::writer_for_owner(roster, owner)?;
+    (writer.app_id == side.app_id)
+        .then(|| writer.slug.clone())
+        .flatten()
 }
 
 /// The seat writer state of one workspace for one repository, in non-secret
@@ -568,6 +691,18 @@ pub(crate) fn writer_view(
     }
 }
 
+#[cfg(test)]
+pub(super) fn publish_test_writer(dir: &Path, app_id: &str, token: &str) {
+    let outcome = crate::credential_preflight::GithubAppOutcome::Minted {
+        app_id: app_id.to_owned(),
+        token: token.to_owned(),
+        installation_id: "2".into(),
+        expires_at: "2999-01-01T00:00:00Z".into(),
+    };
+    crate::credential_preflight::publish_outcome(dir, &outcome, "acme/widget")
+        .expect("publish test writer");
+}
+
 /// A workspace whose `.loom/gh-config-by-owner/<owner>` holds a published
 /// `hosts.yml`, so [`ExecAuth::resolve_with`] has a directory matched to
 /// `owner` (tests).
@@ -661,11 +796,18 @@ pub(crate) const NO_PRIMARY_ROOT: &str = "none";
 /// refreshes (the reader pool's `<app-id>/` subdirectories keep the directory
 /// itself looking live), while the live writer token sits in `.loom/gh-config`.
 /// Returning the leftover first handed every exec for that owner a dead token.
+///
+/// A leftover that is merely short-lived must not win either (#17932): a later
+/// candidate is chosen over the first readable one when its token was read and
+/// its sidecar, bound to those bytes, proves [`JOB_START_MIN_LIFE`]. With
+/// none, the first readable one stays. What a sidecar merely advertises never
+/// displaces a token already read.
 fn config_dir_for(
     workspace: &Path,
     primary: Option<&Path>,
     slug: &str,
     gh_host: &str,
+    read: &dyn Fn(&Path) -> Option<String>,
     now: SystemTime,
 ) -> DirChoice {
     use crate::credential_preflight as creds;
@@ -705,46 +847,62 @@ fn config_dir_for(
                 .map(|d| (Source::PrimaryRoot, d)),
         )
         .chain(root_owned(workspace).map(|d| (Source::WorkspaceRoot, d)));
-    // The first candidate whose token is not provably dead wins. A directory
+    // The first readable candidate whose token is not provably dead wins,
+    // unless a later one is proven to live long enough. A directory
     // that is merely present is NOT enough (#14435): `gh-config-by-owner/
     // <owner>/hosts.yml` outlives its token whenever nothing refreshes it
     // (the workspace-root owner's live token is in `.loom/gh-config`), and
     // `gh auth token` hands back an expired value without complaint.
     let mut choice = DirChoice {
         dir: None,
+        token: None,
         expired: Vec::new(),
     };
     for (source, dir) in candidates {
-        if token_expired(&dir, now) {
+        let advertised = crate::forge_identity::read_sidecar(&dir).and_then(|s| life_left(&s, now));
+        if advertised.is_some_and(|left| left < crate::forge_identity::READER_MIN_REMAINING) {
             choice.expired.push((dir, source));
             continue;
         }
-        choice.dir = Some((dir, source));
-        break;
+        // Not worth a read: it could not displace the token already read.
+        if choice.token.is_some() && advertised.is_none_or(|left| left < JOB_START_MIN_LIFE) {
+            continue;
+        }
+        let Some(token) = read(&dir) else {
+            // Named in the refusal if nothing else is readable (#14936).
+            choice.dir.get_or_insert((dir, source));
+            continue;
+        };
+        let lasts = crate::forge_identity::sidecar::read_sidecar_for_token(&dir, &token)
+            .and_then(|side| life_left(&side, now))
+            .is_some_and(|left| left >= JOB_START_MIN_LIFE);
+        if lasts || choice.token.is_none() {
+            choice.dir = Some((dir, source));
+            choice.token = Some(token);
+        }
+        if lasts {
+            break;
+        }
     }
     choice
 }
 
-/// Which credential directory an exec reads, and which matched ones were
-/// passed over because their token is dead (#14936 names both by source).
+/// Which credential directory an exec reads and the token it yielded, and
+/// which matched ones were passed over because their token is dead (#14936
+/// names both by source). A `dir` with no `token` matched but was unreadable.
+/// Not `Debug`, like [`ExecAuth`].
 struct DirChoice {
     dir: Option<(PathBuf, Source)>,
+    token: Option<String>,
     expired: Vec<(PathBuf, Source)>,
 }
 
-/// `true` only when `dir`'s `identity.json` sidecar PROVES the token expired
-/// (or inside [`READER_MIN_REMAINING`] of it). A directory with no readable
-/// sidecar is unknown, not expired: it keeps the pre-sidecar behaviour.
-fn token_expired(dir: &Path, now: SystemTime) -> bool {
-    let Some(side) = crate::forge_identity::read_sidecar(dir) else {
-        return false;
-    };
-    let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&side.expires_at) else {
-        return false;
-    };
+/// The life left in the token `side` describes, zero once past; `None` when
+/// its expiry cannot be read: unknown, not expired.
+fn life_left(side: &crate::forge_identity::Sidecar, now: SystemTime) -> Option<Duration> {
+    let exp = chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok()?;
     let exp: SystemTime = exp.with_timezone(&chrono::Utc).into();
-    exp.duration_since(now)
-        .map_or(true, |left| left < crate::forge_identity::READER_MIN_REMAINING)
+    Some(exp.duration_since(now).unwrap_or_default())
 }
 
 /// `hosts.yml`'s mtime under a published owner dir. A metadata error reads as
@@ -1351,6 +1509,62 @@ mod tests {
         assert!(auth.resolved());
         assert!(!auth.expired());
         assert_eq!(seen.borrow().as_deref(), Some(live.as_path()));
+
+        // #17932: both live, but the leftover is about to expire. Each
+        // directory: whether its token can be read, and its sidecar's life.
+        let publish = |dir: &Path, token: &str, left: Option<u64>| {
+            publish_test_writer(dir, "1", token);
+            let path = dir.join("identity.json");
+            let Some(left) = left else {
+                return std::fs::remove_file(path).unwrap();
+            };
+            let at: chrono::DateTime<chrono::Utc> =
+                (SystemTime::now() + Duration::from_secs(left)).into();
+            let side = std::fs::read_to_string(&path).unwrap();
+            assert!(side.contains("2999-01-01T00:00:00Z"));
+            std::fs::write(&path, side.replace("2999-01-01T00:00:00Z", &at.to_rfc3339())).unwrap();
+        };
+        let chosen = |first: (bool, Option<u64>), second: (bool, Option<u64>)| {
+            publish(&stale, "ghs_first", first.1);
+            publish(&live, "ghs_second", second.1);
+            let auth = ExecAuth::resolve_with_root(
+                ws.path(),
+                "https://github.com/rootowner14435/second",
+                &env_of(&[]),
+                &|dir| {
+                    let (readable, token) = if dir == stale {
+                        (first.0, "ghs_first")
+                    } else {
+                        (second.0, "ghs_second")
+                    };
+                    readable.then(|| token.to_owned())
+                },
+                Some(ws.path()),
+            );
+            assert!(!auth.expired());
+            // The job carries the chosen directory's own token.
+            let dir = auth.chosen.as_ref().unwrap().0.clone();
+            if let Some(token) = &auth.secret {
+                assert_eq!(token == "ghs_first", dir == stale);
+            }
+            (dir == stale, auth.resolved())
+        };
+        let (first, second) = ((true, true), (false, true));
+        let ok = |left| (true, Some(left));
+        assert_eq!(chosen(ok(599), ok(3299)), second, "the long-lived writer wins");
+        assert_eq!(chosen(ok(3000), ok(3299)), first, "enough life keeps the order");
+        // Renewal failed: the usable short-lived token is still forwarded.
+        assert_eq!(chosen(ok(599), ok(1200)), first, "both short keeps the order");
+        assert_eq!(chosen(ok(599), ok(0)), first, "nothing else is usable");
+        // An advertised life is not a token: the readable one is kept.
+        assert_eq!(chosen(ok(599), (false, Some(3299))), first, "unreadable replacement");
+        assert_eq!(chosen((false, Some(3299)), ok(599)), second, "unreadable first");
+        // A first candidate of unknown life is a fallback, not an answer.
+        assert_eq!(chosen((true, None), ok(3299)), second, "unknown life first");
+        assert_eq!(chosen((true, None), ok(1200)), first, "unknown life, short second");
+        assert_eq!(chosen((true, None), (false, Some(3299))), first, "unknown, unreadable");
+        // Nothing readable: still a published writer, named by the first.
+        assert_eq!(chosen((false, Some(599)), (false, Some(3299))), (true, false));
     }
 
     /// #14936 review: an expired `PrimaryOwner` directory AHEAD of a fresh but
@@ -2130,5 +2344,177 @@ mod tests {
         );
         assert_eq!(gitea.state, WriterState::NotGithub);
         assert!(gitea.admitted());
+    }
+
+    // ---- #17921: the writer login a seat job is told -----------------------
+
+    fn identity(
+        app_id: &str,
+        slug: Option<&str>,
+        owners: &[&str],
+    ) -> crate::forge_identity::Identity {
+        crate::forge_identity::Identity {
+            app_id: app_id.into(),
+            slug: slug.map(str::to_owned),
+            private_key_path: "/keys/app.pem".into(),
+            owners: Some(owners.iter().map(|o| (*o).to_string()).collect()),
+        }
+    }
+
+    fn sidecar(
+        app_id: &str,
+        role: crate::forge_identity::SidecarRole,
+    ) -> crate::forge_identity::Sidecar {
+        crate::forge_identity::Sidecar {
+            app_id: app_id.into(),
+            // The writer mint never learns its slug (#10571 leaves it null):
+            // only the roster names it.
+            slug: None,
+            installation_id: "2".into(),
+            owner: Some("acme".into()),
+            role,
+            expires_at: "2999-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_writer_login_is_the_rosters_slug_for_the_app_the_token_was_minted_as() {
+        use crate::forge_identity::SidecarRole::{Reader, Writer};
+        let roster = crate::forge_identity::Roster {
+            writer: Some(identity("4486636", Some("loom-fleet-dispatch"), &[])),
+            writers: vec![identity("77", Some("acme-org-writer"), &["acme"])],
+            ..Default::default()
+        };
+        // A per-owner writer covers `acme`; the default writer covers the rest.
+        assert_eq!(
+            roster_writer_slug(&roster, "Acme", &sidecar("77", Writer)).as_deref(),
+            Some("acme-org-writer")
+        );
+        assert_eq!(
+            roster_writer_slug(
+                &roster,
+                "other",
+                &crate::forge_identity::Sidecar {
+                    owner: Some("other".into()),
+                    ..sidecar("4486636", Writer)
+                }
+            )
+            .as_deref(),
+            Some("loom-fleet-dispatch")
+        );
+        // Another App's token under the owner's directory is not the writer.
+        assert_eq!(roster_writer_slug(&roster, "acme", &sidecar("4486636", Writer)), None);
+        assert_eq!(
+            roster_writer_slug(&roster, "other", &sidecar("4486636", Writer)),
+            None,
+            "a token minted for a different owner"
+        );
+        // A reader's sidecar — what every pre-#10571 one reads as — proves no writer.
+        assert_eq!(roster_writer_slug(&roster, "acme", &sidecar("77", Reader)), None);
+        // A writer the roster gives no slug, or no roster at all.
+        let mute = crate::forge_identity::Roster {
+            writer: Some(identity("77", None, &["acme"])),
+            ..Default::default()
+        };
+        assert_eq!(roster_writer_slug(&mute, "acme", &sidecar("77", Writer)), None);
+        assert_eq!(
+            roster_writer_slug(
+                &crate::forge_identity::Roster::default(),
+                "acme",
+                &sidecar("77", Writer)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_exec_is_told_its_writer_login_only_by_the_directory_its_token_was_read_from() {
+        use crate::forge_identity::SidecarRole::Writer;
+        let ws = published_owner_workspace("acme");
+        let dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(ws.path(), "acme");
+        let side_path = dir.join(crate::forge_identity::SIDECAR);
+        publish_test_writer(&dir, "1", SECRET);
+        let roster = crate::forge_identity::Roster {
+            writer: Some(identity("1", Some("loom-fleet-dispatch"), &[])),
+            ..Default::default()
+        };
+        let repo = "https://github.com/acme/widget";
+        let env = env_of(&[]);
+        let read = |_: &Path| Some(SECRET.to_owned());
+        let auth = ExecAuth::resolve_with(ws.path(), repo, &env, &read);
+        assert_eq!(auth.writer_login(&roster).as_deref(), Some("loom-fleet-dispatch"));
+        // The token could not be read: a matching directory proves nothing.
+        let unreadable = ExecAuth::resolve_with(ws.path(), repo, &env, &|_| None);
+        assert_eq!(unreadable.writer_login(&roster), None);
+        // A token the process already carried names no App.
+        let forwarded = ExecAuth::resolve_with(
+            ws.path(),
+            repo,
+            &env_of(&[("GH_TOKEN", "ghs_from_process")]),
+            &|_| panic!("read a token the process already carries"),
+        );
+        assert_eq!(forwarded.writer_login(&roster), None);
+        // In the other half of a rotation, gh can already return the new
+        // token while the directory still carries the old App's sidecar.
+        let rotated_read = |_: &Path| Some("ghs_test_rotated".to_owned());
+        let next = ExecAuth::resolve_with(ws.path(), repo, &env, &rotated_read);
+        assert_eq!(next.writer_login(&roster), None);
+        // Rotation after capture: both the roster and the directory now say
+        // App 2, but this job still holds App 1's token.
+        publish_test_writer(&dir, "2", "ghs_test_rotated");
+        let next_roster = crate::forge_identity::Roster {
+            writer: Some(identity("2", Some("next-writer"), &[])),
+            ..Default::default()
+        };
+        assert_eq!(auth.writer_login(&next_roster), None);
+        assert_eq!(next.writer_login(&next_roster).as_deref(), Some("next-writer"));
+
+        // A pre-binding writer sidecar still describes an accounting bucket.
+        crate::forge_identity::sidecar::write_sidecar(&dir, &sidecar("1", Writer)).unwrap();
+        assert_eq!(auth.writer_login(&roster), None);
+        // No sidecar beside the token: unknown, never assumed.
+        std::fs::remove_file(&side_path).unwrap();
+        let bare = ExecAuth::resolve_with(ws.path(), repo, &env, &read);
+        assert!(bare.resolved(), "the token itself is still forwarded");
+        assert_eq!(bare.writer_login(&roster), None);
+    }
+
+    /// #17932: the launch line states whole minutes, flags a short start, and
+    /// never carries the token.
+    #[test]
+    fn job_start_life_states_minutes_and_never_the_token() {
+        const TOKEN: &str = "ghs_lifeTESTONLY17932";
+        let owner = "acme-life-17932";
+        let ws = published_owner_workspace(owner);
+        let dir = crate::credential_preflight::github_app_gh_config_dir_for_owner(ws.path(), owner);
+        publish_test_writer(&dir, "1", TOKEN);
+        let repo = format!("https://github.com/{owner}/widget");
+        let auth = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| Some(TOKEN.into()));
+        let expiry: SystemTime = chrono::DateTime::parse_from_rfc3339("2999-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            .into();
+        let line = |left: u64| {
+            auth.job_start_life(expiry - Duration::from_secs(left))
+                .unwrap()
+        };
+        assert!(line(45 * 60).ends_with("45 min left"), "{}", line(45 * 60));
+        assert!(line(45 * 60 - 1).contains("44 min left, below the 45 min target"));
+        assert!(!line(60).contains(TOKEN));
+        // Bytes the sidecar does not describe have no known expiry.
+        let other = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| Some("ghs_x".into()));
+        assert!(other.job_start_life(expiry).unwrap().contains("unknown"));
+        // A token from the environment is forwarded unread, its life unknown.
+        for name in ["GH_TOKEN", "GITHUB_TOKEN"] {
+            let env = env_of(&[(name, TOKEN)]);
+            let never = |_: &Path| -> Option<String> { panic!("read a credential") };
+            let ambient = ExecAuth::resolve_with(ws.path(), &repo, &env, &never);
+            let line = ambient.job_start_life(expiry).unwrap();
+            assert!(line.contains("unknown") && !line.contains(TOKEN), "{line}");
+        }
+        // Nothing resolved here, nothing to state.
+        let none = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| None);
+        assert_eq!(none.job_start_life(expiry), None);
     }
 }
