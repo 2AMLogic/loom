@@ -2,9 +2,9 @@
 //! `loom-daemon guard bash`, on its own and driven by the real
 //! `defaults/hooks/guard-destructive-generic.sh`. Pins what the unit tests in
 //! `guard_shadow/tests.rs` cannot: the subcommand is dispatched before the
-//! runtime and always exits 0, `--shadow` prints nothing, the recording rule
-//! holds against the real journal, the command never lands in it, and the
-//! process stops itself at its deadline.
+//! runtime, enforcement signals a decision with its exit code, and
+//! `--shadow` prints nothing. Both modes exercise the real journal without
+//! storing commands and stop at their deadlines.
 //!
 //! On a loaded runner the watchdog can end a child before it produces the
 //! expected decision or record (#17904). Retry a missing result only when
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use loom_daemon::guard_shadow::{DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS};
+use loom_daemon::guard_shadow::{DECIDED_EXIT, MAX_DEADLINE_MS};
 use loom_daemon::guard_verdict::command_sha;
 use serde_json::{json, Value};
 
@@ -55,30 +55,33 @@ impl fmt::Display for Run {
 }
 
 impl Run {
-    /// What every `guard bash` child keeps, however it ended: it exits 0 and
-    /// says nothing on stderr.
-    fn assert_clean(&self) {
+    /// A shadow run or a watchdog exit has status 0 and prints nothing.
+    fn assert_silent(&self) {
         assert_eq!(self.out.status.code(), Some(0), "{self}");
         assert!(self.out.stderr.is_empty(), "{self}");
-    }
-
-    /// [`Run::assert_clean`], and `--shadow` prints nothing.
-    fn assert_silent(&self) {
-        self.assert_clean();
         assert!(self.out.stdout.is_empty(), "{self}");
     }
 
-    /// Check the decision while this child's diagnostics are at hand. `Err`
-    /// when it printed none.
-    fn guard_decision(self, expected: &str) -> Result<(), Self> {
-        self.assert_clean();
-        if self.out.stdout.is_empty() {
-            return Err(self);
+    /// Check an enforcing result. An allow has no JSON but still exits
+    /// `DECIDED_EXIT`. A silent status 0 is eligible for the deadline check.
+    fn decided(&self, expected: Option<&str>) -> bool {
+        if self.out.status.code() == Some(0) {
+            self.assert_silent();
+            return false;
         }
-        let v: Value = serde_json::from_slice(&self.out.stdout)
-            .unwrap_or_else(|e| panic!("invalid guard decision JSON ({e}): {self}"));
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], expected, "guard run: {self}");
-        Ok(())
+        assert_eq!(self.out.status.code(), Some(DECIDED_EXIT), "{self}");
+        assert!(self.out.stderr.is_empty(), "{self}");
+        if let Some(expected) = expected {
+            let v: Value = serde_json::from_slice(&self.out.stdout)
+                .unwrap_or_else(|e| panic!("invalid guard decision JSON ({e}): {self}"));
+            assert_eq!(
+                v["hookSpecificOutput"]["permissionDecision"], expected,
+                "guard run: {self}"
+            );
+        } else {
+            assert!(self.out.stdout.is_empty(), "expected a silent allow: {self}");
+        }
+        true
     }
 }
 
@@ -158,15 +161,33 @@ fn a_fast_missing_result_fails_on_the_first_attempt() {
     retry_on_deadline("decision", DEADLINE, || {
         attempts += 1;
         assert_eq!(attempts, 1);
-        Run {
+        let run = Run {
             out: Output {
                 status: std::process::ExitStatus::from_raw(0),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             },
             elapsed: Duration::from_millis(20),
-        }
-        .guard_decision("deny")
+        };
+        run.decided(Some("deny")).then_some(()).ok_or(run)
+    });
+}
+
+#[test]
+#[should_panic(expected = "invalid guard decision JSON")]
+fn a_decided_deny_without_json_fails_even_after_the_deadline() {
+    use std::os::unix::process::ExitStatusExt;
+
+    retry_on_deadline("decision", DEADLINE, || {
+        let run = Run {
+            out: Output {
+                status: std::process::ExitStatus::from_raw(DECIDED_EXIT << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+            elapsed: DEADLINE,
+        };
+        run.decided(Some("deny")).then_some(()).ok_or(run)
     });
 }
 
@@ -240,19 +261,16 @@ impl Fixture {
 
     /// `loom-daemon guard bash <args>` on `command`.
     fn guard(&self, command: &str, traced: bool, args: &[&str]) -> Output {
-        let mut cmd = self.base(BIN, traced);
-        cmd.args(["guard", "bash"]).args(args);
-        Self::feed(cmd, &self.input(command))
+        self.run(command, traced, args, &[]).out
     }
 
     /// [`Fixture::guard`] with more environment for the daemon.
     fn guard_with(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
-        self.run(command, args, extra).out
+        self.run(command, true, args, extra).out
     }
 
-    /// [`Fixture::guard_with`], traced, timed.
-    fn run(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Run {
-        let mut cmd = self.base(BIN, true);
+    fn run(&self, command: &str, traced: bool, args: &[&str], extra: &[(&str, &str)]) -> Run {
+        let mut cmd = self.base(BIN, traced);
         for (k, v) in extra {
             cmd.env(k, v);
         }
@@ -260,16 +278,33 @@ impl Fixture {
         Running::spawn(cmd, &self.input(command)).output()
     }
 
-    fn deciding(&self, command: &str, expected: &str) {
+    fn deciding(&self, command: &str, traced: bool, expected: Option<&str>) {
         retry_on_deadline("decision", DEADLINE, || {
-            self.run(command, &[], &[]).guard_decision(expected)
+            let run = self.run(command, traced, &[], &[]);
+            run.decided(expected).then_some(()).ok_or(run)
         });
+    }
+
+    fn enforcing_recording(&self, command: &str, expected: Option<&str>) -> Value {
+        retry_on_deadline("enforcing verdict record", DEADLINE, || {
+            let before = lines(self).len();
+            let run = self.run(command, true, &[], &[]);
+            let decided = run.decided(expected);
+            let journal = lines(self);
+            match &journal[before..] {
+                [] => Err(run),
+                [entry] if decided && span_named(entry, "guard.verdict") => Ok(entry.clone()),
+                entries => {
+                    panic!("expected one guard.verdict from a decided run: {run}: {entries:?}")
+                }
+            }
+        })
     }
 
     /// Run one shadow child and check the spans it appended.
     fn shadow_attempt(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> (Run, bool) {
         let before = lines(self).len();
-        let run = self.run(command, args, extra);
+        let run = self.run(command, true, args, extra);
         run.assert_silent();
         let recorded = completed_shadow(&lines(self)[before..], &run);
         (run, recorded)
@@ -442,12 +477,49 @@ fn force_push_main() -> String {
 const SHADOW_ON: &str = r#"{"guards":{"rustShadow":true,"rustShadowSample":0.05}}"#;
 
 #[test]
-fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
+fn enforcing_mode_prints_the_hook_contract_and_exits_decided() {
     let f = Fixture::new();
-    f.deciding(&format!("rm -rf {}", "/"), "deny");
-    let out = f.guard("git status", false, &[]);
-    assert!(out.status.success());
-    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    f.deciding(&format!("rm -rf {}", "/"), false, Some("deny"));
+    f.deciding("git status", false, None);
+}
+
+/// #17242: a deny, and an allow where a log-mode rule fired, each leave one
+/// `guard.verdict` record without the command; a plain allow leaves none.
+#[test]
+fn enforcing_mode_records_what_it_denies_and_what_a_log_rule_allowed() {
+    let f = Fixture::new();
+    f.deciding("git status", true, None);
+    assert!(!f.journal().exists());
+    let deny = format!("{} # token=s3cr3t-value", force_push_main());
+    let denied = f.enforcing_recording(&deny, Some("deny"));
+    let logged = format!("docker system {} -af", "prune");
+    let allowed = f.enforcing_recording(&logged, None);
+    let a = attrs(&denied);
+    assert_eq!(a["loom.guard.verdict"], "deny");
+    assert_eq!(a["loom.guard.category"], "catastrophic");
+    assert_eq!(a["loom.guard.command_sha"], command_sha(deny.as_bytes()).as_str());
+    let a = attrs(&allowed);
+    assert_eq!(a["loom.guard.verdict"], "allow");
+    assert_eq!(a["loom.guard.would"], "deny");
+    assert_eq!(a["loom.guard.rule"], "catastrophic:docker-system-prune");
+    let body = std::fs::read_to_string(f.journal()).unwrap();
+    assert!(!body.contains("guard.shadow") && !body.contains("s3cr3t"), "{body}");
+}
+
+/// #17242: the deadline is not an allow. It exits 0, with nothing printed.
+#[test]
+fn an_enforcing_run_past_its_deadline_does_not_claim_a_decision() {
+    let f = Fixture::new();
+    let mut cmd = f.base(BIN, true);
+    cmd.args(["guard", "bash", "--deadline-ms", "0"]);
+    let start = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    // stdin stays open, so the read blocks until the deadline.
+    let _stdin = child.stdin.take().unwrap();
+    Running { child, start }
+        .exit_within(Duration::from_secs(10))
+        .assert_silent();
+    assert!(!f.journal().exists());
 }
 
 #[test]
@@ -534,7 +606,7 @@ fn shadow_config_opt_out_is_honoured() {
     std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
     std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadow":false}}"#)
         .unwrap();
-    let run = f.run(&force_push_main(), &["--shadow", "--bash-verdict", "allow"], &[]);
+    let run = f.run(&force_push_main(), true, &["--shadow", "--bash-verdict", "allow"], &[]);
     run.assert_silent();
     let spans = f.spans();
     assert!(spans.is_empty(), "shadow disabled by config: {run}: {spans:?}");
@@ -1012,22 +1084,22 @@ fn an_inherited_huge_deadline_is_clamped() {
 #[test]
 fn a_malformed_env_deadline_still_evaluates() {
     let f = Fixture::new();
-    // Make stdin readable before the child's 50 ms fallback watchdog starts.
+    // Make stdin readable before the child's fallback watchdog starts.
     let input = f.root.path().join("deny.json");
     std::fs::write(&input, f.input(&format!("rm -rf {}", "/"))).unwrap();
     let mut cmd = f.base(BIN, false);
     cmd.env("LOOM_GUARD_SHADOW_DEADLINE_MS", "not-a-number")
         .args(["guard", "bash"]);
 
-    retry_on_deadline("decision", Duration::from_millis(DEFAULT_DEADLINE_MS), || {
+    retry_on_deadline("decision", DEADLINE, || {
         cmd.stdin(std::fs::File::open(&input).unwrap());
         let start = Instant::now();
         let out = cmd.output().unwrap();
-        Run {
+        let run = Run {
             out,
             elapsed: start.elapsed(),
-        }
-        .guard_decision("deny")
+        };
+        run.decided(Some("deny")).then_some(()).ok_or(run)
     });
 }
 

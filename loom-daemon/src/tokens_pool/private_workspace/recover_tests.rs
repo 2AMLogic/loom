@@ -314,7 +314,7 @@ impl Engine {
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
                 let name = self.find_name(target).unwrap_or_default();
                 let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
-                let mut report = json!({"sealed_trust": supported});
+                let mut report = json!({"sealed_trust": supported, "job_token_renewal": true});
                 if !self.stale_standing_auth.contains(&name) {
                     report["dispatched_standing_auth"] = json!(true);
                 }
@@ -1037,12 +1037,56 @@ fn a_missing_private_session_is_recreated_only_against_its_surviving_volume() {
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing",
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats",
         "LOOM_WRITE_SCOPE_CACHE_DIR=/workspace/cache/write-scope",
+        "LOOM_VERDICT_LOCK_DIR=/workspace/cache/verdict-locks",
     ] {
         assert!(envs.contains(&pinned), "missing cache-volume pin {pinned}: {envs:?}");
     }
     // What it made passes the same validation a reused container must.
     let state = env.engine().containers[&env.config.container].clone();
     docker::validate_settings(&env.config, &state).unwrap();
+}
+
+/// #17921: a seat is created `--read-only`, so the default verdict-lock root
+/// (`$HOME/.loom/locks/post-verdict`) can never be created inside it. The
+/// launcher pins the root to the seat's cache volume instead — one variable,
+/// set at create, for every verdict writer the session runs — and names no
+/// path under the read-only home.
+#[test]
+#[serial]
+fn a_created_seat_is_read_only_and_carries_its_verdict_lock_root_on_the_cache_volume() {
+    use crate::doctor_handback::VERDICT_LOCK_DIR_ENV;
+    let env = setup();
+    env.seed_volume();
+    env.recover(Some(IMAGE)).unwrap();
+    let run = env
+        .engine()
+        .calls
+        .iter()
+        .find(|c| c[0] == "run" && !c.contains(&"--rm".to_owned()))
+        .cloned()
+        .unwrap();
+    assert!(run.contains(&"--read-only".to_owned()), "{run:?}");
+    let envs: Vec<&str> = run
+        .windows(2)
+        .filter(|w| w[0] == "--env")
+        .map(|w| w[1].as_str())
+        .collect();
+    let roots: Vec<&str> = envs
+        .iter()
+        .copied()
+        .filter(|e| e.starts_with(VERDICT_LOCK_DIR_ENV))
+        .collect();
+    assert_eq!(
+        roots,
+        [format!("{VERDICT_LOCK_DIR_ENV}={CACHE}/verdict-locks").as_str()],
+        "exactly one verdict-lock root, on the cache volume: {envs:?}"
+    );
+    // The default root's location under the home is nowhere the seat is told
+    // to write: the home is the read-only image rootfs.
+    assert!(
+        run.iter().all(|a| !a.contains(".loom/locks")),
+        "no verdict-lock directory under the home: {run:?}"
+    );
 }
 
 #[test]
