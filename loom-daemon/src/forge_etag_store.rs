@@ -55,7 +55,40 @@ use crate::proc_exec::Completion;
 /// as dirty. Every resolver through this function stays absolute; a relative
 /// value reads as unset.
 pub(crate) fn host_tmp_base() -> PathBuf {
+    #[cfg(test)]
+    {
+        let stand_in = TEST_TMPDIR.with(|slot| slot.borrow().clone());
+        if let Some(dir) = stand_in {
+            return host_tmp_base_from(Some(&dir));
+        }
+    }
     host_tmp_base_from(std::env::var("TMPDIR").ok().as_deref())
+}
+
+// Test builds only: THIS thread's stand-in for the process `TMPDIR`, which
+// `host_tmp_base` prefers over the real variable. See `set_test_tmpdir`.
+#[cfg(test)]
+thread_local! {
+    static TEST_TMPDIR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// THIS test thread's stand-in for the process `TMPDIR`: `Some(dir)` is what
+/// a process launched with `TMPDIR = dir` resolves [`host_tmp_base`] to,
+/// `None` the real variable again.
+///
+/// `TMPDIR` is process-global, and in a same-process test run every sibling
+/// test's `tempfile::tempdir()` follows it. A test that set it to a directory
+/// of its own — a #17002 dispatch scenario — had the siblings' fixtures
+/// created inside that directory, deleted with it when the test ended
+/// (#17920). The stand-in gives such a test the `TMPDIR` it models, where the
+/// state dirs resolve, and nothing else. One thread's alone, so it needs no
+/// `serial` key; restore it on drop — `--test-threads=1` runs the next test
+/// on this same thread.
+#[cfg(test)]
+pub(crate) fn set_test_tmpdir(dir: Option<PathBuf>) {
+    let dir = dir.and_then(|d| d.into_os_string().into_string().ok());
+    TEST_TMPDIR.with(|slot| *slot.borrow_mut() = dir);
 }
 
 /// [`host_tmp_base`]'s resolution as a pure function of the `TMPDIR` value.
@@ -902,6 +935,20 @@ mod tests {
         // writer derives from the base can resolve into the job's cwd.
         let dir = host_tmp_base_from(Some("relative-tmp")).join("loom-forge-listing-cache");
         assert_eq!(dir, PathBuf::from("/tmp/loom-forge-listing-cache"));
+    }
+
+    /// #17920: a thread's `TMPDIR` stand-in is that thread's alone — the
+    /// thread that sets it resolves the state dirs under it, a sibling
+    /// thread never sees it, and `None` hands the real variable back.
+    #[test]
+    fn a_test_tmpdir_stand_in_belongs_to_the_thread_that_set_it() {
+        let dir = tempfile::tempdir().unwrap();
+        set_test_tmpdir(Some(dir.path().to_path_buf()));
+        assert_eq!(host_tmp_base(), dir.path());
+        let sibling = std::thread::spawn(host_tmp_base).join().unwrap();
+        assert_ne!(sibling, dir.path(), "a sibling thread still resolves the real TMPDIR");
+        set_test_tmpdir(None);
+        assert_ne!(host_tmp_base(), dir.path(), "None hands the real variable back");
     }
 
     #[test]
