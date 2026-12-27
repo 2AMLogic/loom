@@ -2,7 +2,7 @@
 //! `loom-daemon guard bash`, on its own and driven by the real
 //! `defaults/hooks/guard-destructive-generic.sh`. Pins what the unit tests in
 //! `guard_shadow/tests.rs` cannot: the subcommand is dispatched before the
-//! runtime and always exits 0, `--shadow` prints nothing, the recording rule
+//! runtime and exits 0 unless it decided the call, `--shadow` prints nothing, the recording rule
 //! holds against the real journal, the command never lands in it, and the
 //! process stops itself at its deadline.
 
@@ -136,17 +136,17 @@ impl Fixture {
     }
 
     fn records(&self) -> Vec<Value> {
-        records_in(&self.journal())
+        records_in(&self.journal(), "guard.shadow")
     }
 }
 
-fn records_in(journal: &Path) -> Vec<Value> {
+fn records_in(journal: &Path, span: &str) -> Vec<Value> {
     let Ok(body) = std::fs::read_to_string(journal) else {
         return Vec::new();
     };
     body.lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v.to_string().contains("\"guard.shadow\""))
+        .filter(|v| v.to_string().contains(&format!("\"{span}\"")))
         .collect()
 }
 
@@ -238,16 +238,61 @@ fn force_push_main() -> String {
 /// The project tier for [`stalled_shadow`]: the shadow on, sampling at 0.05.
 const SHADOW_ON: &str = r#"{"guards":{"rustShadow":true,"rustShadowSample":0.05}}"#;
 
+/// `loom-daemon guard bash` exits this once it has decided, and only then
+/// (#17242); the dispatcher reads anything else as "not decided".
+const DECIDED: Option<i32> = Some(loom_daemon::guard_shadow::DECIDED_EXIT);
+
 #[test]
-fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
+fn enforcing_mode_prints_the_hook_contract_and_exits_decided() {
     let f = Fixture::new();
     let out = f.guard(&format!("rm -rf {}", "/"), false, &[]);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), DECIDED);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
     let out = f.guard("git status", false, &[]);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), DECIDED);
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// #17242: a deny, and an allow where a log-mode rule fired, each leave one
+/// `guard.verdict` record without the command; a plain allow leaves none.
+#[test]
+fn enforcing_mode_records_what_it_denies_and_what_a_log_rule_allowed() {
+    let f = Fixture::new();
+    assert_eq!(f.guard("git status", true, &[]).status.code(), DECIDED);
+    assert!(!f.journal().exists());
+    let deny = format!("{} # token=s3cr3t-value", force_push_main());
+    assert_eq!(f.guard(&deny, true, &[]).status.code(), DECIDED);
+    let logged = format!("docker system {} -af", "prune");
+    let out = f.guard(&logged, true, &[]);
+    assert_eq!((out.status.code(), out.stdout.is_empty()), (DECIDED, true));
+    let recs = records_in(&f.journal(), "guard.verdict");
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    let a = attrs(&recs[0]);
+    assert_eq!(a["loom.guard.verdict"], "deny");
+    assert_eq!(a["loom.guard.category"], "catastrophic");
+    assert_eq!(a["loom.guard.command_sha"], command_sha(deny.as_bytes()).as_str());
+    let a = attrs(&recs[1]);
+    assert_eq!(a["loom.guard.verdict"], "allow");
+    assert_eq!(a["loom.guard.would"], "deny");
+    assert_eq!(a["loom.guard.rule"], "catastrophic:docker-system-prune");
+    let body = std::fs::read_to_string(f.journal()).unwrap();
+    assert!(!body.contains("guard.shadow") && !body.contains("s3cr3t"), "{body}");
+}
+
+/// #17242: the deadline is not an allow. It exits 0, with nothing printed.
+#[test]
+fn an_enforcing_run_past_its_deadline_does_not_claim_a_decision() {
+    let f = Fixture::new();
+    let mut cmd = f.base(BIN, true);
+    cmd.args(["guard", "bash", "--deadline-ms", "0"]);
+    let mut child = cmd.spawn().unwrap();
+    // stdin stays open, so the read blocks until the deadline.
+    let _stdin = child.stdin.take().unwrap();
+    let (status, _) = exit_within(&mut child, Duration::from_secs(10), "no exit at the deadline");
+    assert_eq!(status.code(), Some(0));
+    assert!(child.wait_with_output().unwrap().stdout.is_empty());
+    assert!(!f.journal().exists());
 }
 
 #[test]
@@ -789,7 +834,7 @@ fn an_inherited_huge_deadline_is_clamped() {
 fn a_malformed_env_deadline_still_evaluates() {
     const ATTEMPTS: usize = 3;
     let f = Fixture::new();
-    // Make stdin readable before the child's 50 ms fallback watchdog starts.
+    // Make stdin readable before the child's fallback watchdog starts.
     let input = f.root.path().join("deny.json");
     std::fs::write(&input, f.input(&format!("rm -rf {}", "/"))).unwrap();
     let mut cmd = f.base(BIN, false);
@@ -801,12 +846,13 @@ fn a_malformed_env_deadline_still_evaluates() {
             .stdin(std::fs::File::open(&input).unwrap())
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
         // On a busy runner the watchdog can exit silently before evaluation finishes.
         if out.stdout.is_empty() {
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
             continue;
         }
+        assert_eq!(out.status.code(), DECIDED, "{out:?}");
         let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
         return;

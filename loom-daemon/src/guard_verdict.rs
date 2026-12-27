@@ -1,6 +1,7 @@
 //! `guard.verdict` spans: one per ask or deny from the generic
 //! destructive-command guard (`defaults/hooks/guard-destructive-generic.sh`),
-//! epic #17177.
+//! epic #17177. A call the Rust guard decides is recorded under the same name by
+//! [`crate::guard_shadow::enforced_span`] instead (#17242).
 //!
 //! Nothing recorded which guard rule fired. Steps ended
 //! `loom.step.outcome.gate = guard_refused` (116 in one 24 h window) with no

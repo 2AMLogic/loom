@@ -563,6 +563,39 @@ fn evaluate_reads_the_command_through_the_crate() {
     assert_eq!(v.rule, Some("catastrophic:rm-root"));
 }
 
+/// #17242: these three stay denied whatever the crate ships or the config says,
+/// also when the crate cannot parse the whole command.
+#[test]
+fn irreversible_aws_deletes_are_denied_and_other_log_rules_are_not() {
+    // Assembled so this file never holds a phrase a guard scans for.
+    let bucket = format!("aws s3 {} s3://b", "rb");
+    let objects = format!("aws s3 {} s3://b --recursive", "rm");
+    let stack = format!("aws cloudformation {} --stack-name x", "delete-stack");
+    let weaken = |k: &str| {
+        k.starts_with("LOOM_GUARD_MODE_CATASTROPHIC")
+            .then(|| "log".into())
+    };
+    let decide = |command: String| {
+        let hook = HookCall {
+            command,
+            cwd: Some("/".into()),
+        };
+        evaluate(&hook, &weaken, &NoRepo).0
+    };
+    for (command, rule) in [
+        (bucket.clone(), "catastrophic:aws-s3-rb"),
+        (format!("{bucket}\necho $(( 1 + )) | ("), "catastrophic:aws-s3-rb"),
+        (objects, "catastrophic:aws-s3-rm-recursive"),
+        (stack, "catastrophic:cfn-delete-stack"),
+    ] {
+        let v = decide(command);
+        assert_eq!((v.decision, v.rule, v.would), (Decision::Deny, Some(rule), None), "{v:?}");
+        assert!(v.reason.as_deref().unwrap_or_default().contains(rule), "{v:?}");
+    }
+    let v = decide(format!("docker system {} -af", "prune"));
+    assert_eq!((v.decision, v.would), (Decision::Allow, Some(Decision::Deny)), "{v:?}");
+}
+
 #[test]
 fn deadline_is_clamped_so_no_value_removes_the_hang_protection() {
     assert_eq!(effective_deadline(DEFAULT_DEADLINE_MS), Duration::from_millis(50));
@@ -573,14 +606,18 @@ fn deadline_is_clamped_so_no_value_removes_the_hang_protection() {
 
 #[test]
 fn a_malformed_env_deadline_means_the_default_not_a_usage_error() {
-    assert_eq!(requested_deadline(None, None), DEFAULT_DEADLINE_MS);
-    assert_eq!(requested_deadline(None, Some("200")), 200);
-    assert_eq!(requested_deadline(None, Some(" 200 ")), 200);
+    assert_eq!(requested_deadline(None, None, DEFAULT_DEADLINE_MS), DEFAULT_DEADLINE_MS);
+    assert_eq!(requested_deadline(None, Some("200"), DEFAULT_DEADLINE_MS), 200);
+    assert_eq!(requested_deadline(None, Some(" 200 "), DEFAULT_DEADLINE_MS), 200);
     for junk in ["", "fast", "-5", "1.5", "50ms", "99999999999999999999999"] {
-        assert_eq!(requested_deadline(None, Some(junk)), DEFAULT_DEADLINE_MS, "{junk:?}");
+        assert_eq!(
+            requested_deadline(None, Some(junk), DEFAULT_DEADLINE_MS),
+            DEFAULT_DEADLINE_MS,
+            "{junk:?}"
+        );
     }
     // The flag wins over the env var.
-    assert_eq!(requested_deadline(Some(20), Some("400")), 20);
+    assert_eq!(requested_deadline(Some(20), Some("400"), DEFAULT_DEADLINE_MS), 20);
     // And clap never sees the env var, so a junk value cannot fail the parse.
     let cli = GuardCli::try_parse_from(["loom-daemon guard", "bash", "--shadow"]).unwrap();
     let GuardCommand::Bash(args) = cli.command;
