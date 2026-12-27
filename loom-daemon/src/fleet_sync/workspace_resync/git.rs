@@ -348,7 +348,7 @@ pub(super) fn resync_message(host: &str, version: &str) -> String {
 pub(super) fn floor_message(host: &str, version: &str, floor: &str) -> String {
     format!(
         "chore(loom): resync installed Loom to v{version}\n\nThe installed files already equal \
-         v{version}'s; this commit only raises requires_daemon to {floor}, the oldest daemon \
+         v{version}'s. This metadata repair records requires_daemon {floor}, the oldest daemon \
          those files work with.\n\n{TRAILER_HOST}: {host}\n{TRAILER_VERSION}: {version}\n\
          {TRAILER_FLOOR}: {floor}\n"
     )
@@ -654,10 +654,9 @@ pub(super) fn remove_worktree(root: &Path, path: &Path) {
 
 /// Stage exactly `written` in the worktree and commit it. Returns the new
 /// commit, or `None` when nothing of `written` is staged: the repo ignores
-/// it all, or only the metadata stamp changed (`written` is the metadata
-/// alone) on a resync that is allowed to change no installed file, which is
-/// every one but a floor-only commit (#17974): `metadata_alone` says this is
-/// that commit, and then the stamp alone is enough to commit.
+/// it all, or only the metadata stamp was staged and the caller did not
+/// authorize a metadata-only commit. A floor repair or a recovered stamp
+/// may commit the metadata alone.
 pub(super) fn commit(
     worktree: &Path,
     root: &Path,

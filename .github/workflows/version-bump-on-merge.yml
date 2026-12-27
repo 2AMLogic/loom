@@ -299,6 +299,7 @@ jobs:
 
           files=(VERSION package.json mcp-loom/package.json mcp-loom/package-lock.json
                  Cargo.toml Cargo.lock .loom/install-metadata.json)
+          bump_inputs=("${files[@]}" loom-daemon/src/install_compat.rs)
 
           work="$RUNNER_TEMP/publish"
           mkdir -p "$work"
@@ -347,19 +348,18 @@ jobs:
               exit 0
             fi
 
-            # The bump was computed on BUMP_PARENT. If main has moved but no
-            # version file changed, the same bump IS the bump of the new tip
-            # (byte-identical inputs), so it is sent with the new tip as its
-            # parent. If a version file changed, the bump has to be recomputed
-            # with the toolchain, which this job deliberately lacks.
+            # The bump was computed on BUMP_PARENT. Reuse it on a moved main
+            # only if its inputs still match, including the requires_daemon
+            # source used to compute the new install stamp. A changed input
+            # needs a fresh bump from the job with the toolchain.
             parent="$BUMP_PARENT"
             if [ "$head" != "$BUMP_PARENT" ]; then
-              if git diff --quiet "$BUMP_PARENT" "$head" -- "${files[@]}"; then
+              if git diff --quiet "$BUMP_PARENT" "$head" -- "${bump_inputs[@]}"; then
                 parent="$head"
               elif [ "$FORCE" = "true" ]; then
-                die "a version file changed on main since the bump was computed; dispatch the forced bump again"
+                die "a bump input changed on main since the bump was computed; dispatch the forced bump again"
               else
-                echo "A version file changed on main since the bump was computed -- not publishing; the next run (push or the hourly schedule) recomputes it." \
+                echo "A bump input changed on main since the bump was computed -- not publishing; the next run (push or the hourly schedule) recomputes it." \
                   | tee -a "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi

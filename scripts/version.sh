@@ -67,24 +67,32 @@ requires_daemon_from_source() {
     "$REQUIRES_DAEMON_SOURCE" 2>/dev/null | head -1
 }
 
-# Is version `a` (X.Y.Z) at least `b`? An empty or unparseable `a` is not.
-version_at_least() {
-  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  printf '%s\n%s\n' "$1" "$2" | LC_ALL=C sort -t . -k1,1n -k2,2n -k3,3n | head -1 | grep -qx -- "$2"
-}
-
 # The requires_daemon this repo's stamp should carry after a bump (#17974):
 # the shipped one when the recorded floor is absent or below it, and nothing
 # when the recorded one already covers it (never lowered) or the constant
 # cannot be read (a release is not blocked over this field). Prints it, or
 # an empty line. Never fails.
 requires_daemon_to_write() {
-  local shipped recorded
-  shipped="$(requires_daemon_from_source)"
+  local shipped
+  shipped="$(requires_daemon_from_source || true)"
   [[ -n "$shipped" ]] || return 0
-  recorded="$(jq -r '.requires_daemon // ""' "$INSTALL_METADATA_FILE" 2>/dev/null || true)"
-  version_at_least "$recorded" "$shipped" && return 0
-  printf '%s\n' "$shipped"
+  jq -r --arg shipped "$shipped" '
+    # Match install_compat::Version::parse. Use digit count and text for
+    # each component because jq numbers cannot represent all u64 values.
+    def release:
+      strings
+      | "[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]" as $space
+      | gsub("\\A" + $space + "+|" + $space + "+\\z"; "")
+      | sub("\\Av"; "")
+      | select(test("\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z"))
+      | split(".")
+      | map(sub("\\A0+"; "") | [length, .])
+      | select(all(.[]; . <= [20, "18446744073709551615"]));
+    ($shipped | release) as $required
+    | ([.requires_daemon | release][0]) as $recorded
+    | select($recorded == null or $recorded < $required)
+    | $shipped
+  ' "$INSTALL_METADATA_FILE" 2>/dev/null || true
 }
 
 get_version() {

@@ -65,6 +65,8 @@ pub struct Changes {
     /// record does not cover the payload's (#17974). No installed file is
     /// written for it; the dry run names it.
     pub floor: Option<String>,
+    /// An earlier resync completed the files and left the version stamp owed.
+    pub stamp_pending: bool,
 }
 
 impl Changes {
@@ -200,7 +202,7 @@ impl Report {
                      would stamp {v}. Nothing was written."
                 );
             }
-            (Some(c), true) if c.no_files() && c.pruned.is_empty() => {
+            (Some(c), true) if c.no_files() && !c.stamp_pending && c.floor.is_some() => {
                 let _ = writeln!(
                     out,
                     "resync-payload: DRY RUN: no installed file would change; requires_daemon \
@@ -216,7 +218,7 @@ impl Report {
                     c.len()
                 );
             }
-            (Some(c), false) if c.no_files() && c.pruned.is_empty() && c.floor.is_some() => {
+            (Some(c), false) if c.no_files() && !c.stamp_pending && c.floor.is_some() => {
                 let _ = writeln!(
                     out,
                     "resync-payload: no installed file changed; requires_daemon raised to {}. \
@@ -287,12 +289,13 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
     if diff.is_empty() {
         return Ok(report);
     }
-    let changes = Changes {
+    let mut changes = Changes {
         added: diff.added.clone(),
         changed: diff.changed.clone(),
         removed: diff.removed.clone(),
         pruned: diff.stale.clone(),
         floor: diff.floor_pending().map(|f| f.to_string()),
+        stamp_pending: diff.stamp_pending(),
     };
     if dry_run {
         report.verdict = Verdict::WouldChange(changes);
@@ -301,8 +304,16 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
     report.verdict = match apply(dest, &diff)? {
         ResyncOutcome::Refused(refusal) => Verdict::Refused(refusal),
         ResyncOutcome::Unchanged => Verdict::InSync,
-        // The diff named no file and no prune by then, only the floor.
-        ResyncOutcome::FloorRaised { .. } | ResyncOutcome::Applied { .. } => {
+        ResyncOutcome::FloorRaised { to } => {
+            changes.floor = Some(to.to_string());
+            Verdict::Applied(changes)
+        }
+        ResyncOutcome::StampRecovered { floor } => {
+            changes.floor = floor.map(|to| to.to_string());
+            Verdict::Applied(changes)
+        }
+        ResyncOutcome::Applied { .. } => {
+            changes.floor = None;
             Verdict::Applied(changes)
         }
     };

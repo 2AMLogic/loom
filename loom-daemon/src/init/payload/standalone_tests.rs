@@ -32,6 +32,7 @@ fn drift() -> Changes {
         removed: Vec::new(),
         pruned: Vec::new(),
         floor: None,
+        stamp_pending: false,
     }
 }
 
@@ -189,6 +190,24 @@ fn a_stale_floor_alone_is_named_previewed_written_and_then_in_sync() {
 
     let report = run_with(&payload, &ws, false).unwrap();
     assert_eq!(report.verdict, Verdict::InSync);
+}
+
+#[test]
+fn a_stale_floor_dry_run_also_names_the_pending_version_stamp() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, payload) = drifted(&tmp, "0.19.880", "0.19.881");
+    run_with(&payload, &ws, false).unwrap();
+    let mut meta = meta_json(&ws);
+    meta["loom_version"] = "0.19.880".into();
+    meta["requires_daemon"] = "0.19.700".into();
+    meta["resync_pending"] = "0.19.881".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+
+    let report = run_with(&payload, &ws, true).unwrap();
+    let text = report.render(&ws);
+    assert!(text.contains("would raise requires_daemon to 0.19.772"), "{text}");
+    assert!(text.contains("the install would be stamped 0.19.881"), "{text}");
+    assert_eq!(meta_json(&ws), meta, "dry run leaves the stamp intact");
 }
 
 /// Never a downgrade: both "repo ahead of daemon" shapes are refused on this

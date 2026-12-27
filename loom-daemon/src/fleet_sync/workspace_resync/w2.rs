@@ -44,8 +44,8 @@ pub(super) enum Bound {
 ///   version, from any host: `Loop`.
 ///
 /// So a repo gets at most one daemon resync commit per version fleet-wide,
-/// of each kind (#17974). `floor_only` says this attempt would only raise
-/// `requires_daemon`: such a repair loops on any resync at this version,
+/// of each kind (#17974). `floor_only` marks a floor repair that leaves the
+/// version stamp in place: it loops on any resync at this version,
 /// its own kind included, so a tool that keeps rewriting the stamp gets one
 /// commit and one alert, not one per tick; a file resync after a floor-only
 /// commit at this version is still made, since that commit installed no
@@ -129,11 +129,11 @@ fn refuse_loop(
 
 /// How a resync under the claim ended.
 enum Done {
-    /// One commit is on the default branch. `floor` is set when it only
-    /// raised `requires_daemon` to it (#17974) and installed no file.
+    /// One commit is on the default branch.
     Pushed {
         commit: String,
         floor: Option<Version>,
+        floor_only: bool,
     },
     /// Nothing left to do at this commit: another host or a person did it.
     AlreadyCurrent(String),
@@ -257,50 +257,36 @@ pub(super) fn attempt(
         resync_under_claim(env, candidate, &root, &claimant, &held, memory)
     };
     match outcome {
-        Ok(Done::Pushed { commit, floor }) => {
+        Ok(Done::Pushed {
+            commit,
+            floor,
+            floor_only,
+        }) => {
             memory.backoff.remove(&root);
             if let Some(to) = floor {
-                log::info!(
-                    "workspace_resync: {}: installed files already equal v{version}; raised \
-                     requires_daemon to {to} ({commit})",
-                    candidate.nwo
-                );
-                report.state = WState::W0;
-                // The stamp's new floor, for the dispatch hold. The version
-                // is whatever the stamp recorded: no file changed.
                 report.requires_daemon = Some(to.to_string());
-                report.floor = None;
-                report.reason = None;
-                settle_current(env, &root, &candidate.branch, &commit, report, memory);
-                memory.resynced.insert(
-                    root.clone(),
-                    Resynced {
-                        version: version.clone(),
-                        commit: commit.clone(),
-                        floor: true,
-                    },
-                );
-                report.reason =
-                    Some(format!("requires_daemon raised to {to} in {}", short(&commit)));
-            } else {
-                log::info!(
-                    "workspace_resync: {}: resynced installed Loom to v{version} ({commit})",
-                    candidate.nwo
-                );
-                report.state = WState::W0;
-                report.installed = Some(version.clone());
-                report.reason = None;
-                settle_current(env, &root, &candidate.branch, &commit, report, memory);
-                memory.resynced.insert(
-                    root.clone(),
-                    Resynced {
-                        version: version.clone(),
-                        commit: commit.clone(),
-                        floor: false,
-                    },
-                );
-                report.reason = Some(format!("resynced to v{version} in {}", short(&commit)));
             }
+            if !floor_only {
+                report.installed = Some(version.clone());
+            }
+            report.state = WState::W0;
+            report.floor = None;
+            report.reason = None;
+            settle_current(env, &root, &candidate.branch, &commit, report, memory);
+            memory.resynced.insert(
+                root.clone(),
+                Resynced {
+                    version: version.clone(),
+                    commit: commit.clone(),
+                    floor: floor_only,
+                },
+            );
+            let summary = match floor.filter(|_| floor_only) {
+                Some(to) => format!("requires_daemon raised to {to}"),
+                None => format!("resynced to v{version}"),
+            };
+            log::info!("workspace_resync: {}: {summary} ({commit})", candidate.nwo);
+            report.reason = Some(format!("{summary} in {}", short(&commit)));
         }
         Ok(Done::AlreadyCurrent(commit)) => {
             memory.backoff.remove(&root);
@@ -479,26 +465,28 @@ impl Step<'_, '_> {
     fn run(&self, payload: &Payload) -> Result<Done> {
         let (env, root, worktree) = (self.env, self.root, self.worktree);
         let version = env.running.to_string();
-        let (written, floor, message) = match resync_workspace_with(payload, worktree)? {
-            ResyncOutcome::Refused(refusal) => {
-                let (state, reason) = refused(&refusal);
-                return Ok(Done::NoWrite(state, reason));
-            }
-            ResyncOutcome::Unchanged => return Ok(Done::AlreadyCurrent(self.commit.to_string())),
-            // The files were current all along; only the stamp was not
-            // (#17974). The metadata alone is committed, under the message
-            // that says so.
-            ResyncOutcome::FloorRaised { to } => (
-                vec![INSTALL_METADATA_PATH.to_string()],
-                Some(to),
-                git::floor_message(env.host, &version, &to.to_string()),
-            ),
-            ResyncOutcome::Applied { written } => {
-                (written, None, git::resync_message(env.host, &version))
-            }
+        let (written, floor, floor_only, metadata_alone) =
+            match resync_workspace_with(payload, worktree)? {
+                ResyncOutcome::Refused(refusal) => {
+                    let (state, reason) = refused(&refusal);
+                    return Ok(Done::NoWrite(state, reason));
+                }
+                ResyncOutcome::Unchanged => {
+                    return Ok(Done::AlreadyCurrent(self.commit.to_string()))
+                }
+                ResyncOutcome::FloorRaised { to } => {
+                    (vec![INSTALL_METADATA_PATH.to_string()], Some(to), true, true)
+                }
+                ResyncOutcome::StampRecovered { floor } => {
+                    (vec![INSTALL_METADATA_PATH.to_string()], floor, false, true)
+                }
+                ResyncOutcome::Applied { written } => (written, None, false, false),
+            };
+        let message = match floor.filter(|_| floor_only) {
+            Some(to) => git::floor_message(env.host, &version, &to.to_string()),
+            None => git::resync_message(env.host, &version),
         };
-        let floor_only = floor.is_some();
-        let Some(new) = git::commit(worktree, root, &written, &message, floor_only)? else {
+        let Some(new) = git::commit(worktree, root, &written, &message, metadata_alone)? else {
             return Ok(Done::AlreadyCurrent(self.commit.to_string()));
         };
         // There is something to push. The loop bound again, on the head that
@@ -521,7 +509,11 @@ impl Step<'_, '_> {
             // What was committed is the payload's floor as re-read under
             // the claim; the candidate's is only what classification
             // expected.
-            git::Push::Accepted => Done::Pushed { commit: new, floor },
+            git::Push::Accepted => Done::Pushed {
+                commit: new,
+                floor,
+                floor_only,
+            },
             git::Push::NonFastForward => Done::Moved,
             git::Push::Protected(rule) => self.open_pull_request(&new, rule)?,
         })

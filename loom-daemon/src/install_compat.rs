@@ -401,8 +401,8 @@ pub fn classify(installed: &InstallMeta, daemon: &DaemonCompat) -> Compat {
 ///
 /// A file-by-file match says the files need exactly what the payload's do,
 /// so a recorded floor under it is stale, not a lesser need: the dispatch
-/// hold reads the recorded floor, and a daemon between the two was
-/// dispatched into files it cannot run (#17974, #17966). Absent, empty and
+/// hold reads the recorded floor, and a daemon between the two can be
+/// dispatched into files it cannot run (#17974). Absent, empty and
 /// `"unknown"` count as no floor, like everywhere in the contract.
 ///
 /// Never below the recorded one. A floor above the payload's is the repo's

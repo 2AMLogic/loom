@@ -64,12 +64,12 @@
 //! ([`REQUIRES_DAEMON`]) whoever wrote the stamp: a workspace can be copied
 //! together with a stale floor, and a daemon between the recorded floor and
 //! the payload's clears the compatibility gate and is dispatched into files
-//! it cannot run. When the file diff is empty, nothing is held or pending,
+//! it cannot run. When the file diff is empty, nothing is held,
 //! and the recorded floor is absent or below the payload's, the diff owes
-//! that one field ([`PayloadDiff::floor_pending`]) and [`apply`] writes it
-//! and nothing else ([`ResyncOutcome::FloorRaised`]): one metadata rewrite,
-//! no installed file touched, `loom_version` left as it is. A floor is never
-//! lowered: one above the payload's is the repo's own claim and stays, on
+//! a floor repair ([`PayloadDiff::floor_pending`]). [`apply`] raises it in
+//! one metadata rewrite, pruning retired manifest entries if any are left.
+//! `loom_version` only moves if an earlier resync still owes its stamp.
+//! A floor above the payload's is the repo's own claim and stays, on
 //! this path and on the re-stamp.
 //!
 //! # A failed resync is retried
@@ -318,19 +318,18 @@ impl PayloadDiff {
     /// The `requires_daemon` the metadata must record but does not
     /// (#17974): the payload's floor, over installed files that already
     /// equal it. Set only when no file differs and no payload tree is held,
-    /// so a copy that owes this and nothing else ends with that floor once
-    /// [`apply`] has run. [`Self::stamp_pending`] and a manifest prune are
-    /// owed through the full re-stamp, which raises the floor as well.
+    /// so [`apply`] can persist it along with any other metadata repair.
     #[must_use]
     pub fn floor_pending(&self) -> Option<Version> {
         self.floor
     }
 
-    /// The diff owes the floor and nothing else: [`apply`] writes that one
-    /// field, through no pending marker and no re-stamp.
-    fn floor_only(&self) -> Option<Version> {
-        self.floor
-            .filter(|_| !self.stamp_pending && self.stale.is_empty())
+    /// The payload can be stamped without writing any installed file.
+    fn matches_payload(&self) -> bool {
+        self.added.is_empty()
+            && self.changed.is_empty()
+            && self.removed.is_empty()
+            && self.held.is_empty()
     }
 
     /// The stamp [`apply`] would write.
@@ -507,12 +506,17 @@ pub enum ResyncOutcome {
     /// Nothing is owed: the installed files equal this payload and the
     /// recorded floor covers it. Nothing was written.
     Unchanged,
-    /// The installed files already equal this payload and only
-    /// `requires_daemon` was raised, to `to` (#17974). No installed file
-    /// was touched and no other key of the metadata was changed.
+    /// The installed files already equal this payload and `requires_daemon`
+    /// was raised (#17974). The version stamp is unchanged. Any retired
+    /// manifest entries were pruned in the same metadata edit.
     FloorRaised {
         /// The floor now recorded: the payload's.
         to: Version,
+    },
+    /// An earlier resync wrote all the files and only its stamp was owed.
+    StampRecovered {
+        /// The floor raised while completing the stamp, if it was stale.
+        floor: Option<Version>,
     },
     /// The diff was applied. `written` is every repo-relative path touched
     /// (created, overwritten or deleted), metadata last.
@@ -783,11 +787,7 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
 /// held (the files behind it are not known to match), the metadata does not
 /// parse (the gate refuses it), or the stamp's own floor is not a version.
 fn floor_owed_at(dest: &Path, diff: &PayloadDiff) -> Option<Version> {
-    if !diff.added.is_empty()
-        || !diff.changed.is_empty()
-        || !diff.removed.is_empty()
-        || !diff.held.is_empty()
-    {
+    if !diff.matches_payload() {
         return None;
     }
     let payload = Version::parse(&diff.stamp.requires_daemon)?;
@@ -905,12 +905,8 @@ fn relocate_aliases(diff: &mut PayloadDiff) -> Result<()> {
 /// workspace's metadata first, with the diff's own version as the running
 /// one, so no caller can apply an older payload over a newer install.
 ///
-/// A diff that owes only the floor (#17974) takes the short path: the gate,
-/// then one rewrite of `.loom/install-metadata.json` raising
-/// `requires_daemon` to the payload's, as a sibling temp file and a rename.
-/// Nothing else is touched, so there is no pending marker to record and no
-/// half-written state to recover from: a run that stops before the rename
-/// leaves the floor as it was and the next diff owes it again.
+/// A floor repair or stamp recovery over matching files takes one atomic
+/// rewrite of `.loom/install-metadata.json`, including any manifest prune.
 ///
 /// Otherwise the order is fail safe: `resync_pending` is recorded in the
 /// metadata, then the files are written, then the stamp (which clears the
@@ -929,20 +925,33 @@ pub fn apply(dest: &Path, diff: &PayloadDiff) -> Result<ResyncOutcome> {
         log::warn!("resync: {}: refused, nothing written: {refusal}", dest.display());
         return Ok(ResyncOutcome::Refused(refusal));
     }
-    if let Some(to) = diff.floor_only() {
-        raise_floor(dest, to).context("raise the recorded requires_daemon")?;
-        log::info!(
-            "resync: {}: installed files already equal payload {}; raised requires_daemon to {to}",
-            dest.display(),
-            diff.stamp.version
-        );
-        return Ok(ResyncOutcome::FloorRaised { to });
+    if diff.stamp_pending && diff.matches_payload() {
+        let floor = restamp_metadata(dest, diff).context("complete the pending install stamp")?;
+        return Ok(ResyncOutcome::StampRecovered { floor });
+    }
+    if let Some(target) = diff.floor {
+        let repair = edit_metadata(dest, |obj| {
+            let raised = raise_floor(obj, target);
+            if !diff.stale.is_empty() {
+                record_ownership(obj, diff);
+            }
+            (raised.is_some() || !diff.stale.is_empty()).then_some(raised)
+        })
+        .context("repair install metadata over matching files")?;
+        return Ok(match repair {
+            Some(Some(to)) => ResyncOutcome::FloorRaised { to },
+            Some(None) => ResyncOutcome::Applied {
+                written: vec![INSTALL_METADATA_PATH.to_string()],
+            },
+            None => ResyncOutcome::Unchanged,
+        });
     }
 
     // First write of the run. If it fails, nothing has been touched.
     let pending = diff.stamp.version.to_string();
     edit_metadata(dest, |obj| {
         obj.insert(PENDING_KEY.into(), Value::String(pending));
+        Some(())
     })
     .context("record the resync as pending")?;
 
@@ -1269,18 +1278,21 @@ fn resync_is_pending(dest: &Path) -> bool {
 }
 
 /// Rewrite the metadata object in place (sibling temp file, then rename),
-/// keeping every key `edit` does not touch.
-fn edit_metadata(
+/// keeping every key `edit` does not touch. An edit returning `None`
+/// leaves the file intact.
+fn edit_metadata<T>(
     dest: &Path,
-    edit: impl FnOnce(&mut serde_json::Map<String, Value>),
-) -> Result<()> {
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> Option<T>,
+) -> Result<Option<T>> {
     let path = dest.join(INSTALL_METADATA_PATH);
     let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let mut value: Value = serde_json::from_str(&raw)?;
     let obj = value
         .as_object_mut()
         .ok_or_else(|| anyhow!("{INSTALL_METADATA_PATH} is not a JSON object"))?;
-    edit(obj);
+    let Some(result) = edit(obj) else {
+        return Ok(None);
+    };
     let mut out = serde_json::to_string_pretty(&value)?;
     out.push('\n');
     let tmp = path.with_extension("json.loom-resync.tmp");
@@ -1288,29 +1300,24 @@ fn edit_metadata(
     fs::rename(&tmp, &path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
-    Ok(())
+    Ok(Some(result))
 }
 
-/// Raise the recorded `requires_daemon` to `to`, leaving every other key of
-/// the metadata as it is (#17974). The only write of a diff that owes the
-/// floor alone: one temp file and one rename, so a reader never sees a
-/// half-written stamp, and nothing to roll back if the rename does not
-/// happen.
-///
-/// # Errors
-/// The metadata cannot be read or is not a JSON object, or cannot be
-/// rewritten.
-fn raise_floor(dest: &Path, to: Version) -> Result<()> {
-    edit_metadata(dest, |obj| {
-        obj.insert("requires_daemon".into(), Value::String(to.to_string()));
-    })
+/// Check the floor on the metadata being written. A diff can predate a
+/// raise by another writer, and a sufficient floor keeps its original spelling.
+fn raise_floor(obj: &mut serde_json::Map<String, Value>, target: Version) -> Option<Version> {
+    let recorded = obj.get("requires_daemon").and_then(Value::as_str);
+    let to = floor_owed(recorded, target)?;
+    obj.insert("requires_daemon".into(), Value::String(to.to_string()));
+    Some(to)
 }
 
 /// Re-stamp the contract fields, record what this resync now owns, and clear
 /// the pending record. Every other key is kept as it was.
-fn restamp_metadata(dest: &Path, diff: &PayloadDiff) -> Result<()> {
+fn restamp_metadata(dest: &Path, diff: &PayloadDiff) -> Result<Option<Version>> {
     let stamp = &diff.stamp;
-    edit_metadata(dest, |obj| {
+    let raised = edit_metadata(dest, |obj| {
+        let mut raised = None;
         if diff.held.is_empty() {
             obj.insert("loom_version".into(), Value::String(stamp.version.to_string()));
             if let Some(commit) = &stamp.commit {
@@ -1318,17 +1325,9 @@ fn restamp_metadata(dest: &Path, diff: &PayloadDiff) -> Result<()> {
             }
             // Never below what was recorded (#17974): a floor above this
             // payload's is the repo's own claim, and these files are its.
-            let recorded = obj.get("requires_daemon").and_then(Value::as_str);
-            let floor = Version::parse(&stamp.requires_daemon).map_or_else(
-                || stamp.requires_daemon.clone(),
-                |payload| {
-                    floor_owed(recorded, payload).map_or_else(
-                        || recorded.unwrap_or(&stamp.requires_daemon).to_string(),
-                        |to| to.to_string(),
-                    )
-                },
-            );
-            obj.insert("requires_daemon".into(), Value::String(floor));
+            if let Some(target) = Version::parse(&stamp.requires_daemon) {
+                raised = raise_floor(obj, target);
+            }
             obj.remove(HELD_KEY);
         } else {
             // A payload tree this resync could not reach (#11426) is still at
@@ -1349,7 +1348,9 @@ fn restamp_metadata(dest: &Path, diff: &PayloadDiff) -> Result<()> {
         );
         record_ownership(obj, diff);
         obj.remove(PENDING_KEY);
-    })
+        Some(raised)
+    })?;
+    Ok(raised.flatten())
 }
 
 /// Keep `installed_files` true to what this resync wrote: the added and

@@ -1994,10 +1994,9 @@ workspace's default branch (never the working tree) and classifies it:
   over it either way; `install.sh --link` repairs it. Its marker holds no
   dispatch; a checkout whose links dangle on this host is still held
   `link-root-missing` (#16408, see "Dispatch holds").
-- **An empty payload diff is `W0`, whatever the version stamp says.** A
-  resync that changes no installed file never rewrites `loom_version`, so a
-  daemon-only release makes no claim and no commit, and a version stamp that
-  is old over matching files is left alone. It must not be waited for.
+- **Matching files and a sufficient floor are `W0` once any pending resync
+  is complete.** A daemon-only release makes no claim or commit for that
+  workspace. An old `loom_version` over matching files stays in place.
 - **The floor travels with the files (#17974).** The one field a resync
   writes over matching files is `requires_daemon`. Installed files that equal
   the payload need exactly the payload's
@@ -2005,14 +2004,15 @@ workspace's default branch (never the working tree) and classifies it:
   whoever wrote the stamp: a workspace copied together with a stale floor, or
   stamped by a resync that predates the contract (no `requires_daemon` at
   all), is otherwise `W0` for good while a daemon between the recorded floor
-  and the payload's clears the compatibility check and is dispatched into
-  files it cannot run (#17966). So, when no installed file differs, no
-  payload tree is held and the recorded floor is absent or below the
+  and the payload's can clear the compatibility check and be dispatched into
+  files it cannot run, a possible cause of #17966. When no installed file
+  differs, no payload tree is held and the recorded floor is absent or below the
   payload's, the workspace is `W1` and the pass makes one metadata-only
   commit: `requires_daemon` is raised to the payload's, no installed file is
-  touched, `loom_version` and every other key stay as they are. The next
-  pass finds nothing owed. A floor is never lowered: one above the payload's
-  is the repo's own claim and stays. Check mode names the repair and writes
+  touched, and any retired manifest entries are pruned in the same commit.
+  The version stamp advances only when completing an interrupted resync.
+  The next pass finds nothing owed. A floor above the payload's is the
+  repo's own claim and stays. Check mode names the repair and writes
   nothing. The repair is never a hold on this host, whose payload the files
   already are; it holds daemons *below* the floor. The one gap: a repo whose
   ignore rules exclude a payload file that differs from the payload has a

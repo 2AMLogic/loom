@@ -401,6 +401,14 @@ else
         "no \"if: needs.bump-version.outputs.decision == 'bump'\" in the publish job"
 fi
 
+if grep -qF 'bump_inputs=("${files[@]}" loom-daemon/src/install_compat.rs)' <<<"$PUBLISH_JOB" &&
+    grep -qF 'git diff --quiet "$BUMP_PARENT" "$head" -- "${bump_inputs[@]}"' <<<"$PUBLISH_JOB"; then
+    pass "Case 4: a moved main must retain the floor source before the publish job can reuse a bump"
+else
+    fail "Case 4: a moved main must retain the floor source before the publish job can reuse a bump" \
+        "the moved-head diff must include the requires_daemon source as well as the version files"
+fi
+
 for tool in 'uses: dtolnay/rust-toolchain@' 'uses: actions/setup-node@' 'uses: actions/checkout@'; do
     if grep -qF -- "$tool" <<<"$BUMP_JOB"; then
         pass "Case 4: $tool is in bump-version (the job with no id-token)"

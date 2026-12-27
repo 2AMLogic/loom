@@ -274,11 +274,19 @@ fn a_floor_above_the_payloads_is_never_lowered() {
     let defaults = fake_defaults(tmp.path());
     let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
     let mut meta = meta_json(&ws);
-    meta["requires_daemon"] = "0.19.800".into();
+    meta["requires_daemon"] = "0.19.700".into();
     write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
     let payload = Payload::from_defaults(defaults.clone(), stamp("0.19.881"));
+    let stale_diff = materialize_with(&payload, &ws).unwrap();
+    assert_eq!(stale_diff.floor_pending(), Some(v("0.19.772")));
+
+    // A newer floor is recorded after the diff was computed. Applying that
+    // diff must neither lower the floor nor rewrite otherwise current metadata.
+    meta["requires_daemon"] = "0.19.800".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
 
     let before = freeze(&ws);
+    assert_eq!(apply(&ws, &stale_diff).unwrap(), ResyncOutcome::Unchanged);
     assert_eq!(resync_workspace_with(&payload, &ws).unwrap(), ResyncOutcome::Unchanged);
     assert_eq!(materialize_with(&payload, &ws).unwrap().floor_pending(), None);
     assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
@@ -966,9 +974,7 @@ fn interrupted_before_the_stamp_is_not_an_empty_diff() {
 
     assert_eq!(
         resync_workspace_with(&payload, &ws).unwrap(),
-        ResyncOutcome::Applied {
-            written: vec![META.to_string()]
-        }
+        ResyncOutcome::StampRecovered { floor: None }
     );
     assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META]);
     let meta = meta_json(&ws);

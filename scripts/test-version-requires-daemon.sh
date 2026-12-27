@@ -115,18 +115,21 @@ check "T1: every other key is kept" \
 check "T1: the output says so" "$(printf '%s' "$out" | grep -c 'requires_daemon raised to 0.20.189')" "1"
 
 # T2: a floor at or above the constant is kept, never lowered.
-for recorded in 0.20.189 0.20.193; do
-  dir="$(make_repo "$CONSTANT" "{\"loom_version\": \"1.0.0\", \"requires_daemon\": \"$recorded\"}")"
+for recorded in 0.20.189 0.20.193 v0.20.193 ' 0.20.193 ' '  v00.020.0189  ' \
+  $'\t\u00a0v0.20.193\u2003\n' 0.20.18446744073709551615; do
+  dir="$(make_repo "$CONSTANT" "$(jq -cn --arg floor "$recorded" \
+    '{loom_version:"1.0.0", requires_daemon:$floor}')")"
   out="$(run_set "$dir" 1.0.1)"
   check "T2 ($recorded): the bump succeeds" "$?" "0"
   check "T2 ($recorded): the floor is not lowered" "$(stamp "$dir")" \
-    "{\"loom_version\":\"1.0.1\",\"requires_daemon\":\"$recorded\"}"
+    "$(jq -cn --arg floor "$recorded" '{loom_version:"1.0.1", requires_daemon:$floor}')"
   check "T2 ($recorded): nothing claims a raise" "$(printf '%s' "$out" | grep -c 'raised to')" "0"
 done
 
 # T3: no floor on record (a stamp from before the contract) is written.
 for missing in '{"loom_version": "1.0.0"}' '{"loom_version": "1.0.0", "requires_daemon": null}' \
-  '{"loom_version": "1.0.0", "requires_daemon": ""}'; do
+  '{"loom_version": "1.0.0", "requires_daemon": ""}' \
+  '{"loom_version": "1.0.0", "requires_daemon": "0.20.18446744073709551616"}'; do
   dir="$(make_repo "$CONSTANT" "$missing")"
   run_set "$dir" 1.0.1 > /dev/null
   check "T3 ($missing): the floor is written" "$(stamp "$dir")" '{"loom_version":"1.0.1","requires_daemon":"0.20.189"}'
@@ -160,6 +163,22 @@ real_constant="$(sed -n 's/^pub const REQUIRES_DAEMON: &str = "\([0-9][0-9.]*\)"
   "$REPO_ROOT/loom-daemon/src/install_compat.rs")"
 check "T6: the real tree's constant is read" "$real" "$real_constant"
 check "T6: and it is a version" "$([[ "$real" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo yes || echo no)" "yes"
+
+# T7: main's stamp keeps the last release's floor while the next patch is
+# still provisional. The real post-merge bump publishes that new minimum.
+dir="$(make_repo 'pub const REQUIRES_DAEMON: &str = "1.0.1";' \
+  '{"loom_version":"1.0.0","requires_daemon":"0.20.189"}')"
+check_status=0
+bash "$dir/scripts/version.sh" check || check_status=$?
+check "T7: pre-release version check passes" "$check_status" "0"
+check "T7: the released floor is still recorded" "$(stamp "$dir")" \
+  '{"loom_version":"1.0.0","requires_daemon":"0.20.189"}'
+(
+  cd "$dir"
+  PATH="$STUB_BIN:$PATH" bash scripts/version.sh bump patch > /dev/null
+)
+check "T7: the patch bump publishes the new floor" "$(stamp "$dir")" \
+  '{"loom_version":"1.0.1","requires_daemon":"1.0.1"}'
 
 echo
 if [ "$failed" -gt 0 ]; then

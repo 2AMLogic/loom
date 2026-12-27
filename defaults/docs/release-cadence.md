@@ -453,7 +453,8 @@ them, whoever writes the stamp:
   older resync left behind, or none at all. Without that repair such a
   workspace is `W0` for good while a daemon between the recorded floor and
   the payload's clears the compatibility check and is dispatched into files
-  it cannot run; that is the hole #17966's `facts_unread` went through.
+  it cannot run. This failure mode could explain #17966's `facts_unread`;
+  the affected worker's prompt source and dispatch decision were unverified.
 - `resync-installed.sh` rewrites it from the source tree's
   `install_compat.rs` on every run, a run that changed nothing included
   (#11680).
@@ -479,10 +480,12 @@ Two things follow for a PR that raises `REQUIRES_DAEMON`:
   window is one in which `main`'s files need a daemon no release has, which
   no stamp can express without that hold. A hand raise is for a published
   release the fleet already runs.
-- The regression check that this repo's stamp covers what its shipped prompts
-  need is #17966's, beside `REQUIRES_DAEMON`'s own unit tests; the copied
-  workspace's repair above is tested on its own, in `payload_tests.rs` and
-  the workspace resync tests, against a synthetic payload.
+- The source stamp test beside `REQUIRES_DAEMON`'s unit tests requires the
+  published Champion recency minimum at all times. It also requires the
+  full `REQUIRES_DAEMON` claim, with an exception for exactly the next patch.
+  Once the version bump reaches that patch, the test requires the raised
+  floor in the stamp. If main moves after the bump is computed, the publish
+  job checks that the floor's source file still matches before reusing the bump.
 
 The `Compatibility contract across adjacent releases` step of CI's
 `Install Surface Checks` job (`loom-daemon install-compat check`) proves both

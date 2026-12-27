@@ -927,6 +927,61 @@ fn a_stale_floor_over_the_payloads_files_is_raised_in_one_metadata_only_commit()
     assert_eq!(fx.forge.calls.borrow().len(), calls, "no repeated claim");
 }
 
+#[test]
+fn a_stale_floor_is_committed_with_other_metadata_repairs() {
+    for pending in [false, true] {
+        let fx = Fixture::new(Seed {
+            version: "0.19.800",
+            ..copied(Some(STALE_FLOOR))
+        });
+        let retired = ".loom/scripts/classify-capacity-defer.sh";
+        fx.push_from_seed("record stale metadata", |seed| {
+            let mut meta = origin_metadata(&fx);
+            meta["installed_files"] = json!([retired]);
+            if pending {
+                meta["resync_pending"] = RUNNING.into();
+            }
+            assert!(!seed.join(retired).exists());
+            write(&seed.join(INSTALL_METADATA_PATH), &meta.to_string());
+        });
+        let host = Host::new(&fx, "host-a");
+        let before = fx.origin_head();
+        let old_stamp = origin_metadata(&fx);
+
+        let check = host.pass_with(Mode::Check, &|| Ok(()), None);
+        assert_eq!(only(&check).state, WState::W1);
+        assert_eq!(only(&check).floor, (!pending).then_some(v(REQUIRED)));
+        assert_eq!(fx.origin_head(), before);
+        assert!(fx.forge.calls.borrow().is_empty());
+
+        let pass = host.pass();
+        let head = fx.origin_head();
+        assert_ne!(head, before);
+        assert_eq!(changed_paths(&fx, &before, &head), [INSTALL_METADATA_PATH]);
+        let stamp = origin_metadata(&fx);
+        assert_eq!(stamp["requires_daemon"], REQUIRED);
+        assert_eq!(stamp["installed_files"], json!([]));
+        assert!(stamp.get("resync_pending").is_none());
+        let expected_version = if pending { RUNNING } else { "0.19.800" };
+        assert_eq!(stamp["loom_version"], expected_version);
+        assert_eq!(only(&pass).installed.as_deref(), Some(expected_version));
+        assert_eq!(only(&pass).requires_daemon.as_deref(), Some(REQUIRED));
+        assert_eq!(only(&pass).state, WState::W0);
+        if !pending {
+            let mut expected = old_stamp;
+            expected["requires_daemon"] = REQUIRED.into();
+            expected["installed_files"] = json!([]);
+            assert_eq!(stamp, expected);
+        }
+
+        let calls = fx.forge.calls.borrow().len();
+        let next = Host::new(&fx, "host-b").pass();
+        assert_eq!(only(&next).state, WState::W0);
+        assert_eq!(fx.origin_head(), head);
+        assert_eq!(fx.forge.calls.borrow().len(), calls, "no repeated claim");
+    }
+}
+
 /// The pre-contract stamp (#10716's migration case) over matching files: no
 /// floor on record is no claim, so the payload's is written and nothing
 /// else. The old `loom_version` stays, and the workspace is W0 for good.
