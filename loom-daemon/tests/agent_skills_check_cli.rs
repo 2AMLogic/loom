@@ -183,6 +183,7 @@ fn an_orphan_that_only_quotes_the_marker_is_kept() {
         (skill.join("references/fenced.md"), format!("# Notes\n\n```\n{marker}\n```\n")),
         (skill.join("references/midline.md"), format!("see {marker} here\n")),
         (skill.join("references/indented.md"), format!("  {marker}\n")),
+        (skill.join("references/SKILL.md"), format!("---\nname: mine\n---\n{marker}\n")),
         (
             defaults.join(".agents/skills/loom-gone/SKILL.md"),
             format!("---\nname: loom-gone\n---\n# Mine\n\n```\n{marker}\n```\n"),

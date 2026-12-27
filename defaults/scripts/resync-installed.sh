@@ -2694,11 +2694,11 @@ retire_agent_skill_file() {
     return 1
 }
 
-# agent_skill_is_generated <SKILL.md|anything else>  (stdin: a file's bytes)
+# agent_skill_is_generated <path within its skill dir>  (stdin: a file's bytes)
 #   Succeed only when the bytes have the shape the generator writes, which is
 #   what proves an installed file Loom's before it is removed (#17962): the
 #   marker is a WHOLE LINE where the generator puts it -- line 1 of a page
-#   (any file beside a skill that is not its SKILL.md), and the first line
+#   (any file under a skill dir that is not the dir's own SKILL.md), and the first line
 #   after the closed frontmatter of a SKILL.md (`---` on line 1, closing on
 #   the next `---` line). A file that only quotes the marker, in a fence or
 #   mid-line, is the consumer's. One trailing CR ends a line, so a CRLF
@@ -2711,21 +2711,22 @@ retire_agent_skill_file() {
 #   can be judged without a checkout; a caller redirects the file in with
 #   stderr silenced first, which makes an unreadable file a quiet failure.
 #   land-resync-commit.sh and the Doctor/Judge resync classifier carry this
-#   rule too: none of them may retire on less.
+#   rule too: none of them may retire on less. Strings are compared with `[`,
+#   which, unlike `[[`, stays case-sensitive under a caller's `nocasematch`.
 agent_skill_is_generated() {
     local kind="$1" line="" closed=0 found=1
     LC_ALL=C tr '\000' '\001' | {
         IFS= read -r line || true
-        if [[ "$kind" != SKILL.md ]]; then
-            [[ "${line%$'\r'}" == "$AGENT_SKILL_MARKER" ]] && found=0
-        elif [[ "${line%$'\r'}" == "---" ]]; then
+        if [ "$kind" != SKILL.md ]; then
+            [ "${line%$'\r'}" = "$AGENT_SKILL_MARKER" ] && found=0
+        elif [ "${line%$'\r'}" = "---" ]; then
             while IFS= read -r line || [[ -n "$line" ]]; do
                 line="${line%$'\r'}"
                 if [[ "$closed" -eq 1 ]]; then
-                    [[ "$line" == "$AGENT_SKILL_MARKER" ]] && found=0
+                    [ "$line" = "$AGENT_SKILL_MARKER" ] && found=0
                     break
                 fi
-                [[ "$line" == "---" ]] && closed=1
+                [ "$line" = "---" ] && closed=1
             done
         fi
         cat > /dev/null # drain: an early exit would SIGPIPE the producer
@@ -2798,7 +2799,9 @@ retire_agent_skills() {
             agent_skill_is_shipped "$rel" && continue
             # Tracked but not on disk (sparse checkout) is not absent.
             agent_skill_is_tracked "$rel" && continue
-            agent_skill_is_generated "${rel##*/}" 2>/dev/null < "$f" || continue
+            # The skill's own SKILL.md is the pass below; one deeper is a page.
+            [ "$rel" = "$name/SKILL.md" ] && continue
+            agent_skill_is_generated "${rel#*/}" 2>/dev/null < "$f" || continue
             retire_agent_skill_file "$f" "$rel" "retired generated skill file, #17871" || continue
             # Up to, never including, the skill dir: a skill that still ships
             # keeps its directory.
@@ -2808,7 +2811,7 @@ retire_agent_skills() {
                 rmdir "$p" 2>/dev/null || break
                 p="$(dirname "$p")"
             done
-        done < <(find "$d" -type f ! -name SKILL.md -print0 2>/dev/null | sort -z)
+        done < <(find "$d" -type f -print0 2>/dev/null | sort -z)
 
         agent_skill_source_contains "$src_dir" "$name" && continue
         dst="$d/SKILL.md"

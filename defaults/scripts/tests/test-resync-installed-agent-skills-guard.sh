@@ -540,6 +540,24 @@ else
     fail "(#17962) second resync not idempotent; out=$OUT2"
 fi
 
+# A nested SKILL.md is a page (marker on line 1), not a skill entry point, and
+# a caller's `nocasematch` does not make an uppercase marker Loom's.
+printf -- '---\nname: mine\n---\n%s\n' "$MARK" > "$S12/loom-foo/references/SKILL.md"
+printf '%s\n' "$MARK" | tr '[:lower:]' '[:upper:]' > "$S12/loom-foo/references/upper.md"
+OUT="$(cd "$REPO12" && bash -O nocasematch "$SCRIPT" 2>&1)"
+if [[ -f "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-foo/references/upper.md" ]]; then
+    pass "(#17962) a nested frontmatter SKILL.md and an uppercase marker survive, also under nocasematch"
+else
+    fail "(#17962) a nested SKILL.md or an uppercase marker was retired; out=$OUT"
+fi
+printf '%s\n' "$MARK" > "$S12/loom-foo/references/SKILL.md"
+OUT="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"
+if [[ ! -e "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-foo/SKILL.md" ]]; then
+    pass "(#17962) a nested SKILL.md with the marker on line 1 retires as a page"
+else
+    fail "(#17962) a generated page named SKILL.md was kept; out=$OUT"
+fi
+
 # --- summary ------------------------------------------------------------
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"

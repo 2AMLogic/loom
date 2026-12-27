@@ -109,7 +109,10 @@ impl AgentSkillsArgs {
             agent_skills::find_orphans(&defaults_dir, &skills).map_err(|e| anyhow::anyhow!(e))?;
         for orphan in orphans {
             let generated = fs::read_to_string(&orphan).is_ok_and(|content| {
-                agent_skills::is_generated(&content, agent_skills::MarkerSite::of(&orphan))
+                agent_skills::is_generated(
+                    &content,
+                    agent_skills::MarkerSite::of(&skills_root, &orphan),
+                )
             });
             if !generated {
                 continue;

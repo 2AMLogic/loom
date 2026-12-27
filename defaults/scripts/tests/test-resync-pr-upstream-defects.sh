@@ -879,6 +879,7 @@ quote_shape() {
         inside)   printf -- '---\n%s\n---\n# Mine\n' "$MARKER" ;;
         genuine)  printf -- '---\nname: loom-old\n---\n%s\nskill\n' "$MARKER" ;;
         crlf)     printf -- '---\r\nname: loom-old\r\n---\r\n%s\r\nskill\r\n' "$MARKER" ;;
+        upper)    quote_shape genuine | LC_ALL=C sed 's/loom-managed-skill/LOOM-MANAGED-SKILL/' ;;
         noeol)    printf -- '---\nname: loom-old\n---\n%s' "$MARKER" ;;
         # NUL after every byte, as UTF-16LE encodes ASCII: no literal marker.
         utf16)    quote_shape genuine | LC_ALL=C sed 's/./&~/g' | LC_ALL=C tr '~' '\000' ;;
@@ -917,7 +918,7 @@ done
 INSTALLER_MARKER="$(sed -n '/^AGENT_SKILL_MARKER=/p' "$RESYNC")"
 LANDING_MARKER="$(sed -n '/^AGENT_SKILL_MARKER=/p' "$LAND_RESYNC")"
 [[ -n "$INSTALLER_MARKER" && -n "$LANDING_MARKER" ]] || { echo "FATAL: could not read AGENT_SKILL_MARKER from every script" >&2; exit 1; }
-for shape in fence midline bare unclosed inside genuine crlf noeol utf16 nul; do
+for shape in fence midline bare unclosed inside genuine crlf noeol utf16 nul upper; do
     a="$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape "$shape" | agent_skill_is_generated SKILL.md && echo yes || echo no)"
     b="$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; quote_shape "$shape" | generated_skill_md && echo yes || echo no)"
     c="$(eval "$CLASSIFIER_GENERATED"; quote_shape "$shape" | _resync_generated_skill_md && echo yes || echo no)"
@@ -929,6 +930,10 @@ assert_eq no "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_sha
 for shape in noeol:yes utf16:no nul:no; do
     assert_eq "${shape#*:}" "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape "${shape%:*}" | agent_skill_is_generated SKILL.md && echo yes || echo no)" "the installer's answer on ${shape%:*}, as the native predicate gives it"
 done
+# A caller's `nocasematch` must not widen the marker comparison.
+assert_eq no "$(shopt -s nocasematch; eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; quote_shape upper | agent_skill_is_generated SKILL.md && echo yes || echo no)" "the installer rejects an uppercase marker under nocasematch"
+assert_eq no "$(shopt -s nocasematch; eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; quote_shape upper | generated_skill_md && echo yes || echo no)" "the landing script rejects an uppercase marker under nocasematch"
+assert_eq no "$(shopt -s nocasematch; eval "$CLASSIFIER_GENERATED"; quote_shape upper | _resync_generated_skill_md && echo yes || echo no)" "the classifier rejects an uppercase marker under nocasematch"
 # A blob far larger than any pipe buffer: the reader stops deciding after the
 # marker, and must still not kill its producer with SIGPIPE under pipefail.
 big_shape() { quote_shape genuine; head -c 1048576 /dev/zero | LC_ALL=C tr '\000' 'x'; }

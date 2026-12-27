@@ -689,7 +689,7 @@ fn stage_skills(
                 continue;
             };
             let rel = rel.to_string_lossy();
-            if generated.contains(rel.as_ref()) || !is_generated_skill_file(file) {
+            if generated.contains(rel.as_ref()) || !is_generated_skill_file(&root, file) {
                 continue;
             }
             fs::remove_file(file).map_err(|e| format!("remove {}: {e}", file.display()))?;
@@ -716,11 +716,11 @@ fn regular_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Loom generated this file (a `SKILL.md` or a page beside it), and nobody
 /// detached it since: it carries the marker as a whole line where the
 /// generator writes it ([`agent_skills::is_generated`]).
-fn is_generated_skill_file(path: &Path) -> bool {
+fn is_generated_skill_file(skills_root: &Path, path: &Path) -> bool {
     fs::read(path).is_ok_and(|bytes| {
         agent_skills::is_generated(
             &String::from_utf8_lossy(&bytes),
-            agent_skills::MarkerSite::of(path),
+            agent_skills::MarkerSite::of(skills_root, path),
         )
     })
 }

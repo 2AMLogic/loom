@@ -297,19 +297,20 @@ _resync_agents_hooks_wiring() {
 # consumer's, and the installer never removes it. One trailing CR ends a line,
 # so a CRLF copy still qualifies, and a final line needs no LF. NUL is mapped
 # to a byte that matches nothing (`read` would drop it), and stdin is drained
-# so a large blob's producer is not killed by SIGPIPE under pipefail.
+# so a large blob's producer is not killed by SIGPIPE under pipefail. `[`, not
+# `[[`, so a caller's `nocasematch` cannot loosen a comparison.
 _resync_generated_skill_md() {
   local line="" closed=0 found=1
   LC_ALL=C tr '\000' '\001' | {
     IFS= read -r line || true
-    if [[ "${line%$'\r'}" == "---" ]]; then
+    if [ "${line%$'\r'}" = "---" ]; then
       while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         if [[ "$closed" -eq 1 ]]; then
-          [[ "$line" == '<!-- loom-managed-skill -->' ]] && found=0
+          [ "$line" = '<!-- loom-managed-skill -->' ] && found=0
           break
         fi
-        [[ "$line" == "---" ]] && closed=1
+        [ "$line" = "---" ] && closed=1
       done
     fi
     cat > /dev/null # drain: an early exit would SIGPIPE the producer

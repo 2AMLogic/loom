@@ -2337,9 +2337,8 @@ form the shell resync accepts (`.agents/skills/loom-<name>/SKILL.md` or
 directory, is left alone. A file the repo's ignore rules exclude is never
 committed.
 
-Removing a dropped skill is something only the daemon resync does (the shell
-resync never removes one), and it goes by the marker, not by who wrote the
-file: a copy of a Loom skill kept under another `loom-<name>/` directory with
+Both the daemon resync and the shell resync remove a dropped skill, and each
+goes by the marker, not by who wrote the file: a copy of a Loom skill kept under another `loom-<name>/` directory with
 the marker line still right after its frontmatter is removed on the next
 resync; a file that merely quotes the marker, in a fence or mid-line, is kept
 (#17962). To keep a customised

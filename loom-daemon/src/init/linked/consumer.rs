@@ -494,6 +494,18 @@ fn previously_installed(workspace: &Path) -> HashSet<String> {
 /// quotes the marker is the consumer's and stays.
 fn marker_skills(workspace: &Path) -> Vec<(PathBuf, String)> {
     let root = workspace.join(SKILLS);
+    let mut files = skill_files(workspace);
+    files.retain(|(file, _)| {
+        let site = crate::agent_skills::MarkerSite::of(&root, file);
+        fs::read_to_string(file).is_ok_and(|text| crate::agent_skills::is_generated(&text, site))
+    });
+    files
+}
+
+/// Every file under a `.agents/skills/loom-<name>/` directory, with its
+/// repo-relative path.
+fn skill_files(workspace: &Path) -> Vec<(PathBuf, String)> {
+    let root = workspace.join(SKILLS);
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&root) else {
         return out;
@@ -511,17 +523,9 @@ fn marker_skills(workspace: &Path) -> Vec<(PathBuf, String)> {
         let mut files = Vec::new();
         collect_files(&dir, &mut files);
         for file in files {
-            let site = crate::agent_skills::MarkerSite::of(&file);
-            let generated = fs::read_to_string(&file)
-                .is_ok_and(|text| crate::agent_skills::is_generated(&text, site));
-            if generated {
-                let rel = format!(
-                    "{SKILLS}/{}/{}",
-                    name,
-                    file.strip_prefix(&dir).unwrap_or(&file).display()
-                );
-                out.push((file, rel));
-            }
+            let rel =
+                format!("{SKILLS}/{}/{}", name, file.strip_prefix(&dir).unwrap_or(&file).display());
+            out.push((file, rel));
         }
     }
     out
@@ -712,13 +716,36 @@ fn apply(
         .into_iter()
         .map(|(_, rel)| rel)
         .collect();
+    // The skill files that are the consumer's now. The pass below overwrites
+    // any that merely quotes the marker, after which it would pass for Loom's
+    // and be removed, uncommitted edits and all.
+    let theirs: Vec<(PathBuf, String, Vec<u8>)> = skill_files(workspace)
+        .into_iter()
+        .filter(|(file, rel)| {
+            !held_skills.contains(rel) && fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+        })
+        .map(|(file, rel)| {
+            let bytes =
+                fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            Ok((file, rel, bytes))
+        })
+        .collect::<Result<_, String>>()?;
 
     let loom = workspace.join(".loom");
     fs::create_dir_all(&loom).map_err(|e| format!("cannot create {}: {e}", loom.display()))?;
     merge_config_file(defaults, &loom, mode, &mut report.init)?;
     install_config_dir_files(defaults, &loom, &mut report.init)?;
-    setup_repository_scaffolding(workspace, defaults, force, &mut report.init)
-        .map_err(|e| format!("cannot write the consumer-owned files: {e}"))?;
+    let scaffolded = setup_repository_scaffolding(workspace, defaults, force, &mut report.init);
+    // Put back before looking at the result: a pass that failed part-way may
+    // already have written over one.
+    for (file, rel, before) in theirs {
+        if fs::read(&file).ok().as_ref() != Some(&before) {
+            fs::write(&file, &before)
+                .map_err(|e| format!("cannot restore {}: {e}", file.display()))?;
+            forget(&mut report.init, &rel);
+        }
+    }
+    scaffolded.map_err(|e| format!("cannot write the consumer-owned files: {e}"))?;
     update_gitignore(workspace)?;
 
     for (file, before) in omitted {

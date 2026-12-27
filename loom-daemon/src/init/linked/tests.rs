@@ -622,6 +622,12 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         format!("# Note\n\nThe installer keys on\n\n```\n{}\n```\n", crate::agent_skills::MARKER);
     fs::write(&quoted, &quoted_text).unwrap();
     commit(&ws);
+    // The same prose as an uncommitted edit at a path the release ships: the
+    // scaffolding pass must not turn it into a file that then passes for Loom's.
+    let skill = ".agents/skills/loom-builder/SKILL.md";
+    let edited = ".agents/skills/loom-judge/SKILL.md";
+    assert!(ws.join(edited).is_file(), "fixture ships {edited}");
+    fs::write(ws.join(edited), &quoted_text).unwrap();
     let host_before = snapshot(&fx.root);
 
     let report =
@@ -642,6 +648,11 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         "every payload directory that held a copy"
     );
 
+    assert_eq!(read(&ws.join(edited)), quoted_text, "the local edit survives");
+    for list in [&report.removed, &report.init.updated, &report.init.removed] {
+        assert!(!list.iter().any(|p| p == edited), "{edited} is reported changed: {list:?}");
+    }
+
     // Loom's unmodified copies go.
     for path in [
         ".loom/README.md",
@@ -655,17 +666,11 @@ fn copy_to_linked_removes_the_payload_copies_and_keeps_what_the_consumer_owns() 
         assert!(report.removed.iter().any(|p| p == path), "{path} is reported removed");
     }
     assert!(
-        report
-            .removed
-            .iter()
-            .any(|p| p == ".agents/skills/loom-builder/SKILL.md"),
+        report.removed.iter().any(|p| p == skill),
         "the materialized skills are reported removed: {:?}",
         report.removed
     );
-    assert!(
-        !ws.join(".agents/skills/loom-builder/SKILL.md").exists(),
-        "the materialized skill copy is gone"
-    );
+    assert!(!ws.join(skill).exists(), "the materialized skill copy is gone");
     assert!(
         !report
             .removed

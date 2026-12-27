@@ -63,10 +63,17 @@ pub enum MarkerSite {
 }
 
 impl MarkerSite {
-    /// The site of the file at `path`, by its file name alone.
+    /// The site of the file at `path` under the skills directory
+    /// `skills_root`, by its role: only `<skill>/SKILL.md` is a skill's entry
+    /// point. A `SKILL.md` deeper down (`<skill>/references/SKILL.md`) is a
+    /// page like any other.
     #[must_use]
-    pub fn of(path: &Path) -> Self {
-        if path.file_name().is_some_and(|name| name == "SKILL.md") {
+    pub fn of(skills_root: &Path, path: &Path) -> Self {
+        let within_skill = path
+            .strip_prefix(skills_root)
+            .ok()
+            .map(|rel| rel.components().skip(1).collect::<PathBuf>());
+        if within_skill.is_some_and(|rest| rest == Path::new("SKILL.md")) {
             Self::SkillMd
         } else {
             Self::Page
@@ -1514,16 +1521,18 @@ claude --print '/loom:sweep 42'
     }
 
     #[test]
-    fn marker_site_is_the_file_name() {
-        for path in [".agents/skills/loom-x/SKILL.md", "SKILL.md", "sub/SKILL.md"] {
-            assert_eq!(MarkerSite::of(Path::new(path)), MarkerSite::SkillMd, "{path}");
-        }
-        for path in [
-            ".agents/skills/loom-x/references/a.md",
+    fn marker_site_is_the_role_under_the_skills_directory() {
+        let root = Path::new("/w/.agents/skills");
+        let site = |rel: &str| MarkerSite::of(root, &root.join(rel));
+        assert_eq!(site("loom-x/SKILL.md"), MarkerSite::SkillMd);
+        for rel in [
+            "loom-x/references/a.md",
+            "loom-x/references/SKILL.md",
             "loom-x/NOTES.md",
-            "skill.md",
+            "loom-x/skill.md",
+            "SKILL.md",
         ] {
-            assert_eq!(MarkerSite::of(Path::new(path)), MarkerSite::Page, "{path}");
+            assert_eq!(site(rel), MarkerSite::Page, "{rel}");
         }
     }
 

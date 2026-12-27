@@ -289,6 +289,8 @@ fn a_file_that_only_quotes_the_marker_is_never_removed() {
         (page("fenced"), format!("# Notes\n\n```\n{marker}\n```\n")),
         (page("midline"), format!("see {marker} in SKILL.md\n")),
         (page("indented"), format!("  {marker}\n")),
+        // Named like an entry point, but a page: it needs line 1.
+        (page("SKILL"), format!("---\nname: mine\n---\n{marker}\n")),
         (
             ".agents/skills/loom-builder/NOTES.md".to_string(),
             format!("{marker}: ours, mid-line\n"),
@@ -348,7 +350,10 @@ fn every_file_the_generator_writes_proves_generated() {
         assert!(
             crate::agent_skills::is_generated(
                 &skill.content,
-                crate::agent_skills::MarkerSite::of(&skill.out_path)
+                crate::agent_skills::MarkerSite::of(
+                    &defaults.join(".agents/skills"),
+                    &skill.out_path
+                )
             ),
             "{}",
             skill.out_path.display()
