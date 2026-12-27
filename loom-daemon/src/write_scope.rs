@@ -310,6 +310,67 @@ pub(crate) fn is_managed(checkout: &Path, checkout_origin: Option<&str>, repo: &
         })
 }
 
+/// Where a `gh pr merge` a command line would execute is aimed, as far as
+/// this installation can say without a forge call (#17950).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeTarget {
+    /// The `owner/repo`, which this installation manages ([`is_managed`]),
+    /// and how the merge was aimed at it.
+    Managed { nwo: String, via: String },
+    /// The `owner/repo`, which it does not.
+    Unmanaged { nwo: String, via: String },
+    /// Could not be worked out: a non-literal `cd` or `--repo`, a directory
+    /// with no readable remote, or a merge whose directory could not be
+    /// followed.
+    Unknown,
+}
+
+/// The [`MergeTarget`] of every `gh pr merge` in `command`, in source order;
+/// empty when it executes none. `cwd` is the directory the command starts in.
+///
+/// The repository is what `gh` would resolve there ([`target::gh_target`]) or
+/// what `--repo` names, and whether it is managed is [`is_managed`]: the rule
+/// `merge-pr.sh` is held to, so the guard's message and the script's refusal
+/// never disagree on a target. No permission is probed; only the message is
+/// chosen here, the merge is denied either way.
+pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
+    use crate::role_tool_policy::command_match::MergeAim;
+    let home = std::env::var("HOME").ok();
+    let gh_repo = std::env::var("GH_REPO").ok();
+    let session = checkout_root(cwd);
+    let session_origin = target::origin_nwo(&target::read_remotes(&session));
+    crate::role_tool_policy::command_match::merge_aims(command, home.as_deref(), cwd)
+        .into_iter()
+        .map(|aim| match aim {
+            MergeAim::Repo(text) => {
+                let Some(nwo) = target::nwo_from_repo_arg(&text) else {
+                    return MergeTarget::Unknown;
+                };
+                classify_target(&session, session_origin.as_deref(), &nwo, format!("--repo {text}"))
+            }
+            MergeAim::Dir(path) => {
+                let remotes = target::read_remotes(&path);
+                let Some(t) = target::gh_target(&remotes, gh_repo.as_deref()) else {
+                    return MergeTarget::Unknown;
+                };
+                let via = format!("from {} via {}", path.display(), t.via);
+                let origin = target::origin_nwo(&remotes);
+                classify_target(&path, origin.as_deref(), &t.nwo, via)
+            }
+            MergeAim::Unknown => MergeTarget::Unknown,
+        })
+        .collect()
+}
+
+fn classify_target(checkout: &Path, origin: Option<&str>, nwo: &str, via: String) -> MergeTarget {
+    let nwo = nwo.to_string();
+    if is_managed(checkout, origin, &nwo) {
+        MergeTarget::Managed { nwo, via }
+    } else {
+        MergeTarget::Unmanaged { nwo, via }
+    }
+}
+
 /// The Loom checkout containing `dir` (a linked worktree resolves to its main
 /// checkout, which carries the same remotes), or `dir` itself.
 fn checkout_root(dir: &Path) -> PathBuf {

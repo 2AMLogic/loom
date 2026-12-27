@@ -1991,6 +1991,186 @@ unset _wf_masker_out
 echo ""
 
 # =========================================================================
+# Merge aimed at an unmanaged repository (#17950)
+# =========================================================================
+# merge-pr.sh refuses a repository this installation does not manage (the
+# write scope of #9548), so for a merge aimed at one the redirect above sends
+# the agent to a tool that always says no. When every merge in the command is
+# aimed at an unmanaged repository -- by a literal `cd`, or by --repo / -R --
+# the hook names the target and points at the operator instead. Anything else
+# keeps the redirect exactly as it is: a managed target, one that cannot be
+# worked out (a `cd` or --repo the shell builds, a directory with no origin),
+# several merges whose aims differ, a daemon without the verb. The merge is
+# denied either way; only the message changes. The question is answered by
+# `loom-daemon command-analysis gh-pr-merge-target`, which CI's daemon has;
+# with a daemon that lacks it the rows that name a target keep the redirect.
+UMA_DIR="$(mktemp -d)"
+UMA_OTHER="$UMA_DIR/other"
+git init -q "$UMA_OTHER"
+git -C "$UMA_OTHER" remote add origin https://github.com/someone/other.git
+UMA_BARE="$UMA_DIR/bare"
+git init -q "$UMA_BARE"
+# The registry names one workspace. With none registered at all every
+# checkout counts as managed (is_managed's fallback), and nothing is
+# "unmanaged" -- not the shape under test, and not a host with Loom on it.
+printf '{"version":1,"workspaces":[{"root":"%s","weight":1}]}\n' "$REPO_ROOT" > "$UMA_DIR/workspaces.json"
+
+run_guard_uma() {
+    local cmd="$1"
+    local output
+    output=$(make_input "$cmd" "$REPO_ROOT" | LOOM_WORKSPACES_PATH="$UMA_DIR/workspaces.json" "$GUARD" 2>&1) || true
+    echo "$output"
+}
+
+# Assert the hook denies a command with the usual merge-pr.sh redirect and
+# no word of an unmanaged target.
+assert_merge_redirected() {
+    local description="$1"
+    local cmd="$2"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_uma "$cmd")
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$reason" | grep -q 'merge-pr\.sh' && ! echo "$reason" | grep -q 'unmanaged'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny with the merge-pr.sh redirect only"
+        echo -e "       Got: $output"
+    fi
+}
+
+# Assert the hook denies a command as a merge aimed at an unmanaged
+# repository: it names the target, asks for the operator, and recommends no
+# script. With a daemon that lacks the verb the redirect is what holds.
+assert_merge_unmanaged() {
+    local description="$1"
+    local cmd="$2"
+    local nwo="$3"
+    TOTAL=$((TOTAL + 1))
+    local output reason
+    output=$(run_guard_uma "$cmd")
+    reason=$(echo "$output" | jq -r '.hookSpecificOutput.permissionDecisionReason // empty' 2>/dev/null)
+    if [[ "$UMA_MODE" != native ]]; then
+        if echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1; then
+            PASS=$((PASS + 1))
+            echo -e "  ${GREEN}PASS${NC}: $description [daemon without gh-pr-merge-target: denied by the redirect]"
+        else
+            FAIL=$((FAIL + 1))
+            echo -e "  ${RED}FAIL${NC}: $description"
+            echo -e "       Command: $cmd"
+            echo -e "       Expected: deny"
+            echo -e "       Got: $output"
+        fi
+    elif echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+         echo "$reason" | grep -q 'BLOCKED \[gh-pr-merge-unmanaged\]' && \
+         echo "$reason" | grep -qF "$nwo" && \
+         echo "$reason" | grep -q 'ask the operator' && \
+         ! echo "$reason" | grep -q 'merge-pr\.sh'; then
+        PASS=$((PASS + 1))
+        echo -e "  ${GREEN}PASS${NC}: $description"
+    else
+        FAIL=$((FAIL + 1))
+        echo -e "  ${RED}FAIL${NC}: $description"
+        echo -e "       Command: $cmd"
+        echo -e "       Expected: deny naming $nwo, no merge-pr.sh"
+        echo -e "       Got: $output"
+    fi
+}
+
+echo "--- merge aimed at an unmanaged repository (#17950) ---"
+UMA_RC=0
+LOOM_WORKSPACES_PATH="$UMA_DIR/workspaces.json" "$MERGE_DAEMON_BIN" command-analysis gh-pr-merge-target \
+    --command 'gh pr merge 1 --repo none-such-17950/none' --cwd "$REPO_ROOT" >/dev/null 2>&1 || UMA_RC=$?
+if [[ $UMA_RC -eq 0 ]]; then
+    UMA_MODE=native
+elif [[ "${LOOM_REQUIRE_NATIVE_DAEMON:-0}" == "1" ]]; then
+    echo -e "${RED}LOOM_REQUIRE_NATIVE_DAEMON=1 but '$MERGE_DAEMON_BIN command-analysis gh-pr-merge-target' does not answer${NC}" >&2
+    rm -rf "$UMA_DIR"
+    exit 2
+else
+    UMA_MODE=fallback
+fi
+
+# A merge aimed at an unmanaged repository, by cd or by --repo.
+assert_merge_unmanaged "A merge after cd into an unmanaged repository names the target" \
+    "cd $UMA_OTHER && gh pr merge 1" "someone/other"
+assert_merge_unmanaged "A merge after a semicolon-chained cd into an unmanaged repository names the target" \
+    "cd $UMA_OTHER; gh pr merge 1 --squash" "someone/other"
+assert_merge_unmanaged "A merge in a subshell that cd'd into an unmanaged repository names the target" \
+    "( cd $UMA_OTHER && gh pr merge 1 )" "someone/other"
+assert_merge_unmanaged "A merge with --repo naming an unmanaged repository names the target" \
+    "gh pr merge 1 --repo someone/other" "someone/other"
+assert_merge_unmanaged "A merge with -R naming an unmanaged repository names the target" \
+    "gh pr merge 1 -R someone/other" "someone/other"
+assert_merge_unmanaged "-R before the subcommand names the target" \
+    "gh -R someone/other pr merge 1" "someone/other"
+assert_merge_unmanaged "--repo=value names the target" \
+    "gh pr merge 1 --repo=someone/other" "someone/other"
+assert_merge_unmanaged "A merge in a bash -c payload after an absolute cd names the target" \
+    "bash -c 'cd $UMA_OTHER && gh pr merge 1'" "someone/other"
+assert_merge_unmanaged "Two merges at two unmanaged repositories name both" \
+    "gh pr merge 1 --repo someone/other; gh pr merge 2 -R a/b" "a/b"
+
+# A merge aimed at a managed repository is denied exactly as today.
+assert_merge_redirected "A plain merge from the session's own repository keeps the redirect" \
+    "gh pr merge 1"
+assert_merge_redirected "A merge after cd back into the session's own repository keeps the redirect" \
+    "cd $REPO_ROOT && gh pr merge 1"
+assert_merge_redirected "A merge with --repo naming the session's own repository keeps the redirect" \
+    "gh pr merge 1 --repo 2AMLogic/loom"
+assert_merge_redirected "A subshell's cd into an unmanaged repository does not outlive it: the redirect stands" \
+    "( cd $UMA_OTHER && make ); gh pr merge 1"
+assert_merge_redirected "A pipeline stage's cd does not carry over: the redirect stands" \
+    "cd $UMA_OTHER | cat; gh pr merge 1"
+assert_merge_redirected "A merge for both a managed and an unmanaged repository keeps the redirect" \
+    "gh pr merge 1 --repo someone/other; gh pr merge 2"
+assert_merge_redirected "An unmanaged merge beside one whose aim is unknown keeps the redirect" \
+    "gh pr merge 1 --repo someone/other; gh pr merge 2 --repo \"\$R\""
+
+# A target that cannot be worked out keeps today's denial.
+assert_merge_redirected "A cd built from a variable keeps the redirect" \
+    "cd \"\$DIR\" && gh pr merge 1"
+assert_merge_redirected "A cd built from a substitution keeps the redirect" \
+    "cd \$(repo_dir) && gh pr merge 1"
+assert_merge_redirected "A --repo built from a variable keeps the redirect" \
+    "gh pr merge 1 --repo \"\$R\""
+assert_merge_redirected "A --repo built from a variable wins over a known cd: the redirect stands" \
+    "cd $UMA_OTHER && gh pr merge 1 --repo \"\$R\""
+assert_merge_redirected "A --repo built from a substitution keeps the redirect" \
+    "gh pr merge 1 --repo pre-\$(echo x)/post"
+assert_merge_redirected "An inline GH_REPO assignment keeps the redirect" \
+    "GH_REPO=someone/other gh pr merge 1"
+assert_merge_redirected "A cd into a checkout with no origin keeps the redirect" \
+    "cd $UMA_BARE && gh pr merge 1"
+assert_merge_redirected "A merge piped into a shell after a cd is generated text: the redirect stands" \
+    "cd $UMA_OTHER && echo 'gh pr merge 1' | bash"
+assert_merge_redirected "A merge in a command substitution after a cd has no position: the redirect stands" \
+    "cd $UMA_OTHER && echo \$(gh pr merge 1)"
+
+# The two other denials of this rule are unchanged by it.
+if [[ "$UMA_MODE" == native ]]; then
+    TOTAL=$((TOTAL + 1))
+    UMA_LOGIC_OUT=$(run_guard_uma "$BUDGET_CMD") || true
+    if echo "$UMA_LOGIC_OUT" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && \
+       echo "$UMA_LOGIC_OUT" | grep -q 'analysis-budget\|exceeded the command-analysis budget' && \
+       ! echo "$UMA_LOGIC_OUT" | grep -q 'unmanaged'; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: budget exhaustion is still denied as itself, with no unmanaged word (#17950)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: budget exhaustion is still denied as itself, with no unmanaged word (#17950)"
+    fi
+fi
+unset UMA_LOGIC_OUT
+
+rm -rf "$UMA_DIR"
+
+echo ""
+
+# =========================================================================
 # Disk-wide find (#17847)
 # =========================================================================
 # The rule is answered by `loom-daemon command-analysis disk-wide-find`. With

@@ -1193,7 +1193,7 @@ fn budget_exhausting_command(first_item: &str) -> String {
 fn gh_pr_merge_hits(command: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     reset_generated_text_budget();
-    analyze_str(command, None, 0, &mut hits);
+    analyze_str(command, None, &Dir::Unknown, 0, &mut hits);
     hits.retain(|h| h.capability == GH_PR_MERGE);
     hits
 }

@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 const HOOK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/hooks/guard-loom-workflow.sh");
 const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
 const TAG: &str = "loom:gh-pr-merge-redirect";
+/// The bracket label of the #17950 denial for an unmanaged target.
+const UNMANAGED: &str = "BLOCKED [gh-pr-merge-unmanaged]";
+const UNMANAGED_TAG: &str = "loom:gh-pr-merge-unmanaged";
 
 /// Commands that merely MENTION the phrase.
 const ALLOWED: &[(&str, &str)] = &[
@@ -111,21 +114,56 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A Loom session repo (`o/s`, with `.loom`) and, beside it, an
+    /// unmanaged repository (`someone/other`, no `.loom`). The workspace
+    /// registry lists the session repo, as a host with Loom installed does;
+    /// with no registered workspace at all every checkout counts as managed
+    /// (`is_managed`'s fallback), which is not the shape being tested.
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .arg(&repo)
-            .status()
-            .unwrap()
-            .success());
-        Self { root }
+        let fx = Self { root };
+        fx.git_repo(&fx.repo(), "o/s", ".loom");
+        fx.git_repo(&fx.other(), "someone/other", "");
+        let registry = fx.root.path().join("workspaces.json");
+        std::fs::write(
+            &registry,
+            format!(
+                "{{\"version\":1,\"workspaces\":[{{\"root\":\"{}\",\"weight\":1}}]}}",
+                fx.repo().display()
+            ),
+        )
+        .unwrap();
+        fx
     }
 
     fn repo(&self) -> PathBuf {
         self.root.path().join("repo")
+    }
+
+    /// The unmanaged repository.
+    fn other(&self) -> PathBuf {
+        self.root.path().join("other")
+    }
+
+    /// `at` is a git checkout whose `origin` is `nwo`; with a `marker` it
+    /// also has that directory (`.loom` makes it a Loom checkout).
+    fn git_repo(&self, at: &Path, nwo: &str, marker: &str) {
+        std::fs::create_dir_all(at).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .arg(at)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["-C", &at.to_string_lossy(), "remote", "add", "origin"])
+            .arg(format!("https://github.com/{nwo}.git"))
+            .status()
+            .unwrap()
+            .success());
+        if !marker.is_empty() {
+            std::fs::create_dir_all(at.join(marker)).unwrap();
+        }
     }
 
     /// Run the real hook on `command` with `bin` as the daemon; returns the
@@ -144,9 +182,11 @@ impl Fixture {
             .current_dir(self.repo())
             .env("LOOM_DAEMON_SELF_BIN", bin)
             .env("HOME", self.root.path())
+            .env("LOOM_WORKSPACES_PATH", self.root.path().join("workspaces.json"))
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env_remove("LOOM_ROLE")
-            .env_remove("LOOM_WORKTREE_PATH");
+            .env_remove("LOOM_WORKTREE_PATH")
+            .env_remove("GH_REPO");
         match log {
             Some(path) => hook
                 .env("LOOM_GUARD_DECISION_LOG", "1")
@@ -179,10 +219,29 @@ impl Fixture {
         (decision, text)
     }
 
-    /// True when the merge-redirect rule (not some other rule) denied.
+    /// True when the merge-redirect rule (not some other rule) denied: by the
+    /// usual redirect, or (#17950) by naming an unmanaged target.
     fn merge_denied(&self, command: &str, bin: &str) -> bool {
         let (decision, text) = self.run(command, bin);
-        decision == "deny" && text.contains("merge-pr.sh")
+        decision == "deny" && (text.contains("merge-pr.sh") || text.contains(UNMANAGED))
+    }
+
+    /// True when the hook denied `command` with the usual `merge-pr.sh`
+    /// redirect and nothing about an unmanaged target.
+    fn redirected(&self, command: &str) -> bool {
+        let (decision, text) = self.run(command, BIN);
+        decision == "deny" && text.contains("merge-pr.sh") && !text.contains("unmanaged")
+    }
+
+    /// True when the hook denied `command` as a merge aimed at an unmanaged
+    /// repository, naming `nwo` and recommending no script.
+    fn unmanaged(&self, command: &str, nwo: &str) -> bool {
+        let (decision, text) = self.run(command, BIN);
+        decision == "deny"
+            && text.contains(UNMANAGED)
+            && text.contains(nwo)
+            && text.contains("ask the operator")
+            && !text.contains("merge-pr.sh")
     }
 
     /// The rule tag of the decision the hook logged for `command` (empty when
@@ -271,4 +330,158 @@ fn a_found_merge_keeps_the_redirect_over_budget_exhaustion() {
     ] {
         assert!(fx.merge_denied(&cmd, BIN), "a real merge must stay a merge redirect");
     }
+}
+
+// #17950: merge-pr.sh refuses a repository this installation does not manage
+// under the same write scope, so for such a merge the redirect sends the
+// agent to a tool that always says no. The hook then says that instead.
+
+#[test]
+fn a_merge_aimed_at_an_unmanaged_repository_is_named_not_redirected() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    for cmd in [
+        format!("cd {other} && gh pr merge 12"),
+        format!("cd {other}; gh pr merge 12 --squash"),
+        format!("( cd {other} && gh pr merge 12 )"),
+        "gh pr merge 12 --repo someone/other".to_string(),
+        "gh pr merge 12 -R someone/other".to_string(),
+        "gh pr merge 12 --repo=someone/other".to_string(),
+        "gh -R someone/other pr merge 12".to_string(),
+        format!("bash -c 'cd {other} && gh pr merge 12'"),
+        // The merge runs only after a `cd` that surely ran.
+        format!("make && cd {other} && gh pr merge 12"),
+        format!("cd {other} 2>/dev/null && gh pr merge 12"),
+    ] {
+        assert!(fx.unmanaged(&cmd, "someone/other"), "{cmd:?}: must name the target");
+    }
+    // The message says where the aim came from.
+    let (_, text) = fx.run(&format!("cd {other} && gh pr merge 12"), BIN);
+    assert!(text.contains(&format!("from {other}")), "{text}");
+    let (_, text) = fx.run("gh pr merge 12 --repo someone/other", BIN);
+    assert!(text.contains("--repo someone/other"), "{text}");
+}
+
+#[test]
+fn a_merge_aimed_at_a_managed_repository_keeps_the_redirect() {
+    let fx = Fixture::new();
+    let repo = fx.repo().display().to_string();
+    let other = fx.other().display().to_string();
+    for cmd in [
+        "gh pr merge 12".to_string(),
+        "gh pr merge 12 --squash --delete-branch".to_string(),
+        format!("cd {repo} && gh pr merge 12"),
+        format!("cd {repo}/ && gh pr merge 12"),
+        // A subshell's cd does not outlive it; the merge is the session's own.
+        format!("( cd {other} && make ); gh pr merge 12"),
+        // So does a pipeline stage's.
+        format!("cd {other} | cat; gh pr merge 12"),
+        "gh pr merge 12 --repo o/s".to_string(),
+        "gh pr merge 12 -Ro/s".to_string(),
+        "gh -R o/s pr merge 12".to_string(),
+        "sudo gh pr merge 12".to_string(),
+    ] {
+        assert!(fx.redirected(&cmd), "{cmd:?}: a managed target keeps today's denial");
+    }
+}
+
+#[test]
+fn a_merge_whose_target_cannot_be_worked_out_keeps_the_redirect() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    let bare = fx.root.path().join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .arg(&bare)
+        .status()
+        .unwrap()
+        .success());
+    let bare = bare.display().to_string();
+    for cmd in [
+        // A `cd` or a `--repo` the shell builds.
+        "cd \"$DIR\" && gh pr merge 12".to_string(),
+        "cd $(repo_dir) && gh pr merge 12".to_string(),
+        "gh pr merge 12 --repo \"$R\"".to_string(),
+        "gh pr merge 12 --repo $OWNER/$REPO".to_string(),
+        "gh pr merge 12 --repo pre-$(true)/post".to_string(),
+        // What is left of the word reads as the unmanaged repository, but
+        // the shell builds part of it.
+        "gh pr merge 12 --repo $(true)someone/other".to_string(),
+        format!("cd {other} && gh pr merge 12 --repo \"$R\""),
+        // `GH_REPO` retargets a merge with no `--repo`, to an unmanaged
+        // repository or away from one.
+        "GH_REPO=x/y gh pr merge 12".to_string(),
+        format!("cd {other} && GH_REPO=o/s gh pr merge 12"),
+        // A directory with no readable origin.
+        format!("cd {bare} && gh pr merge 12"),
+        // Text with no position: a `$( )` body, a heredoc, a line assembled
+        // and piped into a shell, even after a literal `cd`.
+        "echo $(gh pr merge 12)".to_string(),
+        format!("cd {other} && echo 'gh pr merge 12' | bash"),
+        format!("cd {other} && bash <<'EOF'\ngh pr merge 12\nEOF"),
+        "X='gh pr merge 12'; $X".to_string(),
+        // Run elsewhere by its wrapper.
+        format!("cd {other} && env -C /elsewhere gh pr merge 12"),
+        // A `cd` the shell may have skipped, or that ran in a subshell.
+        format!("make && cd {other}; gh pr merge 12"),
+        format!("if true; then cd {other}; fi; gh pr merge 12"),
+        format!("cd {other} || cd {other}/x; gh pr merge 12"),
+        format!("cd {other} & gh pr merge 12"),
+        format!("function f() {{ cd {other}; }}; gh pr merge 12"),
+    ] {
+        assert!(fx.redirected(&cmd), "{cmd:?}: an unknown target keeps today's denial");
+    }
+}
+
+#[test]
+fn a_command_with_a_managed_and_an_unmanaged_merge_keeps_the_redirect() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    for cmd in [
+        "gh pr merge 12 --repo someone/other; gh pr merge 13".to_string(),
+        format!("cd {other} && gh pr merge 12; cd {} && gh pr merge 13", fx.repo().display()),
+        // An unknown aim beside an unmanaged one: the unknown may be managed.
+        "gh pr merge 12 --repo someone/other; gh pr merge 13 --repo \"$R\"".to_string(),
+    ] {
+        assert!(fx.redirected(&cmd), "{cmd:?}: merge-pr.sh is still the remedy for one of them");
+    }
+    // Two unmanaged merges name both.
+    assert!(fx.unmanaged("gh pr merge 12 --repo someone/other; gh pr merge 13 -R a/b", "a/b"));
+}
+
+#[test]
+fn an_unmanaged_denial_logs_its_own_tag() {
+    let fx = Fixture::new();
+    let cmd = format!("cd {} && gh pr merge 12", fx.other().display());
+    assert_eq!(fx.decision_tag(&cmd, BIN), UNMANAGED_TAG);
+    // The usual redirect keeps its tag.
+    assert_eq!(fx.decision_tag("gh pr merge 12", BIN), TAG);
+}
+
+#[test]
+fn a_daemon_without_the_target_verb_keeps_the_redirect() {
+    // The second question is optional: a daemon that answers `gh-pr-merge`
+    // but predates `gh-pr-merge-target` leaves today's denial, for an
+    // unmanaged target too.
+    let fx = Fixture::new();
+    let stub = fx.root.path().join("old-daemon");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n[ \"$2\" = gh-pr-merge ] || exit 2\ncase \"$4\" in *'gh pr merge'*) exit 0;; *) exit 1;; esac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other = fx.other().display().to_string();
+    for cmd in [
+        "gh pr merge 12".to_string(),
+        format!("cd {other} && gh pr merge 12"),
+        "gh pr merge 12 --repo someone/other".to_string(),
+    ] {
+        let (decision, text) = fx.run(&cmd, &stub.display().to_string());
+        assert_eq!(decision, "deny", "{cmd:?}: {text}");
+        assert!(text.contains("merge-pr.sh") && !text.contains("unmanaged"), "{cmd:?}: {text}");
+    }
+    assert!(!fx.merge_denied("ls -la", &stub.display().to_string()));
 }
