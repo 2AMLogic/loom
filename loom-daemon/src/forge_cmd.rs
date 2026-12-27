@@ -277,7 +277,7 @@ pub fn detect_forge(cwd: Option<&Path>) -> ForgeType {
 
 /// Resolved Gitea connection config. Constructing one enforces the #4061
 /// hard-fail semantics (missing url / missing token error out).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GiteaConfig {
     /// Base URL with any trailing slash stripped.
     pub base_url: String,
@@ -285,6 +285,17 @@ pub struct GiteaConfig {
     pub token: String,
     /// Basic-auth username, when in Basic-auth mode.
     pub username: Option<String>,
+}
+
+/// The token is a credential: never rendered through `Debug` (#17943).
+impl std::fmt::Debug for GiteaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GiteaConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .field("username", &self.username)
+            .finish()
+    }
 }
 
 /// Build a [`GiteaConfig`] from the resolved `forge` object, applying env
@@ -1623,5 +1634,30 @@ exit 1
 
         let rc = run_github_auto_merge_with_mock(&gh, &capture, "mismatch", None);
         assert_eq!(rc, 1);
+    }
+
+    /// #17943: the token is an API token or a Basic-auth password. `Debug`
+    /// names the instance and the auth mode, never the credential.
+    #[test]
+    fn gitea_config_debug_redacts_the_token() {
+        let cfg = GiteaConfig {
+            base_url: "https://gitea.example.com".to_string(),
+            token: "sentinel-gitea-token-17943".to_string(),
+            username: Some("robot".to_string()),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(
+            rendered.contains("gitea.example.com") && rendered.contains("robot"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("sentinel-gitea-token-17943"), "{rendered}");
+        assert!(!format!("{cfg:#?}").contains("sentinel-gitea-token-17943"));
+
+        let bare = GiteaConfig {
+            username: None,
+            ..cfg
+        };
+        assert!(!format!("{bare:?}").contains("sentinel-gitea-token-17943"));
     }
 }
