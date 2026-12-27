@@ -51,10 +51,12 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
-  # #17942: the alerts of what the scan just uploaded, in the run summary: open
-  # and dismissed counts per rule, and every open alert's location. On a branch
-  # it does the same for the default branch, so a before/after is readable
-  # without the code-scanning API.
+  # #17942: open and dismissed alert counts per rule, in the run summary. On a
+  # branch it does the same for the default branch, so a before/after is
+  # readable without the code-scanning API.
+  # Counts only: this repository is public, so its run logs and summaries are
+  # too. Never print an alert's number, path, line or message here; that would
+  # publish a finding before anyone has triaged or fixed it.
   alerts:
     name: Code-scanning alert counts
     needs: analyze
@@ -69,18 +71,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
-          # list <Open|Dismissed> <ref>: writes alerts-<state>.tsv, one line per
-          # alert: number, rule, path, line, message.
+          # list <Open|Dismissed> <ref>: writes alerts-<state>.txt, one rule id
+          # per alert. The ref goes in as a field so that gh encodes it: a
+          # branch name may contain `&`, `#` or `+`.
           list() {
             local state=$1 ref=$2 _
             state="${state,,}"
             for _ in 1 2 3; do
-              if gh api --paginate \
-                "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=$state&per_page=100&ref=$ref" \
-                --jq '.[] | [.number, .rule.id, .most_recent_instance.location.path,
-                              (.most_recent_instance.location.start_line | tostring),
-                              (.most_recent_instance.message.text | gsub("[\\t\\n]"; " "))] | @tsv' \
-                >| "$RUNNER_TEMP/alerts-$1.tsv"; then
+              if gh api --method GET --paginate \
+                "repos/$GITHUB_REPOSITORY/code-scanning/alerts" \
+                -f state="$state" -f per_page=100 -f ref="$ref" \
+                --jq '.[].rule.id' \
+                >| "$RUNNER_TEMP/alerts-$1.txt"; then
                 return 0
               fi
               sleep 15
@@ -90,7 +92,7 @@ jobs:
           table() {
             echo "| Rule | $1 |"
             echo "| --- | ---: |"
-            cut -f2 "$RUNNER_TEMP/alerts-$1.tsv" | sort | uniq -c | sort -rn \
+            sort "$RUNNER_TEMP/alerts-$1.txt" | uniq -c | sort -rn \
               | awk '{ printf "| `%s` | %s |\n", $2, $1 }'
           }
           # The upload ended with `analyze`, but alert creation is asynchronous.
@@ -108,8 +110,4 @@ jobs:
               table Dismissed
               echo
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "$ref open alerts (number, rule, path:line, message):"
-            cat "$RUNNER_TEMP/alerts-Open.tsv"
-            echo "$ref dismissed alerts (number, rule):"
-            cut -f1-2 "$RUNNER_TEMP/alerts-Dismissed.tsv"
           done
