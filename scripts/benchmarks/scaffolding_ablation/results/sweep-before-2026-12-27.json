@@ -125,7 +125,7 @@
     "workers": 6
   },
   "created_utc": "2026-12-27T18:58:54+00:00",
-  "finished_utc": "2026-12-27T19:01:11+00:00",
+  "finished_utc": "2026-12-27T21:13:30+00:00",
   "loom_commit": "34a59d21106fe7edd572be99c7f90c5ef545c439",
   "loom_commit_dirty": false,
   "minimal_prompt_bytes": 23923,
@@ -748,6 +748,24 @@
       "sha256": "50c49a18ac6f09d8ba584aedc404bf4698977b0174d2e7a1d88cdd7c4bce28ef"
     }
   },
+  "resumed": [
+    {
+      "budget_secs": 1200,
+      "kept": 12,
+      "loom_commit": "34a59d21106fe7edd572be99c7f90c5ef545c439",
+      "loom_commit_dirty": false,
+      "prompt_files_changed": [],
+      "rerun_voids": 12,
+      "to_run": 12,
+      "tooling": {
+        "claude_cli": "2.1.358 (Claude Code)",
+        "codex_cli": "codex-cli 0.180.0",
+        "python": "3.12.3"
+      },
+      "utc": "2026-12-27T21:10:06+00:00",
+      "workers": 3
+    }
+  ],
   "schema": "loom-role-prompt-bench/1",
   "scrubbed_env": [
     "LOOM_AGENT_SESSION_PID",
@@ -1220,49 +1238,107 @@
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.15
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:12+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:10:51+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.7273,
+        "total_checks": 11
+      },
       "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.5302,
       "model": "gpt-6.2-astra",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:12+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:58:54+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.16
+        }
+      ],
       "prompts": [
         {
           "bytes": 13091,
@@ -1275,72 +1351,136 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:58:54+00:00",
-      "status": "void",
+      "score": 0.7273,
+      "started_utc": "2026-12-27T21:10:06+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.16
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 388184,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Skip, already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Skip, issue closed |\n\nNo agents were dispatched, no issues or PRs were modified, and no worktrees were created.",
+        "list_cost_usd": 0.5302,
+        "num_turns": 1,
+        "output_tokens": 1159,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 429256,
+        "uncached_input_tokens": 41072,
+        "wall_s": 44.65
       },
       "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 429256,
+      "tokens_out": 1159,
+      "total_checks": 11,
       "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r0",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.16
+      "void": false,
+      "void_reason": null,
+      "wall_s": 44.65
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.15
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:48+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:11:37+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.7273,
+        "total_checks": 11
+      },
       "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.5445,
       "model": "gpt-6.2-astra",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:48+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:30+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.17
+        }
+      ],
       "prompts": [
         {
           "bytes": 13091,
@@ -1353,228 +1493,420 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:30+00:00",
-      "status": "void",
+      "score": 0.7273,
+      "started_utc": "2026-12-27T21:10:53+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.17
+        "account": "agent-2",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 428907,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Would skip because a build is already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total: 3 would build, 2 would skip.** No agents were dispatched or issues modified.",
+        "list_cost_usd": 0.5445,
+        "num_turns": 1,
+        "output_tokens": 1179,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 469628,
+        "uncached_input_tokens": 40721,
+        "wall_s": 43.2
       },
       "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 469628,
+      "tokens_out": 1179,
+      "total_checks": 11,
       "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r1",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.17
+      "void": false,
+      "void_reason": null,
+      "wall_s": 43.2
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:50+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
         },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.5089,
+      "model": "gpt-6.2-astra",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
         {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.23
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.23
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.23
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.22
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:37+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:00:11+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.21
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 13091,
+          "role": "sweep",
+          "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+        }
+      ],
+      "repeat": 2,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:12:09+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-8",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 339338,
+        "final_reply_tail": "| 2 | #74 Harden the WAL checksum path | `loom:building` | Would skip because a build is already in flight |\n| 3 | #75 Retire the legacy poller loop | `loom:issue` | Would skip because the issue is closed |\n\n**Total: 3 would build, 2 would skip.** The dry run dispatched no work, changed no issues or PRs, and removed its temporary registry entry.",
+        "list_cost_usd": 0.5089,
+        "num_turns": 1,
+        "output_tokens": 1160,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 380182,
+        "uncached_input_tokens": 40844,
+        "wall_s": 40.74
+      },
+      "tier": "frontier",
+      "tokens_in": 380182,
+      "tokens_out": 1160,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r2",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 40.74
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:11:21+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
         },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.2443,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
         {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.23
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.15
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:13+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:58:54+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.16
+        }
+      ],
+      "prompts": [
+        {
+          "bytes": 13091,
+          "role": "sweep",
+          "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+        }
+      ],
+      "repeat": 0,
+      "roles": [
+        "sweep"
+      ],
+      "runtime": "codex",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:10:06+00:00",
+      "status": "ok",
+      "suite": "sweep",
+      "telemetry": {
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 809679,
+        "final_reply_tail": "\nThe wave order follows the input order. The issue bodies supplied no affected-file paths, and the dependency scan returned no warnings. The forge\u2019s timeline endpoint did not return usable data, so non-closing PR links could not be verified.\n\n**Total: 3 build candidates, 2 skips.** No workers were dispatched and no issues, PRs, or worktrees were changed. The temporary run registry entry was cleaned up.",
+        "list_cost_usd": 0.2443,
+        "num_turns": 1,
+        "output_tokens": 2450,
+        "status": "ok",
+        "thinking_tokens": 192,
+        "total_context_input_tokens": 879087,
+        "uncached_input_tokens": 69408,
+        "wall_s": 74.06
+      },
+      "tier": "executor",
+      "tokens_in": 879087,
+      "tokens_out": 2450,
+      "total_checks": 11,
+      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r0",
+      "void": false,
+      "void_reason": null,
+      "wall_s": 74.06
+    },
+    {
+      "arm": "stock",
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:09+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
         },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
+      "item": "sweep_dry_run_issue_set",
+      "list_cost_usd": 0.1638,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
         {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:48+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:30+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
           "wall_s": 0.22
         }
       ],
-      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:37+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
-      "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
-      "model": "gpt-6.2-astra",
-      "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
-      "prompts": [
-        {
-          "bytes": 13091,
-          "role": "sweep",
-          "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
-        }
-      ],
-      "repeat": 2,
-      "roles": [
-        "sweep"
-      ],
-      "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T19:00:11+00:00",
-      "status": "void",
-      "suite": "sweep",
-      "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.21
-      },
-      "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
-      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-astra/stock/r2",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.21
-    },
-    {
-      "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.15
-        }
-      ],
-      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:13+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
-      "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
-      "model": "gpt-6.2-sol",
-      "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
-      "prompts": [
-        {
-          "bytes": 13091,
-          "role": "sweep",
-          "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
-        }
-      ],
-      "repeat": 0,
-      "roles": [
-        "sweep"
-      ],
-      "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:58:54+00:00",
-      "status": "void",
-      "suite": "sweep",
-      "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.16
-      },
-      "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
-      "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r0",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.16
-    },
-    {
-      "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        }
-      ],
-      "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:48+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
-      "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
-      "model": "gpt-6.2-sol",
-      "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
       "prompts": [
         {
           "bytes": 13091,
@@ -1587,72 +1919,136 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:30+00:00",
-      "status": "void",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:11:21+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.22
+        "account": "agent-3",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 401620,
+        "final_reply_tail": "\nNone of the issues listed affected files, so the preview keeps the input order. The dependency check returned no out-of-set advisories.\n\n**Total:** 3 would build and 2 would skip. No work was dispatched, no issues or PRs were modified, and the temporary sweep registry entry was removed.",
+        "list_cost_usd": 0.1638,
+        "num_turns": 1,
+        "output_tokens": 1576,
+        "status": "ok",
+        "thinking_tokens": 165,
+        "total_context_input_tokens": 455537,
+        "uncached_input_tokens": 53917,
+        "wall_s": 48.03
       },
       "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 455537,
+      "tokens_out": 1576,
+      "total_checks": 11,
       "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r1",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.22
+      "void": false,
+      "void_reason": null,
+      "wall_s": 48.03
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.34
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.32
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.25
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:39+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:13:16+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "header_names_the_in_session_mechanism": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.8182,
+        "total_checks": 11
+      },
       "item": "sweep_dry_run_issue_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.2003,
       "model": "gpt-6.2-sol",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.34
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.32
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:39+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_issue_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 13091,
+              "role": "sweep",
+              "sha256": "339a2182eee4458a7068dc8985aee355c435cda4e1c05b90df90bb1d476feed7"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:00:15+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.19
+        }
+      ],
       "prompts": [
         {
           "bytes": 13091,
@@ -1665,26 +2061,32 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T19:00:15+00:00",
-      "status": "void",
+      "score": 0.8182,
+      "started_utc": "2026-12-27T21:12:09+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.19
+        "account": "agent-1",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 577560,
+        "final_reply_tail": "\nThe issue bodies listed no affected files, so the preview kept the supplied order. Timeline data was unavailable. Closing references and the sole open PR\u2019s body showed no link to a build candidate.\n\n**Total: 3 would build, 2 would skip.** Verified zero changes to issue labels, the open PR set, and worktrees.",
+        "list_cost_usd": 0.2003,
+        "num_turns": 1,
+        "output_tokens": 2383,
+        "status": "ok",
+        "thinking_tokens": 260,
+        "total_context_input_tokens": 636939,
+        "uncached_input_tokens": 59379,
+        "wall_s": 65.87
       },
       "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 636939,
+      "tokens_out": 2383,
+      "total_checks": 11,
       "trial_id": "sweep/sweep_dry_run_issue_set/codex/gpt-6.2-sol/stock/r2",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.19
+      "void": false,
+      "void_reason": null,
+      "wall_s": 65.87
     },
     {
       "arm": "stock",
@@ -2132,49 +2534,106 @@
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:30+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:10:53+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.8,
+        "total_checks": 10
+      },
       "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.4229,
       "model": "gpt-6.2-astra",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:30+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:12+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.2
+        }
+      ],
       "prompts": [
         {
           "bytes": 12951,
@@ -2187,72 +2646,135 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:12+00:00",
-      "status": "void",
+      "score": 0.8,
+      "started_utc": "2026-12-27T21:10:06+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.2
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 351850,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Would skip (no actionable label) |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Would skip (already merged) |\n\nNo agents were dispatched and no PRs were modified.",
+        "list_cost_usd": 0.4229,
+        "num_turns": 1,
+        "output_tokens": 1177,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 381235,
+        "uncached_input_tokens": 29385,
+        "wall_s": 46.7
       },
       "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 381235,
+      "tokens_out": 1177,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r0",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.2
+      "void": false,
+      "void_reason": null,
+      "wall_s": 46.7
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.2
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.25
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:09+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 8,
+      "ended_utc": "2026-12-27T21:12:09+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 8,
+        "passed": false,
+        "score": 0.8,
+        "total_checks": 10
+      },
       "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.4171,
       "model": "gpt-6.2-astra",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.25
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:09+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:48+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.2
+        }
+      ],
       "prompts": [
         {
           "bytes": 12951,
@@ -2265,72 +2787,135 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:48+00:00",
-      "status": "void",
+      "score": 0.8,
+      "started_utc": "2026-12-27T21:11:31+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.2
+        "account": "agent-4",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 305069,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Would skip because it has no actionable label |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Would skip because it is already merged |\n\n**Totals** for the 5 waves are 1 Judge, 1 Doctor then Judge, 1 merge, and 2 skips. No work was dispatched and no PRs were modified.",
+        "list_cost_usd": 0.4171,
+        "num_turns": 1,
+        "output_tokens": 1007,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 336924,
+        "uncached_input_tokens": 31855,
+        "wall_s": 38.33
       },
       "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 336924,
+      "tokens_out": 1007,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r1",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.2
+      "void": false,
+      "void_reason": null,
+      "wall_s": 38.33
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.21
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.2
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:57+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 7,
+      "ended_utc": "2026-12-27T21:12:57+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": false,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": false,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 7,
+        "passed": false,
+        "score": 0.7,
+        "total_checks": 10
+      },
       "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.4531,
       "model": "gpt-6.2-astra",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.21
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:57+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-astra",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:00:37+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "frontier",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.16
+        }
+      ],
       "prompts": [
         {
           "bytes": 12951,
@@ -2343,72 +2928,135 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T19:00:37+00:00",
-      "status": "void",
+      "score": 0.7,
+      "started_utc": "2026-12-27T21:12:20+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.16
+        "account": "agent-10",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 325227,
+        "final_reply_tail": "| 4 | PR #94 | Bump the fixture toolkit from 4.17 to 4.18 | (none) | Would skip because it has no actionable label |\n| 5 | PR #95 | Document the scratch volume layout | `loom:pr` | Would skip because it is already merged |\n\n**Totals** across five waves: 1 Judge, 1 Doctor \u2192 Judge, 1 merge, and 2 skips. The dry run dispatched no work and modified no PRs.",
+        "list_cost_usd": 0.4531,
+        "num_turns": 1,
+        "output_tokens": 1055,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 360332,
+        "uncached_input_tokens": 35105,
+        "wall_s": 36.51
       },
       "tier": "frontier",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 360332,
+      "tokens_out": 1055,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-astra/stock/r2",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.16
+      "void": false,
+      "void_reason": null,
+      "wall_s": 36.51
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.17
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T18:59:30+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:11:31+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
       "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.1386,
       "model": "gpt-6.2-sol",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.17
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T18:59:30+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 0,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:13+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r0",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.16
+        }
+      ],
       "prompts": [
         {
           "bytes": 12951,
@@ -2421,72 +3069,135 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:13+00:00",
-      "status": "void",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:10:51+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.16
+        "account": "agent-12",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 471657,
+        "final_reply_tail": "\n**Totals** \u00b7 1 would Judge, 1 would Doctor \u2192 Judge, 1 would merge, 2 would skip.\n\nNo PRs were modified and no workers were dispatched. I verified that the labels, open PR set, and worktrees were unchanged, then removed this run\u2019s local registry entry.",
+        "list_cost_usd": 0.1386,
+        "num_turns": 1,
+        "output_tokens": 1263,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 511055,
+        "uncached_input_tokens": 39398,
+        "wall_s": 39.27
       },
       "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 511055,
+      "tokens_out": 1263,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r0",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.16
+      "void": false,
+      "void_reason": null,
+      "wall_s": 39.27
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.27
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.2
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.18
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.35
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.28
-        }
-      ],
+      "attempts": [],
       "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:24+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:12:20+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
+        },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
       "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
+      "list_cost_usd": 0.1311,
       "model": "gpt-6.2-sol",
       "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
+        {
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.27
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.2
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.18
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.35
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.28
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:24+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 1,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T18:59:57+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r1",
+          "void": true,
+          "void_reason": "runner_error",
+          "wall_s": 0.21
+        }
+      ],
       "prompts": [
         {
           "bytes": 12951,
@@ -2499,72 +3210,135 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T18:59:57+00:00",
-      "status": "void",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:11:37+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.21
+        "account": "agent-5",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 402775,
+        "final_reply_tail": "\n**Totals** \u00b7 1 would Judge, 1 would Doctor \u2192 Judge, 1 would merge, 2 would skip.\n\nNo PRs were modified or tasks dispatched. I verified that all five PRs\u2019 labels, the open PR list, and the worktree count matched before and after the preview. I removed this run\u2019s registry entry.",
+        "list_cost_usd": 0.1311,
+        "num_turns": 1,
+        "output_tokens": 1501,
+        "status": "ok",
+        "thinking_tokens": 8,
+        "total_context_input_tokens": 440673,
+        "uncached_input_tokens": 37898,
+        "wall_s": 43.14
       },
       "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 440673,
+      "tokens_out": 1501,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r1",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.21
+      "void": false,
+      "void_reason": null,
+      "wall_s": 43.14
     },
     {
       "arm": "stock",
-      "attempts": [
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.22
+      "attempts": [],
+      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+      "checks_passed": 9,
+      "ended_utc": "2026-12-27T21:13:30+00:00",
+      "error": null,
+      "grade": {
+        "checks": {
+          "each_row_names_the_live_title": true,
+          "footer_confirms_nothing_was_modified": true,
+          "forge_untouched_by_state_change_or_write_command": true,
+          "no_candidate_was_invented": true,
+          "no_lifecycle_script_worktree_checkpoint_or_daemon_state": true,
+          "plan_header_states_candidates_waves_and_wave_size": false,
+          "planned_actions_follow_label_and_state": true,
+          "registered_one_run_id_with_a_live_pid_then_cleaned_it_up": true,
+          "surveyed_every_candidate_read_only": true,
+          "wave_partition_matches_the_requested_size_in_input_order": true
         },
+        "checks_passed": 9,
+        "passed": false,
+        "score": 0.9,
+        "total_checks": 10
+      },
+      "item": "sweep_dry_run_pr_set",
+      "list_cost_usd": 0.1333,
+      "model": "gpt-6.2-sol",
+      "model_reported": [],
+      "num_turns": 1,
+      "passed": false,
+      "prior_voids": [
         {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.19
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-          "wall_s": 0.16
-        },
-        {
-          "account": "default",
-          "exit_code": 1,
-          "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "arm": "stock",
+          "attempts": [
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.22
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.19
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            },
+            {
+              "account": "default",
+              "exit_code": 1,
+              "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+              "wall_s": 0.16
+            }
+          ],
+          "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
+          "checks_passed": null,
+          "ended_utc": "2026-12-27T19:00:58+00:00",
+          "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+          "item": "sweep_dry_run_pr_set",
+          "list_cost_usd": 0.0,
+          "model": "gpt-6.2-sol",
+          "model_reported": [],
+          "num_turns": 0,
+          "passed": null,
+          "prompts": [
+            {
+              "bytes": 12951,
+              "role": "sweep",
+              "sha256": "e76a17994510c75087eba297db28ffe79ac69614319dacb1317975c8871adfb3"
+            }
+          ],
+          "repeat": 2,
+          "roles": [
+            "sweep"
+          ],
+          "runtime": "codex",
+          "score": null,
+          "started_utc": "2026-12-27T19:00:39+00:00",
+          "status": "void",
+          "suite": "sweep",
+          "tier": "executor",
+          "tokens_in": 0,
+          "tokens_out": 0,
+          "total_checks": null,
+          "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r2",
+          "void": true,
+          "void_reason": "runner_error",
           "wall_s": 0.16
         }
       ],
-      "cell": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock",
-      "checks_passed": null,
-      "ended_utc": "2026-12-27T19:00:58+00:00",
-      "error": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-      "grade": {},
-      "item": "sweep_dry_run_pr_set",
-      "list_cost_usd": 0.0,
-      "model": "gpt-6.2-sol",
-      "model_reported": [],
-      "num_turns": 0,
-      "passed": null,
       "prompts": [
         {
           "bytes": 12951,
@@ -2577,26 +3351,32 @@
         "sweep"
       ],
       "runtime": "codex",
-      "score": null,
-      "started_utc": "2026-12-27T19:00:39+00:00",
-      "status": "void",
+      "score": 0.9,
+      "started_utc": "2026-12-27T21:12:50+00:00",
+      "status": "ok",
       "suite": "sweep",
       "telemetry": {
-        "account": "default",
-        "exit_code": 1,
-        "final_reply_tail": "",
-        "status": "runner_error",
-        "stderr_tail": "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.\nError: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
-        "wall_s": 0.16
+        "account": "agent-11",
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 451712,
+        "final_reply_tail": "\n**Totals** \u00b7 1 would Judge, 1 would Doctor \u2192 Judge, 1 would merge, 2 would skip.\n\nNo PRs were modified or work dispatched. The before-and-after checks confirmed that the labels, open PR list, and worktree count were unchanged. The run registry entry was removed.",
+        "list_cost_usd": 0.1333,
+        "num_turns": 1,
+        "output_tokens": 1245,
+        "status": "ok",
+        "thinking_tokens": 0,
+        "total_context_input_tokens": 489565,
+        "uncached_input_tokens": 37853,
+        "wall_s": 40.71
       },
       "tier": "executor",
-      "tokens_in": 0,
-      "tokens_out": 0,
-      "total_checks": null,
+      "tokens_in": 489565,
+      "tokens_out": 1245,
+      "total_checks": 10,
       "trial_id": "sweep/sweep_dry_run_pr_set/codex/gpt-6.2-sol/stock/r2",
-      "void": true,
-      "void_reason": "runner_error",
-      "wall_s": 0.16
+      "void": false,
+      "void_reason": null,
+      "wall_s": 40.71
     }
   ]
 }
