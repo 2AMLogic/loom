@@ -691,18 +691,18 @@ assert_not_contains "skills.config" "$line" "…and keeps the skills"
 line="$(skills_line -- -p "look at the last failure")"
 assert_not_contains "skills.config" "$line" "a free-form prompt keeps the skills"
 
-# Codex keeps the last `skills.config`, so a caller's entries ride along.
-MERGED="${SKILLS_OFF%]},{name=\"acme-lint\",enabled=false}]"
+# Codex keeps the last `skills.config`, so beside a caller's own skills
+# override, however spelled, the adapter adds none: theirs applies as written.
 ACME='skills.config=[{name="acme-lint",enabled=false}]'
-for form in "-c $ACME" "--config $ACME" "-c=$ACME" "--config=$ACME"; do
+for form in "-c $ACME" "--config $ACME" "-c$ACME" "-c=$ACME" "--config=$ACME" \
+    "--config skills.config = []" '-c skills={config=[{name="acme-lint",enabled=false}]}'; do
     case "$form" in
         "-c "* | "--config "*) line="$(skills_line -- "${form%% *}" "${form#* }" -p "/loom:judge 5")" ;;
         *) line="$(skills_line -- "$form" -p "/loom:judge 5")" ;;
     esac
-    assert_contains "$MERGED" "$line" "a caller's disabled skill stays disabled (${form%%skills*})"
+    assert_contains "short judge contract" "$line" "a caller's skills override launches ($form)"
+    assert_not_contains 'name="loom-' "$line" "…and nothing replaces it ($form)"
 done
-line="$(skills_line -- -c 'skills.config=[]' -p "/loom:judge 5")"
-assert_contains "${SKILLS_OFF%]},]" "$line" "a caller's empty list still leaves the loom-* skills out"
 
 # A linked install has one `.agents/skills/loom` symlink over the skills.
 LINKED_WS="$TMPROOT/skills-linked-ws"
