@@ -70,7 +70,7 @@ jobs:
           DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
         run: |
           # list <Open|Dismissed> <ref>: writes alerts-<state>.tsv, one line per
-          # alert: number, rule, path, line.
+          # alert: number, rule, path, line, message.
           list() {
             local state=$1 ref=$2 _
             state="${state,,}"
@@ -78,7 +78,8 @@ jobs:
               if gh api --paginate \
                 "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=$state&per_page=100&ref=$ref" \
                 --jq '.[] | [.number, .rule.id, .most_recent_instance.location.path,
-                              (.most_recent_instance.location.start_line | tostring)] | @tsv' \
+                              (.most_recent_instance.location.start_line | tostring),
+                              (.most_recent_instance.message.text | gsub("[\\t\\n]"; " "))] | @tsv' \
                 >| "$RUNNER_TEMP/alerts-$1.tsv"; then
                 return 0
               fi
@@ -107,7 +108,7 @@ jobs:
               table Dismissed
               echo
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "$ref open alerts (number, rule, path:line):"
+            echo "$ref open alerts (number, rule, path:line, message):"
             cat "$RUNNER_TEMP/alerts-Open.tsv"
             echo "$ref dismissed alerts (number, rule):"
             cut -f1-2 "$RUNNER_TEMP/alerts-Dismissed.tsv"
