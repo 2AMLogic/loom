@@ -332,6 +332,69 @@ fn requires_daemon_covers_the_ratification_handoff() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
+/// #17966: the short Champion contract (`defaults/roles/minimal/champion.md`,
+/// the one the default `auto` profile runs) gates every merge on
+/// `champion-hold recency` (#17869), which v0.20.188 lacks. A workspace whose
+/// recorded floor was 0.20.34 let a 0.20.187 host run that prompt: every
+/// merge it drew stopped `facts_unread`, and each stop climbed the captain's
+/// no-progress ladder to 24 h after the fleet had moved on. This payload's
+/// claim has to cover the verb, so such a host is held and asked to roll.
+#[test]
+fn requires_daemon_covers_the_champion_hold_recency_gate() {
+    let recency = v("0.20.189");
+    assert!(
+        v(REQUIRES_DAEMON) >= recency,
+        "REQUIRES_DAEMON {REQUIRES_DAEMON} is below loom-daemon {recency}, the first release \
+         with champion-hold recency"
+    );
+    let stale = DaemonCompat {
+        running: v("0.20.188"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    // The hole the incident went through: a workspace recording 0.20.34.
+    assert_eq!(classify(&meta(Some("0.20.192"), Some("0.20.34")), &stale), Compat::Compatible);
+    // The same workspace as this payload stamps it: held, and a roll demand.
+    let installed = meta(Some("0.20.192"), Some(REQUIRES_DAEMON));
+    assert_eq!(classify(&installed, &stale), Compat::NeedsNewerDaemon);
+    // A daemon at the claim carries the verb and is dispatched.
+    let capable = DaemonCompat {
+        running: v(REQUIRES_DAEMON),
+        ..stale
+    };
+    assert_eq!(classify(&installed, &capable), Compat::Compatible);
+}
+
+/// #17966: the dispatch hold reads `requires_daemon` from the repo's own
+/// `.loom/install-metadata.json` on its default branch, and the post-merge
+/// version bump moves only `loom_version` there (`version-bump-on-merge.yml`).
+/// A resync that finds the installed files already equal to the payload
+/// writes nothing, so the recorded floor stays where the last resync that
+/// changed a file left it: 0.20.34 for this repo while its shipped files
+/// needed 0.20.189, which is how a 0.20.187 host was dispatched into it.
+/// The recorded floor has to keep covering the payload's claim, so a PR that
+/// raises `REQUIRES_DAEMON` raises this stamp too.
+#[test]
+fn this_repos_install_metadata_covers_requires_daemon() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(INSTALL_METADATA_PATH);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let meta = InstallMeta::parse(&text).unwrap();
+    let recorded = meta
+        .requires_daemon
+        .as_deref()
+        .and_then(Version::parse)
+        .unwrap_or_else(|| panic!("{} records no requires_daemon: {text}", path.display()));
+    let claim = v(REQUIRES_DAEMON);
+    assert!(
+        recorded >= claim,
+        "{} records requires_daemon {recorded}, below the {claim} its installed files need \
+         (REQUIRES_DAEMON): raise the stamp with the claim",
+        path.display()
+    );
+}
+
 #[test]
 fn strict_base_install_requires_a_newer_daemon_than_0_20_121() {
     // main at fd239a566 already built as 0.20.121 and still held a BEHIND

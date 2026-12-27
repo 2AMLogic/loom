@@ -67,6 +67,7 @@ use tokio::sync::Semaphore;
 
 use crate::discovery::mirror::TickWorklist;
 use crate::fleet_burst::scheduler::Scheduler;
+use crate::install_compat::Version;
 
 use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome};
 use super::identity::{Identity, IdentityError};
@@ -985,8 +986,11 @@ impl<I: Identity> Server<I> {
         let req: ClaimRequest = self.parse(host, body)?;
         call.item = Some((req.repo.clone(), req.item, req.step.clone()));
         let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
+        // #17966: a version this build cannot order is no version at all.
+        let version = req.daemon_version.as_deref().and_then(Version::parse);
         let mut hold_event = None;
         let mut lease_deferred = false;
+        let mut hold_daemon_version = None;
         let decision = self.with_table(|t, now, counters| {
             // #17575: the fleet-wide write hold gates every claim before the
             // item's own policy, since a claim begins with the lease comment.
@@ -1039,10 +1043,18 @@ impl<I: Identity> Server<I> {
                     };
                 }
             }
-            let (mut d, cooled) =
-                t.claim_with_inputs(now, host, &req.repo, req.item, &req.step, inputs.as_ref());
+            let (mut d, cooled) = t.claim_with_version(
+                now,
+                host,
+                &req.repo,
+                req.item,
+                &req.step,
+                inputs.as_ref(),
+                version,
+            );
             if let ClaimDecision::Refused { reason, .. } = &mut d {
                 if let Some(hold) = cooled {
+                    hold_daemon_version = hold.daemon_version;
                     let unchanged = *reason == RefusalReason::Unchanged;
                     if unchanged {
                         counters.claim_unchanged();
@@ -1129,6 +1141,7 @@ impl<I: Identity> Server<I> {
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
                     .with_hold_kind(call.hold.as_ref().and_then(|hold| hold.kind.clone()))
+                    .with_hold_daemon_version(hold_daemon_version)
                     .with_burst(burst)
             }
         };
@@ -1167,6 +1180,8 @@ impl<I: Identity> Server<I> {
             (by_repo, queue.age(self.clock.now()))
         };
         let slots = usize::try_from(req.free_slots).unwrap_or(usize::MAX);
+        // #17966: an offer is granted as a claim would be, version included.
+        let version = req.daemon_version.as_deref().and_then(Version::parse);
         let mut hold_event = None;
         let mut lease_deferred = false;
         let assignments = self.with_table(|t, now, counters| {
@@ -1227,7 +1242,10 @@ impl<I: Identity> Server<I> {
                                 }
                             }
                         }
-                        match t.claim(now, host, &e.repo, item, step) {
+                        match t
+                            .claim_with_version(now, host, &e.repo, item, step, None, version)
+                            .0
+                        {
                             ClaimDecision::Granted {
                                 assignment_id,
                                 ttl_s,
@@ -1585,6 +1603,8 @@ impl<I: Identity> Server<I> {
                 &req.outcome,
                 inputs,
                 req.relaunch_in_s,
+                req.gate.as_deref(),
+                req.daemon_version.as_deref().and_then(Version::parse),
             );
             if let Some((repo, _, step)) = &call.item {
                 if step_is_merge(step) {
