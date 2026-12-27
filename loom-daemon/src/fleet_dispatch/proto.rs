@@ -442,6 +442,9 @@ pub struct ClaimResponse {
     /// and from an older captain; an older worker ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_kind: Option<String>,
+    /// The daemon that released a worker-caused hold, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_daemon_version: Option<String>,
     /// Count of earlier grants of this `(repo, item, step)`, set on a grant
     /// that follows one (#12875). Absent on a first grant and for older
     /// captains; older workers ignore it.
@@ -479,6 +482,7 @@ impl ClaimResponse {
             held_by: None,
             retry_after_s: None,
             hold_kind: None,
+            hold_daemon_version: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
@@ -505,6 +509,16 @@ impl ClaimResponse {
     #[must_use]
     pub fn with_hold_kind(mut self, kind: Option<String>) -> Self {
         self.hold_kind = kind;
+        self
+    }
+
+    /// This refusal, naming the daemon version that armed its worker hold.
+    #[must_use]
+    pub fn with_hold_daemon_version(
+        mut self,
+        version: Option<crate::install_compat::Version>,
+    ) -> Self {
+        self.hold_daemon_version = version.map(|v| v.to_string());
         self
     }
 
@@ -537,6 +551,7 @@ impl ClaimResponse {
             held_by,
             retry_after_s: Some(retry_after_s),
             hold_kind: None,
+            hold_daemon_version: None,
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,

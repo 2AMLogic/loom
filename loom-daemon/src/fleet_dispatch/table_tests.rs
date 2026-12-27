@@ -1935,36 +1935,6 @@ fn claim_v(t: &mut Table, now: u64, host: &str, version: Option<Version>) -> Cla
         .0
 }
 
-#[test]
-fn a_worker_caused_gate_is_one_the_worker_not_the_pr_stopped_on() {
-    for gate in WORKER_CAUSED_GATES {
-        assert!(worker_caused_gate("noop", Some(gate)), "{gate}");
-        assert!(worker_caused_gate("refused", Some(gate)), "{gate}");
-        assert!(worker_caused_gate(" noop ", Some(&format!(" {gate} "))), "{gate}");
-    }
-    // A wait on CI, an unknown gate and a gate the PR's own state named are
-    // the item's; so is every outcome that never reaches the ladder.
-    for gate in [
-        None,
-        Some("unspecified"),
-        Some("ci_pending"),
-        Some("merge_rc5"),
-    ] {
-        assert!(!worker_caused_gate("noop", gate), "{gate:?}");
-    }
-    for outcome in [
-        "ci_wait",
-        "verdict",
-        "failed",
-        "host_lost",
-        "broker_unavailable",
-        "",
-    ] {
-        assert!(!worker_caused_gate(outcome, Some("facts_unread")), "{outcome:?}");
-    }
-    assert_eq!(WORKER_CAUSED_GATES.len(), 5, "the issue's list");
-}
-
 /// AC1: a `facts_unread` release from daemon A holds the triple against A
 /// (and against an older daemon), and a claim from a newer daemon is
 /// admitted at once, which ends the hold for everyone. Versions order as

@@ -990,6 +990,7 @@ impl<I: Identity> Server<I> {
         let version = req.daemon_version.as_deref().and_then(Version::parse);
         let mut hold_event = None;
         let mut lease_deferred = false;
+        let mut hold_daemon_version = None;
         let decision = self.with_table(|t, now, counters| {
             // #17575: the fleet-wide write hold gates every claim before the
             // item's own policy, since a claim begins with the lease comment.
@@ -1053,6 +1054,7 @@ impl<I: Identity> Server<I> {
             );
             if let ClaimDecision::Refused { reason, .. } = &mut d {
                 if let Some(hold) = cooled {
+                    hold_daemon_version = hold.daemon_version;
                     let unchanged = *reason == RefusalReason::Unchanged;
                     if unchanged {
                         counters.claim_unchanged();
@@ -1139,6 +1141,7 @@ impl<I: Identity> Server<I> {
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
                     .with_hold_kind(call.hold.as_ref().and_then(|hold| hold.kind.clone()))
+                    .with_hold_daemon_version(hold_daemon_version)
                     .with_burst(burst)
             }
         };

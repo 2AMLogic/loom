@@ -453,8 +453,8 @@ fn a_hold_a_worker_caused_from_the_step_log_ends_for_a_newer_daemons_claim() {
     .unwrap();
     let section = section_outcome(&log, "s-1", StepRole::ChampionMerge, 9).unwrap();
     let class = section_release_class(Some(&section));
-    let reason = section.outcome.reason.as_str();
-    let gate = section.gate.as_deref();
+    let reason = section.reason.as_str();
+    let gate = section.champion_gate.as_deref();
     assert_eq!((class, reason, gate), ("noop", "skipped", Some("facts_unread")));
     // The release sends no inputs at this gate, so the hold is time-only.
     let inputs = release_inputs(None, class, Some(reason), gate);
@@ -483,6 +483,7 @@ fn a_hold_a_worker_caused_from_the_step_log_ends_for_a_newer_daemons_claim() {
         assert_eq!(refusal["granted"], json!(false), "{host}");
         assert_eq!(refusal["reason"], json!("cooldown"), "{host}");
         assert_eq!(refusal["retry_after_s"], json!(1800), "{host}");
+        assert_eq!(refusal["hold_daemon_version"], json!(same.to_string()), "{host}");
         assert_eq!(call.reason.as_deref(), Some(NO_PROGRESS_REASON), "{host}");
         let hold = call.hold.expect("a hold refusal names its hold");
         assert_eq!(
@@ -553,6 +554,50 @@ fn a_hold_a_worker_caused_from_the_step_log_ends_for_a_newer_daemons_claim() {
     assert_eq!((hold.rung, hold.set_by_outcome.as_str()), (1, "noop"));
 }
 
+#[test]
+fn requeued_pin_missing_keeps_the_short_wait_and_lets_newer_daemons_claim() {
+    use crate::fleet_dispatch::worker::release_body;
+    use crate::sweep_registry::step_spawn::capture::{section_outcome, section_release_class};
+
+    let (_, same, newer) = versions_around_this_build();
+    for (gate, newer_granted) in [("pin_missing", true), ("ci_pending", false)] {
+        let clock = Arc::new(ManualClock::default());
+        let s = server(identity("node-a"), Arc::clone(&clock));
+        clock.set(100);
+        let (reply, _) =
+            s.handle(A, "/v1/claim", claim_body(A, 9, "champion_merge").to_string().as_bytes());
+        let answer = serde_json::from_str::<Value>(&reply.body).unwrap();
+        let id = answer["assignment_id"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("step.log");
+        std::fs::write(
+            &log,
+            format!("==== loom-daemon dispatch: t sweep_id=s-1 item=9 step=champion_merge ====\n                     CHAMPION-STEP mode=pr item=9 outcome=requeued reason={gate}\n"),
+        ).unwrap();
+        let section = section_outcome(&log, "s-1", StepRole::ChampionMerge, 9).unwrap();
+        let class = section_release_class(Some(&section));
+        assert_eq!(class, "ci_wait");
+        let mut release = release_body(id, class, section.champion_gate.as_deref(), None, None);
+        release.host_id = A.to_string();
+        let (reply, _) = s.handle(A, "/v1/release", &serde_json::to_vec(&release).unwrap());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+        clock.set(101);
+        let claim = |version: Version| {
+            let mut body = claim_body(B, 9, "champion_merge");
+            body["daemon_version"] = json!(version.to_string());
+            let (reply, _) = s.handle(B, "/v1/claim", body.to_string().as_bytes());
+            serde_json::from_str::<Value>(&reply.body).unwrap()
+        };
+        let refusal = claim(same);
+        assert_eq!(refusal["retry_after_s"], json!(299), "{gate}");
+        assert_eq!(refusal.get("hold_daemon_version").is_some(), newer_granted, "{gate}");
+        let answer = claim(newer);
+        assert_eq!(answer["granted"], json!(newer_granted), "{gate}: {answer}");
+    }
+}
+
 /// #17966: an offer through `next` is granted as a claim would be, so a
 /// host on a newer daemon is offered the item a worker-caused hold covers,
 /// and a host on the releasing daemon is not.
@@ -587,6 +632,25 @@ fn next_offers_a_worker_caused_hold_to_a_newer_daemon_only() {
     s.handle(A, "/v1/release", rel.to_string().as_bytes());
     assert!(offered(&ask(B, &same)).is_empty(), "the releasing daemon's version is held");
     assert!(offered(&ask(B, &older)).is_empty(), "an older daemon is held");
+
+    // Both a direct claim and an offer use the merge-slot policy. Neither
+    // may consume the upgrade's bypass when a different PR occupies it.
+    let claim = |host: &str, pr: u64, version: Version| {
+        let mut body = claim_body(host, pr, "champion_merge");
+        body["daemon_version"] = json!(version.to_string());
+        let (reply, _) = s.handle(host, "/v1/claim", body.to_string().as_bytes());
+        serde_json::from_str::<Value>(&reply.body).unwrap()
+    };
+    let slot = claim(A, 10, same);
+    let slot_id = slot["assignment_id"].as_str().unwrap();
+    let denied = claim(B, 9, newer);
+    assert_eq!(denied["reason"], json!("held"));
+    assert!(offered(&ask(B, &newer)).is_empty());
+    let rel = json!({"host_id": A, "assignment_id": slot_id, "outcome": "host_lost"});
+    s.handle(A, "/v1/release", rel.to_string().as_bytes());
+    assert_eq!(claim(A, 9, same)["reason"], json!("cooldown"));
+    assert!(offered(&ask(A, &same)).is_empty());
+
     assert_eq!(offered(&ask(B, &newer)), [("acme/w".into(), 9)], "a newer daemon is offered it");
 }
 

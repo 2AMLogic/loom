@@ -98,6 +98,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
             held_by: None,
             retry_after_s: Some(30),
             hold_kind: None,
+            hold_daemon_version: None,
         };
         assert_eq!(
             claim(dir.path(), 7, StepRole::Judge, None, false),
@@ -133,6 +134,7 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
                 held_by: None,
                 retry_after_s: Some(30),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );
@@ -164,6 +166,28 @@ fn a_refusal_names_the_step_that_armed_its_hold() {
     ] {
         let refusal = refusal(wire);
         assert_eq!((refusal.hold_kind, refusal.retry_after_s), (step, Some(30)), "{wire:?}");
+    }
+}
+
+#[test]
+fn a_refusal_parses_a_worker_hold_version_from_the_captain() {
+    use crate::install_compat::Version;
+
+    for (version, expected) in [
+        (Some("0.20.99"), Version::parse("0.20.99")),
+        (Some("0.20-dev"), None),
+        (None, None),
+    ] {
+        let mut wire = json!({"server_epoch": "e1", "granted": false, "reason": "cooldown"});
+        if let Some(version) = version {
+            wire["hold_daemon_version"] = json!(version);
+        }
+        let Some(Decision::Refused(RefusalReason::Cooldown, refusal)) =
+            decide(&serde_json::from_value(wire).unwrap())
+        else {
+            panic!("a cooldown refusal");
+        };
+        assert_eq!(refusal.hold_daemon_version, expected);
     }
 }
 
@@ -445,6 +469,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
                 held_by: None,
                 retry_after_s: Some(15),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );
@@ -467,6 +492,7 @@ fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back(
                 held_by: None,
                 retry_after_s: Some(45),
                 hold_kind: None,
+                hold_daemon_version: None,
             }
         )
     );

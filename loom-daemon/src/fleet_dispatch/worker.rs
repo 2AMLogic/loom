@@ -299,6 +299,8 @@ pub struct Refusal {
     /// The step whose run armed the hold behind the refusal, when the captain
     /// named one this build knows (#17408).
     pub hold_kind: Option<Step>,
+    /// The releasing daemon version a worker-caused hold is bound to.
+    pub hold_daemon_version: Option<crate::install_compat::Version>,
 }
 
 /// The `loom.dispatch.step` reason of a captain refusal: a closed token.
@@ -473,6 +475,10 @@ fn decide(r: &ClaimResponse) -> Option<Decision> {
             Refusal {
                 held_by: r.held_by.clone().filter(|h| !h.is_empty()),
                 retry_after_s: r.retry_after_s,
+                hold_daemon_version: r
+                    .hold_daemon_version
+                    .as_deref()
+                    .and_then(crate::install_compat::Version::parse),
                 hold_kind: r
                     .hold_kind
                     .as_deref()
