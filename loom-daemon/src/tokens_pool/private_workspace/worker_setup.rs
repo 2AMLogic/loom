@@ -214,6 +214,33 @@ fn setup() -> Result<()> {
     Ok(())
 }
 
+/// `off` when `spawn-codex.sh` launched the role on its short contract
+/// (#17934). A name rather than a `-c` in the forwarded argv, because an older
+/// image's argument audit would refuse the launch over the option.
+pub(super) const ROLE_SKILLS_ENV: &str = "LOOM_CODEX_ROLE_SKILLS";
+
+/// The Codex option that leaves out every `loom-*` skill `clone` installs:
+/// `skills.config`, <https://developers.openai.com/codex/skills>.
+fn role_skills_off(clone: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(clone.join(".agents/skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("SKILL.md").is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("loom-"))
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    names.sort();
+    let rules: Vec<String> = names
+        .iter()
+        .map(|name| format!("{{name={name:?},enabled=false}}"))
+        .collect();
+    vec!["-c".into(), format!("skills.config=[{}]", rules.join(","))]
+}
+
 pub(super) fn execute(command: Vec<String>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     if std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() != Ok("1") {
@@ -250,10 +277,14 @@ pub(super) fn execute(command: Vec<String>) -> Result<()> {
         .is_some_and(|name| name == "codex")
     {
         // Same refusal semantics as admission above (#15397).
-        match containment::waiver_args(&role, args, &clone) {
+        let mut own = match containment::waiver_args(&role, args, &clone) {
             Ok(waiver) => waiver,
             Err(cause) => HooksRefusal::new(&cause).emit_and_exit(),
+        };
+        if std::env::var(ROLE_SKILLS_ENV).as_deref() == Ok("off") {
+            own.extend(role_skills_off(&clone));
         }
+        own
     } else {
         Vec::new()
     };
@@ -443,6 +474,34 @@ pub(super) fn check_host_job() -> Result<()> {
         bail!("run-job host/SSH/Docker executors are unsupported in private-clone v1; run supported build commands directly in the owned clone");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_skills_tests {
+    use super::*;
+
+    /// #17934: only installed `loom-*` skills are named, and a clone with none
+    /// adds no option.
+    #[test]
+    fn role_skills_off_names_the_clones_loom_skills_only() {
+        let clone = tempfile::tempdir().unwrap();
+        assert!(role_skills_off(clone.path()).is_empty());
+        for name in ["repo", "loom-judge", "loom-builder"] {
+            let dir = clone.path().join(".agents/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "x").unwrap();
+        }
+        std::fs::create_dir_all(clone.path().join(".agents/skills/loom-empty")).unwrap();
+        let args = role_skills_off(clone.path());
+        assert_eq!(
+            args,
+            [
+                "-c",
+                r#"skills.config=[{name="loom-builder",enabled=false},{name="loom-judge",enabled=false}]"#
+            ]
+        );
+        assert!(toml::from_str::<toml::Value>(&args[1]).is_ok());
+    }
 }
 
 #[cfg(test)]

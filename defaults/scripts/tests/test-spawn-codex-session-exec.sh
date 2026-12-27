@@ -647,6 +647,66 @@ assert_not_contains "danger-full-access" "$out" "bare-metal dispatch never drops
 assert_contains '--runtime-codex-home "$_hook_runtime_home"' "$(cat "$SPAWN_CODEX")" \
     "spawn-codex names the runtime CODEX_HOME to the hook readiness check"
 
+# --- Role skills follow the prompt profile (#17934) --------------------------
+SKILLS_WS="$TMPROOT/skills-ws"
+mkdir -p "$SKILLS_WS/.loom/roles/minimal"
+for name in loom-judge loom-builder repo; do
+    mkdir -p "$SKILLS_WS/.agents/skills/$name"
+    printf 'name: %s\n' "$name" > "$SKILLS_WS/.agents/skills/$name/SKILL.md"
+done
+printf 'short judge contract\n' > "$SKILLS_WS/.loom/roles/minimal/judge.md"
+printf 'short curator contract\n' > "$SKILLS_WS/.loom/roles/minimal/curator.md"
+printf 'full judge manual\n' > "$SKILLS_WS/.loom/roles/judge.md"
+printf 'full driver manual\n' > "$SKILLS_WS/.loom/roles/driver.md"
+SKILLS_OFF='-c skills.config=[{name="loom-builder",enabled=false},{name="loom-judge",enabled=false}]'
+
+skills_line() {
+    # usage: skills_line [VAR=val ...] -- <args...>
+    local -a envs=()
+    while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
+    shift
+    (cd "$SKILLS_WS" && env -u CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE \
+        -u LOOM_PROMPT_PROFILE -u LOOM_PRIVATE_LEASE_FD -u LOOM_RESUME_SESSION_ID \
+        LOOM_SWEEP_NICE=0 LOOM_CODEX_NO_EXEC=1 LOOM_WORKSPACE="$SKILLS_WS" \
+        LOOM_CONFIG_DEFAULTS_FILE="" LOOM_CODEX_HOME="$PROFILE" \
+        ${envs[@]+"${envs[@]}"} bash "$SPAWN_CODEX" "$@" 2>/dev/null || true)
+}
+
+line="$(skills_line -- -p "/loom:judge 5")"
+assert_contains "$SKILLS_OFF" "$line" "a short-contract role is not offered the loom-* skills (and only those)"
+assert_contains "short judge contract" "$line" "…and runs the short contract"
+line="$(skills_line LOOM_CODEX_SESSION_EXEC=0 -- -p "/loom:judge 5")"
+assert_contains "$SKILLS_OFF" "$line" "a bare-metal short-contract role gets the same option"
+line="$(skills_line LOOM_PROMPT_PROFILE=stock -- -p "/loom:judge 5")"
+assert_contains " -- codex exec " "$line" "a stock role launches"
+assert_not_contains "skills.config" "$line" "…and keeps the skills"
+for profile in auto minimal; do
+    line="$(skills_line LOOM_PROMPT_PROFILE="$profile" -- -p "/loom:driver")"
+    assert_contains " -- codex exec " "$line" "a role with no short contract launches ($profile)"
+    assert_not_contains "skills.config" "$line" "…and keeps the skills ($profile)"
+done
+line="$(skills_line LOOM_CODEX_SESSION_EXEC=0 --)"
+assert_contains "would-exec: codex" "$line" "an attended session launches"
+assert_not_contains "skills.config" "$line" "…and keeps the skills"
+line="$(skills_line -- -p "look at the last failure")"
+assert_not_contains "skills.config" "$line" "a free-form prompt keeps the skills"
+
+RESUME=(LOOM_RESUME_SESSION_ID=4910f978-64b9-4654-942a-dae6514e859c LOOM_RESUME_PROMPT=carry-on LOOM_ROLE=curator)
+line="$(skills_line "${RESUME[@]}" -- )"
+assert_contains "$SKILLS_OFF 4910f978-64b9-4654-942a-dae6514e859c carry-on" "$line" \
+    "a resumed short-contract role stays without the skills, and keeps its resume prompt"
+line="$(skills_line "${RESUME[@]}" LOOM_PROMPT_PROFILE=stock -- )"
+assert_contains "carry-on" "$line" "a resumed stock role launches"
+assert_not_contains "skills.config" "$line" "…and keeps the skills"
+
+# A private clone's worker adds the option itself: an older image's argument
+# audit would refuse the launch if it were in the argv.
+line="$(skills_line LOOM_PRIVATE_LEASE_FD=9 -- -p "/loom:judge 5")"
+assert_contains "--env LOOM_CODEX_ROLE_SKILLS=off" "$line" "a private-clone launch names the choice to its worker"
+assert_not_contains "skills.config" "$line" "…and adds nothing the worker's argument audit refuses"
+line="$(skills_line LOOM_PRIVATE_LEASE_FD=9 LOOM_PROMPT_PROFILE=stock -- -p "/loom:judge 5")"
+assert_not_contains "LOOM_CODEX_ROLE_SKILLS" "$line" "a stock private-clone launch does not"
+
 echo ""
 echo "Tests run: $TESTS_RUN, passed: $TESTS_PASSED, failed: $TESTS_FAILED"
 [[ "$TESTS_FAILED" -eq 0 ]]
