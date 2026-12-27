@@ -1375,10 +1375,12 @@ if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_
                 SESSION_EXTRA_ENV+=(--env LOOM_CODEX_ROLE_SKILLS=off)
             else
                 _codex_skills=""
-                for _codex_skill in "${WORKSPACE:-$(pwd)}"/.agents/skills/loom-*/SKILL.md; do
+                # Flat in a copied install; under skills/loom/ in a linked one.
+                for _codex_skill in "${WORKSPACE:-$(pwd)}"/.agents/skills/{,loom/}loom-*/SKILL.md; do
                     [[ -f "$_codex_skill" ]] || continue
                     _codex_skill="${_codex_skill%/SKILL.md}"
-                    _codex_skills+="${_codex_skills:+,}{name=\"${_codex_skill##*/}\",enabled=false}"
+                    [[ "$_codex_skills" == *"\"${_codex_skill##*/}\""* ]] ||
+                        _codex_skills+="${_codex_skills:+,}{name=\"${_codex_skill##*/}\",enabled=false}"
                 done
                 [[ -z "$_codex_skills" ]] || CODEX_ARGS+=(-c "skills.config=[$_codex_skills]")
             fi

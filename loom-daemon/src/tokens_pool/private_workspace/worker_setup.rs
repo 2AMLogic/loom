@@ -220,10 +220,13 @@ fn setup() -> Result<()> {
 pub(super) const ROLE_SKILLS_ENV: &str = "LOOM_CODEX_ROLE_SKILLS";
 
 /// The Codex option that leaves out every `loom-*` skill `clone` installs:
-/// `skills.config`, <https://developers.openai.com/codex/skills>.
+/// `skills.config`, <https://developers.openai.com/codex/skills>. A copied
+/// install puts them in `.agents/skills`, a linked one in the `loom` link
+/// inside it.
 fn role_skills_off(clone: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(clone.join(".agents/skills"))
+    let mut names: Vec<String> = [".agents/skills", ".agents/skills/loom"]
         .into_iter()
+        .filter_map(|root| std::fs::read_dir(clone.join(root)).ok())
         .flatten()
         .flatten()
         .filter(|entry| entry.path().join("SKILL.md").is_file())
@@ -234,6 +237,7 @@ fn role_skills_off(clone: &Path) -> Vec<String> {
         return Vec::new();
     }
     names.sort();
+    names.dedup();
     let rules: Vec<String> = names
         .iter()
         .map(|name| format!("{{name={name:?},enabled=false}}"))
@@ -501,6 +505,26 @@ mod role_skills_tests {
             ]
         );
         assert!(toml::from_str::<toml::Value>(&args[1]).is_ok());
+    }
+
+    /// The linked installer's one `.agents/skills/loom` symlink is looked
+    /// into, and a sibling skill of the repository's own is left alone.
+    #[test]
+    fn role_skills_off_follows_the_linked_installs_parent() {
+        let clone = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        for dir in [
+            tree.path().join("loom-judge"),
+            clone.path().join(".agents/skills/repo"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(tree.path(), clone.path().join(".agents/skills/loom")).unwrap();
+        assert_eq!(
+            role_skills_off(clone.path()),
+            ["-c", r#"skills.config=[{name="loom-judge",enabled=false}]"#]
+        );
     }
 }
 

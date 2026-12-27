@@ -691,6 +691,16 @@ assert_not_contains "skills.config" "$line" "…and keeps the skills"
 line="$(skills_line -- -p "look at the last failure")"
 assert_not_contains "skills.config" "$line" "a free-form prompt keeps the skills"
 
+# A linked install has one `.agents/skills/loom` symlink over the skills.
+LINKED_WS="$TMPROOT/skills-linked-ws"
+mkdir -p "$TMPROOT/skills-tree" "$LINKED_WS/.agents/skills"
+cp -R "$SKILLS_WS/.loom" "$LINKED_WS/.loom"
+cp -R "$SKILLS_WS/.agents/skills/repo" "$LINKED_WS/.agents/skills/repo"
+cp -R "$SKILLS_WS/.agents/skills/"loom-* "$TMPROOT/skills-tree/"
+ln -s "$TMPROOT/skills-tree" "$LINKED_WS/.agents/skills/loom"
+line="$(SKILLS_WS="$LINKED_WS"; skills_line -- -p "/loom:judge 5")"
+assert_contains "$SKILLS_OFF" "$line" "a linked install's skills are left out too, and its other skills stay"
+
 RESUME=(LOOM_RESUME_SESSION_ID=4910f978-64b9-4654-942a-dae6514e859c LOOM_RESUME_PROMPT=carry-on LOOM_ROLE=curator)
 line="$(skills_line "${RESUME[@]}" -- )"
 assert_contains "$SKILLS_OFF 4910f978-64b9-4654-942a-dae6514e859c carry-on" "$line" \
