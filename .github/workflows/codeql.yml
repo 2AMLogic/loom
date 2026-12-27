@@ -51,9 +51,9 @@ jobs:
         with:
           category: "/language:${{ matrix.language }}"
 
-  # #17942: open and dismissed alert counts per rule, in the run summary. On a
-  # branch it does the same for the default branch, so a before/after is
-  # readable without the code-scanning API.
+  # #17942: open and dismissed alert counts per rule, in the run summary and the
+  # job log. On a branch it does the same for the default branch, so a
+  # before/after is readable without the code-scanning API.
   # Counts only: this repository is public, so its run logs and summaries are
   # too. Never print an alert's number, path, line or message here; that would
   # publish a finding before anyone has triaged or fixed it.
@@ -109,5 +109,5 @@ jobs:
               echo
               table Dismissed
               echo
-            } >> "$GITHUB_STEP_SUMMARY"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
           done
