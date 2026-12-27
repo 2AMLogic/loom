@@ -2019,6 +2019,9 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // prepare exec carried: a long preparation must not hand the job a token
     // that is already close to expiry.
     let auth = forge_auth::ExecAuth::resolve(workspace, &target.repository);
+    if let Some(life) = auth.job_start_life(std::time::SystemTime::now()) {
+        eprintln!("private session: {life}");
+    }
     let mut env: Vec<String> = auth.names().iter().map(|name| (*name).to_owned()).collect();
     // Supervised jobs are mutable work too: carry the same forced guard policy
     // and the bound identity the adapter path carries.

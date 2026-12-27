@@ -116,6 +116,9 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     args.workdir = target.path.clone();
     // The job exec's forge credential, resolved for THIS exec (#13916).
     let auth = forge_auth::ExecAuth::resolve(&root, &target.repository);
+    if let Some(life) = auth.job_start_life(std::time::SystemTime::now()) {
+        eprintln!("private session: {life}");
+    }
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
     args.child_env = auth.child_env();
     carry_standing_authorizations(&mut args, &root);

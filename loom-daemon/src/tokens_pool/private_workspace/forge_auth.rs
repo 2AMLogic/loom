@@ -13,10 +13,16 @@
 //! and hands it to the exec. The value is set only on the `docker` client
 //! child's environment and named in argv as a bare `--env GH_TOKEN`, so it
 //! never appears in argv, on disk, in a log, in captured output or on the
-//! container. It is resolved per exec, never cached per container:
-//! installation tokens last about an hour, so each prepare and each job gets
-//! a fresh one.
+//! container. It is resolved per exec, never cached per container.
+//!
+//! What a job gets is the token already published, not a new one. The refresh
+//! ticks renew that token early enough that it normally has at least
+//! [`JOB_START_MIN_LIFE`] (45 minutes) left (#17932); when renewal fails or
+//! runs late, a job still starts on whatever valid token is published. Nothing
+//! renews it during the job, so a job that outlives it gets `401`.
+//! [`ExecAuth::job_start_life`] logs what each job really started with.
 use super::FORGE_ENV;
+use crate::credential_preflight::renewal::JOB_START_MIN_LIFE;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -211,6 +217,39 @@ impl ExecAuth {
         let (dir, _) = self.chosen.as_ref()?;
         let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, token)?;
         roster_writer_slug(roster, self.owner.as_deref()?, &side)
+    }
+
+    /// One log line with the remaining life, in whole minutes, of the token
+    /// this job starts with (#17932); `None` when this host resolved none.
+    /// Never the token, and "unknown" unless a sidecar bound to these exact
+    /// bytes states the expiry.
+    pub(super) fn job_start_life(&self, now: SystemTime) -> Option<String> {
+        let token = self.secret.as_deref()?;
+        let owner = self.owner.as_deref().unwrap_or("?");
+        let left = self
+            .chosen
+            .as_ref()
+            .and_then(|(dir, _)| crate::forge_identity::sidecar::read_sidecar_for_token(dir, token))
+            .and_then(|side| chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok())
+            .map(|expiry| {
+                let expiry: SystemTime = expiry.with_timezone(&chrono::Utc).into();
+                expiry.duration_since(now).unwrap_or_default()
+            });
+        let life = match left {
+            None => "an unknown remaining life".to_owned(),
+            Some(left) => {
+                let below = if left < JOB_START_MIN_LIFE {
+                    format!(
+                        ", below the {} min target: its renewal failed or is late",
+                        JOB_START_MIN_LIFE.as_secs() / 60
+                    )
+                } else {
+                    String::new()
+                };
+                format!("{} min left{below}", left.as_secs() / 60)
+            }
+        };
+        Some(format!("GitHub token for {owner} at job start: {life}"))
     }
 
     /// `true` when this owner's only published credential is provably
@@ -2321,5 +2360,35 @@ mod tests {
         let bare = ExecAuth::resolve_with(ws.path(), repo, &env, &read);
         assert!(bare.resolved(), "the token itself is still forwarded");
         assert_eq!(bare.writer_login(&roster), None);
+    }
+
+    /// #17932: the launch line states whole minutes, flags a short start, and
+    /// never carries the token.
+    #[test]
+    fn job_start_life_states_minutes_and_never_the_token() {
+        const TOKEN: &str = "ghs_lifeTESTONLY17932";
+        let owner = "acme-life-17932";
+        let ws = published_owner_workspace(owner);
+        let dir = crate::credential_preflight::github_app_gh_config_dir_for_owner(ws.path(), owner);
+        publish_test_writer(&dir, "1", TOKEN);
+        let repo = format!("https://github.com/{owner}/widget");
+        let auth = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| Some(TOKEN.into()));
+        let expiry: SystemTime = chrono::DateTime::parse_from_rfc3339("2999-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            .into();
+        let line = |left: u64| {
+            auth.job_start_life(expiry - Duration::from_secs(left))
+                .unwrap()
+        };
+        assert!(line(45 * 60).ends_with("45 min left"), "{}", line(45 * 60));
+        assert!(line(45 * 60 - 1).contains("44 min left, below the 45 min target"));
+        assert!(!line(60).contains(TOKEN));
+        // Bytes the sidecar does not describe have no known expiry.
+        let other = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| Some("ghs_x".into()));
+        assert!(other.job_start_life(expiry).unwrap().contains("unknown"));
+        // Nothing resolved here, nothing to state.
+        let none = ExecAuth::resolve_with(ws.path(), &repo, &|_| None, &|_| None);
+        assert_eq!(none.job_start_life(expiry), None);
     }
 }

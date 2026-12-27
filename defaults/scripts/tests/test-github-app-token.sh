@@ -230,6 +230,16 @@ else
     fail "token with 599s remaining SHOULD need a remint"
 fi
 
+# A caller's own threshold (#17932), just above and just below; never under 600s.
+now_epoch=$(date +%s)
+if ! _github_app_needs_remint "$((now_epoch + 3180))" 3120 \
+    && _github_app_needs_remint "$((now_epoch + 3119))" 3120 \
+    && _github_app_needs_remint "$((now_epoch + 599))" 60; then
+    pass "min_life moves the remint window and never narrows it below 10min"
+else
+    fail "min_life should move the remint window, with 600s as the least"
+fi
+
 if _github_app_needs_remint ""; then
     pass "malformed/empty expiry fails safe toward remint"
 else
@@ -1078,6 +1088,52 @@ done
 
 unset -f curl jq rotate_writer
 unset ROTATE_REPO ROTATE_KEY ROTATE_AT
+
+# ============================================================================
+# `get-token --min-life` (#17932): the CLI the daemon publishes through. The
+# mint is refused (503) or answered by a stub; nothing reaches GitHub.
+# ============================================================================
+echo "Testing get-token --min-life..."
+
+export LIFE_CODE
+curl() {
+    local url=""
+    for _a in "$@"; do url="$_a"; done
+    case "$url" in
+        */installation) printf '%s\n%s' '{"id": 77}' '200' ;;
+        */access_tokens) printf '%s\n%s' '{"token":"ghs_new","expires_at":"2099-01-01T00:00:00Z"}' "$LIFE_CODE" ;;
+        *) printf '%s\n%s' '{}' '404' ;;
+    esac
+}
+github_app_jwt() { echo "fake.jwt.signature"; }
+export -f curl github_app_jwt
+
+# life_case <label> <cached seconds left> <mint status> <want> [option...]
+life_case() {
+    local label="$1" left="$2" want="$4" expires got
+    LIFE_CODE="$3"
+    shift 4
+    expires=$(jq -rn --argjson s "$left" 'now + $s | floor | todate')
+    _github_app_write_cache 77 ghs_cached "$expires"
+    got=$(LOOM_GITHUB_APP_ID=424242 LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" \
+        bash "$LIB_DIR/github-app-token.sh" get-token "$@" lifeowner/repo | jq -r '.token // .status')
+    if [[ "$got" == "$want" ]]; then
+        pass "$label"
+    else
+        fail "$label" "want $want, got $got"
+    fi
+}
+life_case "just above the threshold: the cached token is kept" 3180 200 ghs_cached --min-life 3120
+life_case "just below the threshold: a new token is minted" 3110 200 ghs_new --min-life 3120
+life_case "without --min-life the same token is kept" 3110 200 ghs_cached
+life_case "a refused renewal is an error the daemon can fall back from" 3110 503 error --min-life 3120
+life_case "the fallback call returns the valid cached token" 3110 503 ghs_cached
+life_case "an expired token is replaced" -60 200 ghs_new --min-life 3120
+life_case "an expired token is never returned when the mint is refused" -60 503 error
+life_case "a malformed --min-life is refused" 3180 200 error --min-life soon
+
+unset -f curl github_app_jwt life_case
+unset LIFE_CODE
 
 # --- Summary ---
 echo ""
