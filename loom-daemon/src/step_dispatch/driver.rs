@@ -468,22 +468,20 @@ impl SpawnContext {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
                 let reason = refusal_reason(&e);
-                if let Some(secs) = e
+                if let Some((refusal, secs)) = e
                     .downcast_ref::<StepRefusal>()
                     .filter(|r| {
                         r.reason == super::tick::REFUSAL_CAPTAIN_COOLDOWN
                             || r.reason == super::tick::REFUSAL_SKIPPED_UNCHANGED
                     })
-                    .and_then(|r| r.hold_secs)
+                    .and_then(|r| r.hold_secs.map(|secs| (r, secs)))
                 {
                     lock(registry).arm_captain_hold(
                         request.item,
                         request.role,
                         secs,
                         request.inputs.as_ref(),
-                        e.downcast_ref::<StepRefusal>()
-                            .and_then(|r| r.captain.as_ref())
-                            .and_then(|captain| captain.hold_kind),
+                        refusal.captain.as_deref(),
                     );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
