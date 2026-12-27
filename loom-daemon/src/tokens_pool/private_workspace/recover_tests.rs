@@ -314,7 +314,7 @@ impl Engine {
                 assert_eq!(target.len(), 64, "capabilities probe must address the container id");
                 let name = self.find_name(target).unwrap_or_default();
                 let supported = self.sealed_trust.get(&name).copied().unwrap_or(true);
-                let mut report = json!({"sealed_trust": supported});
+                let mut report = json!({"sealed_trust": supported, "job_token_renewal": true});
                 if !self.stale_standing_auth.contains(&name) {
                     report["dispatched_standing_auth"] = json!(true);
                 }

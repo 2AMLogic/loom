@@ -6,24 +6,37 @@
 //!
 //! [`dispatch_if_guard`] runs from `main` **before** the tokio runtime and the
 //! jemalloc reader start (ADR 0028 §4: the hook budget is process start, not
-//! parsing). It parses only its own arguments and always exits 0: Claude Code
-//! reads exit 2 from a hook as a block, so not even a usage error may use it.
+//! parsing). It parses only its own arguments, and exits 0 except as below:
+//! Claude Code reads exit 2 from a hook as a block, so not even a usage error
+//! may use it.
 //!
-//! - `loom-daemon guard bash` reads the hook JSON on stdin, evaluates it, and
-//!   prints nothing for allow or the `hookSpecificOutput` decision JSON for
-//!   ask and deny (the hook contract, as the standalone `loom-guard` binary).
-//!   It records nothing yet; nothing wires it as the enforcing hook.
+//! - `loom-daemon guard bash` is the enforcing guard (#17242), run by the
+//!   dispatcher `guard-destructive.sh`. It reads the hook JSON on stdin,
+//!   evaluates it, prints nothing for allow or the `hookSpecificOutput`
+//!   decision JSON for ask and deny, and then exits [`DECIDED_EXIT`]. That
+//!   code is the only proof of a decision: a usage error, unreadable input, a
+//!   panic, a deadline and every build older than #17242 exit 0 (or crash),
+//!   and the dispatcher then runs the bash guard. It is not a Claude Code
+//!   hook on its own.
 //! - `loom-daemon guard bash --shadow --bash-verdict <v> [--bash-rule <tag>]`
 //!   prints **nothing** and only records. The bash guard
-//!   (`guard-destructive-generic.sh`) stays the enforcer and calls this after
-//!   it has decided, passing its own verdict and rule tag.
+//!   (`guard-destructive-generic.sh`) calls this after it has decided a call,
+//!   passing its own verdict and rule tag. It runs only where the bash guard
+//!   does: `guards.engine` selects it, or the enforcing run did not decide.
 //!
-//! Both stop at a hard deadline (`--deadline-ms`, default
-//! [`DEFAULT_DEADLINE_MS`], at most [`MAX_DEADLINE_MS`]) enforced by the
-//! process itself, so the hook needs
+//! Both stop at a hard deadline (`--deadline-ms`, at most [`MAX_DEADLINE_MS`],
+//! which is the enforcing default; [`DEFAULT_DEADLINE_MS`] in shadow) enforced
+//! by the process itself, so the hook needs
 //! no `timeout(1)` (absent on stock macOS). Past it the process exits 0
-//! silently: allow when enforcing; in shadow, an evaluation under way leaves
-//! a deadline record (below) and anything else leaves none.
+//! silently: no decision when enforcing, so the bash guard decides; in shadow,
+//! an evaluation under way leaves a deadline record (below) and anything else
+//! leaves none.
+//!
+//! # Recording rule (enforcing)
+//!
+//! One `guard.verdict` span ([`enforced_span`]) per ask or deny, and per allow
+//! where a log-mode rule fired (`loom.guard.would`) or the command was not
+//! fully read (`loom.guard.parse`). A plain allow records nothing.
 //!
 //! # Recording rule (shadow)
 //!
@@ -106,7 +119,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -145,7 +158,24 @@ pub const ATTR_SAMPLE_P: &str = "loom.guard.sample_p";
 /// Span attribute: `true` on the record of an evaluation the deadline ended.
 pub const ATTR_DEADLINE: &str = "loom.guard.deadline";
 
-/// Default hard deadline for one `guard bash` process, from `main`.
+/// Exit code of an enforcing run that decided the call (module doc). Not 0,
+/// which older builds and every failure path use, and not 2, which Claude Code
+/// reads as a block.
+pub const DECIDED_EXIT: i32 = 10;
+/// What this process exits with: [`DECIDED_EXIT`] once a decision is printed.
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+/// Rules the crate ships in `log` that Loom always enforces, as the bash guard
+/// does, because what they delete cannot be brought back (operator,
+/// 2026-12-27, #17242). Like the catastrophic tier, configuration does not
+/// weaken them. [`rm_scope`] adds deletes outside the repo.
+const KEPT_DENIES: [&str; 3] = [
+    "catastrophic:aws-s3-rm-recursive",
+    "catastrophic:aws-s3-rb",
+    "catastrophic:cfn-delete-stack",
+];
+
+/// Default hard deadline for one shadow `guard bash` process, from `main`.
 pub const DEFAULT_DEADLINE_MS: u64 = 50;
 /// Longest deadline honoured, whatever the flag or an inherited
 /// `LOOM_GUARD_SHADOW_DEADLINE_MS` asks for: the deadline is the hook's hang
@@ -182,8 +212,9 @@ struct GuardCli {
 #[derive(clap::Subcommand, Debug)]
 enum GuardCommand {
     /// Evaluate one Claude Code `PreToolUse` Bash call (JSON on stdin). Prints
-    /// nothing for allow or the decision JSON for ask/deny; with `--shadow`
-    /// prints nothing and records a `guard.shadow` span. Always exits 0.
+    /// nothing for allow or the decision JSON for ask/deny and exits 10; exit
+    /// 0 means no decision was reached. With `--shadow` prints nothing, records
+    /// a `guard.shadow` span and exits 0.
     Bash(BashArgs),
 }
 
@@ -208,7 +239,8 @@ struct BashArgs {
 
     /// Hard deadline for the whole process, in milliseconds, clamped to
     /// [`MAX_DEADLINE_MS`]. Unset: `LOOM_GUARD_SHADOW_DEADLINE_MS` (a seam for
-    /// tests on loaded machines), else [`DEFAULT_DEADLINE_MS`].
+    /// tests on loaded machines), else [`DEFAULT_DEADLINE_MS`] in shadow and
+    /// [`MAX_DEADLINE_MS`] when enforcing.
     #[arg(long)]
     deadline_ms: Option<u64>,
 }
@@ -217,12 +249,12 @@ struct BashArgs {
 pub const DEADLINE_ENV: &str = "LOOM_GUARD_SHADOW_DEADLINE_MS";
 
 /// The deadline asked for: the flag, else the env var when it is a number,
-/// else the default. A malformed env value falls back to the default rather
+/// else `default`. A malformed env value falls back to the default rather
 /// than failing the parse, which would skip evaluation altogether.
 #[must_use]
-pub fn requested_deadline(flag: Option<u64>, env: Option<&str>) -> u64 {
+pub fn requested_deadline(flag: Option<u64>, env: Option<&str>, default: u64) -> u64 {
     flag.or_else(|| env.and_then(|v| v.trim().parse().ok()))
-        .unwrap_or(DEFAULT_DEADLINE_MS)
+        .unwrap_or(default)
 }
 
 /// The bash guard's verdict, as the hook passes it.
@@ -243,7 +275,7 @@ impl From<BashVerdict> for Decision {
     }
 }
 
-/// When `argv[1]` is `guard`, run it and exit 0; otherwise return at once.
+/// When `argv[1]` is `guard`, run it and exit; otherwise return at once.
 /// Called first thing in `main`, before the tokio runtime exists.
 pub fn dispatch_if_guard() {
     let mut args = std::env::args_os();
@@ -253,7 +285,7 @@ pub fn dispatch_if_guard() {
     }
     run_cli(std::iter::once(OsString::from("loom-daemon guard")).chain(args));
     let _ = std::io::stdout().flush();
-    std::process::exit(0);
+    std::process::exit(EXIT_CODE.load(Ordering::Acquire));
 }
 
 fn run_cli(args: impl Iterator<Item = OsString>) {
@@ -271,8 +303,8 @@ fn run_cli(args: impl Iterator<Item = OsString>) {
         GuardCommand::Bash(args) => {
             // As the standalone `loom-guard` binary does: evaluate on a thread
             // with a large stack (the crate bounds nesting; the headroom covers
-            // what its scan undercounts), and a panic is a silent allow, never
-            // a non-zero exit.
+            // what its scan undercounts), and a panic exits 0 with
+            // no decision.
             std::panic::set_hook(Box::new(|_| {}));
             let _ = std::thread::Builder::new()
                 .name("guard-eval".into())
@@ -294,8 +326,8 @@ const STATE_RECORDING: u8 = 2;
 const STATE_DONE: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(STATE_READING);
 
-/// The evaluation under way, for the deadline record. Set once, before the
-/// state leaves [`STATE_READING`].
+/// The shadow evaluation under way, for the deadline record. Set once, before
+/// the state leaves [`STATE_READING`]; never set when the guard is enforcing.
 static EVALUATION: OnceLock<Evaluation> = OnceLock::new();
 
 /// What a shadow evaluation has when it starts: everything a record of it
@@ -311,7 +343,7 @@ pub struct Evaluation {
     pub sample_p: f64,
 }
 
-/// Exit 0 once `deadline` passes. An evaluation still under way is this
+/// Exit once `deadline` passes. An evaluation still under way is this
 /// thread's to record: it takes the journal, so no completed record can
 /// follow, and appends the deadline record from a thread of its own so that
 /// append is bounded too. A worker that claimed completion gets [`WRITE_GRACE`].
@@ -333,7 +365,7 @@ fn arm_deadline(deadline: Duration) {
             while STATE.load(Ordering::Acquire) == STATE_RECORDING && Instant::now() < grace_end {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            std::process::exit(0);
+            std::process::exit(EXIT_CODE.load(Ordering::Acquire));
         });
     if let Err(e) = spawned {
         log::debug!("guard_shadow: no deadline thread: {e}");
@@ -391,6 +423,11 @@ fn run_bash(args: &BashArgs) {
     arm_deadline(effective_deadline(requested_deadline(
         args.deadline_ms,
         env_deadline.as_deref(),
+        if args.shadow {
+            DEFAULT_DEADLINE_MS
+        } else {
+            MAX_DEADLINE_MS
+        },
     )));
     let env = |k: &str| std::env::var(k).ok();
     if args.shadow {
@@ -445,11 +482,43 @@ fn run_bash(args: &BashArgs) {
     let Some(hook) = HookCall::parse(&input) else {
         return;
     };
-    let (verdict, _) = evaluate(&hook, &env, &FsProbe);
+    let at = Utc::now();
+    STATE.store(STATE_EVALUATING, Ordering::Release);
+    let (verdict, eval_us) = evaluate(&hook, &env, &FsProbe);
+    if !claim_record(&STATE) {
+        // The deadline won: it exits 0, and the bash guard decides.
+        loop {
+            std::thread::park();
+        }
+    }
     if let Some(out) = decision_json(&verdict) {
         let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{out}");
+        if writeln!(stdout, "{out}")
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            return;
+        }
     }
+    EXIT_CODE.store(DECIDED_EXIT, Ordering::Release);
+    if should_record(&verdict, Decision::Allow) {
+        if let Some((parent, file)) = ambient_trace() {
+            let span = enforced_span(
+                &verdict,
+                &hook.command,
+                eval_us,
+                &Identity::from_env(),
+                at,
+                Some(&parent),
+            );
+            if let Err(e) =
+                crate::telemetry::trace::journal::Journal::for_context(&file).append_completed(span)
+            {
+                log::debug!("guard_shadow: verdict not journalled: {e}");
+            }
+        }
+    }
+    STATE.store(STATE_DONE, Ordering::Release);
 }
 
 fn ambient_trace() -> Option<(TraceContext, PathBuf)> {
@@ -467,11 +536,12 @@ fn read_stdin() -> Option<String> {
     Some(input)
 }
 
-/// The two fields of the hook JSON the guard reads.
+/// The fields of the hook JSON the guard reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HookCall {
     command: String,
     cwd: Option<String>,
+    session_id: Option<String>,
 }
 
 impl HookCall {
@@ -488,7 +558,15 @@ impl HookCall {
                     .ok()
                     .map(|p| p.to_string_lossy().into_owned())
             });
-        Some(Self { command, cwd })
+        let session_id = hook
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Some(Self {
+            command,
+            cwd,
+            session_id,
+        })
     }
 }
 
@@ -517,15 +595,40 @@ fn evaluate(
         home: env("HOME"),
         env: req_env,
     };
-    let json = repo_of(hook.cwd.as_deref(), probe).and_then(|info| {
+    let info = repo_of(hook.cwd.as_deref(), probe);
+    let json = info.as_ref().and_then(|info| {
         load_config_json(Path::new(&info.toplevel))
             .or_else(|| load_config_json(Path::new(&info.primary)))
     });
     let cfg = Config::resolve(env, json.as_ref());
     let start = Instant::now();
-    let verdict = loom_guard::evaluate_with(&req, &cfg, probe);
+    let mut verdict = loom_guard::evaluate_with(&req, &cfg, probe);
+    if verdict.decision != Decision::Deny {
+        let sid = hook.session_id.as_deref();
+        let rm = rm_scope::denied_by(&req, &cfg, probe, info.as_ref(), sid, env, &verdict);
+        enforce_kept_denies(&mut verdict, rm);
+    }
     let eval_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     (verdict, eval_us)
+}
+
+/// Turn a [`KEPT_DENIES`] match, or the rule [`rm_scope::denied_by`] gave,
+/// into a deny. Applied to the verdict rather than through `guards.modes`,
+/// because the crate returns every standard rule to `log` when it cannot parse
+/// the whole command.
+fn enforce_kept_denies(v: &mut Verdict, rm: Option<&'static str>) {
+    let mut fired = v.matches.iter().map(|m| m.rule);
+    let kept = fired.find(|r| KEPT_DENIES.contains(r)).or(rm);
+    let Some(rule) = kept.and_then(loom_guard::rules::rule) else {
+        return;
+    };
+    v.decision = Decision::Deny;
+    v.rule = Some(rule.id);
+    v.would = None;
+    v.reason = Some(format!(
+        "BLOCKED by loom-guard rule {} (deny): {} What it deletes cannot be brought back.",
+        rule.id, rule.reason
+    ));
 }
 
 /// `guards.rustShadow` and `guards.rustShadowSample` (module docs), resolved
@@ -755,17 +858,67 @@ pub struct ShadowFacts<'a> {
 /// on the span name, instant, pid and command hash, so a replayed record is
 /// the same span rather than a new one.
 fn record_context(
+    name: SpanName,
     parent: Option<&TraceContext>,
     at: DateTime<Utc>,
     sha: &str,
 ) -> (TraceContext, Option<crate::telemetry::trace::SpanId>) {
-    let name = SpanName::GuardShadow;
     let started = crate::telemetry::trace::instant(at);
     let pid = std::process::id().to_string();
     let key = [name.as_str(), started.as_str(), pid.as_str(), sha];
     match parent {
         Some(p) => (p.derived_child(&key), Some(p.span_id.clone())),
         None => (TraceContext::derived(name.as_str(), &key[1..]), None),
+    }
+}
+
+/// What both spans say about the Rust verdict.
+fn verdict_attributes(v: &Verdict, sha: String, eval_us: u64) -> TraceAttributes {
+    let mut attributes = TraceAttributes::new();
+    attributes.insert(ATTR_VERDICT.into(), v.decision.as_str().into());
+    if let Some(rule) = v.rule {
+        attributes.insert(ATTR_RULE.into(), rule_id(rule));
+        attributes.insert(ATTR_CATEGORY.into(), category(rule).into());
+    }
+    if let Some(would) = v.would {
+        attributes.insert(ATTR_WOULD.into(), would.as_str().into());
+    }
+    attributes.insert(ATTR_PARSE.into(), parse_str(v.parse).into());
+    if let Some(u) = unresolved(&v.unresolved) {
+        attributes.insert(ATTR_UNRESOLVED.into(), u);
+    }
+    attributes.insert(ATTR_COMMAND_SHA.into(), sha);
+    attributes.insert(ATTR_EVAL_US.into(), eval_us.to_string());
+    attributes
+}
+
+/// The `guard.verdict` span of a call the Rust guard decided (module doc).
+/// `loom.guard.parse` is on every one and on none of the bash guard's.
+#[must_use]
+pub fn enforced_span(
+    verdict: &Verdict,
+    command: &str,
+    eval_us: u64,
+    identity: &Identity,
+    at: DateTime<Utc>,
+    parent: Option<&TraceContext>,
+) -> SpanRecord {
+    let name = SpanName::GuardVerdict;
+    let sha = command_sha(command.trim_end_matches('\n').as_bytes());
+    let (context, parent_span_id) = record_context(name, parent, at, &sha);
+    let mut attributes = verdict_attributes(verdict, sha, eval_us);
+    identity.stamp(&mut attributes);
+    crate::telemetry::trace::provenance::stamp(&mut attributes);
+    SpanRecord {
+        context,
+        parent_span_id,
+        name,
+        started_at: at,
+        ended_at: at,
+        status: SpanStatus::Ok,
+        attributes,
+        events: Vec::new(),
+        links: Vec::new(),
     }
 }
 
@@ -782,27 +935,13 @@ pub fn shadow_span(
     // The bash guard hashes `$COMMAND`, a command substitution, which drops
     // trailing newlines; hash the same bytes so the two spans join.
     let sha = command_sha(facts.command.trim_end_matches('\n').as_bytes());
-    let (context, parent_span_id) = record_context(parent, at, &sha);
-    let mut attributes = TraceAttributes::new();
-    attributes.insert(ATTR_VERDICT.into(), v.decision.as_str().into());
-    if let Some(rule) = v.rule {
-        attributes.insert(ATTR_RULE.into(), rule_id(rule));
-        attributes.insert(ATTR_CATEGORY.into(), category(rule).into());
-    }
-    if let Some(would) = v.would {
-        attributes.insert(ATTR_WOULD.into(), would.as_str().into());
-    }
-    attributes.insert(ATTR_PARSE.into(), parse_str(v.parse).into());
-    if let Some(u) = unresolved(&v.unresolved) {
-        attributes.insert(ATTR_UNRESOLVED.into(), u);
-    }
-    attributes.insert(ATTR_COMMAND_SHA.into(), sha);
+    let (context, parent_span_id) = record_context(name, parent, at, &sha);
+    let mut attributes = verdict_attributes(v, sha, facts.eval_us);
     attributes.insert(ATTR_BASH_VERDICT.into(), facts.bash.as_str().into());
     if !facts.bash_rule.trim().is_empty() {
         attributes.insert(ATTR_BASH_RULE.into(), rule_id(facts.bash_rule));
     }
     attributes.insert(ATTR_AGREE.into(), (effective(v) == facts.bash).to_string());
-    attributes.insert(ATTR_EVAL_US.into(), facts.eval_us.to_string());
     attributes.insert(ATTR_SAMPLED.into(), facts.sampled.to_string());
     attributes.insert(ATTR_SAMPLE_P.into(), sample_p_attribute(facts.sample_p));
     identity.stamp(&mut attributes);
@@ -829,7 +968,8 @@ pub fn deadline_span(
     at: DateTime<Utc>,
 ) -> SpanRecord {
     let name = SpanName::GuardShadow;
-    let (context, parent_span_id) = record_context(Some(&evaluation.parent), at, &evaluation.sha);
+    let (context, parent_span_id) =
+        record_context(name, Some(&evaluation.parent), at, &evaluation.sha);
     let mut attributes = TraceAttributes::new();
     attributes.insert(ATTR_DEADLINE.into(), "true".into());
     attributes.insert(ATTR_SAMPLE_P.into(), sample_p_attribute(evaluation.sample_p));
@@ -867,6 +1007,9 @@ pub fn decision_json(v: &Verdict) -> Option<String> {
         .to_string(),
     )
 }
+
+#[path = "guard_shadow/rm_scope.rs"]
+mod rm_scope;
 
 #[cfg(test)]
 #[path = "guard_shadow/tests.rs"]

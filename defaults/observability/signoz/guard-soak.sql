@@ -11,6 +11,12 @@
 -- `loom-daemon/tests/signoz_guard_soak_queries.rs` in CI. Not yet run
 -- against the live store.
 --
+-- Since the switch (#17242) the Rust guard decides by default and writes
+-- `guard.verdict` itself, allows included, with no `guard.shadow` beside it.
+-- The gates below compare the two guards only where bash decided
+-- (`guards.engine: "bash"`). A Rust `guard.verdict` row is one that carries
+-- `loom.guard.parse`.
+--
 -- Source: `signoz_traces.signoz_index_v3`, two instant spans, both children
 -- of the step's execution trace and never carrying the command, a path or a
 -- reason text (defaults/docs/guard-hooks.md, "Verdict telemetry" and "Rust

@@ -18,6 +18,7 @@ mod git_relay;
 #[cfg(test)]
 mod git_relay_tests;
 mod image_roll;
+pub(crate) mod job_token;
 mod lease;
 mod lifecycle;
 mod mirror;
