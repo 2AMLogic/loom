@@ -14,6 +14,46 @@ pub type TerminalId = String;
 /// `sweep-issue-<N>-<unix-secs>` or `sweep-prs-<n1>-<n2>-..-<unix-secs>`.
 pub type SweepId = String;
 
+/// A string whose `Debug` output is `<redacted len=N>` and never its content,
+/// so a `{:?}` of whatever carries it cannot leak the value. Serializes as the
+/// bare string, which leaves the wire format of its carrier unchanged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedString(String);
+
+impl RedactedString {
+    /// The value itself. Call it only where the input is delivered, never in
+    /// a log line.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// The value itself, consuming the wrapper.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl From<String> for RedactedString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RedactedString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::fmt::Debug for RedactedString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<redacted len={}>", self.0.len())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
@@ -61,7 +101,9 @@ pub enum Request {
     },
     SendInput {
         id: TerminalId,
-        data: String,
+        /// What to type. Wrapped so the daemon's `Request: {request:?}` debug
+        /// line shows its length, never its content (#17943).
+        data: RedactedString,
     },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)

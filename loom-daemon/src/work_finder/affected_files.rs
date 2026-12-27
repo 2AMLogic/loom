@@ -6,8 +6,8 @@
 //!
 //! The same-tick file-overlap gate (#9781) runs on the step tick
 //! (`step_dispatch::tick`, #17750): a Builder step whose surface intersects
-//! work its repo already has this tick — an in-flight or `loom:building`
-//! item, or a Builder the tick started — is deferred, not spawned, so two
+//! work its repo already has this tick — an item this host holds a live claim
+//! on, or a Builder the tick started — is deferred, not spawned, so two
 //! same-repo issues that edit the same files are never built in parallel and
 //! cost a Doctor rebase cycle as soon as the first PR merges (#4161). A
 //! scheduling signal only: no label, hold, or stacking edge (#3729), and no
@@ -105,14 +105,14 @@ pub fn overlap(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// One workspace's same-tick overlap state (#9781): every drawable item's
-/// `## Affected Files` surface, and the surface the repo's in-flight and
-/// `loom:building` items occupy already.
+/// `## Affected Files` surface, and the surface this host's live claims in the
+/// repo occupy already.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Surfaces {
     /// Each drawable item's paths, by issue number. An item with an unknown
     /// surface is absent.
     pub surfaces: BTreeMap<u32, BTreeSet<String>>,
-    /// The paths the repo's in-flight and `loom:building` items occupy.
+    /// The paths this host's live claims in the repo occupy.
     pub occupied: BTreeSet<String>,
 }
 
@@ -127,8 +127,8 @@ pub struct OverlapGate {
 
 impl OverlapGate {
     /// The paths `item` of workspace `idx` shares with its repo's occupied
-    /// surface: in-flight and `loom:building` items, plus the Builders this
-    /// tick already started there. Empty when the step may be spawned: the
+    /// surface: this host's live claims, plus the Builders this tick already
+    /// started there. Empty when the step may be spawned: the
     /// item's surface is unknown, or nothing intersects.
     #[must_use]
     pub fn defer(&self, idx: usize, surfaces: &Surfaces, item: u32) -> Vec<String> {

@@ -136,6 +136,43 @@ fn preflight_empty_pat_file_fails() {
     assert!(preflight(&config).is_err());
 }
 
+/// #17943: every `Secrets` field is a credential preflight read from disk.
+/// `Debug` says which fields were supplied, and never any of the values.
+#[test]
+fn secrets_debug_redacts_every_field() {
+    let pat = "sentinel-pat-17943";
+    let accounts_env = "sentinel-accounts-env-17943";
+    let tailnet = "sentinel-tailnet-key-17943";
+    let safehouse = "sentinel-safehouse-secrets-17943";
+    let ingest = "sentinel-ingest-key-17943";
+    let secrets = Secrets {
+        pat: Some(pat.to_string()),
+        accounts_env: Some(accounts_env.to_string()),
+        safehouse_tailnet_auth_key: Some(tailnet.to_string()),
+        safehouse_secrets: Some(safehouse.to_string()),
+        feed_egress_ingest_key: Some(ingest.to_string()),
+    };
+    let rendered = format!("{secrets:?}");
+    assert_eq!(rendered.matches("<redacted>").count(), 5, "{rendered}");
+    for field in [
+        "pat",
+        "accounts_env",
+        "safehouse_tailnet_auth_key",
+        "safehouse_secrets",
+        "feed_egress_ingest_key",
+    ] {
+        assert!(rendered.contains(field), "{rendered} lacks {field}");
+    }
+    for sentinel in [pat, accounts_env, tailnet, safehouse, ingest] {
+        assert!(!rendered.contains(sentinel), "{rendered} leaks {sentinel}");
+    }
+    assert!(!format!("{secrets:#?}").contains("sentinel-"), "{secrets:#?}");
+
+    // An unsupplied secret is a fact, not a credential: it still says `None`.
+    let empty = format!("{:?}", Secrets::default());
+    assert!(empty.contains("pat: None") && !empty.contains("<redacted>"), "{empty}");
+}
+
 // ---- platform fast-fail (#5395) --------------------------------------
 
 /// A runner that answers every command with a scripted [`CommandOutput`]

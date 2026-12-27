@@ -179,9 +179,9 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
                     serde_json::Value::String(sel.file.display().to_string()),
                 );
                 obj.insert("mode".to_string(), serde_json::Value::String(sel.mode.to_string()));
-                if !no_key {
-                    obj.insert("key".to_string(), serde_json::Value::String(sel.key));
-                }
+                // Never the key: this form is for looking at the pool, and an
+                // agent that runs it keeps stdout in its transcript. A launcher
+                // that needs the credential asks for it with `--export`.
                 println!("{}", serde_json::Value::Object(obj));
             }
             Ok(())

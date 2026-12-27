@@ -817,7 +817,7 @@ fn legacy_loom_target(p: &Path) -> bool {
 /// a real directory whose marker names `sid`. (7) — no raw `..` — is the
 /// caller's, who still has the un-normalized value. With this, a build this
 /// admits is one the rm-scope half admits removing.
-fn session_scratch_admits(target: &Path, root: &Path, sid: &str) -> bool {
+pub(crate) fn session_scratch_admits(target: &Path, root: &Path, sid: &str) -> bool {
     let dir = root.join(sid);
     if target != dir && !target.starts_with(&dir) {
         return false;

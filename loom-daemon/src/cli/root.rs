@@ -1851,7 +1851,8 @@ pub enum TokensAction {
         #[arg(long)]
         export: bool,
 
-        /// Omit the secret key from output (safe inspection).
+        /// Omit the secret key from `--export` output. The default JSON
+        /// output never carries the key, with or without this flag.
         #[arg(long)]
         no_key: bool,
 

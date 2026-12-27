@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::credential_preflight::{GithubAppMinter, GithubAppOutcome};
+use crate::credential_preflight::{GithubAppMinter, GithubAppOutcome, GITHUB_APP_MINT_ATTEMPTS};
 use crate::dep_recheck::extract::{normalise_login, DEFAULT_BOT_LOGIN};
 use crate::forge_bucket_book::Resource;
 use crate::forge_read_pool::{self, PoolMember};
@@ -67,6 +67,10 @@ pub use withdrawal::{
     ProbeReset, ResetSource, RoutingMode, Withdrawal, CREDENTIAL_WITHDRAWAL, MAX_SCOPED_WITHDRAWAL,
     MIN_SCOPED_WITHDRAWAL, READ_ROUTING_ENV, SECONDARY_WITHDRAWAL,
 };
+
+#[path = "forge_identity/pairing.rs"]
+mod pairing;
+pub(crate) use pairing::resolve_paired;
 
 #[path = "forge_identity/served.rs"]
 pub mod served;
@@ -1113,7 +1117,7 @@ pub struct IdentityMinter {
 }
 
 impl IdentityMinter {
-    fn run(&self, owner_repo: &str, force: bool) -> GithubAppOutcome {
+    fn run(&self, owner_repo: &str, command: &[&str], attempts: u32) -> GithubAppOutcome {
         // `env NAME=value … bash script …`: the override lands on the minter's
         // own process only, through the same bounded-subprocess helper the
         // writer's minter uses. Neither value is secret (an App id and a key
@@ -1124,32 +1128,35 @@ impl IdentityMinter {
             "LOOM_GITHUB_APP_KEY_PATH={}",
             self.identity.private_key_path.to_string_lossy()
         );
-        let mut args: Vec<&str> = vec![
-            id_kv.as_str(),
-            key_kv.as_str(),
-            "bash",
-            script.as_str(),
-            "get-token",
-        ];
-        if force {
-            args.push("--force");
-        }
-        args.push(owner_repo);
+        let env: [&str; 4] = [&id_kv, &key_kv, "bash", &script];
+        let args = [&env[..], command, &[owner_repo]].concat();
         let timeout = crate::credential_preflight::resolve_github_app_mint_timeout(&self.cwd);
         crate::credential_preflight::mint_with_retry(
-            crate::credential_preflight::GITHUB_APP_MINT_ATTEMPTS,
+            attempts,
             crate::credential_preflight::GITHUB_APP_MINT_RETRY_DELAY,
             |_| crate::main_health_gate::run_capture_with_timeout("env", &args, &self.cwd, timeout),
+        )
+    }
+
+    /// [`GithubAppMinter::mint`] for a writer identity: it shares the cached
+    /// token with the daemon's publishers, so it mints under their lock
+    /// (#17932).
+    #[must_use]
+    pub fn mint_writer(&self, owner_repo: &str) -> GithubAppOutcome {
+        crate::credential_preflight::renewal::mint_for_use(
+            &|args, attempts| self.run(owner_repo, args, attempts),
+            owner_repo,
+            &self.cwd,
         )
     }
 }
 
 impl GithubAppMinter for IdentityMinter {
     fn mint(&self, owner_repo: &str) -> GithubAppOutcome {
-        self.run(owner_repo, false)
+        self.run(owner_repo, &["get-token"], GITHUB_APP_MINT_ATTEMPTS)
     }
     fn mint_forced(&self, owner_repo: &str) -> GithubAppOutcome {
-        self.run(owner_repo, true)
+        self.run(owner_repo, &["get-token", "--force"], GITHUB_APP_MINT_ATTEMPTS)
     }
 }
 

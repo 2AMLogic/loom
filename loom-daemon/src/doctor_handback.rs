@@ -64,6 +64,14 @@ pub const EXIT_RACED: i32 = 13;
 /// Exit code: unreadable state or a write that did not hold.
 pub const EXIT_FAILED: i32 = 1;
 
+/// Where the per-PR verdict lock lives: every `forge verdict-lock` and
+/// hand-back in a session resolves its lock below this directory. Unset, it is
+/// `$HOME/.loom/locks/post-verdict`, which a session whose home is read-only
+/// (a private-clone seat) cannot provide — so that seat's launcher sets it
+/// (#17921). A launcher sets it, never a caller as a fallback: an unusable
+/// lock is reported, not relocated (#14617).
+pub const VERDICT_LOCK_DIR_ENV: &str = "LOOM_VERDICT_LOCK_DIR";
+
 /// What one read of the PR returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -333,7 +341,8 @@ pub fn lock_held_outcome(
 pub fn lock_unavailable_outcome(pr: u64, lock: &std::path::Path, err: &std::io::Error) -> Outcome {
     Outcome::Failed(format!(
         "lock unavailable: cannot create the per-PR verdict lock {} for PR #{pr}: {err}; no \
-         other verdict holds it; wrote nothing (set LOOM_VERDICT_LOCK_DIR to a writable directory)",
+         other verdict holds it; wrote nothing (set {VERDICT_LOCK_DIR_ENV} to a writable \
+         directory)",
         lock.display()
     ))
 }

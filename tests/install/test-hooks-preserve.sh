@@ -350,7 +350,7 @@ CLEAN_ENV=(env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_OVERRIDE -u LOOM_GUARD_DECISION
 engine_in_target() {
   local target="$1" out canonical=no vendored=no
   printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$target" > "$REAL_ROOT/payload.json"
-  out="$("${CLEAN_ENV[@]}" LOOM_PROJECT_ROOT="$target" bash "$target/.loom/hooks/guard-destructive.sh" \
+  out="$("${CLEAN_ENV[@]}" LOOM_GUARD_ENGINE=bash LOOM_PROJECT_ROOT="$target" bash "$target/.loom/hooks/guard-destructive.sh" \
           < "$REAL_ROOT/payload.json" 2>/dev/null || true)"
   if grep -q 'No generic command guard can run' <<<"$out"; then echo none; return; fi
   grep -q 'CANON-RAN' <<<"$out" && canonical=yes

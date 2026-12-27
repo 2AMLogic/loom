@@ -193,7 +193,12 @@ fn issue_reads_are_conditional_and_fresh() {
 
 /// `LOOM_REPO` naming another repo never redirects a hygiene read: the URL
 /// names the checkout's own repo, for issues, PRs and listings alike.
+///
+/// The process `LOOM_REPO` written here is what the write-scope gate reads for
+/// its target: a default-group test probing at the same moment refused its
+/// own checkout as `acme/other` (#17920), so the default group is held too.
 #[test]
+#[serial]
 #[serial(loom_config_env)]
 fn loom_repo_never_redirects_a_hygiene_read() {
     let (_env, root, forge) = fixture(&[("LOOM_REPO", "acme/other"), ("GH_REPO", "acme/other")]);
@@ -303,7 +308,11 @@ fn failures_are_never_remembered() {
 
 /// A root the facts cannot model keeps gh's placeholder, unconditional, with
 /// `GH_REPO` stripped even when `LOOM_REPO` names another repo.
+///
+/// Holds the default group as well, for the process `LOOM_REPO` it writes:
+/// see `loom_repo_never_redirects_a_hygiene_read`.
 #[test]
+#[serial]
 #[serial(loom_config_env)]
 fn the_placeholder_fallback_never_sees_loom_repo() {
     let (_env, root, forge) = fixture(&[("LOOM_REPO_FACTS", "0")]);
