@@ -12,15 +12,18 @@
 //! under that owner's App `GH_CONFIG_DIR`, through the one `gh` choke point)
 //! and hands it to the exec. The value is set only on the `docker` client
 //! child's environment and named in argv as a bare `--env GH_TOKEN`, so it
-//! never appears in argv, on disk, in a log, in captured output or on the
-//! container. It is resolved per exec, never cached per container.
+//! never appears in argv, on the host's disk, in a log or in captured output.
+//! It is resolved per exec, never cached per container.
 //!
 //! What a job gets is the token already published, not a new one. The refresh
 //! ticks renew that token early enough that it normally has at least
 //! [`JOB_START_MIN_LIFE`] (45 minutes) left (#17932); when renewal fails or
-//! runs late, a job still starts on whatever valid token is published. Nothing
-//! renews it during the job, so a job that outlives it gets `401`.
+//! runs late, a job still starts on whatever valid token is published.
 //! [`ExecAuth::job_start_life`] logs what each job really started with.
+//!
+//! During a leased job the host renews it ([`super::job_token`], #17933). A
+//! renewed token is the one that does rest in the container: in a `0600` file
+//! on its tmpfs, for as long as the job runs.
 use super::FORGE_ENV;
 use crate::credential_preflight::renewal::JOB_START_MIN_LIFE;
 use std::ffi::OsString;
@@ -225,6 +228,30 @@ impl ExecAuth {
         let (dir, _) = self.chosen.as_ref()?;
         let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, token)?;
         roster_writer_slug(roster, self.owner.as_deref()?, &side)
+    }
+
+    /// The resolved token as a renewable writer (#17933): `None` unless its
+    /// sidecar binds these exact bytes to a writer App of the owner the lookup
+    /// was made for, with a readable expiry.
+    pub(super) fn writer(&self) -> Option<super::job_token::Writer> {
+        let token = self.secret.clone()?;
+        let owner = self.owner.clone()?;
+        let (dir, _) = self.chosen.as_ref()?;
+        let side = crate::forge_identity::sidecar::read_sidecar_for_token(dir, &token)?;
+        if side.role != crate::forge_identity::SidecarRole::Writer
+            || !side
+                .owner
+                .is_some_and(|published| published.eq_ignore_ascii_case(&owner))
+        {
+            return None;
+        }
+        let expires = chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok()?;
+        Some(super::job_token::Writer {
+            token,
+            owner,
+            app_id: side.app_id,
+            expires: expires.with_timezone(&chrono::Utc).into(),
+        })
     }
 
     /// One log line with the remaining life, in whole minutes, of the token

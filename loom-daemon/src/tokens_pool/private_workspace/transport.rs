@@ -153,7 +153,11 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if let Some(selection) = &selection {
         selection.spawned();
     }
-    let result = run_with_admission(args, admission);
+    // The job's token is renewed while it runs, and not after (#17933).
+    let result =
+        job_token::supervise(args, &auth, &root, &target.repository, &lease.dir, &job, |args| {
+            run_with_admission(args, admission)
+        });
     finished.store(true, std::sync::atomic::Ordering::Release);
     let _ = monitor.join();
     let outcome = match &result {

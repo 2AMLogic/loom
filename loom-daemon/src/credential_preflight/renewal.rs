@@ -1,10 +1,11 @@
 //! Early renewal of the published writer token, so a seat job starts with a
 //! long-lived one (#17932).
 //!
-//! A job carries the token its launch read from the published directory until
-//! it ends. `github-app-token.sh` reuses a cached token down to its last 10
-//! minutes, so a job could start on a token about to expire and lose every
-//! later GitHub call to `401`. The daemon mints every writer it publishes
+//! A job starts with the token its launch read from the published directory,
+//! and only a seat image with #17933 can be sent a newer one.
+//! `github-app-token.sh` reuses a cached token down to its last 10 minutes, so
+//! a job could start on a token about to expire and lose every later GitHub
+//! call to `401`. The daemon mints every writer it publishes
 //! through [`super::RealGithubAppMinter`], which asks here for a token with
 //! at least [`publish_min_life`] left. The writer CLI (`forge token --access
 //! write`, `forge may-write`) keeps the 10-minute window and normally hits the
