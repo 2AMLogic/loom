@@ -111,8 +111,9 @@ pub fn shape_pool(
 }
 
 /// The same-tick file-overlap gate's view of a listed workspace (#9781,
-/// #17750): every item's `## Affected Files` paths, and the surface the
-/// repo's in-flight and `loom:building` items occupy. Pure.
+/// #17750): every item's `## Affected Files` paths, and the surface this
+/// host's live claims in the repo occupy. The `loom:building` label alone
+/// does not occupy: an issue keeps it while its PR is open (#17938). Pure.
 pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
     let mut surfaces = Surfaces::default();
     for input in inputs {
@@ -123,12 +124,7 @@ pub fn surfaces_of(inputs: &[DrawInput], claims: &DrawClaims) -> Surfaces {
             continue;
         };
         surfaces.surfaces.insert(number, surface.clone());
-        let occupying = claims.items.contains(&number)
-            || input
-                .labels
-                .iter()
-                .any(|l| l == crate::work_finder::BUILDING_LABEL);
-        if occupying {
+        if claims.items.contains(&number) {
             surfaces.occupied.extend(surface.iter().cloned());
         }
     }
