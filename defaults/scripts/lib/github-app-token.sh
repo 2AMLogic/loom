@@ -64,11 +64,11 @@
 #   ./github-app-token.sh status                 # cheap, no network
 #   ./github-app-token.sh get-token OWNER/REPO    # mints/reuses a token
 #   ./github-app-token.sh get-token --force OWNER/REPO   # ignores the cache
-#   ./github-app-token.sh get-token --min-life SECONDS OWNER/REPO
-#                                     # reuses the cache only with that much
-#                                     # life left (default and least: 600)
-#   ./github-app-token.sh get-token --no-mint OWNER/REPO
-#                                     # the reusable cached token or an error
+#   ./github-app-token.sh cached-token OWNER/REPO  # the reusable cached token
+#                                     # or an error; no network, never a mint.
+#                                     # A subcommand, not a flag: a copy older
+#                                     # than #17932 refuses it (exit 64), where
+#                                     # it would ignore a flag and mint.
 #   ./github-app-token.sh scoped-token OWNER/REPO  # narrow mint: one repo,
 #                                                  # Contents read, evidence
 #                                                  # paired (#14716); never
@@ -406,22 +406,20 @@ _github_app_parse_iso8601() {
   return 1
 }
 
-# _github_app_needs_remint <expires_epoch> [min_life] -> returns 0 (true,
-# "remint now") when fewer than min_life seconds of lifetime remain. The
-# default, also the least, is 600s (10 minutes) -- the #4430 AC2 refresh
-# window. The daemon asks for more where it publishes a token that a seat job
-# will carry to its end (#17932). A malformed/empty epoch is treated as "needs
-# remint" (fail safe toward re-minting, never toward silently reusing an
-# unparseable expiry).
+# _github_app_needs_remint <expires_epoch> -> returns 0 (true, "remint now")
+# when fewer than 600s (10 minutes) of lifetime remain -- the #4430 AC2
+# refresh window. A malformed/empty epoch is treated as "needs remint" (fail
+# safe toward re-minting, never toward silently reusing an unparseable
+# expiry).
 _github_app_needs_remint() {
-  local expires_epoch="${1:-}" min_life="${2:-600}"
+  local expires_epoch="${1:-}"
   if [[ -z "$expires_epoch" || ! "$expires_epoch" =~ ^-?[0-9]+$ ]]; then
     return 0
   fi
   local now remaining
   now=$(date +%s)
   remaining=$((expires_epoch - now))
-  [[ "$remaining" -lt 600 || "$remaining" -lt "$min_life" ]]
+  [[ "$remaining" -lt 600 ]]
 }
 
 # --- Network calls (installation resolution + token minting) ---
@@ -543,7 +541,7 @@ _gh_app_emit_unconfigured() {
   jq -cn --arg status "$status" --arg message "$_GH_APP_LAST_ERROR" '{status:$status, message:$message}'
 }
 
-# github_app_get_token <owner/repo> [force] [min_life] [no_mint] -> echoes a valid installation
+# github_app_get_token <owner/repo> [force] [cached_only] -> echoes a valid installation
 # token on stdout, minting or reusing the cache as needed. On success also sets
 # GITHUB_APP_INSTALLATION_ID and GITHUB_APP_TOKEN_EXPIRES_AT (non-secret).
 # Returns 1 (with $_GH_APP_LAST_ERROR set) on any failure -- callers MUST
@@ -564,10 +562,9 @@ _gh_app_emit_unconfigured() {
 # recovery is shared with every later caller on this host rather than being
 # re-paid per call site.
 #
-# `min_life` is the _github_app_needs_remint threshold in seconds. A non-empty
-# `no_mint` fails instead of minting (#17932).
+# A non-empty `cached_only` fails where it would use the network (#17932).
 github_app_get_token() {
-  local nwo="$1" force="${2:-}" min_life="${3:-600}" no_mint="${4:-}"
+  local nwo="$1" force="${2:-}" cached_only="${3:-}"
   local owner="${nwo%%/*}"
   if [[ -z "$owner" || "$owner" == "$nwo" ]]; then
     # Keep the legacy ordering: an unconfigured host reports "not configured".
@@ -584,6 +581,10 @@ github_app_get_token() {
   # junk from an older build) is non-empty, so a bare `-z` test would keep
   # reusing it forever. Re-resolving self-heals such hosts.
   if [[ ! "$installation_id" =~ ^[0-9]+$ ]]; then
+    if [[ -n "$cached_only" ]]; then
+      _GH_APP_LAST_ERROR="no cached installation token for ${owner}"
+      return 1
+    fi
     captured=$(_gh_app_capture _github_app_api_get_installation "$nwo")
     if [[ "${captured##*$'\n'}" != ok ]]; then
       _GH_APP_LAST_ERROR="${captured#*$'\n'err$'\n'}"
@@ -602,7 +603,7 @@ github_app_get_token() {
     token=$(echo "$cached" | jq -r '.token')
     expires_at=$(echo "$cached" | jq -r '.expires_at')
     expires_epoch=$(_github_app_parse_iso8601 "$expires_at" || echo "")
-    if ! _github_app_needs_remint "$expires_epoch" "$min_life"; then
+    if ! _github_app_needs_remint "$expires_epoch"; then
       GITHUB_APP_INSTALLATION_ID="$installation_id"
       GITHUB_APP_TOKEN_EXPIRES_AT="$expires_at"
       echo "$token"
@@ -610,8 +611,8 @@ github_app_get_token() {
     fi
   fi
 
-  if [[ -n "$no_mint" ]]; then
-    _GH_APP_LAST_ERROR="no reusable cached token for installation ${installation_id}, and minting is off"
+  if [[ -n "$cached_only" ]]; then
+    _GH_APP_LAST_ERROR="no reusable cached installation token for ${owner}"
     return 1
   fi
 
@@ -682,25 +683,18 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
         _gh_app_emit_unconfigured "$_gh_app_cfg_rc"
       fi
       ;;
-    get-token)
+    get-token | cached-token)
+      _gh_app_cached_only=""
+      if [[ "$_gh_app_cmd" == cached-token ]]; then
+        _gh_app_cached_only="cached-only"
+      fi
       shift || true
-      # Options may appear before or after the owner/repo argument (#6074).
+      # `--force` may appear before or after the owner/repo argument (#6074).
       _gh_app_force=""
-      _gh_app_min_life="600"
-      _gh_app_no_mint=""
       _nwo=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --force) _gh_app_force="force" ;;
-          --no-mint) _gh_app_no_mint="no-mint" ;;
-          --min-life)
-            _gh_app_min_life="${2:-}"
-            if [[ ! "$_gh_app_min_life" =~ ^[1-9][0-9]{0,5}$ ]]; then
-              jq -cn '{status:"error", message:"--min-life needs a whole number of seconds"}'
-              exit 0
-            fi
-            shift
-            ;;
           *) _nwo="$1" ;;
         esac
         shift
@@ -732,7 +726,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
       # `$( )` would kill the error variable again and the envelope would
       # report an empty message (#14680 review).
       _gh_app_out=$(
-        if github_app_get_token "$_nwo" "$_gh_app_force" "$_gh_app_min_life" "$_gh_app_no_mint"; then
+        if github_app_get_token "$_nwo" "$_gh_app_force" "$_gh_app_cached_only"; then
           # The App id is read HERE, from the selection that minted: the
           # parent shell's own resolve may name an earlier writer (#17921).
           printf '%s\n%s\n%s\nok' "$GITHUB_APP_INSTALLATION_ID" "$_GH_APP_ID" "$GITHUB_APP_TOKEN_EXPIRES_AT"
@@ -803,7 +797,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
           '{status:"error", message:("scoped mint response for installation " + $installation_id + " did not include a token and repository ids")}'
       ;;
     *)
-      echo "Usage: github-app-token.sh {status|get-token [--force] [--min-life SECONDS] [--no-mint] OWNER/REPO|scoped-token OWNER/REPO}" >&2
+      echo "Usage: github-app-token.sh {status|get-token [--force] OWNER/REPO|cached-token OWNER/REPO|scoped-token OWNER/REPO}" >&2
       exit 64
       ;;
   esac

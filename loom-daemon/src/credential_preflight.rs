@@ -405,16 +405,13 @@ pub struct RealGithubAppMinter {
 }
 
 impl RealGithubAppMinter {
-    /// `get-token <flags> <owner_repo>`, tried up to `attempts` times. The
-    /// repository stays last: a script older than a flag reads the last
-    /// argument as the repository and ignores the rest. The
-    /// [`GithubAppMinter`] implementation is in [`renewal`] (#17932).
-    fn run_script(&self, owner_repo: &str, flags: &[&str], attempts: u32) -> GithubAppOutcome {
+    /// `<args> <owner_repo>` (a subcommand and its flags), tried up to
+    /// `attempts` times. The [`GithubAppMinter`] implementation is in
+    /// [`renewal`] (#17932).
+    fn run_script(&self, owner_repo: &str, args: &[&str], attempts: u32) -> GithubAppOutcome {
         let script_path_str = self.script_path.to_string_lossy().to_string();
         let timeout = resolve_github_app_mint_timeout(&self.cwd);
-        let mut args: Vec<&str> = vec![script_path_str.as_str(), "get-token"];
-        args.extend(flags);
-        args.push(owner_repo);
+        let args = [&[script_path_str.as_str()], args, &[owner_repo]].concat();
         mint_with_retry(attempts, GITHUB_APP_MINT_RETRY_DELAY, |_attempt| {
             run_capture_with_timeout("bash", &args, &self.cwd, timeout)
         })

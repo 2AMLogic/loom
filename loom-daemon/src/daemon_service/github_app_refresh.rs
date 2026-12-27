@@ -28,7 +28,7 @@ use super::gh_token_needs_update;
 
 /// Upper bound on one primary tick's body (mint, #11957 retry, #14223 drift
 /// pass). The mint alone is bounded at `4 x 90 s + 2 s` by default (the
-/// renewal lock, the early renewal, then the ordinary two attempts, #17932)
+/// renewal lock, the ordinary two attempts, then the early renewal, #17932)
 /// and the per-owner pass mints once per owner, so this is above that and
 /// still a quarter of the ~1 h token life: a tick that overruns it is
 /// abandoned, recorded as a primary-credential failure, and the next one runs.

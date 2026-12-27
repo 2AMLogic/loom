@@ -180,8 +180,8 @@ impl ExecAuth {
         // repository would forward the wrong installation's token.
         let (primary, primary_source) = primary_root(env, registered, daemon_root);
         let choice =
-            config_dir_for(workspace, primary.as_deref(), &slug, &gh_host, SystemTime::now());
-        let secret = choice.dir.as_ref().and_then(|(dir, _)| read(dir));
+            config_dir_for(workspace, primary.as_deref(), &slug, &gh_host, read, SystemTime::now());
+        let secret = choice.token;
         if secret.is_some() && !names.contains(&TOKEN_ENV) {
             names.push(TOKEN_ENV);
         }
@@ -246,11 +246,7 @@ impl ExecAuth {
             .chosen
             .as_ref()
             .and_then(|(dir, _)| crate::forge_identity::sidecar::read_sidecar_for_token(dir, token))
-            .and_then(|side| chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok())
-            .map(|expiry| {
-                let expiry: SystemTime = expiry.with_timezone(&chrono::Utc).into();
-                expiry.duration_since(now).unwrap_or_default()
-            });
+            .and_then(|side| life_left(&side, now));
         let life = match left {
             None => "an unknown remaining life".to_owned(),
             Some(left) => {
@@ -774,14 +770,17 @@ pub(crate) const NO_PRIMARY_ROOT: &str = "none";
 /// itself looking live), while the live writer token sits in `.loom/gh-config`.
 /// Returning the leftover first handed every exec for that owner a dead token.
 ///
-/// A leftover that is merely short-lived must not win either (#17932): when the
-/// first usable candidate has under [`JOB_START_MIN_LIFE`] left, a later one
-/// proven to have that much is chosen instead. With none, the first stays.
+/// A leftover that is merely short-lived must not win either (#17932): a later
+/// candidate is chosen over the first readable one when its token was read and
+/// its sidecar, bound to those bytes, proves [`JOB_START_MIN_LIFE`]. With
+/// none, the first readable one stays. What a sidecar merely advertises never
+/// displaces a token already read.
 fn config_dir_for(
     workspace: &Path,
     primary: Option<&Path>,
     slug: &str,
     gh_host: &str,
+    read: &dyn Fn(&Path) -> Option<String>,
     now: SystemTime,
 ) -> DirChoice {
     use crate::credential_preflight as creds;
@@ -821,51 +820,59 @@ fn config_dir_for(
                 .map(|d| (Source::PrimaryRoot, d)),
         )
         .chain(root_owned(workspace).map(|d| (Source::WorkspaceRoot, d)));
-    // The first candidate whose token is not provably dead wins, unless it is
-    // provably short-lived and a later one is provably not. A directory
+    // The first readable candidate whose token is not provably dead wins,
+    // unless a later one is proven to live long enough. A directory
     // that is merely present is NOT enough (#14435): `gh-config-by-owner/
     // <owner>/hosts.yml` outlives its token whenever nothing refreshes it
     // (the workspace-root owner's live token is in `.loom/gh-config`), and
     // `gh auth token` hands back an expired value without complaint.
     let mut choice = DirChoice {
         dir: None,
+        token: None,
         expired: Vec::new(),
     };
     for (source, dir) in candidates {
-        match token_life(&dir, now) {
-            Some(left) if left < crate::forge_identity::READER_MIN_REMAINING => {
-                choice.expired.push((dir, source));
-            }
-            Some(left) if left >= JOB_START_MIN_LIFE => {
-                choice.dir = Some((dir, source));
-                break;
-            }
-            // Short-lived: kept unless a later one is proven long-lived.
-            Some(_) => {
-                choice.dir.get_or_insert((dir, source));
-            }
-            None if choice.dir.is_none() => {
-                choice.dir = Some((dir, source));
-                break;
-            }
-            None => {}
+        let advertised = crate::forge_identity::read_sidecar(&dir).and_then(|s| life_left(&s, now));
+        if advertised.is_some_and(|left| left < crate::forge_identity::READER_MIN_REMAINING) {
+            choice.expired.push((dir, source));
+            continue;
+        }
+        // Not worth a read: it could not displace the token already read.
+        if choice.token.is_some() && advertised.is_none_or(|left| left < JOB_START_MIN_LIFE) {
+            continue;
+        }
+        let Some(token) = read(&dir) else {
+            // Named in the refusal if nothing else is readable (#14936).
+            choice.dir.get_or_insert((dir, source));
+            continue;
+        };
+        let lasts = crate::forge_identity::sidecar::read_sidecar_for_token(&dir, &token)
+            .and_then(|side| life_left(&side, now))
+            .is_some_and(|left| left >= JOB_START_MIN_LIFE);
+        if lasts || choice.token.is_none() {
+            choice.dir = Some((dir, source));
+            choice.token = Some(token);
+        }
+        if lasts {
+            break;
         }
     }
     choice
 }
 
-/// Which credential directory an exec reads, and which matched ones were
-/// passed over because their token is dead (#14936 names both by source).
+/// Which credential directory an exec reads and the token it yielded, and
+/// which matched ones were passed over because their token is dead (#14936
+/// names both by source). A `dir` with no `token` matched but was unreadable.
+/// Not `Debug`, like [`ExecAuth`].
 struct DirChoice {
     dir: Option<(PathBuf, Source)>,
+    token: Option<String>,
     expired: Vec<(PathBuf, Source)>,
 }
 
-/// The life left in `dir`'s token, zero once past, as its `identity.json`
-/// sidecar states it. `None` with no readable sidecar: unknown, not expired,
-/// which keeps the pre-sidecar behaviour.
-fn token_life(dir: &Path, now: SystemTime) -> Option<Duration> {
-    let side = crate::forge_identity::read_sidecar(dir)?;
+/// The life left in the token `side` describes, zero once past; `None` when
+/// its expiry cannot be read: unknown, not expired.
+fn life_left(side: &crate::forge_identity::Sidecar, now: SystemTime) -> Option<Duration> {
     let exp = chrono::DateTime::parse_from_rfc3339(&side.expires_at).ok()?;
     let exp: SystemTime = exp.with_timezone(&chrono::Utc).into();
     Some(exp.duration_since(now).unwrap_or_default())
@@ -1476,28 +1483,61 @@ mod tests {
         assert!(!auth.expired());
         assert_eq!(seen.borrow().as_deref(), Some(live.as_path()));
 
-        // #17932: both live, but the leftover is about to expire.
-        let chosen = |stale_left: u64, live_left: Option<u64>| {
-            let at = |left: u64| {
-                chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(left))
-                    .to_rfc3339()
+        // #17932: both live, but the leftover is about to expire. Each
+        // directory: whether its token can be read, and its sidecar's life.
+        let publish = |dir: &Path, token: &str, left: Option<u64>| {
+            publish_test_writer(dir, "1", token);
+            let path = dir.join("identity.json");
+            let Some(left) = left else {
+                return std::fs::remove_file(path).unwrap();
             };
-            write_sidecar(&stale, &at(stale_left));
-            write_sidecar(&live, &live_left.map_or("2020-01-01T00:00:00Z".into(), at));
-            ExecAuth::resolve_with_root(
+            let at: chrono::DateTime<chrono::Utc> =
+                (SystemTime::now() + Duration::from_secs(left)).into();
+            let side = std::fs::read_to_string(&path).unwrap();
+            assert!(side.contains("2999-01-01T00:00:00Z"));
+            std::fs::write(&path, side.replace("2999-01-01T00:00:00Z", &at.to_rfc3339())).unwrap();
+        };
+        let chosen = |first: (bool, Option<u64>), second: (bool, Option<u64>)| {
+            publish(&stale, "ghs_first", first.1);
+            publish(&live, "ghs_second", second.1);
+            let auth = ExecAuth::resolve_with_root(
                 ws.path(),
                 "https://github.com/rootowner14435/second",
                 &env_of(&[]),
-                &read,
+                &|dir| {
+                    let (readable, token) = if dir == stale {
+                        (first.0, "ghs_first")
+                    } else {
+                        (second.0, "ghs_second")
+                    };
+                    readable.then(|| token.to_owned())
+                },
                 Some(ws.path()),
             );
-            seen.borrow().clone().unwrap()
+            assert!(!auth.expired());
+            // The job carries the chosen directory's own token.
+            let dir = auth.chosen.as_ref().unwrap().0.clone();
+            if let Some(token) = &auth.secret {
+                assert_eq!(token == "ghs_first", dir == stale);
+            }
+            (dir == stale, auth.resolved())
         };
-        assert_eq!(chosen(599, Some(3299)), live, "the long-lived writer wins");
-        assert_eq!(chosen(3000, Some(3299)), stale, "enough life keeps the order");
+        let (first, second) = ((true, true), (false, true));
+        let ok = |left| (true, Some(left));
+        assert_eq!(chosen(ok(599), ok(3299)), second, "the long-lived writer wins");
+        assert_eq!(chosen(ok(3000), ok(3299)), first, "enough life keeps the order");
         // Renewal failed: the usable short-lived token is still forwarded.
-        assert_eq!(chosen(599, Some(1200)), stale, "both short keeps the order");
-        assert_eq!(chosen(599, None), stale, "nothing else is usable");
+        assert_eq!(chosen(ok(599), ok(1200)), first, "both short keeps the order");
+        assert_eq!(chosen(ok(599), ok(0)), first, "nothing else is usable");
+        // An advertised life is not a token: the readable one is kept.
+        assert_eq!(chosen(ok(599), (false, Some(3299))), first, "unreadable replacement");
+        assert_eq!(chosen((false, Some(3299)), ok(599)), second, "unreadable first");
+        // A first candidate of unknown life is a fallback, not an answer.
+        assert_eq!(chosen((true, None), ok(3299)), second, "unknown life first");
+        assert_eq!(chosen((true, None), ok(1200)), first, "unknown life, short second");
+        assert_eq!(chosen((true, None), (false, Some(3299))), first, "unknown, unreadable");
+        // Nothing readable: still a published writer, named by the first.
+        assert_eq!(chosen((false, Some(599)), (false, Some(3299))), (true, false));
     }
 
     /// #14936 review: an expired `PrimaryOwner` directory AHEAD of a fresh but
