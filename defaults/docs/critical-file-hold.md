@@ -249,35 +249,46 @@ because the comment's author is a person; the stated basis said otherwise.
 
 So the tick reads the basis, mechanically. Of the trusted, non-bot, non-Champion
 comments posted after the latest hold notice, the latest **release instruction**
-(the daemon's `is_operator_release` phrases, anchored at the body start) decides:
-one that names a standing authorization (`standing authorization` /
-`standingAuthorizations`) makes the basis `authorization`; any other, or none,
-makes it `decision`. On a FAIL no class covers the PR — otherwise this criterion
-would have passed — so an `authorization` release names something that does not
-apply, and it is treated as neither an applied authorization nor a person's
-decision:
+decides. "Instruction" is the merge-risk precheck's question-aware predicate
+(`RELEASE_DEFS`: "OK to merge?" is none). It makes the basis `authorization` when
+it says `standing authorization`, names a configured class id (for example
+`locked-deps-only`), or says it was auto-selected (`--yolo`, "not an operator
+ruling"); any other instruction, or none, makes it `decision`. If the class set
+cannot be read, nothing hands off. On a FAIL no class covers the PR — otherwise
+this criterion would have passed — so an `authorization` release names something
+that does not apply, and it is treated as neither an applied authorization nor a
+person's decision:
 
 - no handoff, so no merge by Champion, in either mode;
 - the acknowledgement is **Champion: Critical-File Hold Released — Waiting for a
   Person**, carrying `<!-- champion:release-basis state=authorization-uncovered -->`
   beside the usual `hold-state` record (so the episode stays `released` at that
-  head and the label is never re-added), naming
-  `./.loom/scripts/merge-pr.sh <N> --release-hold` and quoting the evaluator's
+  head and the label is never re-added), asking the person for a comment of their
+  own opening `clear the hold — <why>` (see below) and quoting the evaluator's
   `STANDING_AUTH_WHY` when the shell has it;
-- the Held-PR Census lists the PR on its `Released holds waiting on a person`
-line (and the pinned digest's **Released, waiting on a person** row), copied
+- the Held-PR Census lists the PR, while its latest record still says so, on its
+  `Released holds waiting on a person`
+  line (and the pinned digest's **Released, waiting on a person** row), copied
   into every Champion completion report — the one released population with no
   automated exit.
 
 An acknowledgement written before this rule carries no basis marker; the tick
 records it once at that head (`none` row), so the two live PRs surface without
 another release. A later release instruction that names no authorization is a
-person's decision and hands off; a question that merely mentions an
+person's decision: it hands off (in direct and queue repos) and leaves the census
+line. That comment is the supported personal release here, because
+`merge-pr.sh --release-hold` requires `loom:blocked` and so refuses while the
+label is off. A question that merely mentions an
 authorization is not a release instruction; a bot's or an outsider's comment is
 nobody's basis; and a re-armed hold opens a new episode whose window starts at
 its own notice. A release that cites a class which *does* cover the PR never
 reaches the tick: `standing_auth_eval` passes the criterion and the ordinary
 PASS row closes the episode.
+
+**A release needs evidence.** The handoff also requires a person's removal of
+`loom:blocked` after the latest hold notice, read from the PR's events: the notice
+posts before the label add and a failed add is silent. A hold whose label is off
+with no removal on record is asserted again; an unread events list changes nothing.
 
 ## Workflow files need the `workflow` token scope (#10539)
 

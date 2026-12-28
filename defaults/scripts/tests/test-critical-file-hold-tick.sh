@@ -126,7 +126,7 @@ case "\$1 \$2" in
   "pr diff") echo ".github/workflows/ci.yml" ;;
   "api repos/{owner}/{repo}/issues/$PR/events")
     f=""; while [ \$# -gt 0 ]; do [ "\$1" = --jq ] && f=\$2; shift; done
-    jq -r ".[]? as \\\$e | [\\\$e] | \$f" "\$S/events.json" ;;
+    jq -r ".[]? as \\\$e | [\\\$e] | \$f" "\$S/events.json" || exit 1 ;;
 esac
 exit 0
 EOF
@@ -141,10 +141,13 @@ case "\$1 \$2" in
     [ -e "\$S/trust_down" ] && { echo "forge trusted-comments: --fetch failed" >&2; exit 1; }
     jq -c --arg bot "$BOT" '[.[] | select(.author.login == \$bot or .author.login == "rjwalters")]' "\$S/comments.json" ;;
   "config get")   # #17695: "<tier> <digest>" in \$S/auth; absent = no answer
-    [ -e "\$S/auth" ] || exit 1
+    if [ ! -e "\$S/auth" ]; then
+      [ "\$4" = --json ] && [ ! -e "\$S/classes_down" ] && { echo '{"found":true,"value":[{"id":"locked-deps-only"}]}'; exit 0; }
+      exit 1
+    fi
     read -r tier digest <"\$S/auth"
     case "\$4" in
-      --json) echo "{\"found\":true,\"value\":[],\"tier\":\"\$tier\"}" ;;
+      --json) echo "{\"found\":true,\"value\":[{\"id\":\"locked-deps-only\"}],\"tier\":\"\$tier\"}" ;;
       --digest) echo "\$digest" ;;
     esac ;;
   "forge merge-queue")
@@ -196,7 +199,7 @@ grep -q 're-armed' <<<"\$body" && kind="\$kind(rearm)"
 echo "COMMENT:\$kind\${equiv:+:\$equiv}" >>"\$S/writes"
 why=\$(printf '%s\n' "\$body" | sed -n 's/.*Why: //p' | head -1)
 [ -n "\$why" ] && printf '%s\n' "\$why" >"\$S/last_why"
-jq --arg b "\$body" --arg a "$BOT" '. + [{author: {login: \$a}, body: \$b}]' "\$S/comments.json" >"\$S/c.tmp" && mv "\$S/c.tmp" "\$S/comments.json"
+jq --arg b "\$body" --arg a "$BOT" '. + [{author: {login: \$a}, body: \$b, createdAt: "1000"}]' "\$S/comments.json" >"\$S/c.tmp" && mv "\$S/c.tmp" "\$S/comments.json"
 EOF
 cat >"$T/w/.loom/scripts/merge-pr.sh" <<EOF
 #!/usr/bin/env bash
@@ -226,7 +229,7 @@ chmod +x "$T/bin/gh" "$T/bin/loom-daemon" "$T/bin/paste" "$T/w/.loom/scripts/"*.
 # --- harness -------------------------------------------------------------------
 reset() { # <head>
     echo '[]' >"$T/comments.json"; echo '[]' >"$T/events.json"; : >"$T/labels"; echo "$1" >"$T/head"
-    echo repo >"$T/mode"; echo direct >"$T/qmode"; rm -f "$T/trust_down" "$T/last_why" "$T/ve.argv" "$T/triggers" "$T/auth"
+    echo repo >"$T/mode"; echo direct >"$T/qmode"; rm -f "$T/classes_down" "$T/trust_down" "$T/last_why" "$T/ve.argv" "$T/triggers" "$T/auth"
 }
 unset LOOM_PRIVATE_WORKSPACE   # this test can itself run in a Codex seat (#17695)
 tick() { # [FAIL|PASS] — sets WRITES (";"-joined) and OUT
@@ -245,7 +248,7 @@ unlabel() { # <User|Bot> <login>
 operator_release() { unlabel User rjwalters; }
 operator_reassert() { grep -qxF loom:blocked "$T/labels" || echo loom:blocked >>"$T/labels"; }
 comment_as() { # <author> <body>
-    jq --arg b "$2" --arg a "$1" '. + [{author: {login: $a}, body: $b}]' "$T/comments.json" >"$T/c.tmp"
+    jq --arg b "$2" --arg a "$1" '. + [{author: {login: $a}, body: $b, createdAt: "1000"}]' "$T/comments.json" >"$T/c.tmp"
     mv "$T/c.tmp" "$T/comments.json"
 }
 
@@ -512,7 +515,7 @@ check "COMMENT:waiting:same-head" "$WRITES" "direct repo: acknowledged as waitin
 check "no" "$(handoff "$A")" "no handoff: Champion merges nothing on a named authorization that does not cover the PR"
 grep -qF "$BASIS" "$T/comments.json"; check 0 "$?" "the acknowledgement carries the basis marker"
 grep -q 'Released by Operator' "$T/comments.json"; check 1 "$?" "and is never reported as the operator's release"
-grep -qF "./.loom/scripts/merge-pr.sh $PR --release-hold" "$T/comments.json"; check 0 "$?" "it names the one audited command that merges this head"
+grep -qF 'post a comment of your own that starts `clear the hold' "$T/comments.json"; check 0 "$?" "it names an action that works with the label off"
 tick; check "" "$WRITES" "repeat tick: the waiting notice posts once"
 check "no" "$(handoff "$A")" "and still no handoff"
 comment_as rjwalters "clear the hold — I read the diff myself at this head; merge it."
@@ -550,6 +553,51 @@ jq -e '[.[] | select(.body | contains("Its reason:
 
 class '"'"'locked-deps-only'"'"': locked-deps-only verb did not clear the PR"))] | length == 1' "$T/comments.json" >/dev/null; check 0 "$?" "but the waiting notice quotes its reason"
 
+echo "--- #18013: an absent label is not a release ---"
+for mode in direct queue; do
+    reset "$A"; echo "$mode" >"$T/qmode"; tick; : >"$T/labels"   # the label add failed
+    tick; check "LABEL+:loom:blocked" "$WRITES" "$mode: label off with no removal on record: hold asserted again"
+    check "no" "$(handoff "$A")" "$mode: and nothing hands off"
+    reset "$A"; echo "$mode" >"$T/qmode"; tick; unlabel Bot "$BOT"
+    tick; check "no" "$(handoff "$A")" "$mode: a bot's removal is no release"
+done
+reset "$A"; tick; : >"$T/labels"; push "$B"
+tick; check "COMMENT:hold;LABEL+:loom:blocked" "$WRITES" "never released, head moved: held again at the new head"
+reset "$A"; tick; : >"$T/labels"; echo broken >"$T/events.json"
+tick; check "" "$WRITES" "events unread: nothing written"
+check "no" "$(handoff "$A")" "and nothing hands off"
+
+echo "--- #18013: questions, named classes and auto-selection ---"
+for mode in direct queue; do
+    for cite in 'clear the hold — `locked-deps-only` covers this.' 'clear the hold — auto-selected, not an operator ruling.'; do
+        reset "$A"; echo "$mode" >"$T/qmode"; tick; operator_release
+        comment_as rjwalters "$cite"; comment_as rjwalters "OK to merge?"; tick
+        check "COMMENT:waiting:same-head" "$WRITES" "$mode: '$cite' then a question: still waiting"
+        check "no" "$(handoff "$A")" "$mode: no handoff"
+        comment_as rjwalters "clear the hold — I read the diff; merge it."; tick
+        check "yes" "$(handoff "$A")" "$mode: the personal release the notice asks for hands off with the label off"
+    done
+done
+reset "$A"; touch "$T/classes_down"; tick; operator_release; tick
+check "no" "$(handoff "$A")" "class set unread: no handoff"
+
+echo "--- #18013: the census lists a PR only while it waits for a person ---"
+awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/RELEASED_CANDIDATES=/){printf "%s",buf;exit} inb=0} inb{buf=buf $0 "\n"}' "$PROMPT_DIR/champion-pr-merge.md" >"$T/census.sh"
+for name in RELEASE_DEFS BASIS_DEFS; do
+    check "$(sed -n "/^ *$name='$/,/^'$/p" "$T/tick.sh")" "$(sed -n "/^ *$name='$/,/^'$/p" "$T/census.sh" | sed 's/^  \('"$name"'\)/\1/')" "$name is the same in the tick and the census"
+done
+{ sed -n "/^ *RELEASE_DEFS='$/,/^'$/p; /^ *BASIS_DEFS='$/,/^'$/p" "$T/census.sh"
+  echo 'jq -e --argjson classes "[\"locked-deps-only\"]" "$RELEASE_DEFS$BASIS_DEFS"'"'"
+  sed -n '/reduce \.\[\] as \$m/,/| \.wait/p' "$T/census.sh" | sed "s/' >\/dev\/null.*//"
+  echo "' >/dev/null"; } >"$T/waits.sh"
+waits() { jq '.' "$T/comments.json" | bash "$T/waits.sh" && echo yes || echo no; }
+reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; tick
+check "yes" "$(waits)" "waiting acknowledgement: listed"
+comment_as rjwalters "OK to merge?"
+check "yes" "$(waits)" "a question decides nothing: still listed"
+comment_as rjwalters "clear the hold — I read the diff; merge it."
+check "no" "$(waits)" "a person's release afterwards: off the list"
+
 echo "--- #18013: an acknowledgement written before the rule gets its basis recorded once ---"
 # The two live PRs on 2026-12-28: the release comment cited a class, and the
 # acknowledgement then in force said "Released by Operator" with no basis marker.
@@ -564,7 +612,7 @@ legacy_release() {
 
 Merge with \`./.loom/scripts/merge-pr.sh $PR\`."
 }
-reset "$A"; legacy_release; tick
+reset "$A"; legacy_release; operator_release; tick
 check "COMMENT:waiting:same-head" "$WRITES" "released at this head by an acknowledgement with no basis marker: the waiting notice is posted once"
 check "no" "$(handoff "$A")" "and nothing hands off"
 tick; check "" "$WRITES" "the next tick writes nothing"
@@ -597,7 +645,7 @@ needle="The head moved to \`$D\` after a release of \`$A\`"
 check 1 "$(jq -r --arg n "$needle" '[.[] | select(.body | contains($n))] | length' "$T/comments.json")" "the notice says the head moved after the release, naming both heads"
 tick; check "LABEL+:loom:blocked" "$WRITES" "repeat tick: the re-armed hold stands, no second notice"
 
-reset "$A"; echo queue >"$T/qmode"; seq_7362 "$B"; push "$B"; tick
+reset "$A"; echo queue >"$T/qmode"; seq_7362 "$B"; operator_release; push "$B"; tick
 check "COMMENT:released:tree" "$WRITES" "a tree-identical move: the release is carried to the new head"
 check "yes" "$(handoff "$B")" "and handed to the queue, pinned to that head"
 check "absent" "$(label)" "no label put back on a carried release"

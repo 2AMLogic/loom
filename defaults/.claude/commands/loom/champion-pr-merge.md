@@ -3118,6 +3118,31 @@ while :; do
   RELEASED_PAGE=$((RELEASED_PAGE + 1))
 done
 if [ "$RELEASED_OK" = 1 ]; then
+  RELEASE_DEFS='
+  def lead: sub("^[[:space:]]+"; "") | split("\n")[0]
+    | match("^[^.?!]*[.?!]?").string
+    | sub("^@[A-Za-z0-9_-]+[[:space:]]+"; "")
+    | sub("^please[[:space:]]*,?[[:space:]]*"; ""; "i");
+  def is_release_instruction: lead as $l
+    | ($l | test("\\?[[:space:]]*$") | not)
+    and ($l | test("^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)([[:space:]]+(this[[:space:]]+|the[[:space:]]+)?hold\\b|[[:space:]]*[:,.—-]|[[:space:]]*$)|^merge[[:space:]]+(it[[:space:]]+)?anyway\\b|^ok[[:space:]]+to[[:space:]]+merge\\b|^proceed[[:space:]]+with[[:space:]]+(the[[:space:]]+)?merge\\b"; "i"));
+'
+# `release_basis`: what one comment says about who decided (#18013). "" unless it is a
+# trusted-thread release instruction by neither a bot nor Champion; `authorization`
+# when it cites a standing authorization, names a configured class ($classes), or says
+# it was auto-selected; else `decision`, a person's own.
+BASIS_DEFS='
+  def release_basis($classes):
+    select(((.author.login // .user.login // "") | test("\\[bot\\]$") | not)
+      and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
+    | .body | select(is_release_instruction) | . as $b
+    | if test("standing[ -]?authorization|auto[ -]?selected|not an operator ruling|--yolo"; "i")
+         or any($classes[]; . as $c | $b | test("(^|[^A-Za-z0-9_-])" + $c + "($|[^A-Za-z0-9_-])"))
+      then "authorization" else "decision" end;
+'
+# The configured class ids; a failed read leaves this empty, never `[]`.
+CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
+  | jq -c '[(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))]' 2>/dev/null)
   RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
   for RELEASED_PR in $RELEASED_CANDIDATES; do
     if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
@@ -3136,11 +3161,19 @@ if [ "$RELEASED_OK" = 1 ]; then
     fi
     case "$RELEASED_MATCH" in
       true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
-             # #18013: the release acknowledgement's basis marker (champion-critical-file-hold.md). A
-             # released critical-file PR is merged by Champion's next pass unless its release
-             # comment named a standing authorization no class confirms: then a person must merge
-             # it, and this is the line they find it on.
-             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e 'any(.[]; (.body // "") | contains("<!-- champion:release-basis state=authorization-uncovered -->"))' >/dev/null 2>&1; then
+             # #18013: does it still wait for a person? The latest of this episode's records
+             # answers: the tick's basis marker or a citing release says yes; a later
+             # person's release, a new hold notice or a clear says no.
+             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e --argjson classes "${CF_CLASSES:-[]}" "$RELEASE_DEFS$BASIS_DEFS"'
+               reduce .[] as $m ({held: false, wait: false};
+                 ($m.body // "") as $b
+                 | if ($b | startswith("<!-- champion:critical-file-hold -->")) then {held: true, wait: false}
+                   elif ($b | startswith("<!-- champion:critical-file-hold-cleared -->")) then {held: false, wait: false}
+                   elif ($b | contains("<!-- champion:release-basis state=authorization-uncovered -->")) then .wait = true
+                   else (first($m | release_basis($classes)) // "") as $r
+                     | if $r == "decision" then .wait = false elif $r == "authorization" and .held then .wait = true else . end
+                   end)
+               | .wait' >/dev/null 2>&1; then
                RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
              fi ;;
       false) ;;
@@ -3172,9 +3205,9 @@ Champion's next pass; the two `Released` lines are what is left. `not yet
 merged` names a PR whose merge is still pending (a queue, or a remaining
 criterion not yet green); `waiting on a person` names one Champion will never
 merge on its own — a release whose comment cited a standing authorization that
-does not cover the PR — and is the operator's queue: each needs
-`./.loom/scripts/merge-pr.sh <N> --release-hold` or a re-applied
-`loom:blocked`.
+does not cover the PR — and is the operator's queue: each needs a comment of
+their own opening `clear the hold — <why>` (naming no authorization), or a
+re-applied `loom:blocked`.
 
 ### Per-PR Digest (durable across passes, #6851)
 
@@ -3788,6 +3821,8 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
+# #18013: the head this pass evaluated (its pin, else its PR facts) must be the released one.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "${EXPECTED_HEAD:-$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)}" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
 # #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.

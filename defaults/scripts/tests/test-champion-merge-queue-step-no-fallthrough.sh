@@ -40,7 +40,7 @@ has()    { [[ "$out" == *"$1"* ]]; }
 hasnt()  { [[ "$out" != *"$1"* ]]; }
 ncomments() { grep -c 'champion:merge-queue-stall' "$TMP/comments" 2>/dev/null || true; }
 
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d)"; FACTS=""; trap 'rm -rf "$TMP" ${FACTS:+"$FACTS"}' EXIT
 mkdir -p "$TMP/bin" "$TMP/.loom/scripts"
 
 # Step 3 block = the bash fence containing the `merge-queue step` call.
@@ -48,10 +48,13 @@ awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/merge-queue step/){prin
 [[ -s "$TMP/step3.sh" ]] || { echo "FAIL: could not extract Step 3 block"; exit 1; }
 bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1; }
 
-cat > "$TMP/bin/git" <<'S'
+cat > "$TMP/bin/git" <<S
 #!/usr/bin/env bash
+[ "\$1" = rev-parse ] && echo "$TMP"
 exit 0
 S
+# The pass's PR facts (the evaluated head) live under the stubbed repo's key.
+FACTS="/tmp/loom-champion/$(echo "$TMP" | sha256sum | cut -c1-12)"
 # gh: head read prints $FAKE_HEAD; `pr comment` appends to $TMP/comments;
 # `pr view --json comments` returns what was posted (for the dedup check).
 cat > "$TMP/bin/gh" <<S
@@ -109,6 +112,7 @@ esac
 echo "unexpected loom-daemon \$*" >&2; exit 99
 S
   chmod +x "$TMP/bin/loom-daemon"
+  mkdir -p "$FACTS"; printf '{"headRefOid":"%s"}' "${EVAL_HEAD-$HANDOFF_SHA}" > "$FACTS/facts-pr-42.json"
   out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" CF_HANDOFF=1 CF_HANDOFF_SHA="$HANDOFF_SHA" FAKE_HEAD="${4-$HANDOFF_SHA}" bash "$TMP/step3.sh" 42 2>&1 )
 }
 
@@ -250,6 +254,20 @@ check "binary predates merge modes -> a handoff NEVER takes the compat merge" \
 run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0 ""
 check "head unreadable on a handoff -> nothing merged, rc=9 (fail closed)" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
+
+# #18013: the pass evaluated A, the tick carried the release to B (live = B).
+EVAL_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "evaluated head differs from the released head -> nothing merged or queued, rc=9" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
+EVAL_HEAD= run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "evaluated head unreadable -> nothing merged (fail closed)" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
+# A live target pin for A with a handoff SHA for B: the pin check passes A.
+mkdir -p "$FACTS"; echo cafef00d > "$FACTS/pin-pr-42"
+EXPECTED_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "live target pin and a different handoff SHA -> nothing merged or queued" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head"'
+rm -f "$FACTS/pin-pr-42"
 
 # A handoff merges ONLY on the protocol's DIRECT answer: the retired guard
 # ("goes ONLY to the queue") must not come back, and neither may the compat path.

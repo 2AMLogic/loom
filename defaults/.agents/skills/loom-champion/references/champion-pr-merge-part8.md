@@ -8,209 +8,6 @@
 
 > **Part 8 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
-## Held-PR Census (report every pass, #6720)
-
-A hold is invisible unless someone counts them. The 21-deep pile above was found
-only because an operator inspected PR labels by hand. Run this once per Champion
-pass — one `gh pr list` call — and put its output in the completion summary
-(`champion-common.md` → "Completion Report").
-
-**Counts every Champion hold kind (#6879).** The query keys on the label pair
-`loom:pr` + `loom:blocked` (#11861), not on a marker, so critical-file holds
-([`champion-critical-file-hold.md`](./champion-critical-file-hold.md)) and
-ratification holds ([`champion-ratification-hold.md`](./champion-ratification-hold.md),
-#12992) count too; read "Merge-risk holds" (kept for dashboard continuity) as
-"Champion-held PRs".
-A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
---holds`) is counted by the second query.
-
-**A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
-whose `loom:blocked` a human removed is released (precheck (e)) and merges
-next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one merges
-next tick too, pinned to the released head (#13321, #18013) — unless its release
-comment named a standing authorization no class confirms, in which case it
-**waits for a person** and is listed on the `Released holds waiting on a person`
-line (#18013), keyed on the `champion:release-basis state=authorization-uncovered`
-marker its acknowledgement carries; a ratification
-one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
-(`champion-ratification-hold.md`, #12992) — the label's absence never releases
-it, so `RELEASED` keys on its latest marker being
-`champion:ratification-release-respected` (a still-standing marker gets the
-label re-armed by the precheck, not listed). Either way the
-PR no longer carries the label, so `RELEASED` below lists every open `loom:pr`
-PR still bearing a hold marker without it — never silently plain approved
-(a critical-file or ratification hold whose last family marker is `-cleared`
-was auto-cleared, not listed; a released ratification hold — last marker
-`ratification-release-respected`, #14117 — IS listed, since "only a human
-releases this, then merges by hand" is exactly its design). A sticky hold
-missing its label with no removal on record gets the label back
-(precheck), so it stays in `HELD_COUNT`.
-
-```bash
-# Cached ("$GH_READ") — an observation scan, never a merge gate.
-# `--label` ANDs: loom:pr + loom:blocked is Champion's hold (#11861). A held
-# PR out at Doctor keeps loom:blocked beside loom:changes-requested; it is
-# counted with its standing marker (a Doctor-cycle-cap park has none).
-#
-# #13930 degraded census: every "$GH_READ" call is bounded by gh-cached's
-# LOOM_GH_TIMEOUT_S — a stalled query fails fast (exit 124, diagnostic on
-# stderr) instead of hanging this pass. Any failed census read — the two
-# bulk holds queries, the at-Doctor count, or the released list (#14011) —
-# contributes nothing and raises HELD_STRUCTURAL_UNAVAILABLE; the Per-PR
-# Digest below then marks structural fields unavailable instead of silently
-# dropping the digest.
-# Never issue a second bulk `pr list` to "recover" — the deliberate
-# single-read pin stands; a degraded digest beats a duplicated census read.
-HELD_JSON=""
-HELD_STRUCTURAL_UNAVAILABLE=0
-for H in loom:blocked loom:operator; do
-  if ! H_OUT=$("$GH_READ" pr list --label "loom:pr" --label "$H" --search "-label:loom:frozen" \
-      --state open --limit 500 --json number,title,createdAt,updatedAt,mergeable,labels,mergeStateStatus,headRefOid,files); then
-    HELD_STRUCTURAL_UNAVAILABLE=1   # census query stalled/failed (#13930) — degrade, don't hang
-    continue
-  fi
-  HELD_JSON="${HELD_JSON}${H_OUT}
-"
-done
-HELD_JSON=$(printf '%s' "$HELD_JSON" | jq -s 'add // [] | unique_by(.number)')
-# Same marker set as Step 1's $HOLD_TABLE below (#13885) and RELEASED's
-# per-kind selectors (#13875) — extend all three together when a hold kind is
-# added. Each kind's "no longer standing" markers: merge-risk clears via a
-# contains() block (embedded in the pre-merge comment), critical-file and
-# ratification clear/release via standalone notices (the same set doctor.md's
-# CHAMPION_HELD_CONFLICT uses).
-# #14117: a marker being present is not that hold standing — count the PR
-# when ANY kind stands (per kind, the hold marker's latest comment index
-# must outdate the kind's latest cleared/released notice: the MR_STANDS
-# rindex idiom from champion-critical-file-hold.md). The previous selector
-# excluded a PR on ANY cleared marker, dropping a held PR whose *other*
-# hold still stands.
-if ! HELD_AT_DOCTOR=$("$GH_READ" pr list --label "loom:changes-requested" --label "loom:blocked" --state open --limit 500 --json number,labels,comments \
-  --jq '[.[] | select(any(.labels[]?.name; . == "loom:frozen") | not) | select(
-      ([.comments[].body] | (map(startswith("<!-- champion:merge-risk-hold -->")) | rindex(true)) as $h | (map(contains("<!-- champion:merge-risk-hold-cleared -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c))
-      or ([.comments[].body] | (map(startswith("<!-- champion:critical-file-hold -->")) | rindex(true)) as $h | (map(startswith("<!-- champion:critical-file-hold-cleared -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c))
-      or ([.comments[].body] | (map(startswith("<!-- champion:ratification-hold -->")) | rindex(true)) as $h | (map(startswith("<!-- champion:ratification-hold-cleared -->") or startswith("<!-- champion:ratification-release-respected -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c)))] | length'); then
-  HELD_STRUCTURAL_UNAVAILABLE=1   # the at-Doctor read stalled too (#14011) — the 0 below is degraded, not a fact
-  HELD_AT_DOCTOR=0   # never feed a failed read's partial stdout to the arithmetic
-fi
-HELD_AT_DOCTOR=${HELD_AT_DOCTOR:-0}   # a bounded-but-failed read degrades to 0, never breaks the arithmetic (#13930)
-
-HELD_COUNT=$(( $(printf '%s\n' "$HELD_JSON" | jq 'length') + HELD_AT_DOCTOR ))
-HELD_CONFLICTING=$(printf '%s\n' "$HELD_JSON" | jq '[.[] | select(.mergeable == "CONFLICTING")] | length')
-# Oldest by PR creation — the age of the head of the pile.
-OLDEST_CREATED=$(printf '%s\n' "$HELD_JSON" | jq -r 'min_by(.createdAt) | .createdAt // empty')
-if [ -n "$OLDEST_CREATED" ]; then
-  OLDEST_TS=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$OLDEST_CREATED" +%s 2>/dev/null || \
-              date -d "$OLDEST_CREATED" +%s 2>/dev/null)
-  OLDEST_DAYS=$(( ($(date +%s) - OLDEST_TS) / 86400 ))
-else
-  OLDEST_DAYS=0
-fi
-
-HELD_NOTE=""
-[ "$HELD_STRUCTURAL_UNAVAILABLE" = 1 ] && HELD_NOTE=" — census read stalled: enumeration may be partial, structural fields unavailable (#13930)"
-echo "Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting, $HELD_AT_DOCTOR out at Doctor, oldest ${OLDEST_DAYS}d${HELD_NOTE}"
-# #14117: the ratification family is listed here too — its released state is
-# a LATEST `ratification-release-respected` marker (the one hold kind whose
-# design is "only a human releases this, then merges by hand"); a ratification
-# hold whose last family marker is `-cleared` was auto-cleared, not listed.
-# #16698: enumerate open `loom:pr` candidates via bounded, paginated REST pages
-# (filtering ordinary issues and blocked/operator/frozen PRs before reading any
-# comments), then read each surviving PR's trusted comments across all comment
-# pages via `loom-daemon forge trusted-comments --fetch N`. Replaces the bulk
-# GraphQL `pr list --json number,comments` query (HTTP 502 on 152+ PRs) and
-# evaluates release markers chronologically on trusted comments only. Any
-# failed candidate or comment page discards the partial list and raises
-# HELD_STRUCTURAL_UNAVAILABLE (#14011).
-RELEASED=""
-RELEASED_WAITING=""   # #18013: of RELEASED, the ones whose release named a standing authorization no class confirms — Champion merges none of them
-RELEASED_OK=1
-RELEASED_CANDIDATES=""
-RELEASED_PAGE=1
-while :; do
-  # Count the full REST page for pagination, including loom:frozen PRs.
-  # RELEASED_PAGE_NUMS filters them out before any comment fetch.
-  if ! RELEASED_PAGE_JSON=$("$GH_READ" api "repos/{owner}/{repo}/issues?state=open&labels=loom:pr&per_page=100&page=$RELEASED_PAGE"); then
-    RELEASED_OK=0
-    break
-  fi
-  if ! RELEASED_PAGE_COUNT=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r 'if type == "array" then length else error("expected array") end' 2>/dev/null); then
-    RELEASED_OK=0
-    break
-  fi
-  case "$RELEASED_PAGE_COUNT" in
-    ''|*[!0-9]*) RELEASED_OK=0; break ;;
-  esac
-  if ! RELEASED_PAGE_NUMS=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r '.[] | select(.pull_request != null and (any(.labels[]?.name; . == "loom:blocked" or . == "loom:operator" or . == "loom:frozen") | not)) | .number | select(type == "number" and . == floor)' 2>/dev/null); then
-    RELEASED_OK=0
-    break
-  fi
-  if [ -n "$RELEASED_PAGE_NUMS" ]; then
-    RELEASED_CANDIDATES="${RELEASED_CANDIDATES}${RELEASED_PAGE_NUMS}
-"
-  fi
-  if [ "$RELEASED_PAGE_COUNT" -lt 100 ]; then break; fi
-  RELEASED_PAGE=$((RELEASED_PAGE + 1))
-done
-if [ "$RELEASED_OK" = 1 ]; then
-  RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
-  for RELEASED_PR in $RELEASED_CANDIDATES; do
-    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
-      RELEASED_OK=0
-      break
-    fi
-    if ! RELEASED_MATCH=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r '
-      if type != "array" then error("expected array") else
-        [.[].body // ""] | "<!-- champion:critical-file-hold" as $cf |
-        (any(.[]; startswith("<!-- champion:merge-risk-hold -->"))
-          or ([.[] | select(startswith($cf))] | last // "" | startswith($cf + " -->"))
-          or ([.[] | select(startswith("<!-- champion:ratification-hold") or startswith("<!-- champion:ratification-release-respected"))] | last // "" | startswith("<!-- champion:ratification-release-respected -->")))
-      end' 2>/dev/null); then
-      RELEASED_OK=0
-      break
-    fi
-    case "$RELEASED_MATCH" in
-      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
-             # #18013: the release acknowledgement's basis marker (champion-critical-file-hold.md). A
-             # released critical-file PR is merged by Champion's next pass unless its release
-             # comment named a standing authorization no class confirms: then a person must merge
-             # it, and this is the line they find it on.
-             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e 'any(.[]; (.body // "") | contains("<!-- champion:release-basis state=authorization-uncovered -->"))' >/dev/null 2>&1; then
-               RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
-             fi ;;
-      false) ;;
-      *)     RELEASED_OK=0; break ;;
-    esac
-  done
-fi
-if [ "$RELEASED_OK" != 1 ]; then
-  HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
-  RELEASED=""   # never echo a failed read's partial list
-  RELEASED_WAITING=""
-fi
-echo "Released holds, not yet merged: ${RELEASED:-none}"
-echo "Released holds waiting on a person: ${RELEASED_WAITING:-none}"
-```
-
-**Report it even when it is zero** — the command above already emits
-`Merge-risk holds: 0 open PR(s) — 0 conflicting, 0 out at Doctor, oldest 0d` for
-an empty set (and `Released holds, not yet merged: none`, `Released holds
-waiting on a person: none`); copy them verbatim rather than omitting them. A line that
-only appears when something is wrong is a line nobody learns to read; the point
-is that a *growing* pile shows up in the ordinary summary. Never state these
-numbers from memory or a previous pass — run the query in the pass you report
-it in.
-
-**A released critical-file PR merges by itself (#18013).** Since the handoff
-covers direct-mode repositories, a release at the current head is merged by
-Champion's next pass; the two `Released` lines are what is left. `not yet
-merged` names a PR whose merge is still pending (a queue, or a remaining
-criterion not yet green); `waiting on a person` names one Champion will never
-merge on its own — a release whose comment cited a standing authorization that
-does not cover the PR — and is the operator's queue: each needs
-`./.loom/scripts/merge-pr.sh <N> --release-hold` or a re-applied
-`loom:blocked`.
-
 ### Per-PR Digest (durable across passes, #6851)
 
 The aggregate line answers "how big is the pile", not "which PRs, and why"
@@ -631,3 +428,165 @@ For each candidate PR, check ALL safety criteria in order. If any criterion fail
 run — but it is not dropped from the pass either. Run the **Held-PR Health
 Pass** (the `mergeable`, `recency` and `ci-green` criteria for reporting and routing), then continue to the next
 PR in the queue.
+
+### Step 2: Add Pre-Merge Comment
+
+Before merging, add a comment documenting why the PR is safe to auto-merge.
+
+**This comment is the merge's provenance record, and posting it is a
+precondition of Step 3 — not a courtesy.** Every fleet agent acts under the
+operator's forge identity, so `mergedBy` cannot tell a Champion merge from a
+human one, and `merge-pr.sh` is shared, identity-agnostic infrastructure that
+posts nothing naming an actor. The one durable signal is this comment. Therefore:
+
+- **Never call `merge-pr.sh` in a pass where this comment did not post
+  successfully.** If `post-comment.sh` fails, skip the PR and retry next tick — an
+  un-narrated merge is worse than a late one.
+- **A merged PR with no `*Automated by Champion role*` pre-merge comment was not
+  merged by Champion.** That inference is only sound if this step is
+  unconditional, which is why it has no skip path.
+- **If the PR ever carried a merge-risk hold** (`PRIOR_HOLD=true` from criterion
+  `merge-risk`'s sticky-hold precheck), this comment must additionally carry the
+  `HOLD_REVERSAL_BLOCK` built there. That block is never suppressed by the
+  hold-notice idempotency guard — see "Sticky holds" (#4742).
+- **If the PR cleared `merge-risk` via self-release** (`SELF_RELEASE=true`,
+  #12950/#16697), `SELF_RELEASE_BLOCK` must contain the standalone marker and
+  this decision’s score and threshold. Calibration reads the first confidence
+  line in `PRE_MERGE_BODY`, so put the current block before the reversal and
+  verify that the assembled comment reports the same line before posting.
+  A failed check holds the PR before posting or merging. Only a self-release
+  may post a standalone self-release marker.
+
+**Every bullet below is a claim about a specific criterion's result, not
+boilerplate praise — only write it if that criterion's check-loop actually ran
+in Step 1 of *this* pass and produced that result.** In particular, "No
+critical files modified" must only appear if the `critical-files` criterion's `for file in
+$FILES` loop (paginated file list) just executed to completion with zero
+matches, and "No merge conflicts" only if the `mergeable` criterion's `mergeable` check
+just returned `MERGEABLE` — never restate either from memory, from a stale
+prior pass, or as a template fill-in. This is a direct regression guard for
+#4613 (PR #4611 incident): a Champion pass claimed "no critical-file changes"
+in a comment without the check having actually run against the full file
+list.
+
+```bash
+PR_NUMBER=$1
+
+# "0. PR facts", NOT "$GH_READ": each bullet below claims a result from THIS
+# pass; a cached answer is restating from memory (#4613, "Cached forge reads").
+CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+PR_DATA=$(cat "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
+ADDITIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.additions')
+DELETIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.deletions')
+TOTAL_LINES=$((ADDITIONS + DELETIONS))
+
+UPDATED_AT=$(printf '%s\n' "$PR_DATA" | jq -r '.updatedAt')
+UPDATED_TS=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$UPDATED_AT" +%s 2>/dev/null || \
+             date -d "$UPDATED_AT" +%s 2>/dev/null)
+NOW_TS=$(date +%s)
+HOURS_AGO=$(( (NOW_TS - UPDATED_TS) / 3600 ))
+
+# CI re-read fresh, never the ci-green criterion's result reused. read_ci_checks() is ci-green's:
+# NO_CHECKS is "true" only on the confirmed no-checks signature (#6211).
+read_ci_checks "$PR_NUMBER"
+if [ "$NO_CHECKS" = "true" ]; then
+  CI_STATUS="No CI checks required"
+elif [ "$NO_CHECKS" = "unknown" ]; then
+  # Unreachable (ci-green already SKIPs an ambiguous read); fail closed regardless.
+  echo "ERROR: CI status re-read came back ambiguous after the ci-green criterion already passed — do not merge this pass; skip and retry next tick" >&2
+  exit 1
+else
+  CI_STATUS="All CI checks passing"
+fi
+
+# Critical-file bullet (#13031): from the `critical-files` criterion's CRITERION3_WAIVER_* only.
+# A waiver names the class, scope and files and carries a greppable marker; no
+# waiver keeps the unchanged text. Never write "No critical files modified" when
+# CRITERION3_WAIVER_ID is set.
+if [ -n "${CRITERION3_WAIVER_ID:-}" ]; then
+  CRITICAL_BULLET="Critical-file check (#3) waived by standing authorization class \`$CRITERION3_WAIVER_ID\` (scope: $CRITERION3_WAIVER_SCOPE) — waived files: $CRITERION3_WAIVED_FILES
+<!-- champion:critical-file-waiver class=$CRITERION3_WAIVER_ID -->"
+elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
+  # #16712: admitted by the protected-merge safeguards, not waived by a class.
+  CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
+elif [ "${CF_HANDOFF:-0}" = 1 ]; then
+  # #18013: a critical-file FAIL the operator released at this head. The release is
+  # the record; never claim "No critical files modified" for a PR the criterion held.
+  CRITICAL_BULLET="Critical-file check (#3) FAILED, hold released by the operator at \`$CF_HANDOFF_SHA\` (#9016) — merging pinned to that head (#18013)
+<!-- champion:critical-file-release head=$CF_HANDOFF_SHA -->"
+else
+  CRITICAL_BULLET="No critical files modified"
+fi
+
+# Resync waiver bullet (#13096): only when resync_waiver_eval returned ELIGIBLE in this pass.
+RESYNC_BULLET=""
+if [ "${RESYNC_WAIVER_RESULT:-}" = "ELIGIBLE" ]; then
+  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435): resync / Repo Skills bump PR, every kept-set file byte-matches upstream tag \`$RESYNC_WAIVER_TAG\` (blob SHAs):
+$(printf '%s' "$RESYNC_WAIVER_RECORD" | sed 's/^/  - /')
+<!-- champion:resync-waiver tag=$RESYNC_WAIVER_TAG -->"
+fi
+
+# $HOLD_REVERSAL_BLOCK (the merge-risk criterion's sticky-hold precheck): empty when never
+# held, mandatory when this merge reverses a prior hold (#4742).
+# $SELF_RELEASE_BLOCK (the `merge-risk` criterion's "Self-release", #12950): empty unless
+# Champion cleared the merge-risk judgment on its own confidence.
+# $PROTECTED_MERGE_BLOCK (#16712): empty unless the protected-merge safeguards admitted a
+# kept-set or critical-file PR; it names the evidence and the post-merge revert watch.
+PRE_MERGE_BODY=$(cat <<EOF
+**Champion Auto-Merge**
+
+This PR meets all safety criteria for automatic merging:
+
+- Judge approved (\`loom:pr\` label)
+- Merge-risk judgment passed: <ONE_LINE_RATIONALE — e.g. "diff is tests plus one self-contained module; no high-blast-radius surface; fully revertable">
+- Diff size: $TOTAL_LINES lines (+$ADDITIONS/-$DELETIONS) — informational, not a gate
+- $CRITICAL_BULLET
+${RESYNC_BULLET:+$RESYNC_BULLET
+}- No merge conflicts
+- Updated recently ($HOURS_AGO hours ago)
+- $CI_STATUS
+
+${SELF_RELEASE_BLOCK:-}
+$HOLD_REVERSAL_BLOCK
+${PROTECTED_MERGE_BLOCK:-}
+**Proceeding with merge...** If this was merged in error, you can revert with:
+\`git revert -m 1 <merge-sha>\`
+
+---
+*Automated by Champion role*
+EOF
+)
+
+# A quoted prior assessment must never supply the current release record (#16697).
+if ! jq -Rse -L ./.loom/scripts/lib --arg self_release "${SELF_RELEASE:-false}" --arg block "${SELF_RELEASE_BLOCK:-}" \
+    'include "champion-self-release-record"; can_post($self_release; $block)' \
+    <<<"$PRE_MERGE_BODY" >/dev/null; then
+  echo "Self-release record incomplete or unauthorized for #$PR_NUMBER — holding, NOT posting or merging" >&2
+  exit 1
+fi
+
+./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$PRE_MERGE_BODY" || {
+  # Provenance is a precondition, not a courtesy: no comment, no merge.
+  # In a batch loop: `continue`. In a single-PR invocation: exit without merging.
+  echo "Pre-merge comment failed for #$PR_NUMBER — NOT merging this pass"
+  exit 1
+}
+
+# loom:blocked removal (#5502, #11861), the reversal companion to criterion
+# merge-risk's hold label add. Gated on the SAME $HOLD_REVERSAL_BLOCK just posted
+# (non-empty only on a genuine release), so it fires exactly in the
+# reversal-comment pass. merge-pr.sh refuses loom:pr + loom:blocked (#8112),
+# so the label must be off before Step 3. The park record stays in the body.
+if [ -n "$HOLD_REVERSAL_BLOCK" ]; then
+  if gh pr edit "$PR_NUMBER" --remove-label "loom:blocked" 2>/dev/null; then
+    RELEASE_FAILED=""
+  else
+    RELEASE_FAILED="--failed"
+  fi
+  # #12665: journal the release as a `hold.transition` (no forge write; a no-op
+  # outside a role tick). $HOLD_AT is the hold's own timestamp from the precheck.
+  loom-daemon park-record released --pr "$PR_NUMBER" --entered-at "${HOLD_AT:-}" \
+    $RELEASE_FAILED >/dev/null 2>&1 || true
+fi
+"$GH_READ" --clear-cache   # your own write must not be masked by your own cache
+```

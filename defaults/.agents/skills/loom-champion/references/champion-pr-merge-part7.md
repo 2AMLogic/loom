@@ -193,3 +193,239 @@ Champion hold marker stands. Judge's re-approval restores `loom:pr` +
   not collide with it.
 
 ---
+
+## Held-PR Census (report every pass, #6720)
+
+A hold is invisible unless someone counts them. The 21-deep pile above was found
+only because an operator inspected PR labels by hand. Run this once per Champion
+pass — one `gh pr list` call — and put its output in the completion summary
+(`champion-common.md` → "Completion Report").
+
+**Counts every Champion hold kind (#6879).** The query keys on the label pair
+`loom:pr` + `loom:blocked` (#11861), not on a marker, so critical-file holds
+([`champion-critical-file-hold.md`](./champion-critical-file-hold.md)) and
+ratification holds ([`champion-ratification-hold.md`](./champion-ratification-hold.md),
+#12992) count too; read "Merge-risk holds" (kept for dashboard continuity) as
+"Champion-held PRs".
+A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
+--holds`) is counted by the second query.
+
+**A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
+whose `loom:blocked` a human removed is released (precheck (e)) and merges
+next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one merges
+next tick too, pinned to the released head (#13321, #18013) — unless its release
+comment named a standing authorization no class confirms, in which case it
+**waits for a person** and is listed on the `Released holds waiting on a person`
+line (#18013), keyed on the `champion:release-basis state=authorization-uncovered`
+marker its acknowledgement carries; a ratification
+one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
+(`champion-ratification-hold.md`, #12992) — the label's absence never releases
+it, so `RELEASED` keys on its latest marker being
+`champion:ratification-release-respected` (a still-standing marker gets the
+label re-armed by the precheck, not listed). Either way the
+PR no longer carries the label, so `RELEASED` below lists every open `loom:pr`
+PR still bearing a hold marker without it — never silently plain approved
+(a critical-file or ratification hold whose last family marker is `-cleared`
+was auto-cleared, not listed; a released ratification hold — last marker
+`ratification-release-respected`, #14117 — IS listed, since "only a human
+releases this, then merges by hand" is exactly its design). A sticky hold
+missing its label with no removal on record gets the label back
+(precheck), so it stays in `HELD_COUNT`.
+
+```bash
+# Cached ("$GH_READ") — an observation scan, never a merge gate.
+# `--label` ANDs: loom:pr + loom:blocked is Champion's hold (#11861). A held
+# PR out at Doctor keeps loom:blocked beside loom:changes-requested; it is
+# counted with its standing marker (a Doctor-cycle-cap park has none).
+#
+# #13930 degraded census: every "$GH_READ" call is bounded by gh-cached's
+# LOOM_GH_TIMEOUT_S — a stalled query fails fast (exit 124, diagnostic on
+# stderr) instead of hanging this pass. Any failed census read — the two
+# bulk holds queries, the at-Doctor count, or the released list (#14011) —
+# contributes nothing and raises HELD_STRUCTURAL_UNAVAILABLE; the Per-PR
+# Digest below then marks structural fields unavailable instead of silently
+# dropping the digest.
+# Never issue a second bulk `pr list` to "recover" — the deliberate
+# single-read pin stands; a degraded digest beats a duplicated census read.
+HELD_JSON=""
+HELD_STRUCTURAL_UNAVAILABLE=0
+for H in loom:blocked loom:operator; do
+  if ! H_OUT=$("$GH_READ" pr list --label "loom:pr" --label "$H" --search "-label:loom:frozen" \
+      --state open --limit 500 --json number,title,createdAt,updatedAt,mergeable,labels,mergeStateStatus,headRefOid,files); then
+    HELD_STRUCTURAL_UNAVAILABLE=1   # census query stalled/failed (#13930) — degrade, don't hang
+    continue
+  fi
+  HELD_JSON="${HELD_JSON}${H_OUT}
+"
+done
+HELD_JSON=$(printf '%s' "$HELD_JSON" | jq -s 'add // [] | unique_by(.number)')
+# Same marker set as Step 1's $HOLD_TABLE below (#13885) and RELEASED's
+# per-kind selectors (#13875) — extend all three together when a hold kind is
+# added. Each kind's "no longer standing" markers: merge-risk clears via a
+# contains() block (embedded in the pre-merge comment), critical-file and
+# ratification clear/release via standalone notices (the same set doctor.md's
+# CHAMPION_HELD_CONFLICT uses).
+# #14117: a marker being present is not that hold standing — count the PR
+# when ANY kind stands (per kind, the hold marker's latest comment index
+# must outdate the kind's latest cleared/released notice: the MR_STANDS
+# rindex idiom from champion-critical-file-hold.md). The previous selector
+# excluded a PR on ANY cleared marker, dropping a held PR whose *other*
+# hold still stands.
+if ! HELD_AT_DOCTOR=$("$GH_READ" pr list --label "loom:changes-requested" --label "loom:blocked" --state open --limit 500 --json number,labels,comments \
+  --jq '[.[] | select(any(.labels[]?.name; . == "loom:frozen") | not) | select(
+      ([.comments[].body] | (map(startswith("<!-- champion:merge-risk-hold -->")) | rindex(true)) as $h | (map(contains("<!-- champion:merge-risk-hold-cleared -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c))
+      or ([.comments[].body] | (map(startswith("<!-- champion:critical-file-hold -->")) | rindex(true)) as $h | (map(startswith("<!-- champion:critical-file-hold-cleared -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c))
+      or ([.comments[].body] | (map(startswith("<!-- champion:ratification-hold -->")) | rindex(true)) as $h | (map(startswith("<!-- champion:ratification-hold-cleared -->") or startswith("<!-- champion:ratification-release-respected -->")) | rindex(true)) as $c | $h != null and ($c == null or $h > $c)))] | length'); then
+  HELD_STRUCTURAL_UNAVAILABLE=1   # the at-Doctor read stalled too (#14011) — the 0 below is degraded, not a fact
+  HELD_AT_DOCTOR=0   # never feed a failed read's partial stdout to the arithmetic
+fi
+HELD_AT_DOCTOR=${HELD_AT_DOCTOR:-0}   # a bounded-but-failed read degrades to 0, never breaks the arithmetic (#13930)
+
+HELD_COUNT=$(( $(printf '%s\n' "$HELD_JSON" | jq 'length') + HELD_AT_DOCTOR ))
+HELD_CONFLICTING=$(printf '%s\n' "$HELD_JSON" | jq '[.[] | select(.mergeable == "CONFLICTING")] | length')
+# Oldest by PR creation — the age of the head of the pile.
+OLDEST_CREATED=$(printf '%s\n' "$HELD_JSON" | jq -r 'min_by(.createdAt) | .createdAt // empty')
+if [ -n "$OLDEST_CREATED" ]; then
+  OLDEST_TS=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$OLDEST_CREATED" +%s 2>/dev/null || \
+              date -d "$OLDEST_CREATED" +%s 2>/dev/null)
+  OLDEST_DAYS=$(( ($(date +%s) - OLDEST_TS) / 86400 ))
+else
+  OLDEST_DAYS=0
+fi
+
+HELD_NOTE=""
+[ "$HELD_STRUCTURAL_UNAVAILABLE" = 1 ] && HELD_NOTE=" — census read stalled: enumeration may be partial, structural fields unavailable (#13930)"
+echo "Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting, $HELD_AT_DOCTOR out at Doctor, oldest ${OLDEST_DAYS}d${HELD_NOTE}"
+# #14117: the ratification family is listed here too — its released state is
+# a LATEST `ratification-release-respected` marker (the one hold kind whose
+# design is "only a human releases this, then merges by hand"); a ratification
+# hold whose last family marker is `-cleared` was auto-cleared, not listed.
+# #16698: enumerate open `loom:pr` candidates via bounded, paginated REST pages
+# (filtering ordinary issues and blocked/operator/frozen PRs before reading any
+# comments), then read each surviving PR's trusted comments across all comment
+# pages via `loom-daemon forge trusted-comments --fetch N`. Replaces the bulk
+# GraphQL `pr list --json number,comments` query (HTTP 502 on 152+ PRs) and
+# evaluates release markers chronologically on trusted comments only. Any
+# failed candidate or comment page discards the partial list and raises
+# HELD_STRUCTURAL_UNAVAILABLE (#14011).
+RELEASED=""
+RELEASED_WAITING=""   # #18013: of RELEASED, the ones whose release named a standing authorization no class confirms — Champion merges none of them
+RELEASED_OK=1
+RELEASED_CANDIDATES=""
+RELEASED_PAGE=1
+while :; do
+  # Count the full REST page for pagination, including loom:frozen PRs.
+  # RELEASED_PAGE_NUMS filters them out before any comment fetch.
+  if ! RELEASED_PAGE_JSON=$("$GH_READ" api "repos/{owner}/{repo}/issues?state=open&labels=loom:pr&per_page=100&page=$RELEASED_PAGE"); then
+    RELEASED_OK=0
+    break
+  fi
+  if ! RELEASED_PAGE_COUNT=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r 'if type == "array" then length else error("expected array") end' 2>/dev/null); then
+    RELEASED_OK=0
+    break
+  fi
+  case "$RELEASED_PAGE_COUNT" in
+    ''|*[!0-9]*) RELEASED_OK=0; break ;;
+  esac
+  if ! RELEASED_PAGE_NUMS=$(printf '%s\n' "$RELEASED_PAGE_JSON" | jq -r '.[] | select(.pull_request != null and (any(.labels[]?.name; . == "loom:blocked" or . == "loom:operator" or . == "loom:frozen") | not)) | .number | select(type == "number" and . == floor)' 2>/dev/null); then
+    RELEASED_OK=0
+    break
+  fi
+  if [ -n "$RELEASED_PAGE_NUMS" ]; then
+    RELEASED_CANDIDATES="${RELEASED_CANDIDATES}${RELEASED_PAGE_NUMS}
+"
+  fi
+  if [ "$RELEASED_PAGE_COUNT" -lt 100 ]; then break; fi
+  RELEASED_PAGE=$((RELEASED_PAGE + 1))
+done
+if [ "$RELEASED_OK" = 1 ]; then
+  RELEASE_DEFS='
+  def lead: sub("^[[:space:]]+"; "") | split("\n")[0]
+    | match("^[^.?!]*[.?!]?").string
+    | sub("^@[A-Za-z0-9_-]+[[:space:]]+"; "")
+    | sub("^please[[:space:]]*,?[[:space:]]*"; ""; "i");
+  def is_release_instruction: lead as $l
+    | ($l | test("\\?[[:space:]]*$") | not)
+    and ($l | test("^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)([[:space:]]+(this[[:space:]]+|the[[:space:]]+)?hold\\b|[[:space:]]*[:,.—-]|[[:space:]]*$)|^merge[[:space:]]+(it[[:space:]]+)?anyway\\b|^ok[[:space:]]+to[[:space:]]+merge\\b|^proceed[[:space:]]+with[[:space:]]+(the[[:space:]]+)?merge\\b"; "i"));
+'
+# `release_basis`: what one comment says about who decided (#18013). "" unless it is a
+# trusted-thread release instruction by neither a bot nor Champion; `authorization`
+# when it cites a standing authorization, names a configured class ($classes), or says
+# it was auto-selected; else `decision`, a person's own.
+BASIS_DEFS='
+  def release_basis($classes):
+    select(((.author.login // .user.login // "") | test("\\[bot\\]$") | not)
+      and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
+    | .body | select(is_release_instruction) | . as $b
+    | if test("standing[ -]?authorization|auto[ -]?selected|not an operator ruling|--yolo"; "i")
+         or any($classes[]; . as $c | $b | test("(^|[^A-Za-z0-9_-])" + $c + "($|[^A-Za-z0-9_-])"))
+      then "authorization" else "decision" end;
+'
+# The configured class ids; a failed read leaves this empty, never `[]`.
+CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
+  | jq -c '[(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))]' 2>/dev/null)
+  RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
+  for RELEASED_PR in $RELEASED_CANDIDATES; do
+    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
+      RELEASED_OK=0
+      break
+    fi
+    if ! RELEASED_MATCH=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r '
+      if type != "array" then error("expected array") else
+        [.[].body // ""] | "<!-- champion:critical-file-hold" as $cf |
+        (any(.[]; startswith("<!-- champion:merge-risk-hold -->"))
+          or ([.[] | select(startswith($cf))] | last // "" | startswith($cf + " -->"))
+          or ([.[] | select(startswith("<!-- champion:ratification-hold") or startswith("<!-- champion:ratification-release-respected"))] | last // "" | startswith("<!-- champion:ratification-release-respected -->")))
+      end' 2>/dev/null); then
+      RELEASED_OK=0
+      break
+    fi
+    case "$RELEASED_MATCH" in
+      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
+             # #18013: does it still wait for a person? The latest of this episode's records
+             # answers: the tick's basis marker or a citing release says yes; a later
+             # person's release, a new hold notice or a clear says no.
+             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e --argjson classes "${CF_CLASSES:-[]}" "$RELEASE_DEFS$BASIS_DEFS"'
+               reduce .[] as $m ({held: false, wait: false};
+                 ($m.body // "") as $b
+                 | if ($b | startswith("<!-- champion:critical-file-hold -->")) then {held: true, wait: false}
+                   elif ($b | startswith("<!-- champion:critical-file-hold-cleared -->")) then {held: false, wait: false}
+                   elif ($b | contains("<!-- champion:release-basis state=authorization-uncovered -->")) then .wait = true
+                   else (first($m | release_basis($classes)) // "") as $r
+                     | if $r == "decision" then .wait = false elif $r == "authorization" and .held then .wait = true else . end
+                   end)
+               | .wait' >/dev/null 2>&1; then
+               RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
+             fi ;;
+      false) ;;
+      *)     RELEASED_OK=0; break ;;
+    esac
+  done
+fi
+if [ "$RELEASED_OK" != 1 ]; then
+  HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
+  RELEASED=""   # never echo a failed read's partial list
+  RELEASED_WAITING=""
+fi
+echo "Released holds, not yet merged: ${RELEASED:-none}"
+echo "Released holds waiting on a person: ${RELEASED_WAITING:-none}"
+```
+
+**Report it even when it is zero** — the command above already emits
+`Merge-risk holds: 0 open PR(s) — 0 conflicting, 0 out at Doctor, oldest 0d` for
+an empty set (and `Released holds, not yet merged: none`, `Released holds
+waiting on a person: none`); copy them verbatim rather than omitting them. A line that
+only appears when something is wrong is a line nobody learns to read; the point
+is that a *growing* pile shows up in the ordinary summary. Never state these
+numbers from memory or a previous pass — run the query in the pass you report
+it in.
+
+**A released critical-file PR merges by itself (#18013).** Since the handoff
+covers direct-mode repositories, a release at the current head is merged by
+Champion's next pass; the two `Released` lines are what is left. `not yet
+merged` names a PR whose merge is still pending (a queue, or a remaining
+criterion not yet green); `waiting on a person` names one Champion will never
+merge on its own — a release whose comment cited a standing authorization that
+does not cover the PR — and is the operator's queue: each needs a comment of
+their own opening `clear the hold — <why>` (naming no authorization), or a
+re-applied `loom:blocked`.

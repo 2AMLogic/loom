@@ -62,8 +62,8 @@ Emit `Released holds waiting on a person: <list>` on the line below it, also
 every pass (#18013): the Held-PR Census's line of that name, copied verbatim
 (`none` included). A released critical-file hold is merged by Champion's next
 pass on its own; one on this line had a release comment naming a standing
-authorization no class confirms, so Champion merges nothing and a person must:
-`./.loom/scripts/merge-pr.sh <N> --release-hold` for each. It is the one
+authorization no class confirms, so Champion merges nothing and a person must,
+for each: comment `clear the hold — <why>` (naming no authorization). It is the one
 released population with no automated exit, so a silent `none` is never
 assumed — read it from this pass's census.
 

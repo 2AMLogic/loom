@@ -222,22 +222,51 @@ CF_SCOPE=$(jq -r --arg h "$HOLD_MARKER" --arg r "$RELEASED_MARKER" '
      | .body | split("\n")[] | capture("^release-scope:[ \\t]+(?<p>.+)$").p][-1] // ""
   | split(" ")[] | select(test("^[A-Za-z0-9._/@+-]+$"))' <<<"$CF_JSON" 2>/dev/null | head -50 | paste -sd' ' -)   # explicit `-`: BSD paste (macOS) has no implicit stdin
 
-# The release's stated basis (#18013). Of the TRUSTED, non-bot, non-Champion comments
-# posted AFTER the latest hold notice, the latest release instruction (the daemon's
-# `is_operator_release` phrases, anchored at the body start) names it:
-# `authorization` when it cites a standing authorization, else `decision`. The author
-# cannot: a `/fleet:decide` round posts under a person's account. A later hold notice
-# opens a new episode, so the window starts at the latest one; a release instruction
-# that names no authorization (a person's own decision) is `decision`, as before.
-CF_RELEASE_BASIS=$(jq -r --arg h "$HOLD_MARKER" '
-  .comments as $c
+# The release's stated basis (#18013): the latest release instruction posted AFTER
+# the latest hold notice. The author cannot tell: a `/fleet:decide` round posts under a
+# person's account. No instruction (a bare label removal) is `decision`. The two
+# definitions are copies of `champion-pr-merge.md`'s; a question is no instruction.
+RELEASE_DEFS='
+  def lead: sub("^[[:space:]]+"; "") | split("\n")[0]
+    | match("^[^.?!]*[.?!]?").string
+    | sub("^@[A-Za-z0-9_-]+[[:space:]]+"; "")
+    | sub("^please[[:space:]]*,?[[:space:]]*"; ""; "i");
+  def is_release_instruction: lead as $l
+    | ($l | test("\\?[[:space:]]*$") | not)
+    and ($l | test("^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)([[:space:]]+(this[[:space:]]+|the[[:space:]]+)?hold\\b|[[:space:]]*[:,.—-]|[[:space:]]*$)|^merge[[:space:]]+(it[[:space:]]+)?anyway\\b|^ok[[:space:]]+to[[:space:]]+merge\\b|^proceed[[:space:]]+with[[:space:]]+(the[[:space:]]+)?merge\\b"; "i"));
+'
+# `release_basis`: what one comment says about who decided (#18013). "" unless it is a
+# trusted-thread release instruction by neither a bot nor Champion; `authorization`
+# when it cites a standing authorization, names a configured class ($classes), or says
+# it was auto-selected; else `decision`, a person's own.
+BASIS_DEFS='
+  def release_basis($classes):
+    select(((.author.login // .user.login // "") | test("\\[bot\\]$") | not)
+      and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
+    | .body | select(is_release_instruction) | . as $b
+    | if test("standing[ -]?authorization|auto[ -]?selected|not an operator ruling|--yolo"; "i")
+         or any($classes[]; . as $c | $b | test("(^|[^A-Za-z0-9_-])" + $c + "($|[^A-Za-z0-9_-])"))
+      then "authorization" else "decision" end;
+'
+# The configured class ids; a failed read leaves this empty, never `[]`.
+CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
+  | jq -c '[(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))]' 2>/dev/null)
+CF_RELEASE_BASIS=$(jq -r --arg h "$HOLD_MARKER" --argjson classes "${CF_CLASSES:-null}" "$RELEASE_DEFS$BASIS_DEFS"'
+  if $classes == null then error("classes unread") else . end
+  | .comments as $c
   | ([range(0; $c | length) | select($c[.].body | startswith($h))] | last // -1) as $i
-  | [$c[($i + 1):][]
-     | select((.author.login | test("\\[bot\\]$") | not) and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
-     | .body
-     | select(test("^[[:space:]]*(clear the hold|cleared:|override:|merge anyway|ok to merge)"; "i"))][-1] // ""
-  | if test("standing[ -]?authorization"; "i") then "authorization" else "decision" end' <<<"$CF_JSON" 2>/dev/null)
-[ -n "$CF_RELEASE_BASIS" ] || CF_RELEASE_BASIS=unread   # an unreadable thread never hands off
+  | [$c[($i + 1):][] | release_basis($classes)] | last // "decision"' <<<"$CF_JSON" 2>/dev/null)
+[ -n "$CF_RELEASE_BASIS" ] || CF_RELEASE_BASIS=unread   # an unreadable thread or class set never hands off
+
+# Evidence of a release (#18013). An absent label is none: the notice posts before the
+# label add, and `cf_park` ignores a failed write. `yes` = a person removed `loom:blocked`
+# after the latest hold notice; `no` = the events read and record no such removal.
+CF_PROOF=unread
+HOLD_AT=$(jq -r --arg h "$HOLD_MARKER" '[.comments[] | select(.body | startswith($h))] | last | .createdAt // ""' <<<"$CF_JSON")
+if [ "$HOLD_LABEL_NOW" = false ] && [ -n "$HOLD_AT" ] && REMOVED_BY=$(gh api "repos/{owner}/{repo}/issues/$PR_NUMBER/events" --paginate --jq \
+  ".[] | select(.event == \"unlabeled\" and .label.name == \"loom:blocked\" and .created_at > \"$HOLD_AT\" and .actor.type == \"User\" and ((.actor.login // \"\") | length > 0 and (endswith(\"[bot]\") | not))) | .actor.login" 2>/dev/null); then
+  CF_PROOF=no; [ -z "$REMOVED_BY" ] || CF_PROOF=yes
+fi
 
 # Head moved; did the PR's change? Sets CF_EQUIV_KIND (empty => re-arm), CF_EQUIV_WHY,
 # CF_EQUIV_CAUSE (`unread`: the forge compare never answered, #13114; `base-unread`: the PR base branch was unreadable, #13149).
@@ -278,7 +307,7 @@ $CF_EQUIV_LINE
 $BASIS_MARKER
 **Champion: Critical-File Hold Released — Waiting for a Person (#18013)**
 
-\`loom:blocked\` was removed while this hold stood, and the change is still the one the hold described${CF_EQUIV_NOTE}: the removal is recorded and the label is **not** coming back. The release comment names a standing authorization as its basis, and no standing authorization covers this PR — the \`critical-files\` criterion failed in this pass.${CF_AUTH_WHY} Champion merges nothing here: the release is read neither as a person's decision nor as an applied authorization. A person decides: run \`./.loom/scripts/merge-pr.sh $PR_NUMBER --release-hold\` to merge this head, or re-add \`loom:blocked\` to keep the hold.
+\`loom:blocked\` was removed while this hold stood, and the change is still the one the hold described${CF_EQUIV_NOTE}: the removal is recorded and the label is **not** coming back. The release comment names a standing authorization as its basis, and no standing authorization covers this PR — the \`critical-files\` criterion failed in this pass.${CF_AUTH_WHY} Champion merges nothing here: the release is read neither as a person's decision nor as an applied authorization. A person decides. To merge this head, post a comment of your own that starts \`clear the hold — <why>\` and names no standing authorization: Champion merges on its next pass, pinned to \`$HEAD_SHA\`, in direct and queue repos alike. To keep the hold, re-add \`loom:blocked\`. (\`merge-pr.sh --release-hold\` needs that label, so it refuses while the label is off.)
 
 ---
 *Automated by Champion role*"
@@ -315,6 +344,14 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
     CF_ACTION=rearm         # a genuinely different diff, or a legacy hold
   fi
   [ "$CF_TRUST" = ok ] || case "$CF_ACTION" in none|respect) CF_ACTION=defer ;; esac
+  # #18013: a standing hold whose label is off with no removal on record was never
+  # released (the add failed): assert it again. Unread events: decide nothing.
+  if [ "$CF_ACTION" = respect ] && [ "$CF_STATE" = held ] && [ "$HOLD_LABEL_NOW" = false ]; then
+    case "$CF_PROOF" in
+      no) CF_ACTION=hold; [ "$STATE_HEAD" != "$HEAD_SHA" ] || CF_ACTION=stands ;;
+      unread) CF_ACTION=defer ;;
+    esac
+  fi
 
   # Merge mode (#13321, #18013): only a literal answer counts. `queue` hands a released
   # PR to the queue, `direct` merges it here; an older daemon or no answer proves
@@ -336,7 +373,7 @@ if [ "$CRITICAL_FILES_RESULT" = "FAIL" ]; then
         cf_post_waiting
       fi
       ;;
-    defer) echo "#$PR_NUMBER: untrusted markers, no release honored (#10875)" ;;
+    defer) echo "#$PR_NUMBER: untrusted markers or unread label events, no release honored (#10875)" ;;
     stands)
       if [ "$CF_TRUST" = ok ]; then
         protected_merge_record_hold "$PR_NUMBER" critical-file "$HEAD_SHA" "${CRITERION3_PROTECTED_RESULT:-}" "$CF_JSON"
@@ -415,7 +452,7 @@ ${CF_REARM_NOTE}This PR modifies a critical file and cannot be automatically mer
 
 It refuses if the head moved since this hold or the Judge approval, and records who released it.
 
-On a merge-queue repo, skip \`merge-pr.sh\`: after your release Champion hands the PR to the queue itself (#13321). Elsewhere Champion merges it on its next pass, pinned to the head it was released at, when CI, the Judge approval and the merge state are still good (#18013). A release whose comment names a standing authorization that does not cover this PR merges nothing by itself: it waits for a person.
+On a merge-queue repo, skip \`merge-pr.sh\`: after your release Champion hands the PR to the queue itself (#13321). Elsewhere Champion merges it on its next pass, pinned to the head it was released at, when CI, the Judge approval and the merge state are still good (#18013). A release whose comment names a standing authorization that does not cover this PR, or says it was auto-selected, merges nothing by itself: it waits for a person.
 
 Removing \`loom:blocked\` is your release, and it is durable (#9016): Champion
 will **not** put it back while this PR's change is the one this notice
@@ -466,7 +503,7 @@ $CF_EQUIV_LINE
   # The consumer is Step 3, which pins `--approved-sha` / `--expected-head` to
   # $CF_HANDOFF_SHA: the queue merges it in `queue` mode, `merge-pr.sh` in `direct` mode,
   # and no older daemon's compat path merges it either way.
-  if [ "$CF_TRUST" = ok ] && [ "$HOLD_LABEL_NOW" = false ] && [ "$CF_RELEASE_BASIS" = decision ] \
+  if [ "$CF_TRUST" = ok ] && [ "$HOLD_LABEL_NOW" = false ] && [ "$CF_RELEASE_BASIS" = decision ] && [ "$CF_PROOF" = yes ] \
      && { [ "$CF_ACTION" = none ] || [ "$CF_ACTION" = respect ]; }; then
     if [ "$CF_QUEUE" = 1 ]; then CF_HANDOFF_MODE=queue
     elif [ "$CF_DIRECT" = 1 ]; then CF_HANDOFF_MODE=direct
@@ -513,6 +550,8 @@ to the released head: `forge merge-queue step --approved-sha <sha>` hands a
 `merge-pr.sh --expected-head <sha>`. It adds no flag or config key, and nothing
 else changes:
 
+- **A release needs evidence**: a person's removal of `loom:blocked` after the latest
+  hold notice, read from the PR's events. An absent label alone is not one.
 - **Unreleased is never merged**: a `held` or never-held state, a `rearm`, `hold`,
   `stands` or `defer` action, an untrusted or unreadable marker read, or `loom:blocked`
   present (it is shared with the `merge-risk` hold) all leave `CF_HANDOFF=0`.
