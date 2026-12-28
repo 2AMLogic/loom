@@ -57,8 +57,8 @@ impl std::fmt::Display for ReadShed {
 
 impl std::error::Error for ReadShed {}
 
-/// A conditional read that was not sent because the work-finder tick stopped
-/// it (#12641). Not a [`ReadShed`]: no reader budget is involved. The caller
+/// A conditional read the work-finder tick stopped: not sent (#12641), or cut
+/// off at its deadline (#18027). Not a [`ReadShed`]: no reader budget is involved. The caller
 /// skips its pass, as for a shed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TickDeadlineReached;
