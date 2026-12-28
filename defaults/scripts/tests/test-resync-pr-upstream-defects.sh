@@ -1153,9 +1153,30 @@ assert_eq "$SHARED_FN" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync_pr_scope() {
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')" "judge.md and doctor.md carry no copy of the classifier (one source, load-gated)"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_title() {')$(fence_with "$DOCTOR_MD" 'resync_pr_title() {')" "judge.md and doctor.md carry no copy of the title trigger (one source, load-gated)"
 
+# links_to <page> <file name> -- <page> has a Markdown link whose destination
+# is the sibling <file name> itself: bare or "./"-prefixed, with or without a
+# "#fragment". The name in a label or in prose, or inside a longer destination
+# (<file name>.old), takes a reader nowhere.
+links_to() {
+    local dest
+    while IFS= read -r dest; do
+        dest="${dest#']('}"
+        dest="${dest%')'}"
+        dest="${dest%%#*}"
+        [[ "${dest#./}" == "$2" ]] && return 0
+    done < <(grep -oE '\]\([^()[:space:]]+\)' "$1")
+    return 1
+}
+# Pinned here because this tree's single page never needs a link.
+for d in 'p-part2.md yes' './p-part2.md#a-heading yes' 'p-part2.md.old no' \
+    'p-part2.md.old#a-heading no' 'old-p-part2.md no' 'gone/p-part2.md no'; do
+    printf -- '- [p-part2.md](%s)\n' "${d% *}" > "$WORKDIR/link.md"
+    assert_eq "${d##* }" "$(links_to "$WORKDIR/link.md" p-part2.md && echo yes || echo no)" "links_to: destination '${d% *}'"
+done
+
 # reach <skill> <heading line> -- a reader who opens
 # resync-pr-upstream-defects.md reaches <heading line>: it is on that first
-# page, or the first page names the part holding it. The generator moves each
+# page, or the first page links to the part holding it. The generator moves each
 # contents-list link to the part its section was split onto and adds a split
 # index to the first page (#17988), so a split must not strand the rule or a
 # role's disposition on a page nothing points at.
@@ -1167,7 +1188,7 @@ reach() {
     page="$(head -n1 <<<"$hits")"
     linked=no
     [[ "$page" == "$first" ]] && linked=yes
-    grep -qF -- "${page##*/}" "$first" && linked=yes
+    links_to "$first" "${page##*/}" && linked=yes
     assert_eq yes "$linked" "$1: the first page reaches '$2' directly or through a link"
 }
 reach loom-judge '## Rule and proof (Judge and Doctor)'
