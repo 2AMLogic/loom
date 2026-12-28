@@ -391,6 +391,47 @@ fn closed_on_h2(extra: impl FnOnce(Thread) -> Thread) -> Thread {
     .restored()
 }
 
+/// #17858: the blocking review on `H2` posted as the ee App's formal review.
+/// Comments alone place the cycle's end at the receipt, so the later hold
+/// notice makes the restored label look stray; the effective history does not.
+#[test]
+fn an_app_rejection_ends_the_cycle_in_the_spliced_history() {
+    use crate::role_runner::ratification_lane::{AppReviews, Review, ReviewApps};
+    let mut thread = closed_on_h2(|t| t);
+    let verdict = format!("sha={H2} verdict=changes-requested");
+    let at = thread
+        .0
+        .iter()
+        .position(|r| r["body"].as_str().unwrap().contains(&verdict))
+        .unwrap();
+    let submitted = thread.0.remove(at)["created_at"].clone();
+    assert_eq!(classified(&thread), (true, "stray-operator"));
+
+    let apps = ReviewApps::from_effective(&serde_json::json!({"ratificationLane": {"reviewApps":
+        {"counts": "either", "ee": {"endpoint": "https://ee.example.internal/r", "accountId": 1}}}}))
+    .unwrap();
+    let review = Review::from_record(&serde_json::json!({
+        "id": 1,
+        "user": {"login": "ratify-ee[bot]", "id": 1, "type": "Bot"},
+        "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=request-changes block={BLOCK} sha={H2} \
+             reviewer=ratification-ee date=2026-12-20T00:00:00Z -->\nreview"
+        ),
+        "state": "CHANGES_REQUESTED",
+        "commit_id": H2,
+        "submitted_at": submitted,
+        "html_url": "https://example/o/r/pull/7#pullrequestreview-1",
+    }))
+    .unwrap();
+    let app = AppReviews {
+        apps,
+        reviews: vec![review],
+    };
+    let effective = Thread(app.verdict_records(&thread.0, BLOCK));
+    assert!(routing_stands(&effective.records()));
+    assert_eq!(classified(&effective), (false, "champion-hold"));
+}
+
 #[test]
 fn a_verdict_on_another_head_does_not_end_the_cycle() {
     // The review of `295ea7cc3`: a late rejection of the granted head is not

@@ -105,6 +105,12 @@ on each job. A seat that was not told them, or a host that cannot read a config
 tier, holds. `status` run outside the target workspace reports the gate as
 `UNKNOWN`.
 
+While a tier is unreadable the lane posts nothing (a `config_unreadable`
+tick). `champion-hold` run with `--repo` reads policy and trust from that
+repository's checkout (the invoking one, or a registered workspace) and exits
+unreadable when the host has neither. The step gather charges each review
+listing page to its marker-read budget; a history it cannot finish is unread.
+
 #### The endpoint contract
 
 `POST <endpoint>` with a JSON body:

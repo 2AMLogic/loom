@@ -557,6 +557,19 @@ pub(crate) fn parse_hold_items(stdout: &str) -> Result<Vec<HoldItem>, ForgeError
     })
 }
 
+/// `records` with the Apps' effective reviews spliced in, under the policy of
+/// `repo`'s own workspace.
+fn migration_history(
+    root: &std::path::Path,
+    repo: &str,
+    number: u64,
+    records: Vec<serde_json::Value>,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use crate::role_runner::ratification_policy::{stop_history, target_workspace};
+    let root = target_workspace(root, repo)?;
+    Ok(stop_history(&root, repo, number, &records)?.unwrap_or(records))
+}
+
 impl HoldsForge for GhHoldsForge {
     fn open_page(&self, label: &str, page: u32) -> Result<Vec<HoldItem>, ForgeError> {
         let jq = ".[] | [.number, [.labels[].name], (.pull_request != null)] | @json";
@@ -577,6 +590,9 @@ impl HoldsForge for GhHoldsForge {
         let records = crate::comment_trust::TrustPolicy::for_root(&self.root)
             .trusted_listing(&out)
             .ok_or_else(|| ForgeError::Other("comment listing did not parse".to_string()))?;
+        // #17858: the same effective history the capped routing reads.
+        let records = migration_history(&self.root, &self.repo, number, records)
+            .map_err(|why| ForgeError::Other(format!("review history: {why:#}")))?;
         let thread: Vec<crate::champion_hold::Record> =
             records.iter().map(crate::champion_hold::Record).collect();
         Ok(routing_stands(&thread))

@@ -169,6 +169,40 @@ impl TargetArgs {
         self.repo.as_deref().unwrap_or("{owner}/{repo}")
     }
 
+    /// The checkout whose review policy and trust decide this PR's keys
+    /// (#17858): the invoking one, or with `--repo` one of that repository.
+    /// Exits 3 when the host has none.
+    fn policy_root(&self, verb: &str, root: &Path) -> std::path::PathBuf {
+        match &self.repo {
+            None => root.to_path_buf(),
+            Some(nwo) => crate::role_runner::ratification_policy::target_workspace(root, nwo)
+                .unwrap_or_else(|why| {
+                    unreadable(verb, self.pr, &format!("review policy: {why:#}"))
+                }),
+        }
+    }
+
+    /// `records` as the Doctor routing reads them: with the Apps' effective
+    /// reviews spliced in when this workspace counts them. Exits 3 when the
+    /// policy or the history cannot be read.
+    fn effective_history(&self, verb: &str, root: &Path, records: Vec<Value>) -> Vec<Value> {
+        use crate::role_runner::{ratification_lane::Form, ratification_policy};
+        let fail = |why: String| -> ! { unreadable(verb, self.pr, &why) };
+        let policy_root = self.policy_root(verb, root);
+        let apps = ratification_policy::load(&policy_root)
+            .unwrap_or_else(|why| fail(format!("review policy: {why:#}")));
+        if apps.form == Form::Comments {
+            return records;
+        }
+        let nwo = resolve_repo(self.repo.clone(), || {
+            crate::forge_cmd::repo_nwo_in(&crate::forge_cmd::gh_bin(), Some(root))
+        })
+        .unwrap_or_else(|| fail("repository".into()));
+        ratification_policy::stop_history(&policy_root, &nwo, self.pr, &records)
+            .unwrap_or_else(|why| fail(format!("review history: {why:#}")))
+            .unwrap_or(records)
+    }
+
     /// The PR's trusted comment bodies, oldest first. `None` when unreadable.
     fn trusted_bodies(&self, root: &Path) -> Option<Vec<String>> {
         let comments = trusted_comments(self.repo(), self.pr, root, &TrustPolicy::for_root(root))?;
@@ -222,7 +256,8 @@ impl TargetArgs {
             .filter(|head| doctor_grant::full_head(head))
             .unwrap_or_else(|| unreadable(verb, self.pr, "head"))
             .to_owned();
-        let policy = TrustPolicy::for_root(root);
+        let policy_root = self.policy_root(verb, root);
+        let policy = TrustPolicy::for_root(&policy_root);
         let records = trusted_comments(repo, self.pr, root, &policy)
             .unwrap_or_else(|| unreadable(verb, self.pr, "trusted comments"));
         let nwo = pull
@@ -230,7 +265,7 @@ impl TargetArgs {
             .and_then(Value::as_str)
             .unwrap_or(repo);
         let thread = crate::work_finder::step_item::TrustedComments::filtered(&policy, records)
-            .with_workspace_reviews(root, nwo, self.pr, &policy)
+            .with_workspace_reviews(&policy_root, nwo, self.pr, &policy)
             .unwrap_or_else(|why| unreadable(verb, self.pr, &why));
         let records = thread.verdict_records();
         let cycle = thread.grant_reading(&policy, &doctor_grant::block_id(&pull, self.pr));
@@ -290,8 +325,12 @@ impl ChampionHoldCommand {
                 // The records, not their bodies: the stray test places the
                 // grant close's restoration by its edit time (#17616).
                 let records = if needs_comments(&labels) {
-                    trusted_comments(t.repo(), t.pr, &root, &TrustPolicy::for_root(&root))
-                        .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"))
+                    let policy = TrustPolicy::for_root(&t.policy_root("classify", &root));
+                    let comments = trusted_comments(t.repo(), t.pr, &root, &policy)
+                        .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"));
+                    // The history capped routing reads: an App's rejection
+                    // bounds a restored routing's episode there and here.
+                    t.effective_history("classify", &root, comments)
                 } else {
                     Vec::new()
                 };
@@ -413,7 +452,8 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let listing = read("champion_hold.ratify_files", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("file list"));
     let records = parse_records(&listing.stdout).unwrap_or_else(|| fail("file list"));
-    let effective = crate::config_resolver::resolve_effective_config(root);
+    let policy_root = t.policy_root("ratification", root);
+    let effective = crate::config_resolver::resolve_effective_config(&policy_root);
     let cfg = Config::from_effective(&effective);
     let mut files = Vec::new();
     for v in records {
@@ -448,20 +488,20 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         Verdict::Hold(paths) => ("hold", paths.join(",")),
         Verdict::Unreadable(_) => fail("head content"),
     };
-    let policy = TrustPolicy::for_root(root);
+    let policy = TrustPolicy::for_root(&policy_root);
     let records =
         trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
     // #17858: the formal reviews are read only when App reviews count, by
     // the same rule the gate reads them; an unread history leaves the keys
     // unreadable, so the hold stands.
-    let apps = crate::role_runner::ratification_policy::load(root)
+    let apps = crate::role_runner::ratification_policy::load(&policy_root)
         .unwrap_or_else(|why| fail(&format!("review policy: {why:#}")));
     let nwo = pull
         .pointer("/base/repo/full_name")
         .and_then(Value::as_str)
         .unwrap_or(repo);
-    let source = crate::role_runner::ratification_lane::GhPrSource::new(root, nwo, &policy);
+    let source = crate::role_runner::ratification_lane::GhPrSource::new(&policy_root, nwo, &policy);
     let reviews = crate::role_runner::ratification_lane::reviews_for(&apps, &source, t.pr);
     let reviews = reviews.as_ref().map(Vec::as_slice).map_err(String::as_str);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);

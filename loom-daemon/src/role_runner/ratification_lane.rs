@@ -3976,7 +3976,7 @@ fn save_kept(state: &LaneState<'_>, kept: &super::ratification_kept::Kept) {
 /// so "never ran" and "nothing to do" are different records (#13707).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickOutcome {
-    /// `disabled` | `repo_unresolved` | `in_flight` | `nothing_to_do` | `held`
+    /// `config_unreadable` | `disabled` | `repo_unresolved` | `in_flight` | `nothing_to_do` | `held`
     /// | `degraded` | `ran`, in increasing precedence among the last four.
     /// `degraded`: nothing was dispatched but some PRs were unreadable, so
     /// "no ratification PRs here" would be false. `held`: candidates were
@@ -4607,6 +4607,8 @@ pub struct GhPrSource<'a> {
     /// spent. A shed read is an unread one: the pass selects nothing, settles
     /// nothing from it and tries again next tick.
     read_class: ReadClass,
+    /// The reads left to the caller's tick: each listing page spends one.
+    page_budget: Option<&'a std::cell::Cell<usize>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -4625,6 +4627,7 @@ impl<'a> GhPrSource<'a> {
             nwo,
             policy,
             read_class: ReadClass::Gate,
+            page_budget: None,
             failures: std::cell::RefCell::default(),
         }
     }
@@ -4635,6 +4638,14 @@ impl<'a> GhPrSource<'a> {
     #[must_use]
     pub fn with_read_class(mut self, class: ReadClass) -> Self {
         self.read_class = class;
+        self
+    }
+
+    /// The same source with every review listing page charged to `budget`.
+    /// A walk the budget cannot finish is unread, never a shorter history.
+    #[must_use]
+    pub fn with_page_budget(mut self, budget: &'a std::cell::Cell<usize>) -> Self {
+        self.page_budget = Some(budget);
         self
     }
 
@@ -4700,6 +4711,10 @@ impl<'a> GhPrSource<'a> {
                     "listing read outlived its {}s deadline",
                     gh_call::GH_TIMEOUT.as_secs()
                 ));
+            }
+            if let Some(budget) = self.page_budget {
+                let spare = budget.get().checked_sub(1);
+                budget.set(spare.ok_or("listing deferred: this tick's read budget is spent")?);
             }
             let url = format!("{endpoint}?per_page={REVIEW_PER_PAGE}&page={page}");
             let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left)
@@ -5787,7 +5802,15 @@ fn tick_inner<R: super::RoleInvocationRunner + ?Sized>(
     root: &std::path::Path,
     runner: &mut R,
 ) -> TickOutcome {
-    let effective = crate::config_resolver::resolve_effective_config(root);
+    // #17858: a tier that exists but cannot be read may be the one holding
+    // the review policy, so nothing is posted under the tiers that remain.
+    let effective = match crate::config_resolver::resolve_effective_config_checked(root) {
+        Ok(effective) => effective,
+        Err(why) => {
+            log::warn!("ratification_lane: config unreadable; skipping: {why:#}");
+            return TickOutcome::bare("config_unreadable");
+        }
+    };
     let cfg = Config::from_effective(&effective);
     if !cfg.enabled {
         return TickOutcome::bare("disabled");

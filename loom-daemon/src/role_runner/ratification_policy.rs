@@ -7,7 +7,7 @@
 //! be established is an error, which every reader turns into a hold; it is
 //! never the comment-only default.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -36,17 +36,37 @@ pub fn load(root: &Path) -> Result<ReviewApps> {
     if !crate::tokens_pool::private_workspace::in_seat() {
         return from_tiers(root);
     }
-    let clone =
-        std::env::var_os("LOOM_PRIVATE_CLONE").and_then(|c| Path::new(&c).canonicalize().ok());
-    let inside = clone
-        .zip(root.canonicalize().ok())
-        .is_some_and(|(c, r)| r.starts_with(c));
-    if !inside {
+    // By Git common directory: a nested checkout is another repository.
+    if !crate::tokens_pool::private_workspace::in_dispatched_clone(root) {
         bail!("the review policy passed to this seat is for its job's own clone only");
     }
     let passed = std::env::var(SEAT_ENV)
         .map_err(|_| anyhow!("the dispatching host did not pass the review policy to this seat"))?;
     from_passed(&passed)
+}
+
+/// The checkout whose policy and trust govern `nwo`: `root` when its origin
+/// is that repository, else the registered workspace whose origin is.
+///
+/// # Errors
+/// Neither is: another repository's policy must not decide `nwo`'s keys.
+pub(crate) fn target_workspace(root: &Path, nwo: &str) -> Result<PathBuf> {
+    let matches = |path: &Path| {
+        crate::credential_preflight::nwo_from_git_remote(path)
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(nwo))
+    };
+    if matches(root) {
+        return Ok(root.to_path_buf());
+    }
+    crate::workspace_registry::WorkspaceRegistry::load_default_or_warn(
+        "ratification policy",
+        module_path!(),
+    )
+    .roots()
+    .into_iter()
+    .find(|path| matches(path))
+    .map(|path| path.to_path_buf())
+    .ok_or_else(|| anyhow!("no workspace on this host has {nwo} as its origin"))
 }
 
 /// The value a private-clone job is told.

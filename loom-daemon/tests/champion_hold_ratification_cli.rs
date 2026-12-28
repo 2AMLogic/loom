@@ -10,6 +10,26 @@ fn reader_only_host_requires_verified_reviews_under_its_configured_policy() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     std::fs::create_dir(root.join(".loom")).unwrap();
+    // `--repo` binds the policy to a checkout of that repository.
+    let checkout = |dir: &std::path::Path, nwo: &str| {
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            &format!("https://github.com/{nwo}.git"),
+        ]);
+    };
+    checkout(root, "o/r");
     let gh = root.join("gh");
     std::fs::write(
         &gh,
@@ -97,5 +117,53 @@ esac
         if code != 0 {
             assert!(stdout.is_empty());
         }
+    }
+
+    // Invoked from another repository's comments-only checkout, the target's
+    // App-only policy decides; with no checkout of the target it is unreadable.
+    let other = tempfile::tempdir().unwrap();
+    checkout(other.path(), "o/other");
+    for file in ["comments.json", "pull.json"] {
+        std::fs::copy(root.join(file), other.path().join(file)).unwrap();
+    }
+    std::fs::write(
+        root.join(".loom/config.json"),
+        json!({"ratificationLane":{"reviewApps":reviews}}).to_string(),
+    )
+    .unwrap();
+    let registry = other.path().join("workspaces.json");
+    for (registered, code, expected) in [(true, 0, "action=hold"), (false, 3, "")] {
+        let roots = if registered {
+            vec![json!({"root": root})]
+        } else {
+            Vec::new()
+        };
+        std::fs::write(&registry, json!({"version": 1, "workspaces": roots}).to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .args([
+                "champion-hold",
+                "ratification",
+                "--pr",
+                "7",
+                "--repo",
+                "o/r",
+            ])
+            .current_dir(other.path())
+            .env("LOOM_GH_BIN", &gh)
+            .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+            .env("LOOM_FORGE_TYPE", "github")
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .env_remove("LOOM_WORKSPACE")
+            .env("MOCK_REVIEWS", "[]")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.contains(expected), "{stdout}");
     }
 }

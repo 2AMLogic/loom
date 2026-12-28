@@ -400,6 +400,10 @@ fn ratification_key_span_rubric_attributes_survive_export() {
         }
     };
 
+    // #17858: why an App post failed survives the gateway too.
+    let reason = crate::role_runner::ratification_lane::KEY_REASON;
+    assert!(span_allowlist.contains(&format!("\"{reason}\"")), "gateway drops {reason}");
+
     exported(
         "posted",
         Some(&RubricFound::Mismatch {

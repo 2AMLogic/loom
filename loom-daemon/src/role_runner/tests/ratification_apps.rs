@@ -1416,3 +1416,38 @@ fn the_production_app_sink_checks_write_scope_before_contacting_the_endpoint() {
         assert_eq!(sink.post_review(app, &post), Err(PostError::WriteScope));
     }
 }
+
+// ---- unreadable configuration, budgeted history --------------------------------
+
+/// A tier that cannot be read may be the one naming the Apps: the lane posts
+/// nothing under the tiers that remain, and readers get no policy.
+#[test]
+fn an_unreadable_override_tier_posts_nothing_and_leaves_the_policy_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join(".loom")).unwrap();
+    std::fs::write(root.join(".loom/config.json"), doc(None).to_string()).unwrap();
+    std::fs::create_dir(root.join(".loom-local")).unwrap();
+    std::fs::write(root.join(crate::config_resolver::LOCAL_CONFIG_REL), "{").unwrap();
+    let mut runner = ok_runner();
+    let outcome = crate::role_runner::ratification_lane::tick_for_root(root, &mut runner);
+    assert_eq!(outcome.reason, "config_unreadable");
+    assert_eq!(outcome.selected, 0);
+    assert!(crate::role_runner::ratification_policy::from_tiers(root).is_err());
+}
+
+/// A review walk the tick's read budget cannot start is unread, never empty.
+#[test]
+fn a_spent_read_budget_defers_the_review_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let policy = crate::comment_trust::TrustPolicy::for_root(temp.path());
+    let budget = Cell::new(0);
+    let source =
+        crate::role_runner::ratification_lane::GhPrSource::new(temp.path(), "o/r", &policy)
+            .with_page_budget(&budget);
+    let why = AppReviews::read(&apps("reviews"), &source, 7)
+        .err()
+        .expect("deferred");
+    assert!(why.contains("read budget"), "{why}");
+    assert_eq!(budget.get(), 0);
+}

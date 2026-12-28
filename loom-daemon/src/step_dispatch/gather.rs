@@ -1627,9 +1627,10 @@ pub fn list(
     // thread is read with its formal reviews — once more per held PR whose
     // listing row changed — so the hold's key stamp and the thrash bound
     // weigh them. Without the setting no review is read.
-    let review_apps = crate::role_runner::ratification_lane::ReviewApps::from_effective(
-        &crate::config_resolver::resolve_effective_config(root),
-    );
+    // A tier that cannot be read leaves the policy, and so a held PR's key
+    // evidence, unknown: never the comment-only default.
+    let review_apps =
+        crate::role_runner::ratification_policy::from_tiers(root).map_err(|why| format!("{why:#}"));
     let marker_policy = marker_policy_key(&trust, thrash_heads, &review_apps);
     let (markers, marker_reads) =
         pull_markers(&repo, &rows, &full, thrash_heads, &marker_policy, &policy, |row, budget| {
@@ -1643,7 +1644,8 @@ pub fn list(
             }
             let review_apps = review_apps.as_ref().ok()?;
             let source =
-                crate::role_runner::ratification_lane::GhPrSource::new(root, &slug, &policy);
+                crate::role_runner::ratification_lane::GhPrSource::new(root, &slug, &policy)
+                    .with_page_budget(budget);
             let app = crate::role_runner::ratification_lane::AppReviews::read(
                 review_apps,
                 &source,
