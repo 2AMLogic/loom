@@ -40,6 +40,9 @@ pub(super) struct Backoff {
     /// The failure is a refused push whose resync pull request is open: the
     /// repo stays stale until someone merges it, so the alert is Critical.
     pub(super) pr_open: bool,
+    /// That pull request was already open at the attempt before this one, a
+    /// [`BACKOFF_CAP`] ago: it is late, not just waiting for its review.
+    pub(super) pr_late: bool,
 }
 
 /// What a workspace was found to be at one default-branch commit, for one
@@ -175,6 +178,7 @@ impl Memory {
                 next_attempt,
                 state: report.state,
                 pr_open: stranded.is_some(),
+                pr_late: stranded.is_some(),
                 last_error: stranded.unwrap_or_else(|| detail.to_string()),
                 installed: report.installed.clone(),
                 requires_daemon: report.requires_daemon.clone(),

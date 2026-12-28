@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | `resync.failure` | the repo | [`ALERT_AFTER`] or more failures in a row | a resync, or the repo reaching W0 |
 //! | `resync.repo-access` | the repo | [`ALERT_AFTER`] or more refusals in a row | the repo read again (and needing no resync), or a resync |
-//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or the repo reaching W0 or a finished newer install |
+//! | `resync.branch-protection` | the repo | a protection rule refused the push, and any resync pull request opened for it is still open at the next attempt | a later resync, or the repo reaching W0 or a finished newer install |
 //! | `resync.network` | `workspaces` | the outage alert stands | every remote answering again |
 //! | `resync.head-query` | `workspaces` | the head-query alert stands | a pass whose query works |
 //! | `resync.pass-stuck` | `workspaces` | a pass has run for [`super::STUCK_AFTER_TICKS`] ticks | the next pass that finishes |
@@ -82,8 +82,15 @@ pub(super) fn alerts(
             FailureKind::Other => "failure",
             FailureKind::Unreachable => continue,
         };
-        let protected = b.pr_open || b.kind == FailureKind::Protected;
-        if !(protected || b.failures >= ALERT_AFTER || held(&format!("resync.{kind}"), &key)) {
+        // Every release opens a pull request in each protected repo, and most
+        // merge within hours. One is news only once it outlasts a backoff.
+        let protected = if b.pr_open {
+            b.pr_late
+        } else {
+            b.kind == FailureKind::Protected
+        };
+        let failing = !b.pr_open && b.failures >= ALERT_AFTER;
+        if !(protected || failing || held(&format!("resync.{kind}"), &key)) {
             continue;
         }
         let (title, severity) = if b.pr_open {
@@ -186,6 +193,7 @@ mod tests {
             refusal: None,
             kind,
             pr_open: false,
+            pr_late: false,
         }
     }
 
@@ -224,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_repo_with_an_open_resync_pr_alerts_critical() {
+    fn a_resync_pr_alerts_critical_once_it_is_late() {
         let pass = pass_with("/w/a", Some("o/a"));
         let mut memory = Memory::default();
         memory
@@ -234,6 +242,18 @@ mod tests {
         assert_eq!(plain[0].severity, Severity::Warning);
         let mut b = backoff(FailureKind::Protected, 1);
         b.pr_open = true;
+        memory.backoff.insert("/w/a".into(), b.clone());
+        assert!(rules(&memory, &pass).is_empty(), "just opened: waiting for its review");
+        assert_eq!(
+            alerts(&memory, &pass, &|_, _| true)[0].severity,
+            Severity::Critical,
+            "an open incident stays open"
+        );
+        // Failures from before the pull request do not make it late.
+        b.failures = ALERT_AFTER;
+        memory.backoff.insert("/w/a".into(), b.clone());
+        assert!(rules(&memory, &pass).is_empty());
+        b.pr_late = true;
         memory.backoff.insert("/w/a".into(), b);
         let open = alerts(&memory, &pass, &|_, _| false);
         assert_eq!(open.len(), 1);
