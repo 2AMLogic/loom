@@ -1070,6 +1070,39 @@ assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOMARKER")" "
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOSKILLS")" "a release without defaults/.agents/skills -> OFF_SURFACE"
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$WORKDIR/no-such-release")" "an unreadable release tree -> OFF_SURFACE"
 
+# The installer's tracked-ancestor rule (agent_skill_is_tracked): a release
+# that holds a link or a file where a directory of pages was keeps the pages
+# below it, though neither names anything at the page's own path. Each release
+# here is REL7 with one ancestor replaced. The removal is checked on its own
+# and as the source of a rename whose destination matches the release.
+HS_RN="$WORKDIR/head-ancestor-rename"; cp -a "$HS" "$HS_RN"
+mkdir -p "$HS_RN/.loom/scripts"; printf 'payload\n' > "$HS_RN/.loom/scripts/moved.sh"
+page_rename() {
+    printf 'renamed\t.loom/scripts/moved.sh\t%s\n' "$PAGE" | resync_pr_scope "$1" "$HS_RN" "$SBASE" "$SBASE"
+}
+anc_release() {
+    rm -rf "$WORKDIR/release7-anc"; cp -a "$REL7" "$WORKDIR/release7-anc"
+    mkdir -p "$WORKDIR/release7-anc/defaults/scripts"
+    printf 'payload\n' > "$WORKDIR/release7-anc/defaults/scripts/moved.sh"
+}
+anc_release
+assert_eq PAYLOAD "$(cls_of "$(page_rename "$WORKDIR/release7-anc")" .loom/scripts/moved.sh)" "fixture: with real directories above it, a rename from a retired page -> PAYLOAD"
+for anc in .agents/skills/loom-judge/references .agents/skills/loom-judge .agents/skills .agents; do
+    for kind in link file; do
+        anc_release
+        at="$WORKDIR/release7-anc/defaults/$anc"
+        mv "$at" "$WORKDIR/release7-anc/moved-aside"
+        if [[ "$kind" == file ]]; then
+            printf 'x\n' > "$at"
+        else
+            mkdir "$WORKDIR/release7-anc/empty-destination"
+            ln -s "$WORKDIR/release7-anc/empty-destination" "$at"
+        fi
+        assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$WORKDIR/release7-anc")" "a removed page below a release $kind at defaults/$anc -> OFF_SURFACE"
+        assert_eq OFF_SURFACE "$(cls_of "$(page_rename "$WORKDIR/release7-anc")" .loom/scripts/moved.sh)" "a rename from a page below a release $kind at defaults/$anc -> OFF_SURFACE"
+    done
+done
+
 # A pin keeps the page, in every spelling the installer reads. The installer's
 # own retire_agent_skill_file(), extracted verbatim, decides: it passes
 # is_ignored() the report label and the installed path.
@@ -1479,6 +1512,45 @@ assert_eq "0:" "$(fetched '')" "no base ref -> no target"
 assert_eq "0:" "$(fetched no-such-branch)" "a missing base branch -> no target"
 assert_eq "0:" "$(fetched series 1)" "a failed forge lookup clears even a nonempty base ref"
 assert_contains "$JCMD" "repos/2AMLogic/loom/tarball/\$LOOM_COMMIT" "takes the release tree at the PR's own loom_commit"
+# A clean verdict is bound to what was checked. The recipe's own scope lines
+# run with a stub forge whose file listing -- read between the capture and the
+# verdict -- first moves the PR or its destination, as a peer would.
+SCOPE_RECIPE="$WORKDIR/scope-recipe.sh"
+sed -n '/^HEAD_SHA=/,/^# 2\./{/^#/d;p;}' <<<"$JCMD" > "$SCOPE_RECIPE"
+bound_scope() (
+    local event="$1" o="$WORKDIR/bound-origin-$1" c="$WORKDIR/bound-clone-$1" state="$WORKDIR/bound-state-$1"
+    git init -q -b main "$o" && git -C "$o" commit -q --allow-empty -m base && git -C "$o" branch other
+    git clone -q "$o" "$c" && cd "$c" || exit 1
+    printf '%s main\n' "$(git rev-parse HEAD)" > "$state"
+    gh() {
+        case "$*" in
+            *'.head.sha + '*) [[ "$event" != unreadable ]] && cat "$state" ;;
+            */files*)
+                case "$event" in
+                    pinned)
+                        mkdir -p "$o/.loom" && printf '.loom/docs/d.md\n' > "$o/.loom/resync-ignore"
+                        git -C "$o" add -f .loom/resync-ignore && git -C "$o" commit -qm pin ;;
+                    retargeted) printf '%s other\n' "$(git -C "$c" rev-parse HEAD)" > "$state" ;;
+                    pushed) printf '%040d main\n' 1 > "$state" ;;
+                    deleted) git -C "$o" checkout -q other && git -C "$o" branch -q -D main ;;
+                esac
+                printf 'modified\t.loom/docs/d.md\n' ;;
+            */compare/*) git -C "$c" rev-parse HEAD ;;
+            *) echo main ;;
+        esac
+    }
+    # shellcheck source=/dev/null
+    PR_NUMBER=1 source "$SCOPE_RECIPE" 2>/dev/null
+)
+OUT="$(bound_scope none)"
+assert_eq clean "$(last "$OUT")" "an unmoved PR and destination keep the recipe's clean verdict"
+assert_eq PAYLOAD "$(cls_of "$OUT" .loom/docs/d.md)" "and its per-file lines"
+for event in pinned retargeted pushed deleted unreadable; do
+    OUT="$(bound_scope "$event")"
+    assert_eq dirty "$(last "$OUT")" "the recipe's verdict is dirty when the read finds: $event"
+    assert_eq 1 "$(grep -c '^RESYNC_PR_SCOPE=' <<<"$OUT")" "with one verdict line ($event)"
+done
+
 # Condition 1 is run, not eyeballed (#17039): the recipe reads the title
 # through the shipped trigger and prints its verdict like the scope verdict.
 assert_contains "$JCMD" 'resync_pr_title "$PR_TITLE"' "runs the shipped title trigger (condition 1)"

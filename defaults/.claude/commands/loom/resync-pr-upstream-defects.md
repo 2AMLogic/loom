@@ -29,8 +29,8 @@ that matches upstream does not block a resync PR.** File it on
 
 The waiver covers **both** title forms (operator ruling 2026-12-06, #17039):
 which one a PR carries decides nothing; the proof below does.
-(`loom-daemon forge resync-waiver` is no substitute: it lifts only Champion's
-kept-set hold, #13096, and waives no finding.)
+(`loom-daemon forge resync-waiver` only lifts Champion's kept-set hold,
+#13096; it waives no finding.)
 
 This applies only when **all three** hold, re-derived on every pass — never
 from the PR body's own account:
@@ -38,10 +38,8 @@ from the PR body's own account:
 1. The title begins either resync PR form: `chore: resync installed Loom
    surfaces` or `chore(loom): resync installed Loom to v`
    (`resync_pr_title` below prints `RESYNC_PR_TITLE=yes`). The title is only
-   the trigger that loads this file; it never stands in for conditions 2 and
-   3. The daemon's form therefore gets the same proof, never a verdict by
-   title, and a `no` means this file does not apply, however clean the diff
-   looks.
+   the trigger; it never stands in for conditions 2 and 3, and a `no` means
+   this file does not apply, however clean the diff looks.
 2. Every changed file is resync output and none is the repo's own:
    `RESYNC_PR_SCOPE=clean` below.
 3. `loom_commit` is in `2AMLogic/loom`'s `main` history (`behind` or
@@ -307,6 +305,7 @@ _resync_base_marked() {
 #                                        nothing at that path, and its installer
 #                                        defines retire_agent_skill_file() -- one
 #                                        from before #17871 keeps every page
+# A link or file above that path in the release keeps it, as in the installer.
 # Either way the release holds defaults/.agents/skills with at least one
 # marker-carrying skill (it removes nothing otherwise); the copy at
 # <target-commit> carries the `<!-- loom-managed-skill -->` marker; and no
@@ -319,11 +318,16 @@ _resync_base_marked() {
 # Any read failure fails: the caller reads that as not retired.
 _resync_retired_skill() {
   local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name rest s mode valid=0
-  local marker='<!-- loom-managed-skill -->'
+  local marker='<!-- loom-managed-skill -->' at walk
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   [[ "$p" =~ ^\.agents/skills/(loom-[^/]+)/(.+)$ ]] || return 1
   name="${BASH_REMATCH[1]}"; rest="${BASH_REMATCH[2]}"
   [[ -d "$rel/defaults/.agents/skills" ]] || return 1
+  at="$rel"; walk="defaults/.agents/skills/$name/$rest"
+  while [[ "$walk" == */* ]]; do
+    at+="/${walk%%/*}"; walk="${walk#*/}"
+    [[ -L "$at" || ( -e "$at" && ! -d "$at" ) ]] && return 1
+  done
   for s in "$rel"/defaults/.agents/skills/loom-*/SKILL.md; do
     [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
   done
@@ -409,6 +413,20 @@ _resync_payload_removal() {
 resync_pr_title() {
   case "${1:-}" in "chore: resync installed Loom surfaces"*|"chore(loom): resync installed Loom to v"*) return 0 ;; esac
   return 1
+}
+
+# resync_pr_scope_bound <pr> <head> <base-ref> <tip> -- pass resync_pr_scope's
+# output on, dirty unless all three are still live once it has finished.
+resync_pr_scope_bound() {
+  local out live
+  out="$(cat)"
+  if live="$(gh api "repos/{owner}/{repo}/pulls/$1" --jq '.head.sha + " " + .base.ref')" \
+     && [[ "$live" == "$2 $3" ]] && git fetch -q origin "refs/heads/$3" \
+     && [[ "$4" == "$(git rev-parse FETCH_HEAD)" ]]; then
+    printf '%s\n' "$out"
+  else
+    grep -v '^RESYNC_PR_SCOPE=' <<<"$out"; echo RESYNC_PR_SCOPE=dirty
+  fi
 }
 
 # resync_pr_scope <release-tree> [<head-checkout> [<diff-base> [<target-tip>]]]
@@ -513,11 +531,12 @@ SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar 
 #    added or modified .agents/hooks.json read it. TARGET is the base branch's
 #    tip now, fetched: removals are proven against it. Either one empty or
 #    unreadable leaves the files that need it OFF_SURFACE.
+HEAD_SHA=$(git rev-parse HEAD)
 BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref) || BASE_REF=
 # The branch by its full name: a bare one can resolve to a same-named tag.
 [[ -n "$BASE_REF" ]] && git fetch -q origin "refs/heads/$BASE_REF" && TARGET=$(git rev-parse FETCH_HEAD) || TARGET=
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$TARGET...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET"
+gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET" | resync_pr_scope_bound "$PR_NUMBER" "$HEAD_SHA" "$BASE_REF" "$TARGET"
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;
 #    only counted prunes: not). Any other exit: not proven. The rm comes after the
@@ -540,13 +559,9 @@ housekeeping is previewed on every run and counts nothing. The prune-only test:
 entry` lines.
 
 Everything the block creates sits under `$SCRATCH`, and only the last line
-removes it. Keep that `rm` after the `echo`: `$?` is read by the `echo` before
-the `rm` runs, so the `rc=` printed is the dry-run's, never the `rm`'s. The
-block is pasted step by step, not run as a script, so nothing removes
-`$SCRATCH` for you when a step aborts — if step 0 or 1 fails, or you stop
-before step 2, run `rm -rf "$SCRATCH"` yourself. The release tree alone is
-~92 MB, and the `TMPDIR` of a shared dispatch worker is never swept between
-sessions (#16243).
+removes it, after the `echo` has read `$?`. The block is pasted step by step, so
+if you stop before step 2, run `rm -rf "$SCRATCH"` yourself: the release tree is
+~92 MB and a shared worker's `TMPDIR` is never swept (#16243).
 
 | Result | Meaning | Verdict |
 |---|---|---|
@@ -554,11 +569,12 @@ sessions (#16243).
 | `RESYNC_PR_TITLE=yes`, `compare` `behind`/`identical`, scope `clean`, dry-run `0` | every copied file in the diff is upstream-identical | a defect in a `PAYLOAD` file is **not blocking**: file it upstream (below), link it, approve |
 | `RESYNC_PR_TITLE=yes`, `compare` `behind`/`identical`, scope `clean`, dry-run `2` with `U=0`, `B=0` and `R` = the number of `would prune manifest entry` lines | every copied file in the diff is upstream-identical; `.loom/install-metadata.json` names a file already gone on disk and retired upstream, and that bookkeeping prune counts toward exit `2` (#14012, #16286) | as the `0` row — a defect in a `PAYLOAD` file is **not blocking**: file it upstream (below), link it, approve — and cite the pruned entries in the verdict |
 | dry-run `2` with `U>0`, `B>0`, or `R` above the prune lines (any other `2`) | a copied file differs from or is missing against the release (`would update` / `would create`), a retired file is still present (`would remove`), or a local fix was withheld (`blocked`) | blocking, as today — name the files those lines list |
+| scope `dirty` with neither such line | unread input, or the head, base branch or base tip moved | not proven: blocking — rerun from the top |
 | a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
 | a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read | not proven | blocking, as today — say what could not be read |
 
-`MANAGED` files have no single upstream file: read each diff by hand, as
-today. Only what the installer writes belongs there — the metadata re-stamp,
+`MANAGED` files have no single upstream file: read each diff by hand. Only
+what the installer writes belongs there — the metadata re-stamp,
 the `.gitignore`/`.gitattributes`/`.github/labels.yml` Loom-managed blocks, the
 `package.json` stub's `version` removal, and `.loom/CLAUDE.md` /
 `.loom/AGENTS.md`, which the release's `defaults/.loom/` template is installed
@@ -577,9 +593,7 @@ reads `MANAGED` and needs no hand-read. Anything else reads `OFF_SURFACE` and
 blocks, as before: an extra permission, hook, edited command or changed
 timeout; a wired script or launcher (`hook-wiring.sh`) that is not the
 release's; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the file.
-An added, removed or renamed settings file never qualifies. A `dirty` line for
-this file therefore means the PR changed more than the installer's wiring, not
-that the proof is missing a case.
+An added, removed or renamed settings file never qualifies.
 
 **`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
 it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
@@ -599,11 +613,9 @@ The replay must match the head's JSON (key order ignored, array order kept)
 and committed Git mode. The installer creates a non-executable registration
 and preserves the existing mode on update. For first-time additions, Git
 evaluates the committed `.gitignore` files from `DIFF_BASE` in the scratch
-repository. An ignored addition reads `OFF_SURFACE`. A matching replay reads
-`MANAGED` and needs no hand-read. An edited command or extra guard entry, a
-changed or removed sibling key, invalid or unreadable JSON, a missing or
-unreadable `DIFF_BASE`, a missing or mismatched bridge, or a removed registration
-reads `OFF_SURFACE` and blocks. A pin on the file in any spelling
+repository. An ignored addition reads `OFF_SURFACE`. A match reads `MANAGED`, no
+hand-read. Anything else, a removed registration
+included, reads `OFF_SURFACE` and blocks. A pin on the file in any spelling
 `is_ignored()` honours (including `./.loom/.agents/hooks.json`) keeps it
 `REPO_OWNED` and blocks. Release provenance and the installer dry-run still apply.
 
@@ -625,22 +637,20 @@ so its removal is never the resync's work); the page is a regular file at
 `TARGET`, never a symlink; and its skill's `SKILL.md` there is a regular
 file or absent: both installers leave alone a skill whose `SKILL.md` path
 holds a directory, and the daemon's one a symlink, so the classifier is no
-looser than either. A release that still ships the path, a base copy
+looser than either. So does a path below a release symlink
+or file (`agent_skill_is_tracked`), removed or renamed from.
+A release that still ships the path, a base copy
 without the marker, or a missing `TARGET` leaves it `OFF_SURFACE`, and a
-pin on it keeps it the repo's — `REPO_OWNED` in the repo-relative spelling
-and in every spelling the installer honours alike (#17295); either way it
-blocks, as before — the bytes proof alone cannot tell that removal from a
-deletion of the repo's own.
+pin keeps it `REPO_OWNED` (#17295); either way it blocks: the bytes proof
+cannot tell that removal from a deletion of the repo's own.
 
 **A pin on a generated skill holds in the installer's own spelling too**
-(#17295): `resync_agent_skills` reports a skill as `agents-skills/<name>/SKILL.md`, the
-form `.loom/docs/daemon-reference.md` lists as accepted. `_resync_hit` tries it
-for `.agents/skills/` paths only, so the file reads `REPO_OWNED`, modified or
-removed, and the PR blocks.
+(#17295): `agents-skills/<name>/SKILL.md`, as `resync_agent_skills` reports it
+(`_resync_hit`, `.agents/skills/` paths only).
 
 ### File it upstream (Judge and Doctor)
 
-**Search first, and never pin.** An open match gets a
+**Search first.** An open match gets a
 comment with your evidence and this PR's link. A closed one gets a comment,
 and a reopen only when you confirmed the defect is still on that repo's
 `main`. Otherwise file one issue per defect, naming the installed path, its
@@ -670,8 +680,8 @@ thread id, one entry per finding — `filed upstream as 2AMLogic/loom#N:
 same list, because the head did not move. A finding outside this section is
 `still open` there, and the verdict stays `changes-requested`.
 
-Nothing else is relaxed: CI, the rebase check, the review-reconciliation gate
-and Champion's merge-risk hold apply as to any PR.
+CI, the rebase check, the review-reconciliation gate and Champion's merge-risk
+hold still apply.
 
 ## Doctor: hand back with no push
 
@@ -689,8 +699,7 @@ gives the counter test). A `REPO_OWNED` or
 `would create` / `would remove` or `blocked`, or CI red is ordinary feedback: handle it as
 usual, and this section does not apply.
 
-Never edit the installed copy, and never pin the file for this case: the
-ruling excluded pinning.
+Never edit the installed copy, and never pin the file.
 
 **Hand back with no push.** There is nothing to commit, so skip step 9; the
 head is still `CLAIM_HEAD_SHA`. Run step 11 as written —
