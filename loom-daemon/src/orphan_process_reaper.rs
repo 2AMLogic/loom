@@ -824,6 +824,16 @@ pub struct TreeReapOutcome {
 ///    graceful rather than a no-op.
 /// 4. **`SIGKILL` the survivors** after `grace`.
 pub fn reap_tree(tree: &OrphanTree, grace: Duration, hooks: &ReapHooks<'_>) -> TreeReapOutcome {
+    reap_tree_with_grace(tree, hooks, || (hooks.sleep)(grace))
+}
+
+/// A roll can stop the containing scope during the grace period, after the
+/// verified tree received TERM and CONT and before escalating to SIGKILL.
+pub(crate) fn reap_tree_with_grace(
+    tree: &OrphanTree,
+    hooks: &ReapHooks<'_>,
+    wait_for_exit: impl FnOnce(),
+) -> TreeReapOutcome {
     let mut outcome = TreeReapOutcome {
         issue: tree.issue,
         ..TreeReapOutcome::default()
@@ -866,7 +876,7 @@ pub fn reap_tree(tree: &OrphanTree, grace: Duration, hooks: &ReapHooks<'_>) -> T
         let _ = (hooks.signal)(pid, libc::SIGCONT);
     }
 
-    (hooks.sleep)(grace);
+    wait_for_exit();
 
     // 4. Escalate for anything still standing.
     for &pid in &all {

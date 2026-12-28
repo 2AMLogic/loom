@@ -16,6 +16,7 @@ fn p(pid: u32, ppid: u32, pgid: u32, cmd: &str) -> Proc {
         pid,
         ppid,
         pgid,
+        stopped: false,
         tty: None,
         started_at: Some(t0()),
         cmdline: cmd.to_string(),
@@ -309,14 +310,21 @@ fn doctor_cli_observer_fixture() {
     let Some(dir) = std::env::var_os("LOOM_TEST_DOCTOR_OBSERVER_DIR").map(PathBuf::from) else {
         return;
     };
-    let code = r#"open(my $f, ">", "ready"); close $f; until (-e "finish") { select undef,undef,undef,0.01 }; exit 1"#;
+    let cli = std::env::var("LOOM_TEST_DOCTOR_CLI").unwrap();
+    let code = r#"
+        my $claude = $ENV{LOOM_TEST_DOCTOR_CLI} eq "claude";
+        $SIG{TERM} = sub { exit 143 } if $claude;
+        open(my $f, ">", "ready") or die $!; print $f $$; close $f;
+        until (-e "finish") { select undef,undef,undef,0.01 };
+        exit($claude ? 143 : 1)
+    "#;
     let status = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(crate::roll_pause::doctor_cli::observe(
             &dir,
-            dir.join("opencode").into_os_string(),
+            dir.join(cli).into_os_string(),
             vec!["-e".into(), code.into()],
         ))
         .unwrap();
@@ -327,25 +335,56 @@ fn doctor_cli_observer_fixture() {
     }
 }
 
-/// Exercise a registered launch of OpenCode, including a failure after the
-/// scope accepted the stop request but before it signalled the group.
-pub(crate) fn stop_observed_opencode(scoped: bool, fail_before_signal: bool) -> TeardownReport {
-    stop_observed_opencode_from(scoped, fail_before_signal, |_| ProcSource::system())
-}
-
-fn stop_observed_opencode_from(
+/// Exercise a real observer and a CLI with either the default TERM disposition
+/// (OpenCode fixture) or a TERM handler that exits 143 (Claude fixture).
+pub(crate) fn stop_observed_cli(
+    cli: &str,
     scoped: bool,
     fail_before_signal: bool,
-    source: impl FnOnce(&std::path::Path) -> ProcSource,
+) -> TeardownReport {
+    stop_observed_cli_from(cli, scoped, |dir, observer| {
+        if !fail_before_signal {
+            return ProcSource::system();
+        }
+        // Return a real live snapshot, but let the CLI exit independently
+        // before the roll can signal it. Keep its parent stopped so the
+        // PID still accepts kill(2) and its invocation record looks live.
+        ProcSource {
+            ps: script(
+                dir,
+                "race-ps",
+                &format!(
+                    r#"
+cd '{}'
+ps "$@" || exit 1
+if [ ! -f finish ]; then
+    kill -STOP {observer} || exit 1
+    touch finish
+    while ! ps -o stat= -p "$(cat ready)" | grep -q Z; do sleep 0.01; done
+fi
+"#,
+                    dir.display()
+                ),
+            ),
+            timeout: Duration::from_secs(10),
+        }
+    })
+}
+
+fn stop_observed_cli_from(
+    cli: &str,
+    scoped: bool,
+    source: impl FnOnce(&std::path::Path, u32) -> ProcSource,
 ) -> TeardownReport {
     let dir = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join("opencode")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/perl", dir.path().join(cli)).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "auto_update::pause_roll::teardown::tests::doctor_cli_observer_fixture",
         ])
         .env("LOOM_TEST_DOCTOR_OBSERVER_DIR", dir.path())
+        .env("LOOM_TEST_DOCTOR_CLI", cli)
         .current_dir(dir.path())
         .stdout(Stdio::null())
         .process_group(0)
@@ -371,16 +410,11 @@ fn stop_observed_opencode_from(
 cd '{}'
 case "$*" in
     *LoadState*) echo loaded ;;
-    *'stop --no-block'*) {stop} ;;
+    *'stop --no-block'*) kill -TERM -{pid} 2>/dev/null || true ;;
     *ActiveState*) echo inactive ;;
 esac
 "#,
                 dir.path().display(),
-                stop = if fail_before_signal {
-                    format!("touch finish; while [ ! -s status ]; do sleep 0.01; done; kill -TERM {pid}")
-                } else {
-                    format!("kill -TERM -{pid}; while [ ! -s status ]; do sleep 0.01; done")
-                },
             ),
         ),
         timeout: Duration::from_secs(5),
@@ -391,14 +425,17 @@ esac
     let report = teardown_tree_full(
         &spec,
         Duration::from_secs(1),
-        &source(dir.path()),
+        &source(dir.path(), pid),
         Some(&ctl),
         Some(dir.path()),
     );
     child.wait().unwrap();
-    if fail_before_signal {
-        assert_eq!(std::fs::read_to_string(dir.path().join("status")).unwrap(), "1");
-    }
+    let expected = match (cli, dir.path().join("finish").exists()) {
+        ("claude", _) => "143",
+        (_, true) => "1",
+        (_, false) => "-1",
+    };
+    assert_eq!(std::fs::read_to_string(dir.path().join("status")).unwrap(), expected);
     assert_eq!(report.scope_stopped, scoped);
     report
 }
@@ -414,7 +451,7 @@ fn a_failed_post_freeze_read_is_reported_as_incomplete_reach() {
 }
 
 fn failed_post_freeze_read(partial: &str) {
-    let report = stop_observed_opencode_from(false, false, |dir| ProcSource {
+    let report = stop_observed_cli_from("opencode", false, |dir, _| ProcSource {
         ps: script(
             dir,
             "flaky-ps",

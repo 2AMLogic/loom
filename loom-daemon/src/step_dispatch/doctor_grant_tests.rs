@@ -1067,14 +1067,22 @@ fn a_roll_before_push_restores_one_launch_per_grant_across_dispatches() {
 }
 
 #[test]
-fn opencode_terminal_status_determines_whether_the_rolled_grant_can_be_reserved_again() {
+fn only_a_cli_stopped_by_the_roll_can_reserve_the_grant_again() {
     use crate::auto_update::pause_manifest::{DoctorStop, ManifestItem};
-    use crate::auto_update::pause_roll::teardown::tests::stop_observed_opencode;
-    for (scoped, ordinary_failure) in [(false, false), (true, false), (true, true)] {
+    use crate::auto_update::pause_roll::teardown::tests::stop_observed_cli;
+    for (cli, scoped, ordinary_failure) in [
+        ("opencode", false, false),
+        ("opencode", true, false),
+        ("opencode", true, true),
+        ("claude", false, false),
+        ("claude", true, false),
+        ("claude", false, true),
+        ("claude", true, true),
+    ] {
         let g = grant(3, H1);
         let mut forge = FakeForge::capped(H1);
         let receipt = consume_with(&mut forge, 21, &g, &policy(), "departing").unwrap();
-        let report = stop_observed_opencode(scoped, ordinary_failure);
+        let report = stop_observed_cli(cli, scoped, ordinary_failure);
         let mut item: ManifestItem = serde_json::from_value(serde_json::json!({
             "id":"departing","kind":"sweep","repo":".","disposition":"requeue","status":"planned",
             "pr":21,"step":"doctor"
@@ -1082,7 +1090,7 @@ fn opencode_terminal_status_determines_whether_the_rolled_grant_can_be_reserved_
         .unwrap();
         item.record_doctor_stop(&report);
         let confirmed = item.roll_step_release().unwrap().doctor_stop == DoctorStop::Confirmed;
-        assert_eq!(confirmed, !ordinary_failure, "{report:?}");
+        assert_eq!(confirmed, !ordinary_failure, "{cli} scoped={scoped}: {report:?}");
         let head = if confirmed { H1 } else { "unconfirmed" };
         ConsumeForge::comment(
             &mut forge,

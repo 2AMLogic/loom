@@ -469,7 +469,11 @@ pub fn docker_command(
     // line, win. Drop those names rather than let a misdeclared credential
     // target point a contained worker back at a shared (or nonexistent) host
     // path — the isolation is the point of this module.
-    names.retain(|name| !is_isolated_dir(name));
+    // The Doctor observer names a host executable and observes host PIDs.
+    // Exclude it even when a profile also lists the name for forwarding.
+    names.retain(|name| {
+        !is_isolated_dir(name) && name != crate::roll_pause::doctor_cli::OBSERVER_ENV
+    });
     if sink.is_some() {
         names.retain(|name| name != crate::forge_call_stats::agent::SINK_DIR_ENV);
     }

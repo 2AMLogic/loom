@@ -907,6 +907,7 @@ _prepare_ephemeral() {
     # same host's bare-metal dispatch worked.
     while IFS='=' read -r _containment_var _; do
         case "$_containment_var" in
+            LOOM_DOCTOR_CLI_OBSERVER) continue ;;  # Host executable and PID namespace.
             LOOM_* | CLAUDE_* | SAFEHOUSE* | CODEX_* | TRACEPARENT | OTEL_* | CARGO_PROFILE_DEV_DEBUG | CARGO_PROFILE_TEST_DEBUG)
                 _containment_env+=(-e "$_containment_var")
                 ;;

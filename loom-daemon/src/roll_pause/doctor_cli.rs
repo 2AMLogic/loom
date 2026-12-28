@@ -46,11 +46,15 @@ impl Invocation {
         }
     }
 
-    pub fn stopped_by_term(&self, dir: &Path) -> bool {
+    pub fn stopped_by_term(&self, dir: &Path, sent_term_while_frozen: bool) -> bool {
         Self::read(dir)
             .filter(|finished| finished.id == self.id)
             .and_then(|finished| finished.status)
-            .is_some_and(|raw| ExitStatus::from_raw(raw).signal() == Some(libc::SIGTERM))
+            .map(ExitStatus::from_raw)
+            .is_some_and(|status| {
+                status.signal() == Some(libc::SIGTERM)
+                    || (sent_term_while_frozen && status.code() == Some(128 + libc::SIGTERM))
+            })
     }
 }
 

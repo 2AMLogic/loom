@@ -377,7 +377,9 @@ the operator inbox with `loom:operator`.
   head. Under the Doctor lease, the gather rechecks the live head and
   restores any inbox routing the receipt removed. For a host launch, including
   OpenCode, the adapter records the CLI child it starts. Teardown verifies
-  the live launch tree and the child's wait status. A normal exit (including a failure during teardown), a forced
+  the live launch tree and the child's wait status. A handled TERM (exit 143)
+  counts when the roll queued TERM to the observed, frozen CLI before continuing it.
+  An independent exit (including exit 143), a forced
   group kill, missing evidence or surviving processes leave the stop
   unconfirmed. Container launches without host-side CLI evidence keep the
   grant spent. If the stop was confirmed, the pass was unfinished and both

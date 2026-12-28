@@ -1,6 +1,5 @@
 //! Regression tests for the native worker seam. No provider calls or shell fixtures.
 use std::process::Command;
-#[cfg(target_os = "linux")]
 mod exec_support;
 #[cfg(unix)]
 #[path = "support/replay_bundle.rs"]
@@ -430,6 +429,83 @@ fn granted_opencode_reports_its_configured_childs_real_status() {
     )
     .unwrap();
     assert_eq!(record["status"].as_i64(), Some(i64::from(out.status.into_raw())));
+}
+
+/// Exercise both ephemeral boundaries. The simulated image starts with its
+/// own PATH and only receives the environment selected by docker's -e flags.
+#[test]
+fn ephemeral_doctors_reach_the_image_cli_with_a_host_only_observer() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let image = root.join("image/bin");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::create_dir_all(root.join(".loom")).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../defaults/scripts"),
+        root.join(".loom/scripts"),
+    )
+    .unwrap();
+    symlink(env!("CARGO_BIN_EXE_loom-daemon"), image.join("loom-daemon")).unwrap();
+    symlink(fixture(), image.join("opencode")).unwrap();
+    symlink(fixture(), image.join("claude")).unwrap();
+    let docker = root.join("host/docker");
+    exec_support::write_executable(
+        &docker,
+        r#"#!/usr/bin/env bash
+set -eu
+vars=()
+while [[ "$1" != fixture:image ]]; do
+    if [[ "$1" == -e ]]; then
+        shift
+        case "$1" in
+            *=*) vars+=("$1") ;;
+            *) vars+=("$1=${!1-}") ;;
+        esac
+    fi
+    shift
+done
+shift
+# Keep image-local writable directories under the fixture's HOME.
+exec env -i "${vars[@]}" HOME="$HOME" XDG_DATA_HOME="$HOME/data" \
+    XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state" \
+    PATH="$IMAGE_BIN:/usr/bin:/bin" FIXTURE_VERSION=1.18.31 "$@"
+"#,
+    );
+
+    for runtime in ["claude", "opencode"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .args(["spawn-worker", "--", "-p", "granted pass"])
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env(
+                "PATH",
+                format!("{}:{}:/usr/bin:/bin", docker.parent().unwrap().display(), image.display()),
+            )
+            .env("IMAGE_BIN", &image)
+            .env("LOOM_RUNTIME", runtime)
+            .env("LOOM_WORKSPACE", root)
+            .env("LOOM_DAEMON_ITEM_ID", "step-doctor-21-1")
+            .env("LOOM_ROLL_PAUSE_DIR", root)
+            .env("LOOM_DOCTOR_CLI_OBSERVER", root.join("host/only/loom-daemon"))
+            .env("LOOM_SWEEP_CONTAINERIZED", "1")
+            .env("LOOM_NATIVE_CONTAINERIZED", "1")
+            .env("LOOM_SWEEP_CONTAINER_IMAGE", "fixture:image")
+            .env("LOOM_NATIVE_CONTAINER_IMAGE", "fixture:image")
+            .env("LOOM_SWEEP_CPU_QUOTA", "0")
+            .env("LOOM_SWEEP_INFLIGHT_SWEEPS", "1")
+            .env("LOOM_SPAWN_NO_EXPORT", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{runtime}: {log}");
+        assert!(log.contains("mode=container"), "{runtime}: {log}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("granted pass"), "{runtime}: {stdout}");
+        assert!(stdout.contains("stdin_kind="), "{runtime}: {stdout}");
+    }
 }
 
 #[test]
