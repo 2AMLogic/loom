@@ -1214,35 +1214,18 @@ fn watchdog_restarts_hung_sweep_once_then_gives_up() {
 #[serial]
 fn watchdog_gaveup_posts_forge_comment_exactly_once() {
     let tmp = tempdir().unwrap();
-    let ws = tmp.path();
-    touch_sweep_command(ws);
-
-    let gh_log = ws.join("gh-invocations.log");
-    let fake_gh = install_fake_gh(ws, &gh_log, "", 0);
-
-    let scripts_dir = ws.join(".loom").join("scripts");
-    std::fs::create_dir_all(&scripts_dir).unwrap();
-    let fake_spawn = scripts_dir.join("spawn-claude.sh");
+    let (mut reg, gh_log) = open_pr_guard_registry(tmp.path(), "", 0, false);
+    let fake_spawn = reg.config.spawn_bin.as_ref().unwrap();
     std::fs::write(
-        &fake_spawn,
+        fake_spawn,
         "#!/usr/bin/env bash\n\
              echo \"spawn-claude: using OAuth account 'faketok' (mode=random)\"\n\
              sleep 30\n",
     )
     .unwrap();
-    let mut perms = std::fs::metadata(&fake_spawn).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&fake_spawn, perms).unwrap();
-    if let Ok(f) = std::fs::File::open(&fake_spawn) {
+    if let Ok(f) = std::fs::File::open(fake_spawn) {
         let _ = f.sync_all();
     }
-
-    let mut config = SweepRegistryConfig::new(ws.to_path_buf());
-    config.spawn_bin = Some(fake_spawn);
-    config.gh_bin = Some(fake_gh);
-    config.skip_label_flip = false; // exercise the real comment-post path
-    config.journal_path = Some(ws.join("test-sweeps-journal.json"));
-    let mut reg = SweepRegistry::new(config);
 
     // 1. Dispatch a hung sweep for issue 5302.
     let out = reg
