@@ -61,7 +61,9 @@ pub(crate) fn prepare(
             SweepKind::Issue(issue) => registry
                 .open_pr_listing_target()
                 .map(|(gh_bin, root, slug)| (gh_bin, root, slug, *issue)),
-            _ => None,
+            // A step hands its own `required_capabilities` to its spawn
+            // (`step_spawn`), and a PR set names no issue body.
+            SweepKind::Step { .. } | SweepKind::PrSet(_) => None,
         };
         (registry.config.clone(), target)
     };

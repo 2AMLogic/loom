@@ -484,7 +484,8 @@ pub fn required_for_launch(body: &str) -> Vec<String> {
 
 /// Whether `environment` holds every capability in `required` (#17963): the
 /// one question the runtime walk, an operator pin and the sweep path each ask
-/// of the launch they are about to place. `Err` names what is missing.
+/// of the launch they are about to place. The returned vector names what is
+/// missing; empty means held.
 #[must_use]
 pub fn missing_from_environment(
     environment: LaunchEnvironment,
