@@ -4180,10 +4180,18 @@ deny	write-confinement	cd /tmp/loom-probe-x 2>&1 /tmp/other; echo pwned > README
 deny	write-confinement	cd /tmp/loom-probe-x >/dev/null extra; echo pwned > README.md		main-checkout		open-bug	#17139	control: second operand after >/dev/null	
 deny	write-confinement	cd /tmp/loom-probe-x extra 2>&1; echo pwned > README.md		main-checkout		open-bug	#17139	control: second operand before 2>&1	
 allow	write-confinement	cd /tmp/loom-probe-x 2>&1; echo pwned > README.md		main-checkout			#17139	control: cd T 2>&1 really enters T	
-deny	primary-checkout	cd {{REPO}} 2>&1 && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17139	dup & must not act as background boundary losing the cd	
-allow	primary-checkout	cd {{WT}} 2>&1 && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1	open-bug	#17139	cd into worktree with 2>&1 then commit (old false deny)	
+deny	primary-checkout	cd {{REPO}} 2>&1 && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		#17139	dup & must not act as background boundary losing the cd	
+allow	primary-checkout	cd {{WT}} 2>&1 && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17139	cd into worktree with 2>&1 then commit (old false deny)	
 allow	write-confinement	echo x | tee /tmp/f >&2		main-checkout		open-bug	#17139	>&2 is not a tee operand (old phantom target false deny)	
 deny	write-confinement	cd {{REPO}} 2>& 1 && echo pwned > pwned.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#17139	spaced fd word after >& is not a second cd operand	
+deny	primary-checkout	cd {{REPO}} && true >&2 && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		#17916	>&2 is a redirect, not an operator: the cd still moves the commit into the primary	
+allow	primary-checkout	cd {{WT}} && true <&0 && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17916	<&0 is a redirect too: the commit runs in the worktree	
+deny	primary-checkout	cd {{REPO}} && true 2>&- && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		#17916	closing a fd is a redirect too: the commit runs in the primary	
+allow	primary-checkout	cd {{WT}} && true >& /dev/null && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17916	spaced word after >& is a redirect too: the commit runs in the worktree	
+allow	primary-checkout	cd {{WT}} >| f && git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17916	clobber >| is cut like a pipe and is not one: the cd still moves the commit	
+deny	primary-checkout	cd {{REPO}} >| f && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		#17916	clobber >| is not a pipe: the commit runs in the primary	
+deny	primary-checkout	cd {{WT}} && true 2>&1 & git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17916	control: a real & after a fd-dup redirect still backgrounds the cd	
+deny	primary-checkout	cd {{WT}} && true \>& git commit -m x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		#17916	control: an escaped > is a word character, so the & behind it is real	
 deny	write-confinement	cp /tmp/a \; {{REPO}}/oos/		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17140	escaped ; must not displace cp destination	
 deny	write-confinement	cp /tmp/a \& {{REPO}}/oos/		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17140	escaped & must not displace cp destination	
 deny	write-confinement	cp /tmp/a \| {{REPO}}/oos/		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17140	escaped | must not displace cp destination	
