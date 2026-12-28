@@ -21,7 +21,10 @@
 #   1. extracts the classifier from the shared file and RUNS it on fixture
 #      change lists (hermetic git fixtures, no forge),
 #   2. asserts the generated skill twin matches it and that neither role
-#      carries a second copy, so the roles cannot drift apart again,
+#      carries a second copy, so the roles cannot drift apart again. The twin
+#      is every page generate-agent-skills emits for a role, in reading order:
+#      once the page passes MAX_REF_BYTES it is split into -part2, -part3, ...
+#      (#17988), and each part is still that twin,
 #   3. asserts the classifier's surface table has not drifted from
 #      land-resync-commit.sh's is_resync_surface_path() -- the same parity the
 #      Rust resync_surface_parity_tests.rs already holds between the two
@@ -92,16 +95,31 @@ DOCTOR_RAW_MD="$PROMPT_DIR/doctor.md"
 JUDGE_RAW_SKILL="$SKILLS_DIR/loom-judge/SKILL.md"
 DOCTOR_RAW_SKILL="$SKILLS_DIR/loom-doctor/SKILL.md"
 SHARED_MD="$PROMPT_DIR/resync-pr-upstream-defects.md"
-SHARED_SKILL="$SKILLS_DIR/loom-judge/references/resync-pr-upstream-defects.md"
-DOCTOR_SHARED_SKILL="$SKILLS_DIR/loom-doctor/references/resync-pr-upstream-defects.md"
+JUDGE_SHARED_PAGE="$SKILLS_DIR/loom-judge/references/resync-pr-upstream-defects.md"
+DOCTOR_SHARED_PAGE="$SKILLS_DIR/loom-doctor/references/resync-pr-upstream-defects.md"
 LAND_RESYNC="$SCRIPTS_DIR/land-resync-commit.sh"
 RESYNC="$SCRIPTS_DIR/resync-installed.sh"
 
 source "$TEST_DIR/lib/assert.sh"
 
-for f in "$JUDGE_RAW_MD" "$DOCTOR_RAW_MD" "$JUDGE_RAW_SKILL" "$DOCTOR_RAW_SKILL" "$SHARED_MD" "$SHARED_SKILL" "$DOCTOR_SHARED_SKILL" "$LAND_RESYNC" "$RESYNC"; do
+for f in "$JUDGE_RAW_MD" "$DOCTOR_RAW_MD" "$JUDGE_RAW_SKILL" "$DOCTOR_RAW_SKILL" "$SHARED_MD" "$JUDGE_SHARED_PAGE" "$DOCTOR_SHARED_PAGE" "$LAND_RESYNC" "$RESYNC"; do
     [[ -f "$f" ]] || { echo "FATAL: subject not found: $f" >&2; exit 1; }
 done
+
+# shared_pages <skill> -- every page generate-agent-skills emits for the shared
+# reference under <skill>, in reading order: resync-pr-upstream-defects.md,
+# then each part the generator split out of it once it passed MAX_REF_BYTES
+# (-part2, -part3, ...; #17988), by number.
+shared_pages() {
+    local base="$SKILLS_DIR/$1/references/resync-pr-upstream-defects" f n
+    echo "$base.md"
+    for f in "$base"-part*.md; do
+        [[ -f "$f" ]] || continue
+        n="${f##*-part}"
+        [[ "$n" =~ ^[0-9]+\.md$ ]] || continue
+        printf '%s\t%s\n' "${n%.md}" "$f"
+    done | sort -n | cut -f2
+}
 
 JUDGE_SECTION='## Mechanical Resync PRs in a Consumer Repo (#16050)'
 DOCTOR_SECTION='### Resync PR whose findings are all in upstream-matching files (#16050)'
@@ -157,6 +175,25 @@ cp "$JUDGE_RAW_MD" "$JUDGE_MD"
 cat "$DOCTOR_RAW_MD" "$PROMPT_DIR/doctor-worktree.md" "$PROMPT_DIR/doctor-resync-gate.md" > "$DOCTOR_MD"
 cp "$JUDGE_RAW_SKILL" "$JUDGE_SKILL"
 cat "$DOCTOR_RAW_SKILL" "$SKILLS_DIR/loom-doctor/references/doctor-worktree.md" "$SKILLS_DIR/loom-doctor/references/doctor-resync-gate.md" > "$DOCTOR_SKILL"
+# The two skill twins, one bundle per role: every page shared_pages lists for
+# it, in reading order, a blank line between pages. A fence is never split
+# across pages (the generator keeps each fenced block whole), so a bundle reads
+# as the one page the source is.
+SHARED_SKILL="$WORKDIR/judge-shared-skill-bundle.md"
+DOCTOR_SHARED_SKILL="$WORKDIR/doctor-shared-skill-bundle.md"
+# bundle_pages -- stdin: one page path per line; stdout: their contents.
+bundle_pages() { local f; while read -r f; do cat "$f"; echo; done; }
+shared_pages loom-judge | bundle_pages > "$SHARED_SKILL"
+shared_pages loom-doctor | bundle_pages > "$DOCTOR_SHARED_SKILL"
+# The list is the page, then its parts by number, and nothing else that
+# happens to share the stem: this tree's single page does not exercise that.
+assert_eq "resync-pr-upstream-defects.md
+resync-pr-upstream-defects-part2.md
+resync-pr-upstream-defects-part10.md" "$(
+    d="$WORKDIR/pages/loom-judge/references"; mkdir -p "$d"
+    touch "$d/resync-pr-upstream-defects-part10.md" "$d/resync-pr-upstream-defects.md" \
+          "$d/resync-pr-upstream-defects-partners.md" "$d/resync-pr-upstream-defects-part2.md"
+    SKILLS_DIR="$WORKDIR/pages" shared_pages loom-judge | sed 's|.*/||')" "shared_pages lists the page, then its parts by number, and no other file"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
 export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
@@ -1116,6 +1153,28 @@ assert_eq "$SHARED_FN" "$(fence_with "$DOCTOR_SHARED_SKILL" 'resync_pr_scope() {
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_scope() {')$(fence_with "$DOCTOR_MD" 'resync_pr_scope() {')" "judge.md and doctor.md carry no copy of the classifier (one source, load-gated)"
 assert_eq "" "$(fence_with "$JUDGE_MD" 'resync_pr_title() {')$(fence_with "$DOCTOR_MD" 'resync_pr_title() {')" "judge.md and doctor.md carry no copy of the title trigger (one source, load-gated)"
 
+# reach <skill> <heading line> -- a reader who opens
+# resync-pr-upstream-defects.md reaches <heading line>: it is on that first
+# page, or the first page names the part holding it. The generator moves each
+# contents-list link to the part its section was split onto and adds a split
+# index to the first page (#17988), so a split must not strand the rule or a
+# role's disposition on a page nothing points at.
+reach() {
+    local first hits page f
+    first="$SKILLS_DIR/$1/references/resync-pr-upstream-defects.md"
+    hits="$(while read -r f; do grep -qxF -- "$2" "$f" && echo "$f"; done < <(shared_pages "$1"))"
+    assert_eq 1 "$(grep -c . <<<"$hits")" "$1: one generated page carries '$2'"
+    page="$(head -n1 <<<"$hits")"
+    linked=no
+    [[ "$page" == "$first" ]] && linked=yes
+    grep -qF -- "${page##*/}" "$first" && linked=yes
+    assert_eq yes "$linked" "$1: the first page reaches '$2' directly or through a link"
+}
+reach loom-judge '## Rule and proof (Judge and Doctor)'
+reach loom-judge '## Judge: approve'
+reach loom-doctor '## Rule and proof (Judge and Doctor)'
+reach loom-doctor '## Doctor: hand back with no push'
+
 # The trigger and the role docs' own resync guards -- judge.md's "no
 # automated update" guard (#16226, #16170) and doctor.md's drift gate
 # (#16126) -- are one notion of a resync PR title: the pattern lists must
@@ -1191,6 +1250,7 @@ echo "prose"
 flat() { tr '\n' ' ' <<<"$1" | tr -s ' '; }
 SEC="$(flat "$(cat "$SHARED_MD")")"
 SSEC="$(flat "$(cat "$SHARED_SKILL")")"
+DSEC="$(flat "$(cat "$DOCTOR_SHARED_SKILL")")"
 JGATE="$(section_of "$JUDGE_MD" "$JUDGE_SECTION")"
 DGATE="$(section_of "$DOCTOR_MD" "$DOCTOR_SECTION")"
 JSGATE="$(section_of "$JUDGE_SKILL" "$JUDGE_SECTION")"
@@ -1237,18 +1297,21 @@ for needle in 'RESYNC_PR_SCOPE=clean' 'repo-owned-files.md' '2AMLogic/loom' \
               'An added, removed or renamed settings file never qualifies'; do
     assert_contains "$SEC" "$needle" "resync-pr-upstream-defects.md: $needle"
     assert_contains "$SSEC" "$needle" "shared skill twin: $needle"
+    assert_contains "$DSEC" "$needle" "Doctor shared skill twin: $needle"
 done
-# The trigger is stated for both title forms, once, in the shared file and its
-# skill twin (#17039): in the load trigger and in condition 1, which is
+# The trigger is stated for both title forms, once, in the shared file and each
+# role's skill twin (#17039): in the load trigger and in condition 1, which is
 # checked with the shipped predicate. The old carve-out -- the daemon's form
 # "proven" elsewhere, so to be evaluated normally -- is what sent
 # daemon-titled PRs to the operator; it must not come back.
 load_when() { awk '/^\*\*Load when\*\*/ { on = 1 } on && /^$/ { exit } on' "$1"; }
 condition_1() { awk '/^1\. The title begins/ { on = 1 } /^2\. / { exit } on' "$1"; }
-for f in "$SHARED_MD" "$SHARED_SKILL"; do
-    n="$(basename "$f")"
+for pair in "resync-pr-upstream-defects.md"$'\t'"$SHARED_MD" \
+            "shared skill twin"$'\t'"$SHARED_SKILL" \
+            "Doctor shared skill twin"$'\t'"$DOCTOR_SHARED_SKILL"; do
+    n="${pair%%$'\t'*}" f="${pair#*$'\t'}"
     LW="$(flat "$(load_when "$f")")"; C1="$(flat "$(condition_1 "$f")")"
-    [[ -n "$LW" && -n "$C1" ]] || { echo "FATAL: $f lost its load trigger or condition 1" >&2; exit 1; }
+    [[ -n "$LW" && -n "$C1" ]] || { echo "FATAL: $n lost its load trigger or condition 1" >&2; exit 1; }
     for needle in 'chore: resync installed Loom surfaces' 'chore(loom): resync installed Loom to v'; do
         assert_contains "$LW" "$needle" "$n: the load trigger names $needle"
         assert_contains "$C1" "$needle" "$n: condition 1 names $needle"
@@ -1257,6 +1320,7 @@ for f in "$SHARED_MD" "$SHARED_SKILL"; do
 done
 assert_not_contains "$SEC" 'Evaluate it normally' "resync-pr-upstream-defects.md no longer sends the daemon's form to a normal review"
 assert_not_contains "$SSEC" 'Evaluate it normally' "nor does the shared skill twin"
+assert_not_contains "$DSEC" 'Evaluate it normally' "nor does the Doctor shared skill twin"
 assert_contains "$SEC" '| `RESYNC_PR_TITLE=no` |' "the table says what a non-resync title means"
 # The dry-run command the roles are told to run carries the flags part 5 pins.
 JCMD="$(fence_with "$SHARED_MD" 'resync-installed.sh --dry-run')"
