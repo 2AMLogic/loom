@@ -102,18 +102,28 @@ issue even without a closing or same-repo Builder branch join. The reference
 alone gives the issue no authority to hold the PR. Each confirmed closing
 link can bind a hold, and an operator label on the PR binds directly.
 
+A bound hold waits for a person, and only a review needs no decision from
+them (#18005). It admits the PR's Judge and Doctor steps and passes every
+other PR row (`operator`): Champion merge, hold re-evaluation and triage, so
+nothing that can merge is offered, before or after an approval. The gates
+around the hold still pass the review: the PR's own hold, `loom:frozen` on
+any linked issue, the hard exclusion, the host skip and claims. A hold on
+the issue itself keeps its Builder step passed, as before.
+
 A gated review or changes-requested PR uses its own PR number in
-`eta.dispatch_state`. For `exclusion=operator`, the JSON body includes
-`operator_hold_issue` when an issue supplied the hold. A direct hold uses the
-PR alone.
+`eta.dispatch_state`, and so does a PR a linked hold passes, whatever its
+stage. For `exclusion=operator` and `exclusion=operator_link_unverified`,
+the JSON body includes `operator_hold_issue` when an issue supplied the
+hold. A direct hold uses the PR alone.
 
 The classifier (`work_finder/step_item.rs`, `classify`) checks these rows in order; the first that matches decides.
 
 | Item state | Step |
 |---|---|
 | `loom:frozen` (on the PR or any open issue it links) | none |
-| `loom:operator` on the artifact itself, or an open issue the PR closes or builds | none (`operator`) |
-| Operator-held issue referenced by a PR whose branch metadata could not be verified | none (`operator_link_unverified`) |
+| `loom:operator` on the artifact itself | none (`operator`) |
+| `loom:operator` on an open issue the PR closes or builds (#18005) | none (`operator`), except the Judge and Doctor rows below, which it admits |
+| Operator-held issue referenced by a PR whose branch metadata could not be verified | none (`operator_link_unverified`), except the Judge and Doctor rows below, which it admits |
 | `external`, host skip, or claim label (on the PR or any open issue it links) | none |
 | PR in GitHub's merge queue (`queued`) | none |
 | the issue's open PR is another item's (`shared_pr`) | none |
@@ -155,7 +165,9 @@ Notes on the table:
 
 Run `loom-daemon forge operator-holds --fleet-json /path/to/fleet.json` to
 audit a compiled fleet roster. The JSON report lists each staged PR and issue
-number as a pair in `non_closing_only` or `held_via_join`. The inventory reads
+number as a pair in `non_closing_only` or `held_via_join`. A `held_via_join`
+PR is held from merge and from Champion, not from review (#18005). The
+inventory reads
 positive-weight GitHub repos, excludes PRs with their own park label, and
 marks unavailable or capped listings incomplete. It classifies the operator
 link gate from forge labels and linkage; live CI, claims and host gates can

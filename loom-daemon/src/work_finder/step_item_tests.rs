@@ -737,6 +737,10 @@ fn host_skip_label_passes_issue_triage_and_linked_pr() {
     assert_eq!(PassReason::HostSkipLabel.as_str(), "host_skip_label");
 }
 
+/// A held issue named without a closing phrase waits for the PR's branch
+/// metadata. Whichever way it resolves, a review is drawn (#18005): a join
+/// is no refusal of one, and a verified mention binds nothing. A merge fails
+/// closed on the unverified link, naming the held issue either way.
 #[test]
 fn held_non_closing_link_waits_for_branch_metadata() {
     let mut inputs = Inputs {
@@ -747,24 +751,301 @@ fn held_non_closing_link_waits_for_branch_metadata() {
         }],
         pulls: vec![PullInput {
             number: 90,
-            labels: labels(&["loom:review-requested"]),
+            labels: labels(&["loom:pr"]),
             body: Some("Part of #9".into()),
             linkage_unverified: true,
             ..PullInput::default()
         }],
         ..Inputs::default()
     };
-    let held = classify(&inputs);
-    assert_eq!(held[0].verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
-    assert_eq!(held[0].operator_hold_issue, None);
+    let held = classify(&inputs).remove(0);
+    assert_eq!(held.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
+    assert_eq!(held.operator_hold_issue, Some(9));
+    inputs.pulls[0].labels = labels(&["loom:review-requested"]);
+    let review = classify(&inputs).remove(0);
+    assert_eq!(review.step(), Some(Step::Judge));
+    assert_eq!(review.operator_hold_issue, None);
+    inputs.pulls[0].labels = labels(&["loom:pr"]);
     inputs.pulls[0].head_ref = Some("feature/issue-9".into());
     inputs.pulls[0].same_repo = true;
     inputs.pulls[0].linkage_unverified = false;
-    let held = classify(&inputs);
-    assert_eq!(held[0].verdict, Verdict::Pass(PassReason::Operator));
-    assert_eq!(held[0].operator_hold_issue, Some(9));
+    let held = classify(&inputs).remove(0);
+    assert_eq!(held.verdict, Verdict::Pass(PassReason::Operator));
+    assert_eq!(held.operator_hold_issue, Some(9));
     inputs.pulls[0].head_ref = Some("topic".into());
-    assert_eq!(classify(&inputs)[0].step(), Some(Step::Judge));
+    let mention = classify(&inputs).remove(0);
+    assert_eq!(mention.step(), Some(Step::ChampionMerge));
+    assert_eq!(mention.operator_hold_issue, None);
+}
+
+/// #18005: an operator hold on the issue a PR closes or builds, by closing
+/// phrase or by Builder branch, draws the PR's Judge and Doctor steps and
+/// passes every other one, so nothing that can merge is offered. A verified
+/// `Part of` mention on another branch binds nothing (#14808): every stage
+/// classifies as it does with no hold anywhere, merge included.
+#[test]
+fn a_linked_operator_hold_draws_reviews_and_passes_every_other_step() {
+    const ISSUE: u32 = 30;
+    let held = PullMarkers::from_trusted(&trusted(&[MERGE_RISK_HOLD_MARKER]), "o/r", 300);
+    let stages: [(Vec<String>, PullMarkers, Option<Step>); 5] = [
+        (labels(&["loom:review-requested"]), PullMarkers::default(), Some(Step::Judge)),
+        (labels(&["loom:changes-requested"]), PullMarkers::default(), Some(Step::Doctor)),
+        (labels(&["loom:pr"]), PullMarkers::default(), None),
+        // Champion triage of an unlabelled PR.
+        (Vec::new(), PullMarkers::default(), None),
+        // Champion hold re-evaluation of a held approval.
+        (labels(&[APPROVED, "loom:blocked"]), held, None),
+    ];
+    let inputs = |body: &str,
+                  head: Option<&str>,
+                  pr_labels: &[String],
+                  markers: &PullMarkers,
+                  operator: bool| {
+        let mut issue = labels(&["loom:building"]);
+        if operator {
+            issue.push("loom:operator".into());
+        }
+        Inputs {
+            issues: vec![IssueInput {
+                number: ISSUE,
+                labels: issue,
+                ..IssueInput::default()
+            }],
+            pulls: vec![PullInput {
+                number: 300,
+                labels: pr_labels.to_vec(),
+                body: Some(body.into()),
+                head_ref: head.map(str::to_string),
+                same_repo: true,
+                markers: markers.clone(),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        }
+    };
+    for (body, head, binds) in [
+        ("Closes #30", "topic", true),
+        ("Part of #30", "feature/issue-30", true),
+        ("Part of #30", "topic", false),
+    ] {
+        for (pr_labels, markers, review) in &stages {
+            let label = format!("{body:?} on {head:?} with {pr_labels:?}");
+            let free = classify(&inputs(body, Some(head), pr_labels, markers, false)).remove(0);
+            let item = classify(&inputs(body, Some(head), pr_labels, markers, true)).remove(0);
+            assert_eq!((item.issue, item.pr), (Some(ISSUE), Some(300)), "{label}");
+            match review {
+                Some(step) => assert_eq!(free.step(), Some(*step), "unheld: {label}"),
+                None => assert!(
+                    matches!(
+                        free.step(),
+                        Some(
+                            Step::ChampionMerge
+                                | Step::ChampionTriage
+                                | Step::ChampionHoldReevaluate
+                        )
+                    ),
+                    "unheld: {label}"
+                ),
+            }
+            if binds {
+                if let Some(step) = review {
+                    assert_eq!(item.step(), Some(*step), "held: {label}");
+                    assert_eq!(item.operator_hold_issue, None, "{label}");
+                } else {
+                    assert_eq!(item.state, ItemState::Operator, "{label}");
+                    assert_eq!(item.verdict, Verdict::Pass(PassReason::Operator), "{label}");
+                    assert_eq!(item.operator_hold_issue, Some(ISSUE), "{label}");
+                }
+            } else {
+                assert_eq!((item.state, item.verdict), (free.state, free.verdict), "{label}");
+                assert_eq!(item.operator_hold_issue, None, "{label}");
+            }
+        }
+    }
+    // The held issue itself gets no Builder, and a second PR built on its
+    // branch is its own item under the same rule.
+    let alone = classify(&Inputs {
+        issues: vec![IssueInput {
+            number: ISSUE,
+            labels: labels(&["loom:issue", "loom:operator"]),
+            ..IssueInput::default()
+        }],
+        ..Inputs::default()
+    })
+    .remove(0);
+    assert_eq!(alone.verdict, Verdict::Pass(PassReason::Operator));
+    let mut second = inputs(
+        "Closes #30",
+        Some("topic"),
+        &labels(&["loom:pr"]),
+        &PullMarkers::default(),
+        true,
+    );
+    second.pulls.push(PullInput {
+        number: 301,
+        labels: labels(&["loom:review-requested"]),
+        head_ref: Some("feature/issue-30".into()),
+        same_repo: true,
+        ..PullInput::default()
+    });
+    let items = classify(&second);
+    let owner = items.iter().find(|item| item.pr == Some(300)).unwrap();
+    assert_eq!(
+        (owner.verdict, owner.operator_hold_issue),
+        (Verdict::Pass(PassReason::Operator), Some(ISSUE))
+    );
+    let other = items.iter().find(|item| item.pr == Some(301)).unwrap();
+    assert_eq!((other.issue, other.step()), (None, Some(Step::Judge)));
+}
+
+/// #18005: the gates around a linked hold still pass the review it would
+/// admit, and a hold on the PR itself stays the PR's own.
+#[test]
+fn the_gates_around_a_linked_hold_still_pass_the_review_it_admits() {
+    let inputs = |pr: &[&str], issue: &[&str], second: Option<(&str, &[&str])>| {
+        let mut issues = vec![IssueInput {
+            number: 40,
+            labels: labels(issue),
+            ..IssueInput::default()
+        }];
+        let mut body = "Closes #40".to_string();
+        if let Some((kind, labels_of)) = second {
+            issues.push(IssueInput {
+                number: 41,
+                labels: labels(labels_of),
+                ..IssueInput::default()
+            });
+            body = format!("{body}\n{kind} #41");
+        }
+        Inputs {
+            issues,
+            pulls: vec![PullInput {
+                number: 400,
+                labels: labels(pr),
+                body: Some(body),
+                same_repo: true,
+                ..PullInput::default()
+            }],
+            host: HostInput {
+                extra_skip_labels: vec!["codex-pilot".into()],
+                ..HostInput::default()
+            },
+            ..Inputs::default()
+        }
+    };
+    let review = &["loom:review-requested"][..];
+    let held = &["loom:building", "loom:operator"][..];
+    let own = classify(&inputs(&["loom:review-requested", "loom:operator"], held, None)).remove(0);
+    assert_eq!(own.verdict, Verdict::Pass(PassReason::Operator));
+    assert_eq!(own.operator_hold_issue, None);
+    assert_eq!(
+        classify(&inputs(review, held, Some(("Part of", &["loom:frozen"][..]))))
+            .remove(0)
+            .verdict,
+        Verdict::Pass(PassReason::Frozen)
+    );
+    assert_eq!(
+        classify(&inputs(&["loom:review-requested", "external"], held, None))
+            .remove(0)
+            .verdict,
+        Verdict::Pass(PassReason::HardExclusion)
+    );
+    assert_eq!(
+        classify(&inputs(review, &["loom:building", "loom:operator", "codex-pilot"], None))
+            .remove(0)
+            .verdict,
+        Verdict::Pass(PassReason::HostSkipLabel)
+    );
+    assert_eq!(
+        classify(&inputs(&["loom:review-requested", "loom:reviewing"], held, None))
+            .remove(0)
+            .verdict,
+        Verdict::Pass(PassReason::Claimed)
+    );
+    // An unheld issue's `loom:building` is no claim on an item with an open PR.
+    assert_eq!(
+        classify(&inputs(review, &["loom:building"], None))
+            .remove(0)
+            .step(),
+        Some(Step::Judge)
+    );
+    assert_eq!(classify(&inputs(review, held, None)).remove(0).step(), Some(Step::Judge));
+}
+
+/// #18005: the protected second Judge is a review as well, so a linked hold
+/// does not pass it. The Champion re-evaluation its verdict would release,
+/// and the merge after it, stay passed.
+#[test]
+fn a_linked_hold_leaves_the_second_judge_and_passes_the_re_evaluation() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let bot = |id: u64, body: String| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": body,
+        })
+    };
+    let lease = |id: u64, s: &str, r: &str| {
+        bot(
+            id,
+            format!("<!-- loom:pr-lease-released role=judge host=h sweep={s} step=judge runtime={r} -->"),
+        )
+    };
+    let approval = |id: u64, s: &str, r: &str| {
+        bot(
+            id,
+            format!(
+                "ok\n<!-- loom:verdict-runtime runtime={r} session={s} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        )
+    };
+    let hold = bot(
+        30,
+        format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    );
+    let markers = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20)
+    };
+    let inputs = |m: PullMarkers| Inputs {
+        issues: vec![IssueInput {
+            number: 21,
+            labels: labels(&["loom:building", "loom:operator"]),
+            ..IssueInput::default()
+        }],
+        pulls: vec![PullInput {
+            number: 20,
+            labels: labels(&[APPROVED, "loom:blocked"]),
+            body: Some("Closes #21".into()),
+            same_repo: true,
+            markers: m,
+            ..PullInput::default()
+        }],
+        ..Inputs::default()
+    };
+    let one = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        approval(10, "step-judge-20-1", "claude"),
+        hold.clone(),
+    ]);
+    let item = classify(&inputs(one)).remove(0);
+    assert_eq!(item.state, ItemState::Held);
+    assert_eq!(item.step(), Some(Step::Judge));
+    assert_eq!(item.target(), Some(20));
+    assert_eq!(item.second_review.map(|s| s.exclude_runtimes), Some(vec!["claude".to_string()]));
+    let two = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        lease(2, "step-judge-20-2", "codex"),
+        approval(10, "step-judge-20-1", "claude"),
+        hold,
+        approval(40, "step-judge-20-2", "codex"),
+    ]);
+    let passed = classify(&inputs(two)).remove(0);
+    assert_eq!(passed.verdict, Verdict::Pass(PassReason::Operator));
+    assert_eq!(passed.operator_hold_issue, Some(21));
 }
 
 /// #16709: a held, approved PR one runtime short of its two-runtime proof is

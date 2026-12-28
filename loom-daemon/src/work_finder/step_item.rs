@@ -46,8 +46,9 @@
 //! | Item state | Verdict |
 //! |---|---|
 //! | `loom:frozen` (the PR or **any** open issue it links) | pass `frozen` |
-//! | `loom:operator` (the artifact itself, or an open issue a PR closes or builds) | pass `operator` |
-//! | a linked operator hold whose PR branch could not be verified | pass `operator_link_unverified` |
+//! | `loom:operator` on the artifact itself | pass `operator` |
+//! | `loom:operator` on an open issue a PR closes or builds | the Judge and Doctor rows below; every other step passes `operator` (#18005) |
+//! | a linked operator hold whose PR branch could not be verified | the Judge and Doctor rows below; every other step passes `operator_link_unverified` |
 //! | another hard exclusion (`external`) | pass `hard_exclusion` |
 //! | a label in this host's `extraSkipLabels` (the PR or any open issue it links; #13891) | pass `host_skip_label` |
 //! | a claim label (see below), on the PR or any open issue it links | pass `claimed` |
@@ -89,6 +90,18 @@
 //!
 //! Notes on the rules that are easy to get wrong:
 //!
+//! - **A linked operator hold.** A hold on the issue a PR closes or builds
+//!   waits for a person, and only a review needs no decision from them
+//!   (#18005): a Judge or Doctor step is drawn, every other step the table
+//!   gives the PR passes `operator` until the hold lifts. Nothing a review
+//!   can do merges, and the rows an approval leads to (Champion merge, hold
+//!   re-evaluation, triage) stay passed. The gates around the hold still pass
+//!   a review step: the PR's own hold, `loom:frozen` on any linked issue, the
+//!   hard exclusion, the host skip and claims. A verified `Part of` /
+//!   `Contributes to` mention alone binds nothing (#14808), so a PR that only
+//!   names a held issue is reviewed *and* merged as before. The pass orders
+//!   as it did for a non-review step: the linked hold still wins over the
+//!   gates below it.
 //! - **Proposals.** `loom:architect`, `loom:hermit` and `loom:auditor`
 //!   proposals stay on Champion's non-item interval run (design #11894 §6),
 //!   so they pass here like `loom:epic`. A proposal that also carries
@@ -526,8 +539,10 @@ pub struct Item {
     /// This item's PR is in the Judge or Doctor lane, even if it passes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pr_review: bool,
-    /// The issue that supplied a binding operator hold on this PR.
-    /// Absent when the label is on the PR itself.
+    /// The open issue that supplied the linked operator hold this item passed
+    /// on (`operator`, or `operator_link_unverified` when the PR's branch
+    /// metadata could not confirm the join). Absent when the label is on the
+    /// PR itself, and on a review step the linked hold admits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_hold_issue: Option<u32>,
     /// What the draw saw of the step's PR (#16722): set by the step tick's
@@ -945,8 +960,21 @@ fn join_target(l: &BTreeMap<u32, LinkageKind>) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinkedOperatorHold {
     JoinedIssue(u32),
-    Unverified,
+    /// A held issue named without a closing phrase, on a PR whose Builder
+    /// branch could not be verified: possibly a join, so held like one.
+    Unverified(u32),
     Mention(u32),
+}
+
+impl LinkedOperatorHold {
+    /// The held issue this hold comes from.
+    #[must_use]
+    pub(crate) fn held_issue(self) -> Option<u32> {
+        match self {
+            Self::JoinedIssue(number) | Self::Unverified(number) => Some(number),
+            Self::Mention(_) => None,
+        }
+    }
 }
 
 /// Check every confirmed join, including a second closing link. A mere
@@ -968,7 +996,7 @@ pub(crate) fn linked_operator_hold(
     }
     mention.map(|number| {
         if linkage_unverified {
-            LinkedOperatorHold::Unverified
+            LinkedOperatorHold::Unverified(number)
         } else {
             LinkedOperatorHold::Mention(number)
         }
@@ -1007,23 +1035,30 @@ fn classify_item(
     let operator_on_pr = super::is_operator_hold(&pr_labels);
     let routing_opened = operator_on_pr
         && pr.is_some_and(|p| p.markers.capped_routed && p.granted_doctor(&pr_labels));
-    let holding_issue = match linked_labels.operator_hold {
-        Some(LinkedOperatorHold::JoinedIssue(number)) if !operator_on_pr || routing_opened => {
-            Some(number)
-        }
-        _ => None,
+    let holding_issue = if operator_on_pr && !routing_opened {
+        None
+    } else {
+        linked_labels
+            .operator_hold
+            .and_then(LinkedOperatorHold::held_issue)
     };
     let direct_operator_hold = (operator_on_pr && !routing_opened)
         || (pr_links.is_none() && super::is_operator_hold(&issue_labels));
+    // #18005: a linked hold waits for a person, and only a review needs no
+    // decision from them. The table's answer says whether this item's step is
+    // one, so it runs first; a gate ahead of the linked hold still passes it.
+    let decided = decide(issue, pr, &issue_labels, &pr_labels, shared, inputs);
+    let review_step = matches!(decided.1, Verdict::Step(Step::Judge | Step::Doctor));
     let (state, verdict) = match linked_labels.label_pass(
         &pr_labels,
         direct_operator_hold,
         pr.is_some(),
         &inputs.host.extra_skip_labels,
         None,
+        review_step,
     ) {
         Some((state, reason)) => (state, Verdict::Pass(reason)),
-        None => decide(issue, pr, &issue_labels, &pr_labels, shared, inputs),
+        None => decided,
     };
     let lane = match verdict {
         Verdict::Step(Step::Builder) if state == ItemState::Blocked => Lane::Capability,
@@ -1042,10 +1077,11 @@ fn classify_item(
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
         inputs: None,
-        operator_hold_issue: if verdict == Verdict::Pass(PassReason::Operator) {
-            holding_issue
-        } else {
-            None
+        operator_hold_issue: match verdict {
+            Verdict::Pass(PassReason::Operator | PassReason::OperatorLinkUnverified) => {
+                holding_issue
+            }
+            _ => None,
         },
         second_review: pr
             .filter(|_| {
@@ -1101,6 +1137,12 @@ impl LinkedIssueLabels {
 
     /// Evaluate the direct and linked labels in dispatcher priority order.
     /// A Judge may reattach to its own PR claim, never to a linked issue's claim.
+    /// A linked hold (a closing link to a held issue, or one the PR's branch
+    /// metadata could not rule out) passes every step but `review_step`
+    /// (#18005): a Judge or Doctor step needs no decision from the operator.
+    /// Whichever way an unverified link resolves, a join or a mere mention,
+    /// the review is admitted, so it is not waited for; a non-review step
+    /// still fails closed on it.
     pub(crate) fn label_pass(
         &self,
         pr: &[String],
@@ -1108,6 +1150,7 @@ impl LinkedIssueLabels {
         pr_open: bool,
         skips: &[String],
         own_pr_claim: Option<&str>,
+        review_step: bool,
     ) -> Option<(ItemState, PassReason)> {
         use PassReason as P;
         let any = |f: &dyn Fn(&[String]) -> bool| f(pr) || self.labels.iter().any(|l| f(l));
@@ -1115,11 +1158,12 @@ impl LinkedIssueLabels {
             return Some((ItemState::Frozen, P::Frozen));
         }
         if direct_operator_hold
-            || matches!(self.operator_hold, Some(LinkedOperatorHold::JoinedIssue(_)))
+            || (!review_step
+                && matches!(self.operator_hold, Some(LinkedOperatorHold::JoinedIssue(_))))
         {
             return Some((ItemState::Operator, P::Operator));
         }
-        if self.operator_hold == Some(LinkedOperatorHold::Unverified) {
+        if !review_step && matches!(self.operator_hold, Some(LinkedOperatorHold::Unverified(_))) {
             return Some((ItemState::Operator, P::OperatorLinkUnverified));
         }
         if any(&crate::hard_exclusion::is_hard_excluded) {

@@ -431,13 +431,14 @@ fn consume_with(
         ..PullInput::default()
     };
     // Use the same PR classification as the draw (sequencing, orphan-stack
-    // replacements and park records included). Only the owned claim is exempt.
+    // replacements and park records included). Only the owned claim is exempt,
+    // and a linked operator hold passes no Doctor step (#18005).
     if !pull.markers.doctor_cycle_capped
         || !crate::work_finder::is_blocked_hold(&labels)
         || decide_pr(&pull, &labels).1 != Verdict::Step(Step::Doctor)
         || live
             .linked
-            .label_pass(&labels, false, true, &live.skips, Some(TREATING))
+            .label_pass(&labels, false, true, &live.skips, Some(TREATING), true)
             .is_some()
         || live.labels.iter().any(|label| {
             label != OPERATOR && crate::work_finder::OPERATOR_HOLD_NAMES.contains(&label.as_str())

@@ -827,7 +827,8 @@ pub(crate) fn ordinary_approval_noop(
 /// [`crate::work_finder::step_item::PullMarkers::from_trusted`] and
 /// `step_dispatch::gather`) by composing the same shared leaf helpers:
 /// - the PR is open and passes dispatch's label checks together with its
-///   linked open issues (a Judge may reattach to its own PR claim);
+///   linked open issues (a Judge may reattach to its own PR claim; a linked
+///   operator hold passes no review step, #18005);
 /// - the forge can record a dispatch-bound Judge lease;
 /// - `loom:pr` and `loom:blocked` stand, with no `loom:sequenced`,
 ///   `loom:review-requested`, `loom:changes-requested`, `loom:frozen` or
@@ -892,6 +893,7 @@ pub(crate) fn protected_second_review(
         true,
         req.extra_skip_labels,
         req.owns_judge_lease.then_some("loom:reviewing"),
+        true,
     ) {
         return noop(&format!(
             "{}: the PR carries a dispatch-blocking label",
@@ -931,12 +933,17 @@ pub(crate) fn protected_second_review(
         return noop("queued: the PR is in the merge queue");
     }
     // Only a review that could otherwise be admitted needs issue reads. Use
-    // the dispatcher's label gates on the fresh PR and all its linked open issues.
+    // the dispatcher's label gates on the fresh PR and all its linked open
+    // issues. A Judge step is a review (#18005): a linked operator hold does
+    // not pass it, as the dispatcher does not; frozen, exclusion, skip and
+    // claim gates on the linked issues still do.
     let linked = match read_linked() {
         Ok(linked) => linked,
         Err(why) => return Proof::Unread(why).render(repo, pr),
     };
-    if let Some((_, reason)) = linked.label_pass(&[], false, true, req.extra_skip_labels, None) {
+    if let Some((_, reason)) =
+        linked.label_pass(&[], false, true, req.extra_skip_labels, None, true)
+    {
         return noop(&format!(
             "{}: a linked open issue blocks dispatch",
             reason.as_str().replace('_', "-")
