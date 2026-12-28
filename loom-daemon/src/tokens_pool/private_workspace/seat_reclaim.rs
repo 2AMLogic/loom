@@ -207,6 +207,8 @@ use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, 
 use crate::worktree_ops::clean::check_grace_period;
 use crate::worktree_ops::clean_owner::{MergedPr, PrAtHead};
 
+mod cargo_target;
+
 // ============================================================================
 // The verb (container side)
 // ============================================================================
@@ -257,7 +259,7 @@ pub struct SeatReclaimArgs {
 /// ever seeing a host path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovedItem {
-    /// `worktree`, `scratch`, `tree`, or `clone`.
+    /// `worktree`, `scratch`, `target`, `tree`, or `clone`.
     pub kind: String,
     /// The item's path relative to the seat volume.
     pub path: String,
@@ -378,9 +380,12 @@ pub struct SeatReclaimOutcome {
     /// Bytes freed by worktree removals, scratch removals, and clone
     /// working-tree evictions.
     pub bytes: u64,
-    /// Step-scratch entries removed (cache and top-level).
+    /// Step-scratch entries removed (cache and top-level), and checkouts
+    /// whose Cargo output was freed (#17678): `removed` tells them apart by
+    /// kind. Both count as scratch so that a host of any version charges
+    /// their bytes to the reclaim phase, not to worktree removals.
     pub scratch_removed: usize,
-    /// Step-scratch entries evaluated (shape-matched candidates).
+    /// Step-scratch entries (shape-matched) and Cargo targets evaluated.
     pub scratch_scanned: usize,
     /// Bytes freed by scratch removals alone.
     pub scratch_bytes: u64,
@@ -520,7 +525,9 @@ pub(super) fn seat_reclaim(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<SeatReclaimOutcome> {
-    seat_reclaim_with(root, args, pr_at_head, pr_by_number, now, &Budget::from_env())
+    let budget = Budget::from_env();
+    let in_use = &cargo_target::target_in_use;
+    seat_reclaim_with(root, args, pr_at_head, pr_by_number, now, &budget, in_use)
 }
 
 /// [`seat_reclaim`] over an explicit [`Budget`]: none for the periodic pass,
@@ -532,6 +539,7 @@ fn seat_reclaim_with(
     pr_by_number: &PrNumberLookup<'_>,
     now: DateTime<Utc>,
     budget: &Budget,
+    target_in_use: &dyn Fn(&Path) -> Option<bool>,
 ) -> anyhow::Result<SeatReclaimOutcome> {
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
@@ -540,8 +548,23 @@ fn seat_reclaim_with(
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, budget, &mut outcome);
     match reap_merged_worktrees(&root, args, pr_at_head, pr_by_number, now, budget, &mut outcome) {
-        Ok((clones, surviving_paths)) => {
-            evict_idle_trees(&root, &clones, &surviving_paths, args, now, budget, &mut outcome);
+        Ok((volume, surviving_paths)) => {
+            let rule = cargo_target::IdleRule {
+                max_age_secs: args.max_age_secs,
+                now,
+                budget,
+                in_use: target_in_use,
+            };
+            cargo_target::free_idle_targets(&root, &volume, &surviving_paths, &rule, &mut outcome);
+            evict_idle_trees(
+                &root,
+                &volume.clones,
+                &surviving_paths,
+                args,
+                now,
+                budget,
+                &mut outcome,
+            );
         }
         Err(error) => {
             outcome.inspection_error = Some(error);
@@ -771,11 +794,12 @@ struct VolumeClone {
     entries: Vec<repository::WorktreeEntry>,
 }
 
+#[derive(Default)]
 struct VolumeInventory {
     clones: Vec<VolumeClone>,
-    /// Bare repositories and their linked checkouts can contain local work.
-    /// Neither they nor their containing directories are reclaim candidates.
-    protected_paths: BTreeSet<PathBuf>,
+    /// Exact registered and canonical paths from bare owners, including the
+    /// bare repositories themselves. Their ancestors are protected separately.
+    bare_registrations: BTreeSet<PathBuf>,
 }
 
 /// Every clone of the volume with its recorded repository: the legacy primary
@@ -818,7 +842,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     }
 
     let mut clones = Vec::new();
-    let mut protected_paths = BTreeSet::new();
+    let mut bare_registrations = BTreeSet::new();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -833,7 +857,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             Err(error) => return Err(stopped_at(&rel, error)),
         };
         if git_metadata.is_none() && (metadata.is_dir() || metadata.is_symlink()) {
-            protect_bare_repository(&path, &mut protected_paths)
+            protect_bare_repository(&path, &mut bare_registrations)
                 .map_err(|error| stopped_at(&rel, error))?;
         }
         if !is_primary
@@ -911,14 +935,17 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     }
     Ok(VolumeInventory {
         clones,
-        protected_paths,
+        bare_registrations,
     })
 }
 
 /// A bare owner has Git's administrative files directly under its root.
 /// Ask Git for its registrations even when the path has no clone identity.
 /// The inventory only uses these paths to protect data from recursive removal.
-fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {
+fn protect_bare_repository(
+    path: &Path,
+    registrations: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
     let head = path.join("HEAD").try_exists()?;
     let objects = path.join("objects").try_exists()?;
     // A damaged owner can still hold registrations. Let a failed Git
@@ -933,10 +960,10 @@ fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> an
         "Git did not list the bare repository"
     );
     for entry in entries {
-        let canonical = entry.path.canonicalize().ok();
-        for registered in std::iter::once(&entry.path).chain(canonical.as_ref()) {
-            protected.extend(registered.ancestors().map(Path::to_path_buf));
+        if let Ok(canonical) = entry.path.canonicalize() {
+            registrations.insert(canonical);
         }
+        registrations.insert(entry.path);
     }
     Ok(())
 }
@@ -1015,14 +1042,16 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
-) -> Result<(Vec<VolumeClone>, BTreeSet<PathBuf>), String> {
-    let VolumeInventory {
-        clones,
-        protected_paths,
-    } = volume_inventory(root, &args.account)?;
+) -> Result<(VolumeInventory, BTreeSet<PathBuf>), String> {
+    let volume = volume_inventory(root, &args.account)?;
+    let mut surviving_paths: BTreeSet<_> = volume
+        .bare_registrations
+        .iter()
+        .flat_map(|path| path.ancestors().map(Path::to_path_buf))
+        .collect();
+    let mut checkout_ancestors = surviving_paths.clone();
     let mut inventory = Vec::new();
-    let mut checkout_ancestors = protected_paths.clone();
-    for clone in &clones {
+    for clone in &volume.clones {
         let checkouts: Vec<_> = clone
             .entries
             .iter()
@@ -1041,7 +1070,6 @@ fn reap_merged_worktrees(
             .collect();
         inventory.push((clone, checkouts));
     }
-    let mut surviving_paths = protected_paths;
     for (recorded, checkouts) in inventory {
         let clone = CloneUnderInspection {
             root,
@@ -1055,7 +1083,7 @@ fn reap_merged_worktrees(
                 // `surviving_paths`, so it is incomplete: hand back no clone
                 // to evict rather than one an unevaluated checkout may own.
                 outcome.budget_exhausted = true;
-                return Ok((Vec::new(), BTreeSet::new()));
+                return Ok((VolumeInventory::default(), BTreeSet::new()));
             }
             let removed =
                 inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
@@ -1073,7 +1101,7 @@ fn reap_merged_worktrees(
             }
         }
     }
-    Ok((clones, surviving_paths))
+    Ok((volume, surviving_paths))
 }
 
 fn stopped_at(id: &str, error: impl std::fmt::Display) -> String {
@@ -3228,6 +3256,8 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 
 #[cfg(test)]
 mod tests {
+    mod cargo_target;
+
     use super::*;
     use crate::test_git_helpers::{
         configure, git_command, git_out, run as raw_git, unwalkable_commit,
@@ -10700,6 +10730,7 @@ mod tests {
             &no_pr,
             Utc::now(),
             &Budget::parse(None),
+            &|_| None,
         )
         .unwrap();
         assert!(!unbounded.budget_exhausted, "the periodic pass is never budget-stopped");
@@ -10714,6 +10745,7 @@ mod tests {
             &no_pr,
             Utc::now(),
             &Budget::parse(Some("0")),
+            &|_| None,
         )
         .unwrap();
         assert!(outcome.budget_exhausted, "{outcome:?}");
@@ -10807,7 +10839,7 @@ mod tests {
         let root = volume.root.canonicalize().unwrap();
         let args = args(24 * 3600, 3600);
         let mut outcome = SeatReclaimOutcome::default();
-        let (clones, surviving_paths) = reap_merged_worktrees(
+        let (inventory, surviving_paths) = reap_merged_worktrees(
             &root,
             &args,
             &|_, _, _, _| PrAtHead::NoPr,
@@ -10817,7 +10849,15 @@ mod tests {
             &mut outcome,
         )
         .unwrap();
-        evict_idle_trees(&root, &clones, &surviving_paths, &args, now, budget, &mut outcome);
+        evict_idle_trees(
+            &root,
+            &inventory.clones,
+            &surviving_paths,
+            &args,
+            now,
+            budget,
+            &mut outcome,
+        );
         outcome
     }
 
@@ -10831,6 +10871,7 @@ mod tests {
             &no_pr,
             now,
             &Budget::parse(None),
+            &|_| Some(false),
         )
         .unwrap()
     }
