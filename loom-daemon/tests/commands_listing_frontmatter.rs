@@ -132,7 +132,6 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "sweep-backend-detection",
     "sweep-doctor-glm-escalation",
     "sweep-dry-run",
-    "sweep-examples",
     "sweep-execution-model",
     "sweep-mode-c-lifecycle",
     "sweep-run-hygiene",

@@ -92,7 +92,6 @@ const SWEEP_SKILL_DIR_RELATIVE: &str = "../defaults/.claude/commands/loom";
 const SWEEP_SKILL_FILES: &[&str] = &[
     "sweep.md",
     "sweep-arguments.md",
-    "sweep-examples.md",
     "sweep-execution-model.md",
     "sweep-backend-detection.md",
     "sweep-scheduling-signals.md",
