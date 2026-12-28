@@ -779,8 +779,20 @@ pub(crate) fn verdict_proof(
             && comments
                 .as_deref()
                 .is_some_and(super::pr_lease::owns_judge_lease);
+        let stop_history = comments.as_deref().map(|comments| {
+            crate::role_runner::ratification_policy::stop_history(&root, repo, pr, comments)
+        });
+        if let Some(Err(why)) = &stop_history {
+            println!(
+                "{} UNREAD pr={pr} the key review history could not be read: {why:#}",
+                gate::independent::PROOF_SENTINEL
+            );
+            std::process::exit(1)
+        }
+        let stop_history = stop_history.and_then(Result::ok).flatten();
         gate::independent::protected_second_review(
             &gate::independent::ProtectedSecondReview {
+                stop_history: stop_history.as_deref(),
                 repo,
                 pr,
                 pr_state: pull

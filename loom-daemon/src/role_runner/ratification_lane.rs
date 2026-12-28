@@ -212,7 +212,7 @@ impl Form {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "comments" => Some(Self::Comments),
             "either" => Some(Self::Either),
@@ -355,6 +355,20 @@ impl ReviewApps {
                 }
                 Some(_) => return Err(bad("`headersFile` must be a path".into())),
             };
+            // Config tiers merge field by field, so a tier that moves only the
+            // endpoint would keep another origin's credential: the block
+            // says which origin the file is for.
+            if headers_file.is_some() {
+                let origin = |url: &str| reqwest::Url::parse(url).ok().map(|u| u.origin());
+                let bound = field("headersOrigin").and_then(origin);
+                if bound.is_none() || bound != origin(&endpoint) {
+                    return Err(bad(
+                        "`headersOrigin` must name the origin of `endpoint`: the credential in \
+                         `headersFile` is sent nowhere else"
+                            .into(),
+                    ));
+                }
+            }
             Ok(Some(App {
                 endpoint,
                 account_id,
@@ -362,6 +376,13 @@ impl ReviewApps {
             }))
         };
         let (ee, market) = (app("ee")?, app("market")?);
+        if ee
+            .as_ref()
+            .zip(market.as_ref())
+            .is_some_and(|(e, m)| e.account_id == m.account_id)
+        {
+            return refused("reviewApps.ee and reviewApps.market name the same accountId: each key needs its own App");
+        }
         match form {
             Form::Comments if ee.is_some() || market.is_some() => {
                 return refused(
@@ -450,9 +471,18 @@ impl AppReviews {
                 );
             }
         }
+        // Timestamps have one-second resolution. A review tied with a cap
+        // record is read before it (the record stands); tied with anything
+        // else, such as a grant receipt, it is read after (it counts).
         let dates = comments
             .iter()
-            .map(crate::comment_trust::records::created_at)
+            .map(|c| {
+                let cap = c["body"].as_str().is_some_and(|body| {
+                    body.starts_with(crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER)
+                });
+                crate::comment_trust::records::created_at(c)
+                    .map(|at| at + chrono::Duration::nanoseconds(i64::from(cap)))
+            })
             .collect::<Vec<_>>();
         let markers = app_review_bodies(&self.apps, &self.reviews, block)
             .into_iter()
@@ -1207,13 +1237,12 @@ pub fn reviews_for(apps: &ReviewApps, src: &dyn PrSource, pr: u64) -> Result<Vec
     }
 }
 
-/// The reviews that are each App's word at a head (#17858), oldest first
-/// with when each was submitted: per key and head, the one review
-/// [`app_marker`] accepts — the newest of the App's reviews there, not
-/// dismissed, carrying the key's marker for that head and the PR `block_id`
-/// names. Every other review by those accounts is left out: an older one the
-/// newest supersedes, a dismissed one, one whose marker names another head
-/// or PR. A reader that weighs verdicts over a PR's **thread**
+/// The reviews behind each App's word at a head (#17858), oldest first
+/// with when each was submitted. Where [`app_marker`] accepts the newest of
+/// an App's reviews at a head, these are that review and the earlier ones
+/// there that are not dismissed and carry the key's marker for the head and
+/// the PR `block_id` names, so the reader sees when the verdict's run began.
+/// Where it does not, the head contributes nothing. A reader that weighs verdicts over a PR's **thread**
 /// ([`crate::champion_hold::review_thrash`]) reads these beside the trusted
 /// comment bodies, so it counts what the gate counts and nothing else.
 #[must_use]
@@ -1225,18 +1254,28 @@ pub fn app_review_bodies(
     let mut out = Vec::new();
     for key in [Key::Ee, Key::Market] {
         let Some(app) = apps.app(key) else { continue };
-        let mut newest = std::collections::BTreeMap::new();
+        let mut heads = std::collections::BTreeMap::<_, Vec<&Review>>::new();
         for row in reviews.iter().filter(|r| r.author_id == app.account_id) {
-            let latest = newest.entry(&row.commit_id).or_insert(row);
-            if (row.submitted_at, row.id) > (latest.submitted_at, latest.id) {
-                *latest = row;
-            }
+            heads.entry(&row.commit_id).or_default().push(row);
         }
-        for review in newest.into_values() {
-            if let Some(line) = review_marker(review, key, block_id)
-                .and_then(|(index, _)| review.body.lines().nth(index))
+        for mut rows in heads.into_values() {
+            rows.sort_by_key(|r| (r.submitted_at, r.id));
+            // The newest review is the App's word: when it qualifies for
+            // nothing, nothing under it is read.
+            if rows
+                .last()
+                .is_some_and(|r| review_marker(r, key, block_id).is_none())
             {
-                out.push((review.submitted_at, line.to_owned()));
+                continue;
+            }
+            // Earlier reviews are kept so that a restated rejection does not
+            // move the start of its run, as with comment markers.
+            for review in rows {
+                if let Some(line) = review_marker(review, key, block_id)
+                    .and_then(|(index, _)| review.body.lines().nth(index))
+                {
+                    out.push((review.submitted_at, line.to_owned()));
+                }
             }
         }
     }
@@ -2580,7 +2619,7 @@ pub fn post_markers(
                         Some(Ok(review)) => {
                             match post_review(
                                 pr, key, &review, nwo, &block, head_sha, &date, prs, sink, kept,
-                                apps, session,
+                                apps, dispatched.session(key).or(session),
                             ) {
                                 Ok(post) => post,
                                 Err(stale) => {

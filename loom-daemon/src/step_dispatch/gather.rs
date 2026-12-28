@@ -1279,13 +1279,16 @@ fn pull_markers(
         let cached = cache()
             .get(&key)
             .filter(|entry| entry.matches(row, marker_policy))
-            .map(|entry| entry.value.clone());
+            .map(|entry| {
+                let current = !entry.value.app_reviewed || entry.read_at.elapsed() < THREAD_TTL;
+                (entry.value.clone(), current)
+            });
         // Where the row revision does not cover a comment edit, the markers
         // are derived again from the thread, which is itself re-read once
         // per [`THREAD_TTL`]: an edit to an earlier comment is seen within
         // that bound. The stored markers only stand in for a failed refresh.
         let covered = repo.revision_covers_edits();
-        if let Some(markers) = cached.clone().filter(|_| covered) {
+        if let Some((markers, _)) = cached.clone().filter(|(_, current)| covered && *current) {
             out.insert(row.number, markers);
             continue;
         }
@@ -1297,7 +1300,7 @@ fn pull_markers(
             // its timed retry. Nothing else the old thread said is carried:
             // the failed read cannot establish a release, a pending second
             // review, or whether a stacked PR has been replaced.
-            if let Some(last) = cached.filter(|m| m.champion_hold) {
+            if let Some(last) = cached.map(|(m, _)| m).filter(|m| m.champion_hold) {
                 out.insert(
                     row.number,
                     PullMarkers {

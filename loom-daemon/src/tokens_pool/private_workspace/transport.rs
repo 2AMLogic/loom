@@ -122,6 +122,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
     args.child_env = auth.child_env();
     carry_standing_authorizations(&mut args, &root);
+    carry_review_policy(&mut args, &root);
     carry_writer_login(&mut args, &root, &auth);
     // Resolve hooks on the worker, using its private installed bridge. Never
     // bless hook trust or enable a capability that the manifest rejects.
@@ -268,6 +269,22 @@ fn carry_standing_authorizations(args: &mut crate::session_exec::HostArgs, root:
         Err(error) => eprintln!(
             "private session: {KEY} was not passed to the seat, so no class applies in this \
              session: {error:#}"
+        ),
+    }
+}
+
+/// Tell the job which key review forms count, as this host resolves it
+/// (#17858). The seat reads the variable's absence as "unknown" and holds.
+fn carry_review_policy(args: &mut crate::session_exec::HostArgs, root: &Path) {
+    use crate::role_runner::ratification_policy::{for_seat, SEAT_ENV};
+    match for_seat(root) {
+        Ok(policy) => {
+            args.env.push(SEAT_ENV.to_owned());
+            args.child_env.push((SEAT_ENV.to_owned(), policy));
+        }
+        Err(error) => eprintln!(
+            "private session: the review policy was not passed to the seat, so ratification \
+             holds stand in this session: {error:#}"
         ),
     }
 }

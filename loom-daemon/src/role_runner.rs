@@ -4040,6 +4040,7 @@ pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_kept;
 pub mod ratification_lane;
+pub mod ratification_policy;
 pub mod ratification_request;
 pub mod ratification_settled;
 

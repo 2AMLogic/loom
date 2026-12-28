@@ -175,6 +175,13 @@ impl Forge for GhHandback<'_> {
         let trusted =
             crate::comment_trust::TrustPolicy::for_root(self.root).trusted_listing(&listing)?;
         let can_act = can_act(&trusted, mode, self.watch_pid)?;
+        let stop_history = crate::role_runner::ratification_policy::stop_history(
+            self.root,
+            &self.repo,
+            self.pr.try_into().ok()?,
+            &trusted,
+        )
+        .ok()?;
         let park_body = match doc.get("body")? {
             Value::Null => String::new(),
             Value::String(body) => body.clone(),
@@ -186,6 +193,7 @@ impl Forge for GhHandback<'_> {
             trusted,
             can_act,
             thrash_heads: crate::hyperparams::review_thrash_heads(self.root),
+            stop_history,
         })
     }
 

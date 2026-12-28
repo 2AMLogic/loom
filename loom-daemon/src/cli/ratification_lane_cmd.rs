@@ -370,7 +370,7 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
             let effective = crate::config_resolver::resolve_effective_config(root);
             Ok::<_, anyhow::Error>(LocalLane {
                 config: Config::from_effective(&effective),
-                apps: ReviewApps::from_effective(&effective).map_err(anyhow::Error::msg)?,
+                apps: crate::role_runner::ratification_policy::load(root)?,
                 ledger: crate::role_runner::ratification_attempts::load(&path),
             })
         })
@@ -453,7 +453,14 @@ fn report_text(
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str(&verdict_row(&gate, &status));
+    if local.is_some() {
+        out.push_str(&verdict_row(&gate, &status));
+    } else {
+        out.push_str(
+            "GATE: UNKNOWN — the repository's review policy cannot be read from here; run \
+             status in its workspace.",
+        );
+    }
     out.push('\n');
     if !gate.passes() {
         if record.state.as_deref() != Some("open") {

@@ -7,9 +7,9 @@ use crate::role_runner::ratification_app::{Posted, ReviewPost};
 use crate::role_runner::ratification_gate::{evaluate_gate, GateVerdict, WaitingOn};
 use crate::role_runner::ratification_lane::{
     app_marker, app_review_bodies, keys_marked_with, missing_keys_with, resolve_status,
-    resolve_status_in_forms, reviews_for, run_lane_stats_with, CommentSink, Config, Form, Key,
-    KeyPost, LanePass, LaneState, MarkerComment, MarkerForm, OpenPr, Outcome, PrSource, Review,
-    ReviewApps, TickOutcome, Unread,
+    resolve_status_in_forms, reviews_for, run_lane_stats_with, AppReviews, CommentSink, Config,
+    Form, Key, KeyPost, LanePass, LaneState, MarkerComment, MarkerForm, OpenPr, Outcome, PrSource,
+    Review, ReviewApps, TickOutcome, Unread,
 };
 use crate::role_runner::ratification_settled::PrAt;
 use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
@@ -37,7 +37,8 @@ fn doc(counts: Option<&str>) -> serde_json::Value {
             "market": {
                 "endpoint": "https://ratify-market.example.internal/v1/review",
                 "accountId": MKT_APP,
-                "headersFile": "/etc/loom/ratify-market.headers"
+                "headersFile": "/etc/loom/ratify-market.headers",
+                "headersOrigin": "https://ratify-market.example.internal"
             }
         });
     }
@@ -704,9 +705,9 @@ fn the_review_bodies_a_thread_reader_weighs_are_the_ones_the_gate_counts() {
         ),
     ];
     let bodies = app_review_bodies(&reviews, &all, BLOCK);
-    // Per App and head the one effective review, oldest first: at OLD the
-    // newer ee review (12) supersedes 11; the shared bot's review (16) is
-    // nobody's.
+    // The reviews behind each App's word, oldest first: at OLD the earlier ee
+    // review (11) stays, so the run's start is known; the shared bot's review
+    // (16) is nobody's.
     assert_eq!(
         bodies
             .iter()
@@ -718,8 +719,9 @@ fn the_review_bodies_a_thread_reader_weighs_are_the_ones_the_gate_counts() {
             ))
             .collect::<Vec<_>>(),
         vec![
+            ("2026-12-28T09:00:00+00:00".to_string(), false, false, true), // ee 11 at OLD
             ("2026-12-28T09:00:00+00:00".to_string(), false, false, false), // market 15
-            ("2026-12-28T09:30:00+00:00".to_string(), false, true, false),  // ee 12 at OLD
+            ("2026-12-28T09:30:00+00:00".to_string(), false, true, false), // ee 12 at OLD
             ("2026-12-28T10:00:00+00:00".to_string(), false, false, false), // market 14
             ("2026-12-28T10:05:00+00:00".to_string(), false, false, false), // ee 10 at HEAD
         ]
@@ -727,12 +729,45 @@ fn the_review_bodies_a_thread_reader_weighs_are_the_ones_the_gate_counts() {
     assert!(bodies
         .iter()
         .all(|(_, b)| b.lines().all(|l| !l.contains("review 16"))));
-    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies.len(), 5);
     assert!(app_review_bodies(&ReviewApps::default(), &all, BLOCK).is_empty());
     assert!(
         app_review_bodies(&reviews, &all, "o/other#7").is_empty(),
         "every marker names o/r#7"
     );
+}
+
+#[test]
+fn a_restated_or_tied_app_rejection_keeps_the_cap_record_standing() {
+    use crate::champion_hold::{review_thrash, DOCTOR_CYCLE_CAP_MARKER};
+    let cap = json!({"body": DOCTOR_CYCLE_CAP_MARKER, "created_at": "2026-12-28T10:00:00Z"});
+    let due = |last: &[&str]| {
+        let mut all = vec![ee_review(
+            1,
+            "request-changes",
+            OLD,
+            "CHANGES_REQUESTED",
+            "2026-12-28T09:00:00Z",
+        )];
+        for (id, at) in (2..).zip(last) {
+            all.push(ee_review(id, "request-changes", HEAD, "CHANGES_REQUESTED", at));
+        }
+        let history = AppReviews {
+            apps: apps("reviews"),
+            reviews: all,
+        }
+        .verdict_records(std::slice::from_ref(&cap), BLOCK);
+        let bodies = crate::comment_trust::records::bodies(&history);
+        let reading = review_thrash::read_for_pr(&bodies, 2, Some(BLOCK));
+        assert!(reading.thrash.is_some(), "{bodies:?}");
+        reading.record_due
+    };
+    assert!(
+        !due(&["2026-12-28T09:30:00Z", "2026-12-28T10:30:00Z"]),
+        "restated after the record"
+    );
+    assert!(!due(&["2026-12-28T10:00:00Z"]), "tied with the record");
+    assert!(due(&["2026-12-28T10:00:01Z"]), "completed after the record");
 }
 
 #[test]

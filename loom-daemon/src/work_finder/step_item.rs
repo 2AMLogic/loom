@@ -347,6 +347,9 @@ pub struct PullInput {
 /// Facts from a PR's **trusted** comments ([`PullMarkers::from_trusted`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullMarkers {
+    /// Derived from formal reviews, whose arrival the row revision may not
+    /// show: two can share one `updated_at` second (#17858).
+    pub app_reviewed: bool,
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]
     pub champion_hold: bool,
@@ -1517,9 +1520,9 @@ impl TrustedComments {
         pr: u64,
         policy: &crate::comment_trust::TrustPolicy,
     ) -> Result<Self, String> {
-        use crate::role_runner::ratification_lane::{AppReviews, GhPrSource, ReviewApps};
-        let apps =
-            ReviewApps::from_effective(&crate::config_resolver::resolve_effective_config(root))?;
+        use crate::role_runner::ratification_lane::{AppReviews, GhPrSource};
+        let apps = crate::role_runner::ratification_policy::load(root)
+            .map_err(|why| format!("{why:#}"))?;
         let source = GhPrSource::new(root, repo, policy);
         Ok(self.with_app_reviews(AppReviews::read(&apps, &source, pr)?, &format!("{repo}#{pr}")))
     }
@@ -1683,6 +1686,7 @@ impl PullMarkers {
         let doctor_cycle_capped = explicit_cycle_cap || stopped;
         Self {
             champion_hold: standing.is_some(),
+            app_reviewed: trusted.app_reviews().is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
             hold_releases: champion_hold::hold_releases(trusted.records()),
             retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,

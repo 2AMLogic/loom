@@ -455,7 +455,8 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     // #17858: the formal reviews are read only when App reviews count, by
     // the same rule the gate reads them; an unread history leaves the keys
     // unreadable, so the hold stands.
-    let apps = ReviewApps::from_effective(&effective).unwrap_or_else(|why| fail(&why));
+    let apps = crate::role_runner::ratification_policy::load(root)
+        .unwrap_or_else(|why| fail(&format!("review policy: {why:#}")));
     let nwo = pull
         .pointer("/base/repo/full_name")
         .and_then(Value::as_str)
