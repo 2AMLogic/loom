@@ -71,6 +71,13 @@
 #      skips the pinned fork at the base; end to end, the PR is no longer
 #      waived.
 #
+#  11. (#17987) gates the changed-file listing before the classifier: gh's own
+#      exit status, and a row count equal to the PR's changed_files, checked by
+#      the shipped resync_pr_listing and by the recipe's own step 1 run with gh
+#      stubbed to fail part-way, to answer short, and to miscount. Until then
+#      the listing was piped straight into the classifier, and a partial one
+#      read RESYNC_PR_SCOPE=clean over the rows that did arrive.
+#
 # Usage: ./.loom/scripts/tests/test-resync-pr-upstream-defects.sh
 
 set -uo pipefail
@@ -1311,6 +1318,78 @@ done
 for t in 'feat: resync installed Loom to v9.9.9' ''; do
     assert_eq "RESYNC_PR_TITLE=no" "$(recipe_title "$t")" "the recipe's own title step refuses: '$t'"
 done
+
+# The listing is gated before the classifier, never piped into it (#17987).
+# Until 2026-12-28 step 1 ran `gh api .../files --paginate | resync_pr_scope`,
+# and a pipeline's status is its last command's: a gh that failed part-way
+# through its pages handed the classifier the rows that did arrive, all
+# payload, and the recipe printed RESYNC_PR_SCOPE=clean over a PR whose other
+# files it never saw. The Rust proof already held the row count to the PR's
+# changed_files (waiver.rs); the recipe now does too. The gate is run on its
+# own, then the recipe's own step 1 lines are run as written with gh stubbed
+# to fail each way. The recipe is pasted step by step, so it inherits whatever
+# pipefail the shell carries: the listing is read into a variable, and gh's
+# own exit status is what counts.
+echo "listing gate (#17987)"
+declare -F resync_pr_listing >/dev/null || { echo "FATAL: the shipped fence carries no resync_pr_listing()" >&2; exit 1; }
+RECIPE_SCOPE="$(sed -n '/^PR_CHANGED_FILES=/p;/^PR_FILES_RC=0; /p;/^if resync_pr_listing /p' <<<"$JCMD")"
+[[ "$(printf '%s\n' "$RECIPE_SCOPE" | wc -l)" -eq 3 ]] || { echo "FATAL: the recipe does not gate its listing through resync_pr_listing" >&2; exit 1; }
+assert_contains "$JCMD" '--jq .changed_files' "reads the PR's changed_files, the count the listing must number"
+assert_eq 0 "$(grep -c '^gh api .*pulls/\$PR_NUMBER/files.* | resync_pr_scope' <<<"$JCMD")" "the listing is never piped straight from gh into the classifier"
+pass "the recipe gates its listing through the shipped resync_pr_listing"
+# listing <listing-status> <changed_files> <rows> -- the gate's own verdict.
+listing() { resync_pr_listing "$1" "$2" <<<"$3" && echo complete || echo incomplete; }
+ROWS3=$'modified\t.loom/hooks/guard.sh\nadded\t.loom/scripts/tool.sh\nremoved\t.loom/scripts/status.sh'
+assert_eq complete "$(listing 0 3 "$ROWS3")" "gh exited 0 and the rows number changed_files -> complete"
+assert_eq complete "$(listing 0 0 '')" "changed_files 0 with nothing listed -> complete (the classifier then reads the empty list as dirty, as before)"
+assert_eq incomplete "$(listing 1 3 "$ROWS3")" "gh exited non-zero, every row emitted -> incomplete"
+assert_eq incomplete "$(listing 0 4 "$ROWS3")" "fewer rows than changed_files -> incomplete"
+assert_eq incomplete "$(listing 0 2 "$ROWS3")" "more rows than changed_files -> incomplete"
+assert_eq incomplete "$(listing 0 '' "$ROWS3")" "changed_files empty -> incomplete"
+assert_eq incomplete "$(listing 0 many "$ROWS3")" "changed_files not a number -> incomplete"
+pass "resync_pr_listing fails closed on a failed, short, long or uncounted listing"
+
+# The recipe's own step 1, as written, with gh stubbed: the listing call is
+# the one with --paginate and answers $STUB_FILES with $STUB_FILES_RC; any
+# other call is the PR's changed_files and answers $STUB_CF with $STUB_CF_RC.
+mkdir -p "$WORKDIR/bin-scope"
+cat > "$WORKDIR/bin-scope/gh" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" --paginate "* ]]; then
+    printf '%s' "$STUB_FILES"; exit "${STUB_FILES_RC:-0}"
+fi
+printf '%s\n' "$STUB_CF"; exit "${STUB_CF_RC:-0}"
+STUB
+chmod +x "$WORKDIR/bin-scope/gh"
+# recipe_scope <changed_files> <changed_files-rc> <rows> <rows-rc> -- the
+# recipe's step 1 from the head root, with REL and DIFF_BASE bound.
+recipe_scope() (
+    # shellcheck disable=SC2030,SC2031
+    export PATH="$WORKDIR/bin-scope:$PATH" PR_NUMBER=1 REL DIFF_BASE
+    export STUB_CF="$1" STUB_CF_RC="$2" STUB_FILES="$3" STUB_FILES_RC="$4"
+    cd "$HEADROOT" && eval "$RECIPE_SCOPE"
+)
+DIFF_BASE="$(printf '%040d' 0)"   # a full commit id; no row here reads it
+OUT="$(recipe_scope 3 0 "$ROWS3" 0)"
+assert_eq clean "$(last "$OUT")" "a complete listing of payload rows -> RESYNC_PR_SCOPE=clean"
+assert_eq 3 "$(grep -c '^PAYLOAD' <<<"$OUT")" "and the classifier still names each file"
+# A gh that fails after emitting every otherwise-clean row.
+OUT="$(recipe_scope 3 0 "$ROWS3" 1)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "the listing exited non-zero -> dirty alone: no clean line, no per-file line"
+# A gh that exits 0 with fewer rows than the PR's changed_files.
+OUT="$(recipe_scope 4 0 "$ROWS3" 0)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "fewer rows than changed_files -> dirty alone"
+# Both at once -- the issue's case: page 2 fails.
+OUT="$(recipe_scope 4 0 "$ROWS3" 1)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "a partial listing that also failed -> dirty alone"
+# changed_files unreadable: the call fails, or answers empty, or not a number.
+OUT="$(recipe_scope '' 1 "$ROWS3" 0)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "changed_files: the call failed -> dirty alone"
+OUT="$(recipe_scope '' 0 "$ROWS3" 0)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "changed_files: empty -> dirty alone"
+OUT="$(recipe_scope many 0 "$ROWS3" 0)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "changed_files: not a number -> dirty alone"
+pass "the recipe's own step 1 prints dirty, and only dirty, on a failed, partial or uncounted listing (#17987)"
 
 # =====================================================================
 # 5. The REAL resync-installed.sh dry-run, from a linked worktree

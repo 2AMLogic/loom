@@ -59,7 +59,7 @@ from the PR body's own account:
    title, and a `no` means this file does not apply, however clean the diff
    looks.
 2. Every changed file is resync output and none is the repo's own:
-   `RESYNC_PR_SCOPE=clean` below.
+   `RESYNC_PR_SCOPE=clean` below, over the PR's **whole** changed-file list.
 3. `loom_commit` is in `2AMLogic/loom`'s `main` history (`behind` or
    `identical` below) and every copied file is byte-identical to that
    release: the dry-run exits `0`, or exits `2` as a manifest prune alone —
@@ -370,6 +370,25 @@ resync_pr_title() {
   return 1
 }
 
+# resync_pr_listing <listing-status> <changed_files> -- succeed only when the
+# changed-file listing on stdin is the PR's whole one (#17987): gh exited 0,
+# and the rows number exactly the PR's changed_files, a decimal count. The
+# recipe reads the listing into a variable first, so the status is gh's own
+# and never a pipeline's: the block is pasted step by step and inherits
+# whatever pipefail an earlier step left, so `gh ... | resync_pr_scope` gave
+# the classifier's status, and a listing that failed part-way through its
+# pages read RESYNC_PR_SCOPE=clean over the rows that did arrive. The Rust
+# proof (waiver.rs) already held the row count to changed_files. Only the
+# count is proven here; what each row is stays resync_pr_scope's. A failed
+# call, a count that is empty or not a number, and a listing too short or
+# too long all fail: the recipe prints dirty and runs no classifier.
+resync_pr_listing() {
+  local rc="${1:?listing status}" cf="${2:-}" row rows=0
+  [[ "$rc" == 0 && "$cf" =~ ^[0-9]+$ ]] || return 1
+  while IFS= read -r row; do [[ -z "$row" ]] || rows=$((rows + 1)); done
+  [[ "$rows" -eq "$cf" ]]
+}
+
 # resync_pr_scope <release-tree> [<pr-head-checkout> [<diff-base-commit>]] --
 # stdin: the PR's changed files as "<status>\t<path>" lines (plus
 # "\t<previous_filename>" for GitHub `renamed` rows). Prints "<class>\t<path>"
@@ -467,7 +486,12 @@ SCRATCH=$(mktemp -d) && gh api "repos/2AMLogic/loom/tarball/$LOOM_COMMIT" | tar 
 #    one leaves that file OFF_SURFACE.
 BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref)
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$BASE_REF...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE"
+# The listing is read to a variable first, so the status checked is gh's own
+# and never the pipeline's: pasted step by step, the block inherits no
+# pipefail. resync_pr_listing holds its rows to the PR's changed_files (#17987).
+PR_CHANGED_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .changed_files) || PR_CHANGED_FILES=
+PR_FILES_RC=0; PR_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv') || PR_FILES_RC=$?
+if resync_pr_listing "$PR_FILES_RC" "$PR_CHANGED_FILES" <<<"$PR_FILES"; then printf '%s\n' "$PR_FILES" | resync_pr_scope "$REL" . "$DIFF_BASE"; else echo RESYNC_PR_SCOPE=dirty; fi
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;
 #    only counted prunes: not). Any other exit: not proven. The rm comes after the
@@ -498,6 +522,18 @@ before step 2, run `rm -rf "$SCRATCH"` yourself. The release tree alone is
 ~92 MB, and the `TMPDIR` of a shared dispatch worker is never swept between
 sessions (#16243).
 
+**The scope verdict covers the PR's whole changed-file list** (#17987). Step 1
+reads the listing into `PR_FILES` before any classifier sees it, because a
+pipeline's status is its last command's: `gh ... | resync_pr_scope` returned
+the classifier's, so a `gh` that failed part-way through its pages handed over
+the rows that did arrive, and a diff whose visible rows were all payload read
+`RESYNC_PR_SCOPE=clean` over the files it never saw. The block is pasted step
+by step, so it cannot lean on a `pipefail` an earlier step left behind.
+`resync_pr_listing` instead checks `gh`'s own exit status and holds the row
+count to the PR's `changed_files` — the proof `waiver.rs` already demanded.
+Either one failing prints `RESYNC_PR_SCOPE=dirty` alone, with no per-file
+lines: nothing was classified, so there is no file to name.
+
 | Result | Meaning | Verdict |
 |---|---|---|
 | `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |
@@ -505,7 +541,7 @@ sessions (#16243).
 | `RESYNC_PR_TITLE=yes`, `compare` `behind`/`identical`, scope `clean`, dry-run `2` with `U=0`, `B=0` and `R` = the number of `would prune manifest entry` lines | every copied file in the diff is upstream-identical; `.loom/install-metadata.json` names a file already gone on disk and retired upstream, and that bookkeeping prune counts toward exit `2` (#14012, #16286) | as the `0` row — a defect in a `PAYLOAD` file is **not blocking**: file it upstream (below), link it, approve — and cite the pruned entries in the verdict |
 | dry-run `2` with `U>0`, `B>0`, or `R` above the prune lines (any other `2`) | a copied file differs from or is missing against the release (`would update` / `would create`), a retired file is still present (`would remove`), or a local fix was withheld (`blocked`) | blocking, as today — name the files those lines list |
 | a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
-| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read | not proven | blocking, as today — say what could not be read |
+| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read — `gh` exited non-zero, `changed_files` is empty or not a number, or the rows number other than `changed_files` | not proven | blocking, as today — say what could not be read |
 
 `MANAGED` files have no single upstream file: read each diff by hand, as
 today. Only what the installer writes belongs there — the metadata re-stamp,
