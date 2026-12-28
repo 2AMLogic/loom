@@ -780,7 +780,7 @@ fn recover_lines(report: &RecoverReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tokens_pool::private_workspace::{FailedClone, RecoverOutcome};
+    use crate::tokens_pool::private_workspace::{FailedClone, RecoverOutcome, RecoverRequest};
 
     fn outcome(repository: &str, cloned: bool) -> RecoverOutcome {
         serde_json::from_value(serde_json::json!({
@@ -809,6 +809,7 @@ mod tests {
         };
         let clean = RecoverReport {
             account: "alice".to_owned(),
+            request: RecoverRequest::List,
             clones: vec![outcome("https://forge.example/a/b", true)],
             failed: Vec::new(),
             withheld: Vec::new(),
@@ -836,15 +837,16 @@ mod tests {
         );
         let error = print_recover(&report, false).unwrap_err();
         assert_eq!(error.to_string(), report.failure_summary().unwrap());
-        assert!(
-            error
-                .to_string()
-                .starts_with("1 clone(s) could not be recovered"),
-            "{error:#}"
-        );
+        let summary = error.to_string();
+        assert!(summary.starts_with("1 clone(s) could not be recovered"), "{summary}");
+        // #17918: a listing asks for no removal, so its failure advises none.
+        assert!(summary.contains("retry the listing"), "{summary}");
+        assert!(!summary.contains("--worktree"), "{summary}");
+        assert!(!summary.contains("remove"), "{summary}");
         // The JSON form carries the same failure beside the clones.
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["failed"][0]["path"], failed.path);
+        assert_eq!(json["request"], "list");
         assert!(print_recover(&report, true).is_err());
     }
 }

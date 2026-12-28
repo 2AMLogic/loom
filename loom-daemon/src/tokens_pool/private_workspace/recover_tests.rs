@@ -2122,6 +2122,11 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
     );
     let summary = report.failure_summary().unwrap();
     assert!(summary.starts_with("1 clone(s) could not be recovered"), "{summary}");
+    // #17918: the advice names the form that ran. A listing asks for no
+    // removal, so its failure advises none.
+    assert_eq!(report.request, RecoverRequest::List);
+    assert!(summary.contains("retry the listing"), "{summary}");
+    assert!(!summary.contains("--worktree"), "{summary}");
 
     // `--publish` still acts on the clones that answered; the refused one is
     // reported as failed, never as done.
@@ -2140,6 +2145,10 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
         ]
     );
     assert_eq!(report.failed, vec![failed.clone()]);
+    assert_eq!(report.request, RecoverRequest::Publish);
+    let summary = report.failure_summary().unwrap();
+    assert!(summary.contains("then retry the publish"), "{summary}");
+    assert!(!summary.contains("--worktree"), "{summary}");
 
     // A scoped discard that acted nowhere in the clones that answered is
     // the failure's to report, not a "no clone has unpublished commits" no-op.
@@ -2149,6 +2158,13 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
     assert_eq!(recover_calls(&env), 9);
     assert!(report.clones.iter().all(|clone| clone.discarded.is_empty()));
     assert_eq!(report.failed, vec![failed.clone()]);
+    assert_eq!(report.request, RecoverRequest::BranchDiscard);
+    let summary = report.failure_summary().unwrap();
+    assert!(
+        summary.contains("then retry the discard with the same branch scope"),
+        "{summary}"
+    );
+    assert!(!summary.contains("--worktree"), "{summary}");
 
     // An exec that answers unusable text fails its clone the same way, and
     // the rest of the walk is unchanged.
@@ -2174,6 +2190,7 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
     // #17868 (no `failed`) still decodes as having none.
     let encoded = serde_json::to_value(&report).unwrap();
     assert_eq!(encoded["failed"][1]["path"], format!("{}/{}", WORK_ROOT, broken.slug));
+    assert_eq!(encoded["request"], "list");
     assert_eq!(serde_json::from_value::<RecoverReport>(encoded).unwrap(), report);
     let before = serde_json::from_value::<RecoverReport>(
         json!({"account": "alice", "clones": [{"repository": "https://forge.example/a/b", "cloned": false,
@@ -2181,6 +2198,7 @@ fn session_recover_names_the_clone_that_failed_and_still_reports_the_rest() {
     )
     .unwrap();
     assert!(before.failed.is_empty() && before.failure_summary().is_none());
+    assert_eq!(before.request, RecoverRequest::List);
     drop(super::tests::reacquire(&env.dir));
 }
 
@@ -2319,10 +2337,18 @@ fn a_failure_during_removal_stops_every_later_removal() {
     .unwrap();
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert_eq!(report.withheld, vec!["/workspace/second".to_owned()]);
-    assert!(report
-        .failure_summary()
-        .unwrap()
-        .contains("no worktree removal was issued"));
+    // #17918: only this form names paths on retry, and it still tells the
+    // operator to list and inspect what remains first.
+    assert_eq!(report.request, RecoverRequest::WorktreeDiscard);
+    let summary = report.failure_summary().unwrap();
+    assert!(summary.contains("no worktree removal was issued"), "{summary}");
+    assert!(summary.contains("run the listing form again"), "{summary}");
+    assert!(summary.contains("paths not removed"), "{summary}");
+    assert!(
+        summary.contains("name with --worktree only paths that still exist"),
+        "{summary}"
+    );
+    assert!(!summary.contains("retry the"), "{summary}");
     let engine = env.engine();
     let removals: Vec<_> = engine
         .calls
@@ -2551,11 +2577,31 @@ fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
                 report.clones[0].discarded == ["topic"],
                 supported && action == RecoverAction::Discard
             );
+            // #17918: either way the advice is the branch action's own, and
+            // names the withholding when there was one.
+            assert_eq!(
+                report.request,
+                if action == RecoverAction::Publish {
+                    RecoverRequest::Publish
+                } else {
+                    RecoverRequest::BranchDiscard
+                }
+            );
+            let summary = report.failure_summary().unwrap();
+            let retried = if action == RecoverAction::Publish {
+                "the publish"
+            } else {
+                "the discard with the same branch scope"
+            };
+            assert!(!summary.contains("--worktree"), "{summary}");
             if supported {
                 assert!(report.withheld_branch_actions.is_empty());
+                assert!(summary.ends_with(&format!("then retry {retried}")), "{summary}");
+                assert!(!summary.contains("only listed"), "{summary}");
             } else {
                 assert_eq!(report.withheld_branch_actions, [second.url.as_str()]);
-                assert!(report.failure_summary().unwrap().contains("only listed"));
+                assert!(summary.ends_with(&format!("before retrying {retried}.")), "{summary}");
+                assert!(summary.contains("only listed"), "{summary}");
             }
         }
     }

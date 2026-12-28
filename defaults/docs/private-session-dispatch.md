@@ -273,11 +273,16 @@ with one error that names nothing:
 - the failed clone is named by repository and clone path with its cause —
   `alice: clone <repository> at <path> could not be recovered: <error>` — and
   the command exits non-zero (`N clone(s) could not be recovered`). `--json`
-  prints the whole report with a `failed` array beside `clones` (except for
-  a refused `--discard --worktree` check, below);
+  prints the whole report with a `failed` array beside `clones` and the form
+  that ran as `request` (except for a refused `--discard --worktree` check,
+  below);
 - a failed clone is never taken for clean or done: a scoped action that acted
   nowhere in the clones that answered is reported as that failure, not as
-  "no clone has unpublished commits on the named branches".
+  "no clone has unpublished commits on the named branches";
+- the closing line's retry advice names the form that ran (#17918). A listing
+  asks to inspect each failed clone and retry the listing; a publish or a
+  branch-scoped discard asks to list again and retry that action, naming any
+  withheld branch action. Only `--discard --worktree` advises naming paths.
 
 `--discard --worktree <path>` keeps its guarantee: when any clone cannot say
 what it owns, nothing is removed. Every clone is still asked, so one run names
