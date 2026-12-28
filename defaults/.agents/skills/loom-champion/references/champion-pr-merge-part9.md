@@ -88,6 +88,11 @@ if [ -n "${CRITERION3_WAIVER_ID:-}" ]; then
 elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
   # #16712: admitted by the protected-merge safeguards, not waived by a class.
   CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
+elif [ "${CF_HANDOFF:-0}" = 1 ]; then
+  # #18013: a critical-file FAIL the operator released at this head. The release is
+  # the record; never claim "No critical files modified" for a PR the criterion held.
+  CRITICAL_BULLET="Critical-file check (#3) FAILED, hold released by the operator at \`$CF_HANDOFF_SHA\` (#9016) — merging pinned to that head (#18013)
+<!-- champion:critical-file-release head=$CF_HANDOFF_SHA -->"
 else
   CRITICAL_BULLET="No critical files modified"
 fi
@@ -170,6 +175,8 @@ fi
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
+
+**Released critical-file handoff (#13321, #18013)**: when the tick printed `CF-RELEASED-HANDOFF pr=N head=<sha> mode=<queue|direct>`, prefix this block with `CF_HANDOFF=1 CF_HANDOFF_SHA=<sha>` (without them the handoff guards below are inert). The operator released *that* head: the block pins both the queue handoff and the direct merge to it, refuses a head that moved since the tick, and never takes an older daemon's compat path. In `queue` mode only the queue merges it; in `direct` mode `merge-pr.sh --expected-head <sha>` does.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
 
@@ -192,8 +199,8 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
-# #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
-elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
+# #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
+elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
 HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
 [ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
@@ -201,10 +208,9 @@ QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
   --approved-sha "$HEAD_SHA" 2>"$QE"); QRC=$?; QWHY=$(head -n1 "$QE"); rm -f "$QE"
 MERGE_RC=0; QCOMPAT=
 case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) [ "$QRC" -eq 0 ] || MERGE_RC=7 ;; *) MERGE_RC=7 ;; esac
-# #13321: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) goes ONLY to the queue; direct/compat never merges it.
-if [ "${CF_HANDOFF:-0}" = 1 ]; then
-  case "${QOUT%%$'\n'*}" in LOOM-MERGE-QUEUE-DIRECT*) MERGE_RC=7; echo "CHAMPION-HANDOFF-NOT-QUEUE pr=$PR_NUMBER: critical-file release is the operator's merge in direct mode" ;; esac
-fi
+# #13321/#18013: a released critical-file PR (CF_HANDOFF=1, pinned to CF_HANDOFF_SHA) takes
+# only the protocol's own answer: the queue merges it on a queue outcome, `merge-pr.sh
+# --expected-head` below on a proven DIRECT. An older daemon's compat path never merges it.
 # #10628: a daemon without `step` merges directly only on PROVEN direct mode:
 # its own `mode` says direct, or it predates merge modes (no `merge-queue`).
 case "$QRC|$QOUT|$QWHY" in
@@ -229,6 +235,8 @@ esac
 fi
 
 # Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.
+# #18013: a direct handoff merges pinned to the released head, nothing else (the same pin `--approved-sha` took above).
+[ "${CF_HANDOFF:-0}" != 1 ] || EXPECTED_HEAD=$CF_HANDOFF_SHA
 [ "$MERGE_RC" -eq 0 ] && { \
   ./.loom/scripts/merge-pr.sh "$PR_NUMBER" --auto ${EXPECTED_HEAD:+--expected-head "$EXPECTED_HEAD"} || MERGE_RC=$?; }
 

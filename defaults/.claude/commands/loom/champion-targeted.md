@@ -115,13 +115,21 @@ default.
 | Outcome | When |
 |---|---|
 | `merged` | Step 3 printed `CHAMPION-MERGE-OUTCOME pr=N rc=0` |
-| `held` | Champion's hold (`loom:blocked`) binds (Health Pass ran) and the pass did not print `CHAMPION-HOST-CHECKOUT-REQUIRED`, or Janitor Part 1 / Step 3 exit 10 (`CHAMPION-HOLD-SKIP`) skipped a park |
+| `held` | Champion's hold (`loom:blocked`) binds (Health Pass ran) and the pass did not print `CHAMPION-HOST-CHECKOUT-REQUIRED`, or Janitor Part 1 / Step 3 exit 10 (`CHAMPION-HOLD-SKIP`) skipped a park. Also a released critical-file hold the tick answered **Waiting for a Person** (#18013): no label stands, but the merge is gated on a person just the same |
 | `rejected` | A criterion failed and the PR Rejection Workflow ran (Janitor, stale route, CI) |
 | `skipped` | A stop **before Step 2** (facts unread, Janitor exit 3 / 11, `mergeable` UNKNOWN): nothing evaluated far enough to merge, no writes. Carries `reason=`. Also the ratification tick's `CHAMPION-RATIFICATION-UNREAD` (#17032), with `reason=facts_unread` **even where `loom:blocked` stands**: a daemon older than the handoff cannot read the keys, and `held` there would climb the ladder at a head no capable host has read |
 | `requeued` | A Step 3 exit 3, 4, 5, 7, 9 (`CHAMPION-PIN-MISSING`): not merged, still approved, no "Merge Failed". Carries `reason=` from the gate table above. Also a protected merge met in a private seat (`CHAMPION-HOST-CHECKOUT-REQUIRED`), with `reason=host_checkout_required` |
 | `head-moved` | `merge-pr.sh` exit **8**: the head is no longer `EVALUATED_SHA`. Not a failure: post no "Merge Failed", leave the labels; the next step evaluates the new head |
 | `failed` | Exit 1 (Error Handling's "Merge Failed" comment), or no `CHAMPION-MERGE-OUTCOME` line (its "No exit code at all") |
 | `not-eligible` | Step 1 |
+
+**A released critical-file PR on handoff (#13321, #18013)** is an ordinary merge
+candidate from the tick on: when a remaining criterion stops it (CI pending,
+`mergeable` `UNKNOWN`), it takes that stop's ordinary outcome — `requeued` with
+`reason=ci_pending` or `mergeable_unknown`, never `held` — so the release does
+not climb the hold ladder and the next step is drawn when CI concludes. Only the
+tick's **Waiting for a Person** answer (a release whose comment named a standing
+authorization no class confirms) ends `held` with the label absent.
 
 **Never re-read the head and retry the merge** inside the step: the retry is
 the next step, after a fresh evaluation.

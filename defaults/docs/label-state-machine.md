@@ -296,8 +296,14 @@ gh pr edit <N> --remove-label "loom:blocked"
   `champion:critical-file-release-respected` marker, and does not re-apply the
   label. A push that changes the diff re-arms the hold; a head move across which
   the PR's own change is *provably* unchanged (`loom-daemon forge
-  verdict-equivalent`) does not. See `champion-critical-file-hold.md` and
-  `critical-file-hold.md`.
+  verdict-equivalent`) does not. Champion then merges the released PR itself on
+  its next pass, pinned to the released head — through the merge queue on a
+  `merge-queue` repo (#13321), directly elsewhere (#18013) — so the second
+  command above is optional. The one release it does not merge is a comment
+  that names a standing authorization no class confirms: that one waits for a
+  person (`merge-pr.sh <N> --release-hold`), is acknowledged as such, and is
+  listed on the census's `Released holds waiting on a person` line. See
+  `champion-critical-file-hold.md` and `critical-file-hold.md`.
 - **Merge-risk hold** (the `merge-risk` criterion): your removal (a human `unlabeled` event
   after the hold) **releases** it (#11416). Champion merges it on its next tick
   unless it finds a concern the hold did not name (the `critical-files`, `mergeable`, `recency` and `ci-green` criteria still apply),

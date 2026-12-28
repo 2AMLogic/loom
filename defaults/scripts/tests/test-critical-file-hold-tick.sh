@@ -31,6 +31,13 @@
 # the recorded critical-file release. Once dispatched, the tick re-arms the
 # hold at the current head or hands the carried release to the queue.
 #
+# #18013: the handoff is no longer queue-only. A released PR on a direct-mode
+# repo is handed off too (Step 3 then merges it pinned to the released head), a
+# release whose comment names a standing authorization no class confirms is
+# acknowledged as waiting for a person — never "Released by Operator", never
+# handed off — and an acknowledgement written before the rule records that basis
+# once. Step 3's half: test-champion-merge-queue-step-no-fallthrough.sh.
+#
 # Usage: ./.loom/scripts/tests/test-critical-file-hold-tick.sh
 
 set -uo pipefail
@@ -183,6 +190,8 @@ case "\$first" in
   *) kind=other ;;
 esac
 equiv=\$(printf '%s\n' "\$body" | sed -n 's/.*hold-equivalence kind=\([a-z-]*\).*/\1/p')
+# #18013: the same first line, but the body says it waits for a person.
+grep -q 'release-basis state=authorization-uncovered' <<<"\$body" && kind=waiting
 grep -q 're-armed' <<<"\$body" && kind="\$kind(rearm)"
 echo "COMMENT:\$kind\${equiv:+:\$equiv}" >>"\$S/writes"
 why=\$(printf '%s\n' "\$body" | sed -n 's/.*Why: //p' | head -1)
@@ -448,7 +457,7 @@ check "COMMENT:hold(rearm);LABEL+:loom:blocked" "$WRITES" "a new head that is no
 check "no" "$(handoff "$D")" "re-armed at a moved head: no handoff"
 tick; check "no" "$(handoff "$D")" "label back on: still no handoff"
 
-echo "--- #13321: unreleased, untrusted, shared-label and direct cases never hand off ---"
+echo "--- #13321: unreleased, untrusted and shared-label cases never hand off ---"
 reset "$A"; echo queue >"$T/qmode"; tick; tick
 check "no" "$(handoff "$A")" "held, never released: no handoff"
 reset "$A"; echo queue >"$T/qmode"; tick; operator_release; tick; operator_reassert; tick
@@ -462,13 +471,105 @@ tick; check "no" "$(handoff "$B")" "genuine release but trust filter down: defer
 reset "$A"; echo queue >"$T/qmode"; comment_as "$BOT" "As the notice said:
 > $forged"
 tick; check "no" "$(handoff "$A")" "quoted release marker: no handoff"
-reset "$A"; tick; operator_release; tick
-check "no" "$(handoff "$A")" "direct-mode repo: released PR is not handed off (operator merges)"
-grep -q 'merge-pr.sh' "$T/comments.json"; check 0 "$?" "direct mode: release comment still points at merge-pr.sh"
-reset "$A"; echo broken >"$T/qmode"; tick; operator_release; tick
-check "no" "$(handoff "$A")" "mode unreadable: fails closed to direct, no handoff"
 reset "$A"; echo queue >"$T/qmode"; tick PASS
 check "no" "$(handoff "$A")" "PASS (no critical file): the tick emits no handoff"
+
+echo "--- #18013: a released critical-file PR on a direct-mode repo is merged by Champion ---"
+# The 2026-12-28 stall: a release at the held head, CI green, approved, mergeable,
+# and nothing merged it for days because the release "handed the merge to the operator".
+reset "$A"; tick
+check "no" "$(handoff "$A")" "direct-mode repo, held: no handoff"
+grep -q 'Elsewhere Champion merges it on its next pass' "$T/comments.json"; check 0 "$?" "the hold notice says a release is merged by Champion in direct mode too"
+operator_release
+tick; check "COMMENT:released:same-head" "$WRITES" "label removed at the held head: release acknowledged once, label not re-added"
+check "yes" "$(handoff "$A")" "release at the current head: handoff pinned to the released head"
+grep -q "^CF-RELEASED-HANDOFF pr=$PR head=$A mode=direct" <<<"$OUT"; check 0 "$?" "the handoff names direct mode"
+grep -q 'This repo merges directly, so Champion merges it on its next pass' "$T/comments.json"; check 0 "$?" "release comment says Champion merges it, pinned to the head"
+check "absent" "$(label)" "loom:blocked stays off"
+tick; check "yes" "$(handoff "$A")" "repeat tick at the released head: handoff persists"
+check "" "$WRITES" "and nothing more is written"
+push "$B"; tick
+check "yes" "$(handoff "$B")" "tree-identical head move: carried by equivalence, handoff at the new head"
+push "$D"; tick
+check "COMMENT:hold(rearm);LABEL+:loom:blocked" "$WRITES" "a new head that is not equivalent re-arms the hold"
+check "no" "$(handoff "$D")" "re-armed at a moved head: no handoff"
+reset "$A"; tick; operator_release; tick; operator_reassert; tick
+check "no" "$(handoff "$A")" "operator re-added loom:blocked on a direct repo: no handoff"
+reset "$A"; tick; operator_release; tick; push "$B"; touch "$T/trust_down"
+tick; check "no" "$(handoff "$B")" "direct repo, trust filter down: deferred, no handoff"
+check "" "$WRITES" "and nothing written"
+reset "$A"; echo broken >"$T/qmode"; tick; operator_release; tick
+check "no" "$(handoff "$A")" "mode unreadable: fails closed, no handoff"
+grep -qF 'Merge with `./.loom/scripts/merge-pr.sh' "$T/comments.json"; check 0 "$?" "mode unreadable: release comment points the operator at merge-pr.sh"
+
+echo "--- #18013: a release naming a standing authorization no class confirms is not a person's decision ---"
+# The shape `/fleet:decide --yolo` posted on 2026-12-18 and 2026-12-20, under a
+# person's account, for PRs the named class did not cover.
+CITES="clear the hold — the standing authorization \`locked-deps-only\` in \`champion.standingAuthorizations\` covers this critical-file hold; auto-selected under \`--yolo\`, not an operator ruling."
+BASIS='<!-- champion:release-basis state=authorization-uncovered -->'
+reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; tick
+check "COMMENT:waiting:same-head" "$WRITES" "direct repo: acknowledged as waiting for a person, label not re-added"
+check "no" "$(handoff "$A")" "no handoff: Champion merges nothing on a named authorization that does not cover the PR"
+grep -qF "$BASIS" "$T/comments.json"; check 0 "$?" "the acknowledgement carries the basis marker"
+grep -q 'Released by Operator' "$T/comments.json"; check 1 "$?" "and is never reported as the operator's release"
+grep -qF "./.loom/scripts/merge-pr.sh $PR --release-hold" "$T/comments.json"; check 0 "$?" "it names the one audited command that merges this head"
+tick; check "" "$WRITES" "repeat tick: the waiting notice posts once"
+check "no" "$(handoff "$A")" "and still no handoff"
+comment_as rjwalters "clear the hold — I read the diff myself at this head; merge it."
+tick; check "yes" "$(handoff "$A")" "a later release instruction naming no authorization is a person's decision: handoff"
+reset "$A"; echo queue >"$T/qmode"; tick; operator_release; comment_as rjwalters "$CITES"; tick
+check "COMMENT:waiting:same-head" "$WRITES" "queue repo: the same waiting notice"
+check "no" "$(handoff "$A")" "nothing handed to the queue either"
+reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; operator_reassert; tick
+check "LABEL+:loom:blocked" "$WRITES" "label re-added after a citing release: the hold stands"
+check 0 "$(jq '[.[] | select(.body | contains("release-basis state=authorization-uncovered"))] | length' "$T/comments.json")" "and no waiting notice was posted"
+reset "$A"; tick; operator_release; comment_as "$BOT" "$CITES"; tick
+check "COMMENT:released:same-head" "$WRITES" "a [bot]'s citing comment is nobody's basis: ordinary acknowledgement"
+check "yes" "$(handoff "$A")" "and the release hands off as a decision"
+reset "$A"; comment_as rjwalters "$CITES"; tick; operator_release; tick
+check "COMMENT:released:same-head" "$WRITES" "a citing comment posted BEFORE the hold is ignored"
+check "yes" "$(handoff "$A")" "and the release hands off as a decision"
+reset "$A"; comment_as outsider "$CITES"; tick; operator_release; tick
+check "COMMENT:released:same-head" "$WRITES" "an untrusted citing comment is ignored"
+check "yes" "$(handoff "$A")" "and the release hands off as a decision"
+reset "$A"; tick; operator_release
+comment_as rjwalters "Does the locked-deps-only standing authorization cover this? Asking before I decide."
+tick
+check "COMMENT:released:same-head" "$WRITES" "a question that mentions an authorization is no release instruction: ordinary acknowledgement"
+check "yes" "$(handoff "$A")" "and the release hands off as a decision"
+reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; tick; push "$B"; tick
+check "COMMENT:waiting:tree" "$WRITES" "a tree-identical move after a citing release: carried, still waiting"
+check "no" "$(handoff "$B")" "no handoff at the carried head"
+grep -qF "hold-state head=$B -->" "$T/comments.json" && grep -qF "$BASIS" "$T/comments.json"; check 0 "$?" "the carried acknowledgement records the new head beside the basis marker"
+push "$D"; tick
+check "COMMENT:hold(rearm);LABEL+:loom:blocked" "$WRITES" "a real change after a citing release re-arms the hold like any other"
+reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"
+STANDING_AUTH_WHY="class 'locked-deps-only': locked-deps-only verb did not clear the PR" tick
+check "COMMENT:waiting:same-head" "$WRITES" "the evaluator's output changes nothing about the outcome"
+jq -e '[.[] | select(.body | contains("Its reason:
+
+class '"'"'locked-deps-only'"'"': locked-deps-only verb did not clear the PR"))] | length == 1' "$T/comments.json" >/dev/null; check 0 "$?" "but the waiting notice quotes its reason"
+
+echo "--- #18013: an acknowledgement written before the rule gets its basis recorded once ---"
+# The two live PRs on 2026-12-28: the release comment cited a class, and the
+# acknowledgement then in force said "Released by Operator" with no basis marker.
+legacy_release() {
+    comment_as "$BOT" "<!-- champion:critical-file-hold -->
+<!-- champion:hold-state head=$A -->
+**Champion: Holding for Human Merge — Critical File**"
+    comment_as rjwalters "$CITES"
+    comment_as "$BOT" "<!-- champion:critical-file-release-respected -->
+<!-- champion:hold-state head=$A -->
+**Champion: Critical-File Hold Released by Operator (#9016)**
+
+Merge with \`./.loom/scripts/merge-pr.sh $PR\`."
+}
+reset "$A"; legacy_release; tick
+check "COMMENT:waiting:same-head" "$WRITES" "released at this head by an acknowledgement with no basis marker: the waiting notice is posted once"
+check "no" "$(handoff "$A")" "and nothing hands off"
+tick; check "" "$WRITES" "the next tick writes nothing"
+reset "$A"; legacy_release; operator_reassert; tick
+check "" "$WRITES" "label back on: no waiting notice"
 
 echo "--- #16798: recorded critical-file release — once the step is dispatched, the tick leaves a record ---"
 # What the PR carried on 2026-12-04, as the daemon's step_dispatch tests

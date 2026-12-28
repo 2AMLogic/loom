@@ -26,9 +26,12 @@ A pre-#11861 hold still on `loom:operator` (not yet migrated by `labels migrate
 
 **A hand-released hold is listed, not dropped (#11416).** A merge-risk hold
 whose `loom:blocked` a human removed is released (precheck (e)) and merges
-next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one waits for the
-protected-merge safeguards, or for the operator when `forge grant-widening` finds a grant widening
-(`champion-critical-file-hold.md`, #9016, #16712); a ratification
+next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` criteria block it; a critical-file one merges
+next tick too, pinned to the released head (#13321, #18013) — unless its release
+comment named a standing authorization no class confirms, in which case it
+**waits for a person** and is listed on the `Released holds waiting on a person`
+line (#18013), keyed on the `champion:release-basis state=authorization-uncovered`
+marker its acknowledgement carries; a ratification
 one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
 it, so `RELEASED` keys on its latest marker being
@@ -120,6 +123,7 @@ echo "Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting
 # failed candidate or comment page discards the partial list and raises
 # HELD_STRUCTURAL_UNAVAILABLE (#14011).
 RELEASED=""
+RELEASED_WAITING=""   # #18013: of RELEASED, the ones whose release named a standing authorization no class confirms — Champion merges none of them
 RELEASED_OK=1
 RELEASED_CANDIDATES=""
 RELEASED_PAGE=1
@@ -166,7 +170,14 @@ if [ "$RELEASED_OK" = 1 ]; then
       break
     fi
     case "$RELEASED_MATCH" in
-      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR" ;;
+      true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
+             # #18013: the release acknowledgement's basis marker (champion-critical-file-hold.md). A
+             # released critical-file PR is merged by Champion's next pass unless its release
+             # comment named a standing authorization no class confirms: then a person must merge
+             # it, and this is the line they find it on.
+             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e 'any(.[]; (.body // "") | contains("<!-- champion:release-basis state=authorization-uncovered -->"))' >/dev/null 2>&1; then
+               RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
+             fi ;;
       false) ;;
       *)     RELEASED_OK=0; break ;;
     esac
@@ -175,17 +186,30 @@ fi
 if [ "$RELEASED_OK" != 1 ]; then
   HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
   RELEASED=""   # never echo a failed read's partial list
+  RELEASED_WAITING=""
 fi
 echo "Released holds, not yet merged: ${RELEASED:-none}"
+echo "Released holds waiting on a person: ${RELEASED_WAITING:-none}"
 ```
 
 **Report it even when it is zero** — the command above already emits
 `Merge-risk holds: 0 open PR(s) — 0 conflicting, 0 out at Doctor, oldest 0d` for
-an empty set (and `Released holds, not yet merged: none`); copy both verbatim rather than omitting them. A line that
+an empty set (and `Released holds, not yet merged: none`, `Released holds
+waiting on a person: none`); copy them verbatim rather than omitting them. A line that
 only appears when something is wrong is a line nobody learns to read; the point
 is that a *growing* pile shows up in the ordinary summary. Never state these
 numbers from memory or a previous pass — run the query in the pass you report
 it in.
+
+**A released critical-file PR merges by itself (#18013).** Since the handoff
+covers direct-mode repositories, a release at the current head is merged by
+Champion's next pass; the two `Released` lines are what is left. `not yet
+merged` names a PR whose merge is still pending (a queue, or a remaining
+criterion not yet green); `waiting on a person` names one Champion will never
+merge on its own — a release whose comment cited a standing authorization that
+does not cover the PR — and is the operator's queue: each needs
+`./.loom/scripts/merge-pr.sh <N> --release-hold` or a re-applied
+`loom:blocked`.
 
 ### Per-PR Digest (durable across passes, #6851)
 
@@ -514,6 +538,7 @@ to, and it is **not a work item**: do not curate, build, or promote it.
 **Last updated**: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 **Aggregate**: Merge-risk holds: $HELD_COUNT open PR(s) — $HELD_CONFLICTING conflicting ($HELD_ROTTING rotting >=${ROT_THRESHOLD_DAYS}d, $HELD_CONFLICTING_CLEAN clean), $HELD_AT_DOCTOR out at Doctor, oldest ${OLDEST_DAYS}d${HELD_NOTE}
 **Released, not yet merged**: ${RELEASED:-none}
+**Released, waiting on a person**: ${RELEASED_WAITING:-none}
 ${DIGEST_DEGRADED_NOTE:+
 $DIGEST_DEGRADED_NOTE
 }

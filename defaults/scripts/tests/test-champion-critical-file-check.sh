@@ -984,6 +984,15 @@ OUT=$(render_bullet "" "" "")
 assert_eq "No critical files modified" "$OUT" "no waiver keeps the unchanged text"
 assert_not_contains "$OUT" "champion:critical-file-waiver" "no waiver emits no marker"
 
+# #18013: a released critical-file FAIL that reached Step 2 (the tick's handoff)
+# records the release; it never claims no critical file was modified.
+OUT=$( CRITERION3_WAIVER_ID="" CRITERION3_WAIVED_FILES="" CRITERION3_PROTECTED_FILES="" \
+       CF_HANDOFF=1 CF_HANDOFF_SHA=0123456789abcdef0123456789abcdef01234567 \
+       eval "$BULLET_BLOCK"; printf '%s' "$CRITICAL_BULLET" )
+assert_contains "$OUT" 'hold released by the operator at `0123456789abcdef0123456789abcdef01234567`' "handoff bullet names the released head"
+assert_contains "$OUT" '<!-- champion:critical-file-release head=0123456789abcdef0123456789abcdef01234567 -->' "handoff bullet carries the machine-readable marker"
+assert_not_contains "$OUT" "No critical files modified" "a handoff never claims no critical files"
+
 assert_doc_contains "$CHAMPION_MD" '- $CRITICAL_BULLET' "the pre-merge comment template renders the bullet from CRITERION3_WAIVER_*"
 assert_doc_lacks "$CHAMPION_MD" '- No critical files modified' "the pre-merge comment no longer hardcodes the no-critical-files bullet"
 
