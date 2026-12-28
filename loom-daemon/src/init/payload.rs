@@ -606,7 +606,7 @@ pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncR
     let compat = resync_gate(&installed, daemon)?;
     match pending_resync(&metadata) {
         None => Ok(compat),
-        Some(Value::String(s)) => match Version::parse(&s) {
+        Some(Value::String(s)) => match Version::parse(s) {
             Some(v) if v > daemon.running => Err(ResyncRefusal::PendingAheadOfDaemon {
                 pending: v,
                 running: daemon.running,

@@ -1347,7 +1347,7 @@ fn a_squashed_floor_pull_request_leaves_the_file_resync_available() {
     let message = format!("{}\n\n{}", pr["title"].as_str().unwrap(), pr["body"].as_str().unwrap());
 
     // Land exactly what the forge would squash from the PR title and body.
-    git(&fx.seed, &["fetch", "origin", branch]);
+    git(&fx.seed, &["fetch", "origin", "--", branch]);
     git(&fx.seed, &["merge", "--squash", "FETCH_HEAD"]);
     git(&fx.seed, &["commit", "-m", &message]);
     git(&fx.origin, &["config", "core.hooksPath", "/dev/null"]);
