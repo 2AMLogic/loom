@@ -1096,6 +1096,9 @@ pub enum RoleTickResult {
     SkippedLoad,
     /// Skipped pre-spawn: a queue-gated role's work queue was empty (#9391).
     SkippedQueueEmpty,
+    /// Skipped pre-spawn: a Champion or Guide queue another host already
+    /// passed over, or is passing over, unchanged (#18026).
+    SkippedQueueUnchanged,
     /// Not reached this tick: a host-level limit (ceiling, role budget)
     /// stopped the round-robin walk before this repo's turn, so its next
     /// chance is a later tick (#12084).

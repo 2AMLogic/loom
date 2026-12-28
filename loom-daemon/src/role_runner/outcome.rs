@@ -5,6 +5,7 @@
 //! module. Re-exported from `role_runner`, so
 //! `crate::role_runner::RoleTickOutcome` is unchanged for every caller.
 
+use super::fleet_pass::PassSkip;
 use super::ModelRuntimeMismatch;
 
 /// Which credential source a pre-spawn pool gate consulted (Issue #8408).
@@ -309,6 +310,9 @@ pub enum RoleTickOutcome {
     /// operator: the next tick re-checks, and a listing *error* never
     /// produces this (the gate fails open and dispatches).
     QueueEmpty,
+    /// A Champion or Guide pass another host made, or is making, for the
+    /// same queue (#18026, [`super::fleet_pass`]): no agent spawned.
+    QueueUnchanged(PassSkip),
 }
 
 impl RoleTickOutcome {
@@ -316,6 +320,19 @@ impl RoleTickOutcome {
     #[must_use]
     pub fn is_success(&self) -> bool {
         matches!(self, Self::Success)
+    }
+
+    /// Whether the queue made the tick unnecessary, with no agent spawned.
+    #[must_use]
+    pub fn queue_skip(&self) -> bool {
+        matches!(self, Self::QueueEmpty | Self::QueueUnchanged(_))
+    }
+
+    /// Whether a successful pass elsewhere stands for this one (#18026), so
+    /// this host's quiet ceiling is satisfied. A pass still in flight is not.
+    #[must_use]
+    pub fn done_by_fleet(&self) -> bool {
+        matches!(self, Self::QueueUnchanged(PassSkip::Completed))
     }
 
     /// True only for a [`Self::PoolExhausted`] skip of the **Claude** token
