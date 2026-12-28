@@ -1300,6 +1300,12 @@ pub(super) struct RecoverySession<'a> {
     pub(super) id: &'a str,
 }
 
+pub(super) struct RecoveryFailure {
+    pub(super) error: anyhow::Error,
+    /// A failed Docker client can leave the worker running in the container.
+    pub(super) completion_unknown: bool,
+}
+
 /// Drive one clone's `private-workspace recover` verb under the job's auth
 /// context (#14030): the exec carries the same repository-scoped credential
 /// env as preparation, so a publish pushes only through that clone's helper.
@@ -1311,7 +1317,7 @@ pub(super) fn recover_target(
     branches: &[String],
     worktrees: &[PathBuf],
     auth: &forge_auth::ExecAuth,
-) -> Result<RecoverOutcome> {
+) -> Result<RecoverOutcome, RecoveryFailure> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", target.repository);
     let issue_flag = issue.map(|n| n.to_string());
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
@@ -1351,8 +1357,15 @@ pub(super) fn recover_target(
     }
     let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context(
         "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
-    )?;
-    let result: Value = serde_json::from_str(&output)
+    ).map_err(|error| RecoveryFailure { error, completion_unknown: true })?;
+    recovery_reply(&output, action).map_err(|error| RecoveryFailure {
+        error,
+        completion_unknown: false,
+    })
+}
+
+fn recovery_reply(output: &str, action: RecoverAction) -> Result<RecoverOutcome> {
+    let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");

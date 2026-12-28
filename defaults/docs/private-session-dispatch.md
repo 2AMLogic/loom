@@ -267,7 +267,9 @@ that does not answer the protocol, an unusable reply) no longer ends the walk
 with one error that names nothing:
 
 - recovery still reports the other clones. After a failure it continues branch
-  actions only if the running worker confirms it checks the clone's identity;
+  actions only if the running worker confirms it checks the clone's identity.
+  If the Docker client lost the exec, the host also checks that the same
+  container is running and idle before sending another publish or discard;
 - the failed clone is named by repository and clone path with its cause —
   `alice: clone <repository> at <path> could not be recovered: <error>` — and
   the command exits non-zero (`N clone(s) could not be recovered`). `--json`
@@ -299,10 +301,11 @@ On a current image, the worker checks the clone's `origin` against its
 registration before reading its branches. Publishing also requires that
 repository to be its only push destination. On an older image, branch
 actions up to the first failure use the worker's existing checks. After a
-failure, if the host cannot confirm support for the origin checks, it only
-lists the remaining clones. The report names each repository whose branch
-action was withheld (`withheld_branch_actions` in JSON). Update the session
-image and review the listing before retrying.
+failure, if the host cannot confirm support for the origin checks or cannot
+prove the seat idle after a lost exec, it only lists the remaining clones.
+The report names each repository whose branch action was withheld
+(`withheld_branch_actions` in JSON). Check the session image, wait for the
+seat to be idle and review the listing before retrying.
 
 A clone is read only when its location and its `.git` are real directories with
 no symlinks in the Git metadata, and Git resolves it to itself; anything else is

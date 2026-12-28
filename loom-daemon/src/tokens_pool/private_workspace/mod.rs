@@ -605,8 +605,8 @@ pub struct RecoverReport {
     /// in the walk failed (#17868).
     #[serde(default)]
     pub withheld: Vec<String>,
-    /// Repositories listed after a failure because the worker could not confirm
-    /// it checks clone identity before a branch action.
+    /// Repositories listed after a failure when the host could not confirm
+    /// the worker's identity checks or that the seat was running and idle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld_branch_actions: Vec<String>,
 }
@@ -620,8 +620,8 @@ impl RecoverReport {
             if !self.withheld_branch_actions.is_empty() {
                 return format!(
                     "{} clone(s) could not be recovered (see above). Later clones were only \
-                     listed. Update the session image and run `accounts session recover {}` \
-                     before retrying the branch action.",
+                     listed. Check the session image, wait for the seat to be idle and run \
+                     `accounts session recover {}` before retrying the branch action.",
                     self.failed.len(),
                     self.account
                 );

@@ -2495,6 +2495,9 @@ fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
             let recorded = calls.clone();
             let _wrap = docker::fake::install(Box::new(move |args| {
                 let mut engine = engine.borrow_mut();
+                if args.first() == Some(&"top") {
+                    recorded.borrow_mut().push("idle check");
+                }
                 if args.contains(&"capabilities") {
                     assert_eq!(args[1], CONTAINER_ID);
                     recorded.borrow_mut().push("probe");
@@ -2537,7 +2540,7 @@ fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
                 "discard"
             };
             let last = if supported { requested } else { "list" };
-            assert_eq!(*calls.borrow(), [requested, "probe", last]);
+            assert_eq!(*calls.borrow(), ["idle check", requested, "probe", last]);
             assert_eq!(report.clones[0].repository, second.url);
             assert_eq!(report.failed.len(), 1);
             assert_eq!(
@@ -2553,6 +2556,79 @@ fn branch_recovery_after_a_refusal_requires_worker_support_before_dispatch() {
             } else {
                 assert_eq!(report.withheld_branch_actions, [second.url.as_str()]);
                 assert!(report.failure_summary().unwrap().contains("only listed"));
+            }
+        }
+    }
+}
+
+/// Losing the Docker client can leave the worker running. Even a current
+/// image must prove the same seat idle before the next branch mutation.
+#[test]
+#[serial]
+fn branch_recovery_rechecks_idle_after_a_lost_exec() {
+    for action in [RecoverAction::Publish, RecoverAction::Discard] {
+        for seat in ["busy", "idle", "stopped", "unreachable"] {
+            let (env, second) = two_clone_recovery_session();
+            let engine = env.engine.clone();
+            let container = env.config.container.clone();
+            let _wrap = docker::fake::install(Box::new(move |args| {
+                let mut engine = engine.borrow_mut();
+                if args == ["inspect", CONTAINER_ID] && seat == "unreachable" {
+                    engine.handle(args)?;
+                    bail!("cannot inspect container");
+                }
+                if args.contains(&"recover") {
+                    if addressed_slug(args).is_none() {
+                        if seat == "busy" {
+                            engine
+                                .processes
+                                .get_mut(&container)
+                                .unwrap()
+                                .push("loom-daemon private-workspace recover".into());
+                        } else if seat == "stopped" {
+                            engine.containers.get_mut(&container).unwrap()["State"]["Running"] =
+                                json!(false);
+                        }
+                        bail!("lost Docker connection");
+                    }
+                    assert!(engine
+                        .calls
+                        .iter()
+                        .any(|call| call == &["inspect", CONTAINER_ID]));
+                    if matches!(seat, "busy" | "idle") {
+                        let tops: Vec<_> = engine
+                            .calls
+                            .iter()
+                            .filter(|call| call[0] == "top")
+                            .collect();
+                        assert_eq!(tops.len(), 2);
+                        assert_eq!(tops[1][1], CONTAINER_ID);
+                    }
+                    let mut reply = branch_recovery_reply(args, true);
+                    reply["recover_checks"] = json!(RECOVER_CHECKS);
+                    engine.recover_response = Some(reply.to_string());
+                }
+                engine.handle(args)
+            }));
+            let report =
+                recover_session(env.workspace.path(), "alice", action, None, &["topic".into()])
+                    .unwrap();
+            assert_eq!(report.failed.len(), 1);
+            assert_eq!(report.failed[0].repository, env.config.repository);
+            assert_eq!(report.clones[0].repository, second.url);
+            let calls = &env.engine().calls;
+            let sibling = calls
+                .iter()
+                .find(|call| call.iter().any(|arg| arg == &second.url))
+                .unwrap();
+            let mutated = sibling
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--publish" | "--discard"));
+            assert_eq!(mutated, seat == "idle", "{seat}: {sibling:?}");
+            if seat != "idle" {
+                assert_eq!(report.withheld_branch_actions, [second.url.as_str()]);
+            } else {
+                assert!(report.withheld_branch_actions.is_empty());
             }
         }
     }

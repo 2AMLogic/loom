@@ -763,7 +763,8 @@ fn recover_lines(report: &RecoverReport) -> Vec<String> {
     for repository in &report.withheld_branch_actions {
         lines.push(format!(
             "{}: branch action withheld for {repository} after a clone failed. \
-             The worker could not confirm that it verifies the clone's registered origin",
+             The host could not confirm both a running, idle session and worker checks \
+             of the clone's registered origin",
             report.account
         ));
     }

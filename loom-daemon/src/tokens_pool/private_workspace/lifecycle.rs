@@ -1527,8 +1527,8 @@ fn warn_if_config_drifted(workspace: &Path, config: &Config) {
 /// report's `failed` list, by repository and clone path with its cause, and
 /// never taken for clean or done; the clones that answered are still reported
 /// and acted on (#17868). After a failure, branch actions continue only on
-/// an image that verifies clone identity. Worktree removal also requires
-/// every clone to have answered what it owns.
+/// an image that verifies clone identity. A lost exec also requires a fresh
+/// idle check. Worktree removal requires every clone to have answered what it owns.
 pub fn session_recover(
     workspace: &Path,
     name: &str,
@@ -1633,7 +1633,7 @@ pub fn session_recover(
                 auth,
             ) {
                 Ok(outcome) => validations.push(outcome),
-                Err(error) => refused.push(refused_clone(target, error)),
+                Err(failure) => refused.push(refused_clone(target, failure.error)),
             }
         }
         // Every clone is still asked, so one run names each that cannot say
@@ -1659,7 +1659,9 @@ pub fn session_recover(
         std::cell::LazyCell::new(|| docker::supports_checked_branch_recovery(id));
     let branch_action =
         worktrees.is_empty() && matches!(action, RecoverAction::Publish | RecoverAction::Discard);
-    for ((target, auth), mut paths) in recovery_targets.into_iter().zip(paths_by_clone) {
+    let mut withhold_branch_actions = false;
+    let mut remaining = recovery_targets.into_iter().zip(paths_by_clone).peekable();
+    while let Some(((target, auth), mut paths)) = remaining.next() {
         // The preflight's ownership answers stop holding once any clone fails:
         // no further removal is issued, and the clones left are only listed.
         if !failed.is_empty() {
@@ -1667,9 +1669,7 @@ pub fn session_recover(
         }
         let action = if !worktrees.is_empty() && paths.is_empty() {
             RecoverAction::List
-        } else if !failed.is_empty() && branch_action && !*checked_branch_recovery {
-            // A legacy host stopped here. Only let an additional branch mutation
-            // reach a worker that checks the clone's live identity.
+        } else if withhold_branch_actions {
             withheld_branch_actions.push(target.repository.clone());
             RecoverAction::List
         } else {
@@ -1677,7 +1677,15 @@ pub fn session_recover(
         };
         match docker::recover_target(&session, target, action, issue, branches, &paths, &auth) {
             Ok(outcome) => clones.push(outcome),
-            Err(error) => failed.push(refused_clone(target, error)),
+            Err(failure) => {
+                if branch_action && !withhold_branch_actions && remaining.peek().is_some() {
+                    // A capability reply proves identity checks, but a lost
+                    // client may have left the previous worker running.
+                    withhold_branch_actions = !*checked_branch_recovery
+                        || (failure.completion_unknown && !recovery_seat_idle(id));
+                }
+                failed.push(refused_clone(target, failure.error));
+            }
         }
     }
     let report = RecoverReport {
@@ -1703,6 +1711,17 @@ pub fn session_recover(
         );
     }
     Ok(report)
+}
+
+/// Reinspect the pinned container, including its current exec records. A
+/// missing, replaced or uninspectable seat cannot authorize another mutation.
+fn recovery_seat_idle(id: &str) -> bool {
+    let Ok(Some(state)) = docker::inspect_id(id) else {
+        return false;
+    };
+    state["Id"] == id
+        && reports_running(Some(&state))
+        && docker::idle(Some(&state), id).unwrap_or(false)
 }
 
 /// A clone whose recover exec refused or failed, beside the clone (#17868):
