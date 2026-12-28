@@ -112,11 +112,16 @@ the issue itself keeps its Builder step passed, as before.
 
 A listing may not say what a PR's Builder branch joins: a PR read from the
 issue listing alone has no head branch, and a partial worklist can name the
-branch but not its repository. The step is then offered unless the possible
-join could refuse it (`operator_link_unverified`): a `loom:frozen` issue
-refuses every step, an operator-held one every step but Judge and Doctor.
-Without a branch name any open issue may be the join; with one, only its
-Builder-branch issue. A confirmed fork joins nothing by branch.
+branch but not its repository. With the repository unreported, the PR is read
+as a same-repository one would be: its Builder-branch issue, and the body
+links of an untrusted author, are gated by every label rule of the step
+(frozen, hard exclusion, host skip, claim, and an operator hold on any step but
+Judge and Doctor). A step one of them would refuse passes
+`operator_link_unverified`, naming that issue. A confirmed fork adds neither.
+With no branch name at all, any open issue may be the join, and a
+`loom:frozen` or (outside Judge and Doctor) operator-held one passes the step.
+The targeted protected Judge and the Doctor-grant consumption read the same
+links.
 
 A gated review or changes-requested PR uses its own PR number in
 `eta.dispatch_state`, and so does a PR a linked or unverified hold passes,

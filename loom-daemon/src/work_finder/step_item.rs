@@ -171,7 +171,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::label_registry::Registry;
 use crate::worktree_ops::gh::LinkageKind;
-use crate::worktree_ops::linked_pr_listing::{builder_branch_issue, linked_issues};
+use crate::worktree_ops::linked_pr_listing::linked_issues;
 
 // ============================================================================
 // Labels the table names
@@ -1031,21 +1031,22 @@ fn classify_item(
     } else {
         Lane::Normal
     };
+    let possible = pr.map_or_else(BTreeSet::new, |p| possible_links(p, &inputs.repo));
     let linked_labels = LinkedIssueLabels::new(
         linked.iter().map(|i| (i.number, i.labels.as_slice())),
         pr_links,
         pr.is_some_and(|p| p.linkage_unverified),
+    )
+    .with_possible(
+        inputs
+            .issues
+            .iter()
+            .filter(|i| possible.contains(&i.number))
+            .map(|i| (i.number, i.labels.as_slice())),
     );
     let operator_on_pr = super::is_operator_hold(&pr_labels);
     let routing_opened = operator_on_pr
         && pr.is_some_and(|p| p.markers.capped_routed && p.granted_doctor(&pr_labels));
-    let holding_issue = if operator_on_pr && !routing_opened {
-        None
-    } else {
-        linked_labels
-            .operator_hold
-            .and_then(LinkedOperatorHold::held_issue)
-    };
     let direct_operator_hold = (operator_on_pr && !routing_opened)
         || (pr_links.is_none() && super::is_operator_hold(&issue_labels));
     // #18005: a linked hold waits for a person, and only a review needs no
@@ -1070,11 +1071,28 @@ fn classify_item(
         Some((state, reason)) => (state, Verdict::Pass(reason)),
         None => decided,
     };
-    let (state, verdict) = match (pr, verdict) {
-        (Some(pr), Verdict::Step(step)) if hidden_link_blocks(pr, step, &inputs.issues) => {
+    // The issue a person has to act on: the one whose rule excluded the step.
+    let mut holding_issue = match verdict {
+        Verdict::Pass(PassReason::Operator) if !operator_on_pr || routing_opened => linked_labels
+            .operator_hold
+            .and_then(LinkedOperatorHold::held_issue),
+        Verdict::Pass(PassReason::OperatorLinkUnverified) => {
+            linked_labels.unverified_issue(&inputs.host.extra_skip_labels, review_step)
+        }
+        _ => None,
+    };
+    let unnamed_blocker = match (pr, verdict) {
+        (Some(pr), Verdict::Step(_) | Verdict::Pass(PassReason::OrphanStackMarkersUnknown)) => {
+            unnamed_join_blocker(pr, review_step, &inputs.issues)
+        }
+        _ => None,
+    };
+    let (state, verdict) = match unnamed_blocker {
+        Some(number) => {
+            holding_issue = Some(number);
             (ItemState::Operator, Verdict::Pass(PassReason::OperatorLinkUnverified))
         }
-        _ => (state, verdict),
+        None => (state, verdict),
     };
     let lane = match verdict {
         Verdict::Step(Step::Builder) if state == ItemState::Blocked => Lane::Capability,
@@ -1093,12 +1111,7 @@ fn classify_item(
         hold_auth: pr.and_then(|p| p.markers.hold_auth.clone()),
         pr_review: !shared && is_review_pr(&pr_labels),
         inputs: None,
-        operator_hold_issue: match verdict {
-            Verdict::Pass(PassReason::Operator | PassReason::OperatorLinkUnverified) => {
-                holding_issue
-            }
-            _ => None,
-        },
+        operator_hold_issue: holding_issue,
         second_review: pr
             .filter(|_| {
                 state == ItemState::Held
@@ -1119,22 +1132,54 @@ fn classify_item(
     }
 }
 
-/// Whether a Builder-branch join the listing cannot rule out would refuse
-/// `step`. Without a head branch any open issue may be the join; with a branch
-/// but no head repository, only that branch's issue. A confirmed fork joins
-/// nothing by branch. A frozen issue would pass every step, an operator-held
-/// one every step but a review (#18005).
-fn hidden_link_blocks(pr: &PullInput, step: Step, issues: &[IssueInput]) -> bool {
-    let may_join = |number: u32| match pr.head_ref.as_deref() {
-        None => pr.same_repo || pr.head_repo_unknown,
-        Some(head) => pr.head_repo_unknown && builder_branch_issue(head) == Some(number),
+/// The issues `pr` links only if its unreported head repository turns out to
+/// be this one: its Builder branch's, and an untrusted author's body links.
+fn possible_links(pr: &PullInput, repo: &RepoInput) -> BTreeSet<u32> {
+    if !pr.head_repo_unknown {
+        return BTreeSet::new();
+    }
+    hidden_links(
+        &repo.slug,
+        pr.body.as_deref(),
+        pr.head_ref.as_deref(),
+        pr.author_untrusted,
+        repo.github_issue_urls,
+    )
+}
+
+/// The links of a same-repository head that a fork head would not have.
+pub(crate) fn hidden_links(
+    owner_repo: &str,
+    body: Option<&str>,
+    head_ref: Option<&str>,
+    known_untrusted: bool,
+    github_issue_urls: bool,
+) -> BTreeSet<u32> {
+    let links = |same_repo| {
+        linked_issues(owner_repo, body, head_ref, same_repo, known_untrusted, github_issue_urls)
     };
-    let review_step = matches!(step, Step::Judge | Step::Doctor);
-    issues.iter().any(|i| {
-        may_join(i.number)
-            && (has(&canonical_labels(&i.labels), FROZEN)
-                || (!review_step && super::is_operator_hold(&i.labels)))
-    })
+    let confirmed = links(false);
+    links(true)
+        .into_keys()
+        .filter(|number| !confirmed.contains_key(number))
+        .collect()
+}
+
+/// Without a head branch any open issue may be the Builder join. The lowest
+/// one that would refuse the step: a frozen issue passes every step, an
+/// operator-held one every step but a review (#18005).
+fn unnamed_join_blocker(pr: &PullInput, review_step: bool, issues: &[IssueInput]) -> Option<u32> {
+    if pr.head_ref.is_some() || !(pr.same_repo || pr.head_repo_unknown) {
+        return None;
+    }
+    issues
+        .iter()
+        .filter(|i| {
+            has(&canonical_labels(&i.labels), FROZEN)
+                || (!review_step && super::is_operator_hold(&i.labels))
+        })
+        .map(|i| i.number)
+        .min()
 }
 
 /// Live labels of the open issues linked to one item. Both step dispatch and
@@ -1143,6 +1188,9 @@ fn hidden_link_blocks(pr: &PullInput, step: Step, issues: &[IssueInput]) -> bool
 pub(crate) struct LinkedIssueLabels {
     labels: Vec<Vec<String>>,
     operator_hold: Option<LinkedOperatorHold>,
+    /// Issues linked only if the PR's head is in this repository
+    /// ([`hidden_links`]), with their labels.
+    possible: BTreeMap<u32, Vec<String>>,
 }
 
 impl LinkedIssueLabels {
@@ -1166,7 +1214,40 @@ impl LinkedIssueLabels {
         Self {
             labels,
             operator_hold,
+            possible: BTreeMap::new(),
         }
+    }
+
+    /// Add the open issues of [`hidden_links`].
+    pub(crate) fn with_possible<'a>(
+        mut self,
+        issues: impl Iterator<Item = (u32, &'a [String])>,
+    ) -> Self {
+        self.possible = issues
+            .map(|(number, labels)| (number, canonical_labels(labels)))
+            .collect();
+        self
+    }
+
+    /// The issue behind an unverified-link pass: a held mention for a step
+    /// that is not a review, else the lowest possible link a label rule
+    /// refuses the step on.
+    fn unverified_issue(&self, skips: &[String], review_step: bool) -> Option<u32> {
+        if let Some(LinkedOperatorHold::Unverified(number)) = self.operator_hold {
+            if !review_step {
+                return Some(number);
+            }
+        }
+        self.possible
+            .iter()
+            .find(|(_, l)| {
+                has(l, FROZEN)
+                    || (!review_step && super::is_operator_hold(l))
+                    || crate::hard_exclusion::is_hard_excluded(l)
+                    || has_host_skip_label(l, skips)
+                    || is_claimed(l, true, None)
+            })
+            .map(|(number, _)| *number)
     }
 
     /// Evaluate the direct and linked labels in dispatcher priority order.
@@ -1210,6 +1291,9 @@ impl LinkedIssueLabels {
             || self.labels.iter().any(|l| is_claimed(l, pr_open, None))
         {
             return Some((ItemState::Claimed, P::Claimed));
+        }
+        if self.unverified_issue(skips, review_step).is_some() {
+            return Some((ItemState::Operator, P::OperatorLinkUnverified));
         }
         None
     }

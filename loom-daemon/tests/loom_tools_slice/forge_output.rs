@@ -351,6 +351,11 @@ esac"#,
     fork["author_association"] = json!("NONE");
     fork["user"] = json!({"login":"outside", "type":"User"});
     check_snapshot(&fork, 10, "awaiting-second-runtime");
+    // With the head repository unreported, the branch's issue is read and gated.
+    let mut hidden = waiting.clone();
+    hidden["head"]["ref"] = json!("feature/issue-42");
+    hidden["head"]["repo"] = json!(null);
+    check_snapshot(&hidden, 0, "operator-link-unverified");
 
     // Hold the first approval and head fixed while live PR labels change after dispatch.
     let with_label = |label| {

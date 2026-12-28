@@ -1695,6 +1695,70 @@ mod held_at_head {
         }
     }
 
+    /// #18005: with the head repository unreported, the issues a same-repo
+    /// head would link are read with every label rule of the step, and the
+    /// exclusion names the issue that refused it.
+    #[test]
+    fn a_possible_link_is_gated_by_every_label_rule() {
+        let classified = |label: &str, body: &str, branch: &str, other: &str, fork: bool| {
+            let rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+                row(43, &[other], "", false),
+            ];
+            let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+            pull.head_ref = Some(branch.to_string());
+            pull.author_untrusted = true;
+            pull.same_repo = false;
+            pull.head_repo_unknown = !fork;
+            pull.linkage_unverified = !fork;
+            let inputs = build_inputs(
+                &rows,
+                vec![pull],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput {
+                    extra_skip_labels: vec!["codex-pilot".to_string()],
+                    ..HostInput::default()
+                },
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        let waits = Verdict::Pass(PassReason::OperatorLinkUnverified);
+        // An untrusted author's closing link still holds the merge until the
+        // head is confirmed to be a fork.
+        let item = classified("loom:pr", "Closes #42", "topic", "loom:issue", false);
+        assert_eq!(item.verdict, waits, "{item:?}");
+        assert_eq!(item.operator_hold_issue, Some(42), "{item:?}");
+        let fork = classified("loom:pr", "Closes #42", "topic", "loom:issue", true);
+        assert_eq!(fork.step(), Some(Step::ChampionMerge), "{fork:?}");
+        for other in ["loom:frozen", "external", "loom:curating", "codex-pilot"] {
+            for (label, step) in [
+                ("loom:review-requested", Step::Judge),
+                ("loom:changes-requested", Step::Doctor),
+            ] {
+                let branch = "feature/issue-43";
+                let item = classified(label, "Closes #42", branch, other, false);
+                assert_eq!(item.verdict, waits, "{other}: {item:?}");
+                assert_eq!(item.operator_hold_issue, Some(43), "{other}: {item:?}");
+                let fork = classified(label, "Closes #42", branch, other, true);
+                assert_eq!(fork.step(), Some(step), "{other}: {fork:?}");
+            }
+        }
+        // An operator hold alone admits the review.
+        let item = classified(
+            "loom:review-requested",
+            "Closes #42",
+            "feature/issue-42",
+            "loom:issue",
+            false,
+        );
+        assert_eq!(item.step(), Some(Step::Judge), "{item:?}");
+    }
+
     fn second_review_markers() -> PullMarkers {
         PullMarkers {
             champion_hold: true,
