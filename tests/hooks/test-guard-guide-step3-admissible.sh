@@ -28,6 +28,9 @@
 # Usage: ./tests/hooks/test-guard-guide-step3-admissible.sh
 
 set -euo pipefail
+# These cases test the bash guards; the Rust guard (#17242) would answer first.
+export LOOM_GUARD_ENGINE=bash
+unset REPO_GUARD_ENGINE
 # shellcheck source=tests/hooks/lib/guard-destructive-harness.sh
 . "$(cd "$(dirname "$0")" && pwd)/lib/guard-destructive-harness.sh"
 

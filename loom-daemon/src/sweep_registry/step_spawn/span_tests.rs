@@ -2063,7 +2063,7 @@ mod champion {
 
     fn close_with(
         line: Option<&StepOutcomeLine>,
-        champion: Option<&SectionOutcome>,
+        champion: Option<&StepOutcome>,
     ) -> TraceAttributes {
         let end = StepEnd::Exited(Some(0));
         let role = StepRole::ChampionMerge;
@@ -2075,11 +2075,10 @@ mod champion {
         .1
     }
 
-    fn section(class: OutcomeClass, reason: &str, gate: Option<&str>) -> SectionOutcome {
-        SectionOutcome {
-            outcome: StepOutcome::new(class, reason),
-            gate: gate.map(str::to_string),
-            lease_outcome: None,
+    fn section(class: OutcomeClass, reason: &str, gate: Option<&str>) -> StepOutcome {
+        StepOutcome {
+            champion_gate: gate.map(str::to_string),
+            ..StepOutcome::new(class, reason)
         }
     }
 

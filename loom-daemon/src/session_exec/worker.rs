@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::tokens_pool::private_workspace::job_token::{self, JobDir};
 use crate::tokens_pool::private_workspace::seat_reclaim::{is_step_scratch_dir, STEP_SCRATCH_ENV};
 use crate::tokens_pool::private_workspace::CACHE;
 
@@ -210,6 +211,12 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     let invocation_start = std::time::SystemTime::now();
     let scratch = StepScratch::named(CACHE, std::env::var(STEP_SCRATCH_ENV).ok().as_deref())
         .filter(|scratch| scratch.create());
+    // Where the host puts this job's renewed GitHub tokens (#17933). Dropped,
+    // so removed, on every return from here.
+    let job_tokens = JobDir::create(
+        std::path::Path::new(job_token::BASE),
+        std::env::var(job_token::DIR_ENV).ok().as_deref(),
+    );
     let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
         Ok(child) => {
@@ -240,6 +247,7 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             if let Some(scratch) = &scratch {
                 scratch.remove();
             }
+            drop(job_tokens);
             clean_step_scratch(&crate::forge_etag_store::host_tmp_base(), invocation_start);
             std::io::stderr().write_all(&ack(&args.id))?;
             return Ok(if cancelled {

@@ -2203,7 +2203,7 @@ fn wrapped_champion_merge_outcomes_reach_span_and_verdict() {
             if want_reason == "held" {
                 use crate::sweep_registry::step_spawn::capture::section_outcome;
                 let parsed = section_outcome(&log, sweep_id, StepRole::ChampionMerge, 7).unwrap();
-                assert_eq!(parsed.outcome.evaluated_head.as_deref(), Some(head), "{fmt_name}");
+                assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{fmt_name}");
                 assert_eq!(rec.step.ledger_class.as_deref(), Some("noop"), "{fmt_name}");
                 assert_eq!(rec.step.ledger_reason.as_deref(), Some("held"), "{fmt_name}");
             }

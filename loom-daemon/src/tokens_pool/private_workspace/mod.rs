@@ -18,6 +18,7 @@ mod git_relay;
 #[cfg(test)]
 mod git_relay_tests;
 mod image_roll;
+pub(crate) mod job_token;
 mod lease;
 mod lifecycle;
 mod mirror;
@@ -88,10 +89,51 @@ const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 
+/// Whether this process runs inside a private-clone seat. The identity record
+/// at the seat's root is the seat's own, so a shell that dropped its
+/// environment is still recognised as being in one.
+#[must_use]
+pub fn in_seat() -> bool {
+    std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() == Ok("1")
+        || Path::new("/workspace/identity.json").exists()
+}
+
+/// Per-exec writer evidence. This is separate from LOOM_GITHUB_APP_SLUG,
+/// which overrides the configured roster and could affect other clones.
+pub(crate) const DISPATCHED_WRITER_SLUG: &str = "LOOM_DISPATCHED_WRITER_SLUG";
+
+/// Is this lookup in the dispatched checkout or one of its linked worktrees?
+/// A nested checkout has its own Git directory and ends the walk. Read the
+/// worktree's on-disk common directory independently of any ambient Git env.
+pub(crate) fn in_dispatched_clone(workspace: &Path) -> bool {
+    let Some(clone) = std::env::var_os("LOOM_PRIVATE_CLONE").map(PathBuf::from) else {
+        return false;
+    };
+    if !clone.is_absolute() {
+        return false;
+    }
+    let Ok(dispatched_git) = clone.join(".git").canonicalize() else {
+        return false;
+    };
+    let Ok(workspace) = workspace.canonicalize() else {
+        return false;
+    };
+    workspace
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .and_then(crate::git_utils::checkout_git_dirs)
+        .and_then(|(_, common)| common.canonicalize().ok())
+        .is_some_and(|common| common == dispatched_git)
+}
+
 fn workspace_volume_name(account: &str) -> String {
     format!("{VOLUME_PREFIX}{account}")
 }
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
+
+/// Stamped on every `recover` reply by a worker that refuses in fixed text and
+/// confirms absence and worktree ownership after inspecting the clone (#17868).
+pub(super) const RECOVER_CHECKS: u64 = 1;
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
 /// Container destination for the host's published gateway read-profile
@@ -416,6 +458,23 @@ pub enum RecoverAction {
     ValidateWorktrees,
 }
 
+/// The form of `accounts session recover` a report answers (#17918): what
+/// the operator asked of the clones. The failure advice names this action
+/// and never another one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoverRequest {
+    /// The listing: each clone is only asked for its report.
+    #[default]
+    List,
+    /// `--publish`.
+    Publish,
+    /// `--discard --branch BRANCH` or `--discard --issue N`.
+    BranchDiscard,
+    /// `--discard --worktree PATH`.
+    WorktreeDiscard,
+}
+
 /// One branch whose tip is not reachable from `origin`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UnpublishedBranch {
@@ -529,11 +588,96 @@ pub struct RecoverOutcome {
     pub removed_worktrees: Vec<String>,
 }
 
+/// A clone the recover walk could not read or act on (#17868): the worker's
+/// refusal, or the exec's own failure, beside the clone it belongs to. It
+/// never counts as clean or done. The command reports the other clones and
+/// exits non-zero.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FailedClone {
+    pub repository: String,
+    /// The clone's path inside the session container.
+    pub path: String,
+    /// A fixed cause in the host's or the worker's own words. Never Git's
+    /// stderr (#17224).
+    pub error: String,
+}
+
+impl FailedClone {
+    /// The clone and its failure on one line.
+    pub fn describe(&self) -> String {
+        format!("clone {} at {}: {}", self.repository, self.path, self.error)
+    }
+}
+
 /// What one `accounts session recover` call did across the account's clones.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RecoverReport {
     pub account: String,
+    /// The form that was run (#17918); a report written before it carries
+    /// one decodes as a listing.
+    #[serde(default)]
+    pub request: RecoverRequest,
+    /// Every clone that answered.
     pub clones: Vec<RecoverOutcome>,
+    /// Every clone that refused or failed (#17868), in walk order.
+    #[serde(default)]
+    pub failed: Vec<FailedClone>,
+    /// Named worktrees whose removal was never issued because a clone earlier
+    /// in the walk failed (#17868).
+    #[serde(default)]
+    pub withheld: Vec<String>,
+    /// Repositories listed after a failure when the host could not confirm
+    /// the worker's identity checks or that the seat was running and idle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_branch_actions: Vec<String>,
+}
+
+impl RecoverReport {
+    /// Why the command exits non-zero (#17868): `None` when every clone
+    /// answered, else the line the command fails with after the whole report
+    /// is printed (each failed clone is a line of its own above). The retry
+    /// advice names the form that ran (#17918): a listing asks for no
+    /// removal, and only a worktree discard names paths.
+    pub fn failure_summary(&self) -> Option<String> {
+        (!self.failed.is_empty()).then(|| {
+            let failed =
+                format!("{} clone(s) could not be recovered (see above)", self.failed.len());
+            let listing = format!("`accounts session recover {}`", self.account);
+            let retry = match self.request {
+                RecoverRequest::Publish => "the publish",
+                RecoverRequest::BranchDiscard => "the discard with the same branch scope",
+                _ => "the branch action",
+            };
+            if !self.withheld_branch_actions.is_empty() {
+                return format!(
+                    "{failed}. Later clones were only listed. Check the session image, wait for \
+                     the seat to be idle and run the listing form again ({listing}) before \
+                     retrying {retry}."
+                );
+            }
+            let rest = if self.withheld.is_empty() {
+                "the other clones were still reported and acted on as asked"
+            } else {
+                "the other clones were still reported, but no worktree removal was issued \
+                 after the first failure"
+            };
+            let advice = match self.request {
+                RecoverRequest::List => {
+                    format!("inspect each failed clone above, then retry the listing ({listing})")
+                }
+                RecoverRequest::Publish | RecoverRequest::BranchDiscard => format!(
+                    "inspect each failed clone above and run the listing form again \
+                     ({listing}) to see what is still unpublished, then retry {retry}"
+                ),
+                RecoverRequest::WorktreeDiscard => format!(
+                    "before retrying, run the listing form again ({listing}), inspect each \
+                     failed clone and the paths not removed, and name with --worktree only \
+                     paths that still exist and should be removed"
+                ),
+            };
+            format!("{failed}; {rest} — {advice}")
+        })
+    }
 }
 
 /// What one clone looked like to a rebind (#14357): enough to prove a move

@@ -91,6 +91,7 @@ fn single_token_selected_via_random_tier() {
     assert_eq!(sel.name, "only");
     assert_eq!(sel.mode, "random");
     assert_eq!(sel.key, "key-only");
+    assert!(!format!("{sel:?}").contains("key-only"), "Debug must not print the key");
     // #5609: no index.json manifest at all -> fail-open, no upstream_id.
     assert_eq!(sel.upstream_id, None);
 }

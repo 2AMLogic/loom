@@ -1488,7 +1488,7 @@ fn a_champion_stop_release_records_its_gate() {
 /// `outcome=none` with no trace of why the merge did not happen.
 #[test]
 fn a_champion_that_only_read_a_previous_report_reaps_with_no_outcome() {
-    use crate::sweep_registry::step_spawn::capture::section_outcome;
+    use crate::sweep_registry::step_spawn::capture::section_report;
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     let dead = who(Role::Champion, "sweep-c");
@@ -1502,8 +1502,8 @@ fn a_champion_that_only_read_a_previous_report_reaps_with_no_outcome() {
         ),
     )
     .unwrap();
-    let typed = section_outcome(&log, &dead.sweep, StepRole::ChampionMerge, 77)
-        .and_then(|report| report.lease_outcome);
+    let typed =
+        section_report(&log, &dead.sweep, StepRole::ChampionMerge, 77).and_then(|report| report.1);
     fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
     assert_eq!(
         ctx(dir.path(), dead.clone()).reap(

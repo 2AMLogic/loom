@@ -76,11 +76,7 @@ pub enum Seat {
 /// [`Seat`] for a lookup against `workspace` in this process.
 #[must_use]
 pub fn in_seat(workspace: &Path) -> Seat {
-    // The identity record is the seat's own, so a shell that dropped its
-    // environment is still recognised as being in one.
-    let seat = std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() == Ok("1")
-        || Path::new("/workspace/identity.json").exists();
-    if !seat {
+    if !crate::tokens_pool::private_workspace::in_seat() {
         return Seat::NotASeat;
     }
     let clone = std::env::var_os("LOOM_PRIVATE_CLONE");

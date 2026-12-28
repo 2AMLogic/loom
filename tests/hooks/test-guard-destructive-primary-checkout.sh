@@ -21,6 +21,13 @@
 # -P -- <dir>`) moves the tracked cwd like the option-less form, so the same
 # mutation after it is denied and the worktree forms stay allowed.
 #
+# #17916: a descriptor duplication (`2>&1`, `>&2`, `<&0`, `>&-`, `>&word`) and
+# the clobber `>|word` are redirections, not operators. qsplit cuts them at
+# their `&` / `|`; read as a real `&` that cut handed the list its starting
+# cwd back (a worktree commit denied from the primary cwd, a primary-checkout
+# commit allowed from a worktree). The cut is no operator, and a real `&` --
+# including one behind an escaped or quoted `<` / `>` -- still is one.
+#
 # Usage: ./tests/hooks/test-guard-destructive-primary-checkout.sh
 
 set -euo pipefail
@@ -409,6 +416,69 @@ assert_deny_env "a backgrounded cd to <worktree> does not move the next command"
     "cd $PC_WT & git commit -m z" "$PC_REPO"
 assert_deny_env "a backgrounded list: its cd does not move the command after &" "$AGENT" \
     "cd $PC_WT && git commit & git commit -m z" "$PC_REPO"
+# --- #17916: a descriptor duplication is a redirection, not an operator ---
+# qsplit cuts `2>&1` -- and every other `[n]>&word`, `[n]<&word`, `>&-` and
+# the clobber `>|word` -- at the `&` / `|` inside the redirect, and the
+# resolver read that cut as a real `&`: the tracked cwd went back to the one
+# the list started in. So `cd <worktree> && true 2>&1 && git commit` was
+# denied from the primary cwd (the commit runs in the worktree), and `cd
+# <primary> && true 2>&1 && git commit` was allowed from a worktree (the
+# commit runs in the primary checkout). A cut inside a redirect is no
+# operator: the halves are one simple command, judged in the cwd it runs in.
+for _pc_r in '2>&1' '>&2' '1>&2' '3>&1' '<&0' '2>&-' '>& /dev/null' '2>& 1'; do
+    assert_allow_env "fd-dup redirect $_pc_r keeps the list cd: cd <worktree> && true $_pc_r && git commit" "$AGENT" \
+        "cd $PC_WT && true $_pc_r && git commit -m x" "$PC_REPO"
+    assert_deny_env "fd-dup redirect $_pc_r keeps the list cd: cd <primary> && true $_pc_r && git commit (worktree cwd)" "$AGENT" \
+        "cd $PC_REPO && true $_pc_r && git commit -m x" "$PC_WT"
+done
+assert_allow_env "fd-dup redirect on the guarded command itself: cd <worktree> && git commit 2>&1" "$AGENT" \
+    "cd $PC_WT && git commit -m x 2>&1" "$PC_REPO"
+assert_deny_env "fd-dup redirect on the guarded command itself: cd <primary> && git commit 2>&1 (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO && git commit -m x 2>&1" "$PC_WT"
+assert_allow_env "fd-dup redirect on the cd itself: cd <worktree> 2>&1 && git commit" "$AGENT" \
+    "cd $PC_WT 2>&1 && git commit -m x" "$PC_REPO"
+assert_deny_env "fd-dup redirect on the cd itself: cd <primary> 2>&1 && git commit (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO 2>&1 && git commit -m x" "$PC_WT"
+assert_allow_env "fd-dup redirect ahead of a pipeline: cd <worktree> && cargo clean 2>&1 | tail -1 && git commit" "$AGENT" \
+    "cd $PC_WT && cargo clean --target-dir target/x 2>&1 | tail -1 && git add A && git commit -m x" "$PC_REPO"
+assert_allow_env "fd-dup redirect ahead of a branch switch: cd <worktree> && true 2>&1; git checkout -b probe" "$AGENT" \
+    "cd $PC_WT && true 2>&1; git checkout -b probe" "$PC_REPO"
+assert_deny_env "fd-dup redirect ahead of a branch switch: cd <primary> && true 2>&1; git checkout -b probe (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO && true 2>&1; git checkout -b probe" "$PC_WT"
+assert_allow_env "fd-dup redirect inside a { } group: cd <worktree> && { true 2>&1; } && git commit" "$AGENT" \
+    "cd $PC_WT && { true 2>&1; } && git commit -m x" "$PC_REPO"
+assert_allow_env "fd-dup redirect inside a ( ) group: cd <worktree> && (true 2>&1) && git commit" "$AGENT" \
+    "cd $PC_WT && (true 2>&1) && git commit -m x" "$PC_REPO"
+assert_allow_env "fd-dup redirect before a line break: cd <worktree> && true 2>&1, then git commit" "$AGENT" \
+    "cd $PC_WT && true 2>&1${PC_NL}git commit -m x" "$PC_REPO"
+assert_deny_env "fd-dup redirect before a line break: cd <primary> && true 2>&1, then git commit (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO && true 2>&1${PC_NL}git commit -m x" "$PC_WT"
+# The clobber `>|word` is cut the same way and marked the same way.
+assert_allow_env "clobber redirect is no pipeline: cd <worktree> >| f && git commit" "$AGENT" \
+    "cd $PC_WT >| f && git commit -m x" "$PC_REPO"
+assert_deny_env "clobber redirect is no pipeline: cd <primary> >| f && git commit (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO >| f && git commit -m x" "$PC_WT"
+# A real `&` still backgrounds the list, fd-dup redirect ahead of it or not.
+assert_deny_env "a real & after a fd-dup redirect still discards the list cd" "$AGENT" \
+    "cd $PC_WT && true 2>&1 & git commit -m x" "$PC_REPO"
+assert_deny_env "a real & right behind the redirect operand still discards the list cd" "$AGENT" \
+    "cd $PC_WT && true 2>&1& git commit -m x" "$PC_REPO"
+assert_allow_env "a real & after a fd-dup redirect still discards the list cd (worktree cwd)" "$AGENT" \
+    "cd $PC_REPO && true 2>&1 & git commit -m x" "$PC_WT"
+# An escaped or quoted `<` / `>` is an ordinary word character, so the `&`
+# behind it is the background operator.
+assert_deny_env "escaped > before &: the & backgrounds the list" "$AGENT" \
+    "cd $PC_WT && true \\>& git commit -m x" "$PC_REPO"
+assert_deny_env "escaped < before &: the & backgrounds the list" "$AGENT" \
+    "cd $PC_WT && true \\<& git commit -m x" "$PC_REPO"
+assert_deny_env "quoted > before &: the & backgrounds the list" "$AGENT" \
+    "cd $PC_WT && true '>'& git commit -m x" "$PC_REPO"
+assert_deny_env "quoted < before &: the & backgrounds the list" "$AGENT" \
+    "cd $PC_WT && true '<'& git commit -m x" "$PC_REPO"
+assert_allow_env "escaped > before & (worktree cwd): the & backgrounds the list" "$AGENT" \
+    "cd $PC_REPO && true \\>& git commit -m x" "$PC_WT"
+assert_allow_env "quoted > before & (worktree cwd): the & backgrounds the list" "$AGENT" \
+    "cd $PC_REPO && true '>'& git commit -m x" "$PC_WT"
 # A substitution body is recorded once, against the cwd of the body: the
 # segment scan no longer reads the body as commands of the line.
 assert_allow_env "cd <worktree> and commit inside a double-quoted substitution is allowed" "$AGENT" \
@@ -1489,6 +1559,8 @@ assert_allow_env "cd <independent> && git commit from the workspace cwd is allow
     "cd $PC_FIXTURE && git commit -q -m second" "$PC_REPO"
 assert_allow_env "cd <independent> && git commit from a worktree cwd is allowed" "$PC_WS" \
     "cd $PC_FIXTURE && git commit -q -m second" "$PC_WT"
+assert_allow_env "cd <independent> && true 2>&1 && git commit from the workspace cwd is allowed (#17916)" "$PC_WS" \
+    "cd $PC_FIXTURE && true 2>&1 && git commit -q -m second" "$PC_REPO"
 assert_allow_env "B: git -C <independent> commit from a cwd outside any repository is allowed" "$PC_WS" \
     "git -C $PC_FIXTURE commit -q -m second" "$PC_OUTSIDE"
 assert_allow_env "git -C <independent> commit from the workspace cwd is allowed" "$PC_WS" \

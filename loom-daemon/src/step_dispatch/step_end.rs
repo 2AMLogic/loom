@@ -961,11 +961,15 @@ mod tests {
         };
         std::fs::write(
             &log,
-            format!("{}\nCHAMPION-STEP mode=pr item=4 outcome=requeued\n", header("c-4-1")),
+            format!(
+                "{}\nCHAMPION-STEP mode=pr item=4 outcome=requeued reason=pin_missing\n",
+                header("c-4-1")
+            ),
         )
         .unwrap();
         let run = run_of(&step("c-4-1"), outcome_line(&step("c-4-1")).as_ref(), None);
         assert_eq!((run.outcome.class.as_str(), run.outcome.reason.as_str()), ("noop", "requeued"));
+        assert_eq!(run.outcome.champion_gate.as_deref(), Some("pin_missing"));
         // The `requeued` only in the later dispatch: no line for the
         // requested one.
         std::fs::write(

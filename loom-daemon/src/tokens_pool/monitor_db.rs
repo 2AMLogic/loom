@@ -234,7 +234,7 @@ type CredentialRow = (
 
 /// One active credential row resolved to an email, with its provider identity
 /// (design D2/D3, #5607).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MonitorCredential {
     pub email: String,
     pub token: String,
@@ -247,6 +247,19 @@ pub struct MonitorCredential {
     /// `email:<lowercased email>` when there was no account row to join at
     /// all (a label-recovered email has no upstream id whatsoever).
     pub upstream_id: String,
+}
+
+/// The token is a credential: never rendered through `Debug` (#17943).
+impl std::fmt::Debug for MonitorCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonitorCredential")
+            .field("email", &self.email)
+            .field("token", &"<redacted>")
+            .field("label", &self.label)
+            .field("provider", &self.provider)
+            .field("upstream_id", &self.upstream_id)
+            .finish()
+    }
 }
 
 /// Recover an email from a credential label, or `None` if it isn't one.
@@ -1602,5 +1615,25 @@ mod tests {
         let pool = tmp.path().join("tokens");
         let result = import_from_monitor(&import_opts(&pool, &db)).unwrap();
         assert_eq!(result.written.len(), 2);
+    }
+
+    /// #17943: the token is an OAuth access token. `Debug` says which account
+    /// the row resolved to, never the token.
+    #[test]
+    fn monitor_credential_debug_redacts_the_token() {
+        let cred = MonitorCredential {
+            email: "someone@example.com".to_string(),
+            token: "sentinel-monitor-token-17943".to_string(),
+            label: "someone@example.com's Organization".to_string(),
+            provider: AccountProvider::Claude,
+            upstream_id: "monitor-pk:7".to_string(),
+        };
+        let rendered = format!("{cred:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        for expected in ["someone@example.com", "monitor-pk:7", "Claude"] {
+            assert!(rendered.contains(expected), "{rendered} lacks {expected}");
+        }
+        assert!(!rendered.contains("sentinel-monitor-token-17943"), "{rendered}");
+        assert!(!format!("{cred:#?}").contains("sentinel-monitor-token-17943"));
     }
 }

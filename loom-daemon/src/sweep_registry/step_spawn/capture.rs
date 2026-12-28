@@ -488,33 +488,31 @@ pub(crate) fn unlined_release_class(marker_noop: bool, fallback: &'static str) -
     }
 }
 
-/// The outcome in a step's own dispatch section (#14874). Champion's completed
-/// reply supplies both its folded outcome and, for merge steps, the report to
-/// record on the PR lease. Read once per step end (#16720).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SectionOutcome {
-    pub(crate) outcome: crate::step_dispatch::outcome_ledger::StepOutcome,
-    /// The bounded gate a `requeued` / `skipped` Champion stop named
-    /// ([`crate::observability::step_verdict::champion::stop_reason`]:
-    /// a known token, `merge_rc<N>`, else `unspecified`). `None` for any
-    /// other outcome, `broker_unavailable` included (its reason already is
-    /// the gate). The line's free text never rides here.
-    pub(crate) gate: Option<String>,
-    /// The Champion merge step's own outcome word and gate (#17033).
-    pub(crate) lease_outcome: Option<crate::pr_lease_reap::TypedOutcome>,
-}
-
 /// `log`'s outcome for `(role, item)` in `sweep_id`'s own dispatch section
-/// ([`SectionOutcome`]). `None` for an unreadable log, a log with no section
+/// `None` for an unreadable log, a log with no section
 /// of this sweep (none, or only other dispatches'), and a section with no
 /// matching line.
+#[cfg(test)]
 pub(crate) fn section_outcome(
     log: &Path,
     sweep_id: &str,
     role: StepRole,
     item: u32,
-) -> Option<SectionOutcome> {
-    use crate::observability::step_verdict::champion::stop_reason;
+) -> Option<crate::step_dispatch::outcome_ledger::StepOutcome> {
+    section_report(log, sweep_id, role, item).map(|(outcome, _)| outcome)
+}
+
+/// [`section_outcome`], with the report a Champion merge step records on its
+/// PR lease (#17033).
+pub(crate) fn section_report(
+    log: &Path,
+    sweep_id: &str,
+    role: StepRole,
+    item: u32,
+) -> Option<(
+    crate::step_dispatch::outcome_ledger::StepOutcome,
+    Option<crate::pr_lease_reap::TypedOutcome>,
+)> {
     use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let bytes = std::fs::read(log).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -525,13 +523,13 @@ pub(crate) fn section_outcome(
             word,
             reason,
         } = outcome_ledger::parse_champion_reply(&line, role, item)?;
-        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| stop_reason(reason.as_deref()));
         let lease_outcome = (role == StepRole::ChampionMerge).then(|| {
             let gate = reason
                 .as_deref()
                 .filter(|_| matches!(word.as_str(), "skipped" | "requeued"))
-                .map(|reason| stop_reason(Some(reason)));
+                .map(|reason| {
+                    crate::observability::step_verdict::champion::stop_reason(Some(reason))
+                });
             crate::pr_lease_reap::TypedOutcome {
                 pr: u64::from(item),
                 sweep: sweep_id.to_owned(),
@@ -539,11 +537,7 @@ pub(crate) fn section_outcome(
                 gate,
             }
         });
-        return Some(SectionOutcome {
-            outcome,
-            gate,
-            lease_outcome,
-        });
+        return Some((outcome, lease_outcome));
     }
     // No section of this sweep in the log — none, or only other
     // dispatches' — so a later dispatch's outcome is not its own.
@@ -551,17 +545,15 @@ pub(crate) fn section_outcome(
     else {
         return None;
     };
-    outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| SectionOutcome {
-        outcome,
-        gate: None,
-        lease_outcome: None,
-    })
+    outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| (outcome, None))
 }
 
 /// The captain release class of a [`section_outcome`]; `failed` when there
 /// is none. Pure.
-pub(crate) fn section_release_class(outcome: Option<&SectionOutcome>) -> &'static str {
-    outcome.map_or("failed", |o| release_token(o.outcome.class.as_str(), &o.outcome.reason))
+pub(crate) fn section_release_class(
+    outcome: Option<&crate::step_dispatch::outcome_ledger::StepOutcome>,
+) -> &'static str {
+    outcome.map_or("failed", |o| release_token(o.class.as_str(), &o.reason))
 }
 
 /// The release class of a step that wrote no `LOOM_STEP_OUTCOME` line: a
@@ -987,18 +979,17 @@ impl SweepRegistry {
         // A Champion merge lease still records its reply alongside a daemon
         // failure such as sandbox_unavailable (#17033).
         let section = (line.is_none() || role == StepRole::ChampionMerge)
-            .then(|| section_outcome(&log_path, sweep_id, role, item))
+            .then(|| section_report(&log_path, sweep_id, role, item))
             .flatten();
-        let unlined = section.as_ref().filter(|_| line.is_none());
+        let unlined = section
+            .as_ref()
+            .filter(|_| line.is_none())
+            .map(|(outcome, _)| outcome);
         // #17033: a Champion step's word is its `CHAMPION-STEP` line, never a
         // `LOOM_STEP_OUTCOME` one, so the end log names that section outcome
         // where it used to log `none` for a step that had reported on its item.
         let reported = line.as_ref().map_or_else(
-            || {
-                unlined.map_or("none".to_string(), |o| {
-                    format!("{} {}", o.outcome.class.as_str(), o.outcome.reason)
-                })
-            },
+            || unlined.map_or("none".to_string(), |o| format!("{} {}", o.class.as_str(), o.reason)),
             |l| format!("{} {}", l.class.as_str(), l.reason),
         );
         log::info!(
@@ -1091,7 +1082,7 @@ impl SweepRegistry {
         } else {
             line.as_ref()
                 .map(|l| l.reason.as_str())
-                .or_else(|| unlined.map(|o| o.outcome.reason.as_str()))
+                .or_else(|| unlined.map(|o| o.reason.as_str()))
         };
         // #17036: a PR the daemon opened from the session's pushed branch is
         // the step's verdict, so the captain reads progress (#12450), never a
@@ -1100,7 +1091,7 @@ impl SweepRegistry {
             release_class = class;
             release_reason = Some(reason);
         }
-        let release_gate = unlined.and_then(|o| o.gate.as_deref());
+        let release_gate = unlined.and_then(|o| o.champion_gate.as_deref());
         // #16601: a rate-limited step's relaunch waits for the refused key's
         // cooldown on this host, in the worktree the session left, so the
         // captain holds the item for the host until then instead of ending
@@ -1136,9 +1127,7 @@ impl SweepRegistry {
             if role == StepRole::Builder {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }
-            let typed = section
-                .as_ref()
-                .and_then(|report| report.lease_outcome.as_ref());
+            let typed = section.as_ref().and_then(|(_, lease)| lease.as_ref());
             self.reap_step_leases(sweep_id, reason, typed);
             // #17576: a lease comment still deferred is no longer wanted.
             crate::pr_lease_reap::clear_deferred(&self.config.workspace_root, sweep_id);
