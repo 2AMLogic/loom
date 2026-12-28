@@ -732,7 +732,7 @@ fn launch_environment_follows_the_adapters_transport() {
     assert_eq!(launch_environment(root.path(), &adapter, Some("any")), LaunchEnvironment::Seat);
     std::fs::write(root.path().join(".loom/config.json"), "{}").unwrap();
     // One adopted account: its own launch enters the seat, another's stays on
-    // the host, and with no account named yet the answer fails closed.
+    // the host, and with no account named yet the placement is undecided.
     let seat = root.path().join("seats/adopted");
     std::fs::create_dir_all(&seat).unwrap();
     std::fs::write(seat.join(super::super::session_lifecycle::SESSION_MARKER_FILE), "{}").unwrap();
@@ -745,7 +745,7 @@ fn launch_environment_follows_the_adapters_transport() {
         launch_environment(root.path(), &adapter, Some("plain")),
         LaunchEnvironment::Host
     );
-    assert_eq!(launch_environment(root.path(), &adapter, None), LaunchEnvironment::Seat);
+    assert_eq!(launch_environment(root.path(), &adapter, None), LaunchEnvironment::Unresolved);
     // A daemon that is itself containerized launches nothing on the host.
     std::env::set_var("LOOM_SPAWN_CONTAINERIZED", "1");
     assert_eq!(

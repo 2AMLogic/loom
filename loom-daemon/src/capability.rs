@@ -134,6 +134,10 @@ pub enum LaunchEnvironment {
     /// whose transport the walk does not place, which is credited the same,
     /// fail closed. Holds [`seat_capabilities`] and nothing by default.
     Seat,
+    /// Not yet decided between the host and a seat (a seat host with no
+    /// account selected): holds only what **both** declare, so the launch is
+    /// admitted only where either placement would hold the value.
+    Unresolved,
 }
 
 impl LaunchEnvironment {
@@ -144,6 +148,7 @@ impl LaunchEnvironment {
         match self {
             Self::Host => "host",
             Self::Seat => "seat",
+            Self::Unresolved => "host or seat, undecided",
         }
     }
 }
@@ -154,9 +159,8 @@ impl LaunchEnvironment {
 pub struct HostCapabilities {
     /// The host's own environment ([`held_capabilities`]).
     pub host: BTreeSet<String>,
-    /// Every capability any seat on this host declares
-    /// ([`seat_held_union`]).
-    pub seats: BTreeSet<String>,
+    /// What each seat on this host declares ([`seat_held_sets`]).
+    pub seats: Vec<BTreeSet<String>>,
 }
 
 impl HostCapabilities {
@@ -165,17 +169,8 @@ impl HostCapabilities {
     pub fn read() -> Self {
         Self {
             host: held_capabilities(),
-            seats: seat_held_union(),
+            seats: seat_held_sets(),
         }
-    }
-
-    /// Every capability some environment on this host holds: the host's own,
-    /// plus what any seat declares. What the classifier asks of a marked item
-    /// before it draws a Builder step; the spawn's walk then picks the
-    /// runtime whose environment holds it.
-    #[must_use]
-    pub fn held_somewhere(&self) -> BTreeSet<String> {
-        self.host.union(&self.seats).cloned().collect()
     }
 }
 
@@ -458,17 +453,18 @@ pub fn seat_capabilities(runtime: &str) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-/// Every capability any seat on this host declares: the union of every
-/// `LOOM_SEAT_CAPABILITIES_*` in the environment, unknown values dropped.
+/// What each seat on this host declares: one set per
+/// `LOOM_SEAT_CAPABILITIES_*` in the environment, unknown values dropped. Kept
+/// apart because one launch runs in one environment: two seats that hold one
+/// required value each do not hold both.
 #[must_use]
-pub fn seat_held_union() -> BTreeSet<String> {
+pub fn seat_held_sets() -> Vec<BTreeSet<String>> {
     std::env::vars_os()
         .filter_map(|(key, value)| {
             let key = key.to_string_lossy();
             key.starts_with(SEAT_CAPABILITIES_ENV_PREFIX)
-                .then(|| value.to_string_lossy().into_owned())
+                .then(|| parse_held_capabilities(&value.to_string_lossy()))
         })
-        .flat_map(|raw| parse_held_capabilities(&raw))
         .collect()
 }
 
@@ -495,6 +491,10 @@ pub fn missing_from_environment(
     let held = match environment {
         LaunchEnvironment::Host => held_capabilities(),
         LaunchEnvironment::Seat => seat_capabilities(runtime),
+        LaunchEnvironment::Unresolved => held_capabilities()
+            .intersection(&seat_capabilities(runtime))
+            .cloned()
+            .collect(),
     };
     required
         .iter()
@@ -1149,9 +1149,8 @@ mod tests {
         ])
         .and_set(WORKER_CAPABILITIES_ENV, Some("host-sudo".as_ref()))
         .and_set("LOOM_SEAT_CAPABILITIES_CLAUDE", Some("cloud-profile:prod-aws".as_ref()));
-        assert_eq!(seat_held_union(), held(&["cloud-profile:prod-aws"]));
         let read = HostCapabilities::read();
         assert_eq!(read.host, held(&["host-sudo"]));
-        assert_eq!(read.held_somewhere(), held(&["cloud-profile:prod-aws", "host-sudo"]));
+        assert!(read.seats.contains(&held(&["cloud-profile:prod-aws"])));
     }
 }

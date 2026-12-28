@@ -833,6 +833,26 @@ pub fn is_native(runtime: &str) -> bool {
     Harness::parse(runtime).is_some()
 }
 
+/// Where a native `runtime` launched from this process for `root` runs
+/// (#17963): a per-seat OpenCode launch or `runtimes.containment.native` puts
+/// it in a container, else it is on the host.
+#[must_use]
+pub fn native_environment(runtime: &str, root: &Path) -> crate::capability::LaunchEnvironment {
+    use crate::capability::LaunchEnvironment;
+    let set = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    if set("LOOM_SPAWN_CONTAINERIZED").is_some() {
+        return LaunchEnvironment::Seat;
+    }
+    let seated = runtime == crate::tokens_pool::opencode_seat::RUNTIME
+        && set("LOOM_ACCOUNT_PROVIDER").is_some_and(|p| p.eq_ignore_ascii_case(runtime));
+    let config = crate::config_resolver::resolve_effective_config(root);
+    if seated || containment::resolve(&config).is_some() {
+        LaunchEnvironment::Seat
+    } else {
+        LaunchEnvironment::Host
+    }
+}
+
 fn workspace(scripts: Option<&Path>) -> Result<PathBuf, LaunchError> {
     if let Some(root) = std::env::var_os("LOOM_WORKSPACE").filter(|v| !v.is_empty()) {
         return Ok(root.into());

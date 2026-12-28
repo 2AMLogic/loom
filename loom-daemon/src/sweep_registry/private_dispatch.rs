@@ -9,24 +9,41 @@ pub(crate) struct PreparedLaunch {
 }
 
 /// The host capabilities issue `issue` declares in its body
-/// ([`crate::capability::required_for_launch`], #17963), read through `gh_bin`
-/// without the registry mutex. A body that could not be read declares nothing
-/// here, as the park guard treats an unreadable body: the claim that follows
-/// fails on its own when `gh` is down.
+/// ([`crate::capability::required_for_launch`], #17963), read through `gh_bin`.
+/// A body from an untrusted author declares nothing (#9548), as in
+/// [`SweepRegistry::issue_body_via_rest`].
+///
+/// # Errors
+/// The body could not be read. That is not an empty declaration: the dispatch
+/// is deferred before it claims anything.
 pub(crate) fn declared_capabilities(
     gh_bin: &Path,
     root: &Path,
     slug: &str,
     issue: u32,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     use crate::claim_reconciliation::gh_call;
+    use crate::comment_trust::{records::AUTHOR_JQ, TrustPolicy};
     let path = format!("repos/{slug}/issues/{issue}");
-    gh_call::ok_stdout(
-        gh_call::read("dispatch.capabilities", gh_bin, root).args(["api", &path, "--jq", ".body"]),
+    let jq = format!("{{body: (.body // \"\"), {AUTHOR_JQ}}}");
+    let object = gh_call::ok_stdout(
+        gh_call::read("dispatch.capabilities", gh_bin, root).args(["api", &path, "--jq", &jq]),
     )
-    .and_then(|out| String::from_utf8(out).ok())
-    .map(|body| crate::capability::required_for_launch(&body))
-    .unwrap_or_default()
+    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok())
+    .filter(|v| v.get("body").is_some_and(serde_json::Value::is_string));
+    let Some(object) = object else {
+        anyhow::bail!(
+            "dispatch deferred (#17963): the body of issue #{issue} could not be read, so its \
+             declared capabilities are unknown"
+        );
+    };
+    if !TrustPolicy::for_root(root).trusts_json(&object) {
+        return Ok(Vec::new());
+    }
+    Ok(object["body"]
+        .as_str()
+        .map(crate::capability::required_for_launch)
+        .unwrap_or_default())
 }
 
 /// The selection the preference walk left held, and the model it was selected
@@ -70,12 +87,13 @@ pub(crate) fn prepare(
     // #17963: the issue's declared host credentials, read here — outside the
     // registry mutex, like the rest of this preparation — so the admission
     // below lands a marked issue only on a runtime that holds them.
-    let required_capabilities = required_capabilities
-        .map(|(gh_bin, root, slug, issue)| declared_capabilities(&gh_bin, &root, &slug, issue))
-        .unwrap_or_default();
     if config.skip_label_flip {
         return Ok(None);
     }
+    let required_capabilities = match required_capabilities {
+        Some((gh_bin, root, slug, issue)) => declared_capabilities(&gh_bin, &root, &slug, issue)?,
+        None => Vec::new(),
+    };
     // #9548: IPC and scheduled dispatch both pass here. A sweep claims,
     // leases and comments on the workspace's repo; refuse one this
     // installation may not write to (the claim flip failing does not stop a
@@ -167,6 +185,25 @@ pub(crate) fn prepare(
 }
 
 impl SweepRegistry {
+    /// Refuse a lock-held recovery of an issue whose declared capabilities are
+    /// non-empty or unreadable (#17963); scheduled dispatch redraws it through
+    /// [`prepare`], which places it.
+    pub(crate) fn defer_declared_capabilities(&self, issue: u32) -> Result<()> {
+        let Some((gh_bin, root, slug)) = self.open_pr_listing_target() else {
+            return Ok(());
+        };
+        let required = declared_capabilities(&gh_bin, &root, &slug, issue)?;
+        if !required.is_empty() {
+            anyhow::bail!(
+                "{}: issue #{issue} declares [{}]; recovery is left to scheduled dispatch, \
+                 which places it on a runtime that holds them",
+                crate::capability::CAPABILITY_MISSING_REASON,
+                required.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     /// Registry API for dispatchers that can release their mutex around slow
     /// account/workspace preparation. IPC and scheduled dispatch use this same
     /// preparation/begin/poll/finish protocol.
@@ -312,5 +349,106 @@ mod tests {
             .err()
             .expect("contained needs a selection");
         assert!(error.to_string().contains("contained admission lost"), "{error}");
+    }
+
+    const MARKED: &str = r#"{"body":"<!-- loom:capability=host-sudo -->","author_association":"OWNER","user":{"login":"o","type":"User"}}"#;
+
+    /// A `gh` that logs each call and answers the issue read with `reply`, or
+    /// fails it when `reply` is `None`.
+    fn fake_gh(dir: &Path, reply: Option<&str>) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (gh, log) = (dir.join("gh"), dir.join("calls"));
+        let answer = reply.map_or("exit 1".to_string(), |r| {
+            std::fs::write(dir.join("reply"), r).unwrap();
+            format!("cat '{}'", dir.join("reply").display())
+        });
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *issues/7*) {answer};; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (gh, log)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_a_trusted_body_declares_and_an_unread_one_is_an_error() {
+        let untrusted = MARKED
+            .replace("OWNER", "NONE")
+            .replace("\"o\"", "\"drive-by\"");
+        let empty = MARKED.replace("<!-- loom:capability=host-sudo -->", "");
+        for (reply, expected) in [
+            (Some(MARKED), Some(vec!["host-sudo".to_string()])),
+            (Some(untrusted.as_str()), Some(vec![])),
+            (Some(empty.as_str()), Some(vec![])),
+            (None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, _) = fake_gh(dir.path(), reply);
+            let read = declared_capabilities(&gh, dir.path(), "o/r", 7);
+            assert_eq!(read.ok(), expected, "{reply:?}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_lock_held_recovery_of_a_marked_issue_claims_and_spawns_nothing() {
+        let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "o/r");
+        for reply in [Some(MARKED), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gh, log) = fake_gh(dir.path(), reply);
+            let mut config = SweepRegistryConfig::new(dir.path().into());
+            config.gh_bin = Some(gh);
+            config.skip_label_flip = false;
+            let mut registry = SweepRegistry::new(config);
+            let refused = registry.begin_issue_dispatch_with_model(
+                &SweepKind::Issue(7),
+                None,
+                DispatchModel::Retry(None),
+                None,
+                None,
+                None,
+                DispatchOrigin::ReaperRetry,
+            );
+            let why = refused.err().expect("deferred").to_string();
+            assert!(why.contains("#17963") || why.contains("capability_missing"), "{why}");
+            assert!(registry.entries.is_empty());
+            let calls = std::fs::read_to_string(log).unwrap_or_default();
+            assert!(!calls.contains("issue edit"), "{calls}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_preparer_places_opencode_where_the_worker_will_run_it() {
+        use crate::capability::LaunchEnvironment;
+        use crate::env_test_support::EnvGuard;
+        use crate::runtime_preference::ContainmentPreparer as _;
+        let _clear = EnvGuard::clear(&["LOOM_SPAWN_CONTAINERIZED", "LOOM_ACCOUNT_PROVIDER"]);
+        let root = tempfile::tempdir().unwrap();
+        let admitted = crate::runtime_admission::ResolvedRuntime {
+            role: "builder".into(),
+            runtime: "opencode".into(),
+            source: crate::runtime_admission::RuntimeSource::Explicit,
+            adapter: root.path().join("spawn-worker.sh"),
+            role_manifest: std::path::PathBuf::new(),
+            runtime_manifest: std::path::PathBuf::new(),
+            suggested_worker_type: None,
+            preference: None,
+            execution: None,
+        };
+        let preparer =
+            Preparer::new(root.path(), JobKind::Sweep, None, "test".into(), Box::new(|_, _| None));
+        for (containment, expected) in [
+            ("0", LaunchEnvironment::Host),
+            ("1", LaunchEnvironment::Seat),
+        ] {
+            let _native = EnvGuard::set("LOOM_NATIVE_CONTAINERIZED", containment);
+            assert_eq!(preparer.environment(&admitted), expected, "{containment}");
+        }
     }
 }

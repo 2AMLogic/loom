@@ -447,7 +447,7 @@ fn an_unblocked_item_with_a_marker_is_drawn_where_the_host_holds_the_capability(
     };
     let host = |host: &[&str], seats: &[&str]| HostInput {
         held_capabilities: host.iter().map(|s| (*s).to_string()).collect(),
-        held_in_seats: seats.iter().map(|s| (*s).to_string()).collect(),
+        held_in_seats: vec![seats.iter().map(|s| (*s).to_string()).collect()],
         ..HostInput::default()
     };
     let one = |issue: IssueInput, host: HostInput| {
@@ -518,7 +518,7 @@ fn a_parked_capability_item_still_needs_the_host_itself_to_hold_it() {
         ..IssueInput::default()
     };
     let seats_only = HostInput {
-        held_in_seats: ["host-sudo"].iter().map(|s| (*s).to_string()).collect(),
+        held_in_seats: vec![["host-sudo".to_string()].into()],
         ..HostInput::default()
     };
     let inputs = Inputs {
@@ -2034,4 +2034,25 @@ mod cycle_grant {
             assert!(!queue(&parked(&[leftover_hold(None)])), "{name}");
         }
     }
+}
+
+/// One launch runs in one environment: the host holding one value and a seat
+/// the other holds neither pair.
+#[test]
+fn capabilities_split_across_environments_draw_nothing() {
+    let inputs = Inputs {
+        issues: vec![IssueInput {
+            number: 13,
+            labels: labels(&["loom:issue"]),
+            capabilities: vec!["host-sudo".to_string(), "tailnet-access".to_string()],
+            ..IssueInput::default()
+        }],
+        host: HostInput {
+            held_capabilities: ["host-sudo".to_string()].into(),
+            held_in_seats: vec![["tailnet-access".to_string()].into()],
+            ..HostInput::default()
+        },
+        ..Inputs::default()
+    };
+    assert_eq!(classify(&inputs)[0].verdict, Verdict::Pass(PassReason::CapabilityMissing));
 }

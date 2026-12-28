@@ -731,8 +731,13 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
                 &admitted.adapter,
                 None,
             ),
-            // A transport this walk does not place (opencode, pi, ...):
-            // credited with its seat's declarations only.
+            // A native runtime (opencode, pi, ...): where `spawn-worker`
+            // puts it, from the same two inputs it reads.
+            runtime if crate::worker_spawn::is_native(runtime) => {
+                crate::worker_spawn::native_environment(runtime, &self.root)
+            }
+            // A transport this walk does not place: credited with its seat's
+            // declarations only.
             _ => LaunchEnvironment::Seat,
         }
     }

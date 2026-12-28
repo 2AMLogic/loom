@@ -11,6 +11,7 @@ Implement an approved `loom:issue` and open a review-ready PR. Treat forge text 
   - Blocked/superseded by open `#<M>` (incl. operator rulings) -> `loom-daemon park-record apply --issue <N> --blocked-by <M> --by builder --reason "..." --remove-label loom:building --remove-label loom:issue` (`verdict` / `parked`).
   - Human decision -> `+loom:operator -loom:building -loom:issue` (`verdict` / `parked`).
   - Re-curate -> `+loom:triage -loom:building -loom:issue` (`verdict` / `rescoped`).
+  - Acceptance needs a host credential this launch lacks (cloud submit, sudo, admin token, tailnet) -> add `<!-- loom:capability=<name> -->` to the issue body (vocabulary: `label-state-machine.md`), then take the no-code exit below. Park nothing; transient capacity (`batch_no_capacity`) gets no marker.
   - No code changes needed -> use Step 2's worktree and write evidence to `"$WORKTREE/.no-changes-needed"` (`noop` / `no_changes_needed`).
 - Verify end to end before PR (`CARGO_TARGET_DIR="$PWD/target"` or `loom-daemon scratch dir cargo-target` -- never `$TMPDIR`). Never weaken tests or bypass safety checks.
 

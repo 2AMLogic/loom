@@ -88,6 +88,7 @@ pub fn classify_repo(snapshot: &RepoSnapshot, trust: &TrustPolicy) -> Vec<Entry>
         pulls,
         &gather::IssueFacts {
             digests: crate::stale_blocked::digest::trusted_digests(&snapshot.rows, trust),
+            declarations: gather::trusted_declarations(&snapshot.rows, trust),
             ..gather::IssueFacts::default()
         },
         RepoInput {

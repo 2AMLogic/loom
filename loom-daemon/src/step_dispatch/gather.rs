@@ -149,6 +149,8 @@ const CURATED: &str = concat!("loom", ":curated");
 /// The per-issue facts read from the forge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueFacts {
+    /// [`trusted_declarations`] of the rows. Absent: the issue declares none.
+    pub declarations: std::collections::HashMap<u32, crate::capability::CapabilityDeclaration>,
     /// Issue → its merged closing PR (landed, not yet kept by Curator).
     pub landed: HashMap<u32, u32>,
     /// Issues whose red-main-fix marker counts: promoted, or filed by a
@@ -396,6 +398,28 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
     }
 }
 
+/// What each issue body declares it needs (#17963), for authors `policy`
+/// trusts (#9548); an untrusted body declares nothing, as on the sweep path.
+#[must_use]
+pub fn trusted_declarations(
+    rows: &[RestIssue],
+    policy: &crate::comment_trust::TrustPolicy,
+) -> std::collections::HashMap<u32, crate::capability::CapabilityDeclaration> {
+    rows.iter()
+        .filter(|r| {
+            let author = crate::comment_trust::Author::new(
+                r.author.as_deref(),
+                r.author_association.as_deref(),
+            );
+            policy.trusts(&author)
+        })
+        .filter_map(|r| {
+            let body = r.body.as_deref()?;
+            Some((r.number, step_item::declared_capability_set(body)))
+        })
+        .collect()
+}
+
 /// The classifier's inputs from the open issue rows, the PRs and the facts.
 /// Pure.
 #[must_use]
@@ -413,10 +437,11 @@ pub fn build_inputs(
             let park = step_item::park_kind(&r.labels, r.body.as_deref());
             // #17963: the declaration is read on an unblocked issue too; the
             // classifier decides what it means for the item's row.
-            let declaration = r
-                .body
-                .as_deref()
-                .map(step_item::declared_capability_set)
+            // Only a trusted author's body declares (`trusted_declarations`).
+            let declaration = facts
+                .declarations
+                .get(&r.number)
+                .cloned()
                 .unwrap_or_default();
             IssueInput {
                 number: r.number,
@@ -1684,6 +1709,7 @@ pub fn list(
             .map(|r| r.number)
             .collect(),
         digests: crate::stale_blocked::digest::trusted_digests(&rows, &policy),
+        declarations: trusted_declarations(&rows, &policy),
     };
     let fixes = rows
         .iter()

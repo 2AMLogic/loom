@@ -119,8 +119,8 @@ pub fn has_seats(root: &Path) -> bool {
 /// Where a Claude launch on `adapter` for `root` runs, by the transport
 /// `spawn-claude.sh` picks (#14371, #17963): a seat when the host has seats
 /// and the launch's `account` is an adopted one, an ephemeral container when
-/// containment is on, else the host. With seats on the host and no account
-/// named yet, the answer is the fail-closed one: the account decides.
+/// containment is on, else the host. With seats on the host, containment off and
+/// no account named yet, the placement is undecided: the account decides.
 #[must_use]
 pub fn launch_environment(
     root: &Path,
@@ -134,14 +134,11 @@ pub fn launch_environment(
     }
     if let Some(seat_root) = seat_root().filter(|dir| has_seats(dir)) {
         return match account {
-            Some(account) if !is_seat(&seat_root, account) => {
-                if ephemeral(adapter, root) {
-                    LaunchEnvironment::Seat
-                } else {
-                    LaunchEnvironment::Host
-                }
-            }
-            _ => LaunchEnvironment::Seat,
+            Some(account) if is_seat(&seat_root, account) => LaunchEnvironment::Seat,
+            // Either way a container: a seat's or an ephemeral one.
+            _ if ephemeral(adapter, root) => LaunchEnvironment::Seat,
+            Some(_) => LaunchEnvironment::Host,
+            None => LaunchEnvironment::Unresolved,
         };
     }
     if ephemeral(adapter, root) {

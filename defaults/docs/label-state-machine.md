@@ -834,7 +834,9 @@ Both are read from the environment only, like `LOOM_WORKER_CAPABILITIES`
 always was, and a value outside the vocabulary grants nothing. A Codex seat
 on a host that declares `cloud-profile:prod-aws` cannot submit with that
 profile; Claude launched on that host can; a Claude account adopted into a
-seat cannot again. The daemon asks the environment it is about to place a
+seat cannot again. Where the placement is not yet decided (seats
+registered, no account selected, containment off), the launch is credited only
+with what both the host and the seat declare. The daemon asks the environment it is about to place a
 launch in, so for an item with a marker:
 
 1. The classifier draws a Builder step only where **some** environment on the
@@ -925,9 +927,10 @@ item is **not** underdetermined — it is an incomplete analysis wearing a
 judgement call as a disguise. Keep working; don't park it. The options' whys
 in the decision block carry the axis.
 
-**A missing capability is not operator-by-right.** A block that is really
-"automation could do this once a tool/agent capability exists" is
-`loom:blocked` + capability marker, linked (`Depends on #N`) to a filed or
+**A missing capability is not operator-by-right.** A credential some runtime
+or host already holds is a capability marker alone, with no park (see the
+routing table below). A block that is really "automation could do this once a
+tool/agent capability is **built**" is `loom:blocked`, linked (`Depends on #N`) to a filed or
 reused capability-request issue in the repo that owns the capability, with a
 comment on that issue naming what it unblocks (#5817, #5818). An existing
 `loom:operator` item of that shape is a human's to re-park (#11861: no role

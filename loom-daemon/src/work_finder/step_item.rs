@@ -492,11 +492,11 @@ pub struct HostInput {
     /// ([`crate::capability::held_capabilities`]).
     #[serde(default)]
     pub held_capabilities: BTreeSet<String>,
-    /// The capabilities any seat container on this host declares
-    /// ([`crate::capability::seat_held_union`], #17963). With the host's own,
-    /// what some runtime on this host can be launched with.
+    /// What each seat container on this host declares
+    /// ([`crate::capability::seat_held_sets`], #17963). With the host's own,
+    /// the environments a launch on this host can run in.
     #[serde(default)]
-    pub held_in_seats: BTreeSet<String>,
+    pub held_in_seats: Vec<BTreeSet<String>>,
     /// This host's resolved `autonomous.workFinder.extraSkipLabels` (#13891,
     /// [`crate::work_finder::resolve_extra_skip_labels_with_config`]): an item
     /// carrying one is never drawn here, the step path's copy of the role-tick
@@ -1376,14 +1376,23 @@ fn decide_issue(issue: &IssueInput, labels: &[String], host: &HostInput) -> (Ite
         // host must hold every declared capability for the step to be drawn;
         // the spawn then picks the runtime whose environment does.
         if !issue.capabilities.is_empty() || !issue.unknown_capabilities.is_empty() {
-            let held_somewhere =
-                |c: &String| host.held_capabilities.contains(c) || host.held_in_seats.contains(c);
+            // One environment must hold the whole set.
+            let holds_all = |held: &std::collections::BTreeSet<String>| {
+                issue.capabilities.iter().all(|c| held.contains(c))
+            };
             return if declares_only_known(issue)
                 && !issue.capabilities.is_empty()
-                && issue.capabilities.iter().all(held_somewhere)
+                && (holds_all(&host.held_capabilities) || host.held_in_seats.iter().any(holds_all))
             {
                 step(ItemState::Ready, Step::Builder)
             } else {
+                log::info!(
+                    "issue #{}: capability_missing: no environment on this host holds all of \
+                     [{}] (unknown: [{}])",
+                    issue.number,
+                    issue.capabilities.join(", "),
+                    issue.unknown_capabilities.join(", ")
+                );
                 pass(ItemState::Ready, PassReason::CapabilityMissing)
             };
         }
