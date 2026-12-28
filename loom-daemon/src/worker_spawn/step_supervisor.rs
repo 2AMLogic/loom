@@ -27,16 +27,22 @@
 //! |---|---|
 //! | running | adopted by the step's supervisor the moment its launching process exits; its parent belongs to the step, never to the user manager |
 //! | normal exit | once the harness has exited: TERM, then KILL after the grace. The step is reported exited only once they are gone (`defaults/docs/long-running-compute.md`: nothing a step starts may outlive it) |
-//! | cancellation | the daemon TERMs the group and the supervisor TERMs descendants outside it. On single-PID fallback, the supervisor TERMs all descendants. KILL follows after the grace |
+//! | cancellation | one TERM each: a TERM to the group is forwarded only outside it, a TERM to the launcher alone to every descendant. After the grace, KILL ends what is outside both the group and the harness's tree; the rest once the harness has exited |
 //!
 //! Limits, stated plainly:
 //!
-//! * The harness is never killed here: the daemon's cancel grace decides when
-//!   its group is SIGKILLed, and that KILL ends the supervisor with it. What
-//!   ignored TERM and sits outside the group is then adopted by the user
-//!   manager after all, as before — the agent-residue reaper's scope stop is
-//!   the backstop. The grace is shorter than the daemon's own 3s watchdog
-//!   cancel grace so the leftovers are gone first.
+//! * The harness, what is below it and its process group are never killed
+//!   here while it runs: it may be waiting on them, and the daemon's cancel
+//!   grace decides when the group is SIGKILLed. That KILL ends the supervisor
+//!   with it, so what ignored TERM outside the group is then adopted by the
+//!   user manager, as before — the agent-residue reaper's scope stop is the
+//!   backstop.
+//! * A group TERM and a TERM to the launcher alone look the same to their
+//!   receiver. A *witness*, a child in the step's group with every signal
+//!   blocked, tells them apart: only a group signal is left pending on it.
+//! * A SIGKILL to the launcher alone cannot be caught, so the registry's
+//!   single-PID escalation kills the tree itself
+//!   ([`crate::subreaper::kill_tree`]).
 //! * One exemption: the host's shared `sccache` server
 //!   ([`super::sccache_server`]) and everything below it — the compilers it
 //!   runs for any client — are never signalled and are left to the user
@@ -60,23 +66,6 @@ pub const GRACE_ENV: &str = "LOOM_STEP_SUPERVISOR_GRACE_MS";
 /// This process could not supervise (`timeout(1)`'s convention; 124 stays
 /// its deadline).
 pub const EX_UNSUPERVISED: i32 = 125;
-
-/// Tag the registry's single-PID TERM with SI_QUEUE so the supervisor knows
-/// the harness and its process group have not already received the signal.
-/// Older launchers and other processes still receive an ordinary SIGTERM.
-#[cfg(target_os = "linux")]
-pub(crate) fn cancel_single_pid(pid: libc::pid_t) -> bool {
-    // SAFETY: the registry validates the positive PID before calling.
-    unsafe {
-        libc::sigqueue(
-            pid,
-            libc::SIGTERM,
-            libc::sigval {
-                sival_ptr: std::ptr::null_mut(),
-            },
-        ) == 0
-    }
-}
 
 /// The grace: the environment's whole milliseconds, else [`DEFAULT_GRACE`].
 #[must_use]
@@ -138,8 +127,8 @@ impl Supervisor {
 mod linux {
     use super::{grace, EX_UNSUPERVISED};
     use crate::subreaper::{
-        become_subreaper, descendants_excluding, pass_through, reap, signal_descendant,
-        terminal_foreground,
+        become_subreaper, below, descendants_excluding, parent_table, pass_through, reap,
+        signal_descendant, terminal_foreground,
     };
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
@@ -152,23 +141,22 @@ mod linux {
     /// uninterruptible sleep) is reported and left.
     const KILL_WAIT: Duration = Duration::from_secs(10);
 
-    // First shutdown request wins. Group TERM was already sent to every
-    // member of this group, including the harness. Linux kill(2) reports
-    // SI_USER for either recipient shape, so PID-only cancellation uses
-    // sigqueue(2) explicitly.
-    const GROUP_TERM: i32 = 1;
+    // First shutdown request wins. TERM may have been sent to the group or
+    // to this process alone; [`Witness`] tells which. Anything else is
+    // forwarded to the whole tree.
+    const TERM: i32 = 1;
     const FORWARD_TERM: i32 = 2;
     static STOP: AtomicI32 = AtomicI32::new(0);
     static INTERRUPT: AtomicI32 = AtomicI32::new(0);
+    /// Lets one `kill(-pgid)` reach every member before the witness is read.
+    const DELIVERY: Duration = Duration::from_millis(20);
 
-    extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    extern "C" fn on_signal(signal: libc::c_int) {
         if signal == libc::SIGINT {
             INTERRUPT.store(signal, Ordering::Relaxed);
         } else {
-            // SAFETY: SA_SIGINFO provides a valid siginfo for this call.
-            let single_pid = unsafe { (*info).si_code == libc::SI_QUEUE };
-            let request = if signal == libc::SIGTERM && !single_pid {
-                GROUP_TERM
+            let request = if signal == libc::SIGTERM {
+                TERM
             } else {
                 FORWARD_TERM
             };
@@ -176,10 +164,80 @@ mod linux {
         }
     }
 
+    /// An idle child in the step's process group with every signal blocked: a
+    /// signal sent to the group stays pending on it, one sent to the launcher
+    /// alone never reaches it.
+    struct Witness(i32);
+
+    impl Witness {
+        fn start() -> std::io::Result<Self> {
+            // SAFETY: the child of this possibly multi-threaded process makes
+            // only async-signal-safe system calls and never returns. The mask
+            // is blocked before the fork so no signal can reach it first.
+            unsafe {
+                let mut all: libc::sigset_t = std::mem::zeroed();
+                let mut old: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&mut all);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+                let parent = libc::getpid();
+                let pid = libc::fork();
+                if pid == 0 {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    if libc::getppid() != parent {
+                        libc::_exit(0);
+                    }
+                    // Not `loom-daemon`, so a by-name signal does not hit it.
+                    libc::prctl(libc::PR_SET_NAME, c"loom-step-wit".as_ptr());
+                    // Hold none of the step's pipes or sockets open.
+                    libc::syscall(libc::SYS_close_range, 0_u32, u32::MAX, 0_u32);
+                    loop {
+                        libc::pause();
+                    }
+                }
+                let error = std::io::Error::last_os_error();
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+                if pid < 0 {
+                    return Err(error);
+                }
+                Ok(Self(pid))
+            }
+        }
+
+        /// Whether a TERM is pending on the witness. Unreadable means no, so
+        /// that the harness is told rather than missed.
+        fn saw_term(&self) -> bool {
+            std::thread::sleep(DELIVERY);
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", self.0)) else {
+                return false;
+            };
+            status
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("SigPnd:")
+                        .or_else(|| line.strip_prefix("ShdPnd:"))
+                })
+                .filter_map(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .any(|mask| mask & (1 << (libc::SIGTERM - 1)) != 0)
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            // SAFETY: signals the pid only while it is still an unreaped child.
+            unsafe {
+                if libc::waitpid(self.0, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+                    libc::kill(self.0, libc::SIGKILL);
+                    libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+    }
+
     pub(super) struct Supervisor {
         /// The executable a teardown never signals, resolved.
         spare: Option<PathBuf>,
         grace: Duration,
+        witness: Witness,
     }
 
     impl Supervisor {
@@ -204,7 +262,7 @@ mod linux {
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
-                action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                action.sa_flags = libc::SA_RESTART;
                 libc::sigemptyset(&mut action.sa_mask);
                 for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
                     if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
@@ -216,6 +274,7 @@ mod linux {
             Ok(Self {
                 spare: spare.and_then(|path| resolve(&path)),
                 grace: grace(),
+                witness: Witness::start().context("cannot start the signal witness (#17984)")?,
             })
         }
 
@@ -265,11 +324,15 @@ mod linux {
                     // harness exited: whatever is left is told to stop.
                     None if stop != 0 || status.is_some() => {
                         // SAFETY: getpgrp only reads this process's group.
-                        let already_signalled_group =
-                            (stop == GROUP_TERM).then(|| unsafe { libc::getpgrp() });
-                        self.signal_tree(libc::SIGTERM, None, already_signalled_group)?;
+                        let already_signalled_group = (stop == TERM && self.witness.saw_term())
+                            .then(|| unsafe { libc::getpgrp() });
+                        self.signal_tree(libc::SIGTERM, |pid| {
+                            // SAFETY: getpgid only reads the process's group.
+                            already_signalled_group
+                                .is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
+                        })?;
                         // A stopped process acts on the signal only once resumed.
-                        self.signal_tree(libc::SIGCONT, None, None)?;
+                        self.signal_tree(libc::SIGCONT, |_| false)?;
                         stopping = Some(Instant::now());
                     }
                     None => {}
@@ -296,11 +359,20 @@ mod linux {
                                 );
                                 killing = true;
                             }
-                            self.signal_tree(
-                                libc::SIGKILL,
-                                status.is_none().then_some(root_pid),
-                                None,
-                            )?;
+                            // While the harness runs, leave it what it may
+                            // be waiting on: its own tree and its group.
+                            let mut harness = Vec::new();
+                            if status.is_none() {
+                                harness = below(root_pid, &parent_table()?);
+                                harness.push(root_pid);
+                            }
+                            // SAFETY: getpgrp and getpgid only read groups.
+                            let group = status.is_none().then(|| unsafe { libc::getpgrp() });
+                            self.signal_tree(libc::SIGKILL, |pid| {
+                                harness.contains(&pid)
+                                    || group
+                                        .is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
+                            })?;
                         }
                     }
                 }
@@ -317,22 +389,11 @@ mod linux {
             descendants_excluding(|pid| self.spared(pid))
         }
 
-        fn signal_tree(
-            &self,
-            signal: i32,
-            skip_pid: Option<i32>,
-            skip_group: Option<i32>,
-        ) -> Result<()> {
+        fn signal_tree(&self, signal: i32, skip: impl Fn(i32) -> bool) -> Result<()> {
             for pid in self.remaining()? {
-                // The harness is never killed here: the daemon's cancel
-                // grace decides when the step's group is SIGKILLed.
-                // SAFETY: getpgid only reads the process's current group.
-                if skip_pid == Some(pid)
-                    || skip_group.is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
-                {
-                    continue;
+                if !skip(pid) {
+                    signal_descendant(pid, signal, |pid| self.spared(pid));
                 }
-                signal_descendant(pid, signal, |pid| self.spared(pid));
             }
             Ok(())
         }
@@ -342,6 +403,10 @@ mod linux {
         /// executable also runs the clients; only the server is started with
         /// `SCCACHE_START_SERVER` in its environment.
         fn spared(&self, pid: i32) -> bool {
+            // The witness is the supervisor's own, not the step's.
+            if pid == self.witness.0 {
+                return true;
+            }
             self.spare.as_ref().is_some_and(|exe| {
                 std::fs::read_link(format!("/proc/{pid}/exe"))
                     .is_ok_and(|live| live.as_path() == exe.as_path())

@@ -158,7 +158,7 @@ recipient was never recorded.
 |---|---|
 | the step is running | its parent is the step's supervisor — the pid the daemon tracks for the step |
 | the step ends normally | TERM once the harness has exited, KILL after a 2s grace (`LOOM_STEP_SUPERVISOR_GRACE_MS`); the step is reported exited only once it is gone |
-| the step is cancelled | the daemon sends TERM to the group once. The supervisor sends TERM to descendants outside the group, or to all descendants on single-PID fallback. Leftovers get KILL after the grace. The daemon controls the harness's grace |
+| the step is cancelled | each process gets one TERM, whether the signal was sent to the step's group or to the launcher alone (`docker stop`, a plain `kill`). After the grace, KILL ends what is outside both the group and the harness's tree. The harness, what is below it and its group keep the daemon's cancel grace, so a shutdown handler can wait on them; the rest is killed once the harness exits |
 
 So the rule above is enforced, not only stated: nothing a step starts outlives
 it, with one exemption and one limit.
@@ -170,11 +170,15 @@ it, with one exemption and one limit.
   shutdown. Stopping the recorded scope leaves the server and sibling
   compiles running.
 - **The daemon's SIGKILL is still the last word.** A cancel grace that
-  expires before the supervisor has finished ends the supervisor with the
-  step's process group, and a leftover that ignored TERM *and* had left the
-  group (`setsid`) is adopted by the user manager after all. The grace is
-  shorter than the watchdog's own cancel grace so the leftovers are gone
-  first; the agent-residue reaper's scope stop (#10802) is the backstop.
+  expires while the harness is still running ends the supervisor with the
+  step's process group. A leftover that ignored TERM, left the group
+  (`setsid`) and was still below the harness is then adopted by the user
+  manager after all; the agent-residue reaper's scope stop (#10802) is the
+  backstop. Where the daemon has only the launcher's pid, it kills the whole
+  tree itself, the `sccache` server aside, before reporting the cancel.
+
+If the launcher cannot open its private `sccache` socket, the step compiles
+uncached rather than starting the shared server inside its own scope.
 
 The launcher reports an exit only with the harness's own status: a harness
 that shuts down slowly, or ignores TERM, keeps it alive until the daemon's

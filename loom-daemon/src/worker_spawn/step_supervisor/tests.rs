@@ -68,6 +68,11 @@ case "${LOOM_TEST_BOUNDARY_TERM:-}" in
         (setsid bash -c 'trap "trap - TERM; echo saved >$1/detached-checkpoint; exit" TERM
             echo "$$" >"$1/orphan.pid"; while :; do sleep 0.05; done' _ "$d" &)
         ;;
+    delegate)
+        # The handler waits on a helper that outlasts the leftover grace.
+        trap 'bash -c "sleep 1.5; echo saved >$d/checkpoint"; exit 5' TERM
+        (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
+        ;;
     stubborn)
         trap "" TERM
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
@@ -476,9 +481,9 @@ fn the_shared_sccache_server_and_its_compile_outlive_the_step() {
     }
 }
 
-/// A group cancellation must not interrupt a one-shot handler with a
-/// second TERM. A reconstructed entry without a pgid needs forwarding
-/// even for members of the launcher's group.
+/// A group cancellation must not interrupt a one-shot handler with a second
+/// TERM, and a TERM to the launcher alone (`docker stop`, a plain `kill`)
+/// must reach members of its group too.
 #[test]
 fn cancellation_delivers_one_term_per_process_and_preserves_the_checkpoint() {
     for group in [true, false] {
@@ -495,11 +500,7 @@ fn cancellation_delivers_one_term_per_process_and_preserves_the_checkpoint() {
         if group {
             assert!(crate::sweep_registry::reaper::send_group_signal(step.pid, libc::SIGTERM));
         } else {
-            let mut registry =
-                SweepRegistry::new(SweepRegistryConfig::new(root.path().to_path_buf()));
-            let id =
-                insert_running_with_pid_at(&mut registry, 17984, 1, step.pid, chrono::Utc::now());
-            assert!(registry.signal_sweep(&id, step.pid, libc::SIGTERM));
+            assert!(crate::sweep_registry::reaper::send_signal(step.pid, libc::SIGTERM));
         }
         let child = step.child.as_mut().unwrap();
         assert!(wait_up_to(|| child.try_wait().unwrap().is_some()));
@@ -554,6 +555,41 @@ fn a_harness_ignoring_term_is_held_until_the_daemon_kills_the_group() {
     let status = step.child.as_mut().unwrap().wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     assert!(wait_up_to(|| Step::stat(step.harness).is_none()));
+}
+
+/// The leftover grace does not cut short what a live harness is waiting on.
+#[test]
+fn a_checkpoint_delegated_to_a_child_keeps_the_daemon_s_grace() {
+    let root = tempfile::tempdir().unwrap();
+    let mut step = launch(root.path(), "shell", &[("LOOM_TEST_BOUNDARY_TERM", "delegate")]);
+    assert!(wait_up_to(|| step.progress() > 0));
+    assert!(crate::sweep_registry::reaper::send_group_signal(step.pid, libc::SIGTERM));
+    let status = step.child.as_mut().unwrap().wait().unwrap();
+    assert_eq!(status.code(), Some(5), "{}", driver_log(&step.dir));
+    assert_eq!(std::fs::read_to_string(step.dir.join("checkpoint")).unwrap(), "saved\n");
+    assert!(is_gone(step.orphan));
+}
+
+/// An entry with no process group (recovered from the journal) escalates to
+/// the launcher's pid alone; the harness must not outlive the cancellation.
+#[test]
+fn a_single_pid_escalation_ends_the_whole_step() {
+    let root = tempfile::tempdir().unwrap();
+    let mut step = launch(root.path(), "shell", &[("LOOM_TEST_BOUNDARY_TERM", "stubborn")]);
+    assert!(wait_up_to(|| step.progress() > 0));
+    let mut registry = SweepRegistry::new(SweepRegistryConfig::new(root.path().to_path_buf()));
+    let id = insert_running_with_pid_at(&mut registry, 17984, 1, step.pid, chrono::Utc::now());
+
+    let outcome = registry.cancel(&id, Duration::from_secs(1)).unwrap();
+
+    assert!(outcome.sigkill_sent);
+    let ended = |pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map_or(true, |stat| stat.rsplit(')').next().unwrap().trim().starts_with('Z'))
+    };
+    assert!(ended(step.harness), "the harness outlived its cancellation");
+    assert!(ended(step.orphan));
+    step.child.as_mut().unwrap().wait().unwrap();
 }
 
 /// A kernel that refuses the boundary fails the launch; nothing is started.

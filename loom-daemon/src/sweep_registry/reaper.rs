@@ -381,14 +381,22 @@ pub(crate) fn send_signal(_pid: u32, _sig: i32) -> bool {
     false
 }
 
-/// Tag a PID-only TERM for the Linux step supervisor so it can forward
-/// the signal to its harness and descendants. Other signals keep their
-/// normal PID-only delivery.
+/// Single-PID delivery, for a sweep with no usable process group. On Linux
+/// the pid may be a step supervisor (#17984), which cannot catch SIGKILL:
+/// that signal takes its whole tree, the shared `sccache` server aside, and
+/// returns once it has ended. A TERM the supervisor forwards itself.
 fn signal_sweep_pid(pid: u32, sig: i32) -> bool {
     #[cfg(target_os = "linux")]
-    if sig == libc::SIGTERM && pid > 0 {
-        return i32::try_from(pid)
-            .is_ok_and(crate::worker_spawn::step_supervisor::cancel_single_pid);
+    if sig == libc::SIGKILL {
+        return i32::try_from(pid).is_ok_and(|pid| {
+            crate::subreaper::kill_tree(pid, |pid| {
+                std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                    environ
+                        .split(|byte| *byte == 0)
+                        .any(|entry| entry.starts_with(b"SCCACHE_START_SERVER="))
+                })
+            })
+        });
     }
     send_signal(pid, sig)
 }

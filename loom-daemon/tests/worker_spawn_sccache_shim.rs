@@ -241,6 +241,19 @@ fn the_shim_refuses_to_run_without_a_real_sccache_or_as_its_own_real_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_lazy_server_finishes_a_siblings_compile_after_the_starting_scope_stops() {
+    sibling_compile_survives_the_starting_scope(true);
+}
+
+/// A shim that cannot be installed leaves the real wrapper on the worker; its
+/// lazy start must still happen outside the step's scope.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_shim_install_still_keeps_the_server_out_of_the_starting_scope() {
+    sibling_compile_survives_the_starting_scope(false);
+}
+
+#[cfg(target_os = "linux")]
+fn sibling_compile_survives_the_starting_scope(shim_available: bool) {
     use loom_daemon::agent_residue_reaper::{resolve_exit_scope, ScopeInfo};
     use std::process::Stdio;
 
@@ -248,6 +261,11 @@ fn a_lazy_server_finishes_a_siblings_compile_after_the_starting_scope_stops() {
     let root = d.path();
     let wrapper = root.join("sccache");
     let base = root.join("loom-nt");
+    if !shim_available {
+        // A file where the shim's directory belongs.
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join(SHARED_SCCACHE_SHIM_LEAF), b"").unwrap();
+    }
     // A private socket and bounded waits keep the fixture independent of
     // any cache on the test host. The preflight returns before the first
     // compile, as if the server had already idled out.

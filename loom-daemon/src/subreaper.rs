@@ -44,6 +44,7 @@ mod linux {
     use std::collections::HashMap;
 
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::{Duration, Instant};
 
     /// Make the calling process a child subreaper.
     pub(crate) fn become_subreaper() -> std::io::Result<()> {
@@ -127,6 +128,13 @@ mod linux {
 
     /// [`descendants`] without the `spared` processes and all below them.
     pub(crate) fn descendants_excluding(spared: impl Fn(i32) -> bool) -> Result<Vec<i32>> {
+        #[allow(clippy::cast_possible_wrap)]
+        let own = std::process::id() as i32;
+        below_excluding(own, spared)
+    }
+
+    /// `pid -> ppid` for every process now in the table.
+    pub(crate) fn parent_table() -> Result<HashMap<i32, i32>> {
         let mut parents = HashMap::new();
         for entry in std::fs::read_dir("/proc").context("reading /proc")? {
             let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
@@ -137,14 +145,84 @@ mod linux {
                 parents.insert(pid, ppid);
             }
         }
-        #[allow(clippy::cast_possible_wrap)]
-        let own = std::process::id() as i32;
-        for pid in below(own, &parents) {
+        Ok(parents)
+    }
+
+    fn below_excluding(root: i32, spared: impl Fn(i32) -> bool) -> Result<Vec<i32>> {
+        let mut parents = parent_table()?;
+        for pid in below(root, &parents) {
             if spared(pid) {
                 parents.remove(&pid);
             }
         }
-        Ok(below(own, &parents))
+        Ok(below(root, &parents))
+    }
+
+    /// How long [`kill_tree`] waits for what it killed to end.
+    const KILLED_WAIT: Duration = Duration::from_secs(5);
+
+    /// SIGKILL `root` and everything below it, except `spared` processes and
+    /// theirs, and wait for them to end. For a caller outside the tree whose
+    /// `root` is a supervisor: killing the supervisor alone would leave its
+    /// whole tree running. The tree is stopped before it is killed, so that
+    /// nothing forks away or is re-parented while it is being listed.
+    ///
+    /// True if `root` was signalled and all of it ended.
+    pub(crate) fn kill_tree(root: i32, spared: impl Fn(i32) -> bool) -> bool {
+        #[allow(clippy::cast_possible_wrap)]
+        let own = std::process::id() as i32;
+        if root <= 1 || root == own {
+            return false;
+        }
+        let Ok(supervisor) = pidfd(root) else {
+            return false;
+        };
+        if send(&supervisor, libc::SIGSTOP).is_err() {
+            return false;
+        }
+        let mut frozen: HashMap<i32, OwnedFd> = HashMap::new();
+        // Bounded: a tree that outruns the stop must not hold the caller.
+        for _ in 0..100 {
+            let Ok(tree) = below_excluding(root, &spared) else {
+                break;
+            };
+            let before = frozen.len();
+            // Never a tree that holds the caller.
+            for pid in tree.into_iter().filter(|pid| *pid != own) {
+                if let std::collections::hash_map::Entry::Vacant(slot) = frozen.entry(pid) {
+                    if let Ok(process) = pidfd(pid) {
+                        let _ = send(&process, libc::SIGSTOP);
+                        slot.insert(process);
+                    }
+                }
+            }
+            if frozen.len() == before {
+                break;
+            }
+        }
+        for process in frozen.values() {
+            let _ = send(process, libc::SIGKILL);
+        }
+        let killed = send(&supervisor, libc::SIGKILL).is_ok();
+        let deadline = Instant::now() + KILLED_WAIT;
+        let ended = frozen
+            .values()
+            .chain([&supervisor])
+            .all(|process| wait_for_exit(process, deadline));
+        killed && ended
+    }
+
+    /// A pidfd turns readable when its process exits, reaped or not.
+    fn wait_for_exit(process: &OwnedFd, deadline: Instant) -> bool {
+        let mut poll = libc::pollfd {
+            fd: process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let millis = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: one valid pollfd for the duration of the call.
+        unsafe { libc::poll(&mut poll, 1, millis) == 1 }
     }
 
     /// Reap every exited child, keeping `root`'s wait status in `status`.
@@ -204,8 +282,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    become_subreaper, descendants, descendants_excluding, pass_through, probe_pidfd, reap,
-    signal_descendant, terminal_foreground,
+    become_subreaper, descendants, descendants_excluding, kill_tree, parent_table, pass_through,
+    probe_pidfd, reap, signal_descendant, terminal_foreground,
 };
 
 #[cfg(all(test, target_os = "linux"))]

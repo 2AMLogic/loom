@@ -3,7 +3,9 @@
 //! the launcher so only the launcher ever has to start the shared server.
 //! The client and any local compilation stay in the agent scope.
 
-use super::{server_command, PROBE_TIMEOUT, REAL_WRAPPER_ENV};
+use super::{
+    server_command, shared_server_executable, PROBE_TIMEOUT, REAL_WRAPPER_ENV, WRAPPER_ENV,
+};
 use std::io::{self, ErrorKind, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener as StdListener};
@@ -34,17 +36,26 @@ pub(in crate::worker_spawn) fn install(
     {
         return None;
     }
+    // The shim names the real wrapper. Where it could not be installed the
+    // worker still runs the ambient one, which needs the relay just as much.
     let wrapper = command
         .get_envs()
-        .find_map(|(key, value)| (key == REAL_WRAPPER_ENV).then_some(value).flatten())?;
-    let wrapper = PathBuf::from(wrapper);
+        .find_map(|(key, value)| (key == REAL_WRAPPER_ENV).then_some(value).flatten())
+        .map(PathBuf::from)
+        .or_else(shared_server_executable)?;
     match bind(wrapper) {
         Ok((runtime, address)) => {
             command.env(UDS, address);
             Some(runtime)
         }
         Err(error) => {
-            let _ = writeln!(log, "# LOOM_SCCACHE_SERVER relay unavailable: {error}");
+            // Without the relay a lazy start would put the shared server in
+            // this step's scope. An empty wrapper makes cargo compile uncached.
+            command.env(WRAPPER_ENV, "");
+            let _ = writeln!(
+                log,
+                "# LOOM_SCCACHE_SERVER relay unavailable: {error} — compiling uncached"
+            );
             None
         }
     }
