@@ -1148,14 +1148,17 @@ pub(crate) fn run_with_role_holds(
                         Vec::new()
                     };
                     for other in closed {
-                        resolve(
+                        // A row already decided (a weight-0 repo's) is not
+                        // one the merge gate defers.
+                        if resolve(
                             &mut report.queue,
                             &key_of(ws, &other),
                             Qd::LeaseHeld,
                             Some(PASS_MERGE.to_string()),
-                        );
-                        merge_deferred += 1;
-                        *deferred.entry(idx).or_default() += 1;
+                        ) {
+                            merge_deferred += 1;
+                            *deferred.entry(idx).or_default() += 1;
+                        }
                     }
                 }
                 overlap.occupy(idx, &ws.surfaces, key.number);
@@ -1709,9 +1712,14 @@ fn note_pending(report: &mut TickReport, key: &PriorityCandidate) {
 }
 
 /// Resolve the still-open queue row of `key` (the first one: an item has
-/// one row per tick).
-fn resolve(rows: &mut [TickQueueRow], key: &PriorityCandidate, d: Qd, detail: Option<String>) {
-    crate::work_finder::ready_queue::resolve(rows, key, d, detail);
+/// one row per tick). `false` when none was open.
+fn resolve(
+    rows: &mut [TickQueueRow],
+    key: &PriorityCandidate,
+    d: Qd,
+    detail: Option<String>,
+) -> bool {
+    crate::work_finder::ready_queue::resolve(rows, key, d, detail)
 }
 
 #[cfg(test)]

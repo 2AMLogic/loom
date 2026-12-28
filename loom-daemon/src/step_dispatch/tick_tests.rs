@@ -1087,6 +1087,40 @@ fn an_offered_item_of_a_zero_weight_workspace_reads_dispatched() {
     assert_eq!(tick.report.dispatched, 1);
 }
 
+/// An offered merge fills a weight-0 repo's merge slot: its other PRs stay
+/// halted, and none of them counts as deferred by the merge.
+#[test]
+fn an_offered_merge_defers_none_of_a_zero_weight_workspaces_halted_rows() {
+    let mut off = workspace(0, "acme/off", &merges_and_a_curator(5));
+    off.weight = 0;
+    let offers = [Offer {
+        repo: "acme/off".to_string(),
+        item: 100,
+        role: StepRole::ChampionMerge,
+    }];
+    let tick = run_with_offers(
+        vec![off, workspace(1, "acme/on", &many(1))],
+        limits(8),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut FakeSpawner::default(),
+        &offers,
+    );
+    assert_eq!(tick.report.dispatched, 2);
+    for number in 101..105 {
+        let row = tick.report.queue.iter().find(|r| r.key.number == number);
+        let row = row.expect("a row per PR");
+        assert_eq!(row.disposition, Some(Qd::WorkspaceHalted), "{number}");
+        assert_eq!(row.detail.as_deref(), Some(HaltCause::WeightZero.as_str()));
+    }
+    assert_eq!(tick.merge_deferred, 0);
+    let record = tick.report.item_draw.as_ref().unwrap();
+    assert!(!record
+        .excluded
+        .iter()
+        .any(|e| e.reason == format!("deferred_{PASS_MERGE}")));
+}
+
 /// #12251: a Builder step refused on a landed issue reads as
 /// `already_landed`, not as a dispatch error.
 #[test]

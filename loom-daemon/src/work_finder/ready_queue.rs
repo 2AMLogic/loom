@@ -111,21 +111,25 @@ pub fn plan_keys(c: &PriorityCandidate) -> Vec<PlanKey> {
         .collect()
 }
 
-/// Set the outcome for candidate `cand` whose row is still undecided.
+/// Set the outcome for candidate `cand` whose row is still undecided; `false`
+/// when there was none, so the caller does not count one decided earlier.
 pub fn resolve(
     rows: &mut [TickQueueRow],
     cand: &PriorityCandidate,
     disposition: QueueDisposition,
     detail: Option<String>,
-) {
-    if let Some(row) = rows.iter_mut().find(|r| {
+) -> bool {
+    let row = rows.iter_mut().find(|r| {
         r.disposition.is_none()
             && r.key.workspace_idx == cand.workspace_idx
             && r.key.number == cand.number
-    }) {
-        row.disposition = Some(disposition);
-        row.detail = detail;
-    }
+    });
+    let Some(row) = row else {
+        return false;
+    };
+    row.disposition = Some(disposition);
+    row.detail = detail;
+    true
 }
 
 /// The display name of workspace `idx`: its repo root, or `workspace #idx`.
