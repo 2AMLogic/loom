@@ -545,7 +545,21 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   <name>`, `unpublished work in clone reflog`), as does an entry that
   cannot be read (`clone metadata unreadable (<entry>: <why>)`). Nonempty
   `.git/lost-found` and `.git/modules` also keep the clone whole because
-  they may hold saved work whose publication the pass cannot prove. Tree
+  they may hold saved work whose publication the pass cannot prove. So
+  does a clone whose object store a bare repository under `work/` borrows
+  (#17997): the inventory reads each bare repository's
+  `objects/info/alternates` as Git does — a relative entry against the
+  real `objects` directory, a link followed, the stores an entry borrows
+  in turn, as deep as Git follows them — and a clone holding any store
+  reached that way is kept as `object store borrowed by a bare repository
+  (<work/name>) (<work/slug>)`; the sweep of an abandoned removal leaves
+  a `work/.removing-<slug>` such a repository borrows from in place too.
+  Only the whole removal is bound: the working tree, which `.git` does
+  not depend on, is still evicted. An entry naming no existing directory
+  borrows nothing. A bare repository whose `alternates` cannot be read,
+  or names a path that cannot be resolved, stops the inventory before any
+  removal, worktrees included, naming that repository; one that borrows
+  nothing from a recorded clone costs the seat nothing. Tree
   eviction keeps `.git` and the object store. The unbound-mirror recovery
   below proves the roots that will survive its tracking-ref transaction
   before it detaches the alternate. A clone with a stash is
