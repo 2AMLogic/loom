@@ -1148,6 +1148,20 @@ PINNED_TIP="$(git -C "$CS" rev-parse HEAD)"
 git -C "$CS" checkout -q main
 tip_scope() { printf '%s\n' "$RM_PAGE" | resync_pr_scope "$REL7" "$HS" "$SBASE" "$1"; }
 assert_eq REPO_OWNED "$(cls_of "$(tip_scope "$PINNED_TIP")" "$PAGE")" "a pin on the target branch alone -> REPO_OWNED"
+
+# The same pin where the target's `.loom` links to another tracked directory:
+# ls-tree shows no .loom/resync-ignore, though the installer reads it there.
+git -C "$CS" checkout -q -b linked-target main
+git -C "$CS" rm -rq --ignore-unmatch .loom && rm -rf "$CS/.loom"
+mkdir -p "$CS/loom-state" && printf '%s\n' "$PAGE" > "$CS/loom-state/resync-ignore"
+ln -s loom-state "$CS/.loom"
+git -C "$CS" add -f .loom loom-state && git -C "$CS" commit -qm "pin on target, behind a linked .loom"
+LINKED_TIP="$(git -C "$CS" rev-parse HEAD)"
+assert_eq "$PAGE" "$(cat "$CS/.loom/resync-ignore")" "fixture: the pin is readable through the linked .loom"
+git -C "$CS" checkout -q main
+OUT="$(tip_scope "$LINKED_TIP")"
+assert_eq OFF_SURFACE "$(cls_of "$OUT" "$PAGE")" "a target pin behind a linked .loom -> OFF_SURFACE, never PAYLOAD"
+assert_eq dirty "$(last "$OUT")" "and the diff is dirty"
 for bad in "" 0000000000000000000000000000000000000000 main; do
     assert_eq OFF_SURFACE "$(cls_of "$(tip_scope "$bad")" "$PAGE")" "an unreadable target tip ('$bad') -> OFF_SURFACE"
     # Unread pins could name a modified payload file as much as a removed one.

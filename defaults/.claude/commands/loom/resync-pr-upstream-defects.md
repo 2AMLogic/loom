@@ -350,7 +350,7 @@ _resync_retired_skill() {
 }
 
 # _resync_upstream_path <installed-path> <mappings...> -- print its defaults/
-# counterpart if mapped. Directory mappings end in /; files match exactly.
+# counterpart if mapped.
 _resync_upstream_path() {
   local p="$1" m installed
   shift
@@ -365,8 +365,8 @@ _resync_upstream_path() {
 
 # _resync_copied_payload <release-tree> <upstream-path> <internal-entries>
 # -- membership in the verbatim copy surface. The path map names the broad
-# directories. The hook walks in resync-installed.sh copy top-level .sh files
-# and the hooks/tests tree. The install manifest excludes hook templates,
+# directories. The installer's hook walks copy top-level .sh files and
+# hooks/tests. The install manifest excludes hook templates,
 # transient files, and defaults-relative entries in .loom-internal.list.
 _resync_copied_payload() {
   local rel="$1" up="$2" internal="$3"
@@ -387,6 +387,8 @@ _resync_copied_payload() {
 _resync_target_pins() {
   local mode tmp rc=0
   [[ "$2" =~ ^[0-9a-f]{40,64}$ ]] || return 1
+  # A linked .loom hides its pins.
+  case "$(_resync_base_mode "$1" "$2" .loom || echo unread)" in ''|040000) ;; *) return 1 ;; esac
   mode="$(_resync_base_mode "$1" "$2" .loom/resync-ignore)" || return 1
   case "$mode" in '') return 0 ;; 100644|100755) ;; *) return 1 ;; esac
   tmp="$(mktemp)" || return 1
@@ -408,8 +410,7 @@ _resync_payload_removal() {
 # form: the versionless `chore: resync installed Loom surfaces` or the
 # daemon's `chore(loom): resync installed Loom to v` (#17039), the two
 # patterns judge.md's and doctor.md's resync guards key on. A trigger only:
-# the waiver still needs RESYNC_PR_SCOPE=clean and the dry-run proof. No
-# title, or any other, fails: the rule is not loaded.
+# the waiver still needs RESYNC_PR_SCOPE=clean and the dry-run proof.
 resync_pr_title() {
   case "${1:-}" in "chore: resync installed Loom surfaces"*|"chore(loom): resync installed Loom to v"*) return 0 ;; esac
   return 1
