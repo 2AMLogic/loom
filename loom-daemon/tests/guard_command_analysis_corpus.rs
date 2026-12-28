@@ -494,6 +494,54 @@ fn assert_redirect(fx: &Fixture, cwd: &Path, command: &str, env: &[(&str, &str)]
 }
 
 #[test]
+fn a_redirect_that_splits_merge_arguments_keeps_the_ordinary_denial() {
+    let fx = Fixture::new();
+    for cmd in [
+        "gh pr merge 12 2>&1 -R o/s",
+        "gh pr merge 12 &>/dev/null --repo o/s",
+        "gh pr merge 12 -R someone/other 2>&1 --repo o/s",
+    ] {
+        assert_redirect(&fx, &fx.other(), cmd, &[]);
+    }
+}
+
+#[test]
+fn a_checkout_with_remotes_on_different_hosts_keeps_the_redirect() {
+    let fx = Fixture::new();
+    let other = fx.other().display().to_string();
+    for args in [
+        [
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/someone/mirror.git",
+        ],
+        ["remote", "add", "upstream", "https://github.com/o/s.git"],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(fx.other())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert_redirect(&fx, &fx.repo(), &format!("cd {other} && gh pr merge 12"), &[]);
+}
+
+#[test]
+fn merge_subject_punctuation_keeps_an_explicit_repository_when_quoted() {
+    let fx = Fixture::new();
+    for subject in ["--subject 'Update [docs]'", "--subject=\"Update [docs]\""] {
+        let cmd = format!("gh pr merge 12 -R someone/other {subject}");
+        assert!(fx.unmanaged(&cmd, "someone/other"), "{cmd:?}: must name the target");
+    }
+    for subject in ["--subject [docs]", "--subject \"Update $DOCS\""] {
+        let cmd = format!("gh pr merge 12 -R someone/other {subject}");
+        assert_redirect(&fx, &fx.repo(), &cmd, &[]);
+    }
+}
+
+#[test]
 fn every_selector_uses_the_same_membership_decision() {
     let fx = Fixture::new();
     let session = fx.root.path().join("unregistered");

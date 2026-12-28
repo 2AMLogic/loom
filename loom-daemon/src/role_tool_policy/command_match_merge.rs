@@ -80,16 +80,10 @@ pub enum MergeAim {
 }
 
 /// The evidence a live `gh pr merge` in `gh <rest…>` records. `subcommands`
-/// gives the detected positions of `pr` and `merge`. `substituted`
-/// is parallel to `rest`: that word had a `$( )` or backtick in it, so its
-/// text is not all `gh` will read.
-pub(super) fn aim(
-    rest: &[String],
-    substituted: &[bool],
-    subcommands: [usize; 2],
-    dir: &Dir,
-) -> String {
-    match gh_repo_arg(rest, substituted, subcommands) {
+/// gives the detected positions of `pr` and `merge`. `dynamic` is parallel
+/// to `rest` and marks words the shell may expand.
+pub(super) fn aim(rest: &[String], dynamic: &[bool], subcommands: [usize; 2], dir: &Dir) -> String {
+    match gh_repo_arg(rest, dynamic, subcommands) {
         Ok(Some(text)) => match dir {
             Dir::Known(path) => format!("{AIM_REPO}{text} {}", path.display()),
             Dir::Unknown => format!("{AIM_REPO}{text}"),
@@ -102,13 +96,11 @@ pub(super) fn aim(
     }
 }
 
-/// `hit` with its aim forgotten: the merge takes operands that are not in the
-/// command line.
-pub(super) fn unaimed(mut hit: Hit) -> Hit {
+/// Retain detection and discard advice based on incomplete command arguments.
+pub(super) fn forget_aim(hit: &mut Hit) {
     if hit.capability == GH_PR_MERGE && hit.evidence != ANALYSIS_BUDGET_EXHAUSTED {
         hit.evidence = GH_PR_MERGE.to_string();
     }
-    hit
 }
 
 /// The aim a hit records: `None` for anything but a merge hit.
@@ -136,23 +128,23 @@ pub(super) fn parse(hit: &Hit) -> Option<MergeAim> {
 /// redirect for URLs and for argument lists we cannot interpret.
 fn gh_repo_arg<'a>(
     words: &'a [String],
-    substituted: &[bool],
+    dynamic: &[bool],
     subcommands: [usize; 2],
 ) -> Result<Option<&'a str>, ()> {
-    if subcommands.iter().any(|&i| substituted[i]) {
+    if subcommands.iter().any(|&i| dynamic[i]) {
         return Err(());
     }
     let mut words = words
         .iter()
-        .zip(substituted)
+        .zip(dynamic)
         .enumerate()
-        .filter_map(|(i, (word, &built))| {
-            (!subcommands.contains(&i)).then_some((word.as_str(), built))
+        .filter_map(|(i, (word, &expands))| {
+            (!subcommands.contains(&i)).then_some((word.as_str(), expands))
         });
     let mut repo = None;
     let mut options = true;
-    while let Some((word, built)) = words.next() {
-        if built || may_expand(word) {
+    while let Some((word, expands)) = words.next() {
+        if expands {
             return Err(());
         }
         if options && word == "--" {
@@ -163,13 +155,13 @@ fn gh_repo_arg<'a>(
                 MergeFlag::Switch => continue,
                 MergeFlag::Value(value) | MergeFlag::Repo(value) => value,
             };
-            let (value, built) = match attached {
-                Some(value) => (value, false),
-                None => words.next().ok_or(())?,
+            let value = match attached {
+                Some(value) => value,
+                None => match words.next() {
+                    Some((value, false)) => value,
+                    _ => return Err(()),
+                },
             };
-            if built || may_expand(value) {
-                return Err(());
-            }
             if matches!(flag, MergeFlag::Repo(_)) {
                 if !is_plain(value) {
                     return Err(());
@@ -227,13 +219,7 @@ fn merge_flag(word: &str) -> Option<MergeFlag<'_>> {
     Some(MergeFlag::Switch)
 }
 
-fn may_expand(word: &str) -> bool {
-    word.contains(['$', '`', '{', '}', '*', '?', '[', ']', '~'])
-}
-
-/// A word with nothing the shell would expand: no variable, glob, brace or
-/// tilde — so what `gh` reads is exactly what is written. A substitution is
-/// not in the text to see; [`gh_repo_arg`] rules it out separately.
+/// A nonempty repository spelling with no spaces or shell metacharacters.
 fn is_plain(text: &str) -> bool {
     !text.is_empty()
         && text

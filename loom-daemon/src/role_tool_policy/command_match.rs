@@ -274,6 +274,8 @@ struct Word {
     /// Bodies of the `$(…)` / backtick substitutions inside this word. The
     /// word's `text` omits them; their OUTPUT is what the shell splices in.
     subs: Vec<String>,
+    /// The word contains expansion syntax outside of literal quoting.
+    may_expand: bool,
 }
 
 /// How one simple command is joined to the one before it (#17950).
@@ -301,8 +303,10 @@ struct Lexed {
     /// Subshell delimiters and background operators, in source order with
     /// the index of the segment that follows each one.
     scopes: Vec<(usize, char)>,
-    /// Syntax that the lexer splits or omits from the simple command list.
-    approximate_lists: bool,
+    /// An arithmetic command was omitted from the simple command list.
+    arithmetic_command: bool,
+    /// A redirection was split as if it ended a simple command.
+    split_redirect: bool,
     /// Parallel to `segments`: how the segment is joined to the one before
     /// it (#17950), so whether it runs depends on that one's status.
     links: Vec<Link>,
@@ -320,12 +324,14 @@ fn lex(input: &str) -> Lexed {
         heredocs: Vec::new(),
         unterminated: Vec::new(),
         scopes: Vec::new(),
-        approximate_lists: false,
+        arithmetic_command: false,
+        split_redirect: false,
         links: Vec::new(),
     };
     let mut seg: Vec<Word> = Vec::new();
     let mut cur = String::new();
     let mut cur_subs: Vec<String> = Vec::new();
+    let mut cur_may_expand = false;
     let mut in_word = false;
     let mut pending = WordKind::Plain;
     // `(delimiter, strip_tabs, quoted)` of each heredoc opened on this line.
@@ -346,6 +352,7 @@ fn lex(input: &str) -> Lexed {
                     text: std::mem::take(&mut cur),
                     kind: pending,
                     subs: std::mem::take(&mut cur_subs),
+                    may_expand: std::mem::take(&mut cur_may_expand),
                 });
                 pending = WordKind::Plain;
                 in_word = false;
@@ -418,6 +425,7 @@ fn lex(input: &str) -> Lexed {
                         '$' if c.get(i + 1) == Some(&'{') => {
                             let end = take_brace(&c, i + 2, &mut out.nested);
                             cur.extend(&c[i..end]);
+                            cur_may_expand = true;
                             i = end;
                             continue;
                         }
@@ -427,7 +435,10 @@ fn lex(input: &str) -> Lexed {
                             i = end;
                             continue;
                         }
-                        other => cur.push(other),
+                        other => {
+                            cur_may_expand |= other == '$';
+                            cur.push(other);
+                        }
                     }
                     i += 1;
                 }
@@ -443,6 +454,7 @@ fn lex(input: &str) -> Lexed {
             '$' if next == Some('{') => {
                 let end = take_brace(&c, i + 2, &mut out.nested);
                 cur.extend(&c[i..end]);
+                cur_may_expand = true;
                 in_word = true;
                 i = end;
                 continue;
@@ -520,7 +532,7 @@ fn lex(input: &str) -> Lexed {
                 // that does not close as `))` is nested subshells and lexes normally.
                 let (body, end) = take_balanced(&c, i + 2);
                 if c.get(end) == Some(&')') {
-                    out.approximate_lists = true;
+                    out.arithmetic_command = true;
                     out.nested.push(body);
                     i = end + 1;
                     continue;
@@ -546,7 +558,7 @@ fn lex(input: &str) -> Lexed {
                 let duplication = pending == WordKind::Redirect && !in_word;
                 if ch == '&' && (duplication || next == Some('>')) {
                     // These redirects can split a simple command here.
-                    out.approximate_lists = true;
+                    out.split_redirect = true;
                 }
                 end_segment!();
                 // A lone `&` backgrounds an AND/OR list; `&&` and `&>`
@@ -597,6 +609,7 @@ fn lex(input: &str) -> Lexed {
                 continue;
             }
             other => {
+                cur_may_expand |= matches!(other, '$' | '{' | '}' | '*' | '?' | '[' | ']' | '~');
                 cur.push(other);
                 in_word = true;
             }
@@ -1044,6 +1057,7 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
     if depth > MAX_DEPTH {
         return;
     }
+    let first_hit = hits.len();
     let lexed = lex(command);
     // Under `if`/`while`/`for`/…, or in a function body, a `cd` may be
     // skipped, so none is followed.
@@ -1061,7 +1075,8 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
     // Backgrounding needs a reliable list start to restore the parent's cwd.
     let uncertain_background = control_flow
         || (lexed.scopes.iter().any(|&(_, ch)| ch == '&')
-            && (lexed.approximate_lists
+            && (lexed.arithmetic_command
+                || lexed.split_redirect
                 || lexed.scopes.iter().any(|&(_, ch)| ch == '(')
                 || lexed.segments.iter().any(|seg| {
                     seg.first()
@@ -1116,11 +1131,13 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
         }
         let words: Vec<&Word> = seg.iter().filter(|w| w.kind == WordKind::Plain).collect();
         let argv: Vec<String> = words.iter().map(|w| find::argv_text(w, home)).collect();
-        // Parallel to `argv`: the word had a `$( )` or backtick in it, so
-        // its text is not all `gh` will read (#17950). Only the merge aim
-        // reads this; the other rules keep parsing the text as before.
-        let substituted: Vec<bool> = words.iter().map(|w| !w.subs.is_empty()).collect();
-        analyze_argv(&argv, &substituted, home, &before, depth, hits);
+        // Only merge advice reads this metadata. Other rules still see the
+        // same words even when the shell may expand them.
+        let dynamic: Vec<bool> = words
+            .iter()
+            .map(|w| w.may_expand || !w.subs.is_empty())
+            .collect();
+        analyze_argv(&argv, &dynamic, home, &before, depth, hits);
         // A pipeline stage's cd changes nothing outside that stage.
         let next = if !lexed.piped[i] && lexed.piped.get(i + 1) != Some(&true) {
             merge::after(&words, &before, home)
@@ -1147,6 +1164,11 @@ fn analyze_str(command: &str, home: Option<&str>, dir: &Dir, depth: usize, hits:
         merge_only(body, depth + 1, hits);
     }
     consume_generated_text(&lexed, depth, hits);
+    if lexed.split_redirect {
+        // A split can hide later arguments or make the directory walk
+        // unreliable. Keep the merge hits and use the ordinary denial.
+        hits[first_hit..].iter_mut().for_each(merge::forget_aim);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1669,7 +1691,7 @@ fn cluster_takes_next_word(w: &str, with_value: &[&str]) -> bool {
 #[allow(clippy::too_many_lines)]
 fn analyze_argv(
     argv: &[String],
-    substituted: &[bool],
+    dynamic: &[bool],
     home: Option<&str>,
     dir: &Dir,
     depth: usize,
@@ -1694,7 +1716,7 @@ fn analyze_argv(
     // says otherwise (`dir`).
     let recurse = |from: usize, dir: &Dir, hits: &mut Vec<Hit>| {
         if from < rest.len() {
-            analyze_argv(&rest[from..], &substituted[i + 1 + from..], home, dir, depth + 1, hits);
+            analyze_argv(&rest[from..], &dynamic[i + 1 + from..], home, dir, depth + 1, hits);
         }
     };
 
@@ -1869,7 +1891,8 @@ fn analyze_argv(
             // PR URL that selects another repository (#17950).
             let mut fed = Vec::new();
             recurse(j, dir, &mut fed);
-            hits.extend(fed.into_iter().map(merge::unaimed));
+            fed.iter_mut().for_each(merge::forget_aim);
+            hits.extend(fed);
         }
         "unbuffer" => {
             // `-p` (pipeline mode) and `-a` are plain flags here, not sudo's value-taking ones.
@@ -1916,7 +1939,7 @@ fn analyze_argv(
                     };
                     analyze_argv(
                         &rest[k + 1..end],
-                        &substituted[i + 1 + k + 1..i + 1 + end],
+                        &dynamic[i + 1 + k + 1..i + 1 + end],
                         home,
                         at,
                         depth + 1,
@@ -1933,9 +1956,11 @@ fn analyze_argv(
             }
             if let Some((k, _)) = gh_operand(rest, &["pr"]) {
                 if let Some((j, _)) = gh_operand(&rest[k + 1..], &["merge"]) {
-                    let flags = &substituted[i + 1..];
                     let subcommands = [k, k + 1 + j];
-                    hits.push(Hit::new(GH_PR_MERGE, merge::aim(rest, flags, subcommands, dir)));
+                    hits.push(Hit::new(
+                        GH_PR_MERGE,
+                        merge::aim(rest, &dynamic[i + 1..], subcommands, dir),
+                    ));
                 }
             }
         }

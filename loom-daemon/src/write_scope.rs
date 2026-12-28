@@ -366,7 +366,12 @@ pub(crate) fn merge_targets(command: &str, cwd: &Path) -> Vec<MergeTarget> {
                     return MergeTarget::Unknown;
                 };
                 let remotes = target::read_remotes(&real);
-                if target::origin_nwo(&remotes).is_none() {
+                let Some(origin) = remotes.iter().find(|remote| remote.name == "origin") else {
+                    return MergeTarget::Unknown;
+                };
+                // The local resolver approximates gh's host using origin.
+                // With multiple hosts, that could discard the actual target.
+                if remotes.iter().any(|remote| remote.host != origin.host) {
                     return MergeTarget::Unknown;
                 }
                 let Some(t) = target::gh_target(&remotes, gh_repo.as_deref()) else {
