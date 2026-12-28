@@ -304,6 +304,9 @@ impl SweepRegistry {
                 drop(reg);
                 return Err(refuse(StepRefusal::new("claimed", format!("{e:#}"))));
             }
+            if role.acts_on_pr() {
+                reg.record_pr_lock_issue(item, request.linked_issue);
+            }
             (role != StepRole::Builder && !config.skip_label_flip).then(|| {
                 reg.step_claim_command(item, role, &sweep_id, launch.runtime(), lease_deferred)
             })

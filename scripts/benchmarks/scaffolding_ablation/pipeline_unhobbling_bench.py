@@ -51,6 +51,7 @@ from run_ablation import (  # noqa: E402
     _next_claude_seat,
     _next_codex_home,
     prompt_digest,
+    put_mock_first,
 )
 from tasks import _git, _populate_heavy_loom_scaffolding  # noqa: E402
 
@@ -1338,7 +1339,7 @@ def _run_stage(
     deadline_utc = now_utc + dt.timedelta(seconds=timeout_s)
 
     base_env = os.environ.copy()
-    base_env["PATH"] = f"{mock_bin}:{base_env.get('PATH', '')}"
+    put_mock_first(base_env, mock_bin)
     base_env["MOCK_FORGE_STATE_FILE"] = str(state_file)
     base_env["LOOM_PROMPT_PROFILE"] = profile
     if include_time_signal:

@@ -24,6 +24,7 @@ fn now() -> DateTime<Utc> {
 fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
     DrawInput {
         item: Item {
+            closes_issue: None,
             issue,
             pr,
             state: ItemState::Ready,

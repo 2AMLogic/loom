@@ -454,15 +454,15 @@ pub struct StepWorkspace {
     /// workspace's rows carry in their `detail`. `None` when nothing holds it.
     pub halt_cause: Option<HaltCause>,
     /// The same-tick file-overlap gate's view of the repo (#9781, #17750):
-    /// each drawable item's `## Affected Files` paths, and the surface its
-    /// in-flight and `loom:building` items occupy.
+    /// each drawable item's `## Affected Files` paths, and the surface this
+    /// host's live claims there occupy.
     pub surfaces: crate::work_finder::affected_files::Surfaces,
 }
 
 impl StepWorkspace {
     /// The paths a Builder step on `item` would share with work its repo
-    /// already has this tick (#9781): in-flight and `loom:building` items,
-    /// and the Builders the tick started here. Empty when it may be spawned:
+    /// already has this tick (#9781): this host's live claims, and the
+    /// Builders the tick started here. Empty when it may be spawned:
     /// not a Builder, a verified red-main fix (#9244), an unknown surface, or
     /// nothing in common.
     fn overlap(&self, gate: &OverlapGate, step: Step, item: u32, lane: Lane) -> Vec<String> {
@@ -1119,6 +1119,7 @@ pub(crate) fn run_with_role_holds(
                 .unwrap_or_default(),
             cycle_grant: c.item.cycle_grant.clone(),
             host_checkout: c.item.host_checkout,
+            linked_issue: c.item.closes_issue,
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1338,6 +1339,7 @@ pub(crate) fn run_with_role_holds(
                             .unwrap_or_default(),
                         cycle_grant: picked.item.cycle_grant.clone(),
                         host_checkout: picked.item.host_checkout,
+                        linked_issue: picked.item.closes_issue,
                     },
                     key,
                 });
