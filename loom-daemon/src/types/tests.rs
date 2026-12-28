@@ -664,3 +664,71 @@ fn list_sweeps_state_filter_pending_is_rejected_not_silently_empty() {
         other => panic!("unexpected request: {other:?}"),
     }
 }
+
+// ---- #17943: `SendInput.data` never renders through `Debug`; wire shape kept ----
+
+/// The daemon logs every frame as `Request: {request:?}` (`ipc.rs`), so this
+/// `Debug` rendering is what that line prints: it must name the terminal and
+/// say how much was typed, never what.
+#[test]
+fn send_input_debug_shows_the_id_and_the_data_length_never_the_data() {
+    let data = "export GITHUB_TOKEN=sentinel-do-not-print\n";
+    let request = Request::SendInput {
+        id: "term-17943".to_string(),
+        data: data.to_string().into(),
+    };
+    let rendered = format!("{request:?}");
+    assert!(rendered.contains("SendInput"), "{rendered}");
+    assert!(rendered.contains("\"term-17943\""), "{rendered}");
+    assert!(rendered.contains(&format!("data: <redacted len={}>", data.len())), "{rendered}");
+    assert!(!rendered.contains("sentinel-do-not-print"), "{rendered}");
+    assert!(!rendered.contains("GITHUB_TOKEN"), "{rendered}");
+    // The alternate form is redacted the same way.
+    assert!(!format!("{request:#?}").contains("GITHUB_TOKEN"));
+}
+
+/// The wrapper is `#[serde(transparent)]`: the frame on the wire is the same
+/// `{"type":"SendInput","payload":{"id":…,"data":…}}` it was when `data` was a
+/// bare `String`, which every client sends as raw JSON.
+#[test]
+fn send_input_wire_format_is_unchanged() {
+    let frame = r#"{"type":"SendInput","payload":{"id":"t1","data":"ls -la"}}"#;
+    let request = Request::SendInput {
+        id: "t1".to_string(),
+        data: "ls -la".into(),
+    };
+    assert_eq!(serde_json::to_string(&request).expect("serializes"), frame);
+    match serde_json::from_str::<Request>(frame).expect("deserializes") {
+        Request::SendInput { id, data } => {
+            assert_eq!(id, "t1");
+            assert_eq!(data.expose(), "ls -la");
+            assert_eq!(data.into_string(), "ls -la");
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+}
+
+/// Only `SendInput.data` is redacted: the rest of the request log stays
+/// identifiable.
+#[test]
+fn other_requests_are_still_identifiable_in_debug_output() {
+    assert_eq!(format!("{:?}", Request::Ping), "Ping");
+    let created = Request::CreateTerminal {
+        config_id: "builder".to_string(),
+        name: "worker-2".to_string(),
+        working_dir: Some("/repos/loom".to_string()),
+        role: None,
+        instance_number: Some(2),
+    };
+    let rendered = format!("{created:?}");
+    for expected in [
+        "CreateTerminal",
+        "builder",
+        "worker-2",
+        "/repos/loom",
+        "role: None",
+        "instance_number: Some(2)",
+    ] {
+        assert!(rendered.contains(expected), "{rendered} lacks {expected}");
+    }
+}

@@ -623,7 +623,7 @@ fn resolution_stamp(repo_root: &Path, tiers: &[PathBuf]) -> (Vec<FileStamp>, Opt
     let mut stamp: Vec<FileStamp> = tiers.iter().cloned().map(FileStamp::new).collect();
     let dot_git = repo_root.join(".git");
     stamp.push(FileStamp::dir_only(dot_git.clone()));
-    let Some((git_dir, common_dir)) = git_dirs(&dot_git, repo_root) else {
+    let Some((git_dir, common_dir)) = crate::git_utils::checkout_git_dirs(repo_root) else {
         return (stamp, None);
     };
     if git_dir != dot_git {
@@ -654,35 +654,6 @@ fn resolution_stamp(repo_root: &Path, tiers: &[PathBuf]) -> (Vec<FileStamp>, Opt
         stamp.push(FileStamp::new(git_dir.join("reftable/tables.list")));
     }
     (stamp, Some(FileStamp::new(git_dir.join("index"))))
-}
-
-/// The git dir and common dir behind `<root>/.git`: the directory itself, or
-/// for a linked worktree the `gitdir:` it points at and that dir's
-/// `commondir`. `None` when there is no readable `.git`.
-fn git_dirs(dot_git: &Path, repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    let git_dir = if std::fs::metadata(dot_git).ok()?.is_dir() {
-        dot_git.to_path_buf()
-    } else {
-        let text = std::fs::read_to_string(dot_git).ok()?;
-        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
-        if target.is_relative() {
-            repo_root.join(target)
-        } else {
-            target
-        }
-    };
-    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => {
-            let p = PathBuf::from(text.trim());
-            if p.is_relative() {
-                git_dir.join(p)
-            } else {
-                p
-            }
-        }
-        Err(_) => git_dir.clone(),
-    };
-    Some((git_dir, common_dir))
 }
 
 fn resolve_effective_config_uncached(
@@ -1982,7 +1953,7 @@ mod tests {
             "HEAD",
         ]);
 
-        let (git_dir, common_dir) = git_dirs(&wt.join(".git"), &wt).unwrap();
+        let (git_dir, common_dir) = crate::git_utils::checkout_git_dirs(&wt).unwrap();
         assert_ne!(git_dir, common_dir, "fixture: a linked worktree has its own git dir");
         let common_list = common_dir.join("reftable/tables.list");
         let worktree_list = git_dir.join("reftable/tables.list");

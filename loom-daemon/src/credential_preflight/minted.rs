@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::Path;
 
 use super::GithubAppOutcome;
-use crate::forge_identity::sidecar::{remove_sidecar, write_sidecar, Sidecar, SidecarRole};
+use crate::forge_identity::sidecar::{remove_sidecar, write_minted_sidecar, Sidecar, SidecarRole};
 
 /// One minted installation token and the identity it belongs to.
 /// `token` must never be logged; [`fmt::Debug`] redacts it.
@@ -134,8 +134,9 @@ impl Minted {
 /// profile (`enforcement.api=required`, #9986) holds no identity: its
 /// sidecar is removed instead.
 ///
-/// The sidecar is accounting metadata, so writing it is **best-effort**: once
-/// the token is published, a sidecar-only failure is logged and never fails
+/// Publishing the sidecar is best-effort. Jobs without a matching writer
+/// sidecar have an unknown self login. Once the token is published, a
+/// sidecar-only failure is logged and never fails
 /// the publication (or the refresh that called it). The directory's old
 /// sidecar is removed in that case, because it may describe the previous
 /// publisher's token; the bucket book then falls back to the roster
@@ -145,14 +146,14 @@ impl Minted {
 ///
 /// Only when the token cannot be published.
 pub fn publish_minted(dir: &Path, minted: &Minted) -> std::io::Result<()> {
-    publish_minted_with(dir, minted, write_sidecar)
+    publish_minted_with(dir, minted, write_minted_sidecar)
 }
 
 /// [`publish_minted`] with the sidecar writer injected (tests).
 fn publish_minted_with(
     dir: &Path,
     minted: &Minted,
-    write: impl FnOnce(&Path, &Sidecar) -> std::io::Result<()>,
+    write: impl FnOnce(&Path, &Minted) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // A scoped read-authority mint is never published (#14716): its whole
     // value is that the credential and the evidence the issuer bound to it
@@ -166,7 +167,7 @@ fn publish_minted_with(
         ));
     }
     super::publish_github_app_token(dir, &minted.token)?;
-    if let Err(e) = write(dir, &minted.sidecar()) {
+    if let Err(e) = write(dir, minted) {
         remove_sidecar(dir);
         log::warn!(
             "credential_preflight: token published to {}, but its identity sidecar could not be \
@@ -198,7 +199,7 @@ pub fn publish_outcome(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::forge_identity::read_sidecar;
+    use crate::forge_identity::{read_sidecar, sidecar::read_sidecar_for_token};
 
     fn outcome() -> GithubAppOutcome {
         GithubAppOutcome::Minted {
@@ -243,6 +244,8 @@ mod tests {
             expires_at: "2030-01-01T00:00:00Z".into(),
         };
         publish_outcome(&dir, &other, "acme/repo").unwrap();
+        assert!(read_sidecar_for_token(&dir, "ghs_minted_secret").is_none());
+        assert_eq!(read_sidecar_for_token(&dir, "ghs_other").unwrap().app_id, "2");
         let side = read_sidecar(&dir).unwrap();
         assert_eq!((side.app_id.as_str(), side.installation_id.as_str()), ("2", "9"));
     }
@@ -261,7 +264,7 @@ mod tests {
             installation_id: "9".into(),
             ..Minted::of(&outcome(), "acme/repo").unwrap()
         };
-        let failing = |_: &Path, _: &Sidecar| Err(std::io::Error::other("disk full"));
+        let failing = |_: &Path, _: &Minted| Err(std::io::Error::other("disk full"));
         publish_minted_with(&dir, &next, failing).unwrap();
         let hosts = std::fs::read_to_string(dir.join("hosts.yml")).unwrap();
         assert!(hosts.contains("ghs_next"), "the new token is published");
