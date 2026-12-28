@@ -2361,6 +2361,76 @@ fn a_failure_during_removal_stops_every_later_removal() {
     assert_eq!(removals.len(), 1, "only the failing clone was sent a removal");
 }
 
+/// #17918: the last clone can fail after an earlier one already removed its
+/// path. Nothing is left to withhold, yet replaying the original path list
+/// would name a path that is gone, so the retry advice still applies.
+#[test]
+#[serial]
+fn a_failure_after_a_completed_removal_still_advises_retrying_only_remaining_paths() {
+    let (env, second) = two_clone_recovery_session();
+    let engine = env.engine.clone();
+    let _wrap = docker::fake::install(Box::new(move |args: &[&str]| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"recover") {
+            let last = addressed_slug(args).is_some();
+            let validating = args.contains(&"--validate-worktrees");
+            // Each clone owns one of the two paths.
+            let other = if last {
+                "/workspace/first"
+            } else {
+                "/workspace/second"
+            };
+            let removed = if !last && !validating {
+                json!(["/workspace/first"])
+            } else {
+                json!([])
+            };
+            engine.recover_response = Some(if last && !validating {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "error": "named worktree can no longer be read"})
+                    .to_string()
+            } else {
+                json!({"protocol": PROTOCOL, "recover_checks": RECOVER_CHECKS, "outcome": {
+                    "repository": "https://forge.example/a/b", "cloned": true,
+                    "branches": [], "published": [], "discarded": [],
+                    "ignored": if validating { json!([other]) } else { json!([]) },
+                    "detached": [], "removed_worktrees": removed
+                }})
+                .to_string()
+            });
+        }
+        engine.handle(args)
+    }));
+
+    let report = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        &[
+            PathBuf::from("/workspace/first"),
+            PathBuf::from("/workspace/second"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(report.request, RecoverRequest::WorktreeDiscard);
+    assert_eq!(report.clones.len(), 1, "{report:?}");
+    assert_eq!(report.clones[0].removed_worktrees, vec!["/workspace/first".to_owned()]);
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert_eq!(report.failed[0].repository, second.url);
+    assert!(report.withheld.is_empty(), "{report:?}");
+    let summary = report.failure_summary().unwrap();
+    assert!(summary.contains("run the listing form again"), "{summary}");
+    assert!(
+        summary.contains("inspect each failed clone and the paths not removed"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("name with --worktree only paths that still exist"),
+        "{summary}"
+    );
+}
+
 /// #17868: a rejected report names no value the container sent.
 #[test]
 #[serial]
