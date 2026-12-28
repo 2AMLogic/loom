@@ -547,6 +547,13 @@ fn unit_test_compile_readings_keep_a_full_disk_apart_from_a_failed_read() {
     assert!(before_exit.contains("disk_free=0M"), "{full}");
     assert!(after_exit.contains("min_disk_free_mb=0 "), "{full}");
 
+    // #17913: the summary also names the two peaks a shard-to-shard comparison
+    // reads, so one line per shard is enough: the most swap in use at any
+    // reading, and the largest RSS any one process of the tree showed.
+    for key in ["peak_swap_used_mb=", "peak_rss_mb="] {
+        assert!(after_exit.contains(key), "the summary lacks `{key}`: {after_exit}");
+    }
+
     let failed = log_of("exit 1");
     assert!(failed.contains("min_disk_free_mb=50 "), "{failed}");
 }

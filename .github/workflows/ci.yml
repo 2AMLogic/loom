@@ -704,13 +704,19 @@ jobs:
       # that moment; `disk_free` is the free space of the workspace filesystem.
       # Diagnostic only: the loop is killed when this step ends and cannot
       # change its exit status, so a real compile error still fails the first
-      # attempt. Grep a job log for `compile-resources:` to read one.
+      # attempt. Grep a job log for `compile-resources:` to read one. The
+      # summary line also carries two peaks the samples show, so a comparison
+      # needs one line per shard: `peak_swap_used_mb` (the most swap in use at
+      # any reading) and `peak_rss_mb` (the largest RSS any one process of the
+      # tree showed, a rustc unit or the linker). Both are maxima over the
+      # readings, taken at the samples' own cadence, and the lib-test rustc
+      # has held both on every reading so far (#17913).
       - name: Compile unit tests (no run)
         run: |
           (
             set +e
             summarize() {
-              echo "compile-resources: summary elapsed_s=$((SECONDS - start)) samples=$tick peak_mem_used_mb=$((peak_used / 1024)) min_mem_avail_mb=$((min_avail / 1024)) peak_tree_rss_mb=$((peak_tree / 1024)) min_disk_free_mb=${min_disk:-?} oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - $psi_start) / 1000 )) target_mb=$(timeout 20 du -sm target 2>/dev/null | cut -f1)"
+              echo "compile-resources: summary elapsed_s=$((SECONDS - start)) samples=$tick peak_mem_used_mb=$((peak_used / 1024)) peak_swap_used_mb=$((peak_swap / 1024)) min_mem_avail_mb=$((min_avail / 1024)) peak_tree_rss_mb=$((peak_tree / 1024)) peak_rss_mb=$((peak_rss / 1024)) min_disk_free_mb=${min_disk:-?} oom_kill=${oom_kill:-?} psi_mem_ms=$(( (${psi:-$psi_start} - $psi_start) / 1000 )) target_mb=$(timeout 20 du -sm target 2>/dev/null | cut -f1)"
             }
             trap 'summarize; exit 0' TERM INT
             meminfo_kb() { awk -v k="$1" '$1 == k":" { print $2; exit }' /proc/meminfo; }
@@ -723,7 +729,7 @@ jobs:
             psi="$(awk '/^some/ { print substr($0, index($0, "total=") + 6) }' /proc/pressure/memory 2>/dev/null)"
             psi_start="${psi:-0}"
             start=$SECONDS tick=0 last_print=-100 printed_avail=0
-            peak_used=0 peak_tree=0 min_avail=$total_kb min_disk=
+            peak_used=0 peak_tree=0 peak_rss=0 peak_swap=0 min_avail=$total_kb min_disk=
             echo "compile-resources: start nproc=$(nproc) mem_total_mb=$((total_kb / 1024)) swap_total_mb=$((swap_total_kb / 1024)) kernel=$(uname -r) disk_free_mb=$(disk_free_mb "$workspace") oom_kill=${oom_kill:-unreadable} psi_mem_ms=$((psi_start / 1000))"
             while :; do
               read -r avail_kb swap_free_kb <<<"$(awk '/^MemAvailable:/ { a = $2 } /^SwapFree:/ { s = $2 } END { print a, s }' /proc/meminfo)"
@@ -731,14 +737,17 @@ jobs:
               [[ -n "$oom_kill" ]] && oom_kill="$(awk '$1 == "oom_kill" { print $2 }' /proc/vmstat 2>/dev/null)"
               [[ -n "$psi" ]] && psi="$(awk '/^some/ { print substr($0, index($0, "total=") + 6) }' /proc/pressure/memory 2>/dev/null)"
               disk_mb="$(disk_free_mb "$workspace")"
-              read -r tree_kb top <<<"$(ps -eo rss=,args= --sort=-rss | awk '
+              read -r tree_kb top rss_kb <<<"$(ps -eo rss=,args= --sort=-rss | awk '
                 { n = split($2, p, "/"); exe = p[n]; name = exe
                   if (exe == "rustc" && match($0, /--crate-name [A-Za-z0-9_]+/)) { name = substr($0, RSTART + 13, RLENGTH - 13); if ($0 ~ / --test( |$)/) name = name "(test)" }
-                  if (exe ~ /^(rustc|cargo|cargo-nextest|build-script-build|clang|cc1|collect2|ld\.lld|ld|rust-lld)$/) { sum += $1; if (count++ < 3) top = top (count > 1 ? "," : "") name ":" int($1 / 1024) "M" } }
-                END { printf "%d %s\n", sum, top }')"
+                  if (exe ~ /^(rustc|cargo|cargo-nextest|build-script-build|clang|cc1|collect2|ld\.lld|ld|rust-lld)$/) { sum += $1; if ($1 > maxrss) maxrss = $1; if (count++ < 3) top = top (count > 1 ? "," : "") name ":" int($1 / 1024) "M" } }
+                END { printf "%d %s %d\n", sum, top, maxrss }')"
               used_kb=$((total_kb - avail_kb))
+              swap_used_kb=$((swap_total_kb - swap_free_kb))
               ((used_kb > peak_used)) && peak_used=$used_kb
               ((tree_kb > peak_tree)) && peak_tree=$tree_kb
+              ((rss_kb > peak_rss)) && peak_rss=$rss_kb
+              ((swap_used_kb > peak_swap)) && peak_swap=$swap_used_kb
               ((avail_kb < min_avail)) && min_avail=$avail_kb
               [[ -n "$disk_mb" ]] && ((disk_mb < ${min_disk:-disk_mb + 1})) && min_disk=$disk_mb
               if ((${disk_mb:-1024} < 1024 || avail_kb < 1048576 || avail_kb < printed_avail - 262144 || tick - last_print >= 5)); then
