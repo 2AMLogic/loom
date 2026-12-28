@@ -95,7 +95,7 @@ pub const BACKOFF_MINUTES: i64 = 15;
 /// The parse rules ([`super::ratification_lane::parse_review`]) the ledger's
 /// records were counted under. Bump it whenever those rules change: a ledger
 /// written under other rules counts nothing.
-pub const LEDGER_RULES: u32 = 1;
+pub const LEDGER_RULES: u32 = 3;
 
 /// [`ATTEMPT_WINDOW_HOURS`] as a duration.
 #[must_use]

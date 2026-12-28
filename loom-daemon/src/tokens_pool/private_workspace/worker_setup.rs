@@ -214,6 +214,19 @@ fn setup() -> Result<()> {
     Ok(())
 }
 
+/// `off` when `spawn-codex.sh` launched the role on its short contract
+/// (#17934). A name rather than a `-c` in the forwarded argv, because an older
+/// image's argument audit would refuse the launch over the option.
+pub(super) const ROLE_SKILLS_ENV: &str = "LOOM_CODEX_ROLE_SKILLS";
+
+/// The option that leaves out every `loom-*` skill `clone` installs. The
+/// argument audit refuses a caller's own `skills.config` here, so there is none
+/// to keep.
+fn role_skills_off(clone: &Path) -> Vec<String> {
+    crate::codex_skills::override_value(clone, &[])
+        .map_or_else(Vec::new, |value| vec!["-c".into(), value])
+}
+
 pub(super) fn execute(command: Vec<String>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     if std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() != Ok("1") {
@@ -250,10 +263,14 @@ pub(super) fn execute(command: Vec<String>) -> Result<()> {
         .is_some_and(|name| name == "codex")
     {
         // Same refusal semantics as admission above (#15397).
-        match containment::waiver_args(&role, args, &clone) {
+        let mut own = match containment::waiver_args(&role, args, &clone) {
             Ok(waiver) => waiver,
             Err(cause) => HooksRefusal::new(&cause).emit_and_exit(),
+        };
+        if std::env::var(ROLE_SKILLS_ENV).as_deref() == Ok("off") {
+            own.extend(role_skills_off(&clone));
         }
+        own
     } else {
         Vec::new()
     };
@@ -443,6 +460,54 @@ pub(super) fn check_host_job() -> Result<()> {
         bail!("run-job host/SSH/Docker executors are unsupported in private-clone v1; run supported build commands directly in the owned clone");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_skills_tests {
+    use super::*;
+
+    /// #17934: only installed `loom-*` skills are named, and a clone with none
+    /// adds no option.
+    #[test]
+    fn role_skills_off_names_the_clones_loom_skills_only() {
+        let clone = tempfile::tempdir().unwrap();
+        assert!(role_skills_off(clone.path()).is_empty());
+        for name in ["repo", "loom-judge", "loom-builder"] {
+            let dir = clone.path().join(".agents/skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "x").unwrap();
+        }
+        std::fs::create_dir_all(clone.path().join(".agents/skills/loom-empty")).unwrap();
+        let args = role_skills_off(clone.path());
+        assert_eq!(
+            args,
+            [
+                "-c",
+                r#"skills.config=[{name="loom-builder",enabled=false},{name="loom-judge",enabled=false}]"#
+            ]
+        );
+        assert!(toml::from_str::<toml::Value>(&args[1]).is_ok());
+    }
+
+    /// The linked installer's one `.agents/skills/loom` symlink is looked
+    /// into, and a sibling skill of the repository's own is left alone.
+    #[test]
+    fn role_skills_off_follows_the_linked_installs_parent() {
+        let clone = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        for dir in [
+            tree.path().join("loom-judge"),
+            clone.path().join(".agents/skills/repo"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(tree.path(), clone.path().join(".agents/skills/loom")).unwrap();
+        assert_eq!(
+            role_skills_off(clone.path()),
+            ["-c", r#"skills.config=[{name="loom-judge",enabled=false}]"#]
+        );
+    }
 }
 
 #[cfg(test)]

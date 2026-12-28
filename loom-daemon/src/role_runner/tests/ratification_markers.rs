@@ -422,12 +422,27 @@ impl CommentSink for FailAt {
 
 /// Run the lane for the ee key alone (market is already marked), its session
 /// emitting `body` after the verdict line, posting through `sink`.
-fn post_ee_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
+pub(super) fn post_ee_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
     let feed = Feed::new();
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let mut r = KeyedRunner {
         ee: format!("{}\n{body}", valid_review(Key::Ee)),
         market: String::new(),
+        calls: Vec::new(),
+    };
+    run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), sink, &mut r)
+}
+
+/// Run the lane for the market key alone (ee is already marked), its session
+/// answering `not-applicable` with `body`, posting through `sink`.
+pub(super) fn post_market_review(sink: &dyn CommentSink, body: &str) -> LaneResults {
+    let feed = Feed::new();
+    feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
+    let mut r = KeyedRunner {
+        ee: String::new(),
+        market: format!(
+            "## Market-key review: sg13g2 comparator\n\n**Overall verdict:** not-applicable\n\n{body}"
+        ),
         calls: Vec::new(),
     };
     run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), sink, &mut r)
@@ -999,9 +1014,20 @@ pub(super) const MARKET_TEMPLATE: &str = "Write only the human text, starting at
 ## Market-key review: <block name / class>\n\n\
 **Overall verdict:** <competitive|adequate-for-catalog|uncompetitive|escalate>, one sentence why.\n```\n";
 
-/// A one-line review for `key` whose verdict line reads `verdict`.
+/// The row list a market `not-applicable` review carries (#17857): the
+/// label as a heading, then a table with every cell filled.
+const ROWS: &str = "\n### Out-of-scope rows\n\n| Row | Why it is out of scope |\n|---|---|\n\
+     | `spec/pll.md` row 12 (verification methodology) | internal; a buyer cannot observe it |\n";
+
+/// A one-line review for `key` whose verdict line reads `verdict`; a
+/// `not-applicable` verdict brings its row list.
 fn review_with(key: Key, verdict: &str) -> String {
-    format!("{} b\n**Overall verdict:** {verdict}\n", key.review_heading())
+    let rows = if verdict.starts_with(Key::NOT_APPLICABLE) {
+        ROWS
+    } else {
+        ""
+    };
+    format!("{} b\n**Overall verdict:** {verdict}\n{rows}", key.review_heading())
 }
 
 fn token_of(key: Key, verdict: &str) -> String {
@@ -1513,6 +1539,185 @@ fn trailing_stop_review_posts_marker_with_raw_text() {
         .collect();
     assert_eq!(ee.len(), 1, "{posted:?}");
     assert!(ee[0].1.contains("**Overall verdict:** request-changes."), "{}", ee[0].1);
+}
+
+// ---- #17857: the market key's `not-applicable` --------------------------------
+
+/// A market review whose verdict is `not-applicable`, followed by `rows`
+/// where its row list goes.
+fn not_applicable(rows: &str) -> String {
+    format!(
+        "## Market-key review: comparator-x1\n\n**Overall verdict:** not-applicable, nothing a \
+         buyer or a connected device could observe.\n{rows}"
+    )
+}
+
+#[test]
+fn not_applicable_parses_for_the_market_key_and_no_other() {
+    let r = parse_review(Key::Market, &not_applicable(ROWS)).expect("the row list is there");
+    assert_eq!(r.token, "not-applicable");
+    assert!(
+        r.text.ends_with(ROWS.trim_end()),
+        "the list is posted with the review: {}",
+        r.text
+    );
+    // The label as a heading, a bold label or a bare line, colon or not, in any case;
+    // the header row's wording is the reviewer's.
+    for label in [
+        "**Out-of-scope rows:**",
+        "OUT-OF-SCOPE ROWS",
+        "## Out-of-scope rows",
+        "### out-of-scope rows.",
+        "*Out-of-scope rows*:",
+    ] {
+        let review = format!(
+            "## Market-key review: b\n**Overall verdict:** not-applicable, why.\n\n{label}\n\n\
+             | Row | Why |\n|:-:|---:|\n| `spec/pll.md` row 12 | internal |\n"
+        );
+        assert_eq!(parse_review(Key::Market, &review).unwrap().token, "not-applicable", "{label}");
+    }
+    let without_outer_pipes = not_applicable(
+        "\nOut-of-scope rows\n\nRow | Why\n--- | ---\nMode A \\| Mode B | `internal` flag\n",
+    );
+    assert!(parse_review(Key::Market, &without_outer_pipes).is_ok());
+    // The word is the market key's: on the ee key it is an unknown token, list or not.
+    let ee = format!("## EE-key review: b\n**Overall verdict:** not-applicable, why.\n{ROWS}");
+    let e = parse_review(Key::Ee, &ee).unwrap_err().to_string();
+    assert!(e.contains("unknown verdict token"), "{e}");
+    // A stop written without a verdict line is still no verdict, not this one.
+    assert!(matches!(
+        parse_review(Key::Market, NO_ROW_IN_SCOPE),
+        Err(ReviewError::NoVerdict(_))
+    ));
+}
+
+#[test]
+fn a_not_applicable_review_without_its_row_list_is_verdict_invalid() {
+    let invalid = |rows: &str| {
+        let out = not_applicable(rows);
+        assert!(matches!(parse_review(Key::Market, &out), Err(ReviewError::Invalid(_))), "{out}");
+    };
+    const TABLE: &str = "\n### Out-of-scope rows\n\n| Row | Why it is out of scope |\n|---|---|\n";
+    // No list; the label with nothing under it; a table with no row; no separator row.
+    invalid("");
+    invalid("\nNothing a buyer could observe.\n");
+    invalid("\n### Out-of-scope rows\n\nNothing to list.\n");
+    invalid(TABLE);
+    invalid("\n### Out-of-scope rows\n\n| a | b |\n| c | d |\n");
+    // A row with no reason, no row, a placeholder cell, or a bare nothing mark.
+    for row in [
+        "| Mode A \\| Mode B | |",
+        "| --- | --- |",
+        "| :---: | ---: |",
+        "| row | <!-- invisible --> |",
+        "| `spec/pll.md` row 12 | |",
+        "| `spec/pll.md` row 12 |",
+        "| | internal |",
+        "| <row> | <reason> |",
+        "| `spec/pll.md` row 12 | - |",
+        "| `spec/pll.md` row 12 | n/a |",
+        "| `spec/pll.md` row 12 | TBD |",
+    ] {
+        invalid(&format!("{TABLE}{row}\n"));
+    }
+    // One empty row among filled ones is still an empty row.
+    invalid(&format!(
+        "{TABLE}| `spec/pll.md` row 12 | internal |\n| `spec/pll.md` row 13 | |\n"
+    ));
+    invalid(&format!("\n<!--\n{TABLE}| invisible | internal |\n\n-->\n"));
+    // A template echoed in a fence, or quoted, supplies no list.
+    invalid("\n```\n### Out-of-scope rows\n| Row | Why |\n|---|---|\n| a | b |\n```\n");
+    invalid("\n> ### Out-of-scope rows\n> | Row | Why |\n> |---|---|\n> | a | b |\n");
+}
+
+#[test]
+fn not_applicable_posts_its_marker_and_without_the_list_posts_nothing() {
+    let run = |market: &str| {
+        let prs = Prs {
+            author: "alice",
+            listed: 0.into(),
+        };
+        let sink = Sink::default();
+        let mut r = KeyedRunner {
+            ee: valid_review(Key::Ee),
+            market: market.into(),
+            calls: Vec::new(),
+        };
+        let results =
+            run_lane(&cfg(), None, "o/r", &prs, &Instr { fail_market: false }, &sink, &mut r);
+        (results, sink)
+    };
+    // With the list: the marker carries the verdict and completes the key, the
+    // review with its list is posted, and no notice is.
+    let (results, sink) = run(&not_applicable(ROWS));
+    assert_eq!(results[0].1, vec![(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)]);
+    {
+        let posted = sink.posted.borrow();
+        assert_eq!(posted.len(), 2, "{posted:?}");
+        assert!(
+            posted[1].1.starts_with(&format!(
+                "<!-- RATIFY-KEY: market verdict=not-applicable block=o/r#7 sha={HEAD} "
+            )),
+            "{}",
+            posted[1].1
+        );
+        assert!(posted[1].1.contains("### Out-of-scope rows"), "{}", posted[1].1);
+        assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee, Key::Market]);
+    }
+    // Without it: `verdict_invalid`, no market marker, no notice — the verdict
+    // line was written, so this is malformed output, not a stop.
+    for rows in [
+        "",
+        "\nOut-of-scope rows\n\n| Row | Why |\n| --- | --- |\n| Mode A \\| Mode B | |",
+        "\nOut-of-scope rows\n\n| Row | Source | Why it is out of scope |\n\
+         | --- | --- | --- |\n| Build note | spec.md:17 | |",
+    ] {
+        let (results, sink) = run(&not_applicable(rows));
+        assert_eq!(results[0].1[0].1, KeyPost::Posted);
+        assert!(matches!(
+            &results[0].1[1].1,
+            KeyPost::Withheld(WithheldClass::VerdictInvalid, r) if r.contains("Out-of-scope rows")
+        ));
+        assert_eq!(sink.posted.borrow().len(), 1, "{:?}", sink.posted.borrow());
+        assert_eq!(keys_marked(&comments(&sink), HEAD, "o/r#7"), vec![Key::Ee]);
+        assert_buckets(
+            &TickOutcome::from_run(&results, 0),
+            &[("ee", "posted"), ("market", "verdict_invalid")],
+        );
+    }
+    // A stop without a verdict line still posts no verdict and still holds (#17687).
+    let (results, sink) = run(NO_ROW_IN_SCOPE);
+    assert!(matches!(results[0].1[1].1, KeyPost::Withheld(WithheldClass::NoVerdict, _)));
+    let posted = sink.posted.borrow();
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    assert!(posted[0].1.starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
+    assert_eq!(no_verdict_notice(&posted[1].1), Some((Key::Market, HEAD.into())));
+    assert!(!posted.iter().any(|(_, b)| b.contains("RATIFY-KEY: market")), "{posted:?}");
+}
+
+/// The vocabularies stay nested as documented: a key clears on what it
+/// approves, the market key on one word more, and that word is offered to the
+/// market key alone and approves nothing.
+#[test]
+fn not_applicable_is_allowed_and_clearing_for_the_market_key_and_approves_nothing() {
+    for key in [Key::Ee, Key::Market] {
+        let clearing = key.clearing_tokens();
+        assert!(clearing.starts_with(key.approving_tokens()), "{key:?}");
+        let allowed_and_clearing: Vec<&str> = key
+            .allowed_tokens()
+            .iter()
+            .filter(|t| clearing.contains(t))
+            .copied()
+            .collect();
+        assert_eq!(allowed_and_clearing, clearing, "{key:?}");
+    }
+    assert_eq!(Key::Ee.clearing_tokens(), Key::Ee.approving_tokens());
+    assert_eq!(&Key::Market.clearing_tokens()[2..], &[Key::NOT_APPLICABLE]);
+    let allowed = Key::Market.allowed_tokens();
+    assert!(allowed.contains(&Key::NOT_APPLICABLE));
+    assert!(!Key::Ee.allowed_tokens().contains(&Key::NOT_APPLICABLE));
+    let approving = Key::Market.approving_tokens();
+    assert!(!approving.contains(&Key::NOT_APPLICABLE));
 }
 
 // ---- #16949: the Codex runner's trailer is not review text -------------------

@@ -1069,3 +1069,48 @@ fn a_doctor_stop_beside_ci_that_is_not_green_is_retried_on_the_timer() {
     let (reason, _) = refused_as(&claim(&mut t, 100 + RUNGS[0], B, 9, kind, Some(&green)));
     assert_eq!(reason, RefusalReason::Unchanged);
 }
+
+// ---- #17966: a hold the worker caused ----------------------------------------
+
+/// A supplied fingerprint cannot turn a worker-caused hold into an input gate.
+#[test]
+fn a_worker_caused_hold_ignores_fingerprints_before_and_at_expiry() {
+    let releasing = Version::parse("0.20.187").unwrap();
+    let newer = Version::parse("0.20.192").unwrap();
+    let input = inputs("champion_merge", fp());
+    for (version, elapsed) in [(releasing, 1800), (newer, 1800), (newer, 1)] {
+        let mut t = table(100);
+        let id = granted(&claim(&mut t, 100, A, 9, "champion_merge", None));
+        assert!(
+            t.release_for_relaunch(
+                at(100),
+                A,
+                &id,
+                "noop",
+                Some(input.clone()),
+                None,
+                Some("facts_unread"),
+                Some(releasing)
+            )
+            .known
+        );
+        let hold = stored(&t, 9, "champion_merge").unwrap();
+        assert_eq!((hold.streak, hold.inputs), (0, None));
+        assert_eq!(
+            refused_as(&claim(&mut t, 101, B, 9, "champion_merge", Some(&input))),
+            (RefusalReason::Held, 1799)
+        );
+        granted(
+            &t.claim_with_version(
+                at(100 + elapsed),
+                B,
+                R,
+                9,
+                "champion_merge",
+                Some(&input),
+                Some(version),
+            )
+            .0,
+        );
+    }
+}

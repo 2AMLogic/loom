@@ -188,7 +188,9 @@ pub const INSTALL_METADATA_PATH: &str = ".loom/install-metadata.json";
 /// A `MAJOR.MINOR.PATCH` release version. Strict on purpose: `"unknown"`, an
 /// empty string or a pre-release suffix is not a version, and the classifier
 /// treats it as "not recorded" rather than guessing an order for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Version {
     /// Major component.
     pub major: u64,
