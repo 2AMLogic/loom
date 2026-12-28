@@ -3374,6 +3374,7 @@ impl Cadence {
             now.as_secs()
         );
         self.interval = now;
+        crate::task_liveness::set_role_interval(self.spec.name, now);
         true
     }
 

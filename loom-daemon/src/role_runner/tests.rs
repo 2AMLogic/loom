@@ -1680,6 +1680,39 @@ async fn test_loop_ticks_repeatedly_skipping_first_tick() {
     handle.abort();
 }
 
+/// A cadence that moves while the loop waits moves its liveness window too:
+/// the next beat may be hours away, past the window of the old interval.
+#[tokio::test]
+#[serial]
+async fn a_changed_cadence_moves_the_loops_liveness_window() {
+    let _env = LoopEnv::new();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".loom")).unwrap();
+    std::fs::write(
+        ws.path().join(".loom/config.json"),
+        r#"{"autonomous":{"roleRunner":{"enabled":true,"roleIntervalSecs":{"cadence-test":7200}}}}"#,
+    )
+    .unwrap();
+    let spec = RoleSpec {
+        name: "cadence-test",
+        prompt: "/loom:curator",
+        default_interval_secs: 600,
+        interval_default: true,
+    };
+    let old = Duration::from_secs(600);
+    crate::task_liveness::beat_role(spec.name, old);
+    let mut cadence = Cadence::new(spec, ws.path().to_path_buf(), old);
+
+    assert!(cadence.resolve());
+
+    let entry = crate::task_liveness::snapshot()
+        .into_iter()
+        .find(|e| e.task == "role_runner.cadence-test")
+        .unwrap();
+    assert_eq!(entry.interval_secs, 7200);
+    assert_eq!(entry.stale_after_secs, 2 * 7200 + 60);
+}
+
 /// **#6201 AC2, stated affirmatively**: a tick that ends in
 /// [`RoleTickOutcome::Failure`] is followed by another invocation on the
 /// role's very next interval — no backoff, no benching, no persistent
