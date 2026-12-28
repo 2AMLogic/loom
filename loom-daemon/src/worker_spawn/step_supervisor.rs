@@ -4,9 +4,9 @@
 //! process detached — a double fork, `setsid` — and the shell that launched
 //! it exited, nothing under the step was left to adopt it, so the kernel
 //! handed it to the nearest ancestor subreaper: on a systemd host the shared
-//! user manager. A routine cleanup aimed at "my detached process's parent"
-//! then named the user manager, and on 2026-12-28 that took the daemon, every
-//! agent scope and seven running steps down with it.
+//! user manager. Orphan adoption is the suspected cause of the 2026-12-28
+//! shutdown of the user manager, daemon and running steps. The cleanup's
+//! signal recipient was never recorded.
 //!
 //! This module makes the launcher (`loom-daemon spawn-worker`) a child
 //! subreaper for the step it launches, as `cli::agent_deadline` and the
@@ -27,7 +27,7 @@
 //! |---|---|
 //! | running | adopted by the step's supervisor the moment its launching process exits; its parent belongs to the step, never to the user manager |
 //! | normal exit | once the harness has exited: TERM, then KILL after the grace. The step is reported exited only once they are gone (`defaults/docs/long-running-compute.md`: nothing a step starts may outlive it) |
-//! | cancellation (`cancel`: the daemon TERMs the step's process group) | the supervisor TERMs the rest of the tree at once, the `setsid` processes the group signal cannot reach included, and KILLs them after the grace |
+//! | cancellation | the daemon TERMs the group and the supervisor TERMs descendants outside it. On single-PID fallback, the supervisor TERMs all descendants. KILL follows after the grace |
 //!
 //! Limits, stated plainly:
 //!
@@ -60,6 +60,23 @@ pub const GRACE_ENV: &str = "LOOM_STEP_SUPERVISOR_GRACE_MS";
 /// This process could not supervise (`timeout(1)`'s convention; 124 stays
 /// its deadline).
 pub const EX_UNSUPERVISED: i32 = 125;
+
+/// Tag the registry's single-PID TERM with SI_QUEUE so the supervisor knows
+/// the harness and its process group have not already received the signal.
+/// Older launchers and other processes still receive an ordinary SIGTERM.
+#[cfg(target_os = "linux")]
+pub(crate) fn cancel_single_pid(pid: libc::pid_t) -> bool {
+    // SAFETY: the registry validates the positive PID before calling.
+    unsafe {
+        libc::sigqueue(
+            pid,
+            libc::SIGTERM,
+            libc::sigval {
+                sival_ptr: std::ptr::null_mut(),
+            },
+        ) == 0
+    }
+}
 
 /// The grace: the environment's whole milliseconds, else [`DEFAULT_GRACE`].
 #[must_use]
@@ -135,14 +152,27 @@ mod linux {
     /// uninterruptible sleep) is reported and left.
     const KILL_WAIT: Duration = Duration::from_secs(10);
 
+    // First shutdown request wins. Group TERM was already sent to every
+    // member of this group, including the harness. Linux kill(2) reports
+    // SI_USER for either recipient shape, so PID-only cancellation uses
+    // sigqueue(2) explicitly.
+    const GROUP_TERM: i32 = 1;
+    const FORWARD_TERM: i32 = 2;
     static STOP: AtomicI32 = AtomicI32::new(0);
     static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 
-    extern "C" fn on_signal(signal: libc::c_int) {
+    extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
         if signal == libc::SIGINT {
             INTERRUPT.store(signal, Ordering::Relaxed);
         } else {
-            STOP.store(signal, Ordering::Relaxed);
+            // SAFETY: SA_SIGINFO provides a valid siginfo for this call.
+            let single_pid = unsafe { (*info).si_code == libc::SI_QUEUE };
+            let request = if signal == libc::SIGTERM && !single_pid {
+                GROUP_TERM
+            } else {
+                FORWARD_TERM
+            };
+            let _ = STOP.compare_exchange(0, request, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -172,9 +202,15 @@ mod linux {
             // SAFETY: installs handlers that only store to atomics. exec
             // resets caught signals in the harness.
             unsafe {
-                let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
                 for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                    libc::signal(signal, handler);
+                    if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("cannot install step signal handler (#17984)");
+                    }
                 }
             }
             Ok(Self {
@@ -223,13 +259,17 @@ mod linux {
                     // SAFETY: `root_pid` is unreaped, so the pid is still the harness's.
                     unsafe { libc::kill(root_pid, libc::SIGINT) };
                 }
+                let stop = STOP.load(Ordering::Relaxed);
                 match stopping {
                     // The daemon's cancel reached this process, or the
                     // harness exited: whatever is left is told to stop.
-                    None if STOP.load(Ordering::Relaxed) != 0 || status.is_some() => {
-                        self.signal_tree(libc::SIGTERM, root_pid)?;
+                    None if stop != 0 || status.is_some() => {
+                        // SAFETY: getpgrp only reads this process's group.
+                        let already_signalled_group =
+                            (stop == GROUP_TERM).then(|| unsafe { libc::getpgrp() });
+                        self.signal_tree(libc::SIGTERM, None, already_signalled_group)?;
                         // A stopped process acts on the signal only once resumed.
-                        self.signal_tree(libc::SIGCONT, root_pid)?;
+                        self.signal_tree(libc::SIGCONT, None, None)?;
                         stopping = Some(Instant::now());
                     }
                     None => {}
@@ -256,7 +296,11 @@ mod linux {
                                 );
                                 killing = true;
                             }
-                            self.signal_tree(libc::SIGKILL, root_pid)?;
+                            self.signal_tree(
+                                libc::SIGKILL,
+                                status.is_none().then_some(root_pid),
+                                None,
+                            )?;
                         }
                     }
                 }
@@ -273,11 +317,19 @@ mod linux {
             descendants_excluding(|pid| self.spared(pid))
         }
 
-        fn signal_tree(&self, signal: i32, root: i32) -> Result<()> {
+        fn signal_tree(
+            &self,
+            signal: i32,
+            skip_pid: Option<i32>,
+            skip_group: Option<i32>,
+        ) -> Result<()> {
             for pid in self.remaining()? {
                 // The harness is never killed here: the daemon's cancel
                 // grace decides when the step's group is SIGKILLed.
-                if signal == libc::SIGKILL && pid == root {
+                // SAFETY: getpgid only reads the process's current group.
+                if skip_pid == Some(pid)
+                    || skip_group.is_some_and(|pgid| unsafe { libc::getpgid(pid) } == pgid)
+                {
                     continue;
                 }
                 signal_descendant(pid, signal, |pid| self.spared(pid));

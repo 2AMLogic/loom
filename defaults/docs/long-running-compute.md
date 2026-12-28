@@ -149,25 +149,26 @@ subreaper and runs the harness as its child
 (`loom-daemon/src/worker_spawn/step_supervisor.rs`). A process the step
 detaches — a double fork, a `setsid` server, a test whose shell is gone — is
 adopted by **its own step** the moment its launching process exits, never by
-the shared user manager (`systemd --user`) or init. On 2026-12-28 that
-adoption was what let a Builder's routine cleanup — "kill the parent of my
-orphaned test process" — name the user manager, and take the daemon and every
-running step on the host down with it.
+the shared user manager (`systemd --user`) or init. Orphan adoption is the
+suspected cause of the December 28, 2026 shutdown. A Builder cleaning up a
+detached test process may have signalled the user manager, but the signal
+recipient was never recorded.
 
 | When | The detached process |
 |---|---|
 | the step is running | its parent is the step's supervisor — the pid the daemon tracks for the step |
 | the step ends normally | TERM once the harness has exited, KILL after a 2s grace (`LOOM_STEP_SUPERVISOR_GRACE_MS`); the step is reported exited only once it is gone |
-| the step is cancelled | TERM with the group signal, the parts a group signal cannot reach included, then KILL after the grace; the harness's own grace stays the daemon's |
+| the step is cancelled | the daemon sends TERM to the group once. The supervisor sends TERM to descendants outside the group, or to all descendants on single-PID fallback. Leftovers get KILL after the grace. The daemon controls the harness's grace |
 
 So the rule above is enforced, not only stated: nothing a step starts outlives
 it, with one exemption and one limit.
 
-- **The shared `sccache` server and its compilers are exempt.** One step
-  starts it for the whole host (#15139, #17211). A step's teardown never
-  signals the server or anything below it, and the user manager adopts it when
-  its step ends, exactly as before, so a compile another step is running
-  through it does not die with the step that started the server.
+- **The shared `sccache` server and its compilers are exempt.** On scoped
+  Linux launches with an sccache wrapper, clients connect through a private
+  socket owned by the launcher. It starts a missing server outside the agent
+  scope under the stable temp root (#15139, #17211), including after idle
+  shutdown. Stopping the recorded scope leaves the server and sibling
+  compiles running.
 - **The daemon's SIGKILL is still the last word.** A cancel grace that
   expires before the supervisor has finished ends the supervisor with the
   step's process group, and a leftover that ignored TERM *and* had left the

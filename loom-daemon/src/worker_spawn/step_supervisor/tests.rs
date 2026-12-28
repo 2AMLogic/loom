@@ -10,7 +10,7 @@
 use super::*;
 use crate::env_test_support::EnvGuard;
 use crate::sweep_registry::test_support::{
-    install_runtime_admission_fixture, read_pid_file, track_spawned,
+    insert_running_with_pid_at, install_runtime_admission_fixture, read_pid_file, track_spawned,
 };
 use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
 use crate::types::{SweepKind, SweepState};
@@ -58,6 +58,15 @@ case "${LOOM_TEST_BOUNDARY_TERM:-}" in
         exec 9<>"$d/idle"
         trap 'read -r -t 12 -u 9; exit 5' TERM
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
+        ;;
+    checkpoint)
+        # The handler restores the default disposition before saving work.
+        # A second TERM during the save kills the process.
+        trap 'trap - TERM; sleep 0.5; echo saved >"$d/checkpoint"; exit 5' TERM
+        bash -c 'trap "trap - TERM; sleep 0.5; echo saved >$1/group-checkpoint; exit" TERM
+            echo ready >"$1/group-ready"; while :; do sleep 0.05; done' _ "$d" &
+        (setsid bash -c 'trap "trap - TERM; echo saved >$1/detached-checkpoint; exit" TERM
+            echo "$$" >"$1/orphan.pid"; while :; do sleep 0.05; done' _ "$d" &)
         ;;
     stubborn)
         trap "" TERM
@@ -467,6 +476,46 @@ fn the_shared_sccache_server_and_its_compile_outlive_the_step() {
     }
 }
 
+/// A group cancellation must not interrupt a one-shot handler with a
+/// second TERM. A reconstructed entry without a pgid needs forwarding
+/// even for members of the launcher's group.
+#[test]
+fn cancellation_delivers_one_term_per_process_and_preserves_the_checkpoint() {
+    for group in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut step = launch(
+            root.path(),
+            "shell",
+            &[
+                ("LOOM_TEST_BOUNDARY_TERM", "checkpoint"),
+                (GRACE_ENV, "2000"),
+            ],
+        );
+        assert!(wait_up_to(|| step.dir.join("group-ready").exists() && step.progress() > 0));
+        if group {
+            assert!(crate::sweep_registry::reaper::send_group_signal(step.pid, libc::SIGTERM));
+        } else {
+            let mut registry =
+                SweepRegistry::new(SweepRegistryConfig::new(root.path().to_path_buf()));
+            let id =
+                insert_running_with_pid_at(&mut registry, 17984, 1, step.pid, chrono::Utc::now());
+            assert!(registry.signal_sweep(&id, step.pid, libc::SIGTERM));
+        }
+        let child = step.child.as_mut().unwrap();
+        assert!(wait_up_to(|| child.try_wait().unwrap().is_some()));
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(5), "group={group}: {}", driver_log(&step.dir));
+        for name in ["checkpoint", "group-checkpoint", "detached-checkpoint"] {
+            assert_eq!(
+                std::fs::read_to_string(step.dir.join(name)).unwrap(),
+                "saved\n",
+                "group={group}, {name}"
+            );
+        }
+        assert!(is_gone(step.orphan));
+    }
+}
+
 /// Cancel a step the way the daemon does, TERM to its group, and wait past
 /// the point where leftovers are given up on.
 fn term_and_outwait(step: &mut Step) {
@@ -529,6 +578,7 @@ fn a_refused_subreaper_starts_no_harness() {
 /// the supervising daemon fixture go on working.
 #[test]
 #[serial]
+#[serial(native_state_reclaim_env)]
 fn cancelling_one_step_ends_its_detached_child_and_leaves_the_other_step_running() {
     let root = tempfile::tempdir().unwrap();
     let ws = root.path().join("ws");

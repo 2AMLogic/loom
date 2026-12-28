@@ -1152,12 +1152,20 @@ impl PreparedWorker<'_> {
         if let Some(proof) = self.replay {
             proof.hold(&mut self.command)?;
         }
+        #[cfg(target_os = "linux")]
+        let cache_relay = sccache_server::relay::install(&mut self.command, &mut self.log);
         let result = if let Some(prepared) = self.proxy {
             // The launcher serves the credential proxy for the lifetime of the child.
             egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
         } else {
             launch_root(self.command)
         };
+        // Only a launch error returns here. The CLI can be running inside
+        // Tokio, where dropping a runtime would block and panic.
+        #[cfg(target_os = "linux")]
+        if let Some(relay) = cache_relay {
+            relay.shutdown_background();
+        }
         if let Some(span) = self.runtime_span {
             let mut attrs =
                 crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);

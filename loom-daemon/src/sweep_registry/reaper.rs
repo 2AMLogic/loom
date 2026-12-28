@@ -381,6 +381,18 @@ pub(crate) fn send_signal(_pid: u32, _sig: i32) -> bool {
     false
 }
 
+/// Tag a PID-only TERM for the Linux step supervisor so it can forward
+/// the signal to its harness and descendants. Other signals keep their
+/// normal PID-only delivery.
+fn signal_sweep_pid(pid: u32, sig: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if sig == libc::SIGTERM && pid > 0 {
+        return i32::try_from(pid)
+            .is_ok_and(crate::worker_spawn::step_supervisor::cancel_single_pid);
+    }
+    send_signal(pid, sig)
+}
+
 /// Send a signal to the entire process GROUP led by `pgid` (Issue #3800).
 ///
 /// POSIX `kill(-pgid, sig)` delivers `sig` to every process in the group
@@ -529,7 +541,7 @@ impl SweepRegistry {
                  (pre-#4980 lock record or unknown-group entry) — falling back to single-PID \
                  signal {sig}; descendants may survive"
             );
-            return send_signal(pid, sig);
+            return signal_sweep_pid(pid, sig);
         };
         if Some(pgid) == current_process_group() {
             log::error!(
@@ -537,7 +549,7 @@ impl SweepRegistry {
                  {sweep_id} — that is THIS process's own group (stale/incorrect pgid record). \
                  Falling back to single-PID delivery to pid {pid} (#4980)."
             );
-            return send_signal(pid, sig);
+            return signal_sweep_pid(pid, sig);
         }
         send_group_signal(pgid, sig)
     }
