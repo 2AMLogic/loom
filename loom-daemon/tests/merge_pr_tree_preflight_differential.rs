@@ -201,6 +201,8 @@ impl Fixture {
             .env("HEAD_SHA", if case.moved { "bad" } else { &self.head })
             .env("FORGE_TYPE", if case.gitea { "gitea" } else { "github" })
             .env("GITEA_TOKEN", "fake-test-token")
+            // The instance forge_detect resolved before it fetched the PR.
+            .env("_GITEA_BASE_URL", if case.gitea { "https://target.invalid" } else { "" })
             .env("DRY_RUN", case.dry.to_string())
             .env("ALLOW_RED_TREE", case.allow.to_string())
             .env(
@@ -431,6 +433,57 @@ fn gitea_tree_comments_go_only_to_the_target_checkout() {
                 assert!(comment["body"].as_str().unwrap().contains(title), "{seen:?}");
             }
         }
+    }
+}
+
+#[test]
+fn gitea_tree_comment_is_not_posted_to_a_repointed_instance() {
+    let fixture = Fixture::new();
+    // The check repoints the config while it runs, after the PR was fetched.
+    let repoint = format!(
+        "sed -i.bak 's/target[.]invalid/other.invalid/g' '{}'; exit 9",
+        fixture.dir.path().join(".loom/config.json").display()
+    );
+    let config = json!({
+        "forge": {"type": "gitea", "gitea": {"url": "https://target.invalid"}},
+        "merge": {"treeChecks": [repoint]},
+    })
+    .to_string();
+    for allow in [false, true] {
+        let case = Case {
+            config: &config,
+            gitea: true,
+            allow,
+            ..Case::default()
+        };
+        let seen = fixture.run(&case, "live", "", 0);
+        assert_eq!(seen.code, i32::from(!allow), "{seen:?}");
+        let written = fs::read_to_string(fixture.dir.path().join(".loom/config.json")).unwrap();
+        assert!(written.contains("https://other.invalid"), "{written}");
+        assert_eq!(seen.trace, "", "{seen:?}");
+        assert!(seen.stderr.contains("nothing was posted"), "{seen:?}");
+    }
+}
+
+#[test]
+fn unreadable_config_link_refuses_the_merge() {
+    let fixture = Fixture::new();
+    let link = fixture.dir.path().join(".loom/config.json");
+    std::os::unix::fs::symlink("missing.json", &link).unwrap();
+    for (dry, allow) in [(false, false), (false, true), (true, false)] {
+        // An empty `config` leaves the dangling link in place.
+        let case = Case {
+            dry,
+            allow,
+            ..Case::default()
+        };
+        let seen = fixture.run(&case, "live", "", 0);
+        assert!(link.is_symlink());
+        assert_eq!(seen.code, i32::from(!dry), "{seen:?}");
+        assert_eq!(seen.stdout.contains("CONTINUE"), dry, "{seen:?}");
+        let output = format!("{}{}", seen.stdout, seen.stderr);
+        assert!(output.contains("could not read"), "{seen:?}");
+        assert_eq!(seen.trace, "", "{seen:?}");
     }
 }
 

@@ -1201,7 +1201,7 @@ PARTIAL_OPEN_BEFORE_MERGE=""; PARTIAL_CONFLICT_ISSUES=""
 # already have posted its refusal or override, so never replay it.
 _run_tree_preflight() {
   local bin="${LOOM_DAEMON_SELF_BIN:-${LOOM_DAEMON_BIN:-loom-daemon}}" help out rc=0 msg
-  local base=(merge-pr tree-preflight --repo="$REPO_NWO" --pr="$PR_NUMBER" --head-sha="$PR_HEAD_SHA" --repo-root="$REPO_ROOT" --default-branch="${DEFAULT_BRANCH_NAME:-main}" --forge-type="$FORGE_TYPE" --gh-cmd="$GH")
+  local base=(merge-pr tree-preflight --repo="$REPO_NWO" --pr="$PR_NUMBER" --head-sha="$PR_HEAD_SHA" --repo-root="$REPO_ROOT" --default-branch="${DEFAULT_BRANCH_NAME:-main}" --forge-type="$FORGE_TYPE" --gitea-url="${_GITEA_BASE_URL:-}" --gh-cmd="$GH")
   if ! help="$("$bin" merge-pr --help 2>/dev/null)" || ! grep -Eq '^[[:blank:]]+tree-preflight([[:blank:]]|$)' <<<"$help"; then
     return 1
   fi

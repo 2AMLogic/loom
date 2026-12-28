@@ -253,22 +253,29 @@ fn backend_for_forge(
 
 /// The merge wrapper already selected the forge. Resolve its connection in
 /// the target checkout even when the caller is running in another repository.
+///
+/// `source_url` is the Gitea base URL the caller fetched the PR from, when it
+/// has one. The connection is resolved again here, so a config change since
+/// that fetch could name another instance with the same slug and PR number;
+/// nothing is posted unless the two still match.
 pub(crate) fn post_pr_comment_on_forge(
     root: &Path,
     forge: crate::forge_cmd::ForgeType,
+    source_url: Option<&str>,
     nwo: &str,
     number: &str,
     body: &str,
 ) -> Result<String, String> {
     let full_body = append_dashboard_footer(nwo, number, true, body);
-    post_with_backend(
-        OsStr::new("gh"),
-        Some(root),
-        nwo,
-        &number,
-        &full_body,
-        backend_for_forge(root, forge)?,
-    )
+    let backend = backend_for_forge(root, forge)?;
+    if let (CommentBackend::Gitea(cfg), Some(source)) = (&backend, source_url) {
+        if cfg.base_url.trim_end_matches('/') != source.trim_end_matches('/') {
+            return Err("the configured Gitea URL no longer matches the instance that \
+                        supplied the PR; nothing was posted"
+                .to_owned());
+        }
+    }
+    post_with_backend(OsStr::new("gh"), Some(root), nwo, &number, &full_body, backend)
 }
 
 /// The `gh` REST transport: POST `{"body": …}` to

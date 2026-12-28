@@ -396,11 +396,14 @@ pub fn bypass_comment(head_sha: &str, check: &str) -> String {
 pub(crate) fn post_comment(
     root: &Path,
     forge: crate::forge_cmd::ForgeType,
+    source_url: Option<&str>,
     repo: &str,
     pr: &str,
     body: &str,
 ) {
-    if let Err(e) = crate::forge_comment::post_pr_comment_on_forge(root, forge, repo, pr, body) {
+    if let Err(e) =
+        crate::forge_comment::post_pr_comment_on_forge(root, forge, source_url, repo, pr, body)
+    {
         eprintln!("Warning: could not post the tree-check comment on PR #{pr}: {e}");
     }
 }

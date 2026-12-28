@@ -18,6 +18,8 @@ pub struct Inputs<'a> {
     pub base_ref: &'a str,
     pub body: &'a str,
     pub forge: crate::forge_cmd::ForgeType,
+    /// The Gitea instance that supplied the PR; unused on GitHub.
+    pub gitea_url: &'a str,
     /// The optional cached reader is used only for closingIssuesReferences.
     pub gh_cmd: &'a Path,
     pub dry_run: bool,
@@ -38,7 +40,8 @@ pub fn run(input: &Inputs<'_>) -> Result<Evidence, String> {
     let pr = input.pr;
     let report = check_tree(input).report(pr, input.head_sha, input.allow_red_tree, |body| {
         if !input.dry_run {
-            tree_checks::post_comment(input.root, input.forge, input.repo, pr, body);
+            let source = Some(input.gitea_url);
+            tree_checks::post_comment(input.root, input.forge, source, input.repo, pr, body);
         }
     });
     let refusal = match report {
@@ -70,7 +73,15 @@ fn check_tree(input: &Inputs<'_>) -> tree_checks::Outcome {
     let path = input.root.join(".loom/config.json");
     let config = match std::fs::read_to_string(&path) {
         Ok(json) => json,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return tree_checks::Outcome::Clean,
+        // Only an absent entry opts out. A link whose target is missing also
+        // reads as NotFound, but the checks it declares are unavailable.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return tree_checks::Outcome::Clean
+        }
         Err(e) => {
             return tree_checks::Outcome::Unknown(format!("could not read {}: {e}", path.display()))
         }

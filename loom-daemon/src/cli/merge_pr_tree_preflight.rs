@@ -23,6 +23,10 @@ pub(crate) struct TreePreflightArgs {
     default_branch: String,
     #[arg(long)]
     forge_type: Option<String>,
+    /// The Gitea base URL the caller fetched the PR from. A tree-check
+    /// comment is posted only while the resolved connection still matches.
+    #[arg(long, default_value = "")]
+    gitea_url: String,
     #[arg(long, default_value = "gh")]
     gh_cmd: PathBuf,
     #[arg(long)]
@@ -55,6 +59,7 @@ impl TreePreflightArgs {
                     .ok_or_else(|| anyhow::anyhow!("unsupported forge: {name}"))?,
                 None => detect_forge(Some(&self.repo_root)),
             },
+            gitea_url: &self.gitea_url,
             gh_cmd: &self.gh_cmd,
             dry_run: self.dry_run,
             allow_red_tree: self.allow_red_tree,
