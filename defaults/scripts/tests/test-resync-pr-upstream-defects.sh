@@ -557,9 +557,11 @@ JSON
     assert_eq MANAGED "$(cls_of "$(swp pinned-linked "$SETLIST")" .claude/settings.json)" "a pinned hook under a linked .loom -> MANAGED"
     pinned_copy pinned "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
     # Simulate a release read error for this otherwise admissible pinned hook.
+    # -ef, not ==: the classifier normalizes the release path, and REL6 holds a
+    # "//" when TMPDIR ends in "/" (macOS, #18029).
     OUT="$(
         cmp() {
-            if [[ "$3" == "$REL6/defaults/hooks/guard-worktree-paths.sh" ]]; then
+            if [[ "$3" -ef "$REL6/defaults/hooks/guard-worktree-paths.sh" ]]; then
                 return 2
             fi
             command cmp "$@"
