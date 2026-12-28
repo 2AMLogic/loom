@@ -1,0 +1,6 @@
+---
+name: 2amlogic/loom-codeql-queries
+version: 0.1.0
+extractor: rust
+dependencies:
+  codeql/rust-all: "*"

@@ -273,11 +273,16 @@ with one error that names nothing:
 - the failed clone is named by repository and clone path with its cause —
   `alice: clone <repository> at <path> could not be recovered: <error>` — and
   the command exits non-zero (`N clone(s) could not be recovered`). `--json`
-  prints the whole report with a `failed` array beside `clones` (except for
-  a refused `--discard --worktree` check, below);
+  prints the whole report with a `failed` array beside `clones` and the form
+  that ran as `request` (except for a refused `--discard --worktree` check,
+  below);
 - a failed clone is never taken for clean or done: a scoped action that acted
   nowhere in the clones that answered is reported as that failure, not as
-  "no clone has unpublished commits on the named branches".
+  "no clone has unpublished commits on the named branches";
+- the closing line's retry advice names the form that ran (#17918). A listing
+  asks to inspect each failed clone and retry the listing; a publish or a
+  branch-scoped discard asks to list again and retry that action, naming any
+  withheld branch action. Only `--discard --worktree` advises naming paths.
 
 `--discard --worktree <path>` keeps its guarantee: when any clone cannot say
 what it owns, nothing is removed. Every clone is still asked, so one run names
@@ -525,6 +530,21 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   Git repository (<path>)`; a directory the search cannot read keeps it as
   `nested Git repository check incomplete (<path>: <error>)`. The path is
   relative to the clone.
+- **Idle Cargo output** (#17678). The same pass frees `.fingerprint`, `build`,
+  `deps` and `incremental` under `target/debug` and `target/release` of a
+  checkout it keeps, a clone's own or a linked worktree. Everything else in
+  `target/` stays, notes and finished binaries included; a file saved inside
+  one of those four folders goes with it. It applies only when Git resolves
+  the checkout to that exact directory, ignores `target/` as a whole, and
+  neither tracks nor reports anything there, so freeing it cannot make a dirty
+  checkout look clean. `target` must also be a real directory with the
+  `CACHEDIR.TAG` Cargo writes, hold no Git metadata or registered checkout,
+  be past the scratch age floor, and be used by no process; the checkout must
+  be unlocked and idle. Any failed or unanswered question keeps it, with the
+  reason in the reclaim pass's preserved list. Each freed target is one
+  `reaper.removal` span (`kind = "target"`, path `<checkout>/target`) and is
+  counted with scratch. Other target names, `target/<triple>/`, and the shared
+  `/workspace/cache/target` are left alone.
 - **Whole idle clone removal** (#16145). An additional clone whose tree an
   earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
   last preparation is older still — at least
