@@ -15725,11 +15725,32 @@ function _asg_segment_chain(i, enclosing_only,   ch, m, ids, k, f, e, base, firs
     }
     return base substr(ch, 2)
 }
+# True when the shell would expand the raw token into names this scan cannot
+# know: an unquoted glob in the final path component (in any component when
+# whole is set, as under `cp --parents`) or an unquoted brace list (#17917).
+# Quoted and backslash-escaped bytes are literal and are masked out.
+function has_source_pattern(tok, whole,   i, n, c, q, all, last) {
+    sub(/\/+$/, "", tok)
+    n = length(tok)
+    for (i = 1; i <= n; i++) {
+        c = substr(tok, i, 1)
+        if (q != "") {
+            if (c == q) { q = ""; continue }
+            if (c == "\\" && q == DQ) i++
+            if (c != "/") c = "q"
+        } else if (c == DQ || c == SQ) { q = c; continue }
+        else if (c == "\\") { i++; c = "q" }
+        all = all c
+        if (c == "/" && !whole) last = ""
+        else last = last c
+    }
+    return last ~ /[*?]|\[.+\]/ || all ~ /\{.*(,|\.\.).*\}/
+}
 # Emit targets for a write idiom using operand indexes in the original segment.
 # Return whether the verb was recognized so the legacy match stops at one.
 function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pending, have_script, end_opts, sed_skip, mkdir_skip, sed_how,
                          arg, suffix_at, opts_done, into_dir, no_tdir, cp_remove_dest, cp_backup, cp_noderef, cp_uncertain,
-                         cp_source_uncertain, short_flags, dest_how, how, emitted, src_name, src_link,
+                         cp_source_uncertain, cp_recursive, short_flags, dest_how, how, emitted, src_name, src_link,
                          tdir, tdir_at, raw_opt, cp_parents, nsrc, dest) {
     if (verb == "tee") {
         for (j = first_operand; j <= m; j++) {
@@ -15965,17 +15986,21 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                     sub(/[St].*$/, "", short_flags)
                     if (arg ~ /^--(ar|no-d)/ || short_flags ~ /[aPd][^HLr]*$/) cp_noderef = 1
                     else if (arg ~ /^--der/ || short_flags ~ /[HLr]/) cp_noderef = 0
-                    if (arg ~ /^--pa/) cp_uncertain = cp_parents = 1
+                    # -R preserves source links unless an explicit
+                    # dereference option, in any position, says otherwise.
+                    if (arg ~ /^--rec/ || short_flags ~ /R/) cp_recursive = 1
+                    if (arg ~ /^--pa/) cp_parents = 1
                 }
                 continue
             }
             nfargs[++nf] = toks[j]
         }
+        if (cp_recursive && cp_noderef == "") cp_noderef = 1
         # #17917: the destination is the -t value, else the last operand.
         if (tdir != "") { nsrc = nf; dest = tdir }
         else { nsrc = nf - 1; dest = nfargs[nf] }
         if (tdir != "" || nf >= 2) {
-            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_uncertain)) ? (no_tdir ? "s" : "d") : ""
+            dest_how = (verb == "mv" || cp_remove_dest || (cp_backup && !cp_uncertain && !cp_parents)) ? (no_tdir ? "s" : "d") : ""
             # Into a directory, each source lands at dest/basename, or at
             # dest/<source path> under `cp --parents`.
             for (j = 1; j <= nsrc; j++) {
@@ -15986,7 +16011,9 @@ function emit_write_verb(verb, first_operand,   j, nf, nfargs, has_i, bare_i_pen
                     if (cp_parents) sub(/^\/+/, "", src_name)
                     else sub(/.*\//, "", src_name)
                     if (src_name == "" || src_name == "." || src_name == "..") continue
-                    src_name = "/" src_name
+                    # An unexpanded pattern names no entry: the destination
+                    # entry is uncertain, so judge the directory alone.
+                    src_name = has_source_pattern(nfargs[j], cp_parents) ? "" : "/" src_name
                 }
                 how = dest_how
                 src_link = ""
@@ -18612,6 +18639,13 @@ if worktree_isolation_guard_enabled && \
             if [[ -n "$_WT_LANDING_UNKNOWN" && -n "$_WT_MAIN_ROOT" ]]; then
                 _wsymnote=" (readlink failed on a symlink in '${_wabs}', so where the write lands is unknown, #17917)"
                 _wabs="$_WT_MAIN_ROOT"
+            elif [[ -n "$_WT_MAIN_ROOT" ]]; then
+                # The gate below, carve-outs included, judges a main-checkout
+                # landing even when the collapsed spelling is outside the repo.
+                case "$_WT_LANDING" in
+                    "$_WT_MAIN_ROOT"|"$_WT_MAIN_ROOT"/*|"$_WT_MAIN_ROOT_LOGICAL"|"$_WT_MAIN_ROOT_LOGICAL"/*)
+                        _wabs="$_WT_LANDING" ;;
+                esac
             fi
         fi
 

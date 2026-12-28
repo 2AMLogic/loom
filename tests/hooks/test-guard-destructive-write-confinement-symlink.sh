@@ -412,6 +412,65 @@ for _pin in "$SYM_PIN" ""; do
 done
 
 echo ""
+echo -e "${YELLOW}--- a \`..\` landing in the main checkout reaches the final gate ---${NC}"
+# =========================================================================
+mkdir -p "$SYM_SCRATCH/deep" "$SYM_REPO/sub/deep"
+ln -s "$SYM_REPO/sub/deep" "$SYM_SCRATCH/into-main" # lexical outside, lands inside
+ln -s "$SYM_SCRATCH/deep" "$SYM_REPO/out-of-main"   # lexical inside, lands outside
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    assert_deny_tag_env "$_tag: spelled outside the repo, lands in the main checkout" \
+        "$_pin" "printf x > $SYM_SCRATCH/into-main/../f" worktree-write-confinement "$SYM_WT1"
+    # Characterization: the final gate only widens its lexical match.
+    assert_deny_tag_env "$_tag: spelled in the main checkout, lands outside, still denies" \
+        "$_pin" "printf x > $SYM_REPO/out-of-main/../f" worktree-write-confinement "$SYM_WT1"
+done
+LOOM_ROLE=auditor assert_allow_env "the dist/ carve-out applies to the landing path" \
+    "$SYM_PIN" "printf x > $SYM_SCRATCH/into-main/../../dist/f" "$SYM_WT1"
+
+echo ""
+echo -e "${YELLOW}--- a source pattern names no destination entry ---${NC}"
+# =========================================================================
+mkdir -p "$SYM_WT1/globsrc" "$SYM_WT1/globout"
+: > "$SYM_WT1/globsrc/sample.txt"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/globout/*.txt" # a literal entry
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp globsrc/*.txt globout' 'cp globsrc/sampl?.txt globout' \
+        'cp globsrc/sample.[t]xt globout' 'cp globsrc/{sample,}.txt globout'; do
+        assert_allow_env "$_tag: $_cmd does not name the literal entry" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in "cp 'globsrc/*.txt' globout" 'cp globsrc/"*".txt globout'; do
+        assert_deny_tag_env "$_tag: $_cmd names the literal entry" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+
+echo ""
+echo -e "${YELLOW}--- cp -R and --parents preserve a source link ---${NC}"
+# =========================================================================
+mkdir -p "$SYM_WT1/lsrc" "$SYM_WT1/rout" "$SYM_WT1/pout/lsrc"
+: > "$SYM_WT1/lsrc/real"
+ln -s real "$SYM_WT1/lsrc/config"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/rout/config"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/pout/lsrc/config"
+ln -s "$SYM_REPO/README.fixture" "$SYM_WT1/pout/lsrc/real"
+for _pin in "$SYM_PIN" ""; do
+    _tag="$(sym_pin_state "$_pin")"
+    for _cmd in 'cp -R lsrc/config rout' 'cp --recursive lsrc/config rout' \
+        'cp -a --parents lsrc/config pout' 'cp --parents -P lsrc/config pout' \
+        'cp -R --parents lsrc/config pout'; do
+        assert_allow_env "$_tag: $_cmd replaces the local link" "$_pin" "$_cmd" "$SYM_WT1"
+    done
+    for _cmd in 'cp -RL lsrc/config rout' 'cp -L -R lsrc/config rout' 'cp -R -H lsrc/config rout' \
+        'cp -R lsrc/real pout/lsrc' 'cp -a --parents lsrc/real pout' \
+        'cp --parents lsrc/config pout' 'cp -aL --parents lsrc/config pout'; do
+        assert_deny_tag_env "$_tag: $_cmd writes through the destination link" \
+            "$_pin" "$_cmd" worktree-write-confinement "$SYM_WT1"
+    done
+done
+
+echo ""
 echo -e "${YELLOW}--- a link that cannot be read fails closed ---${NC}"
 # =========================================================================
 # A readlink(1) that always fails, ahead of the real one on PATH.
