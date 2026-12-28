@@ -72,7 +72,8 @@
 #      waived.
 #
 #  11. (#17987) gates the changed-file listing before the classifier: gh's own
-#      exit status, and a row count equal to the PR's changed_files, checked by
+#      exit status, a status and filename on every row, and a row count equal
+#      to the PR's changed_files, checked by
 #      the shipped resync_pr_listing and by the recipe's own step 1 run with gh
 #      stubbed to fail part-way, to answer short, and to miscount. Until then
 #      the listing was piped straight into the classifier, and a partial one
@@ -1347,7 +1348,11 @@ assert_eq incomplete "$(listing 0 4 "$ROWS3")" "fewer rows than changed_files ->
 assert_eq incomplete "$(listing 0 2 "$ROWS3")" "more rows than changed_files -> incomplete"
 assert_eq incomplete "$(listing 0 '' "$ROWS3")" "changed_files empty -> incomplete"
 assert_eq incomplete "$(listing 0 many "$ROWS3")" "changed_files not a number -> incomplete"
-pass "resync_pr_listing fails closed on a failed, short, long or uncounted listing"
+# A row the classifier would skip or misread must not count toward the total.
+for row in $'modified\t' $'\t.loom/scripts/tool.sh' $'\t' $'renamed\t\t.loom/scripts/tool.sh' 'modified'; do
+    assert_eq incomplete "$(listing 0 4 "$ROWS3"$'\n'"$row")" "unreadable row ${row@Q} -> incomplete"
+done
+pass "resync_pr_listing fails closed on a failed, unreadable, short, long or uncounted listing"
 
 # The recipe's own step 1, as written, with gh stubbed: the listing call is
 # the one with --paginate and answers $STUB_FILES with $STUB_FILES_RC; any
@@ -1382,6 +1387,9 @@ assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "fewer rows than changed_files -> dirty
 # Both at once -- the issue's case: page 2 fails.
 OUT="$(recipe_scope 4 0 "$ROWS3" 1)"
 assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "a partial listing that also failed -> dirty alone"
+# A record with no filename: the counts agree, but the classifier would skip it.
+OUT="$(recipe_scope 2 0 $'added\t.loom/scripts/tool.sh\nmodified\t' 0)"
+assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "a record with no filename -> dirty alone"
 # changed_files unreadable: the call fails, or answers empty, or not a number.
 OUT="$(recipe_scope '' 1 "$ROWS3" 0)"
 assert_eq "RESYNC_PR_SCOPE=dirty" "$OUT" "changed_files: the call failed -> dirty alone"
