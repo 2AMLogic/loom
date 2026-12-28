@@ -49,6 +49,11 @@
 
 set -uo pipefail
 
+# Every case but 15 tests the choice between the bash guards. Case 15 (#17242)
+# selects the engine itself, with a stub daemon.
+export LOOM_GUARD_ENGINE=bash
+unset REPO_GUARD_ENGINE
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
@@ -476,13 +481,13 @@ rm -rf "$REPO"
 echo "Control: a second engine run with its output discarded reads as MULTI (#17680)"
 REPO="$(make_repo)"
 write_canonical "$REPO"
-sed 's|^\( *\)exec bash "$CANONICAL_GUARD"$|\1bash "$VENDORED_GUARD" </dev/null >/dev/null 2>\&1; &|' \
+sed 's|^\( *\)_run_bash_guard "$CANONICAL_GUARD"$|\1bash "$VENDORED_GUARD" </dev/null >/dev/null 2>\&1; &|' \
   "$DISPATCHER_SRC" > "$REPO/.loom/hooks/guard-destructive.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "silent vendored run before the canonical guard: only one answer" "CANON-RAN" "$OUT"
 check "silent vendored run before the canonical guard: MULTI" "MULTI" "$(engine_of_out "$OUT")"
 write_canonical "$REPO" 'gh-comment-body-literal-at'
-sed 's|^\( *\)exec bash "$VENDORED_GUARD"$|\1bash "$CANONICAL_GUARD" </dev/null >/dev/null 2>\&1; &|' \
+sed 's|^\( *\)_run_bash_guard "$VENDORED_GUARD"$|\1bash "$CANONICAL_GUARD" </dev/null >/dev/null 2>\&1; &|' \
   "$DISPATCHER_SRC" > "$REPO/.loom/hooks/guard-destructive.sh"
 OUT="$(run_dispatcher "$REPO" "$DANGER")"
 check "silent canonical run before the vendored guard: MULTI" "MULTI" "$(engine_of_out "$OUT")"
@@ -623,6 +628,62 @@ rmdir "$REPO/.loom/hooks/guard-destructive-generic.sh"
 check "pinned, no vendored engine: canonical, never none" "canonical" \
   "$(engine_of_out "$(run_dispatcher "$REPO" "$DANGER")")"
 rm -rf "$(dirname "$(readlink "$REPO/.claude/skills/repo")")" "$REPO"
+
+echo "Case 15: guards.engine picks who decides; only exit 10 is a Rust decision (#17242)"
+REPO="$(make_repo)"
+write_canonical "$REPO"
+STUB="$REPO/loom-daemon"
+stub_daemon() { # <shell body>; reads stdin first, as the real binary does
+  printf '#!/usr/bin/env bash\ncat >/dev/null\n%s\n' "$1" > "$STUB"
+  chmod +x "$STUB"
+}
+# Print what the dispatcher did for DANGER with the stub as the daemon. Extra
+# arguments are environment for it; no engine is selected unless one says so.
+engine_case() { # <label> <want> [VAR=value ...]
+  local label="$1" want="$2" out
+  shift 2
+  : > "$ENGINE_RUNS"
+  out="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$REPO" \
+    | env -u LOOM_GUARD_ENGINE LOOM_PROJECT_ROOT="$REPO" LOOM_DAEMON_SELF_BIN="$STUB" "$@" \
+        bash "$REPO/.loom/hooks/guard-destructive.sh" 2>/dev/null)"
+  if [[ "$out" == RUST ]]; then check "$label" "$want" rust; else check "$label" "$want" "$(engine_of_out "$out")"; fi
+}
+stub_daemon 'echo RUST; exit 10'
+engine_case "default: Rust decides, a compatible Repo Skills guard installed" rust
+engine_case "LOOM_GUARD_ENGINE=rust" rust LOOM_GUARD_ENGINE=rust
+engine_case "LOOM_GUARD_ENGINE=bash" canonical LOOM_GUARD_ENGINE=bash
+engine_case "REPO_GUARD_ENGINE wins over LOOM_GUARD_ENGINE" canonical LOOM_GUARD_ENGINE=rust REPO_GUARD_ENGINE=bash
+engine_case "an unknown value is an opt-out" canonical LOOM_GUARD_ENGINE=off
+pin "$REPO" .loom/config.json '{"guards":{"engine":"bash"}}'
+engine_case "guards.engine bash in .loom/config.json" canonical
+engine_case "the environment wins over the config" rust LOOM_GUARD_ENGINE=rust
+pin "$REPO" .loom-project/project.json '{"guards":{"engine":"rust"}}'
+engine_case "the project tier wins over .loom/config.json" rust
+pin "$REPO" .loom-project/project.json '{"guards":{"engine":"bash","genericGuard":"vendored"}}'
+engine_case "genericGuard still picks between the bash guards" vendored
+rm -rf "$REPO/.loom-project" "$REPO/.loom/config.json"
+# A run that did not decide goes to the bash guard, with the hook event intact:
+# the vendored guard reads it, and denies.
+rm -rf "$REPO/.claude"
+stub_daemon 'exit 10'
+engine_case "exit 10 and no output is an allow" none
+stub_daemon 'exit 0'
+engine_case "exit 0 (an older binary, or its deadline) is not an allow" vendored
+stub_daemon 'echo RUST; exit 0'
+engine_case "output without exit 10 is discarded" vendored
+engine_case "an INPUT in the environment is not the hook event" vendored LOOM_GUARD_ENGINE=bash INPUT='{}'
+stub_daemon 'exit 2'
+engine_case "a usage error" vendored
+stub_daemon 'kill -KILL $$'
+engine_case "a crash" vendored
+engine_case "a missing binary" vendored LOOM_DAEMON_SELF_BIN="$REPO/absent"
+# On that path a Repo Skills guard must not start its own Rust engine.
+mkdir -p "$REPO/.claude/skills/repo/hooks"
+write_canonical "$REPO"
+sed -i.bak 's/^echo CANON-RAN$/[[ "$REPO_GUARD_ENGINE" == bash ]] \&\& echo CANON-RAN/' \
+  "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+engine_case "the fallback tells a Repo Skills guard to use bash" canonical REPO_GUARD_ENGINE=rust
+rm -rf "$REPO"
 
 # One definition means no private copy survives. A marker literal may appear in
 # a consumer only in a comment — never in code, where it would be a probe the

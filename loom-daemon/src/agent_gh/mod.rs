@@ -90,6 +90,9 @@ pub fn dispatch_if_front() {
     // and this front — and so for every `gh` they spawn or exec. This is the
     // first thing a process runs, before any thread could read `environ`.
     std::env::set_var(crate::forge_gateway::NO_UPDATE_NOTIFIER_ENV, "1");
+    // #17933: in a seat job, the token the host has renewed since the caller
+    // started, for this process and every `gh` it runs.
+    crate::tokens_pool::private_workspace::job_token::adopt();
     let argv: Vec<OsString> = std::env::args_os().collect();
     let Some(argv0) = argv.first() else { return };
     let code = if Path::new(argv0).file_name() == Some(OsStr::new("gh")) {

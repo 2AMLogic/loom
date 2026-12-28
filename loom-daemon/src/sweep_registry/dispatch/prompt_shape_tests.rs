@@ -39,8 +39,8 @@ fn recorded_prompt_arg(recorded: &str) -> String {
 /// Issue #8065: the `-p` payload is a bare **slash-command reference**, never
 /// an expansion of one.
 ///
-/// `sweep.md` documents a per-sibling "Load when" table (`sweep-examples.md`
-/// "never required", `sweep-mode-c-lifecycle.md` "Mode C only", …) and relies
+/// `sweep.md` documents a per-sibling "Load when" table (`sweep-dry-run.md`
+/// "`--dry-run` is present (any mode)", `sweep-mode-c-lifecycle.md` "Mode C only", …) and relies
 /// on the runtime fetching each sibling on demand via the `Skill` tool. That
 /// contract is only real if nothing upstream pre-concatenates the family into
 /// the initial prompt. #8065 traced the whole chain and confirmed it does not
