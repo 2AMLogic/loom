@@ -841,7 +841,7 @@ impl CommentSink for AppSink {
         self.app_posts
             .borrow_mut()
             .push(serde_json::to_value(review).unwrap());
-        self.answer.clone().unwrap_or(Ok(Posted::Posted))
+        self.answer.unwrap_or(Ok(Posted::Posted))
     }
 }
 
