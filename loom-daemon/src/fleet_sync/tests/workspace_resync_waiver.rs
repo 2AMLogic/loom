@@ -17,7 +17,12 @@ const TITLE: &str = "chore(loom): resync installed Loom to v1.2.3";
 struct Fake {
     title: String,
     heads: RefCell<Vec<String>>,
+    /// Successive destination branches; `main` once empty.
+    bases: RefCell<Vec<String>>,
     base: String,
+    /// Successive reads of the target branch tip (the last repeats); empty
+    /// reads as `base`.
+    tips: RefCell<Vec<Result<String, String>>>,
     meta: Result<String, String>,
     tag: Result<bool, ReadFailure>,
     files: Result<Vec<File>, String>,
@@ -71,7 +76,9 @@ impl Fake {
         Self {
             title: TITLE.to_string(),
             heads: RefCell::new(vec![HEAD.to_string(), HEAD.to_string()]),
+            bases: RefCell::new(Vec::new()),
             base: BASE.to_string(),
+            tips: RefCell::new(Vec::new()),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
             tag: Ok(true),
             files: Ok(vec![
@@ -114,8 +121,26 @@ impl Source for Fake {
             title: self.title.clone(),
             head_sha,
             base_sha: self.base.clone(),
+            base_ref: {
+                let mut bases = self.bases.borrow_mut();
+                if bases.len() > 1 {
+                    bases.remove(0)
+                } else {
+                    bases.first().cloned().unwrap_or_else(|| "main".to_string())
+                }
+            },
             changed_files: self.changed,
         })
+    }
+    fn base_tip(&self, _: &str) -> Result<String, String> {
+        let mut tips = self.tips.borrow_mut();
+        if tips.len() > 1 {
+            tips.remove(0)
+        } else {
+            tips.first()
+                .cloned()
+                .unwrap_or_else(|| Ok(self.base.clone()))
+        }
     }
     fn files(&self, _: u32) -> Result<Vec<File>, String> {
         self.files.clone()
@@ -262,6 +287,7 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -373,6 +399,7 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -416,6 +443,7 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -697,6 +725,7 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1524,6 +1553,7 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (LABELS.to_string(), "l1".to_string()),
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
@@ -1680,6 +1710,7 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1792,6 +1823,7 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
             Verdict::Eligible {
                 tag: "v1.2.3".to_string(),
                 head: HEAD.to_string(),
+                target: None,
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
@@ -1976,6 +2008,7 @@ fn an_agents_hooks_json_that_is_the_base_plus_the_releases_bundle_is_eligible() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (BRIDGE.to_string(), BRIDGE_BLOB.to_string()),
@@ -2281,6 +2314,44 @@ fn a_head_that_moves_while_reading_holds() {
     assert_eq!(why(&evaluate(&f, 1)), "head moved while reading");
 }
 
+#[test]
+fn a_pr_retargeted_while_the_head_and_tip_stay_put_holds() {
+    let bases = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    // During the proof.
+    let f = Fake::ok();
+    *f.bases.borrow_mut() = bases(&["main", "release"]);
+    assert_eq!(why(&evaluate_strict(&f, 1)), "PR retargeted while reading");
+    // After the proof, before the merge: the label it added comes back off.
+    let f = Fake::ok();
+    *f.bases.borrow_mut() = bases(&["main", "main", "release"]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert_ne!(out.word(), "landed-by-daemon", "{out:?}");
+    assert!(format!("{out:?}").contains("destination branch"), "{out:?}");
+    assert_eq!(fx.merged.take(), None);
+}
+
+#[test]
+fn landing_refuses_when_the_target_tip_moves_away_and_back() {
+    let f = Fake::ok();
+    // Two outer snapshots could agree while the proof reads a different tip.
+    *f.tips.borrow_mut() = [BASE, "b001", "b001", BASE]
+        .into_iter()
+        .map(|tip| Ok(tip.to_string()))
+        .collect();
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(out.reason().contains("target branch moved"), "{out:?}");
+    assert_eq!(fx.merged.take(), None);
+}
+
+#[test]
+fn a_changed_path_holding_a_newline_holds() {
+    let mut f = Fake::ok();
+    f.files.as_mut().expect("files")[1].filename = ".loom/docs/a\nb.md".to_string();
+    assert_eq!(why(&evaluate_strict(&f, 1)), "a changed path holds a tab or newline");
+}
+
 struct Fx {
     checks: Checks,
     merge: Result<(), String>,
@@ -2437,6 +2508,7 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: Some(("main".into(), BASE.into())),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -2709,6 +2781,7 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
@@ -2852,6 +2925,7 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![
                 (".loom/scripts/merge-pr.sh".to_string(), "g1".to_string()),
                 (".claude/commands/loom/champion-pr-merge.md".to_string(), "g4".to_string()),
@@ -2928,19 +3002,20 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
             .enumerate()
             .map(|(i, (installed, _))| ((*installed).to_string(), format!("s{}", i + 1))),
     );
-    let eligible = |record| Verdict::Eligible {
+    let eligible = |record, target| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        target,
         record,
         gate_paths_included: false,
         meta_admitted: None,
         retired_removed: Vec::new(),
     };
-    assert_eq!(evaluate_strict(&f, 1), eligible(record));
+    assert_eq!(evaluate_strict(&f, 1), eligible(record, Some(("main".into(), BASE.into()))));
     // The non-strict proof byte-checks only the kept set (#13668).
     assert_eq!(
         evaluate(&f, 1),
-        eligible(vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())])
+        eligible(vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())], None)
     );
     let fx = Fx::new(Checks::Green, Ok(()));
     assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
@@ -3254,6 +3329,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
     let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        target: Some(("main".into(), BASE.into())),
         record: record.clone(),
         gate_paths_included: false,
         meta_admitted: None,
@@ -3268,6 +3344,7 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: None,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -3737,11 +3814,13 @@ fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
         format!("{RETIRED_SKILL} unreadable at the PR base: HTTP 502")
     );
 
-    // Non-`loom-*` skill or non-`SKILL.md` file under `.agents/skills/` is not a
-    // generated mirror: falls through to `.loom-retired.list` and holds.
+    // Non-`loom-*` skill, or a nested file named `SKILL.md` (the installer's
+    // page walk is `! -name SKILL.md`), under `.agents/skills/` is neither a
+    // generated mirror nor a page: falls through to `.loom-retired.list`
+    // and holds.
     for non_mirror in [
         ".agents/skills/custom-skill/SKILL.md",
-        ".agents/skills/loom-probe-protocol/notes.md",
+        ".agents/skills/loom-probe-protocol/sub/SKILL.md",
     ] {
         let mut f = retired_skill_pr();
         f.files.as_mut().expect("files")[2] = file(non_mirror, "x0", "removed");
@@ -3782,6 +3861,412 @@ fn every_pin_spelling_blocks_a_retired_generated_skill_removal() {
     }
 }
 
+const SHIPPED_SKILL: &str = "defaults/.agents/skills/loom-builder/SKILL.md";
+const RETIRED_PAGE: &str = ".agents/skills/loom-builder/references/builder-steps.md";
+const RETIRED_PAGE_AT_TAG: &str =
+    "defaults/.agents/skills/loom-builder/references/builder-steps.md";
+const SHIPPED_SKILL_MD: &str = ".agents/skills/loom-builder/SKILL.md";
+
+fn marker_page(body: &str) -> String {
+    format!("{}\n{body}\n", crate::agent_skills::MARKER)
+}
+
+/// The installer at a tag whose `retire_agent_skills` also removes a page
+/// beside a `SKILL.md`, as `resync-installed.sh` has since #17871.
+fn page_retiring_installer() -> String {
+    format!("#!/usr/bin/env bash\n{PAGE_REMOVAL}() {{\n  rm -f \"$1\"\n}}\n")
+}
+
+/// A resync crossing #17871: the release still ships `loom-builder` and its
+/// installer defines `retire_agent_skill_file()`, but it no longer generates
+/// one of the skill's `references/` pages. The PR removes that page alone.
+/// Its base held the page as a marker-carrying regular file beside the
+/// skill's own, equally marked `SKILL.md`.
+fn retired_page_pr() -> Fake {
+    let mut f = Fake::ok();
+    f.upstream
+        .push((SHIPPED_SKILL.to_string(), "s1".to_string()));
+    f.upstream_texts
+        .push((SHIPPED_SKILL.to_string(), marker_page("# Builder")));
+    f.upstream_texts
+        .push((RETIRED_LIST.to_string(), "roles/some-old-role.md\n".to_string()));
+    f.upstream_texts
+        .push((RESYNC_INSTALLED.to_string(), page_retiring_installer()));
+    let files = f.files.as_mut().expect("files");
+    files.push(file(RETIRED_PAGE, "p0", "removed"));
+    f.changed = files.len();
+    for path in [RETIRED_PAGE, SHIPPED_SKILL_MD] {
+        f.modes
+            .push((path.to_string(), BASE.to_string(), "100644".to_string()));
+        f.texts
+            .push((path.to_string(), BASE.to_string(), Some(marker_page("# page"))));
+    }
+    f
+}
+
+#[test]
+fn a_page_is_a_file_beside_a_skill_md_and_nothing_else_is() {
+    let page = generated_skill_page;
+    assert_eq!(
+        page(".agents/skills/loom-builder/references/builder-steps.md"),
+        Some((
+            "defaults/.agents/skills/loom-builder/references/builder-steps.md".to_string(),
+            ".agents/skills/loom-builder/SKILL.md".to_string()
+        ))
+    );
+    assert_eq!(
+        page(".agents/skills/loom-builder/notes.md"),
+        Some((
+            "defaults/.agents/skills/loom-builder/notes.md".to_string(),
+            ".agents/skills/loom-builder/SKILL.md".to_string()
+        ))
+    );
+    for not_a_page in [
+        ".agents/skills/loom-builder/SKILL.md",
+        ".agents/skills/loom-builder/sub/SKILL.md",
+        ".agents/skills/loom-builder/",
+        ".agents/skills/loom-builder",
+        ".agents/skills/loom-",
+        ".agents/skills/loom-.",
+        ".agents/skills/loom-..",
+        ".agents/skills/custom/references/x.md",
+        ".agents/skillsx/loom-builder/references/x.md",
+    ] {
+        assert_eq!(page(not_a_page), None, "{not_a_page}");
+    }
+    // The whole-skill shape is unchanged, and the two never overlap.
+    assert_eq!(
+        generated_skill_dir(".agents/skills/loom-builder/SKILL.md").as_deref(),
+        Some("defaults/.agents/skills/loom-builder")
+    );
+    for neither in [
+        ".agents/skills/loom-builder/references/x.md",
+        ".agents/skills/loom-",
+    ] {
+        assert_eq!(generated_skill_dir(neither), None, "{neither}");
+    }
+}
+
+#[test]
+fn a_retired_generated_skill_page_lands_strict_with_its_marker_proof_in_the_record_comment() {
+    let f = retired_page_pr();
+    let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
+        tag: "v1.2.3".to_string(),
+        head: HEAD.to_string(),
+        target: Some(("main".into(), BASE.into())),
+        record: vec![
+            (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
+            (".loom/docs/readme.md".to_string(), "b2".to_string()),
+        ],
+        gate_paths_included: false,
+        meta_admitted: None,
+        retired_removed,
+    };
+    assert_eq!(evaluate_strict(&f, 1), eligible(vec![RETIRED_PAGE.to_string()]));
+    // The skill need not hold a SKILL.md at the base: only one that is
+    // something else turns the skill into the workspace's.
+    let mut f = retired_page_pr();
+    f.modes.retain(|(p, _, _)| p != SHIPPED_SKILL_MD);
+    f.texts.retain(|(p, _, _)| p != SHIPPED_SKILL_MD);
+    assert_eq!(evaluate_strict(&f, 1), eligible(vec![RETIRED_PAGE.to_string()]));
+    // So does a page of a skill the release retired whole (#16670): the
+    // same rule, as both installers walk the page before the SKILL.md.
+    let page = ".agents/skills/loom-probe-protocol/references/probe-steps.md";
+    let mut f = retired_skill_pr();
+    f.upstream_texts
+        .push((RESYNC_INSTALLED.to_string(), page_retiring_installer()));
+    f.files
+        .as_mut()
+        .expect("files")
+        .push(file(page, "p0", "removed"));
+    f.changed += 1;
+    f.modes
+        .push((page.to_string(), BASE.to_string(), "100644".to_string()));
+    f.texts
+        .push((page.to_string(), BASE.to_string(), Some(marker_page("# probe"))));
+    assert!(matches!(
+        evaluate_strict(&f, 1),
+        Verdict::Eligible { retired_removed, .. }
+            if retired_removed == [RETIRED_SKILL, ".claude/commands/loom/probe-protocol.md", ".loom/roles/probe-protocol.md", page]
+    ));
+
+    let fx = Fx::new(Checks::Green, Ok(()));
+    assert_eq!(land(&retired_page_pr(), &fx, 1).word(), "landed-by-daemon");
+    let comment = &fx.comments.borrow()[0];
+    assert!(
+        comment.contains(&format!("except `{RETIRED_PAGE}` is byte-identical")),
+        "{comment}"
+    );
+    let proved = format!(
+        "`{RETIRED_PAGE}` is a removal, not a byte-copy: `{SKILLS_UPSTREAM}` at the tag ships no \
+         such page, the release's installer defines `{PAGE_REMOVAL}()`, and the PR base held a \
+         regular file carrying `{}`, so it is a page of a generated skill `retire_agent_skills` \
+         removes.",
+        crate::agent_skills::MARKER
+    );
+    assert!(comment.contains(&proved), "{comment}");
+    assert!(!comment.contains(&format!("{RETIRED_PAGE}: ")), "{comment}");
+    // Pages and a whole skill together, each said in its own words.
+    let other = ".agents/skills/loom-builder/references/builder-verification.md";
+    let comment = record_comment(
+        "v1.2.3",
+        HEAD,
+        &[(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
+        false,
+        None,
+        &[RETIRED_PAGE, other, RETIRED_SKILL].map(String::from),
+    );
+    assert!(
+        comment.contains(&format!(
+            "`{RETIRED_PAGE}` and `{other}` are removals, not byte-copies: `{SKILLS_UPSTREAM}` \
+             at the tag ships none of them, the release's installer defines `{PAGE_REMOVAL}()`, \
+             and the PR base held a regular file carrying `{}` at each path, so each is a page \
+             of a generated skill `retire_agent_skills` removes.",
+            crate::agent_skills::MARKER
+        )),
+        "{comment}"
+    );
+    assert!(
+        comment.contains(&format!(
+            "`{RETIRED_SKILL}` is a removal, not a byte-copy: \
+             `defaults/.agents/skills` at the tag ships no counterpart for it"
+        )),
+        "{comment}"
+    );
+    assert!(comment.contains("except `.agents/skills/loom-builder/references"), "{comment}");
+}
+
+#[test]
+fn a_removed_page_the_release_still_ships_or_whose_release_retires_none_holds() {
+    // Still shipped at the tag: a file, a link, or a directory there.
+    let still_shipped =
+        format!("{RETIRED_PAGE} is removed but {RETIRED_PAGE_AT_TAG} still exists at v1.2.3");
+    let mut f = retired_page_pr();
+    f.upstream
+        .push((RETIRED_PAGE_AT_TAG.to_string(), "p1".to_string()));
+    assert_eq!(why(&evaluate_strict(&f, 1)), still_shipped);
+    let mut f = retired_page_pr();
+    f.symlinks
+        .push((RETIRED_PAGE_AT_TAG.to_string(), "../SKILL.md".to_string()));
+    assert_eq!(why(&evaluate_strict(&f, 1)), still_shipped);
+    let mut f = retired_page_pr();
+    f.upstream_fail.push(RETIRED_PAGE_AT_TAG.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_PAGE_AT_TAG} unreadable at v1.2.3: HTTP 502")
+    );
+
+    // A tag with no skills tree, or one whose skills carry no marker.
+    let mut f = retired_page_pr();
+    f.upstream.retain(|(p, _)| !p.starts_with(SKILLS_UPSTREAM));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_PAGE} is removed but {SKILLS_UPSTREAM} is absent at v1.2.3")
+    );
+    let mut f = retired_page_pr();
+    f.upstream_fail.push(SKILLS_UPSTREAM.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{SKILLS_UPSTREAM} unreadable at v1.2.3: HTTP 502")
+    );
+    let mut f = retired_page_pr();
+    f.upstream_texts.retain(|(p, _)| p != SHIPPED_SKILL);
+    f.upstream_texts
+        .push((SHIPPED_SKILL.to_string(), "---\nname: loom-builder\n".to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{SKILLS_UPSTREAM} at v1.2.3 ships no {} skill; the installer retires nothing",
+            crate::agent_skills::MARKER
+        )
+    );
+
+    // A release whose installer predates #17871 keeps the page, whatever its
+    // tree lacks: absent, unreadable, or defined without the removal.
+    for (script, expect) in [
+        (
+            Some("#!/usr/bin/env bash\nretire_agent_skills() {\n  :\n}\n"),
+            format!(
+                "{RESYNC_INSTALLED} at v1.2.3 does not define `{PAGE_REMOVAL}()`: that installer \
+                 retires no skill page"
+            ),
+        ),
+        (None, format!("{RESYNC_INSTALLED} is not a file at v1.2.3")),
+    ] {
+        let mut f = retired_page_pr();
+        f.upstream_texts.retain(|(p, _)| p != RESYNC_INSTALLED);
+        if let Some(text) = script {
+            f.upstream_texts
+                .push((RESYNC_INSTALLED.to_string(), text.to_string()));
+        }
+        assert_eq!(why(&evaluate_strict(&f, 1)), expect, "{script:?}");
+    }
+    let mut f = retired_page_pr();
+    f.upstream_fail.push(RESYNC_INSTALLED.to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RESYNC_INSTALLED} unreadable at v1.2.3: HTTP 502")
+    );
+}
+
+#[test]
+fn a_removed_page_whose_base_copy_is_not_a_marked_regular_file_holds() {
+    // Consumer-authored or detached: no ownership marker at the base.
+    let mut f = retired_page_pr();
+    f.texts[0].2 = Some("# mine\n".to_string());
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!(
+            "{RETIRED_PAGE} is removed but the PR base copy carries no {} marker",
+            crate::agent_skills::MARKER
+        )
+    );
+
+    // Non-regular base mode (symlink, submodule, directory), absent, or unreadable.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_page_pr();
+        f.modes[0].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(
+                "{RETIRED_PAGE} is removed but the PR base has mode {mode}, not a regular file"
+            )
+        );
+    }
+    let mut f = retired_page_pr();
+    f.modes.retain(|(p, _, _)| p != RETIRED_PAGE);
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_PAGE} is removed but absent at the PR base")
+    );
+    let mut f = retired_page_pr();
+    f.fail_reads
+        .push((RETIRED_PAGE.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_PAGE} unreadable at the PR base: HTTP 502")
+    );
+    let mut f = retired_page_pr();
+    f.base = String::new();
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{RETIRED_PAGE} is removed but the PR base is unreadable")
+    );
+
+    // The skill's own SKILL.md at the base is something other than a regular
+    // file: the installer leaves that skill alone, page included.
+    for mode in ["120000", "160000", "040000"] {
+        let mut f = retired_page_pr();
+        f.modes[1].2 = mode.to_string();
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(
+                "{RETIRED_PAGE} is removed but its skill's {SHIPPED_SKILL_MD} has mode {mode} at \
+                 the PR base, not a regular file"
+            )
+        );
+    }
+    let mut f = retired_page_pr();
+    f.fail_reads
+        .push((SHIPPED_SKILL_MD.to_string(), BASE.to_string()));
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{SHIPPED_SKILL_MD} unreadable at the PR base: HTTP 502")
+    );
+}
+
+#[test]
+fn every_pin_spelling_blocks_a_retired_generated_skill_page_removal() {
+    for pin in [
+        RETIRED_PAGE,
+        "agents-skills/loom-builder/references/builder-steps.md",
+        "./agents-skills/loom-builder/references/builder-steps.md",
+        ".loom/agents-skills/loom-builder/references/builder-steps.md",
+        "skills/loom-builder/references/builder-steps.md",
+        "agents/skills/loom-builder/references/builder-steps.md",
+    ] {
+        let mut f = retired_page_pr();
+        f.set_pin_file(&format!("{pin} # keep local page\n"));
+        assert_eq!(
+            evaluate_strict(&f, 1),
+            Verdict::NotEligible(format!("{RETIRED_PAGE} is pinned in .loom/resync-ignore")),
+            "{pin}"
+        );
+    }
+}
+
+#[test]
+fn a_pin_or_stale_evidence_on_the_target_tip_holds_a_retired_page() {
+    const TIP: &str = "c111";
+    let at_tip = |f: &mut Fake| *f.tips.borrow_mut() = vec![Ok(TIP.into())];
+    // The pin exists on the target alone; the head carries none.
+    let mut f = retired_page_pr();
+    at_tip(&mut f);
+    f.texts
+        .push((crate::resync_pin::IGNORE_FILE.into(), TIP.into(), Some(RETIRED_PAGE.into())));
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible(format!("{RETIRED_PAGE} is pinned in .loom/resync-ignore"))
+    );
+    // The page's evidence is the tip's: what only the PR's base SHA held is stale.
+    let mut f = retired_page_pr();
+    at_tip(&mut f);
+    assert!(matches!(evaluate_strict(&f, 1), Verdict::NotEligible(_)));
+    let f = retired_page_pr();
+    *f.tips.borrow_mut() = vec![Err("HTTP 502".into())];
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible("target branch tip unreadable".into())
+    );
+    let f = retired_page_pr();
+    *f.tips.borrow_mut() = vec![Ok(BASE.into()), Ok(TIP.into())];
+    assert_eq!(
+        evaluate_strict(&f, 1),
+        Verdict::NotEligible("target branch moved while reading".into())
+    );
+}
+
+#[test]
+fn a_page_that_is_no_page_a_rename_or_a_merge_gate_path_holds() {
+    // The walk is `find -type f ! -name SKILL.md`: a nested file of that
+    // name is no page, and neither is anything outside a `loom-*` skill.
+    // Both fall through to `.loom-retired.list`, which does not name them.
+    for not_a_page in [
+        ".agents/skills/loom-builder/sub/SKILL.md",
+        ".agents/skills/custom-skill/references/x.md",
+    ] {
+        let mut f = retired_page_pr();
+        f.files.as_mut().expect("files")[2] = file(not_a_page, "x0", "removed");
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{not_a_page} is removed but not named in {RETIRED_LIST} at v1.2.3")
+        );
+    }
+
+    // A rename is never a retirement.
+    let mut f = retired_page_pr();
+    f.files.as_mut().expect("files")[2].previous_filename =
+        Some(".agents/skills/loom-builder/references/old-steps.md".to_string());
+    assert_eq!(why(&evaluate_strict(&f, 1)), format!("{RETIRED_PAGE} is renamed"));
+
+    // A removed merge-gate page keeps the human hold, as a removed SKILL.md
+    // does (#12945): a gate cannot vouch for its own deletion.
+    let gate_page = ".agents/skills/loom-judge/references/judge-steps.md";
+    let mut f = retired_page_pr();
+    f.files.as_mut().expect("files")[2] = file(gate_page, "g0", "removed");
+    assert_eq!(
+        why(&evaluate_strict(&f, 1)),
+        format!("{gate_page} is a removed merge-gate path")
+    );
+
+    // The non-strict (Champion) proof admits no removal, as before: a page
+    // is no kept-set file, so it is passed over there, never proved.
+    assert!(matches!(
+        evaluate(&retired_page_pr(), 1),
+        Verdict::Eligible { retired_removed, .. } if retired_removed.is_empty()
+    ));
+}
+
 #[test]
 fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() {
     // GitHub's `/pulls/{n}/files` returns `"sha": null` (`""`) on a mode-only
@@ -3800,6 +4285,7 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            target: Some(("main".into(), BASE.into())),
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -4170,6 +4656,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
             Verdict::Eligible {
                 tag: TAG.to_string(),
                 head: PR_HEAD.to_string(),
+                target: None,
                 record: vec![(UPDATER.to_string(), UPDATER_BLOB.to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,

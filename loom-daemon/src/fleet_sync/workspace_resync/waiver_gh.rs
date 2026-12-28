@@ -252,9 +252,20 @@ impl Source for Gh<'_> {
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
             base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
+            base_ref: v["base"]["ref"].as_str().unwrap_or_default().to_string(),
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
+    }
+
+    fn base_tip(&self, base_ref: &str) -> Result<String, String> {
+        let path = format!("repos/{}/git/ref/heads/{}", self.nwo, encode_path(base_ref));
+        let v = self.json("resync_waiver.base_tip", &path)?;
+        v["object"]["sha"]
+            .as_str()
+            .filter(|sha| !sha.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "no branch tip".to_string())
     }
 
     fn files(&self, number: u32) -> Result<Vec<File>, String> {
