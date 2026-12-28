@@ -259,7 +259,7 @@ check "head unreadable on a handoff -> nothing merged, rc=9 (fail closed)" \
 EVAL_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
 check "evaluated head differs from the released head -> nothing merged or queued, rc=9" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
-EVAL_HEAD= run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+EVAL_HEAD='' run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
 check "evaluated head unreadable -> nothing merged (fail closed)" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
 # A live target pin for A with a handoff SHA for B: the pin check passes A.

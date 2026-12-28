@@ -121,6 +121,7 @@ loom-daemon() {
     # #12933/#14833: the standing-authorization digest read; DIGEST_STUB
     # simulates the configured digest (empty = none configured). TIER_STUB is the
     # tier the --json form reports (#17695).
+    [[ "$1 $2 $3 ${4:-}" == "config get champion.standingAuthorizations --json" && "${CLASSES_FAIL:-0}" == 1 ]] && return 1
     [[ "$1 $2 $3 ${4:-}" == "config get champion.standingAuthorizations --json" ]] && { printf '{"found":true,"value":[],"tier":"%s"}\n' "${TIER_STUB:-fleet-repo}"; return 0; }
     [[ "$1 $2 $3" == "config get champion.standingAuthorizations" ]] && { printf '%s\n' "${DIGEST_STUB:-}"; return 0; }
     [[ "$1 $2 $3" == "forge trusted-comments --fetch" ]] || { echo "unexpected loom-daemon: $*" >&2; return 99; }
@@ -797,6 +798,10 @@ for skip_n in 8001 8002 8003 8004; do
     assert_lacks "$READ_LOG" "COMMENTS pr=$skip_n" "ordinary issue / excluded-label PR #$skip_n filtered before reading comments"
 done
 assert_eq "" "$(cat "$WORK/census-write.log")" "census only reads PRs (no writes)"
+OUT=$(CLASSES_FAIL=1 run_census_released)
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (standing-authorization classes unread)" \
+    "an unread class set never under-reports the waiting line (#18013)"
+assert_contains "$OUT" "Released holds, not yet merged: #10280" "the released list itself does not depend on the class set (#18013)"
 echo
 
 echo "Test 12b: successful empty scan prints none and keeps HELD_STRUCTURAL_UNAVAILABLE=0"

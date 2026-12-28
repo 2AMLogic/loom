@@ -384,8 +384,11 @@ CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/de
       true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
              # #18013: does it still wait for a person? The latest of this episode's records
              # answers: the tick's basis marker or a citing release says yes; a later
-             # person's release, a new hold notice or a clear says no.
-             if printf '%s\n' "$RELEASED_COMMENTS" | jq -e --argjson classes "${CF_CLASSES:-[]}" "$RELEASE_DEFS$BASIS_DEFS"'
+             # person's release, a new hold notice or a clear says no. With the class set
+             # unread a citing release looks personal, so the line is unavailable.
+             if [ -z "$CF_CLASSES" ]; then
+               RELEASED_WAITING="unavailable (standing-authorization classes unread)"
+             elif printf '%s\n' "$RELEASED_COMMENTS" | jq -e --argjson classes "$CF_CLASSES" "$RELEASE_DEFS$BASIS_DEFS"'
                reduce .[] as $m ({held: false, wait: false};
                  ($m.body // "") as $b
                  | if ($b | startswith("<!-- champion:critical-file-hold -->")) then {held: true, wait: false}
