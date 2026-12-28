@@ -8,6 +8,34 @@
 
 > **Part 2 of 2** of [`resync-pr-upstream-defects.md`](./resync-pr-upstream-defects.md).
 
+| Result | Meaning | Verdict |
+|---|---|---|
+| `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |
+| `RESYNC_PR_TITLE=yes`, `compare` `behind`/`identical`, scope `clean`, dry-run `0` | every copied file in the diff is upstream-identical | a defect in a `PAYLOAD` file is **not blocking**: file it upstream (below), link it, approve |
+| `RESYNC_PR_TITLE=yes`, `compare` `behind`/`identical`, scope `clean`, dry-run `2` with `U=0`, `B=0` and `R` = the number of `would prune manifest entry` lines | every copied file in the diff is upstream-identical; `.loom/install-metadata.json` names a file already gone on disk and retired upstream, and that bookkeeping prune counts toward exit `2` (#14012, #16286) | as the `0` row — a defect in a `PAYLOAD` file is **not blocking**: file it upstream (below), link it, approve — and cite the pruned entries in the verdict |
+| dry-run `2` with `U>0`, `B>0`, or `R` above the prune lines (any other `2`) | a copied file differs from or is missing against the release (`would update` / `would create`), a retired file is still present (`would remove`), or a local fix was withheld (`blocked`) | blocking, as today — name the files those lines list |
+| scope `dirty` with neither such line | unread input, or the head, base branch or base tip moved | not proven: blocking — rerun from the top |
+| a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
+| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read — `gh` exited non-zero, `changed_files` is empty or not a number, a row is unreadable, or the rows number other than `changed_files` | not proven | blocking, as today — say what could not be read |
+
+`MANAGED` files have no single upstream file. Read their diffs by hand unless
+one of the replays below proves the change. Check that every hunk matches
+installer output — the metadata re-stamp,
+the `.gitignore`/`.gitattributes`/`.github/labels.yml` Loom-managed blocks, the
+`package.json` stub's `version` removal, and `.loom/CLAUDE.md` /
+`.loom/AGENTS.md`, which the release's `defaults/.loom/` template is installed
+as byte for byte (#16398: no install date, no link rewrite). Any other
+hunk is a repo-owned change and blocks.
+
+**A modified `.claude/settings.json` qualifies as `MANAGED`** when the
+release's `ensure_project_hook_wiring` reproduces it from `DIFF_BASE`
+(#16491). The replay compares JSON with object keys sorted and array order
+preserved. A hook that differs from the release needs a regular file and
+an exact `.loom/resync-ignore` pin in both commits (#17157). The pin proof
+trims ASCII whitespace only. If present, `hook-wiring.sh` must match the release.
+A failed replay reads `OFF_SURFACE`. A pin on the settings file itself
+keeps it `REPO_OWNED`. An added, removed or renamed settings file never qualifies.
+
 **`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
 it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
 than a byte-copy of any `defaults/` file: the release's
