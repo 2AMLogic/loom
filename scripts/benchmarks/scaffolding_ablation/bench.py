@@ -52,6 +52,7 @@ RUNNERS = {
     "pipeline": ("pipeline_unhobbling_bench", "run_pipeline_trial"),
     "remaining_roles": ("remaining_roles_bench", "execute_one"),
     "step_outcome": ("step_outcome_bench", "execute_one"),
+    "sweep": ("sweep_bench", "execute_one"),
 }
 DEFAULT_REFERENCE = HERE / "results" / "december-2026-08.json"
 DEFAULT_SET = "small"

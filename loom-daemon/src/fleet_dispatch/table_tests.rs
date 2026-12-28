@@ -1739,7 +1739,7 @@ fn a_rate_limited_release_with_a_relaunch_keeps_the_item_for_its_host() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert_eq!(
-        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(600)),
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(600), None, None),
         Released {
             known: true,
             park: false
@@ -1799,7 +1799,7 @@ fn a_relaunch_row_ends_with_its_wait_and_a_lost_host_frees_it() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert!(
-        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(600))
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(600), None, None)
             .known
     );
     assert_eq!(refusal(&t.claim(at(749), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
@@ -1825,7 +1825,7 @@ fn a_relaunch_row_ends_with_its_wait_and_a_lost_host_frees_it() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(800), A, "acme/w", 10, "builder"));
     assert!(
-        t.release_for_relaunch(at(850), A, &id, RATE_LIMITED_OUTCOME, None, Some(600))
+        t.release_for_relaunch(at(850), A, &id, RATE_LIMITED_OUTCOME, None, Some(600), None, None)
             .known
     );
     assert_eq!(refusal(&t.claim(at(851), B, "acme/w", 10, "builder")).0, RefusalReason::Held);
@@ -1850,7 +1850,7 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
         let mut t = three_hosts(at(100));
         let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
         assert!(
-            t.release_for_relaunch(at(150), A, &id, outcome, None, Some(600))
+            t.release_for_relaunch(at(150), A, &id, outcome, None, Some(600), None, None)
                 .known
         );
         assert!(
@@ -1865,7 +1865,7 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
         let mut t = three_hosts(at(100));
         let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
         assert!(
-            t.release_for_relaunch(at(150), A, &id, outcome, None, Some(600))
+            t.release_for_relaunch(at(150), A, &id, outcome, None, Some(600), None, None)
                 .known
         );
         granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
@@ -1873,7 +1873,7 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert!(
-        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, None)
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, None, None, None)
             .known
     );
     granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
@@ -1881,7 +1881,7 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert!(
-        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(0))
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(0), None, None)
             .known
     );
     assert_eq!(refusal(&t.claim(at(150), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
@@ -1890,8 +1890,185 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert!(
-        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(u64::MAX))
-            .known
+        t.release_for_relaunch(
+            at(150),
+            A,
+            &id,
+            RATE_LIMITED_OUTCOME,
+            None,
+            Some(u64::MAX),
+            None,
+            None
+        )
+        .known
     );
     assert_eq!(t.row("acme/w", 9).unwrap().deadline, at(150 + RELAUNCH_HOLD_MAX_SECS));
+}
+
+// ---- #17966: a hold the worker caused ---------------------------------------
+
+const MERGE: &str = "champion_merge";
+
+fn v(s: &str) -> Version {
+    Version::parse(s).unwrap()
+}
+
+/// `host` runs `champion_merge` on item 9 at `now` (seconds) and releases it
+/// there with `outcome`, `gate` and `version`.
+fn run_gated(
+    t: &mut Table,
+    now: u64,
+    host: &str,
+    outcome: &str,
+    gate: Option<&str>,
+    version: Option<Version>,
+) -> bool {
+    let now = at(now);
+    t.heartbeat(now, host, &hb(host, vec![], 8));
+    let id = granted_id(&t.claim(now, host, "acme/w", 9, MERGE));
+    t.release_for_relaunch(now, host, &id, outcome, None, None, gate, version)
+        .known
+}
+
+fn claim_v(t: &mut Table, now: u64, host: &str, version: Option<Version>) -> ClaimDecision {
+    t.claim_with_version(at(now), host, "acme/w", 9, MERGE, None, version)
+        .0
+}
+
+/// AC1: a `facts_unread` release from daemon A holds the triple against A
+/// (and against an older daemon), and a claim from a newer daemon is
+/// admitted at once, which ends the hold for everyone. Versions order as
+/// versions: 0.20.100 is newer than 0.20.99 though it sorts lower as text.
+#[test]
+fn a_hold_a_worker_caused_ends_for_a_claim_from_a_newer_daemon() {
+    let a = v("0.20.99");
+    let mut t = three_hosts(at(100));
+    assert!(run_gated(&mut t, 100, A, "noop", Some("facts_unread"), Some(a)));
+    let c = t.cooldown(at(100), "acme/w", 9, MERGE).unwrap();
+    assert_eq!(
+        (c.until, c.streak, c.worker_gate.clone(), c.daemon_version),
+        (at(100 + 1800), 0, Some("facts_unread".to_string()), Some(a)),
+        "the first rung, no streak, the gate and the version on record"
+    );
+
+    // The same daemon, whoever asks, is held for the rest of the rung.
+    for host in [A, B, C] {
+        let (d, hold) = t.claim_with_version(at(300), host, "acme/w", 9, MERGE, None, Some(a));
+        assert_eq!(refusal(&d), (RefusalReason::Held, None), "{host}");
+        assert_eq!(retry(&d), 1600, "{host}: the rung's remaining time");
+        assert_eq!(hold.map(|h| h.worker_gate), Some(Some("facts_unread".into())));
+    }
+    // An older daemon is held too.
+    assert_eq!(
+        refusal(&claim_v(&mut t, 300, B, Some(v("0.20.98")))),
+        (RefusalReason::Held, None)
+    );
+    // One second before the rung would end, a newer daemon is admitted.
+    let b = v("0.20.100");
+    let id = granted_id(&claim_v(&mut t, 100 + 1800 - 1, B, Some(b)));
+    assert!(
+        t.cooldown(at(100 + 1800 - 1), "acme/w", 9, MERGE).is_none(),
+        "ended, not refused"
+    );
+    // The hold is gone for the fleet, and the streak it kept is still none:
+    // the item's own climb starts at the first rung.
+    assert!(t.release(B, &id));
+    granted_id(&claim_v(&mut t, 100 + 1800, A, Some(a)));
+    let id = t.row("acme/w", 9).unwrap().assignment_id.clone();
+    assert!(t.release_outcome(at(100 + 1800), A, &id, "noop"));
+    let c = t.cooldown(at(100 + 1800), "acme/w", 9, MERGE).unwrap();
+    assert_eq!((c.streak, c.until), (1, at(100 + 1800 + 1800)));
+    assert_eq!((c.worker_gate, c.daemon_version), (None, None), "an ordinary hold");
+}
+
+/// AC2: repeated worker-caused releases from one version never hold the
+/// triple for more than the first rung, whatever gate the worker stopped
+/// on, and the streak they leave is the one they found.
+#[test]
+fn repeated_worker_caused_releases_never_pass_the_first_rung() {
+    for gate in WORKER_CAUSED_GATES {
+        let a = v("0.20.187");
+        let mut t = three_hosts(at(100));
+        let mut now = 100;
+        for nth in 1..=6 {
+            assert!(run_gated(&mut t, now, A, "noop", Some(gate), Some(a)), "{gate} #{nth}");
+            let c = t.cooldown(at(now), "acme/w", 9, MERGE).unwrap();
+            assert_eq!(c.until, at(now + 1800), "{gate}: release #{nth} is still the first rung");
+            assert_eq!(c.streak, 0, "{gate}: no streak after {nth} releases");
+            assert_eq!(c.worker_gate.as_deref(), Some(gate));
+            now += 1800;
+        }
+        // After six of them an ordinary no-progress release is still the
+        // item's first: the ladder climbs from where the item left it.
+        assert!(run_gated(&mut t, now, A, "noop", None, Some(a)));
+        let c = t.cooldown(at(now), "acme/w", 9, MERGE).unwrap();
+        assert_eq!((c.streak, c.until), (1, at(now + 1800)), "{gate}");
+    }
+    // A prior ordinary streak is kept, not added to and not forgotten.
+    let a = v("0.20.187");
+    let mut t = three_hosts(at(100));
+    assert!(run_gated(&mut t, 100, A, "noop", None, Some(a)));
+    assert_eq!(t.cooldown(at(100), "acme/w", 9, MERGE).unwrap().streak, 1);
+    assert!(run_gated(&mut t, 1900, B, "noop", Some("facts_unread"), Some(a)));
+    let c = t.cooldown(at(1900), "acme/w", 9, MERGE).unwrap();
+    assert_eq!((c.streak, c.until), (1, at(1900 + 1800)));
+    assert!(run_gated(&mut t, 3700, A, "noop", None, Some(a)));
+    assert_eq!(
+        t.cooldown(at(3700), "acme/w", 9, MERGE).unwrap().streak,
+        2,
+        "the item's second, not its third"
+    );
+}
+
+/// AC3: an ordinary no-progress release climbs the ladder exactly as before,
+/// and no daemon version lifts it.
+#[test]
+fn an_ordinary_hold_climbs_as_before_and_no_version_lifts_it() {
+    let a = v("0.20.187");
+    let b = v("0.20.192");
+    let mut t = three_hosts(at(100));
+    let mut now = 100;
+    for (host, nth, rung) in [(A, 1, 1800), (B, 2, 7200), (C, 3, 21_600)] {
+        assert!(run_gated(&mut t, now, host, "noop", None, Some(a)));
+        let c = t.cooldown(at(now), "acme/w", 9, MERGE).unwrap();
+        assert_eq!(
+            (c.streak, c.until, c.worker_gate.clone(), c.daemon_version),
+            (nth, at(now + rung), None, None),
+            "rung {rung}"
+        );
+        // One second in, a newer daemon waits like everyone else.
+        assert_eq!(
+            refusal(&claim_v(&mut t, now + 1, A, Some(b))).0,
+            RefusalReason::Held,
+            "rung {rung}"
+        );
+        now += rung;
+    }
+}
+
+/// AC4: a release or a claim that names no version keeps the time-only rule.
+/// A worker-caused hold without a version lifts for nobody; a versioned one
+/// is not lifted by a claim that names none.
+#[test]
+fn a_release_or_claim_without_a_version_keeps_the_time_only_rule() {
+    let mut t = three_hosts(at(100));
+    assert!(run_gated(&mut t, 100, A, "noop", Some("facts_unread"), None));
+    let c = t.cooldown(at(100), "acme/w", 9, MERGE).unwrap();
+    assert_eq!((c.worker_gate.as_deref(), c.daemon_version), (Some("facts_unread"), None));
+    for host in [A, B] {
+        assert_eq!(
+            refusal(&claim_v(&mut t, 300, host, Some(v("0.20.192")))),
+            (RefusalReason::Held, None),
+            "no version on the release: {host}"
+        );
+    }
+    // A claim with no version: time alone decides.
+    let mut t = three_hosts(at(100));
+    assert!(run_gated(&mut t, 100, A, "noop", Some("facts_unread"), Some(v("0.20.187"))));
+    assert_eq!(refusal(&claim_v(&mut t, 300, B, None)), (RefusalReason::Held, None));
+    granted_id(&claim_v(&mut t, 100 + 1800, B, None));
+    // The legacy entry points name no version either.
+    let mut t = three_hosts(at(100));
+    assert!(run_gated(&mut t, 100, A, "noop", Some("facts_unread"), Some(v("0.20.187"))));
+    assert_eq!(refusal(&t.claim(at(300), B, "acme/w", 9, MERGE)).0, RefusalReason::Held);
 }
