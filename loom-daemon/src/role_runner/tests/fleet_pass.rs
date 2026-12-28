@@ -1,6 +1,7 @@
 //! One Champion or Guide pass per fleet for an unchanged queue (#18026): two
 //! hosts' real dispatchers, each with its own guard and quiet ledger, asking
-//! a real captain over a real socket.
+//! a real captain over a real socket. A temp root has no git remote, so its
+//! repo name follows `LOOM_REPO`: they are serial with the tests that set it.
 
 use super::*;
 use crate::fleet_dispatch::identity::{Identity, IdentityError, TailnetNode};
@@ -288,6 +289,7 @@ fn invoked(host: &Host) -> usize {
 // -- acceptance -------------------------------------------------------------
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn two_hosts_with_an_unchanged_queue_make_one_pass() {
     for role in ROLES {
@@ -313,6 +315,7 @@ fn two_hosts_with_an_unchanged_queue_make_one_pass() {
 type Change = dyn Fn(&mut Vec<RestIssue>);
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn a_changed_row_opens_the_gate_at_once() {
     for role in ROLES {
@@ -338,6 +341,7 @@ fn a_changed_row_opens_the_gate_at_once() {
 }
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn an_unchanged_queue_still_gets_a_pass_after_the_long_interval() {
     for role in ROLES {
@@ -361,6 +365,7 @@ fn an_unchanged_queue_still_gets_a_pass_after_the_long_interval() {
 }
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn overlapping_ticks_make_one_pass() {
     for role in ROLES {
@@ -392,6 +397,7 @@ fn overlapping_ticks_make_one_pass() {
 }
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn a_failed_pass_does_not_suppress_the_next() {
     for role in ROLES {
@@ -409,6 +415,7 @@ fn a_failed_pass_does_not_suppress_the_next() {
 }
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn without_a_usable_captain_every_host_passes() {
     let old = TestServer::start(|_, _| (404, serde_json::json!({"server_epoch": "e0"})));
@@ -457,6 +464,7 @@ fn without_a_usable_captain_every_host_passes() {
 }
 
 #[test]
+#[serial(loom_config_env)]
 #[serial(role_tick_ring)]
 fn a_skip_has_its_own_reason_frees_the_slot_and_still_ratifies() {
     for role in ROLES {
@@ -484,6 +492,7 @@ fn a_skip_has_its_own_reason_frees_the_slot_and_still_ratifies() {
 
 /// The idle edge (#4364) is a second way onto the same pass.
 #[test]
+#[serial(loom_config_env)]
 fn an_idle_edge_run_of_an_unchanged_queue_spawns_nothing() {
     let (fleet, captain, queue) = (Fleet::new(), captain(), queue_of("champion"));
     let url = captain.http.url();
