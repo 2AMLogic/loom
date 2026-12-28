@@ -2091,24 +2091,45 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // prepare exec carried: a long preparation must not hand the job a token
     // that is already close to expiry.
     let auth = forge_auth::ExecAuth::resolve(workspace, &target.repository);
+    if let Some(life) = auth.job_start_life(std::time::SystemTime::now()) {
+        eprintln!("private session: {life}");
+    }
     let mut env: Vec<String> = auth.names().iter().map(|name| (*name).to_owned()).collect();
     // Supervised jobs are mutable work too: carry the same forced guard policy
     // and the bound identity the adapter path carries.
     env.extend(bundle::policy_env());
+    env.push(format!("LOOM_PRIVATE_CLONE={}", target.path));
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
     env.push(UV_PROJECT_ENV.into());
+    // #17921: the login the job's pushes carry, when this exec's credential
+    // proves it, as every dispatched step is told.
+    let mut child_env = auth.child_env();
+    if let Some((name, slug)) = forge_auth::writer_login_env(&auth, workspace) {
+        env.push(name.to_owned());
+        child_env.push((name.to_owned(), slug));
+    }
     docker::recheck_control(&config, id, &job.control)?;
-    let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
+    let exec = crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
         workdir: target.path.clone(),
         env,
-        child_env: auth.child_env(),
+        child_env,
         stderr_file: None,
         codex_stdout_id: None,
         command: args.command,
-    })?;
+    };
+    // The job's token is renewed while it runs, and not after (#17933).
+    let code = super::job_token::supervise(
+        exec,
+        &auth,
+        workspace,
+        &target.repository,
+        &lease.dir,
+        &job,
+        crate::session_exec::run_host,
+    )?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;
     if after["Id"] != id || !docker::idle(Some(&after), &config.container)? {

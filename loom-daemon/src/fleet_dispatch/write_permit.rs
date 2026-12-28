@@ -442,6 +442,8 @@ pub fn done(permit: &Permit, landed: bool, retry_after_s: Option<u64>) {
             fingerprint: None,
             kind: None,
             relaunch_in_s: None,
+            gate: None,
+            daemon_version: None,
         };
         client::post_blocking::<_, AckResponse>(&permit.url, proto::RELEASE_PATH, &request)
     } else {

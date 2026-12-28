@@ -18,6 +18,7 @@ mod git_relay;
 #[cfg(test)]
 mod git_relay_tests;
 mod image_roll;
+pub(crate) mod job_token;
 mod lease;
 mod lifecycle;
 mod mirror;
@@ -87,6 +88,43 @@ pub const CACHE: &str = "/workspace/cache";
 const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
+
+/// Whether this process runs inside a private-clone seat. The identity record
+/// at the seat's root is the seat's own, so a shell that dropped its
+/// environment is still recognised as being in one.
+#[must_use]
+pub fn in_seat() -> bool {
+    std::env::var("LOOM_PRIVATE_WORKSPACE").as_deref() == Ok("1")
+        || Path::new("/workspace/identity.json").exists()
+}
+
+/// Per-exec writer evidence. This is separate from LOOM_GITHUB_APP_SLUG,
+/// which overrides the configured roster and could affect other clones.
+pub(crate) const DISPATCHED_WRITER_SLUG: &str = "LOOM_DISPATCHED_WRITER_SLUG";
+
+/// Is this lookup in the dispatched checkout or one of its linked worktrees?
+/// A nested checkout has its own Git directory and ends the walk. Read the
+/// worktree's on-disk common directory independently of any ambient Git env.
+pub(crate) fn in_dispatched_clone(workspace: &Path) -> bool {
+    let Some(clone) = std::env::var_os("LOOM_PRIVATE_CLONE").map(PathBuf::from) else {
+        return false;
+    };
+    if !clone.is_absolute() {
+        return false;
+    }
+    let Ok(dispatched_git) = clone.join(".git").canonicalize() else {
+        return false;
+    };
+    let Ok(workspace) = workspace.canonicalize() else {
+        return false;
+    };
+    workspace
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .and_then(crate::git_utils::checkout_git_dirs)
+        .and_then(|(_, common)| common.canonicalize().ok())
+        .is_some_and(|common| common == dispatched_git)
+}
 
 fn workspace_volume_name(account: &str) -> String {
     format!("{VOLUME_PREFIX}{account}")

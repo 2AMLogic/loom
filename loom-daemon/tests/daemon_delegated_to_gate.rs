@@ -208,6 +208,48 @@ fn tokens_select_still_succeeds_when_workspace_is_delegated() {
     );
 }
 
+// ===== The key is printed only for `--export` =====
+
+#[test]
+fn tokens_select_prints_the_key_only_for_export() {
+    const KEY: &str = "fake-oauth-token-value";
+    let fixture = write_fixture_repo(r#"{"nextAgentNumber": 1}"#);
+    let registry = fixture.path().join("workspaces.json");
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("alice.token"), format!("{KEY}\n")).unwrap();
+
+    let select = |extra: &[&str]| {
+        let mut args = vec![
+            "tokens",
+            "select",
+            "--workspace",
+            fixture.path().to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let output = run_daemon_with_shared_pool(
+            &args,
+            fixture.path(),
+            &registry,
+            shared.path().to_str().unwrap(),
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(!stderr.contains(KEY), "{extra:?} put the key on stderr");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for extra in [&[][..], &["--no-key"]] {
+        let stdout = select(extra);
+        assert!(!stdout.contains(KEY), "{extra:?} printed the key");
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(json["name"], "alice");
+        assert!(json.get("key").is_none());
+    }
+    assert!(!select(&["--export", "--no-key"]).contains(KEY));
+    // The launchers' contract is unchanged.
+    assert!(select(&["--export"]).contains(&format!("export CLAUDE_CODE_OAUTH_TOKEN='{KEY}'")));
+}
+
 // ===== Retired in-worktree pool (issue #9135) =====
 
 /// End-to-end through the real binary: a pool seeded at
