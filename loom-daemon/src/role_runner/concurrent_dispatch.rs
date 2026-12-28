@@ -21,6 +21,9 @@
 //!   default [`default_role_max_concurrent`]) stops one role from taking
 //!   every slot. Both are checked under one lock in
 //!   [`RoleRunGuard::admit_with_role_budget`].
+//! - **One pass per fleet.** Champion and Guide ask the captain before a
+//!   pass, and skip a queue another host already handled (#18026,
+//!   [`fleet_pass`]).
 //! - **Queue gating.** A role with a label-defined work queue
 //!   ([`work_queue_labels`]) is not spawned for a repository whose queue is
 //!   empty; the tick records [`RoleTickOutcome::QueueEmpty`]. Champion and
@@ -48,6 +51,7 @@
 //! single-owner, exactly as in the serial loop.
 
 use super::*;
+use fleet_pass::{PassArbiter, PassClaim};
 use tokio::task::{Id, JoinError, JoinSet};
 
 /// `forge_call_stats` caller name for the queue-gate listing.
@@ -138,7 +142,7 @@ pub fn queue_label_holds_prs(label: &str) -> bool {
 /// Whether `row` belongs to `label`'s lifecycle kind: PR-only for PR queues,
 /// issue-only for issue queues, and either kind for `loom:blocked` (Guide
 /// unblocks both blocked issues and blocked PRs, #8925).
-fn queue_row_matches_kind(label: &str, row: &crate::forge_listing::RestIssue) -> bool {
+pub(super) fn queue_row_matches_kind(label: &str, row: &crate::forge_listing::RestIssue) -> bool {
     label == "loom:blocked" || row.is_pull_request == queue_label_holds_prs(label)
 }
 
@@ -593,20 +597,22 @@ pub fn gate_gh_bin() -> PathBuf {
         .map_or_else(|| PathBuf::from(crate::gh_invocation::gh_bin()), PathBuf::from)
 }
 
-/// Run one admitted invocation on the blocking thread: the queue gate, then
-/// the collision-probed invocation. Returns without spawning an agent when a
-/// gated role's queue is empty.
+/// Run one admitted invocation on the blocking thread: the queue gate, the
+/// fleet's pass arbiter (#18026), then the collision-probed invocation.
+/// Returns the skip outcome, without spawning an agent, when a gated role's
+/// queue is empty or the fleet's pass of it stands.
 fn run_gated<R: RoleInvocationRunner + ?Sized>(
     runner: &mut R,
     probe: Option<&QueueProbe>,
+    arbiter: &PassArbiter,
     root: &Path,
     role: &'static str,
     prompt: &str,
     interval: Duration,
-) -> Option<super::invocation::InvocationOutcome> {
+) -> Result<super::invocation::InvocationOutcome, RoleTickOutcome> {
     if let Some(probe) = probe.filter(|_| work_queue_labels(role).is_some()) {
         match probe(root, role) {
-            Ok(false) => return None,
+            Ok(false) => return Err(RoleTickOutcome::QueueEmpty),
             Ok(true) => {}
             Err(e) => log::debug!(
                 "role_runner: {role} queue probe for {} failed ({e}) — dispatching anyway \
@@ -615,7 +621,16 @@ fn run_gated<R: RoleInvocationRunner + ?Sized>(
             ),
         }
     }
-    Some(invoke_with_collision_probe(runner, root, role, prompt, interval))
+    // A full pass skips the queue gate above, but not this.
+    let ticket = match arbiter(root, role) {
+        PassClaim::Run(ticket) => ticket,
+        PassClaim::Skip(skip) => return Err(RoleTickOutcome::QueueUnchanged(skip)),
+    };
+    let run = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    if let Some(ticket) = ticket {
+        ticket.finish(run.outcome.is_success());
+    }
+    Ok(run)
 }
 
 /// One finished run, as returned by its task.
@@ -648,6 +663,8 @@ pub struct RoleDispatcher {
     interval: Duration,
     runner_factory: RunnerFactory,
     queue_probe: QueueProbe,
+    /// Makes Champion's and Guide's passes once per fleet (#18026).
+    pass_arbiter: PassArbiter,
     observer: Option<Arc<dyn PoolExhaustedObserver>>,
     decide: DecideFn,
     decide_state: DecideState,
@@ -720,6 +737,7 @@ impl RoleDispatcher {
             production_decide(spec),
         )
         .with_triggers(triggers::forge_trigger_probe(), triggers::global())
+        .with_pass_arbiter(fleet_pass::fleet_arbiter())
         .with_cursor_dir(crate::auto_update::state_dir().as_deref())
     }
 
@@ -763,6 +781,14 @@ impl RoleDispatcher {
         self
     }
 
+    /// Ask `arbiter` before each pass (#18026). [`Self::with_decide`]
+    /// defaults to [`fleet_pass::no_arbiter`], which runs every pass.
+    #[must_use]
+    pub fn with_pass_arbiter(mut self, arbiter: PassArbiter) -> Self {
+        self.pass_arbiter = arbiter;
+        self
+    }
+
     /// A dispatcher with an injected per-root decision (tests).
     #[must_use]
     pub fn with_decide(
@@ -778,6 +804,7 @@ impl RoleDispatcher {
             interval,
             runner_factory,
             queue_probe,
+            pass_arbiter: fleet_pass::no_arbiter(),
             observer,
             decide,
             decide_state: DecideState::default(),
@@ -855,9 +882,9 @@ impl RoleDispatcher {
     }
 
     /// Resume this tick's deferred roots after a run returned
-    /// [`RoleTickOutcome::QueueEmpty`], so an empty queue does not use up the
-    /// tick's budget. `None` when no resume is due. Must be called inside a
-    /// tokio runtime.
+    /// [`RoleTickOutcome::queue_skip`], so an empty or unchanged queue does
+    /// not use up the tick's budget. `None` when no resume is due. Must be
+    /// called inside a tokio runtime.
     pub fn resume_after_queue_empty(
         &mut self,
         in_progress: &InProgressGuard,
@@ -956,6 +983,7 @@ impl RoleDispatcher {
         let interval = self.interval;
         let factory = Arc::clone(&self.runner_factory);
         let probe = Arc::clone(&self.queue_probe);
+        let arbiter = Arc::clone(&self.pass_arbiter);
         let (trigger_probe, trigger_ledger) =
             (Arc::clone(&self.trigger_probe), self.trigger_ledger);
         let task_root = root.clone();
@@ -992,21 +1020,28 @@ impl RoleDispatcher {
                 trigger_ledger,
                 &task_root,
                 name,
-                || {
-                    invocation = run_gated(
-                        &mut *runner,
-                        (!full_pass).then_some(&probe),
-                        &task_root,
-                        name,
-                        &prompt,
-                        interval,
-                    );
-                    invocation
-                        .as_ref()
-                        .map_or(RoleTickOutcome::QueueEmpty, |run| run.outcome.clone())
+                || match run_gated(
+                    &mut *runner,
+                    (!full_pass).then_some(&probe),
+                    &arbiter,
+                    &task_root,
+                    name,
+                    &prompt,
+                    interval,
+                ) {
+                    Ok(run) => {
+                        let outcome = run.outcome.clone();
+                        invocation = Some(run);
+                        outcome
+                    }
+                    Err(skipped) => skipped,
                 },
             );
-            if periodic && !event_gated && outcome.is_success() {
+            // A full pass another host already made is done here too (#18026).
+            if periodic
+                && !event_gated
+                && (outcome.is_success() || (full_pass && outcome.done_by_fleet()))
+            {
                 trigger_ledger.record_success(&task_root, name, None, Instant::now());
             }
             let (resolved, trace, unlaunched) = invocation
@@ -1046,7 +1081,7 @@ impl RoleDispatcher {
         match joined {
             Ok((id, run)) => {
                 self.running.remove(&id);
-                if matches!(run.outcome, RoleTickOutcome::QueueEmpty) {
+                if run.outcome.queue_skip() {
                     // No agent was spent, so the slot it held may go to a
                     // root this tick deferred.
                     self.resume_requested = true;

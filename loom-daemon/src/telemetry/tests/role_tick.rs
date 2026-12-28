@@ -96,6 +96,7 @@ fn role_tick_result_serializes_every_skip_class_distinctly() {
     );
     assert_eq!(wire(RoleTickResult::SkippedLoad), "skipped_load");
     assert_eq!(wire(RoleTickResult::SkippedQueueEmpty), "skipped_queue_empty");
+    assert_eq!(wire(RoleTickResult::SkippedQueueUnchanged), "skipped_queue_unchanged");
     assert_eq!(wire(RoleTickResult::SkippedDeferred), "skipped_deferred");
 }
 
