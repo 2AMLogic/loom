@@ -172,7 +172,7 @@ fn test_send_input_records_the_input_before_delivery() {
     let ctx = setup_test_context();
     let response = ctx.request(Request::SendInput {
         id: format!("ipc-test-15568-{}", std::process::id()),
-        data: "some command".to_string(),
+        data: "some command".into(),
     });
     assert!(
         matches!(response, Response::StructuredError(_)),
@@ -189,6 +189,76 @@ fn test_send_input_records_the_input_before_delivery() {
         summary.total_prompts, 1,
         "SendInput must record its agent_inputs row even when delivery fails"
     );
+}
+
+/// #17943: `handle_client` logs every frame whole as `Request: {request:?}`.
+/// Drive the real per-connection handler with a `SendInput` frame, capture what
+/// it logs, and assert that line names the terminal and the input's length but
+/// never the input itself. The runtime is single-threaded on purpose: the
+/// capture buffer is thread-local, so the handler has to run on this thread.
+#[test]
+fn request_log_line_never_carries_send_input_data() {
+    let ctx = setup_test_context();
+    let health = Arc::new(WorkspaceHealthStates::new());
+    let credentials = Arc::new(test_credential_preflight());
+    let drain = Arc::new(DrainState::new());
+    let flights = Arc::new(status_off_runtime::StatusFlights::default());
+    let pool = test_pool();
+    let root = ctx._dir.path().to_path_buf();
+    let sentinel = "sentinel-typed-input-17943";
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut reply = Vec::new();
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+            let frame = serde_json::to_string(&Request::SendInput {
+                id: "ipc-test-17943".to_string(),
+                data: sentinel.into(),
+            })
+            .unwrap();
+            client.write_all(frame.as_bytes()).await.unwrap();
+            client.write_all(b"\n").await.unwrap();
+            // EOF after the frame: the handler answers, then its read loop ends.
+            client.shutdown().await.unwrap();
+            handle_client(
+                server,
+                ctx.terminal_manager.clone(),
+                ctx.db.clone(),
+                ctx.registry.clone(),
+                ctx.bus.clone(),
+                health.clone(),
+                pool.clone(),
+                root.clone(),
+                credentials.clone(),
+                drain.clone(),
+                flights.clone(),
+            )
+            .await
+            .unwrap();
+            client.read_to_end(&mut reply).await.unwrap();
+        })
+    });
+
+    assert!(!reply.is_empty(), "the handler must answer");
+    let request_lines: Vec<&str> = logs
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .filter(|message| message.starts_with("Request: "))
+        .collect();
+    assert_eq!(request_lines.len(), 1, "one request line, got {logs:?}");
+    let line = request_lines[0];
+    assert!(line.contains("ipc-test-17943"), "{line}");
+    assert!(line.contains(&format!("len={}", sentinel.len())), "{line}");
+    for (_, message) in &logs {
+        assert!(!message.contains(sentinel), "logged: {message}");
+    }
 }
 
 // ===== get_git_branch tests =====

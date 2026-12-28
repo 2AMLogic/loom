@@ -37,6 +37,7 @@ pub mod capped_routing;
 pub mod classify;
 pub mod doctor_grant;
 pub mod ratification;
+pub mod recency;
 pub mod review_thrash;
 pub mod standing_auth;
 

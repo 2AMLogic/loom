@@ -8,7 +8,9 @@
 //! test that does not observe the argv observes nothing.
 
 use super::*;
-use crate::exec_test_support::{reset_refused_execs, take_refused_execs, write_executable};
+use crate::exec_test_support::{
+    on_refused_exec, reset_refused_execs, take_refused_execs, write_executable,
+};
 use crate::worktree_ops::gh::OpenPrProbe;
 use std::fs;
 use std::time::Instant;
@@ -992,6 +994,13 @@ fn a_sweep_run_id_keeps_publish_on_its_own_identity() {
 /// as a missing `publish-argv` (#15635: `PublishUnavailable("Text file busy")`
 /// in both captured failures). Holding the script open for writing stands in
 /// for that copy; `ensure()` must wait it out, not report the lease lost.
+///
+/// The writer is let go on the refusal itself (#17894), not on a timer. A
+/// timer races `ensure()`'s own preamble, and on a loaded runner the
+/// preamble outlasted the 30 ms hold: the exec landed on a closed writer and
+/// nothing was refused. Told by the refusal, the releaser cannot be early —
+/// the kernel refuses only while a writer is open — so however long the
+/// preamble takes, the wait is exercised.
 #[test]
 fn a_publish_script_a_sibling_is_still_writing_is_waited_for() {
     let dir = checkout(PUBLISH_OK, RENEW_OK);
@@ -999,25 +1008,26 @@ fn a_publish_script_a_sibling_is_still_writing_is_waited_for() {
         .write(true)
         .open(dir.path().join(".loom/scripts/sweep-lease-publish.sh"))
         .unwrap();
-    let started = Instant::now();
+    let (refusal, release) = std::sync::mpsc::channel::<()>();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // `Err` is the script dropped un-fired: no refusal ever came, and the
+        // writer is let go all the same rather than held past the test.
+        let _ = release.recv();
         drop(writer);
     });
 
     reset_refused_execs();
+    let script = on_refused_exec(move || {
+        let _ = refusal.send(());
+    });
     let outcome = args(&dir).ensure(&in_session());
-    let waited = started.elapsed();
+    // Un-installed before the join, so the releaser wakes whether or not a
+    // refusal ever came.
+    drop(script);
+    let refusals = take_refused_execs();
     releaser.join().unwrap();
 
-    assert!(
-        take_refused_execs() >= 1,
-        "the publish script was never refused, so no wait was exercised"
-    );
-    assert!(
-        waited >= std::time::Duration::from_millis(30),
-        "the script ran before its writer closed: {waited:?}"
-    );
+    assert!(refusals >= 1, "the publish script was never refused, so no wait was exercised");
     assert!(
         matches!(&outcome, Outcome::Renewing { loop_pid: Some(pid), .. } if pid == "424242"),
         "the waited-for script must run exactly once: {outcome:?}"

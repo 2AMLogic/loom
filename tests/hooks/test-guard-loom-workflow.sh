@@ -2038,7 +2038,7 @@ assert_allow "commit message only mentioning a disk-wide find" 'git commit -m "d
 # before any of its deny rules, which is why the rule lives in this hook: pin
 # that the fast path still admits it there while this hook denies it (above).
 TOTAL=$((TOTAL + 1))
-_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
+_dwf_generic=$(make_input 'find / -name x' | env -u LOOM_GUARD_READONLY_FASTPATH LOOM_GUARD_ENGINE=bash "$REPO_ROOT/defaults/hooks/guard-destructive.sh" 2>&1) || true
 if [[ -z "$_dwf_generic" ]]; then
     PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: the generic guard alone admits find / (fast path)"
 else
