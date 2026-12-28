@@ -31,8 +31,9 @@ claims as unverified.
 1. The title begins `chore: resync installed Loom surfaces` or
    `chore(loom): resync installed Loom to v`. `resync_pr_title` checks this
    trigger and the recipe reports `RESYNC_PR_TITLE=yes` or `no`.
-2. Every changed file is resync output. Require `RESYNC_PR_SCOPE=clean` and
-   inspect the managed hunks described below.
+2. Every changed file is resync output. Require `RESYNC_PR_SCOPE=clean`, over
+   the PR's **whole** changed-file list, and inspect the managed hunks described
+   below.
 3. `loom_commit` is in `2AMLogic/loom`'s `main` history (`behind` or
    `identical`). The dry-run proves the release byte match with exit
    `0` or the prune-only `2` in the table below.
@@ -475,6 +476,24 @@ resync_pr_title() {
   return 1
 }
 
+# resync_pr_listing <listing-status> <changed_files> -- succeed only when the
+# changed-file listing on stdin is the PR's whole one (#17987): gh exited 0,
+# every row carries a status and a filename, and the rows number exactly the
+# PR's changed_files. An unreadable row must not count: resync_pr_scope skips
+# an empty path, and, tab being IFS whitespace, an empty field lets the next
+# one slide into its place.
+resync_pr_listing() {
+  local rc="${1:?listing status}" cf="${2:-}" row rows=0
+  local readable=$'^[^\t]+\t[^\t]'
+  [[ "$rc" == 0 && "$cf" =~ ^[0-9]+$ ]] || return 1
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    [[ "$row" =~ $readable ]] || return 1
+    rows=$((rows + 1))
+  done
+  [[ "$rows" -eq "$cf" ]]
+}
+
 # resync_pr_scope_bound <pr> <head> <base-ref> <tip> -- pass resync_pr_scope's
 # output on, dirty unless all three are still live once it has finished.
 resync_pr_scope_bound() {
@@ -601,7 +620,12 @@ BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref) || BAS
 # The branch by its full name: a bare one can resolve to a same-named tag.
 [[ -n "$BASE_REF" ]] && git fetch -q origin "refs/heads/$BASE_REF" && TARGET=$(git rev-parse FETCH_HEAD) || TARGET=
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$TARGET...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET" | resync_pr_scope_bound "$PR_NUMBER" "$HEAD_SHA" "$BASE_REF" "$TARGET"
+# The listing is read to a variable first, so the status checked is gh's own
+# and never the pipeline's: pasted step by step, the block inherits no
+# pipefail. resync_pr_listing holds its rows to the PR's changed_files (#17987).
+PR_CHANGED_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .changed_files) || PR_CHANGED_FILES=
+PR_FILES_RC=0; PR_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv') || PR_FILES_RC=$?
+if resync_pr_listing "$PR_FILES_RC" "$PR_CHANGED_FILES" <<<"$PR_FILES"; then printf '%s\n' "$PR_FILES" | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET" | resync_pr_scope_bound "$PR_NUMBER" "$HEAD_SHA" "$BASE_REF" "$TARGET"; else echo RESYNC_PR_SCOPE=dirty; fi
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;
 #    only counted prunes: not). Any other exit: not proven. The rm comes after the
@@ -620,6 +644,12 @@ Print the dry-run status before removing `$SCRATCH`. If you stop before the
 last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
 yourself (#16243).
 
+**The scope verdict covers the PR's whole changed-file list** (#17987). The
+block is pasted step by step and cannot lean on an earlier `pipefail`, so step
+1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
+status, every row, and the count before any classifier runs. A failure prints
+`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
+
 | Result | Meaning | Verdict |
 |---|---|---|
 | `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |
@@ -628,7 +658,7 @@ yourself (#16243).
 | dry-run `2` with `U>0`, `B>0`, or `R` above the prune lines (any other `2`) | a copied file differs from or is missing against the release (`would update` / `would create`), a retired file is still present (`would remove`), or a local fix was withheld (`blocked`) | blocking, as today — name the files those lines list |
 | scope `dirty` with neither such line | unread input, or the head, base branch or base tip moved | not proven: blocking — rerun from the top |
 | a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
-| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read | not proven | blocking, as today — say what could not be read |
+| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read — `gh` exited non-zero, `changed_files` is empty or not a number, a row is unreadable, or the rows number other than `changed_files` | not proven | blocking, as today — say what could not be read |
 
 `MANAGED` files have no single upstream file. Read their diffs by hand unless
 one of the replays below proves the change. Check that every hunk matches

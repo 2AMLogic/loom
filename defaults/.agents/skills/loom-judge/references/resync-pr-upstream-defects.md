@@ -19,9 +19,17 @@ verdict; Doctor: before routing to the operator or pinning). Shared by
 **Contents**
 
 - [Rule and proof (Judge and Doctor)](#rule-and-proof-judge-and-doctor)
-- [Judge: approve](#judge-approve)
-- [Doctor: hand back with no push](#doctor-hand-back-with-no-push)
+- [Judge: approve](resync-pr-upstream-defects-part2.md#judge-approve)
+- [Doctor: hand back with no push](resync-pr-upstream-defects-part2.md#doctor-hand-back-with-no-push)
 <!-- toc:end -->
+
+
+## Split Reference Parts
+
+| Part | File | Sections |
+|---|---|---|
+| 1 of 2 | [`resync-pr-upstream-defects.md`](./resync-pr-upstream-defects.md) | Rule and proof (Judge and Doctor) |
+| 2 of 2 | [`resync-pr-upstream-defects-part2.md`](./resync-pr-upstream-defects-part2.md) | File it upstream (Judge and Doctor); Judge: approve; Doctor: hand back with no push |
 
 ## Rule and proof (Judge and Doctor)
 
@@ -36,8 +44,9 @@ claims as unverified.
 1. The title begins `chore: resync installed Loom surfaces` or
    `chore(loom): resync installed Loom to v`. `resync_pr_title` checks this
    trigger and the recipe reports `RESYNC_PR_TITLE=yes` or `no`.
-2. Every changed file is resync output. Require `RESYNC_PR_SCOPE=clean` and
-   inspect the managed hunks described below.
+2. Every changed file is resync output. Require `RESYNC_PR_SCOPE=clean`, over
+   the PR's **whole** changed-file list, and inspect the managed hunks described
+   below.
 3. `loom_commit` is in `2AMLogic/loom`'s `main` history (`behind` or
    `identical`). The dry-run proves the release byte match with exit
    `0` or the prune-only `2` in the table below.
@@ -480,6 +489,24 @@ resync_pr_title() {
   return 1
 }
 
+# resync_pr_listing <listing-status> <changed_files> -- succeed only when the
+# changed-file listing on stdin is the PR's whole one (#17987): gh exited 0,
+# every row carries a status and a filename, and the rows number exactly the
+# PR's changed_files. An unreadable row must not count: resync_pr_scope skips
+# an empty path, and, tab being IFS whitespace, an empty field lets the next
+# one slide into its place.
+resync_pr_listing() {
+  local rc="${1:?listing status}" cf="${2:-}" row rows=0
+  local readable=$'^[^\t]+\t[^\t]'
+  [[ "$rc" == 0 && "$cf" =~ ^[0-9]+$ ]] || return 1
+  while IFS= read -r row; do
+    [[ -n "$row" ]] || continue
+    [[ "$row" =~ $readable ]] || return 1
+    rows=$((rows + 1))
+  done
+  [[ "$rows" -eq "$cf" ]]
+}
+
 # resync_pr_scope_bound <pr> <head> <base-ref> <tip> -- pass resync_pr_scope's
 # output on, dirty unless all three are still live once it has finished.
 resync_pr_scope_bound() {
@@ -606,7 +633,12 @@ BASE_REF=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .base.ref) || BAS
 # The branch by its full name: a bare one can resolve to a same-named tag.
 [[ -n "$BASE_REF" ]] && git fetch -q origin "refs/heads/$BASE_REF" && TARGET=$(git rev-parse FETCH_HEAD) || TARGET=
 DIFF_BASE=$(gh api "repos/{owner}/{repo}/compare/$TARGET...$(git rev-parse HEAD)" --jq .merge_base_commit.sha)
-gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv' | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET" | resync_pr_scope_bound "$PR_NUMBER" "$HEAD_SHA" "$BASE_REF" "$TARGET"
+# The listing is read to a variable first, so the status checked is gh's own
+# and never the pipeline's: pasted step by step, the block inherits no
+# pipefail. resync_pr_listing holds its rows to the PR's changed_files (#17987).
+PR_CHANGED_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER" --jq .changed_files) || PR_CHANGED_FILES=
+PR_FILES_RC=0; PR_FILES=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | [.status, .filename, (.previous_filename // empty)] | @tsv') || PR_FILES_RC=$?
+if resync_pr_listing "$PR_FILES_RC" "$PR_CHANGED_FILES" <<<"$PR_FILES"; then printf '%s\n' "$PR_FILES" | resync_pr_scope "$REL" . "$DIFF_BASE" "$TARGET" | resync_pr_scope_bound "$PR_NUMBER" "$HEAD_SHA" "$BASE_REF" "$TARGET"; else echo RESYNC_PR_SCOPE=dirty; fi
 # 2. Bytes -- exit 0: every copied file matches the release. Exit 2: read the
 #    final `DRY RUN:` summary line (a counted update/remove/blocked: blocking;
 #    only counted prunes: not). Any other exit: not proven. The rm comes after the
@@ -625,6 +657,12 @@ Print the dry-run status before removing `$SCRATCH`. If you stop before the
 last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
 yourself (#16243).
 
+**The scope verdict covers the PR's whole changed-file list** (#17987). The
+block is pasted step by step and cannot lean on an earlier `pipefail`, so step
+1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
+status, every row, and the count before any classifier runs. A failure prints
+`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
+
 | Result | Meaning | Verdict |
 |---|---|---|
 | `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |
@@ -633,7 +671,7 @@ yourself (#16243).
 | dry-run `2` with `U>0`, `B>0`, or `R` above the prune lines (any other `2`) | a copied file differs from or is missing against the release (`would update` / `would create`), a retired file is still present (`would remove`), or a local fix was withheld (`blocked`) | blocking, as today — name the files those lines list |
 | scope `dirty` with neither such line | unread input, or the head, base branch or base tip moved | not proven: blocking — rerun from the top |
 | a `REPO_OWNED` or `OFF_SURFACE` line | the PR changes a repo-owned file, or something the resync never writes | blocking, as today (`.loom/docs/repo-owned-files.md`) |
-| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read | not proven | blocking, as today — say what could not be read |
+| a `compare` status other than `behind`/`identical`, any other exit, or the release or file list could not be read — `gh` exited non-zero, `changed_files` is empty or not a number, a row is unreadable, or the rows number other than `changed_files` | not proven | blocking, as today — say what could not be read |
 
 `MANAGED` files have no single upstream file. Read their diffs by hand unless
 one of the replays below proves the change. Check that every hunk matches
@@ -643,99 +681,3 @@ the `.gitignore`/`.gitattributes`/`.github/labels.yml` Loom-managed blocks, the
 `.loom/AGENTS.md`, which the release's `defaults/.loom/` template is installed
 as byte for byte (#16398: no install date, no link rewrite). Any other
 hunk is a repo-owned change and blocks.
-
-**A modified `.claude/settings.json` qualifies as `MANAGED`** when the
-release's `ensure_project_hook_wiring` reproduces it from `DIFF_BASE`
-(#16491). The replay compares JSON with object keys sorted and array order
-preserved. A hook that differs from the release needs a regular file and
-an exact `.loom/resync-ignore` pin in both commits (#17157). The pin proof
-trims ASCII whitespace only. If present, `hook-wiring.sh` must match the release.
-A failed replay reads `OFF_SURFACE`. A pin on the settings file itself
-keeps it `REPO_OWNED`. An added, removed or renamed settings file never qualifies.
-
-**`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
-it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
-than a byte-copy of any `defaults/` file: the release's
-`ensure_agents_hooks_json` creates it on first run (absent and unignored at
-`DIFF_BASE`, head object containing only `loom-guards`) or merges only the
-top-level `loom-guards` bundle into an existing JSON object at `DIFF_BASE` while
-preserving every sibling key and value. `_resync_agents_hooks_wiring` replays
-the release's own `ensure_agents_hooks_json` in a scratch repository. It
-requires the head's `.loom/hooks/guard-agy-bridge.sh` to be a regular,
-non-symlink file matching the release bridge byte for byte, rejects symlinked
-registration paths, and requires each registration to be a single JSON object.
-The proof needs Perl's core `JSON::PP` module to validate the base, head, and
-replay before jq normalizes them. If validation cannot run, the file reads
-`OFF_SURFACE`.
-The replay must match the head's JSON (key order ignored, array order kept)
-and committed Git mode. The installer creates a non-executable registration
-and preserves the existing mode on update. For first-time additions, Git
-evaluates the committed `.gitignore` files from `DIFF_BASE` in the scratch
-repository. An ignored addition reads `OFF_SURFACE`. A match reads `MANAGED`, no
-hand-read. Anything else, a removed registration
-included, reads `OFF_SURFACE` and blocks. A pin on the file in any spelling
-`is_ignored()` honours (including `./.loom/.agents/hooks.json`) keeps it
-`REPO_OWNED` and blocks. Release provenance and the installer dry-run still apply.
-
-**A removed generated skill is a removal the retired list does not name**
-(#17282). The release's `retire_agent_skills()` deletes an installed
-`.agents/skills/loom-<name>/SKILL.md` once the release stops shipping the
-skill, and since #17871 any page beside a `SKILL.md` that it no longer
-generates. The `<!-- loom-managed-skill -->` marker in the file proves
-ownership. `_resync_retired_skill` mirrors both and reads `PAYLOAD` when the
-release ships nothing at the path, the copy at `TARGET` is a regular file with
-the marker, and no pin at the head or `TARGET` holds it. For a page, the
-release's installer must also define `retire_agent_skill_file()`, and the
-skill's `SKILL.md` at `TARGET` must be a regular file or absent. A path below
-a release symlink or file is kept. Anything unproven reads `OFF_SURFACE`, and
-a pin reads `REPO_OWNED` in any spelling `is_ignored()` honours, including
-`agents-skills/<name>/SKILL.md`, as `resync_agent_skills` reports it (#17293,
-#17295). Either blocks: the bytes
-proof cannot tell that removal from a deletion of the repo's own.
-
-### File it upstream (Judge and Doctor)
-
-**Search first.** An open match gets a
-comment with your evidence and this PR's link. A closed one gets a comment,
-and a reopen only when you confirmed the defect is still on that repo's
-`main`. Otherwise file one issue per defect, naming the installed path, its
-`defaults/` counterpart, the release (`loom_commit` above), this PR, and —
-kept apart — what you observed and what you only suspect ("Observed vs.
-inferred", above). Pinning the file in `.loom/resync-ignore` is not a
-response here; the ruling excluded it.
-
-```bash
-gh issue list -R 2AMLogic/loom --state all --search "<installed path> <symptom>"
-./.loom/scripts/create-issue.sh --repo 2AMLogic/loom --label loom:triage --title "<defect>" --body-file <path>
-```
-
-## Judge: approve
-
-**Then approve**, citing the upstream issue(s), and record
-`no linked issue: intentional` — the PR is generated output with no issue of
-its own. Never insert a closing keyword for the upstream issue into the PR
-body: that issue must outlive this merge.
-
-**Re-review after a `changes-requested` verdict** — a Doctor that filed upstream
-and handed the PR back without a push ("Doctor: hand back with no push" below). Run the block again on this pass; if
-all three still hold, this file is the disposition both gates ask for, and the
-approval needs both flags: `--reviews-reconciled` citing every review and
-thread id, one entry per finding — `filed upstream as 2AMLogic/loom#N:
-<path> is byte-identical to <release>` — and `--overrules-prior` carrying the
-same list, because the head did not move. A finding outside this section is
-`still open` there, and the verdict stays `changes-requested`.
-
-CI, the rebase check, the review-reconciliation gate and Champion's merge-risk
-hold still apply.
-
-## Doctor: hand back with no push
-
-Run the proof at the checked-out PR head. This handback requires passing
-proofs, green CI, and every finding in a `PAYLOAD` file. File the defects
-upstream. Do not route it to the operator. Leave the installed copy intact
-and never pin the file.
-
-Skip the push and run step 11 with the original head.
-`loom-daemon forge doctor-handback $N --expected-head-sha "$CLAIM_HEAD_SHA"`
-For each finding record **disputed — filed upstream as `<url>`** and cite
-the installed file's byte match to `2AMLogic/loom@<loom_commit>` (#16050).
