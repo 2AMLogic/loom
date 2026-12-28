@@ -178,7 +178,7 @@ protected_merge_admits_critical() {
   head=${EXPECTED_HEAD:-}
   if [ -z "$head" ]; then
     if key=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$key" ]; then
-      key=$(printf '%s\n' "$key" | sha256sum | cut -c1-12)
+      key=$(printf '%s\n' "$key" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
       head=$(jq -r '.headRefOid // empty' "/tmp/loom-champion/$key/facts-pr-$2.json" 2>/dev/null)
     else
       why="repository lookup failed"

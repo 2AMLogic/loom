@@ -74,7 +74,7 @@ default.
    echo "UNTRUSTED_FORK=${UNTRUSTED_FORK:-no}"
    EVALUATED_SHA=$(printf '%s' "$PR_JSON" | jq -r 'select(.state == "open" and any(.labels[]; .name == "loom:pr") and (any(.labels[]; .name | startswith("loom:operator")) | not)) | .head.sha // empty')
    CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$CHAMPION_GIT_DIR" ] || exit 1
-   CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | sha256sum | cut -c1-12); [ -n "$CHAMPION_KEY" ] || exit 1
+   CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12); [ -n "$CHAMPION_KEY" ] || exit 1
    mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || exit 1
    if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1; fi
    if [ -n "$EVALUATED_SHA" ]; then

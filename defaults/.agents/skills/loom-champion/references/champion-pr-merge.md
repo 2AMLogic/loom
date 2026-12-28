@@ -449,7 +449,7 @@ PR_NUMBER=<number>
 read_pr_facts() {
   local P K C CHAMPION_GIT_DIR
   CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$CHAMPION_GIT_DIR" ] || { echo "SKIP #$PR_NUMBER: repository lookup failed"; return 1; }
-  CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | sha256sum | cut -c1-12); [ -n "$CHAMPION_KEY" ] || { echo "SKIP #$PR_NUMBER: PR facts key unavailable"; return 1; }
+  CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12); [ -n "$CHAMPION_KEY" ] || { echo "SKIP #$PR_NUMBER: PR facts key unavailable"; return 1; }
   mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || { echo "SKIP #$PR_NUMBER: PR facts directory unavailable"; return 1; }
   if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
     rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || { echo "SKIP #$PR_NUMBER: stale PR facts could not be removed"; return 1; }
@@ -487,7 +487,7 @@ shell variables do not survive between tool calls. After the PR's last step
 ```bash
 # Labels from "0. PR facts" (this pass's live read, never "$GH_READ"): all 6
 # safety criteria are merge-gating (see "Cached forge reads").
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
 PR_FACTS="/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
 if [ -z "$(find "$PR_FACTS" -mmin -30 2>/dev/null)" ]; then
   echo "FAIL: no PR facts from this pass — run \"0. PR facts\" first"
@@ -542,7 +542,7 @@ gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER/files" --paginate --jq '.[] | "\(.
 gh pr diff "$PR_NUMBER"
 
 # The Judge's verdict comment (how deeply was this verified?), from "0. PR facts"
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
 jq -r '.comments[] | select(.body | test("Judge"; "i")) | .body' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json"
 ```
 

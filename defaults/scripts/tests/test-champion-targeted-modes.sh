@@ -66,7 +66,10 @@ bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1
 # git: only `rev-parse --path-format=absolute --git-common-dir` answers (it keys the
 # temp dir where the --pr pin file lives, #13200).
 mkdir -p "$TMP/gitdir"
-PIN_DIR="/tmp/loom-champion/$(printf '%s\n' "$TMP/gitdir" | sha256sum | cut -c1-12)"
+PIN_KEY="$(printf '%s\n' "$TMP/gitdir" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
+# An empty key would aim the cleanup trap at the shared /tmp/loom-champion/.
+[[ "$PIN_KEY" =~ ^[0-9a-f]{12}$ ]] || { echo "FAIL: could not derive the pin key"; exit 1; }
+PIN_DIR="/tmp/loom-champion/$PIN_KEY"
 mkdir -p "$PIN_DIR"; trap 'rm -rf "$TMP" "$PIN_DIR"' EXIT
 cat > "$TMP/bin/git" <<S
 #!/usr/bin/env bash
@@ -176,6 +179,27 @@ check "a fresh pin with a recorded pid reads the SHA alone" \
 kill "$LIVE_PID" 2>/dev/null; wait "$LIVE_PID" 2>/dev/null
 rm -f "$PIN_FILE"
 
+echo "--- 1b2. a host with shasum and no sha256sum (macOS without GNU coreutils) ---"
+# A PATH holding only what the blocks call, with shasum as the one SHA-256 tool.
+mkdir -p "$TMP/shasum-only"
+for t in bash cat cut date env find grep head jq mkdir mktemp rm sed tr; do ln -s "$(command -v "$t")" "$TMP/shasum-only/$t"; done
+if command -v shasum >/dev/null 2>&1; then
+  ln -s "$(command -v shasum)" "$TMP/shasum-only/shasum"
+else
+  printf '#!%s\n[ "$1 $2" = "-a 256" ] && exec %s\nexit 1\n' "$(command -v bash)" "$(command -v sha256sum)" > "$TMP/shasum-only/shasum"
+  chmod +x "$TMP/shasum-only/shasum"
+fi
+awk '/^   CHAMPION_GIT_DIR=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$TARGETED_MD" | sed 's/pin-pr-N/pin-pr-42/g' > "$TMP/pin-write.sh"
+rm -f "$PIN_FILE"
+out=$( cd "$TMP" && EVALUATED_SHA="$EVAL_SHA" PATH="$TMP/bin:$TMP/shasum-only" bash "$TMP/pin-write.sh" 2>&1 ); rc=$?
+check "shasum only: step 1 writes the pin under the same key" \
+  eval '[[ $rc -eq 0 && "$(cat "$PIN_FILE" 2>/dev/null)" == "$EVAL_SHA "* ]]'
+rm -f "$TMP/merge-argv" "$TMP/queue-argv"
+out=$( cd "$TMP" && env -u EXPECTED_HEAD PATH="$TMP/bin:$TMP/shasum-only" bash "$TMP/step3.sh" 42 2>&1 )
+check "shasum only: Step 3 reads that pin back" \
+  eval '[[ ! -e "$TMP/merge-argv" ]] && has "CHAMPION-PIN-MISSING pr=42: set EXPECTED_HEAD=$EVAL_SHA"'
+rm -f "$PIN_FILE"
+
 echo "--- 1c. a failed repository lookup stops before any state access ---"
 export FAKE_GIT_FAIL=1
 run_step3 "$EVAL_SHA"
@@ -184,7 +208,7 @@ check "Step 3: no repository, no merge and no queue call" \
 awk '/^   CHAMPION_GIT_DIR=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$TARGETED_MD" > "$TMP/pin.sh"
 awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$PR_MERGE_MD" | sed 's/<number>/42/g' > "$TMP/facts.sh"
 # The key an unchecked lookup would derive: the hash of empty input.
-EMPTY_DIR="/tmp/loom-champion/$(sha256sum </dev/null | cut -c1-12)"
+EMPTY_DIR="/tmp/loom-champion/$({ sha256sum 2>/dev/null || shasum -a 256; } </dev/null | cut -c1-12)"
 for b in pin facts; do
   [[ -s "$TMP/$b.sh" ]] || { echo "FAIL: could not extract the $b block"; exit 1; }
   bash -n "$TMP/$b.sh" || { echo "FAIL: the $b block is not valid bash"; exit 1; }
