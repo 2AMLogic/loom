@@ -458,6 +458,23 @@ pub enum RecoverAction {
     ValidateWorktrees,
 }
 
+/// The form of `accounts session recover` a report answers (#17918): what
+/// the operator asked of the clones. The failure advice names this action
+/// and never another one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoverRequest {
+    /// The listing: each clone is only asked for its report.
+    #[default]
+    List,
+    /// `--publish`.
+    Publish,
+    /// `--discard --branch BRANCH` or `--discard --issue N`.
+    BranchDiscard,
+    /// `--discard --worktree PATH`.
+    WorktreeDiscard,
+}
+
 /// One branch whose tip is not reachable from `origin`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UnpublishedBranch {
@@ -596,6 +613,10 @@ impl FailedClone {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RecoverReport {
     pub account: String,
+    /// The form that was run (#17918); a report written before it carries
+    /// one decodes as a listing.
+    #[serde(default)]
+    pub request: RecoverRequest,
     /// Every clone that answered.
     pub clones: Vec<RecoverOutcome>,
     /// Every clone that refused or failed (#17868), in walk order.
@@ -614,16 +635,24 @@ pub struct RecoverReport {
 impl RecoverReport {
     /// Why the command exits non-zero (#17868): `None` when every clone
     /// answered, else the line the command fails with after the whole report
-    /// is printed (each failed clone is a line of its own above).
+    /// is printed (each failed clone is a line of its own above). The retry
+    /// advice names the form that ran (#17918): a listing asks for no
+    /// removal, and only a worktree discard names paths.
     pub fn failure_summary(&self) -> Option<String> {
         (!self.failed.is_empty()).then(|| {
+            let failed =
+                format!("{} clone(s) could not be recovered (see above)", self.failed.len());
+            let listing = format!("`accounts session recover {}`", self.account);
+            let retry = match self.request {
+                RecoverRequest::Publish => "the publish",
+                RecoverRequest::BranchDiscard => "the discard with the same branch scope",
+                _ => "the branch action",
+            };
             if !self.withheld_branch_actions.is_empty() {
                 return format!(
-                    "{} clone(s) could not be recovered (see above). Later clones were only \
-                     listed. Check the session image, wait for the seat to be idle and run \
-                     `accounts session recover {}` before retrying the branch action.",
-                    self.failed.len(),
-                    self.account
+                    "{failed}. Later clones were only listed. Check the session image, wait for \
+                     the seat to be idle and run the listing form again ({listing}) before \
+                     retrying {retry}."
                 );
             }
             let rest = if self.withheld.is_empty() {
@@ -632,14 +661,21 @@ impl RecoverReport {
                 "the other clones were still reported, but no worktree removal was issued \
                  after the first failure"
             };
-            format!(
-                "{} clone(s) could not be recovered (see above); {rest} — before retrying, \
-                 run the listing form again (`accounts session recover {}`), inspect each \
-                 failed clone, and name with --worktree only paths that still exist and \
-                 should be removed",
-                self.failed.len(),
-                self.account
-            )
+            let advice = match self.request {
+                RecoverRequest::List => {
+                    format!("inspect each failed clone above, then retry the listing ({listing})")
+                }
+                RecoverRequest::Publish | RecoverRequest::BranchDiscard => format!(
+                    "inspect each failed clone above and run the listing form again \
+                     ({listing}) to see what is still unpublished, then retry {retry}"
+                ),
+                RecoverRequest::WorktreeDiscard => format!(
+                    "before retrying, run the listing form again ({listing}), inspect each \
+                     failed clone and the paths not removed, and name with --worktree only \
+                     paths that still exist and should be removed"
+                ),
+            };
+            format!("{failed}; {rest} — {advice}")
         })
     }
 }

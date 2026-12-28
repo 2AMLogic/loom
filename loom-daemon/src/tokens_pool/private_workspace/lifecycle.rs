@@ -1688,8 +1688,15 @@ pub fn session_recover(
             }
         }
     }
+    let request = match action {
+        RecoverAction::Publish => RecoverRequest::Publish,
+        RecoverAction::Discard if worktrees.is_empty() => RecoverRequest::BranchDiscard,
+        RecoverAction::Discard => RecoverRequest::WorktreeDiscard,
+        RecoverAction::List | RecoverAction::ValidateWorktrees => RecoverRequest::List,
+    };
     let report = RecoverReport {
         account: config.account.clone(),
+        request,
         clones,
         failed,
         withheld,

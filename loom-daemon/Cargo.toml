@@ -145,10 +145,15 @@ path = "src/bin/loom_tools.rs"
 [features]
 # No-op alias kept for CLI compatibility (#10700). The OTLP exporter is now
 # compiled unconditionally (its dependencies above are non-optional), so this
-# feature enables nothing. It stays defined because cargo hard-errors on an
-# unknown `--features` name, and existing callers — CI/release workflows,
-# fleet scripts, and `daemon_update/rebuild.rs` rolling to an older tag that
-# still gates on it — pass `--features otlp`. Do not delete it.
+# feature enables no dependency. It is not a no-op for tests, though:
+# `#[cfg(feature = "otlp")]` still gates `mod role_tick`
+# (observability/lifecycle/roll_interruption) and
+# `the_daemon_backfill_drains_and_retires_an_egress_journal`
+# (worker_spawn/egress_proxy), so a test run that leaves it out silently skips
+# those (#17816). It stays defined because cargo hard-errors on an unknown
+# `--features` name, and existing callers — CI/release workflows, fleet
+# scripts, and `daemon_update/rebuild.rs` rolling to an older tag that still
+# gates on it — pass `--features otlp`. Do not delete it.
 otlp = []
 
 [lints.rust]
