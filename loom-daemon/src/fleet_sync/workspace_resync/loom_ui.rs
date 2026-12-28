@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | `resync.failure` | the repo | [`ALERT_AFTER`] or more failures in a row | a resync, or the repo reaching W0 |
 //! | `resync.repo-access` | the repo | [`ALERT_AFTER`] or more refusals in a row | the repo read again (and needing no resync), or a resync |
-//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or W0 |
+//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or the repo reaching W0 or a finished newer install |
 //! | `resync.network` | `workspaces` | the outage alert stands | every remote answering again |
 //! | `resync.head-query` | `workspaces` | the head-query alert stands | a pass whose query works |
 //! | `resync.pass-stuck` | `workspaces` | a pass has run for [`super::STUCK_AFTER_TICKS`] ticks | the next pass that finishes |
@@ -76,16 +76,17 @@ pub(super) fn alerts(
             continue;
         };
         let kind = match b.kind {
+            _ if b.pr_open => "branch-protection",
             FailureKind::Protected => "branch-protection",
             FailureKind::Refused => "repo-access",
             FailureKind::Other => "failure",
             FailureKind::Unreachable => continue,
         };
-        let protected = b.kind == FailureKind::Protected;
+        let protected = b.pr_open || b.kind == FailureKind::Protected;
         if !(protected || b.failures >= ALERT_AFTER || held(&format!("resync.{kind}"), &key)) {
             continue;
         }
-        let (title, severity) = if protected && b.pr_open {
+        let (title, severity) = if b.pr_open {
             (
                 format!("Loom resync of {key} is stranded in a pull request awaiting merge"),
                 Severity::Critical,
