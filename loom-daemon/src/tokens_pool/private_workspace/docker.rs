@@ -1165,20 +1165,35 @@ pub(super) fn supports_dispatched_standing_auth(id: &str) -> bool {
     capability(id, "dispatched_standing_auth")
 }
 
+/// The worker verifies a clone's registered origin and publish destination
+/// before acting on its branches.
+pub(super) fn supports_checked_branch_recovery(id: &str) -> bool {
+    capability(id, "checked_branch_recovery")
+}
+
+/// Whether the running container's `loom-daemon` answers that it cannot renew
+/// a job's token (#17933). No answer is not that: the exec may just have
+/// failed, and the host tries again.
+pub(super) fn lacks_job_token_renewal(id: &str) -> bool {
+    capabilities(id).is_some_and(|report| report["job_token_renewal"] != true)
+}
+
 fn capability(id: &str, name: &str) -> bool {
-    let Ok(output) = command(&[
+    capabilities(id)
+        .and_then(|report| report[name].as_bool())
+        .unwrap_or(false)
+}
+
+fn capabilities(id: &str) -> Option<Value> {
+    let output = command(&[
         "exec",
         id,
         "loom-daemon",
         "private-workspace",
         "capabilities",
-    ]) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&output)
-        .ok()
-        .and_then(|report| report[name].as_bool())
-        .unwrap_or(false)
+    ])
+    .ok()?;
+    serde_json::from_str(&output).ok()
 }
 
 /// Verify the session's versioned control boundary and return the identity to
@@ -1279,18 +1294,30 @@ pub(super) fn prepare_target(
     prepare_with(config, target, id, branch, &auth, relay.as_ref())
 }
 
+/// The account and inspected container shared by every exec in one recovery.
+pub(super) struct RecoverySession<'a> {
+    pub(super) account: &'a str,
+    pub(super) id: &'a str,
+}
+
+pub(super) struct RecoveryFailure {
+    pub(super) error: anyhow::Error,
+    /// A failed Docker client can leave the worker running in the container.
+    pub(super) completion_unknown: bool,
+}
+
 /// Drive one clone's `private-workspace recover` verb under the job's auth
 /// context (#14030): the exec carries the same repository-scoped credential
 /// env as preparation, so a publish pushes only through that clone's helper.
 pub(super) fn recover_target(
-    config: &Config,
+    session: &RecoverySession<'_>,
     target: &Target,
     action: RecoverAction,
     issue: Option<u64>,
     branches: &[String],
     worktrees: &[PathBuf],
     auth: &forge_auth::ExecAuth,
-) -> Result<RecoverOutcome> {
+) -> Result<RecoverOutcome, RecoveryFailure> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", target.repository);
     let issue_flag = issue.map(|n| n.to_string());
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
@@ -1298,12 +1325,12 @@ pub(super) fn recover_target(
         args.extend(["--env", name]);
     }
     args.extend([
-        &config.container,
+        session.id,
         "loom-daemon",
         "private-workspace",
         "recover",
         "--account",
-        &config.account,
+        session.account,
         "--repository",
         &target.repository,
         "--base",
@@ -1330,17 +1357,51 @@ pub(super) fn recover_target(
     }
     let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context(
         "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
-    )?;
-    let result: Value = serde_json::from_str(&output)
+    ).map_err(|error| RecoveryFailure { error, completion_unknown: true })?;
+    recovery_reply(&output, action).map_err(|error| RecoveryFailure {
+        error,
+        completion_unknown: false,
+    })
+}
+
+fn recovery_reply(output: &str, action: RecoverAction) -> Result<RecoverOutcome> {
+    let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
     }
+    let checked = result["recover_checks"].as_u64() >= Some(RECOVER_CHECKS);
+    // The worker's own refusal, verbatim: the caller names the clone beside
+    // it (#17868). A fixed, non-secret cause, never Git's stderr (#17224).
+    // An older image's diagnostic can quote what it rejected: withhold it.
     if let Some(error) = result["error"].as_str() {
-        bail!("private clone recovery refused: {error}");
+        if !checked {
+            bail!(
+                "private workspace recover refused; the session image is too old for its \
+                 diagnostic to be shown, so update it"
+            );
+        }
+        bail!("{error}");
     }
-    serde_json::from_value(result["outcome"].clone())
-        .context("private workspace recover returned an invalid report")
+    // An older image also answers "owns nothing" for a clone it could not
+    // inspect, which would hand a removal to another clone.
+    if !checked && action == RecoverAction::ValidateWorktrees {
+        bail!(
+            "the session image is too old to confirm which worktrees this clone owns, so \
+             update it"
+        );
+    }
+    // Serde's own message quotes the value it rejected: drop it, so nothing
+    // the container sent reaches the report (#17224).
+    let outcome: RecoverOutcome = serde_json::from_value(result["outcome"].clone())
+        .map_err(|_| anyhow::anyhow!("private workspace recover returned an invalid report"))?;
+    if !checked && !outcome.cloned {
+        bail!(
+            "the session image cannot distinguish an absent clone from a damaged one. \
+             Update the image and run the listing again"
+        );
+    }
+    Ok(outcome)
 }
 
 /// The clone-eviction flags the host drives the in-container

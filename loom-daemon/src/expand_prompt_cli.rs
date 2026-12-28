@@ -40,6 +40,13 @@ pub enum ExpandPromptAction {
 
     /// Pre-expand a `/loom:<role> [args]` prompt string for a shell runtime adapter.
     Expand(ExpandRoleArgs),
+
+    /// Print the `skills.config` override that leaves the `loom-*` skills out
+    /// of a short-contract Codex launch; `args` are the caller's Codex arguments.
+    CodexSkills {
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -288,6 +295,12 @@ pub fn dispatch(args: ExpandPromptArgs) -> Result<()> {
 
 fn dispatch_to(args: ExpandPromptArgs, root: &Path, stdout: &mut dyn Write) -> Result<()> {
     match args.action {
+        ExpandPromptAction::CodexSkills { args } => {
+            if let Some(value) = crate::codex_skills::override_value(root, &args) {
+                write!(stdout, "{value}")?;
+            }
+            Ok(stdout.flush()?)
+        }
         ExpandPromptAction::Resolve(res) => {
             let env_profile = res
                 .requested
@@ -667,7 +680,7 @@ mod tests {
             ExpandPromptAction::Resolve(r) => {
                 assert_eq!(r.prompt.as_deref(), Some("- Fix leading hyphen prompt"));
             }
-            ExpandPromptAction::Expand(_) => panic!("expected resolve"),
+            _ => panic!("expected resolve"),
         }
     }
 

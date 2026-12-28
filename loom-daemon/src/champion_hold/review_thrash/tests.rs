@@ -408,6 +408,36 @@ fn a_cap_record_counts_only_after_the_streak_completed() {
     assert!(!record_stands(&t, &detect(&per_head(&t), 1).unwrap()));
 }
 
+/// #17857: a market `not-applicable` raised no finding — the market key ruled
+/// nothing was in scope — so it blocks no head and ends a streak like any
+/// other non-blocking verdict.
+#[test]
+fn a_market_not_applicable_blocks_no_head() {
+    let h = sha(7);
+    let heads = per_head(&[
+        key("ee", "approve", &h),
+        key("market", "not-applicable", &h),
+    ]);
+    assert!(!heads[0].findings.is_blocking(), "{heads:?}");
+    assert_eq!(heads[0].findings.cell(Reviewer::MarketKey), "—");
+    let mut t = Vec::new();
+    for n in 0..2 {
+        t.push(key("market", "uncompetitive", &sha(n)));
+    }
+    t.extend([
+        key("ee", "approve", &h),
+        key("market", "not-applicable", &h),
+    ]);
+    assert!(detect(&per_head(&t), 3).is_none(), "the third head drew no block");
+    // The ee key's block at the same head still counts beside it.
+    let heads = per_head(&[
+        key("market", "not-applicable", &h),
+        key("ee", "request-changes", &h),
+    ]);
+    assert_eq!(heads[0].findings.cell(Reviewer::EeKey), "request-changes");
+    assert_eq!(heads[0].findings.cell(Reviewer::MarketKey), "—");
+}
+
 /// The record's wire identity round-trips, and the table names every
 /// reviewer that can block.
 #[test]

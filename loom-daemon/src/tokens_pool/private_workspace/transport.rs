@@ -116,6 +116,9 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     args.workdir = target.path.clone();
     // The job exec's forge credential, resolved for THIS exec (#13916).
     let auth = forge_auth::ExecAuth::resolve(&root, &target.repository);
+    if let Some(life) = auth.job_start_life(std::time::SystemTime::now()) {
+        eprintln!("private session: {life}");
+    }
     args.env = child_env(&args.env, &config, &job, &target, &auth)?;
     args.child_env = auth.child_env();
     carry_standing_authorizations(&mut args, &root);
@@ -150,7 +153,11 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if let Some(selection) = &selection {
         selection.spawned();
     }
-    let result = run_with_admission(args, admission);
+    // The job's token is renewed while it runs, and not after (#17933).
+    let result =
+        job_token::supervise(args, &auth, &root, &target.repository, &lease.dir, &job, |args| {
+            run_with_admission(args, admission)
+        });
     finished.store(true, std::sync::atomic::Ordering::Release);
     let _ = monitor.join();
     let outcome = match &result {
@@ -318,6 +325,7 @@ const FORWARDED_CONTEXT: &[&str] = &[
     "LOOM_LEASE_HOST_ID",
     "LOOM_LEASE_PUBLISH_HOSTNAME",
     "LOOM_MERGE_QUEUE_BROKER_REQUIRED",
+    worker_setup::ROLE_SKILLS_ENV,
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
@@ -457,6 +465,7 @@ mod tests {
                 "LOOM_RUN_JOB_HOST=host".into(),
                 "LOOM_ROLE=guide".into(),
                 "LOOM_WORK_ORIGIN=autonomous".into(),
+                "LOOM_CODEX_ROLE_SKILLS=off".into(),
                 "UV_PROJECT_ENVIRONMENT=/host/venv".into(),
             ],
             &config,
@@ -469,6 +478,7 @@ mod tests {
         assert!(env.contains(&"LOOM_PRIVATE_CLONE=/workspace/repo".into()));
         assert!(env.contains(&"LOOM_ROLE=guide".into()));
         assert!(env.contains(&"LOOM_WORK_ORIGIN=autonomous".into()));
+        assert!(env.contains(&"LOOM_CODEX_ROLE_SKILLS=off".into()));
         // The bound control identity and base revision the worker re-checks
         // come from the host lease, never from caller-supplied environment.
         assert!(env.contains(&format!("LOOM_PRIVATE_CONTROL={}", "b".repeat(64))));

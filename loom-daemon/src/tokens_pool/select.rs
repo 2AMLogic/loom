@@ -126,8 +126,8 @@ fn is_hard_excluded(tokens_dir: &Path, name: &str, status: &str) -> bool {
     }
 }
 
-/// A token chosen by [`select_token`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A token chosen by [`select_token`]. `Debug` redacts the key.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SelectedToken {
     /// Basename without the `.token` extension.
     pub name: String,
@@ -143,6 +143,18 @@ pub struct SelectedToken {
     /// with no manifest row at all — a hand-provisioned pool never had one
     /// to carry, so this is never fabricated (issue #5609).
     pub upstream_id: Option<String>,
+}
+
+impl std::fmt::Debug for SelectedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectedToken")
+            .field("name", &self.name)
+            .field("file", &self.file)
+            .field("key", &"<redacted>")
+            .field("mode", &self.mode)
+            .field("upstream_id", &self.upstream_id)
+            .finish()
+    }
 }
 
 /// No tokens available — bootstrap has not been run, or all are bad.
