@@ -15,10 +15,6 @@
 # than the old text: a moved base is a plain sleep-and-retry (no branch update,
 # no head re-read, no rework marker), and a head mismatch is always the exit-3
 # `error_head_moved` (no self-sync retry). Everything else is still verbatim.
-#
-# #17672 did NOT edit the oracle: the live loop now also calls
-# `_check_merge_comparison` before each attempt. The differential checks that
-# call's placement and removes it from the live trace before comparing.
 
 _retired_merge_loop() {
   MAX_MERGE_RETRIES=3; MERGE_RETRY_DELAY=5

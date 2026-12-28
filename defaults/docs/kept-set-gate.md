@@ -1,22 +1,24 @@
 # The protected-file (kept-set) gate
 
 A PR that changes a **protected file** merges only with approvals from two
-different runtimes, or an operator's release, at the head being merged. Since
-#17672 that rule is code on the merge path itself, asked for every merge:
+different runtimes, or an operator's release, at the head being merged. #17672
+puts that rule into code, in two steps so that no script reaches a host before
+the daemon it needs.
 
-- `merge-pr.sh` calls `loom-daemon merge-pr kept-set` after its other gates and
-  checks the head, base ref and base commit around the evidence reads. Before
-  each direct merge attempt it checks the base again. A changed comparison
-  returns control to Champion for a fresh evaluation.
-- `loom-daemon forge merge-queue step` asks the same function before it
-  enqueues a PR. It reports `reason=kept_set` for a recorded hold,
+**Enforced by this daemon:**
+
+- `loom-daemon forge merge-queue step` asks the gate before it enqueues a PR.
+  It reports `reason=kept_set` for a recorded hold,
   `reason=kept_set_unavailable` when it needs to retry a read or write, and
-  `reason=head_moved` when Champion needs to evaluate the new head. The
-  queue's required check also enforces the gate.
+  `reason=head_moved` when the new head must be evaluated. The queue's required
+  check also enforces the gate.
+- `loom-daemon merge-pr kept-set` answers the same question for a caller.
 
-Before that, the rule lived only in Champion's full prompt, so a pass running
-the minimal prompt merged such PRs on one approval. No prompt can skip it now.
-The ruling it enforces is #16708 / #16712.
+**Not yet enforced:** `merge-pr.sh` does not call the gate, so a direct merge
+still relies on Champion's prompt. The call, its prompts and its daemon version
+floor follow once the fleet runs a release that carries the verb.
+
+The ruling is #16708 / #16712.
 
 ## What is protected
 
@@ -33,7 +35,7 @@ against the whole path, so in a consumer repo a product file such as
 
 ## What lets a protected PR merge
 
-Checked in this order, at the exact head SHA the merge call is pinned to:
+Checked in this order, at the exact head SHA being enqueued or asked about:
 
 | Basis | What it needs |
 |---|---|
@@ -56,12 +58,11 @@ own admission.
 
 ## What a refusal does
 
-| Outcome | `merge-pr.sh` | Written on the PR |
+| Outcome | `merge-pr kept-set` | Written on the PR |
 |---|---|---|
 | Held: the evidence is not there, or the forge truncated the file list | exit `10`, `LOOM-KEPT-SET-HELD pr=N` | The hold, once per head |
 | Unreadable: a read failed | exit `5`, `LOOM-KEPT-SET-UNREADABLE pr=N` | Nothing |
 | The head moved | exit `3` | Nothing |
-| The daemon has no `kept-set` verb | exit `1`, with the roll command | Nothing |
 
 The hold is the ordinary Champion hold: `loom:blocked` beside `loom:pr`, a
 reason-only park record, and a notice with a `champion:protected-merge` marker.
@@ -70,16 +71,17 @@ yet, and `--release-hold` accepts the PR. Another pass at the same head posts
 nothing.
 
 A hold the gate opened (`<!-- champion:kept-set-gate -->`) is the gate's to end:
-when the evidence arrives, the next merge attempt admits the PR and clears it.
+when the evidence arrives, the next time the gate is asked it admits the PR and
+clears it.
 `loom-daemon champion-hold classify` prints `detail=kept-set` for one, which
-tells Champion the merge is worth attempting. On a hold Champion opened itself,
+marks it as such. On a hold Champion opened itself,
 the gate only records the new head and Champion's release rules still apply.
 A PR already parked for a dependency or by an operator keeps its existing park.
 The queue removes the gate's label before posting the clearance, so a retry
 can finish either write without clearing an independent hold.
 
-Removing `loom:blocked` by hand releases nothing. The next attempt reads the
-evidence again and puts the label back.
+Removing `loom:blocked` by hand does not satisfy the gate. The next time it is
+asked it reads the evidence again and puts the label back.
 
 ## Releasing one as the operator
 
@@ -105,20 +107,13 @@ approve: an install whose Judges all run on one runtime, and any Gitea repo
 
 ## The decision record
 
-After every merge `merge-pr.sh` comments what let the PR through:
+The queue comments what let a PR through, on enqueue and when an existing entry
+receives a grant for its new head:
 
 ```
 <!-- loom:merge-decision head=<sha> kept-set=<basis> -->
 ```
 
 `<basis>` is `none` for a PR with no protected file, else a name from the table
-above. The queue records the decision on enqueue and when an existing entry
-receives a grant for its new head. Retrying the same grant is idempotent. If it
-could not be posted, the merge step prints
-`merge decision was NOT recorded` with the text; the merge stands.
-
-## Rollout
-
-The verb ships in `loom-daemon` 0.20.199. An older daemon refuses **every** merge
-through the new script, protected or not, and prints the roll command, so roll
-the daemon with the scripts.
+above. Retrying the same grant is idempotent. A comment that could not be posted
+is reported in the step's output.

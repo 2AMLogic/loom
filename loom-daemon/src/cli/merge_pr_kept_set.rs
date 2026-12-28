@@ -1,5 +1,5 @@
 //! `loom-daemon merge-pr kept-set` (#17672): the protected-file gate
-//! `merge-pr.sh` asks before every merge.
+//! for a caller about to merge. `merge-pr.sh` does not call it yet (#17672).
 //!
 //! | outcome | first stdout line | exit |
 //! |---|---|---|
