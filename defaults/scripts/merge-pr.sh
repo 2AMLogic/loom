@@ -1038,7 +1038,7 @@ _release_champion_hold() { [[ "$RELEASE_HOLD" == "true" ]] || return 0; local op
 # Neither --allow-unapproved nor loom:auto-merge-ok is an exception, and a
 # daemon without the verb refuses the merge.
 # ---------------------------------------------------------------------------
-_KEPT_SET_DECISION=""; _KEPT_SET_SETTLES=false; _KEPT_SET_OWN_HOLD=false
+_KEPT_SET_DECISION=""; _KEPT_SET_SETTLES=false; _KEPT_SET_OWN_HOLD=false; _KEPT_SET_BASE_SHA=""; _KEPT_SET_BASE_REF=""
 # The gate's own hold (loom:pr + loom:blocked) is the gate's to end, so it is
 # not a contradiction here; _check_kept_set still decides before the merge.
 # The label stays on the forge until then. Any other hold is refused below.
