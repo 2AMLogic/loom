@@ -443,20 +443,14 @@ red axis. A later tick re-reads the *same* diff and — axis scoring being a jud
 call, not an arithmetic one — scores it green. Nothing external changed: no
 `loom:auto-merge-ok`, no new push, no new review (#4742).
 
-**Decision**: **Hold stands — the merge-risk hold is sticky.** Before scoring the axes,
-the `merge-risk` criterion runs a precheck for an existing hold marker and, if found,
-skips the PR for this pass whatever the axes say this tick. A green re-read of an
-unchanged diff is not a release signal, and Champion's own comments never count as one.
-
-**Release signals** — only these, each a durable event outside Champion's own writes:
-
-- `loom:auto-merge-ok`;
-- an explicit operator clearing comment posted after the hold. The instruction must OPEN
-  the comment's leading clause and not be a question — "do not merge anyway" / "is it ok
-  to merge?" do NOT release;
-- a new head SHA (recorded as `champion:hold-state head=<sha>` in the hold comment);
-- a new Judge review after the hold;
-- a human removing `loom:blocked` after the hold (an `unlabeled` event; #11416, #11861).
+**Decision**: **Hold stands — the merge-risk hold is sticky.** A green re-read of an
+unchanged diff is not a release signal. Before scoring the axes, the `merge-risk`
+criterion runs the precheck in `champion-pr-merge.md` → "Sticky holds", and **its
+outcomes table alone decides** whether the hold stands or is released; do not decide
+that from a list of signals. A signal that releases one hold may not release another: an
+open operator release condition outlives label removal, and some releases are fresh
+decisions on a hold nobody has cleared. A held merge does not skip the PR: the
+**Held-PR Health Pass** still runs.
 
 **On release, one mandatory comment**: when a release signal *does* exist and the PR merges, the pre-merge comment must carry a `<!-- champion:merge-risk-hold-cleared -->` block naming what released the hold (which override was honored, or which axis flipped and why, citing the new commit/review). The `<!-- champion:merge-risk-hold -->` idempotency guard governs **repeat hold notices only** — it must never suppress a hold-to-merge transition, which is a distinct event that always produces exactly one new comment.
 

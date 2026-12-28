@@ -430,20 +430,14 @@ red axis. A later tick re-reads the *same* diff and — axis scoring being a jud
 call, not an arithmetic one — scores it green. Nothing external changed: no
 `loom:auto-merge-ok`, no new push, no new review (#4742).
 
-**Decision**: **Hold stands — the merge-risk hold is sticky.** Before scoring the axes,
-the `merge-risk` criterion runs a precheck for an existing hold marker and, if found,
-skips the PR for this pass whatever the axes say this tick. A green re-read of an
-unchanged diff is not a release signal, and Champion's own comments never count as one.
-
-**Release signals** — only these, each a durable event outside Champion's own writes:
-
-- `loom:auto-merge-ok`;
-- an explicit operator clearing comment posted after the hold. The instruction must OPEN
-  the comment's leading clause and not be a question — "do not merge anyway" / "is it ok
-  to merge?" do NOT release;
-- a new head SHA (recorded as `champion:hold-state head=<sha>` in the hold comment);
-- a new Judge review after the hold;
-- a human removing `loom:blocked` after the hold (an `unlabeled` event; #11416, #11861).
+**Decision**: **Hold stands — the merge-risk hold is sticky.** A green re-read of an
+unchanged diff is not a release signal. Before scoring the axes, the `merge-risk`
+criterion runs the precheck in `champion-pr-merge.md` → "Sticky holds", and **its
+outcomes table alone decides** whether the hold stands or is released; do not decide
+that from a list of signals. A signal that releases one hold may not release another: an
+open operator release condition outlives label removal, and some releases are fresh
+decisions on a hold nobody has cleared. A held merge does not skip the PR: the
+**Held-PR Health Pass** still runs.
 
 **On release, one mandatory comment**: when a release signal *does* exist and the PR merges, the pre-merge comment must carry a `<!-- champion:merge-risk-hold-cleared -->` block naming what released the hold (which override was honored, or which axis flipped and why, citing the new commit/review). The `<!-- champion:merge-risk-hold -->` idempotency guard governs **repeat hold notices only** — it must never suppress a hold-to-merge transition, which is a distinct event that always produces exactly one new comment.
 
@@ -594,15 +588,14 @@ privilege and covers any file that does not, whatever it is called;
 
 **Resync waiver (#13096)**: the one exception to the kept-set hold is not a class and
 has no config key. A `chore(loom): resync installed Loom to vX` PR passes the
-`merge-risk` kept-set entries when `resync_waiver_eval` (a call to
+`merge-risk` kept-set entries only when `resync_waiver_eval` (a call to
 `loom-daemon forge resync-waiver`, the one implementation the daemon's own landing
-shares, #13487) proves every changed kept-set file has the same blob SHA as its
-`defaults/` counterpart at tag `vX` (the title and `.loom/install-metadata.json` must
-both name `X`; counterparts map through the installer's copy lines, #13665). A differing
-byte, a removed, renamed or unmapped file, a missing tag (`tag ... not found upstream`),
-an incomplete lookup (`tag ... lookup unresolved upstream`, with a sanitized failure
-summary; #17470) or a failed read holds as before, as does any changed file outside
-`.loom/`, `.claude/` and `.agents/skills/`.
+shares, #13487) answers `ELIGIBLE`. **Use that answer and its reported reason**; never
+work out eligibility from the changed paths or bytes yourself, since the verb also
+proves cases such as the installer's own rewrite of a co-owned file (#16325). Any other
+answer holds as before, including a missing tag (`tag ... not found upstream`) and an
+incomplete lookup (`tag ... lookup unresolved upstream`, with a sanitized failure
+summary; #17470).
 
 - **Merge-gate files** (the daemon's `GATE` list: `champion*`, `judge*`, `merge-pr.sh`,
   `merge_pr*`, `verdict*`, comment trust, `config.json`; #12945) are byte-checked like
@@ -755,7 +748,7 @@ Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For ex
 | Critical file matched (no version-only carve-out) | **Durable hold, not a retry** (#6879) | Comment once behind `<!-- champion:critical-file-hold -->`, add `loom:blocked` (#11861), keep `loom:pr`; releases only by the two paths in Edge Case 10b (#9016); `loom:auto-merge-ok` does not release it |
 | Large but low-risk PR (e.g. mostly tests) | Allow | Judged on the 4 risk axes, not line count |
 | Small but high-blast-radius PR | Hold for human | Comment names the specific concern, keep `loom:pr`, retry next tick |
-| Prior merge-risk hold, later tick scores the same diff green | **Hold stands (sticky)** | Skip silently, post nothing (anti-spam guard already covers it). Release only on the five signals listed in Edge Case 11b |
+| Prior merge-risk hold, later tick scores the same diff green | **Hold stands (sticky)** | The outcomes table in `champion-pr-merge.md` → "Sticky holds" decides hold or release (Edge Case 11b); a held PR still gets the Held-PR Health Pass |
 | Prior merge-risk hold released, PR merges | Allow + **mandatory reversal comment** | Pre-merge comment carries `<!-- champion:merge-risk-hold-cleared -->` naming the override honored or the axis that flipped and why; never suppressed by the hold idempotency guard |
 | `loom:auto-merge-ok` present | Allow | Explicit human/Judge override of a merge-risk hold (does not waive critical files); a *previously posted* hold still requires the reversal comment |
 | PR matches an operator-declared standing authorization class (`champion.standingAuthorizations`, #6850) and every stated condition holds | Allow | The `merge-risk` criterion passes without the four-axis judgment; runs after the sticky-hold precheck and docs-only fast path, orthogonal to `loom:auto-merge-ok`; no config present = unchanged behavior |
