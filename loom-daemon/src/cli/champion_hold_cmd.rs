@@ -32,10 +32,10 @@ use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
     stray_operator_candidate, with_stacked_base, PrClass,
 };
-use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
+use crate::champion_hold::ratification::{review_stamp, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
 use crate::comment_trust::{parse_listing, records::parse_records, TrustPolicy};
-use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
+use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus, Review, ReviewApps};
 use anyhow::Result;
 use serde_json::Value;
 use std::path::Path;
@@ -162,6 +162,30 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> O
         crate::forge_retry::thread_sleep,
     )?;
     policy.trusted_listing(&listing)
+}
+
+/// The PR's formal review history for the ratification verb (#17858): none
+/// is read unless App reviews count (`reviewApps.counts`); otherwise the
+/// whole listing, every row through [`Review::from_record`]. An unread or
+/// malformed page is `Err`: an unknown history never reads as an empty one.
+fn ratify_reviews(
+    apps: &ReviewApps,
+    repo: &str,
+    pr: u64,
+    root: &Path,
+) -> Result<Vec<Review>, String> {
+    if !apps.reads_reviews() {
+        return Ok(Vec::new());
+    }
+    let path = format!("repos/{repo}/pulls/{pr}/reviews");
+    let out = read("champion_hold.ratify_reviews", repo, &["api", &path, "--paginate"], root);
+    let listing = out
+        .ok_output()
+        .ok_or_else(|| "formal reviews could not be read".to_string())?;
+    let rows = parse_records(&listing.stdout)
+        .ok_or_else(|| "formal reviews could not be read: listing did not parse".to_string())?;
+    Review::from_listing(&rows)
+        .ok_or_else(|| "formal reviews could not be read: malformed review record".to_string())
 }
 
 impl TargetArgs {
@@ -405,7 +429,8 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let listing = read("champion_hold.ratify_files", repo, &["api", &path, "--paginate"], root);
     let listing = listing.ok_output().unwrap_or_else(|| fail("file list"));
     let records = parse_records(&listing.stdout).unwrap_or_else(|| fail("file list"));
-    let cfg = Config::from_effective(&crate::config_resolver::resolve_effective_config(root));
+    let effective = crate::config_resolver::resolve_effective_config(root);
+    let cfg = Config::from_effective(&effective);
     let mut files = Vec::new();
     for v in records {
         let name = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -443,8 +468,14 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     let records =
         trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
+    // #17858: the formal reviews are read only when App reviews count, by
+    // the same rule the gate reads them; an unread history leaves the keys
+    // unreadable, so the hold stands.
+    let lane = crate::role_runner::ratification_lane::Config::from_effective(&effective);
+    let reviews = ratify_reviews(&lane.apps, repo, t.pr, root);
+    let reviews = reviews.as_ref().map(Vec::as_slice).map_err(String::as_str);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
-    let cols = key_cols(&pull, &head, t.pr, &records, |status| {
+    let cols = key_cols_in_forms(&pull, &head, t.pr, &records, &lane.apps, reviews, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
         let rejected = Keys {
             pass: false,
@@ -575,6 +606,7 @@ struct KeyCols {
 /// `request-changes` at this head and `gate` — consulted only then, since
 /// only then does the author set bear on the decision — withheld nothing
 /// (#16715). The market key's verdict alone never routes.
+#[cfg(test)]
 fn key_cols(
     pull: &Value,
     head: &str,
@@ -582,11 +614,33 @@ fn key_cols(
     trusted: &[Value],
     gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
 ) -> KeyCols {
+    key_cols_in_forms(pull, head, pr, trusted, &ReviewApps::default(), Ok(&[]), gate)
+}
+
+/// [`key_cols`] under the forms that count in `apps` (#17858): the keys are
+/// resolved by [`trusted_key_status_in_forms`], the one resolution the gate
+/// and the lane read, with `reviews` the PR's formal review history as the
+/// verb read it — an unread one leaves the keys unreadable.
+#[allow(clippy::too_many_arguments)]
+fn key_cols_in_forms(
+    pull: &Value,
+    head: &str,
+    pr: u64,
+    trusted: &[Value],
+    apps: &ReviewApps,
+    reviews: Result<&[Review], &str>,
+    gate: impl FnOnce(&LaneStatus) -> Option<Gate>,
+) -> KeyCols {
+    use crate::champion_hold::ratification::trusted_key_status_in_forms;
     use crate::role_runner::ratification_gate::evaluate_gate;
     let status = pull
         .pointer("/base/repo/full_name")
         .and_then(Value::as_str)
-        .and_then(|nwo| trusted_key_status(nwo, pr, head, trusted));
+        .and_then(|nwo| {
+            trusted_key_status_in_forms(apps, nwo, pr, head, trusted, reviews)
+                .ok()
+                .flatten()
+        });
     let reviews = review_stamp(status.as_ref());
     let Some(status) = status else {
         // An unreadable trusted record leaves the effective verdict unknown
@@ -974,7 +1028,7 @@ mod calibration_io_tests {
 mod key_cols_tests {
     use super::{key_cols, KeyCols};
     use crate::champion_hold::ratification::Gate;
-    use crate::role_runner::ratification_lane::LaneStatus;
+    use crate::role_runner::ratification_lane::{LaneStatus, Review, ReviewApps};
     use serde_json::{json, Value};
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1074,6 +1128,127 @@ mod key_cols_tests {
         let c = cols(&records, NO_GATE);
         assert!(!c.keys.pass && !c.keys.request_changes);
         assert_eq!((c.ee.as_str(), c.market.as_str()), ("unreadable", "unreadable"));
+    }
+
+    /// A formal review as the REST listing reports it, submitted by the
+    /// App whose account id is `account`.
+    fn review_row(id: u64, account: u64, key: &str, verdict: &str, sha: &str) -> Value {
+        json!({
+            "id": id,
+            "user": {"login": format!("ratify-{key}[bot]"), "id": account, "type": "Bot"},
+            "body": format!(
+                "<!-- RATIFY-KEY: {key} verdict={verdict} block=o/r#7 sha={sha} \
+                 reviewer=ratification-{key} date=2026-12-03T12:00:00Z -->\nreview"
+            ),
+            "state": if verdict == "request-changes" { "CHANGES_REQUESTED" } else { "APPROVED" },
+            "commit_id": sha,
+            "submitted_at": "2026-12-03T12:00:00Z",
+            "html_url": format!("https://example/o/r/pull/7#pullrequestreview-{id}")
+        })
+    }
+
+    fn apps(counts: &str) -> ReviewApps {
+        crate::role_runner::ratification_lane::ReviewApps::from_effective(&json!({
+            "ratificationLane": {"reviewApps": {
+                "counts": counts,
+                "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
+                "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
+            }}
+        }))
+    }
+
+    fn reviews(rows: &[Value]) -> Result<Vec<Review>, String> {
+        rows.iter()
+            .map(|row| Review::from_record(row).ok_or_else(|| "malformed".to_string()))
+            .collect()
+    }
+
+    /// #17858: under a workspace that counts App reviews, the verb reads the
+    /// keys through the same resolution as the gate — an ee `request-changes`
+    /// delivered as the ee App's review routes to Doctor exactly as a
+    /// comment marker does — and without the setting the reviews are not
+    /// looked at. An unread history under the setting leaves the keys
+    /// unreadable: the hold stands and nothing routes.
+    #[test]
+    fn the_verb_reads_app_reviews_through_the_gate_under_the_setting_only() {
+        let approved = vec![
+            review_row(10, 11111, "ee", "approve", HEAD),
+            review_row(11, 22222, "market", "competitive", HEAD),
+        ];
+        let comments = [
+            rec(1, "ee", "approve", HEAD, "o/r#7"),
+            rec(2, "market", "competitive", HEAD, "o/r#7"),
+        ];
+        let approved_reviews = reviews(&approved).unwrap();
+        for counts in ["either", "reviews"] {
+            let c = super::key_cols_in_forms(
+                &pull(),
+                HEAD,
+                7,
+                &[],
+                &apps(counts),
+                Ok(&approved_reviews),
+                NO_GATE,
+            );
+            assert!(c.keys.pass, "{counts}: {c:?}");
+            assert_eq!((c.ee.as_str(), c.market.as_str()), ("approve", "competitive"), "{counts}");
+        }
+        let rejected = reviews(&[
+            review_row(10, 11111, "ee", "request-changes", HEAD),
+            review_row(11, 22222, "market", "competitive", HEAD),
+        ])
+        .unwrap();
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &[],
+            &apps("reviews"),
+            Ok(&rejected),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass && c.keys.request_changes, "{c:?}");
+        // Without the setting: the same reviews are not looked at, and an
+        // unreadable review history changes nothing.
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &ReviewApps::default(),
+            Err("unread"),
+            NO_GATE,
+        );
+        assert!(c.keys.pass, "{c:?}");
+        // Under the setting an unread history holds and routes nothing.
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &apps("either"),
+            Err("unread"),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass && !c.keys.request_changes, "{c:?}");
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("unreadable", "unreadable"));
+        // In `reviews` a review by the other key's App counts for neither.
+        let swapped = reviews(&[
+            review_row(10, 22222, "ee", "approve", HEAD),
+            review_row(11, 11111, "market", "competitive", HEAD),
+        ])
+        .unwrap();
+        let c = super::key_cols_in_forms(
+            &pull(),
+            HEAD,
+            7,
+            &comments,
+            &apps("reviews"),
+            Ok(&swapped),
+            NO_GATE,
+        );
+        assert!(!c.keys.pass, "{c:?}");
+        assert_eq!((c.ee.as_str(), c.market.as_str()), ("-", "-"));
     }
 
     /// #16715: only the ee key's effective, trusted `request-changes` at this

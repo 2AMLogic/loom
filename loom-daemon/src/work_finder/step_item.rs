@@ -1472,8 +1472,20 @@ pub fn declared_capabilities(body: &str) -> Vec<String> {
 /// which applies [`crate::comment_trust`]'s rules (#9548). The marker
 /// constructors take this type, so a marker from an untrusted author (prose,
 /// not state) cannot reach the classifier by accident.
+///
+/// Under a workspace that counts App reviews (#17858), a PR's thread also
+/// carries the review Apps' effective reviews ([`Self::with_app_reviews`]):
+/// their bodies sit among the comment bodies in time order, so every reader
+/// of the thread — the review-thrash bound above all — weighs them as it
+/// weighs a comment marker, and [`Self::app_reviews`] keeps them typed for
+/// the readers that judge keys by the gate's rule. The records stay the
+/// comments' own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TrustedComments(Vec<String>, Vec<serde_json::Value>);
+pub struct TrustedComments(
+    Vec<String>,
+    Vec<serde_json::Value>,
+    Option<crate::role_runner::ratification_lane::AppReviews>,
+);
 
 impl TrustedComments {
     /// The bodies of the comments in `comments` (REST or GraphQL comment
@@ -1484,7 +1496,44 @@ impl TrustedComments {
         comments: Vec<serde_json::Value>,
     ) -> Self {
         let records = policy.filter(comments);
-        Self(crate::comment_trust::records::bodies(&records), records)
+        Self(crate::comment_trust::records::bodies(&records), records, None)
+    }
+
+    /// #17858: the same thread with the review Apps' effective reviews read
+    /// into it — spliced among the bodies by when each was submitted, and
+    /// kept typed for [`crate::champion_hold::ratification_reviews`].
+    /// `block` is the PR's `owner/name#<n>`. A `Comments` config keeps none
+    /// of it: the thread is the comments' alone.
+    #[must_use]
+    pub fn with_app_reviews(
+        mut self,
+        apps: &crate::role_runner::ratification_lane::ReviewApps,
+        reviews: Vec<crate::role_runner::ratification_lane::Review>,
+        block: &str,
+    ) -> Self {
+        use crate::role_runner::ratification_lane::{app_review_bodies, Form};
+        if apps.form == Form::Comments {
+            return self;
+        }
+        let spliced = app_review_bodies(apps, &reviews, block);
+        let created: Vec<Option<chrono::DateTime<chrono::Utc>>> = self
+            .1
+            .iter()
+            .map(crate::comment_trust::records::created_at)
+            .collect();
+        self.0 = crate::champion_hold::review_thrash::splice_by_time(&self.0, &created, spliced);
+        self.2 = Some(crate::role_runner::ratification_lane::AppReviews {
+            apps: apps.clone(),
+            reviews,
+        });
+        self
+    }
+
+    /// The review Apps' reviews the thread was read with (#17858), under a
+    /// config that counts them; `None` otherwise.
+    #[must_use]
+    pub fn app_reviews(&self) -> Option<&crate::role_runner::ratification_lane::AppReviews> {
+        self.2.as_ref()
     }
 
     /// The trusted comment objects themselves (ids and authors kept), oldest
@@ -1595,7 +1644,14 @@ impl PullMarkers {
             standing.map_or(ProtectedHold::Bound(None), |kind| protected_hold(bodies, kind));
         let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
         let reviews = hold_head.as_deref().and_then(|head| {
-            champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
+            champion_hold::ratification_reviews(
+                bodies,
+                trusted.records(),
+                trusted.app_reviews(),
+                nwo,
+                pr,
+                head,
+            )
         });
         let (hold_at, newer_hold_input) = champion_hold::hold_inputs(trusted.records());
         let thrash = champion_hold::review_thrash::read_for_pr(

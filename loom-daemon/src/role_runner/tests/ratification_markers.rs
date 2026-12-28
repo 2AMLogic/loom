@@ -87,7 +87,7 @@ impl CommentSink for Sink {
 
 pub(super) struct Runner {
     outcome: RoleTickOutcome,
-    calls: u32,
+    pub(super) calls: u32,
     /// Overrides `last_output` for both keys; `None` returns a valid review
     /// for the key that ran last.
     output: Option<String>,
@@ -2964,7 +2964,7 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
     let head = upper.to_ascii_lowercase();
     let at = chrono::Utc::now();
-    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
+    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, None, at);
     assert_eq!(span.name, SpanName::RatificationLaneKey);
     assert_eq!(span.name.as_str(), "ratification_lane.key");
     assert!((span.parent_span_id.is_none() && span.started_at == at && span.ended_at == at));
@@ -2989,20 +2989,61 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     assert_eq!(own.len(), 5, "{:?}", span.attributes);
     // Derived ids (`trace-identity.md`): the same facts give the same span,
     // and the other key at the same instant is another one.
-    let again = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
+    let again =
+        key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, None, at);
     assert_eq!(again.context, span.context);
-    let market = key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", None, at);
+    let market =
+        key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", None, None, at);
     assert_ne!(market.context, span.context);
+}
+
+/// #17858: an outcome of the posting step says which form the review was
+/// posted in, registered so it survives bounding; a key not posted carries
+/// no form, and the form never enters the derived id.
+#[test]
+fn key_span_carries_the_form_of_a_posted_review_and_nothing_else() {
+    use crate::role_runner::ratification_lane::{key_span, MarkerForm, KEY_FORM};
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+    let at = chrono::Utc::now();
+    let posted = key_span(
+        "example-org/part-repo",
+        485,
+        upper,
+        Key::Ee,
+        "posted",
+        None,
+        Some(MarkerForm::Review),
+        at,
+    )
+    .bounded();
+    assert_eq!(posted.attributes.get(KEY_FORM).map(String::as_str), Some("review"));
+    let comment = key_span(
+        "example-org/part-repo",
+        485,
+        upper,
+        Key::Ee,
+        "posted",
+        None,
+        Some(MarkerForm::Comment),
+        at,
+    )
+    .bounded();
+    assert_eq!(comment.attributes.get(KEY_FORM).map(String::as_str), Some("comment"));
+    assert_eq!(comment.context, posted.context, "the form is not identity");
+    let capped =
+        key_span("example-org/part-repo", 485, upper, Key::Ee, "capped", None, None, at).bounded();
+    assert!(!capped.attributes.contains_key(KEY_FORM), "{:?}", capped.attributes);
 }
 
 #[test]
 fn post_failed_span_is_its_own_queryable_root_naming_the_failed_key() {
-    use crate::role_runner::ratification_lane::post_failed_span;
+    use crate::role_runner::ratification_lane::{post_failed_span, MarkerForm};
     use crate::telemetry::trace::SpanName;
     let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
     let head = upper.to_ascii_lowercase();
     let at = chrono::Utc::now();
-    let span = post_failed_span("example-org/part-repo", 485, upper, Key::Market, at);
+    let span =
+        post_failed_span("example-org/part-repo", 485, upper, Key::Market, MarkerForm::Comment, at);
     assert_eq!(span.name, SpanName::RatificationLanePostFailed);
     assert_eq!(span.name.as_str(), "ratification_lane.post_failed");
     assert!(span.parent_span_id.is_none() && span.started_at == at && span.ended_at == at);
@@ -3015,27 +3056,30 @@ fn post_failed_span_is_its_own_queryable_root_naming_the_failed_key() {
         ("loom.head_sha", head.as_str()),
         (KEY_REVIEW_KEY, "market"),
         (KEY_OUTCOME, "post_failed"),
+        (crate::role_runner::ratification_lane::KEY_FORM, "comment"),
     ] {
         assert_eq!(span.attributes.get(k).map(String::as_str), Some(v), "{k}");
     }
-    // Identifiers and the failure class only: the five attributes, and
-    // nothing beside the provenance every span carries.
+    // Identifiers, the failure class and the form posted in: the six
+    // attributes, and nothing beside the provenance every span carries.
     let own: Vec<&String> = span
         .attributes
         .keys()
         .filter(|k| !crate::telemetry::trace::provenance::KEYS.contains(&k.as_str()))
         .collect();
-    assert_eq!(own.len(), 5, "{:?}", span.attributes);
+    assert_eq!(own.len(), 6, "{:?}", span.attributes);
     // Derived ids (`trace-identity.md`): the same facts give the same span,
     // and the other key at the same instant is another one.
-    let again = post_failed_span("example-org/part-repo", 485, upper, Key::Market, at);
+    let again =
+        post_failed_span("example-org/part-repo", 485, upper, Key::Market, MarkerForm::Comment, at);
     assert_eq!(again.context, span.context);
-    let ee = post_failed_span("example-org/part-repo", 485, upper, Key::Ee, at);
+    let ee =
+        post_failed_span("example-org/part-repo", 485, upper, Key::Ee, MarkerForm::Comment, at);
     assert_ne!(ee.context, span.context);
     // Its name is part of its identity: the failed post is not the trace of
     // the key decision that reported it.
     let decision =
-        key_span("example-org/part-repo", 485, upper, Key::Market, "post_failed", None, at);
+        key_span("example-org/part-repo", 485, upper, Key::Market, "post_failed", None, None, at);
     assert_ne!(decision.context, span.context);
 }
 

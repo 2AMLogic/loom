@@ -65,7 +65,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
+use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus, Review, ReviewApps};
 
 /// The hold notice's first line.
 pub const HOLD_MARKER: &str = "<!-- champion:ratification-hold -->";
@@ -93,24 +93,65 @@ pub const HOLD_REASON: &str = "champion ratification hold";
 /// Resolve both keys from the same complete, trusted REST listing that a hold
 /// notice or a dispatch decision sees. A malformed record makes the status unknown.
 pub fn trusted_key_status(nwo: &str, pr: u64, head: &str, records: &[Value]) -> Option<LaneStatus> {
-    use crate::role_runner::ratification_lane::{resolve_status, MarkerComment};
+    trusted_key_status_in_forms(&ReviewApps::default(), nwo, pr, head, records, Ok(&[]))
+        .ok()
+        .flatten()
+}
+
+/// [`trusted_key_status`] under the forms that count in `apps` (#17858):
+/// the same [`resolve_status_in_forms`] the gate, the lane and the status
+/// report read a key through. `reviews` is the PR's formal review history,
+/// or why it could not be read — an unread one is `Err` under a config that
+/// counts App reviews, and ignored under `Comments`. A malformed comment
+/// record makes the status unknown (`None`).
+pub fn trusted_key_status_in_forms(
+    apps: &ReviewApps,
+    nwo: &str,
+    pr: u64,
+    head: &str,
+    records: &[Value],
+    reviews: Result<&[Review], &str>,
+) -> Result<Option<LaneStatus>, String> {
+    use crate::role_runner::ratification_lane::{resolve_status_in_forms, MarkerComment};
     let comments = records
         .iter()
         .map(MarkerComment::from_record)
-        .collect::<Option<Vec<_>>>()?;
-    Some(resolve_status(head, nwo, pr, &comments))
+        .collect::<Option<Vec<_>>>();
+    let Some(comments) = comments else {
+        return Ok(None);
+    };
+    Ok(Some(resolve_status_in_forms(apps, head, nwo, pr, &comments, reviews)?))
 }
 
 /// Bind a notice to the two reviews it actually considered. Include the
-/// verdict, reviewer and EE classification so an edit that changes the gate wakes Champion.
+/// verdict, reviewer and EE classification so an edit that changes the
+/// gate wakes Champion — and so does a review landing as an App's where a
+/// comment's stood, or the reverse. A comment marker serializes exactly as
+/// it did before App reviews existed, so a standing notice over comment
+/// markers still covers its reviews after the upgrade.
 pub fn review_stamp(status: Option<&LaneStatus>) -> String {
+    use crate::role_runner::ratification_lane::MarkerForm;
     let Some(status) = status else {
         return "unreadable".into();
     };
     let reviews = [&status.ee, &status.market].map(|key| {
-        key.effective
-            .as_ref()
-            .map(|m| (m.comment_id, &m.verdict, &m.reviewer, m.ee_classification, m.row_list))
+        key.effective.as_ref().map(|m| {
+            let fields = serde_json::json!([
+                m.comment_id,
+                &m.verdict,
+                &m.reviewer,
+                m.ee_classification,
+                m.row_list
+            ]);
+            match m.form {
+                MarkerForm::Comment => fields,
+                MarkerForm::Review => {
+                    let mut tagged = vec![serde_json::json!(m.form.wire())];
+                    tagged.extend(fields.as_array().cloned().unwrap_or_default());
+                    serde_json::Value::Array(tagged)
+                }
+            }
+        })
     });
     crate::short_hash::short_sha16(&serde_json::json!(reviews).to_string())
 }

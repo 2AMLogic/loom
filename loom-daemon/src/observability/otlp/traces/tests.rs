@@ -281,6 +281,7 @@ fn ratification_key_span_attributes_survive_export() {
         Key::Ee,
         "superseded",
         None,
+        None,
         Utc::now(),
     );
     let expected = [
@@ -360,8 +361,16 @@ fn ratification_key_span_rubric_attributes_survive_export() {
                     rubric: Option<&RubricFound>,
                     expected: &[(&str, &str)],
                     absent: &[&str]| {
-        let record =
-            key_span("example-org/part-repo", 810, head, Key::Ee, outcome, rubric, Utc::now());
+        let record = key_span(
+            "example-org/part-repo",
+            810,
+            head,
+            Key::Ee,
+            outcome,
+            rubric,
+            None,
+            Utc::now(),
+        );
         let request = build_traces_request(&[TelemetryEnvelope::new(
             "host",
             TelemetryRecord::Span(record.clone()),
@@ -438,6 +447,7 @@ fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
         810,
         &head.to_ascii_uppercase(),
         Key::Market,
+        crate::role_runner::ratification_lane::MarkerForm::Review,
         Utc::now(),
     );
     let request = build_traces_request(&[TelemetryEnvelope::new(
@@ -457,6 +467,8 @@ fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
         ("loom.head_sha", head),
         ("loom.ratification.key", "market"),
         ("loom.ratification.outcome", "post_failed"),
+        // #17858: the form the failed post was made in.
+        ("loom.ratification.form", "review"),
     ] {
         assert!(
             attrs

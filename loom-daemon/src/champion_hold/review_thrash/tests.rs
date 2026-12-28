@@ -490,3 +490,49 @@ fn a_restated_verdict_does_not_move_a_heads_completion() {
     ];
     assert_eq!(per_head(&t)[0].blocked_at, Some(1), "a new reviewer completed it anew");
 }
+
+/// #17858: the review Apps' effective reviews join the thread by when they
+/// were submitted, so a cap record posted after one stands after it.
+#[test]
+fn spliced_reviews_sit_in_time_order_among_the_comments() {
+    use chrono::DateTime;
+    let at = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&chrono::Utc))
+    };
+    let comments = ["c1", "c2", "c3", "c4"].map(str::to_string);
+    let created = [
+        at("2026-12-28T10:00:00Z"),
+        None,
+        at("2026-12-28T11:00:00Z"),
+        at("2026-12-28T12:00:00Z"),
+    ];
+    let review = |s: &str| (at(s).unwrap(), format!("r{s}"));
+    let thread = splice_by_time(
+        &comments,
+        &created,
+        vec![
+            review("2026-12-28T10:30:00Z"),
+            review("2026-12-28T09:00:00Z"),
+            review("2026-12-28T12:00:00Z"),
+        ],
+    );
+    // After every comment created at or before it; a comment with an
+    // unknown time keeps its place and reviews wait behind it.
+    assert_eq!(
+        thread,
+        vec![
+            "r2026-12-28T09:00:00Z",
+            "c1",
+            "c2",
+            "r2026-12-28T10:30:00Z",
+            "c3",
+            "c4",
+            "r2026-12-28T12:00:00Z"
+        ]
+    );
+    assert!(splice_by_time(&comments, &created, Vec::new())
+        .iter()
+        .eq(comments.iter()));
+}

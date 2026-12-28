@@ -58,7 +58,9 @@
 //! marked Complete under that session.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource, Settled};
+use super::ratification_lane::{
+    builder_sessions, missing_keys_with, OpenPr, PrSource, Review, ReviewApps, Settled,
+};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::cell::{Cell, RefCell};
@@ -272,6 +274,15 @@ pub(super) struct Remembered<'a> {
     repo: &'a str,
     lane_session: Option<&'a str>,
     clock: &'a dyn Fn() -> DateTime<Utc>,
+    /// Which forms of a key's review count (#17858): a PR settles Complete
+    /// only when selection, reading the same forms, would find it so.
+    apps: &'a ReviewApps,
+    /// `pr` -> the formal review history read beside the thread's last
+    /// read, or why it could not be (#17858): one review read per comment
+    /// read, shared by the settle check and the caller that asks for the
+    /// reviews right after it. Never filled under `Comments`, which reads
+    /// none.
+    reviews: RefCell<HashMap<u64, Result<Vec<Review>, String>>>,
     /// `pr -> (head lowercase, base)` of every PR the listing served this
     /// pass; a blank base is `None`.
     listed: RefCell<HashMap<u64, (String, Option<String>)>>,
@@ -295,6 +306,7 @@ impl<'a> Remembered<'a> {
         repo: &'a str,
         lane_session: Option<&'a str>,
         clock: &'a dyn Fn() -> DateTime<Utc>,
+        apps: &'a ReviewApps,
     ) -> Self {
         Self {
             inner,
@@ -302,6 +314,8 @@ impl<'a> Remembered<'a> {
             repo,
             lane_session,
             clock,
+            apps,
+            reviews: RefCell::default(),
             listed: RefCell::default(),
             updated: RefCell::default(),
             settled: Cell::new(0),
@@ -447,6 +461,10 @@ impl PrSource for Remembered<'_> {
 
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
         self.read.borrow_mut().insert(pr);
+        // Each thread read opens a fresh snapshot: the reviews read beside
+        // it (#17858) are read again too, once, and the caller that reads
+        // them right after gets that read.
+        self.reviews.borrow_mut().remove(&pr);
         // An `Err` returns here with nothing kept.
         let comments = self.inner.trusted_comments(pr)?;
         let Some((head, base)) = self.listed_at(pr) else {
@@ -456,9 +474,15 @@ impl PrSource for Remembered<'_> {
             .lane_session
             .is_some_and(|lane| builder_sessions(&comments).iter().any(|b| b == lane));
         // The same `block=` identity selection uses, so a PR is settled
-        // as complete only when selection would also find it complete.
+        // as complete only when selection would also find it complete —
+        // under the forms that count (#17858). An unread review history
+        // settles nothing: the comments go back, and the caller that reads
+        // the reviews beside them gets the failure.
         let block_id = format!("{}#{}", self.inner.nwo().unwrap_or(""), pr);
-        let missing = missing_keys(&comments, &head, &block_id);
+        let missing = match self.reviews(pr) {
+            Ok(reviews) => missing_keys_with(self.apps, &comments, Ok(&reviews), &head, &block_id)?,
+            Err(_) => return Ok(comments),
+        };
         let requests = super::ratification_request::on_thread(&comments, &head);
         let pending = requests
             .standing
@@ -488,6 +512,21 @@ impl PrSource for Remembered<'_> {
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
         self.inner.read_failure(pr, path)
+    }
+
+    /// The formal reviews read beside the thread's last read (#17858), once
+    /// per thread read: an empty history under `Comments`, which reads none.
+    fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
+        if !self.apps.reads_reviews() {
+            return Ok(Vec::new());
+        }
+        if let Some(read) = self.reviews.borrow().get(&pr) {
+            return read.clone();
+        }
+        self.read.borrow_mut().insert(pr);
+        let read = self.inner.reviews(pr);
+        self.reviews.borrow_mut().insert(pr, read.clone());
+        read
     }
 
     fn settled(&self, pr: u64) -> Option<Settled> {

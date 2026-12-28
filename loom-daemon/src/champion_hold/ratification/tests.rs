@@ -1180,7 +1180,7 @@ fn the_author_set_is_who_counts_as_an_author() {
 /// once only when its reviewer says so.
 #[test]
 fn the_routing_gate_mirrors_the_release_decision_checks() {
-    use crate::role_runner::ratification_lane::{Key, MarkerFormat, MarkerLink};
+    use crate::role_runner::ratification_lane::{Key, MarkerForm, MarkerFormat, MarkerLink};
     let at = chrono::DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
@@ -1189,6 +1189,7 @@ fn the_routing_gate_mirrors_the_release_decision_checks() {
         created_at: at,
         url: "https://example/pull/7#issuecomment-1".into(),
         format: MarkerFormat::RatifyKey,
+        form: MarkerForm::Comment,
         verdict: Some("request-changes".into()),
         reviewer: Some(reviewer.into()),
         ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,

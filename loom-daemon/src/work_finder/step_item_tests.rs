@@ -436,7 +436,7 @@ fn park_kind_and_capabilities_read_a_capability_only_park() {
 }
 
 fn trusted(bodies: &[&str]) -> TrustedComments {
-    TrustedComments(bodies.iter().map(|b| (*b).to_string()).collect(), Vec::new())
+    TrustedComments(bodies.iter().map(|b| (*b).to_string()).collect(), Vec::new(), None)
 }
 
 #[test]
@@ -795,7 +795,7 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
             .iter()
             .filter_map(|r| r["body"].as_str().map(str::to_string))
             .collect();
-        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5)
+        PullMarkers::from_trusted(&TrustedComments(bodies, records, None), "o/r", 5)
     };
     let item_for = |m: PullMarkers| {
         let inputs = Inputs {
@@ -895,7 +895,7 @@ fn a_recheck_at_a_newer_head_draws_the_second_judge_there() {
             .iter()
             .filter_map(|r| r["body"].as_str().map(str::to_string))
             .collect();
-        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5);
+        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records, None), "o/r", 5);
         let inputs = Inputs {
             pulls: vec![PullInput {
                 number: 20,
@@ -1007,7 +1007,7 @@ fn a_doctor_cycle_capped_held_pr_skips_the_second_review_judge() {
         .iter()
         .filter_map(|r| r["body"].as_str().map(str::to_string))
         .collect();
-    let capped = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20);
+    let capped = PullMarkers::from_trusted(&TrustedComments(bodies, records, None), "o/r", 20);
     assert!(capped.champion_hold && capped.doctor_cycle_capped);
     assert!(!capped.retry_protected);
     assert_eq!(capped.second_review, None);
@@ -1215,7 +1215,7 @@ fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
             .iter()
             .filter_map(|r| r["body"].as_str().map(str::to_string))
             .collect();
-        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20)
+        PullMarkers::from_trusted(&TrustedComments(bodies, records, None), "o/r", 20)
     };
     let eval = |markers: PullMarkers| {
         classify(&Inputs {
@@ -1368,6 +1368,132 @@ mod cycle_grant {
         let m = markers(thread);
         assert!(m.champion_hold && m.doctor_cycle_capped && m.cycle_grant.is_none());
         m
+    }
+
+    /// #17858: under a workspace that counts App reviews, the gather's
+    /// thread carries the review Apps' effective reviews — so the thrash
+    /// bound counts what the gate counts — and the hold's review stamp moves
+    /// when a key lands as an App's review.
+    #[test]
+    fn app_reviews_join_the_thread_for_the_thrash_bound_and_the_hold_stamp() {
+        use crate::role_runner::ratification_lane::{Form, Review, ReviewApps};
+        let apps = ReviewApps::from_effective(&json!({"ratificationLane": {"reviewApps": {
+            "counts": "either",
+            "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
+            "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
+        }}}));
+        assert_eq!(apps.form, Form::Either);
+        let review = |id: u64, account: u64, verdict: &str, head: usize, at: &str| {
+            Review::from_record(&json!({
+                "id": id,
+                "user": {"login": "ratify-ee[bot]", "id": account, "type": "Bot"},
+                "body": format!(
+                    "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#21 sha={head:040x} \
+                     reviewer=ratification-ee date=2026-12-06T00:00:00Z -->\nReviewed head"
+                ),
+                "state": "CHANGES_REQUESTED",
+                "commit_id": format!("{head:040x}"),
+                "submitted_at": at,
+                "html_url": format!("https://example/o/r/pull/21#pullrequestreview-{id}")
+            }))
+            .unwrap()
+        };
+        let policy = policy();
+        // A held PR whose last five reviewed heads the ee App rejected, with
+        // nothing but the hold notice in the comments.
+        let comments = vec![bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld"))];
+        let trusted = TrustedComments::filtered(&policy, comments.clone());
+        assert!(!PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5).doctor_cycle_capped);
+        let reviews: Vec<Review> = (0..5)
+            .map(|head| {
+                review(10 + head as u64, 11111, "request-changes", head, "2026-12-06T10:00:00Z")
+            })
+            .collect();
+        let with_reviews = trusted
+            .clone()
+            .with_app_reviews(&apps, reviews.clone(), "o/r#21");
+        assert_eq!(with_reviews.app_reviews().map(|a| a.reviews.len()), Some(5));
+        assert_eq!(with_reviews.records().len(), 1, "the records stay the comments' own");
+        assert_eq!(with_reviews.bodies().len(), 6, "five review bodies join the thread");
+        let m = PullMarkers::from_trusted_bounded(&with_reviews, "o/r", 21, 5);
+        assert!(m.doctor_cycle_capped && !m.explicit_cycle_cap, "the bound fires on App reviews");
+        // A `comments` workspace keeps none of it.
+        let plain =
+            trusted
+                .clone()
+                .with_app_reviews(&ReviewApps::default(), reviews.clone(), "o/r#21");
+        assert!(plain.app_reviews().is_none() && plain.bodies().len() == 1);
+        // A review from the shared bot's account, or at a head its marker
+        // does not name, joins nothing.
+        let nobody = vec![review(
+            20,
+            99_999,
+            "request-changes",
+            0,
+            "2026-12-06T10:00:00Z",
+        )];
+        assert_eq!(
+            trusted
+                .clone()
+                .with_app_reviews(&apps, nobody, "o/r#21")
+                .bodies()
+                .len(),
+            1
+        );
+
+        // The hold's review stamp: a key that lands as the ee App's review
+        // at the recorded head changes it, so Champion is redrawn.
+        let head = H1;
+        let mut notice = bot(
+            1,
+            format!(
+                "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head={head} -->\nheld"
+            ),
+        );
+        // The stamp's readers link the records they weigh.
+        notice["created_at"] = json!("2026-12-06T09:00:00Z");
+        notice["html_url"] = json!("https://example/o/r/pull/21#issuecomment-1");
+        let hold = vec![notice];
+        let trusted = TrustedComments::filtered(&policy, hold);
+        let stamp = |trusted: &TrustedComments| {
+            crate::champion_hold::ratification_reviews(
+                trusted.bodies(),
+                trusted.records(),
+                trusted.app_reviews(),
+                "o/r",
+                21,
+                head,
+            )
+            .unwrap()
+            .stamp
+        };
+        let approved = Review::from_record(&json!({
+            "id": 31,
+            "user": {"login": "ratify-ee[bot]", "id": 11111, "type": "Bot"},
+            "body": format!(
+                "<!-- RATIFY-KEY: ee verdict=approve block=o/r#21 sha={head} \
+                 reviewer=ratification-ee date=2026-12-06T00:00:00Z -->\nReviewed head"
+            ),
+            "state": "APPROVED",
+            "commit_id": head,
+            "submitted_at": "2026-12-06T10:00:00Z",
+            "html_url": "https://example/o/r/pull/21#pullrequestreview-31"
+        }))
+        .unwrap();
+        let before = stamp(&trusted);
+        let after = stamp(
+            &trusted
+                .clone()
+                .with_app_reviews(&apps, vec![approved], "o/r#21"),
+        );
+        assert_ne!(before, after, "the App review moved the stamp");
+        // Without the setting the same review is not looked at.
+        let plain = stamp(&trusted.clone().with_app_reviews(
+            &ReviewApps::default(),
+            vec![],
+            "o/r#21",
+        ));
+        assert_eq!(plain, before);
     }
 
     #[test]

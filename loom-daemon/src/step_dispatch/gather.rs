@@ -1208,6 +1208,27 @@ impl<T> ThreadEntry<T> {
     }
 }
 
+/// The formal reviews of `repo#pr` as the App-review reader judges them
+/// (#17858): the whole `pulls/{n}/reviews` listing, every submitted row
+/// through [`Review::from_listing`]. `None` when it could not be read whole: the
+/// caller then keeps the thread stale rather than weigh a partial history.
+fn app_reviews(
+    repo: &str,
+    pr: u32,
+    root: &Path,
+) -> Option<Vec<crate::role_runner::ratification_lane::Review>> {
+    let path = format!("repos/{repo}/pulls/{pr}/reviews");
+    let out = crate::script_helpers::gh_read(
+        "trust.review_listing",
+        &["api", &path, "--paginate"],
+        root,
+        true,
+    );
+    let listing = out.ok_output()?;
+    let rows = crate::comment_trust::records::parse_records(&listing.stdout)?;
+    crate::role_runner::ratification_lane::Review::from_listing(&rows)
+}
+
 type MarkerCache = HashMap<(ForgeRepo, u32), ThreadEntry<PullMarkers>>;
 
 fn marker_cache() -> &'static Mutex<MarkerCache> {
@@ -1609,10 +1630,26 @@ pub fn list(
         trust: &trust,
         tick: gather_start,
     };
+    // #17858: under a workspace that counts App reviews, a held PR's
+    // thread is read with its formal reviews — once more per held PR whose
+    // listing row changed — so the hold's key stamp and the thrash bound
+    // weigh them. Without the setting no review is read.
+    let review_apps = crate::role_runner::ratification_lane::ReviewApps::from_effective(
+        &crate::config_resolver::resolve_effective_config(root),
+    );
     let (markers, marker_reads) =
         pull_markers(&repo, &rows, &full, thrash_heads, &trust, &policy, |row, budget| {
             let comments = threads.comments(row, budget).ok()?;
-            Some(TrustedComments::filtered(&policy, comments))
+            let trusted = TrustedComments::filtered(&policy, comments);
+            if !review_apps.reads_reviews() || !crate::work_finder::is_blocked_hold(&row.labels) {
+                return Some(trusted);
+            }
+            let reviews = app_reviews(&slug, row.number, root)?;
+            Some(trusted.with_app_reviews(
+                &review_apps,
+                reviews,
+                &format!("{}#{}", repo.slug, row.number),
+            ))
         });
     let mut pulls: Vec<PullInput> = rows
         .iter()

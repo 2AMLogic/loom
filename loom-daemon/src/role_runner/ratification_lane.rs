@@ -184,6 +184,223 @@ pub struct Pin {
     pub commit: String,
 }
 
+/// Which forms of a key's review count (#17858): `ratificationLane.reviewApps.counts`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Form {
+    /// Only a trusted comment marker — the default, so Loom without the
+    /// setting behaves as it did.
+    #[default]
+    Comments,
+    /// A comment marker, or a qualifying review from the key's App
+    /// ([`app_marker`]). When a key has both at a head, the App review
+    /// decides ([`resolve_status_in_forms`]).
+    Either,
+    /// Only a qualifying review from the key's App: a comment marker marks
+    /// nothing, whoever posted it.
+    Reviews,
+}
+
+impl Form {
+    /// The setting's value.
+    #[must_use]
+    pub fn wire(self) -> &'static str {
+        match self {
+            Form::Comments => "comments",
+            Form::Either => "either",
+            Form::Reviews => "reviews",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "comments" => Some(Self::Comments),
+            "either" => Some(Self::Either),
+            "reviews" => Some(Self::Reviews),
+            _ => None,
+        }
+    }
+
+    /// Whether a key can be completed by a review: `Either` and `Reviews`
+    /// read the PR's formal review history, `Comments` never does.
+    #[must_use]
+    pub fn reads_reviews(self) -> bool {
+        self != Self::Comments
+    }
+}
+
+/// Where a key's finished review is sent, and whose formal reviews are that
+/// key's (#17858): `ratificationLane.reviewApps.<ee|market>`. The endpoint
+/// holds the App's keys ([`super::ratification_app`]); `account_id` is the
+/// **account id of the App's bot** (`user.id` on a review it submitted — the
+/// id of `my-app[bot]`, not the App's own numeric id), which is how a review
+/// is matched to the key, never by a name in the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct App {
+    /// The review-posting endpoint, `https://…` (or loopback `http`).
+    pub endpoint: String,
+    /// The App bot's account id: `user.id` on its reviews.
+    pub account_id: u64,
+    /// The owner-only file of the endpoint's credential headers
+    /// ([`super::ratification_app`]); `None` sends none.
+    pub headers_file: Option<std::path::PathBuf>,
+}
+
+/// The `ratificationLane.reviewApps` block: which forms count, and the App
+/// of each key that posts as one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewApps {
+    pub form: Form,
+    pub ee: Option<App>,
+    pub market: Option<App>,
+}
+
+impl ReviewApps {
+    /// The block from the effective config document, wherever a reader of
+    /// keys is — the lane, Champion's hold, the gather, the status report —
+    /// whether or not the lane ticks on this host: a fleet may run its lane
+    /// elsewhere and still have its gate count App reviews here. A refused
+    /// block (logged once per reason) is the default, so every reader fails
+    /// closed to comment markers.
+    #[must_use]
+    pub fn from_effective(effective: &Value) -> Self {
+        let block = crate::config_resolver::get_path(effective, "ratificationLane")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let (apps, refused) = Self::from_block(&block);
+        if let Some(why) = &refused {
+            if warn_once(0, "ratificationLane", "review-apps-refused", why) {
+                log::warn!(
+                    "ratification_lane: reviewApps refused; comment markers alone count: {why}"
+                );
+            }
+        }
+        apps
+    }
+
+    /// The App configured for `key`.
+    #[must_use]
+    pub fn app(&self, key: Key) -> Option<&App> {
+        match key {
+            Key::Ee => self.ee.as_ref(),
+            Key::Market => self.market.as_ref(),
+        }
+    }
+
+    /// Whether any read under this block needs the PR's formal reviews.
+    #[must_use]
+    pub fn reads_reviews(&self) -> bool {
+        self.form.reads_reviews()
+    }
+
+    /// The form a key's review is posted in: an App review when the key has
+    /// an endpoint, else a comment marker.
+    #[must_use]
+    pub fn posted_form(&self, key: Key) -> MarkerForm {
+        if self.app(key).is_some() {
+            MarkerForm::Review
+        } else {
+            MarkerForm::Comment
+        }
+    }
+
+    /// The block from the effective config document. The second element is
+    /// why it was refused, which turns the lane off
+    /// ([`Config::from_effective`]): a key given an endpoint while only
+    /// comments count could never complete, and `reviews` without an App
+    /// for each key leaves a key nothing could ever clear. An absent block
+    /// is the default.
+    fn from_block(block: &Value) -> (Self, Option<String>) {
+        let Some(apps) = block.get("reviewApps") else {
+            return (Self::default(), None);
+        };
+        if apps.is_null() {
+            return (Self::default(), None);
+        }
+        let refused = |why: &str| (Self::default(), Some(why.to_string()));
+        if !apps.is_object() {
+            return refused("reviewApps must be an object");
+        }
+        let form = match apps.get("counts") {
+            None | Some(Value::Null) => Form::Comments,
+            Some(v) => match v.as_str().and_then(Form::parse) {
+                Some(form) => form,
+                None => {
+                    return refused("reviewApps.counts must be `comments`, `either` or `reviews`")
+                }
+            },
+        };
+        let app = |name: &str| -> Result<Option<App>, String> {
+            let Some(v) = apps.get(name).filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            let bad = |why: String| format!("reviewApps.{name}: {why}");
+            if !v.is_object() {
+                return Err(bad("must be an object".into()));
+            }
+            let field = |f: &str| {
+                v.get(f)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            let endpoint = field("endpoint")
+                .ok_or_else(|| bad("`endpoint` is missing or blank".into()))?
+                .to_string();
+            let account_id = v
+                .get("accountId")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    bad("`accountId` must be the App bot's positive account id".into())
+                })?;
+            let headers_file = match &v.get("headersFile") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(p)) if !p.trim().is_empty() => {
+                    Some(std::path::PathBuf::from(p.trim()))
+                }
+                Some(_) => return Err(bad("`headersFile` must be a path".into())),
+            };
+            Ok(Some(App {
+                endpoint,
+                account_id,
+                headers_file,
+            }))
+        };
+        let (ee, market) = (app("ee"), app("market"));
+        let (ee, market) = match (ee, market) {
+            (Ok(ee), Ok(market)) => (ee, market),
+            (Err(why), _) | (_, Err(why)) => return refused(&why),
+        };
+        match form {
+            Form::Comments if ee.is_some() || market.is_some() => {
+                return refused(
+                    "a key has an App while reviewApps.counts is `comments`: a review that \
+                     posts as an App could never complete; set `counts` to `either` or `reviews`",
+                );
+            }
+            Form::Reviews if ee.is_none() || market.is_none() => {
+                return refused(
+                    "reviewApps.counts is `reviews` but a key has no App: nothing could ever \
+                     clear it",
+                );
+            }
+            _ => {}
+        }
+        (ReviewApps { form, ee, market }, None)
+    }
+}
+
+/// The formal reviews by the configured review Apps that a reader read
+/// beside a PR's comments (#17858), with the config they were read under:
+/// what the gather's thread and Champion's hold carry, so the keys are read
+/// by the forms that count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppReviews {
+    pub apps: ReviewApps,
+    pub reviews: Vec<Review>,
+}
+
 /// The `ratificationLane` block of `.loom/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -193,6 +410,9 @@ pub struct Config {
     /// The hold's detector config (`champion.ratificationPaths` / `Phrases`),
     /// so selection and Champion's hold read the same predicate.
     pub hold: ratification::Config,
+    /// Which forms of a key's review count, and the App of each key that
+    /// posts as one (#17858). The default counts comment markers only.
+    pub apps: ReviewApps,
 }
 
 impl Config {
@@ -204,6 +424,7 @@ impl Config {
             ee: None,
             market: None,
             hold: ratification::Config::default(),
+            apps: ReviewApps::default(),
         }
     }
 
@@ -238,11 +459,21 @@ impl Config {
         if ee.is_none() || market.is_none() {
             return Self::disabled();
         }
+        // A refused `reviewApps` block is off too (#17858): logged once per
+        // reason, since nothing else says why an enabled lane stays dark.
+        let (apps, refused) = ReviewApps::from_block(block);
+        if let Some(why) = &refused {
+            if warn_once(0, "ratificationLane", "review-apps-refused", why) {
+                log::warn!("ratification_lane: reviewApps refused; the lane is off: {why}");
+            }
+            return Self::disabled();
+        }
         Config {
             enabled: true,
             ee,
             market,
             hold: ratification::Config::from_effective(effective),
+            apps,
         }
     }
 }
@@ -299,6 +530,16 @@ pub trait PrSource {
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String>;
+    /// The PR's complete formal review history ([`Review`]), oldest first,
+    /// read only when App reviews count ([`Form::reads_reviews`], #17858).
+    /// `Err` when the listing or any record is unreadable: an unread history
+    /// is unknown, never empty, so it can never show a key complete. A
+    /// successfully read empty history is `Ok(vec![])`. The default answers
+    /// `Err`: a source that reads no reviews fails closed under a config
+    /// that needs them.
+    fn reviews(&self, _pr: u64) -> Result<Vec<Review>, String> {
+        Err("this source reads no formal review history".to_string())
+    }
     /// Whether the PR's thread can have gained an operator's request since
     /// the source last read its comments (#17493). Asked of a PR the
     /// predicate passed over, before that read; `false` only when the source
@@ -446,6 +687,8 @@ pub enum Unread {
     Comments,
     /// Only the check for a request on a detector-clear PR failed.
     Requests,
+    /// The formal review history, read only when App reviews count (#17858).
+    Reviews,
 }
 
 impl Unread {
@@ -456,6 +699,7 @@ impl Unread {
             Unread::Files => "change list",
             Unread::Content => "head content",
             Unread::Comments | Unread::Requests => "trusted comment history",
+            Unread::Reviews => "formal review history",
         }
     }
 }
@@ -506,6 +750,7 @@ impl Decision {
             (Outcome::Unreadable(Unread::Comments), false) => Some("comments"),
             (Outcome::Refused { .. }, false) => Some("builder_session"),
             (Outcome::Unreadable(Unread::Requests), false) => Some("request_comments"),
+            (Outcome::Unreadable(Unread::Reviews), false) => Some("reviews"),
             (Outcome::Eligible { lifted, .. }, false) if !lifted.is_empty() => {
                 Some("operator_request")
             }
@@ -617,6 +862,323 @@ pub fn missing_keys(comments: &[Comment], head_sha: &str, block_id: &str) -> Vec
         .collect()
 }
 
+/// One formal review on a PR, as the App-review reader judges it (#17858):
+/// a row of `repos/{owner}/{repo}/pulls/{n}/reviews`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    /// The forge-assigned review id — the tie-breaker between equal
+    /// submission times (newer ids are newer reviews). A separate id space
+    /// from a comment's.
+    pub id: u64,
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+    /// `user.id`: the account that submitted the review. An App is matched
+    /// on this ([`App::account_id`]), never on its login or on any name in
+    /// the text.
+    pub author_id: u64,
+    /// The author's login (an App is `x[bot]`), for the report.
+    pub author: String,
+    /// `commit_id`: the head the review was submitted at.
+    pub commit_id: String,
+    /// `state` as the forge reports it: `APPROVED`, `CHANGES_REQUESTED`,
+    /// `COMMENTED`, `DISMISSED` or `PENDING`.
+    pub state: String,
+    pub body: String,
+    /// `html_url`: the link the report prints.
+    pub url: String,
+}
+
+impl Review {
+    /// The state of a review an administrator dismissed: whatever verdict
+    /// it carried no longer stands, and it shadows the App's older reviews
+    /// at that head ([`app_marker`]).
+    pub const DISMISSED: &str = "DISMISSED";
+
+    /// From a REST review record. `None` when a field the gate judges on (id,
+    /// submission time, author account, commit, state, body, link) is missing
+    /// or malformed: the caller treats that as an unreadable history, the
+    /// same fail-closed contract as a malformed record in
+    /// [`PrSource::trusted_comments`].
+    #[must_use]
+    pub fn from_record(row: &Value) -> Option<Self> {
+        Some(Review {
+            id: row
+                .get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)?,
+            submitted_at: row
+                .get("submitted_at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?
+                .with_timezone(&chrono::Utc),
+            author_id: row
+                .pointer("/user/id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)?,
+            author: row
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .filter(|login| !login.trim().is_empty())?
+                .to_string(),
+            commit_id: row
+                .get("commit_id")
+                .and_then(Value::as_str)
+                .filter(|sha| is_full_sha(sha))?
+                .to_ascii_lowercase(),
+            state: row
+                .get("state")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())?
+                .to_ascii_uppercase(),
+            body: row.get("body").and_then(Value::as_str)?.to_string(),
+            url: row
+                .get("html_url")
+                .and_then(Value::as_str)
+                .filter(|u| !u.trim().is_empty())?
+                .to_string(),
+        })
+    }
+
+    /// Whether the review was dismissed.
+    #[must_use]
+    pub fn dismissed(&self) -> bool {
+        self.state == Self::DISMISSED
+    }
+
+    /// The reviews of a REST listing, oldest first. A draft the forge lists
+    /// as `PENDING` has not been submitted — no time, no word — and is left
+    /// out; every other row is [`Self::from_record`], so a malformed one
+    /// makes the whole listing `None`: an unreadable history is never an
+    /// empty one.
+    #[must_use]
+    pub fn from_listing(rows: &[Value]) -> Option<Vec<Self>> {
+        rows.iter()
+            .filter(|row| row.get("state").and_then(Value::as_str) != Some("PENDING"))
+            .map(Self::from_record)
+            .collect()
+    }
+
+    /// The review as the marker readers see a comment: its body with the
+    /// identity the report links by, so [`MarkerLink::of`] judges a review
+    /// and a comment by one rule.
+    fn as_comment(&self) -> MarkerComment {
+        MarkerComment {
+            id: self.id,
+            created_at: self.submitted_at,
+            url: self.url.clone(),
+            author: self.author.clone(),
+            body: self.body.clone(),
+            operator: false,
+        }
+    }
+}
+
+/// Where a key's effective marker was read from (#17858): a trusted comment,
+/// or a formal review by the key's App.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerForm {
+    Comment,
+    Review,
+}
+
+impl MarkerForm {
+    /// The name the report prints beside a link, and the value the
+    /// `loom.ratification.form` span attribute carries.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            MarkerForm::Comment => "comment",
+            MarkerForm::Review => "App review",
+        }
+    }
+
+    /// The token a span carries.
+    #[must_use]
+    pub fn wire(self) -> &'static str {
+        match self {
+            MarkerForm::Comment => "comment",
+            MarkerForm::Review => "review",
+        }
+    }
+}
+
+/// The review that is `key`'s at `head_sha` from the App configured for it
+/// (#17858) — the one rule every reader of App reviews applies, as
+/// [`marker_for`] is for comments:
+///
+/// - the author's account is the App's ([`App::account_id`]), never a name
+///   in the text: a review by the other key's App, or by the shared bot, is
+///   no review of this key;
+/// - `commit_id` is the head, and the review's marker names the same key,
+///   head and PR;
+/// - of the App's reviews at that head the **newest** decides, by submission
+///   time then id. One that was dismissed decides that the key has no review
+///   there: the older approval under it is never exposed, so dismissing a
+///   review cannot turn a holding gate into a passing one.
+#[must_use]
+pub fn app_marker(
+    app: &App,
+    key: Key,
+    reviews: &[Review],
+    head_sha: &str,
+    block_id: &str,
+) -> Option<(MarkerFound, Review)> {
+    app_word(app, key, reviews, head_sha, block_id).flatten()
+}
+
+/// The App's **word** for `key` at `head_sha`: `None` when the App posted no
+/// review there, so another form may speak for the key ([`Form::Either`]);
+/// `Some(None)` when it did and its newest review there qualifies for
+/// nothing — dismissed, or carrying no marker for this key, head and PR — so
+/// no other form may: the App's word is that the key has no review; and
+/// `Some(Some(_))` when that review is the key's ([`app_marker`]). Under
+/// [`Form::Either`] a dismissed or empty App review shadows a comment marker
+/// at the same head as much as a rejecting one outranks it, so a dismissal
+/// can never bring an older comment approval back.
+#[must_use]
+pub(crate) fn app_word(
+    app: &App,
+    key: Key,
+    reviews: &[Review],
+    head_sha: &str,
+    block_id: &str,
+) -> Option<Option<(MarkerFound, Review)>> {
+    let newest = newest_at_head(app, reviews, head_sha)?;
+    Some(
+        (!newest.dismissed())
+            .then(|| marker_for(&newest.body, key, head_sha, block_id))
+            .flatten()
+            .map(|found| (found, newest)),
+    )
+}
+
+/// The App's newest review at `head_sha`.
+fn newest_at_head(app: &App, reviews: &[Review], head_sha: &str) -> Option<Review> {
+    reviews
+        .iter()
+        .filter(|r| r.author_id == app.account_id && r.commit_id.eq_ignore_ascii_case(head_sha))
+        .max_by_key(|r| (r.submitted_at, r.id))
+        .cloned()
+}
+
+/// Whether `key` is marked at `head_sha` by the forms that count in `apps`
+/// (#17858): [`marker_for`] over `comments` in `Comments`; and over the
+/// App's reviews too in `Either`; the App's reviews alone in `Reviews`, so a
+/// comment marker marks nothing there. `reviews` is the history
+/// [`reviews_for`] read; it is not looked at in `Comments`.
+#[must_use]
+pub fn key_marked_with(
+    apps: &ReviewApps,
+    comments: &[Comment],
+    reviews: &[Review],
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> Option<MarkerFound> {
+    let by_comment = || {
+        comments
+            .iter()
+            .find_map(|c| marker_for(&c.body, key, head_sha, block_id))
+    };
+    let by_review = || {
+        apps.app(key)
+            .and_then(|app| app_word(app, key, reviews, head_sha, block_id))
+    };
+    match apps.form {
+        Form::Comments => by_comment(),
+        // The App's word decides whenever it has one at the head, including
+        // the word that the key has no review ([`app_word`]).
+        Form::Either => match by_review() {
+            Some(word) => word.map(|(found, _)| found),
+            None => by_comment(),
+        },
+        Form::Reviews => by_review().flatten().map(|(found, _)| found),
+    }
+}
+
+/// [`keys_marked`] under the forms that count in `apps` (#17858).
+#[must_use]
+pub fn keys_marked_with(
+    apps: &ReviewApps,
+    comments: &[Comment],
+    reviews: &[Review],
+    head_sha: &str,
+    block_id: &str,
+) -> Vec<Key> {
+    [Key::Ee, Key::Market]
+        .into_iter()
+        .filter(|key| key_marked_with(apps, comments, reviews, *key, head_sha, block_id).is_some())
+        .collect()
+}
+
+/// [`missing_keys`] under the forms that count in `apps` (#17858). `reviews`
+/// is the history [`reviews_for`] read: an unread one is `Err`, since it can
+/// prove no key missing nor complete.
+pub fn missing_keys_with(
+    apps: &ReviewApps,
+    comments: &[Comment],
+    reviews: Result<&[Review], &str>,
+    head_sha: &str,
+    block_id: &str,
+) -> Result<Vec<Key>, String> {
+    let marked = match reviews {
+        Ok(reviews) => keys_marked_with(apps, comments, reviews, head_sha, block_id),
+        Err(why) if apps.reads_reviews() => return Err((*why).to_string()),
+        Err(_) => keys_marked_with(apps, comments, &[], head_sha, block_id),
+    };
+    Ok([Key::Ee, Key::Market]
+        .into_iter()
+        .filter(|k| !marked.contains(k))
+        .collect())
+}
+
+/// The formal review history a reader of `pr` needs under `apps` (#17858):
+/// none at all in `Comments` — the source is never asked, so the default
+/// mode adds no read — and the complete history, or why it could not be
+/// read, otherwise.
+pub fn reviews_for(apps: &ReviewApps, src: &dyn PrSource, pr: u64) -> Result<Vec<Review>, String> {
+    if apps.reads_reviews() {
+        src.reviews(pr)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The reviews that are each App's word at a head (#17858), oldest first
+/// with when each was submitted: per key and head, the one review
+/// [`app_marker`] accepts — the newest of the App's reviews there, not
+/// dismissed, carrying the key's marker for that head and the PR `block_id`
+/// names. Every other review by those accounts is left out: an older one the
+/// newest supersedes, a dismissed one, one whose marker names another head
+/// or PR. A reader that weighs verdicts over a PR's **thread**
+/// ([`crate::champion_hold::review_thrash`]) reads these beside the trusted
+/// comment bodies, so it counts what the gate counts and nothing else.
+#[must_use]
+pub fn app_review_bodies(
+    apps: &ReviewApps,
+    reviews: &[Review],
+    block_id: &str,
+) -> Vec<(chrono::DateTime<chrono::Utc>, String)> {
+    let mut out = Vec::new();
+    for key in [Key::Ee, Key::Market] {
+        let Some(app) = apps.app(key) else {
+            continue;
+        };
+        let mut heads: Vec<&str> = Vec::new();
+        for review in reviews.iter().filter(|r| r.author_id == app.account_id) {
+            if !heads.contains(&review.commit_id.as_str()) {
+                heads.push(&review.commit_id);
+            }
+        }
+        for head in heads {
+            if let Some((_, review)) = app_marker(app, key, reviews, head, block_id) {
+                out.push((review.submitted_at, review.body));
+            }
+        }
+    }
+    out.sort_by_key(|(at, _)| *at);
+    out
+}
+
 /// The `owner/name#<pr>` a marker's `block=` must name to count for `pr`
 /// through the source that reads it. Selection reads this identity, and so
 /// do both of the lane's re-checks (#16859), so a marker the next selection
@@ -678,13 +1240,25 @@ pub fn find_candidates_decided(
     }
     for pr in src.open_prs() {
         let at = pr.at(src.nwo().unwrap_or_default());
-        let decision = decide_with_thread(cfg, src, at, || {
-            let comments = src.trusted_comments(pr.number)?;
+        let decision = decide_with_thread_in(cfg, src, at, || {
+            let comments = src
+                .trusted_comments(pr.number)
+                .map_err(ThreadUnread::Comments)?;
+            // Read only when App reviews count (#17858): the default mode
+            // asks the source for no review history.
+            let reviews = reviews_for(&cfg.apps, src, pr.number).map_err(ThreadUnread::Reviews)?;
             Ok(HeadThread {
                 builder_session: lane_session
                     .filter(|s| builder_sessions(&comments).iter().any(|b| b == s))
                     .map(str::to_owned),
-                missing: missing_keys(&comments, &pr.head_sha, &pr_block(src.nwo(), pr.number)),
+                missing: missing_keys_with(
+                    &cfg.apps,
+                    &comments,
+                    Ok(&reviews),
+                    &pr.head_sha,
+                    &pr_block(src.nwo(), pr.number),
+                )
+                .map_err(ThreadUnread::Comments)?,
                 requests: super::ratification_request::on_thread(&comments, &pr.head_sha),
             })
         });
@@ -692,7 +1266,9 @@ pub fn find_candidates_decided(
         // does not count as an unreadable ratification candidate (#17493).
         found.unreadable += usize::from(matches!(
             decision.outcome,
-            Outcome::Unreadable(Unread::Files | Unread::Content | Unread::Comments)
+            Outcome::Unreadable(
+                Unread::Files | Unread::Content | Unread::Comments | Unread::Reviews
+            )
         ));
         found.selections.extend(decision.selection());
         found.decisions.push(decision);
@@ -746,12 +1322,14 @@ impl HeadThread {
 
 /// Decide one open PR for an enabled lane. A tick reads the trusted thread
 /// lazily, after checking the files and settled cache. Status supplies the
-/// markers and requests it already read for its gate and request rows.
-pub(crate) fn decide_with_thread(
+/// markers and requests it already read for its gate and request rows. A
+/// failed read is [`ThreadUnread`], so one of the formal reviews is
+/// `Unread::Reviews` (#17858) and one of the comments is the reader's own.
+pub(crate) fn decide_with_thread_in(
     cfg: &Config,
     src: &dyn PrSource,
     at: PrAt<'_>,
-    read_thread: impl FnOnce() -> Result<HeadThread, String>,
+    read_thread: impl FnOnce() -> Result<HeadThread, ThreadUnread>,
 ) -> Decision {
     let (pr, head_sha) = (at.pr, at.head_sha);
     let mut decision = Decision {
@@ -798,20 +1376,57 @@ pub(crate) fn decide_with_thread(
     let passed_over = decision.files.is_empty();
     decision.outcome = read_thread()
         .map(|thread| thread.outcome(passed_over))
-        .unwrap_or_else(|why| {
-            if warn_once(pr, head_sha, "comments-unreadable", &why) {
-                log::warn!(
-                    "ratification_lane: PR #{pr} not selected; comment list unreadable: {why}"
-                );
-            }
+        .unwrap_or_else(|unread| {
+            let (kind, why) = match unread {
+                ThreadUnread::Comments(why) => {
+                    if warn_once(pr, head_sha, "comments-unreadable", &why) {
+                        log::warn!(
+                            "ratification_lane: PR #{pr} not selected; comment list unreadable: {why}"
+                        );
+                    }
+                    (
+                        if passed_over {
+                            Unread::Requests
+                        } else {
+                            Unread::Comments
+                        },
+                        why,
+                    )
+                }
+                ThreadUnread::Reviews(why) => {
+                    if warn_once(pr, head_sha, "reviews-unreadable", &why) {
+                        log::warn!(
+                            "ratification_lane: PR #{pr} not selected; formal reviews unreadable: {why}"
+                        );
+                    }
+                    (Unread::Reviews, why)
+                }
+            };
             decision.why = why;
-            Outcome::Unreadable(if passed_over {
-                Unread::Requests
-            } else {
-                Unread::Comments
-            })
+            Outcome::Unreadable(kind)
         });
     decision
+}
+
+/// Decide one open PR for an enabled lane, with the thread read failing as
+/// one undifferentiated `String`: the comments' read
+/// ([`decide_with_thread_in`] tells a failed review read apart).
+pub(crate) fn decide_with_thread(
+    cfg: &Config,
+    src: &dyn PrSource,
+    at: PrAt<'_>,
+    read_thread: impl FnOnce() -> Result<HeadThread, String>,
+) -> Decision {
+    decide_with_thread_in(cfg, src, at, || read_thread().map_err(ThreadUnread::Comments))
+}
+
+/// Why a PR's thread could not be read: its trusted comments, or — under a
+/// config that counts App reviews (#17858) — its formal reviews, which the
+/// report and the tick count as their own read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ThreadUnread {
+    Comments(String),
+    Reviews(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +1439,23 @@ pub trait CommentSink {
     ///
     /// The forge refused or could not be reached; the text is logged.
     fn post(&self, pr: u64, body: &str) -> Result<(), String>;
+    /// Send one finished review to the endpoint of the key's App (#17858,
+    /// [`super::ratification_app`]), with that endpoint's credential. A
+    /// sink that posts no App review answers `Err`, so a key configured to
+    /// post as one is withheld as [`WithheldClass::PostFailed`] and never
+    /// falls back to a comment.
+    ///
+    /// # Errors
+    ///
+    /// The endpoint or its credential was refused, or it answered with a
+    /// status that is neither 2xx nor 409.
+    fn post_review(
+        &self,
+        _app: &App,
+        _review: &super::ratification_app::ReviewPost<'_>,
+    ) -> Result<super::ratification_app::Posted, String> {
+        Err("this sink posts no App review".to_string())
+    }
 }
 
 impl Key {
@@ -1841,12 +2473,17 @@ impl WithheldClass {
 /// verdict is [`WithheldClass::NoVerdict`] (#17687): no marker, and the PR's
 /// one fixed notice ([`post_no_verdict_notice`]). A review whose post-time
 /// re-read was shed is kept in `kept` and withheld as
-/// [`WithheldClass::ReadShed`] (#17855).
+/// [`WithheldClass::ReadShed`] (#17855). A key with an App posts as that
+/// App's review (#17858); one the endpoint refused because the PR left the
+/// head is dropped with no outcome at all — nothing was posted or counted —
+/// and logged, like a kept review the PR outgrew. `apps` and `session` are
+/// the lane's, for the post.
 ///
 /// `nwo` (`owner/name`) and `pr` are the marker's `block=`: the PR under
 /// review, so a reader can tell a marker for this PR from one copied over
 /// from another (#15870). `prs` is the source selection read: each key's
 /// review is re-checked through it right before it is posted.
+#[allow(clippy::too_many_arguments)]
 pub fn post_markers(
     pr: u64,
     nwo: &str,
@@ -1855,6 +2492,8 @@ pub fn post_markers(
     prs: &dyn PrSource,
     sink: &dyn CommentSink,
     kept: &mut super::ratification_kept::Kept,
+    apps: &ReviewApps,
+    session: Option<&str>,
 ) -> Vec<(Key, KeyPost)> {
     use super::ratification_dispatch::KeyOutcome;
     use super::RoleTickOutcome;
@@ -1870,9 +2509,22 @@ pub fn post_markers(
             let result = match dispatched.get(key)? {
                 KeyOutcome::Ran(RoleTickOutcome::Success) => {
                     match dispatched.output(key).map(|out| parse_review(key, out)) {
-                        Some(Ok(review)) => post_review(
-                            pr, key, &review, nwo, &block, head_sha, &date, prs, sink, kept,
-                        ),
+                        Some(Ok(review)) => {
+                            match post_review(
+                                pr, key, &review, nwo, &block, head_sha, &date, prs, sink, kept,
+                                apps, session,
+                            ) {
+                                Ok(post) => post,
+                                Err(stale) => {
+                                    log::info!(
+                                        "ratification_lane: PR #{pr} key {} review dropped: {stale}",
+                                        key.wire()
+                                    );
+                                    record_key(nwo, pr, head_sha, key, OUTCOME_STALE, None, None);
+                                    return None;
+                                }
+                            }
+                        }
                         Some(Err(ReviewError::Placeholder(reason))) => {
                             KeyPost::Withheld(VerdictPlaceholder, reason)
                         }
@@ -1883,7 +2535,7 @@ pub fn post_markers(
                             NoVerdict,
                             format!(
                                 "{reason}; {}",
-                                post_no_verdict_notice(pr, key, head_sha, prs, sink)
+                                post_no_verdict_notice(pr, key, head_sha, prs, sink, apps)
                             ),
                         ),
                         None => {
@@ -1962,22 +2614,27 @@ fn no_verdict_notice_in(comments: &[Comment], key: Key, head_sha: &str) -> bool 
 /// left as the one notice. A key marked at the head since the session ran
 /// (another writer's marker, found by [`marked_in`]) needs none — the key is
 /// complete. A re-read that fails or is shed posts nothing blind. Returns
-/// what became of the notice, for the withheld reason.
+/// what became of the notice, for the withheld reason. Under a config that
+/// counts App reviews (#17858) the reviews are read beside the comments.
 fn post_no_verdict_notice(
     pr: u64,
     key: Key,
     head_sha: &str,
     prs: &dyn PrSource,
     sink: &dyn CommentSink,
+    apps: &ReviewApps,
 ) -> String {
-    let comments = match prs.trusted_comments(pr) {
-        Ok(comments) => comments,
+    let thread = prs
+        .trusted_comments(pr)
+        .and_then(|comments| reviews_for(apps, prs, pr).map(|reviews| (comments, reviews)));
+    let (comments, reviews) = match thread {
+        Ok(thread) => thread,
         Err(reason) => {
             return format!("no notice posted, the re-read failed: {reason}");
         }
     };
     let block_id = pr_block(prs.nwo(), pr);
-    if marked_in(&comments, key, head_sha, &block_id).is_some() {
+    if marked_in(apps, &comments, &reviews, key, head_sha, &block_id).is_some() {
         return "no notice: the key was marked at this head while the session ran".into();
     }
     if no_verdict_notice_in(&comments, key, head_sha) {
@@ -2007,18 +2664,18 @@ fn log_key_outcome(pr: u64, head_sha: &str, key: Key, result: &KeyPost) {
 }
 
 /// The trusted marker for `key` at `head_sha` on the PR `block_id` names,
-/// in `comments`: [`marker_for`], the rule [`keys_marked`] and so selection
-/// are built on. Both of the lane's re-checks read through it, so neither
-/// can find a key complete that the next selection would not.
+/// in the forms that count: [`key_marked_with`], the rule [`keys_marked`]
+/// and so selection are built on. Both of the lane's re-checks read through
+/// it, so neither can find a key complete that the next selection would not.
 fn marked_in(
+    apps: &ReviewApps,
     comments: &[Comment],
+    reviews: &[Review],
     key: Key,
     head_sha: &str,
     block_id: &str,
 ) -> Option<MarkerFound> {
-    comments
-        .iter()
-        .find_map(|c| marker_for(&c.body, key, head_sha, block_id))
+    key_marked_with(apps, comments, reviews, key, head_sha, block_id)
 }
 
 /// [`KeyPost::Superseded`]'s account of the marker already at the head.
@@ -2031,14 +2688,49 @@ fn superseded_by(found: &MarkerFound) -> String {
 }
 
 /// A key the pre-dispatch re-read found no longer missing
-/// ([`missing_keys`]): another writer marked it at the head after
+/// ([`missing_keys_with`]): another writer marked it at the head after
 /// selection's read, so this pass runs no session for it.
-fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id: &str) -> KeyPost {
-    let marked = match marked_in(comments, key, head_sha, block_id) {
+fn superseded_meanwhile(
+    apps: &ReviewApps,
+    comments: &[Comment],
+    reviews: &[Review],
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> KeyPost {
+    let marked = match marked_in(apps, comments, reviews, key, head_sha, block_id) {
         Some(found) => superseded_by(&found),
         None => format!("{} is marked at this head", key.wire()),
     };
     KeyPost::Superseded(format!("{marked}; it landed after selection's read, so no session ran"))
+}
+
+/// The body a key's review is sent to its App endpoint with (#17858): what
+/// [`marker_comment`] would post as a comment, unsplit — one review carries
+/// the whole escaped review text, so no continuation is needed and the
+/// marker stands as the review's first line.
+fn app_review_body(
+    key: Key,
+    verdict: &str,
+    block: &str,
+    head_sha: &str,
+    reviewer: &str,
+    date: &str,
+    text: &str,
+) -> String {
+    marker_comment(
+        key,
+        verdict,
+        block,
+        head_sha,
+        reviewer,
+        date,
+        &ReviewParts {
+            key,
+            text: vec![verdict_parts(text).concat()],
+            digest: None,
+        },
+    )
 }
 
 /// Put one key's parsed review on the PR whole (#16143): its continuations
@@ -2050,16 +2742,60 @@ fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id
 /// [`WithheldClass::VerdictTooLong`]. Called only after the PR's trusted
 /// comments were read and the key found still missing at the head
 /// ([`post_review`], [`post_kept`]).
+///
+/// A key with an App (#17858) goes to the App's endpoint instead
+/// ([`CommentSink::post_review`], [`app_review_body`]): never as a comment,
+/// whatever the endpoint answers. A failed post is
+/// [`WithheldClass::PostFailed`]; a `409` — the PR left the head — is `Err`:
+/// the review is dropped, nothing is posted or counted, and the next pass
+/// reviews the head the PR is at. `nwo` is the PR's repo and `session` the
+/// lane session that ran the review, both for the request.
+#[allow(clippy::too_many_arguments)]
 fn publish_review(
     pr: u64,
     key: Key,
     review: &ParsedReview,
+    nwo: &str,
     block: &str,
     head_sha: &str,
     date: &str,
+    apps: &ReviewApps,
+    session: Option<&str>,
     sink: &dyn CommentSink,
-) -> KeyPost {
+) -> Result<KeyPost, String> {
     let reviewer = super::ratification_dispatch::role_name(key);
+    if let Some(app) = apps.app(key) {
+        let body =
+            app_review_body(key, &review.token, block, head_sha, reviewer, date, &review.text);
+        let commit = head_sha.to_ascii_lowercase();
+        let post = super::ratification_app::ReviewPost::new(
+            key,
+            &review.token,
+            nwo,
+            pr,
+            &commit,
+            session,
+            &body,
+        );
+        return match sink.post_review(app, &post) {
+            Ok(super::ratification_app::Posted::Posted) => {
+                log::info!(
+                    "ratification_lane: PR #{pr} key {} review posted as an App review ({} characters)",
+                    key.wire(),
+                    review.text.chars().count()
+                );
+                Ok(KeyPost::Posted)
+            }
+            Ok(super::ratification_app::Posted::HeadMoved) => Err(format!(
+                "the endpoint refused the review because the PR left {head_sha} (HTTP 409): \
+                 nothing was posted, and the head the PR is at is the next pass's"
+            )),
+            Err(why) => Ok(KeyPost::Withheld(
+                WithheldClass::PostFailed,
+                format!("App review post failed: {why}"),
+            )),
+        };
+    }
     let parts = ReviewParts::new(key, &review.text);
     for (i, part) in parts.text.iter().enumerate().skip(1) {
         let mut body = continuation_header(
@@ -2073,17 +2809,18 @@ fn publish_review(
         body.push_str(part);
         body.push('\n');
         if let Err(e) = sink.post(pr, &body) {
-            return KeyPost::Withheld(
+            return Ok(KeyPost::Withheld(
                 WithheldClass::PostFailed,
                 format!("continuation post failed: {e}"),
-            );
+            ));
         }
     }
-    sink.post(pr, &marker_comment(key, &review.token, block, head_sha, reviewer, date, &parts))
+    Ok(sink
+        .post(pr, &marker_comment(key, &review.token, block, head_sha, reviewer, date, &parts))
         .map(|()| KeyPost::Posted)
         .unwrap_or_else(|e| {
             KeyPost::Withheld(WithheldClass::PostFailed, format!("marker post failed: {e}"))
-        })
+        }))
 }
 
 /// Whether a forge read that failed with `reason` was **shed** — not sent,
@@ -2123,7 +2860,11 @@ pub(super) fn reread_class(reason: &str) -> WithheldClass {
 /// rather than mint on an unread history; one the router shed withholds it
 /// as [`WithheldClass::ReadShed`] and keeps the review in `kept` (#17855),
 /// so the next pass whose reads are served posts it with no new session.
-/// `nwo` (`owner/name`) is the repo the kept review is keyed on.
+/// `nwo` (`owner/name`) is the repo the kept review is keyed on, and the
+/// repo an App review is posted to. Under a config that counts App reviews
+/// (#17858) the PR's formal reviews are read again beside the comments, by
+/// the same rule: a review the forge refused withholds the post as
+/// `PostFailed`, one the router shed keeps the review.
 #[allow(clippy::too_many_arguments)]
 fn post_review(
     pr: u64,
@@ -2136,7 +2877,9 @@ fn post_review(
     prs: &dyn PrSource,
     sink: &dyn CommentSink,
     kept: &mut super::ratification_kept::Kept,
-) -> KeyPost {
+    apps: &ReviewApps,
+    session: Option<&str>,
+) -> Result<KeyPost, String> {
     let parts = verdict_parts(&review.text);
     log::info!(
         "ratification_lane: PR #{pr} key {} review text ({} characters, {} part{}):\n{}",
@@ -2147,7 +2890,7 @@ fn post_review(
         review.text
     );
     if parts.len() > MAX_VERDICT_PARTS {
-        return KeyPost::Withheld(
+        return Ok(KeyPost::Withheld(
             WithheldClass::VerdictTooLong,
             format!(
                 "review is {} characters: {} parts of at most {MAX_VERDICT_CHARS} characters each, \
@@ -2155,11 +2898,14 @@ fn post_review(
                 review.text.chars().count(),
                 parts.len()
             ),
-        );
+        ));
     }
     let block_id = pr_block(prs.nwo(), pr);
-    let comments = match prs.trusted_comments(pr) {
-        Ok(comments) => comments,
+    let thread = prs
+        .trusted_comments(pr)
+        .and_then(|comments| reviews_for(apps, prs, pr).map(|reviews| (comments, reviews)));
+    let (comments, reviews) = match thread {
+        Ok(thread) => thread,
         Err(reason) => {
             return if read_was_shed(&reason) {
                 kept.insert(super::ratification_kept::KeptReview {
@@ -2171,27 +2917,27 @@ fn post_review(
                     text: review.text.clone(),
                     at: chrono::Utc::now(),
                 });
-                KeyPost::Withheld(
+                Ok(KeyPost::Withheld(
                     WithheldClass::ReadShed,
                     format!(
                         "post-time re-read was shed, so the marker was not posted blind; the \
                          review is kept on this host until a re-read is served: {reason}"
                     ),
-                )
+                ))
             } else {
-                KeyPost::Withheld(
+                Ok(KeyPost::Withheld(
                     WithheldClass::PostFailed,
                     format!(
                         "post-time re-read failed, so the marker was not posted blind: {reason}"
                     ),
-                )
+                ))
             };
         }
     };
-    if let Some(found) = marked_in(&comments, key, head_sha, &block_id) {
-        return KeyPost::Superseded(superseded_by(&found));
+    if let Some(found) = marked_in(apps, &comments, &reviews, key, head_sha, &block_id) {
+        return Ok(KeyPost::Superseded(superseded_by(&found)));
     }
-    publish_review(pr, key, review, block, head_sha, date, sink)
+    publish_review(pr, key, review, nwo, block, head_sha, date, apps, session, sink)
 }
 
 /// Post the review this host kept for `key` of `pr` at `head_sha` (#17855),
@@ -2201,6 +2947,11 @@ fn post_review(
 ///
 /// - a marker for the key already in it ([`KeyPost::Superseded`]) drops the
 ///   review: another writer marked the key while it was kept;
+/// - under a config that counts App reviews (#17858) the formal reviews are
+///   read beside it, by the same rule: a shed read keeps the review as
+///   [`WithheldClass::ReadShed`], a refused one drops it as one counted
+///   [`WithheldClass::PostFailed`], and a qualifying App review for the key
+///   drops it as [`KeyPost::Superseded`];
 /// - otherwise the head is read once more, the other half, since a kept
 ///   review can be hours old. A head read the router **shed** keeps the
 ///   review and withholds the key as [`WithheldClass::ReadShed`]: nothing
@@ -2213,7 +2964,7 @@ fn post_review(
 /// - otherwise the review goes out whole ([`publish_review`]), and the forge
 ///   refusing it drops it as one counted [`WithheldClass::PostFailed`].
 ///
-/// The review leaves `kept` with every outcome but the shed head read.
+/// The review leaves `kept` with every outcome but the shed read.
 #[allow(clippy::too_many_arguments)]
 fn post_kept(
     repo: &str,
@@ -2224,9 +2975,27 @@ fn post_kept(
     prs: &dyn PrSource,
     sink: &dyn CommentSink,
     kept: &mut super::ratification_kept::Kept,
+    apps: &ReviewApps,
+    session: Option<&str>,
 ) -> Result<KeyPost, String> {
     let block_id = pr_block(prs.nwo(), pr);
-    if let Some(found) = marked_in(comments, key, head_sha, &block_id) {
+    let reviews = match reviews_for(apps, prs, pr) {
+        Ok(reviews) => reviews,
+        Err(reason) if read_was_shed(&reason) => {
+            return Ok(KeyPost::Withheld(
+                WithheldClass::ReadShed,
+                format!("kept review not posted: the review history read was shed: {reason}"),
+            ));
+        }
+        Err(reason) => {
+            kept.take(repo, pr, head_sha, key);
+            return Ok(KeyPost::Withheld(
+                WithheldClass::PostFailed,
+                format!("kept review not posted: the review history could not be read: {reason}"),
+            ));
+        }
+    };
+    if let Some(found) = marked_in(apps, comments, &reviews, key, head_sha, &block_id) {
         kept.take(repo, pr, head_sha, key);
         return Ok(KeyPost::Superseded(superseded_by(&found)));
     }
@@ -2265,7 +3034,7 @@ fn post_kept(
         text: kept_review.text,
     };
     let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    Ok(publish_review(pr, key, &review, &block_id, head_sha, &date, sink))
+    publish_review(pr, key, &review, repo, &block_id, head_sha, &date, apps, session, sink)
 }
 
 /// Per-PR key results of one lane pass.
@@ -2454,6 +3223,7 @@ pub fn run_lane_stats_with(
         repo: target_repo,
         sink,
         memory: state.memory,
+        apps: &cfg.apps,
     };
     let (mut ledger, mut dirty) = load_ledger(state);
     let (mut kept, mut kept_dirty) = load_kept(state);
@@ -2464,6 +3234,7 @@ pub fn run_lane_stats_with(
         target_repo,
         lane_session,
         state.clock,
+        &cfg.apps,
     );
     let found = find_candidates_decided(cfg, lane_session, &prs);
     record_decisions(target_repo, &found.decisions, state);
@@ -2517,6 +3288,8 @@ pub fn run_lane_stats_with(
                     &prs,
                     sink,
                     &mut kept,
+                    &cfg.apps,
+                    lane_session,
                 ) {
                     Ok(post) => posts.push((key, post)),
                     Err(stale) => {
@@ -2531,6 +3304,7 @@ pub fn run_lane_stats_with(
                             &review.head_sha,
                             key,
                             OUTCOME_STALE,
+                            None,
                             None,
                         );
                     }
@@ -2567,6 +3341,7 @@ pub fn run_lane_stats_with(
             ee,
             market,
             ended,
+            &cfg.apps,
         );
         kept_dirty |= kept.reviews.len() != kept_before;
         if !posts.is_empty() {
@@ -2621,10 +3396,10 @@ pub fn run_lane_stats_with(
                             .is_some()
                     {
                         pass.capped += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None, None);
                     } else if lock(state.memory).deferred(&slot(key), now) {
                         pass.deferred += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None, None);
                     } else {
                         run.push(key);
                     }
@@ -2638,14 +3413,28 @@ pub fn run_lane_stats_with(
                 // hours: a key another writer marked at the head since must
                 // not be reviewed again. Only a key about to be dispatched
                 // is re-read for — a capped or deferred one runs nothing
-                // either way.
+                // either way. Under a config that counts App reviews
+                // (#17858) the formal reviews are re-read beside the
+                // comments, through the same rule.
                 let mut decided = Vec::new();
                 let mut requests = super::ratification_request::Reading::default();
                 let block_id = pr_block(prs.nwo(), pr);
-                match prs.trusted_comments(pr) {
-                    Ok(comments) => {
+                let thread = prs.trusted_comments(pr).and_then(|comments| {
+                    reviews_for(&cfg.apps, &prs, pr).map(|reviews| (comments, reviews))
+                });
+                match thread {
+                    Ok((comments, reviews)) => {
                         // Selection's own rule, on what the forge has now.
-                        let still_missing = missing_keys(&comments, &head_sha, &block_id);
+                        // (The history is read, so this cannot fail; should
+                        // it, every key is missing: nothing is dropped.)
+                        let still_missing = missing_keys_with(
+                            &cfg.apps,
+                            &comments,
+                            Ok(&reviews),
+                            &head_sha,
+                            &block_id,
+                        )
+                        .unwrap_or_else(|_| vec![Key::Ee, Key::Market]);
                         // A key marked at the head is complete: a review kept
                         // for it is dropped, not posted.
                         for key in [Key::Ee, Key::Market] {
@@ -2661,7 +3450,9 @@ pub fn run_lane_stats_with(
                             } else {
                                 decided.push((
                                     *key,
-                                    superseded_meanwhile(&comments, *key, &head_sha, &block_id),
+                                    superseded_meanwhile(
+                                        &cfg.apps, &comments, &reviews, *key, &head_sha, &block_id,
+                                    ),
                                 ));
                                 false
                             }
@@ -2691,7 +3482,15 @@ pub fn run_lane_stats_with(
                                 .is_some()
                             {
                                 pass.capped += 1;
-                                record_key(target_repo, pr, &head_sha, *key, OUTCOME_CAPPED, None);
+                                record_key(
+                                    target_repo,
+                                    pr,
+                                    &head_sha,
+                                    *key,
+                                    OUTCOME_CAPPED,
+                                    None,
+                                    None,
+                                );
                             } else if passed_over {
                                 decided.push((
                                     *key,
@@ -2727,6 +3526,8 @@ pub fn run_lane_stats_with(
                                 &prs,
                                 sink,
                                 &mut kept,
+                                &cfg.apps,
+                                lane_session,
                             ) {
                                 Ok(post) => decided.push((*key, post)),
                                 Err(stale) => {
@@ -2734,7 +3535,15 @@ pub fn run_lane_stats_with(
                                         "ratification_lane: PR #{pr} key {} kept review dropped: {stale}",
                                         key.wire()
                                     );
-                                    record_key(target_repo, pr, &head_sha, *key, OUTCOME_STALE, None);
+                                    record_key(
+                                        target_repo,
+                                        pr,
+                                        &head_sha,
+                                        *key,
+                                        OUTCOME_STALE,
+                                        None,
+                                        None,
+                                    );
                                 }
                             }
                             kept_dirty |= kept.reviews.len() != before;
@@ -2819,6 +3628,8 @@ pub fn run_lane_stats_with(
                     &prs,
                     sink,
                     &mut kept,
+                    &cfg.apps,
+                    lane_session,
                 ));
                 kept_dirty |= kept.reviews.len() != kept_before;
                 let ended = (state.clock)();
@@ -2833,6 +3644,7 @@ pub fn run_lane_stats_with(
                     ee,
                     market,
                     ended,
+                    &cfg.apps,
                 );
                 // Saved now, not at the end of the pass: a pass can run for
                 // hours, and a daemon that exits mid-pass (a roll restart)
@@ -2895,7 +3707,8 @@ pub fn run_lane_stats_with(
 /// sessions, read for a key's rubric class and failure evidence; the
 /// outcomes of a kept review posted for a PR that ran none take an empty
 /// one. Returns whether the ledger gained a record. `ee` and `market` are
-/// the keys' instruction pins, which a pin backoff is keyed on.
+/// the keys' instruction pins, which a pin backoff is keyed on; `apps` says
+/// which form each key posts in (#17858), for the key spans.
 #[allow(clippy::too_many_arguments)]
 fn account_posts(
     state: &LaneState<'_>,
@@ -2908,11 +3721,15 @@ fn account_posts(
     ee: &Pin,
     market: &Pin,
     ended: chrono::DateTime<chrono::Utc>,
+    apps: &ReviewApps,
 ) -> bool {
     use ratification_attempts::{backoff_for, counts_toward_cap, lock, AttemptRecord, KeySlot};
     let mut dirty = false;
     for (key, post) in posts {
-        record_key(target_repo, pr, head_sha, *key, post.wire(), dispatched.rubric(*key));
+        // An outcome of the posting step says which form it was made in.
+        let form =
+            matches!(post, KeyPost::Posted | KeyPost::Withheld(..)).then(|| apps.posted_form(*key));
+        record_key(target_repo, pr, head_sha, *key, post.wire(), dispatched.rubric(*key), form);
         let KeyPost::Withheld(class, _) = post else {
             continue;
         };
@@ -2928,7 +3745,7 @@ fn account_posts(
             dirty = true;
             // One event per failed post just counted (#15329).
             if *class == WithheldClass::PostFailed {
-                record_post_failed(target_repo, pr, head_sha, *key);
+                record_post_failed(target_repo, pr, head_sha, *key, apps.posted_form(*key));
             }
         } else {
             let kind = backoff_for(*class, dispatched.failure(*key));
@@ -3231,7 +4048,9 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
 }
 
 /// Emit one key's outcome span (when spans are exported on this host), with
-/// what that key's rubric check found when a session was dispatched for it.
+/// what that key's rubric check found when a session was dispatched for it,
+/// and — for an outcome of the posting step — the form the review was
+/// posted in (#17858).
 fn record_key(
     repo: &str,
     pr: u64,
@@ -3239,6 +4058,7 @@ fn record_key(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
+    form: Option<MarkerForm>,
 ) {
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(key_span(
@@ -3248,20 +4068,23 @@ fn record_key(
             key,
             outcome,
             rubric,
+            form,
             chrono::Utc::now(),
         ));
     }
 }
 
 /// Emit one `ratification_lane.post_failed` span for a failed post the pass
-/// just counted (when spans are exported on this host).
-fn record_post_failed(repo: &str, pr: u64, head_sha: &str, key: Key) {
+/// just counted (when spans are exported on this host), in the form the
+/// post was made in (#17858).
+fn record_post_failed(repo: &str, pr: u64, head_sha: &str, key: Key, form: MarkerForm) {
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(post_failed_span(
             repo,
             pr,
             head_sha,
             key,
+            form,
             chrono::Utc::now(),
         ));
     }
@@ -3395,14 +4218,20 @@ pub const KEY_RUBRIC: &str = "loom.ratification.rubric";
 pub const KEY_RUBRIC_TARGET_BLOB: &str = "loom.ratification.rubric.target_blob";
 /// The pinned central rubric's blob SHA it was compared with, on a `mismatch`.
 pub const KEY_RUBRIC_CENTRAL_BLOB: &str = "loom.ratification.rubric.central_blob";
+/// The form a key's review was posted in (#17858): `comment` | `review`
+/// ([`MarkerForm::wire`]). On the span for an outcome of the posting step
+/// only — `posted` and a withheld class — so a fleet posting as Apps can
+/// read which form each key went out in, and which form a failed post was.
+pub const KEY_FORM: &str = "loom.ratification.form";
 /// The per-key span's own attribute keys, registered in
 /// `bounded_attributes()`; bare keys are dropped at export. The first two
-/// are on `ratification_lane.key` and on `ratification_lane.post_failed`
-/// ([`post_failed_span`]); the three rubric keys are on `ratification_lane.key`
-/// alone, for a dispatched key.
-pub const KEY_SPAN_KEYS: [&str; 5] = [
+/// and `form` are on `ratification_lane.key` and on
+/// `ratification_lane.post_failed` ([`post_failed_span`]); the three rubric
+/// keys are on `ratification_lane.key` alone, for a dispatched key.
+pub const KEY_SPAN_KEYS: [&str; 6] = [
     KEY_REVIEW_KEY,
     KEY_OUTCOME,
+    KEY_FORM,
     KEY_RUBRIC,
     KEY_RUBRIC_TARGET_BLOB,
     KEY_RUBRIC_CENTRAL_BLOB,
@@ -3438,9 +4267,11 @@ pub const OUTCOME_STALE: &str = "stale";
 /// before the session (#17499): the class always, and on a `mismatch` the
 /// two blob SHAs. A key not dispatched, or one whose pinned instructions
 /// failed closed before the check, passes `None` and carries no rubric
-/// attribute — no class is invented for it. The rubric attributes do not
-/// enter the derived ids.
+/// attribute — no class is invented for it. `form` is the form the key's
+/// review was posted in (#17858), on an outcome of the posting step only;
+/// `None` carries no form attribute. Neither enters the derived ids.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn key_span(
     repo: &str,
     pr: u64,
@@ -3448,6 +4279,7 @@ pub fn key_span(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
+    form: Option<MarkerForm>,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
     lane_span(
@@ -3458,6 +4290,7 @@ pub fn key_span(
         key,
         outcome,
         rubric,
+        form,
         at,
     )
 }
@@ -3470,16 +4303,18 @@ pub fn key_span(
 /// queryable name — one span per failure, so two keys failing in one tick
 /// are two. It is emitted only where the lane records the attempt: a
 /// posted key, any other withheld class, a capped or deferred key and a
-/// reloaded ledger entry emit none. Its payload is the identifiers and the
-/// failure class (`loom.ratification.outcome` is `post_failed`), keyed like
-/// [`key_span`] and always its own root. It carries no rubric attribute:
-/// the key span emitted beside it in the same pass carries that key's class.
+/// reloaded ledger entry emit none. Its payload is the identifiers, the
+/// failure class (`loom.ratification.outcome` is `post_failed`) and the
+/// form the post was made in (#17858), keyed like [`key_span`] and always
+/// its own root. It carries no rubric attribute: the key span emitted
+/// beside it in the same pass carries that key's class.
 #[must_use]
 pub fn post_failed_span(
     repo: &str,
     pr: u64,
     head_sha: &str,
     key: Key,
+    form: MarkerForm,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
     lane_span(
@@ -3490,6 +4325,7 @@ pub fn post_failed_span(
         key,
         WithheldClass::PostFailed.wire(),
         None,
+        Some(form),
         at,
     )
 }
@@ -3567,7 +4403,8 @@ fn pr_span(
 
 /// The construction behind [`key_span`] and [`post_failed_span`]: an
 /// instant, its own root, named `name` and keyed by repo, PR, head, key,
-/// outcome and the instant. A `rubric` adds its attributes, not its identity.
+/// outcome and the instant. A `rubric` adds its attributes, not its identity;
+/// so does a `form`.
 #[allow(clippy::too_many_arguments)]
 fn lane_span(
     name: crate::telemetry::trace::SpanName,
@@ -3577,6 +4414,7 @@ fn lane_span(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
+    form: Option<MarkerForm>,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
     let mut span = pr_span(name, repo, pr, head_sha, &[key.wire(), outcome], at);
@@ -3584,6 +4422,10 @@ fn lane_span(
         .insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
     span.attributes
         .insert(KEY_OUTCOME.into(), outcome.to_string());
+    if let Some(form) = form {
+        span.attributes
+            .insert(KEY_FORM.into(), form.wire().to_string());
+    }
     if let Some(found) = rubric {
         use super::ratification_dispatch::RubricFound;
         span.attributes
@@ -3975,6 +4817,18 @@ impl PrSource for GhPrSource<'_> {
     fn nwo(&self) -> Option<&str> {
         Some(self.nwo)
     }
+
+    /// The PR's formal reviews as the App-review reader judges them
+    /// (#17858): [`Self::pr_reviews`]'s checked listing, every row through
+    /// [`Review::from_record`]. A row without what the gate judges on —
+    /// the author's account id, the submission time, the body, the link —
+    /// is an `Err`, like a malformed one there: an unreadable history can
+    /// never prove a key complete. Read only under a config that counts App
+    /// reviews ([`reviews_for`]), booked as `ratification.pr_reviews`.
+    fn reviews(&self, pr: u64) -> Result<Vec<Review>, String> {
+        Review::from_listing(&self.pr_reviews(pr)?)
+            .ok_or_else(|| "reviews could not be read: malformed review record".to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4182,6 +5036,10 @@ pub struct MarkerLink {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub url: String,
     pub format: MarkerFormat,
+    /// Which form the marker was read from (#17858): a trusted comment, or
+    /// a formal review by the key's App — whose `comment_id` is then the
+    /// review's id, a separate id space from a comment's.
+    pub form: MarkerForm,
     /// The marker's `verdict=` token, when it carries one.
     pub verdict: Option<String>,
     /// The marker's `reviewer=`, when it carries one.
@@ -4197,11 +5055,23 @@ pub struct MarkerLink {
 
 impl MarkerLink {
     fn of(comment: &MarkerComment, marker: &MarkerFound, comments: &[MarkerComment]) -> Self {
+        Self::in_form(MarkerForm::Comment, comment, marker, comments)
+    }
+
+    /// [`Self::of`] for a marker read from `form`: the review text and its
+    /// parts are judged by the same rules, wherever the marker stands.
+    fn in_form(
+        form: MarkerForm,
+        comment: &MarkerComment,
+        marker: &MarkerFound,
+        comments: &[MarkerComment],
+    ) -> Self {
         MarkerLink {
             comment_id: comment.id,
             created_at: comment.created_at,
             url: comment.url.clone(),
             format: marker.format,
+            form,
             verdict: marker.verdict.clone(),
             reviewer: marker.reviewer.clone(),
             ee_classification: EeClassification::of(marker, comment, comments),
@@ -4438,6 +5308,84 @@ pub fn resolve_status(
     }
 }
 
+/// [`resolve_status`] under the forms that count in `apps` (#17858): the
+/// one resolution the gate, the lane, Champion's hold and the status report
+/// all read a key through.
+///
+/// - `Comments` — [`resolve_status`] over the comments; `reviews` is not
+///   looked at, so the default mode needs no review history.
+/// - `Reviews` — a key is whatever its App's qualifying review at the head
+///   says ([`app_marker`]); comment markers mark nothing and are not even
+///   superseded.
+/// - `Either` — the App's word decides whenever it posted a review at the
+///   head ([`app_word`]): a qualifying one is the key's, and one that
+///   qualifies for nothing (dismissed, no marker) leaves the key with no
+///   review; either way the comment markers at the head join the superseded
+///   list. With no App review at the head, the comments decide as in
+///   `Comments`. The App is the identity dedicated to the key, which is why
+///   it outranks the shared bot's comment rather than racing it by time —
+///   and why its dismissal outranks it too.
+///
+/// `reviews` is the PR's formal review history as
+/// [`reviews_for`] read it. An unread one is `Err` under `Either` and
+/// `Reviews` — an unknown history can show no key complete nor missing —
+/// and ignored under `Comments`.
+pub fn resolve_status_in_forms(
+    apps: &ReviewApps,
+    head_sha: &str,
+    nwo: &str,
+    pr: u64,
+    comments: &[MarkerComment],
+    reviews: Result<&[Review], &str>,
+) -> Result<LaneStatus, String> {
+    let by_comments = resolve_status(head_sha, nwo, pr, comments);
+    if !apps.reads_reviews() {
+        return Ok(by_comments);
+    }
+    let reviews = reviews?;
+    let block_id = format!("{nwo}#{pr}");
+    let row = |from_comments: KeyStatus| {
+        let key = from_comments.key;
+        let word = apps
+            .app(key)
+            .and_then(|app| app_word(app, key, reviews, head_sha, &block_id))
+            .map(|word| {
+                word.map(|(found, review)| {
+                    MarkerLink::in_form(MarkerForm::Review, &review.as_comment(), &found, comments)
+                })
+            });
+        let shadowed = || {
+            from_comments
+                .effective
+                .iter()
+                .chain(from_comments.superseded.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        match (apps.form, word) {
+            (Form::Reviews, word) => KeyStatus {
+                key,
+                effective: word.flatten(),
+                superseded: Vec::new(),
+            },
+            // The App spoke at the head: its word is the key's, and the
+            // comment markers there are superseded — listed, not counted.
+            (Form::Either, Some(word)) => KeyStatus {
+                key,
+                effective: word,
+                superseded: shadowed(),
+            },
+            (Form::Either, None) | (Form::Comments, _) => from_comments,
+        }
+    };
+    let (ee, market) = (by_comments.ee, by_comments.market);
+    Ok(LaneStatus {
+        head_sha: head_sha.to_string(),
+        ee: row(ee),
+        market: row(market),
+    })
+}
+
 /// What the status report reads from the PR's own record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRecord {
@@ -4596,6 +5544,16 @@ impl CommentSink for GhCommentSink<'_> {
             body,
         )
         .map(|_| ())
+    }
+
+    /// [`super::ratification_app::post`]: the endpoint holds the App's
+    /// keys, so nothing here needs the forge identity.
+    fn post_review(
+        &self,
+        app: &App,
+        review: &super::ratification_app::ReviewPost<'_>,
+    ) -> Result<super::ratification_app::Posted, String> {
+        super::ratification_app::post(app, review)
     }
 }
 
@@ -6602,7 +7560,8 @@ cat "${{0%/*}}/$body"
             let source = GhPrSource::new(root, "o/r", &policy).with_read_class(ReadClass::Hygiene);
             let memory = std::sync::Mutex::new(LaneMemory::default());
             let tick = || {
-                let prs = Remembered::new(&source, &memory, "o/r", None, &chrono::Utc::now);
+                let apps = ReviewApps::default();
+                let prs = Remembered::new(&source, &memory, "o/r", None, &chrono::Utc::now, &apps);
                 find_candidates_decided(&enabled(), None, &prs)
             };
             let declaring = std::fs::read(root.join("files.json")).unwrap();
