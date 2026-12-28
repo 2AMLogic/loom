@@ -262,6 +262,10 @@ check "evaluated head differs from the released head -> nothing merged or queued
 EVAL_HEAD='' run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
 check "evaluated head unreadable -> nothing merged (fail closed)" \
   eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42"'
+# Batch pass, no pin: EXPECTED_HEAD carries the released head, the facts are A's.
+EVAL_HEAD=cafef00d EXPECTED_HEAD="$HANDOFF_SHA" run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0
+check "batch facts from another head, EXPECTED_HEAD populated -> nothing merged or queued, rc=9" \
+  eval 'hasnt DIRECT_MERGE_CALLED && has "CHAMPION-HANDOFF-HEAD-MOVED pr=42: evaluated head" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
 # A live target pin for A with a handoff SHA for B: the pin check passes A.
 mkdir -p "$FACTS"; echo cafef00d > "$FACTS/pin-pr-42"
 EXPECTED_HEAD=cafef00d run_handoff $'LOOM-MERGE-QUEUE-DIRECT\n' '' 0

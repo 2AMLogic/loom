@@ -2995,7 +2995,7 @@ next tick unless the `critical-files`, `mergeable`, `recency` and `ci-green` cri
 next tick too, pinned to the released head (#13321, #18013) — unless its release
 comment named a standing authorization no class confirms, in which case it
 **waits for a person** and is listed on the `Released holds waiting on a person`
-line (#18013), keyed on the `champion:release-basis state=authorization-uncovered`
+line (#18013), keyed on the `champion:critical-file-release-waiting`
 marker its acknowledgement carries; a ratification
 one is released when the trusted keys pass the gate at the current head, or when a trusted person posts the `clear the hold —` instruction
 (`champion-ratification-hold.md`, #12992) — the label's absence never releases
@@ -3140,9 +3140,11 @@ BASIS_DEFS='
          or any($classes[]; . as $c | $b | test("(^|[^A-Za-z0-9_-])" + $c + "($|[^A-Za-z0-9_-])"))
       then "authorization" else "decision" end;
 '
-# The configured class ids; a failed read leaves this empty, never `[]`.
+# The configured class ids. A failed read, or a seat that does not know the set
+# (`tier=unresolved`, which still exits 0), leaves this empty, never `[]`.
 CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
-  | jq -c '[(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))]' 2>/dev/null)
+  | jq -c --arg private "${LOOM_PRIVATE_WORKSPACE:-}" 'if .tier == "unresolved" or ($private == "1" and .tier != "dispatcher") then empty
+      else [(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))] end' 2>/dev/null)
   RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
   for RELEASED_PR in $RELEASED_CANDIDATES; do
     if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
@@ -3172,7 +3174,8 @@ CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/de
                  ($m.body // "") as $b
                  | if ($b | startswith("<!-- champion:critical-file-hold -->")) then {held: true, wait: false}
                    elif ($b | startswith("<!-- champion:critical-file-hold-cleared -->")) then {held: false, wait: false}
-                   elif ($b | contains("<!-- champion:release-basis state=authorization-uncovered -->")) then .wait = true
+                   elif ($b | startswith("<!-- champion:critical-file-release-waiting -->")) then .wait = true
+                   elif ($b | startswith("<!-- champion:critical-file-release-respected -->")) then .wait = false
                    else (first($m | release_basis($classes)) // "") as $r
                      | if $r == "decision" then .wait = false elif $r == "authorization" and .held then .wait = true else . end
                    end)
@@ -3187,7 +3190,7 @@ fi
 if [ "$RELEASED_OK" != 1 ]; then
   HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
   RELEASED=""   # never echo a failed read's partial list
-  RELEASED_WAITING=""
+  RELEASED_WAITING="unavailable (released-hold scan failed)"
 fi
 echo "Released holds, not yet merged: ${RELEASED:-none}"
 echo "Released holds waiting on a person: ${RELEASED_WAITING:-none}"
@@ -3825,7 +3828,7 @@ if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "C
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
 # #18013: the head this pass evaluated (its pin, else its PR facts) must be the released one.
-elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "${EXPECTED_HEAD:-$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)}" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
+elif [ "${CF_HANDOFF:-0}" = 1 ] && { [ "${EXPECTED_HEAD:-${CF_HANDOFF_SHA:-unset}}" != "${CF_HANDOFF_SHA:-unset}" ] || [ "$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; }; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
 # #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.

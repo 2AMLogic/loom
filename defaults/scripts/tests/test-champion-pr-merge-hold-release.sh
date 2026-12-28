@@ -730,13 +730,13 @@ printf '[%s]\n[%s]\n' \
 # authorization-uncovered basis marker -> listed, and listed as waiting on a person.
 printf '[%s]\n[%s]\n' \
     "$(c_trusted '<!-- champion:critical-file-hold -->')" \
-    "$(c_trusted $'<!-- champion:critical-file-release-respected -->\n<!-- champion:hold-state head=abc -->\n<!-- champion:release-basis state=authorization-uncovered -->')" >"$CENSUS_DIR/pr-9013.json"
+    "$(c_trusted $'<!-- champion:critical-file-release-waiting -->\n<!-- champion:hold-state head=abc -->')" >"$CENSUS_DIR/pr-9013.json"
 # Page 2 PR #9014 (#18013): an UNTRUSTED comment quoting the basis marker beside a
 # trusted release -> listed, not waiting: the marker is trusted evidence only.
 printf '[%s]\n[%s]\n[%s]\n' \
     "$(c_trusted '<!-- champion:critical-file-hold -->')" \
     "$(c_trusted '<!-- champion:critical-file-release-respected -->')" \
-    "$(c_untrusted '<!-- champion:release-basis state=authorization-uncovered -->')" >"$CENSUS_DIR/pr-9014.json"
+    "$(c_untrusted '<!-- champion:critical-file-release-waiting -->')" >"$CENSUS_DIR/pr-9014.json"
 
 # Build a 2-page REST /issues?state=open&labels=loom:pr listing:
 # Page 1 has 100 items (13 named items + 87 ordinary filler issues), Page 2 has
@@ -831,7 +831,7 @@ FIX_CENSUS_ISSUES=$(jq -n '
 FIX_CENSUS_FAIL_PAGE=2
 OUT=$(run_census_released)
 assert_contains "$OUT" "Released holds, not yet merged: none" "partial candidate list discarded on page 2 failure"
-assert_contains "$OUT" "Released holds waiting on a person: none" "the waiting list is discarded with it (#18013)"
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (released-hold scan failed)" "a failed scan reports the waiting list unavailable (#18013)"
 assert_lacks "$OUT" "#10280" "page 1 matching candidate #10280 is not echoed when page 2 fails"
 assert_contains "$OUT" "DEGRADED=1" "candidate page 2 failure sets HELD_STRUCTURAL_UNAVAILABLE=1"
 assert_contains "$(cat "$WORK/census-read.log")" "API_ISSUES page=1" "page 1 succeeded before page 2 failed"
@@ -850,7 +850,7 @@ FIX_CENSUS_ISSUES='[
 OUT=$(run_census_released)
 rm -f "$CENSUS_DIR/pr-9001.fail"
 assert_contains "$OUT" "Released holds, not yet merged: none" "partial released list discarded when a later PR's comment page fails"
-assert_contains "$OUT" "Released holds waiting on a person: none" "and so is the partial waiting list (#18013)"
+assert_contains "$OUT" "Released holds waiting on a person: unavailable (released-hold scan failed)" "and a failed comment page too (#18013)"
 assert_lacks "$OUT" "#10280" "already-matched #10280 is discarded when #9001 comment fetch fails"
 assert_contains "$OUT" "DEGRADED=1" "comment page failure sets HELD_STRUCTURAL_UNAVAILABLE=1"
 assert_contains "$(cat "$WORK/census-read.log")" "COMMENTS pr=10280" "earlier candidate #10280 comments succeeded before #9001 failed"

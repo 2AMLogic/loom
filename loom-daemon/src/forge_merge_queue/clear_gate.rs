@@ -146,6 +146,27 @@ mod tests {
         assert!(decide(false, Ok(vec![release(H1)]), H1).is_some());
     }
 
+    /// #18013: the waiting-for-a-person acknowledgement is not a clear; the
+    /// ordinary one Champion posts after a person's release is.
+    #[test]
+    fn waiting_acknowledgement_is_no_clear_until_a_personal_release_is_recorded() {
+        let held = format!(
+            "{}\n<!-- champion:hold-state head={H1} -->",
+            crate::champion_hold::CRITICAL_FILE_HOLD_MARKER
+        );
+        let waiting = format!(
+            "<!-- champion:critical-file-release-waiting -->\n<!-- champion:hold-state head={H1} -->"
+        );
+        let mut thread = vec![held, waiting];
+        assert!(decide(false, Ok(thread.clone()), H1).is_some());
+        thread.push("clear the hold \u{2014} I read the diff".to_string());
+        assert!(decide(false, Ok(thread.clone()), H1).is_some());
+        thread.push(format!(
+            "{CRITICAL_FILE_RELEASED_MARKER}\n<!-- champion:hold-state head={H1} -->"
+        ));
+        assert!(decide(false, Ok(thread), H1).is_none());
+    }
+
     #[test]
     fn older_head_record_reports_mismatch_token() {
         let r = decide(false, Ok(vec![hold(H1), cleared()]), H2);

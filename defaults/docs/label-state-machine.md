@@ -301,7 +301,8 @@ gh pr edit <N> --remove-label "loom:blocked"
   `merge-queue` repo (#13321), directly elsewhere (#18013) — so the second
   command above is optional. The one release it does not merge is a comment
   that names a standing authorization no class confirms: that one waits for a
-  person (`merge-pr.sh <N> --release-hold`), is acknowledged as such, and is
+  person (a comment of their own opening `clear the hold — <why>` that names no
+  authorization), is acknowledged as such, and is
   listed on the census's `Released holds waiting on a person` line. See
   `champion-critical-file-hold.md` and `critical-file-hold.md`.
 - **Merge-risk hold** (the `merge-risk` criterion): your removal (a human `unlabeled` event

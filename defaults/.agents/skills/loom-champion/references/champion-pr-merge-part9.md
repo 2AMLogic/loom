@@ -38,7 +38,7 @@ if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "C
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
 # #18013: the head this pass evaluated (its pin, else its PR facts) must be the released one.
-elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "${EXPECTED_HEAD:-$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)}" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
+elif [ "${CF_HANDOFF:-0}" = 1 ] && { [ "${EXPECTED_HEAD:-${CF_HANDOFF_SHA:-unset}}" != "${CF_HANDOFF_SHA:-unset}" ] || [ "$(jq -r '.headRefOid // ""' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json" 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; }; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: evaluated head != ${CF_HANDOFF_SHA:-unset}; not merged"
 # #13321/#18013: a released critical-file handoff is pinned to the released head; a moved or unreadable head merges nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not merged"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.

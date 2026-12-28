@@ -247,6 +247,13 @@ acknowledgement said so in a correction paragraph, and then recorded "Released b
 Operator … your release". The label's absence was read as a person's decision
 because the comment's author is a person; the stated basis said otherwise.
 
+A release is evidenced only by the **latest** `loom:blocked` transition: a person's
+removal after the hold notice. An earlier removal does not outlive a re-applied
+label. It is also two writes, the removal and the reason, so until a release
+instruction follows the removal, or the removal is 10 minutes old, the tick
+acknowledges and hands off nothing. This bounds, but cannot eliminate, the gap: an
+automated release that states its basis later than that is read as a bare removal.
+
 So the tick reads the basis, mechanically. Of the trusted, non-bot, non-Champion
 comments posted after the latest hold notice, the latest **release instruction**
 decides. "Instruction" is the merge-risk precheck's question-aware predicate
@@ -254,14 +261,16 @@ decides. "Instruction" is the merge-risk precheck's question-aware predicate
 it says `standing authorization`, names a configured class id (for example
 `locked-deps-only`), or says it was auto-selected (`--yolo`, "not an operator
 ruling"); any other instruction, or none, makes it `decision`. If the class set
-cannot be read, nothing hands off. On a FAIL no class covers the PR — otherwise
+cannot be read (a failed read, or a seat that answers `tier=unresolved`), nothing
+is acknowledged and nothing hands off. Once a waiting notice is recorded, only a
+later release instruction decides, so retiring the named class changes nothing. On a FAIL no class covers the PR — otherwise
 this criterion would have passed — so an `authorization` release names something
 that does not apply, and it is treated as neither an applied authorization nor a
 person's decision:
 
 - no handoff, so no merge by Champion, in either mode;
 - the acknowledgement is **Champion: Critical-File Hold Released — Waiting for a
-  Person**, carrying `<!-- champion:release-basis state=authorization-uncovered -->`
+  Person**, opening `<!-- champion:critical-file-release-waiting -->`
   beside the usual `hold-state` record (so the episode stays `released` at that
   head and the label is never re-added), asking the person for a comment of their
   own opening `clear the hold — <why>` (see below) and quoting the evaluator's
@@ -272,11 +281,12 @@ person's decision:
   into every Champion completion report — the one released population with no
   automated exit.
 
-An acknowledgement written before this rule carries no basis marker; the tick
-records it once at that head (`none` row), so the two live PRs surface without
+An acknowledgement written before this rule says "released"; the tick
+records the wait once at that head (`none` row), so the two live PRs surface without
 another release. A later release instruction that names no authorization is a
-person's decision: it hands off (in direct and queue repos) and leaves the census
-line. That comment is the supported personal release here, because
+person's decision: it gets the ordinary acknowledgement (which the daemon's queue
+clear gate reads; the waiting one is not a clear), hands off (in direct and queue
+repos) and leaves the census line. That comment is the supported personal release here, because
 `merge-pr.sh --release-hold` requires `loom:blocked` and so refuses while the
 label is off. A question that merely mentions an
 authorization is not a release instruction; a bot's or an outsider's comment is
