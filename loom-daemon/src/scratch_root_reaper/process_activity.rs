@@ -31,8 +31,19 @@ pub(super) fn directory_in_use(root: &Path) -> Option<bool> {
     // container's procfs cannot account for host users of a shared volume.
     const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
     let namespace = std::fs::metadata("/proc/1/ns/pid").ok()?;
+    if namespace.ino() != PID_NS_INIT_INO {
+        return None;
+    }
+    directory_in_use_in_namespace(root)
+}
+
+/// [`directory_in_use`] for a caller whose own PID namespace holds every
+/// process that can use `root`: a seat container, over the volume only it
+/// mounts (#17678). A process it cannot read still leaves the answer unknown.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_in_use_in_namespace(root: &Path) -> Option<bool> {
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    if namespace.ino() != PID_NS_INIT_INO || !unrestricted_proc_mount(&mounts) {
+    if !unrestricted_proc_mount(&mounts) {
         return None;
     }
     scan_proc(Path::new("/proc"), root)

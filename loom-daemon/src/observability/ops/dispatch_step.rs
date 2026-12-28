@@ -937,6 +937,7 @@ mod tests {
             held_by: Some("host-b".into()),
             retry_after_s: Some(60),
             hold_kind: None,
+            hold_daemon_version: None,
         };
         let at: DateTime<Utc> = "2026-10-17T12:00:00Z".parse().unwrap();
         let held = StepDispatch {

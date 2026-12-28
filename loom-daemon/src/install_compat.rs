@@ -142,13 +142,13 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// `champion-hold recency` (#17869). Daemon 0.20.188 lacks the verb, so the
 /// provisional floor is 0.20.189 (`VERSION` + 1, #14985).
 /// `merge-pr.sh` refuses every merge without `merge-pr kept-set` (#17672).
-/// Daemon 0.20.189 lacks the verb, so the provisional floor is 0.20.190
-/// (`VERSION` + 1, #14985).
+/// Releases through 0.20.198 were cut without the verb, so the provisional
+/// floor is 0.20.199 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
 /// (`scripts/install/loom-source-path.sh`) reads it from this file with
 /// `sed`, because the tree it installs can be newer than any binary it has.
-pub const REQUIRES_DAEMON: &str = "0.20.190";
+pub const REQUIRES_DAEMON: &str = "0.20.199";
 
 /// Installed scripts advertise this contract so a daemon can reject an old
 /// Builder recipe and helper before dispatch, without executing workspace code.
@@ -191,7 +191,9 @@ pub const INSTALL_METADATA_PATH: &str = ".loom/install-metadata.json";
 /// A `MAJOR.MINOR.PATCH` release version. Strict on purpose: `"unknown"`, an
 /// empty string or a pre-release suffix is not a version, and the classifier
 /// treats it as "not recorded" rather than guessing an order for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Version {
     /// Major component.
     pub major: u64,

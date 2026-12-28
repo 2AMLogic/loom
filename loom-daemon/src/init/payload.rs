@@ -1164,7 +1164,7 @@ fn prune_empty_parents(dest: &Path, rel: &str) {
 
 /// Metadata key that marks a resync as started and not yet stamped. Its value
 /// is the version that resync was installing; [`gate_metadata`] reads it.
-const PENDING_KEY: &str = "resync_pending";
+pub(crate) const PENDING_KEY: &str = "resync_pending";
 
 /// The workspace's metadata records a resync that never reached its stamp.
 /// The metadata records a stamp held back for an unreachable payload tree

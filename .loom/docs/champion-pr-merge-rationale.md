@@ -1,0 +1,1 @@
+../../defaults/docs/champion-pr-merge-rationale.md

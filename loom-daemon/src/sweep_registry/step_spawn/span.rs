@@ -44,7 +44,7 @@
 
 use std::path::Path;
 
-use super::capture::{SectionOutcome, StepEnd, StepOutcomeClass, StepOutcomeLine};
+use super::capture::{StepEnd, StepOutcomeClass, StepOutcomeLine};
 use super::ended::ProviderRefusal;
 use crate::observability::lifecycle::{self, roll_interruption, RoleFailure};
 use crate::observability::step_verdict::Projection;
@@ -255,7 +255,7 @@ pub(crate) fn sweep_close(
     provider_refusal: Option<ProviderRefusal>,
     post: Option<PostState>,
     verdict: Option<&Projection>,
-    champion: Option<&SectionOutcome>,
+    champion: Option<&StepOutcome>,
     escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
@@ -274,7 +274,7 @@ pub(crate) fn sweep_close(
     let champion = champion.filter(|_| line.is_none());
     let (outcome_class, outcome_reason) = match (line, champion) {
         (Some(l), _) => (l.class.as_str(), l.reason.as_str()),
-        (None, Some(c)) => (c.outcome.class.as_str(), c.outcome.reason.as_str()),
+        (None, Some(c)) => (c.class.as_str(), c.reason.as_str()),
         (None, None) => ("none", ""),
     };
     close.insert("loom.step.outcome.class".into(), outcome_class.to_owned());
@@ -289,7 +289,7 @@ pub(crate) fn sweep_close(
     if !outcome_reason.is_empty() {
         close.insert("loom.step.outcome.reason".into(), outcome_reason.to_owned());
     }
-    if let Some(gate) = champion.and_then(|c| c.gate.as_deref()) {
+    if let Some(gate) = champion.and_then(|c| c.champion_gate.as_deref()) {
         close.insert("loom.step.outcome.gate".into(), gate.to_owned());
     }
     if let (Some(l), Some(post)) = (line, post.filter(|_| provider_refusal.is_none())) {

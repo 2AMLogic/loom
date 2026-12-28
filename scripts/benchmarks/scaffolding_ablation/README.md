@@ -94,12 +94,11 @@ run are the evidence that a file was or was not loaded.
 | `sweep-summary-output.md` | no | step 6: the summary table and transcript archival |
 | `sweep-reference.md` | no | on demand only: a reachable daemon, or the Limitations table |
 | `sweep-doctor-glm-escalation.md` | no | a Doctor phase on a GLM tap |
-| `sweep-examples.md` | no | optional by its own description |
 
 So a before-and-after on these cells measures `sweep-arguments.md` and `sweep-backend-detection.md`
 directly, `sweep-execution-model.md` through one section and step 1 of `sweep-wave-lifecycle.md`,
-and none of `sweep-reference.md` or `sweep-examples.md`. A change elsewhere in the lower half of
-the table needs a benchmark of an executing sweep, which does not exist.
+and none of `sweep-reference.md`. A change elsewhere in the lower half of the table needs a
+benchmark of an executing sweep, which does not exist.
 
 ## Choosing what runs
 
@@ -154,6 +153,12 @@ per cell, so every December cell is flagged "not enough runs" next to a 3-repeat
 Start a batch from a plain shell, or from an `env -i` that carries only `HOME`, `PATH` and
 the knobs above. `run` drops a dispatching session's `LOOM_ROLE`, `LOOM_STEP_*` and
 workspace handles, but nothing else from its environment.
+
+The mock-forge suites put their mock first on `PATH` and keep it there through `BASH_ENV`
+(`put_mock_first` in `run_ablation.py`). Codex runs each command in `/bin/bash -lc`, and a login
+shell's `~/.profile` prepends `~/.local/bin`, so a bare `loom-daemon` used to reach the host binary
+(#17906). bash reads `BASH_ENV` after its startup files. Nothing is installed under `~/.local/bin`
+or written to the Codex profiles.
 
 The full set takes longer than one agent step (~3.2 h at 6 parallel from the December wall
 times; the sweep cells are not in that estimate). Run the small set first and continue only if its

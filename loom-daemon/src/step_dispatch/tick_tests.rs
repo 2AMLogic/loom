@@ -1004,6 +1004,121 @@ fn a_zero_weight_workspace_is_never_drawn() {
     let tick = run_with(vec![off, workspace(1, "acme/on", &many(5))], limits(8), &mut spawner);
     assert!(spawner.asked.iter().all(|a| a.0 == 1), "{:?}", spawner.asked);
     assert_eq!(tick.report.dispatched, 5, "the repo that is on drains, no more");
+    // Off is held, not waiting: neither starved nor idle with work.
+    let off: Vec<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .collect();
+    assert_eq!(off.len(), 5);
+    for row in off {
+        assert_eq!(row.disposition, Some(Qd::WorkspaceHalted));
+        assert_eq!(row.detail.as_deref(), Some(HaltCause::WeightZero.as_str()));
+    }
+    assert_eq!((tick.report.deferred_capacity, tick.report.skipped_labeled), (0, 0));
+    assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
+}
+
+/// A hold charges no wait to a weight-0 repo's rows: neither its own writer
+/// hold nor a fleet write refusal another repo met.
+#[test]
+fn a_hold_leaves_a_zero_weight_workspace_halted() {
+    let weight_zero = |tick: &StepTick| {
+        tick.report
+            .queue
+            .iter()
+            .filter(|r| r.key.workspace_idx == 0)
+            .filter(|r| r.disposition == Some(Qd::WorkspaceHalted))
+            .filter(|r| r.detail.as_deref() == Some(HaltCause::WeightZero.as_str()))
+            .count()
+    };
+    let off = || {
+        let mut off = workspace(0, "acme/off", &many(5));
+        off.weight = 0;
+        off
+    };
+
+    let mut held = off();
+    held.writer_hold =
+        Some(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap());
+    let tick = run_with(vec![held], limits(8), &mut FakeSpawner::default());
+    assert_eq!((weight_zero(&tick), tick.report.deferred_capacity), (5, 0));
+    assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
+
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, REFUSAL_CONTENT_BLOCKED)),
+        ..FakeSpawner::default()
+    };
+    let on = workspace(1, "other/on", &many(1));
+    let tick = run_with(vec![off(), on], limits(8), &mut spawner);
+    assert_eq!(spawner.asked.len(), 1);
+    assert_eq!((weight_zero(&tick), tick.report.deferred_capacity), (5, 0));
+}
+
+/// A captain's offer still spawns a weight-0 repo's item, and its row says so.
+#[test]
+fn an_offered_item_of_a_zero_weight_workspace_reads_dispatched() {
+    let mut off = workspace(0, "acme/off", &many(2));
+    off.weight = 0;
+    let number = off.weighing.pool[0].target();
+    let role = StepRole::from(off.weighing.pool[0].step);
+    let offers = [Offer {
+        repo: "acme/off".to_string(),
+        item: number,
+        role,
+    }];
+    let tick = run_with_offers(
+        vec![off],
+        limits(8),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut FakeSpawner::default(),
+        &offers,
+    );
+    for row in &tick.report.queue {
+        let want = if row.key.number == number {
+            Qd::Dispatched
+        } else {
+            Qd::WorkspaceHalted
+        };
+        assert_eq!(row.disposition, Some(want), "{}", row.key.number);
+    }
+    assert_eq!(tick.report.dispatched, 1);
+}
+
+/// An offered merge fills a weight-0 repo's merge slot: its other PRs stay
+/// halted, and none of them counts as deferred by the merge.
+#[test]
+fn an_offered_merge_defers_none_of_a_zero_weight_workspaces_halted_rows() {
+    let mut off = workspace(0, "acme/off", &merges_and_a_curator(5));
+    off.weight = 0;
+    let offers = [Offer {
+        repo: "acme/off".to_string(),
+        item: 100,
+        role: StepRole::ChampionMerge,
+    }];
+    let tick = run_with_offers(
+        vec![off, workspace(1, "acme/on", &many(1))],
+        limits(8),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut FakeSpawner::default(),
+        &offers,
+    );
+    assert_eq!(tick.report.dispatched, 2);
+    for number in 101..105 {
+        let row = tick.report.queue.iter().find(|r| r.key.number == number);
+        let row = row.expect("a row per PR");
+        assert_eq!(row.disposition, Some(Qd::WorkspaceHalted), "{number}");
+        assert_eq!(row.detail.as_deref(), Some(HaltCause::WeightZero.as_str()));
+    }
+    assert_eq!(tick.merge_deferred, 0);
+    let record = tick.report.item_draw.as_ref().unwrap();
+    assert!(!record
+        .excluded
+        .iter()
+        .any(|e| e.reason == format!("deferred_{PASS_MERGE}")));
 }
 
 /// #12251: a Builder step refused on a landed issue reads as
@@ -3268,8 +3383,9 @@ fn a_parent_with_open_sub_issues_gets_no_builder_step() {
 
 /// #9781: two same-repo Builder candidates that edit the same files are not
 /// both started in one tick, and neither is a Builder that shares files with
-/// an issue already `loom:building`: the second is `deferred_file_overlap`
+/// an issue under a live claim: the second is `deferred_file_overlap`
 /// with the shared paths in its detail, and the slot draws another item.
+/// #17938: without the claim, the `loom:building` label alone defers nothing.
 #[test]
 fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
     use crate::step_dispatch::driver::surfaces_of;
@@ -3301,7 +3417,22 @@ fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
         &rows,
         |_, _| None,
     );
-    let surfaces = surfaces_of(&inputs, &DrawClaims::default());
+    let mut unclaimed = workspace(0, "acme/one", &rows);
+    unclaimed.surfaces = surfaces_of(&inputs, &DrawClaims::default());
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![unclaimed], limits(6), &mut spawner);
+    assert!(
+        spawner.asked.iter().any(|a| a.1 == 4),
+        "#4 overlaps only the unclaimed `loom:building` #3: {:?}",
+        spawner.asked
+    );
+    assert_eq!(tick.report.dispatched, 4, "only one of the #1/#2 pair waits");
+
+    let claims = DrawClaims {
+        items: [3].into(),
+        ..DrawClaims::default()
+    };
+    let surfaces = surfaces_of(&inputs, &claims);
     assert_eq!(surfaces.occupied, BTreeSet::from(["lib/y.rs".to_string()]));
     let mut ws = workspace(0, "acme/one", &rows);
     ws.surfaces = surfaces;
@@ -3318,7 +3449,7 @@ fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
     for free in [5, 6] {
         assert!(started.contains(&free), "#{free} does not overlap: {started:?}");
     }
-    assert!(!started.contains(&4), "#4 shares lib/y.rs with the building #3: {started:?}");
+    assert!(!started.contains(&4), "#4 shares lib/y.rs with the claimed #3: {started:?}");
     let mut deferred: Vec<(u32, Option<&str>)> = tick
         .report
         .queue

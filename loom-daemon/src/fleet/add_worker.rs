@@ -200,8 +200,9 @@ pub struct AddWorkerConfig {
 }
 
 /// Secret payloads read locally during preflight, then fed to the plan over
-/// stdin. Never logged, never placed on a command line.
-#[derive(Debug, Clone, Default)]
+/// stdin. Never logged, never placed on a command line. `Debug` shows which
+/// fields were supplied, never their content (#17943).
+#[derive(Clone, Default)]
 pub struct Secrets {
     /// Fine-grained forge PAT contents, if `--pat-file` was supplied.
     pub pat: Option<String>,
@@ -216,6 +217,19 @@ pub struct Secrets {
     /// The fleet-feed ingest key, if `--feed-egress-ingest-key-file` was
     /// supplied (issue #6383).
     pub feed_egress_ingest_key: Option<String>,
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let supplied = |value: &Option<String>| value.as_ref().map(|_| "<redacted>");
+        f.debug_struct("Secrets")
+            .field("pat", &supplied(&self.pat))
+            .field("accounts_env", &supplied(&self.accounts_env))
+            .field("safehouse_tailnet_auth_key", &supplied(&self.safehouse_tailnet_auth_key))
+            .field("safehouse_secrets", &supplied(&self.safehouse_secrets))
+            .field("feed_egress_ingest_key", &supplied(&self.feed_egress_ingest_key))
+            .finish()
+    }
 }
 
 /// The production [`CommandRunner`]: runs one rendered shell command per call
