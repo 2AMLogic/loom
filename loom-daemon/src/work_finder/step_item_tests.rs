@@ -1376,13 +1376,20 @@ mod cycle_grant {
     /// when a key lands as an App's review.
     #[test]
     fn app_reviews_join_the_thread_for_the_thrash_bound_and_the_hold_stamp() {
-        use crate::role_runner::ratification_lane::{Form, Review, ReviewApps};
+        use crate::role_runner::ratification_lane::{AppReviews, Form, Review, ReviewApps};
         let apps = ReviewApps::from_effective(&json!({"ratificationLane": {"reviewApps": {
             "counts": "either",
             "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
             "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
-        }}}));
+        }}})).unwrap();
         assert_eq!(apps.form, Form::Either);
+        let history = |reviews| {
+            Some(AppReviews {
+                apps: apps.clone(),
+                reviews,
+            })
+        };
+
         let review = |id: u64, account: u64, verdict: &str, head: usize, at: &str| {
             Review::from_record(&json!({
                 "id": id,
@@ -1411,17 +1418,18 @@ mod cycle_grant {
             .collect();
         let with_reviews = trusted
             .clone()
-            .with_app_reviews(&apps, reviews.clone(), "o/r#21");
+            .with_app_reviews(history(reviews.clone()), "o/r#21");
         assert_eq!(with_reviews.app_reviews().map(|a| a.reviews.len()), Some(5));
         assert_eq!(with_reviews.records().len(), 1, "the records stay the comments' own");
-        assert_eq!(with_reviews.bodies().len(), 6, "five review bodies join the thread");
+        assert_eq!(
+            with_reviews.verdict_bodies().len(),
+            6,
+            "five App verdicts join the cap history"
+        );
         let m = PullMarkers::from_trusted_bounded(&with_reviews, "o/r", 21, 5);
         assert!(m.doctor_cycle_capped && !m.explicit_cycle_cap, "the bound fires on App reviews");
         // A `comments` workspace keeps none of it.
-        let plain =
-            trusted
-                .clone()
-                .with_app_reviews(&ReviewApps::default(), reviews.clone(), "o/r#21");
+        let plain = trusted.clone().with_app_reviews(None, "o/r#21");
         assert!(plain.app_reviews().is_none() && plain.bodies().len() == 1);
         // A review from the shared bot's account, or at a head its marker
         // does not name, joins nothing.
@@ -1435,7 +1443,7 @@ mod cycle_grant {
         assert_eq!(
             trusted
                 .clone()
-                .with_app_reviews(&apps, nobody, "o/r#21")
+                .with_app_reviews(history(nobody), "o/r#21")
                 .bodies()
                 .len(),
             1
@@ -1484,16 +1492,63 @@ mod cycle_grant {
         let after = stamp(
             &trusted
                 .clone()
-                .with_app_reviews(&apps, vec![approved], "o/r#21"),
+                .with_app_reviews(history(vec![approved]), "o/r#21"),
         );
         assert_ne!(before, after, "the App review moved the stamp");
         // Without the setting the same review is not looked at.
-        let plain = stamp(&trusted.clone().with_app_reviews(
-            &ReviewApps::default(),
-            vec![],
-            "o/r#21",
-        ));
+        let plain = stamp(&trusted.clone().with_app_reviews(None, "o/r#21"));
         assert_eq!(plain, before);
+    }
+
+    #[test]
+    fn app_authority_and_chronology_apply_to_thrash_and_the_granted_head() {
+        use crate::role_runner::ratification_lane::{AppReviews, Review, ReviewApps};
+        let result = format!("{:040x}", 7);
+        let at = |hour| format!("2026-12-06T{hour:02}:00:00Z");
+        let mut receipt = bot(
+            10,
+            format!("{CONSUMED_PREFIX}head={H1} routing=removed grant=9 result={result} -->"),
+        );
+        receipt["created_at"] = json!(at(9));
+        let mut late = bot(11, key("approve", 7));
+        late["created_at"] = json!(at(12));
+        let mut cap = bot(12, DOCTOR_CYCLE_CAP_MARKER.into());
+        cap["created_at"] = json!(at(11));
+        let mut rejected = Review::from_record(&json!({
+            "id":100, "user":{"login":"ee[bot]","id":101}, "commit_id": result,
+            "state":"CHANGES_REQUESTED", "submitted_at":at(10), "html_url":"https://example/review/100",
+            "body":format!("{}\n{}\n{DOCTOR_CYCLE_CAP_MARKER}", key("request-changes",7), key("approve",5))
+        })).unwrap();
+        let markers = |form: &str, comments: Vec<Value>, reviews: Vec<Review>| {
+            let apps = ReviewApps::from_effective(&json!({"ratificationLane":{"reviewApps":{
+                "counts":form,"ee":{"accountId":101,"endpoint":"https://ee.example"},
+                "market":{"accountId":102,"endpoint":"https://market.example"}
+            }}}))
+            .unwrap();
+            let policy = policy();
+            let trusted = TrustedComments::filtered(&policy, comments)
+                .with_app_reviews(Some(AppReviews { apps, reviews }), "o/r#21");
+            PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 1)
+                .with_cycle_grant(&trusted, &policy, "o/r#21")
+        };
+        // An App rejection still blocks after a later comment approval. The
+        // other key and cap markers in the review text carry no authority.
+        let m = markers("either", vec![receipt.clone(), late.clone()], vec![rejected.clone()]);
+        assert!(m.thrash_record_due.is_some());
+        assert!(m.grant_cycle.unwrap().close_due(Some(&result)));
+        let m = markers("either", vec![receipt.clone(), cap, late.clone()], vec![rejected.clone()]);
+        let cycle = m.grant_cycle.unwrap();
+        assert!(cycle.blocked_at_current(Some(&result)));
+        assert!(!cycle.close_due(Some(&result)));
+        assert!(m.thrash_record_due.is_none());
+        // A review before the receipt cannot close the new cycle.
+        rejected.submitted_at = at(8).parse().unwrap();
+        let m = markers("reviews", vec![receipt.clone(), late], vec![rejected]);
+        assert!(!m.grant_cycle.unwrap().blocked_at_current(Some(&result)));
+        let comment_only = vec![receipt, bot(11, key("request-changes", 7))];
+        let m = markers("reviews", comment_only, vec![]);
+        assert!(m.thrash_record_due.is_none());
+        assert!(!m.grant_cycle.unwrap().blocked_at_current(Some(&result)));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::role_runner::ratification_lane::{
     app_marker, app_review_bodies, keys_marked_with, missing_keys_with, resolve_status,
     resolve_status_in_forms, reviews_for, run_lane_stats_with, CommentSink, Config, Form, Key,
     KeyPost, LanePass, LaneState, MarkerComment, MarkerForm, OpenPr, Outcome, PrSource, Review,
-    ReviewApps, TickOutcome, Unread, WithheldClass,
+    ReviewApps, TickOutcome, Unread,
 };
 use crate::role_runner::ratification_settled::PrAt;
 use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
@@ -242,13 +242,13 @@ fn the_apps_block_is_read_wherever_keys_are_read_even_where_the_lane_is_off() {
         "reviewApps": {"counts": "reviews", "ee": {"endpoint": "https://a.example/v1", "accountId": EE_APP}, "market": {"endpoint": "https://b.example/v1", "accountId": MKT_APP}}
     }});
     assert!(!Config::from_effective(&effective).enabled);
-    let apps = ReviewApps::from_effective(&effective);
+    let apps = ReviewApps::from_effective(&effective).unwrap();
     assert_eq!(apps.form, Form::Reviews);
     assert_eq!(apps.app(Key::Ee).unwrap().account_id, EE_APP);
-    // A refused block reads as the default, so every reader fails closed.
+    // An explicit but unusable policy cannot authorize comment approvals.
     let refused = json!({"ratificationLane": {"reviewApps": {"counts": "reviews"}}});
-    assert_eq!(ReviewApps::from_effective(&refused), ReviewApps::default());
-    assert_eq!(ReviewApps::from_effective(&json!({})), ReviewApps::default());
+    assert!(ReviewApps::from_effective(&refused).is_err());
+    assert_eq!(ReviewApps::from_effective(&json!({})).unwrap(), ReviewApps::default());
 }
 
 // ---- reading -------------------------------------------------------------------
@@ -735,6 +735,19 @@ fn the_review_bodies_a_thread_reader_weighs_are_the_ones_the_gate_counts() {
     );
 }
 
+#[test]
+fn a_legacy_app_review_cannot_complete_a_key() {
+    let apps = apps("either");
+    let mut review = ee_review(10, "approve", HEAD, "APPROVED", "2026-12-28T10:00:00Z");
+    review.body = format!("<!-- ratify:key=ee sha={HEAD} -->");
+    let rows = [review];
+    let comments = [Comment::new("fleet", &body("ee", "approve", HEAD, BLOCK))];
+    assert!(missing_keys_with(&apps, &comments, Ok(&rows), HEAD, BLOCK)
+        .unwrap()
+        .contains(&Key::Ee));
+    assert!(app_marker(apps.app(Key::Ee).unwrap(), Key::Ee, &rows, HEAD, BLOCK).is_none());
+}
+
 // ---- the lane ----------------------------------------------------------------------
 
 /// A forge whose comment and review reads are whatever a test seeds, and
@@ -812,7 +825,7 @@ impl PrSource for Forge {
 struct AppSink {
     comments: RefCell<Vec<String>>,
     app_posts: RefCell<Vec<serde_json::Value>>,
-    answer: Option<Result<Posted, String>>,
+    answer: Option<Result<Posted, crate::role_runner::ratification_app::PostError>>,
 }
 
 impl CommentSink for AppSink {
@@ -824,7 +837,7 @@ impl CommentSink for AppSink {
         &self,
         _app: &crate::role_runner::ratification_lane::App,
         review: &ReviewPost<'_>,
-    ) -> Result<Posted, String> {
+    ) -> Result<Posted, crate::role_runner::ratification_app::PostError> {
         self.app_posts
             .borrow_mut()
             .push(serde_json::to_value(review).unwrap());
@@ -992,32 +1005,46 @@ fn a_failed_app_post_is_withheld_reported_and_counted_never_replaced_by_a_commen
     let cfg = config(Some("either"));
     let forge = Forge::new(Ok(Vec::new()));
     let sink = AppSink {
-        answer: Some(Err("HTTP 500: nope".into())),
+        answer: Some(Err(crate::role_runner::ratification_app::PostError::Http(500))),
         ..AppSink::default()
     };
     let mut runner = ok_runner();
     let memory = std::sync::Mutex::default();
-    let pass = run_lane_stats_with(
-        &cfg,
-        None,
-        "o/r",
-        &forge,
-        &Instr { fail_market: false },
-        &sink,
-        &mut runner,
-        &LaneState {
-            memory: &memory,
-            ledger: Some(&ledger),
-            clock: &chrono::Utc::now,
-        },
-    );
+    let (pass, captured) = crate::observability::ops::capture::capture(|| {
+        run_lane_stats_with(
+            &cfg,
+            None,
+            "o/r",
+            &forge,
+            &Instr { fail_market: false },
+            &sink,
+            &mut runner,
+            &LaneState {
+                memory: &memory,
+                ledger: Some(&ledger),
+                clock: &chrono::Utc::now,
+            },
+        )
+    });
+    let keys: Vec<_> = captured
+        .spans
+        .iter()
+        .filter(|s| s.name.as_str() == "ratification_lane.key")
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|s| s
+        .attributes
+        .get("loom.ratification.reason")
+        .map(String::as_str)
+        == Some("http_500")));
     let outcomes = outcomes(&pass);
     assert_eq!(outcomes.len(), 2);
     for (key, post) in &outcomes {
-        let KeyPost::Withheld(WithheldClass::PostFailed, why) = post else {
-            panic!("{key:?}: {post:?}");
-        };
-        assert!(why.contains("App review post failed: HTTP 500: nope"), "{why}");
+        assert_eq!(
+            *post,
+            KeyPost::AppPostFailed(crate::role_runner::ratification_app::PostError::Http(500)),
+            "{key:?}"
+        );
     }
     assert!(sink.comments.borrow().is_empty(), "never a comment instead");
     assert_eq!(sink.app_posts.borrow().len(), 2);
@@ -1259,4 +1286,98 @@ fn a_review_that_lands_during_a_session_suppresses_that_keys_app_post() {
     assert_eq!(sink.app_posts.borrow().len(), 1, "only market's review went out");
     assert_eq!(sink.app_posts.borrow()[0]["key"], "market");
     assert!(sink.comments.borrow().is_empty());
+}
+
+#[test]
+fn kept_app_reviews_keep_the_producing_session_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = crate::role_runner::ratification_attempts::ledger_path(dir.path());
+    let cfg = config(Some("reviews"));
+    let sink = AppSink::default();
+    let run = |session, forge: &Forge, runner: &mut dyn RoleInvocationRunner| {
+        run_lane_stats_with(
+            &cfg,
+            Some(session),
+            "o/r",
+            forge,
+            &Instr { fail_market: false },
+            &sink,
+            runner,
+            &LaneState {
+                memory: &Default::default(),
+                ledger: Some(&ledger),
+                clock: &chrono::Utc::now,
+            },
+        )
+    };
+    let shed = format!("read shed: {}", crate::gh_invocation::SHED_MARKER);
+    let mut runner = ok_runner();
+    run("producing-session", &Forge::new(Ok(vec![])).then(2, Err(shed)), &mut runner);
+    assert_eq!(runner.calls, 2);
+    assert!(sink.app_posts.borrow().is_empty());
+    run("posting-session", &Forge::new(Ok(vec![])), &mut runner);
+    assert_eq!(runner.calls, 2);
+    let posts = sink.app_posts.borrow();
+    assert_eq!(posts.len(), 2);
+    assert!(posts.iter().all(|p| p["session"] == "producing-session"));
+}
+
+#[test]
+fn a_settled_head_is_rechecked_when_forms_or_accounts_change() {
+    let memory = std::sync::Mutex::default();
+    let state = LaneState {
+        memory: &memory,
+        ledger: None,
+        clock: &chrono::Utc::now,
+    };
+    let mut forge = Forge::new(Ok(vec![
+        ee_review(10, "approve", HEAD, "APPROVED", "2026-12-28T10:00:00Z"),
+        market_review(11, "competitive", HEAD, "APPROVED", "2026-12-28T10:01:00Z"),
+    ]));
+    forge.comments = vec![
+        Comment::new("fleet", &body("ee", "approve", HEAD, BLOCK)),
+        Comment::new("fleet", &body("market", "competitive", HEAD, BLOCK)),
+    ];
+    let sink = AppSink::default();
+    let mut runner = ok_runner();
+    let mut pass = |cfg: &Config| {
+        run_lane_stats_with(
+            cfg,
+            None,
+            "o/r",
+            &forge,
+            &Instr { fail_market: false },
+            &sink,
+            &mut runner,
+            &state,
+        )
+    };
+    pass(&comments_cfg());
+    assert_eq!(forge.review_reads.get(), 0);
+    let mut cfg = config(Some("reviews"));
+    pass(&cfg);
+    assert!(forge.review_reads.get() > 0);
+    assert!(sink.app_posts.borrow().is_empty());
+    cfg.apps.ee.as_mut().unwrap().account_id += 500;
+    pass(&cfg);
+    assert_eq!(sink.app_posts.borrow().len(), 1);
+    assert_eq!(sink.app_posts.borrow()[0]["key"], "ee");
+}
+
+#[test]
+fn the_production_app_sink_checks_write_scope_before_contacting_the_endpoint() {
+    use crate::role_runner::ratification_app::PostError;
+    use crate::role_runner::ratification_lane::GhCommentSink;
+    let dir = tempfile::tempdir().unwrap();
+    let head = "a".repeat(40);
+    let apps = apps("reviews");
+    let app = apps.app(Key::Ee).unwrap();
+    for (repo, target) in [("o/r", "another/target"), ("malformed", "malformed")] {
+        let sink = GhCommentSink {
+            root: dir.path(),
+            nwo: repo,
+        };
+        let post = ReviewPost::new(Key::Ee, "approve", target, 7, &head, None, "review");
+        assert_eq!(sink.post_review(app, &post), Err(PostError::WriteScope));
+    }
 }

@@ -494,7 +494,9 @@ impl PrSource for Remembered<'_> {
             // changing the listing timestamp. Revisit until every key settles.
             lock(self.memory).thread_read_at.remove(&memo_key);
         } else if let Some(updated) = self.updated_at(pr) {
-            lock(self.memory).thread_read_at.insert(memo_key, updated);
+            lock(self.memory)
+                .thread_read_at
+                .insert(memo_key, (updated, self.apps.policy_key()));
         }
         // With no base there is nothing to mark complete: the PR is read
         // again next tick.
@@ -551,6 +553,6 @@ impl PrSource for Remembered<'_> {
             .thread_read_at
             .get(&(self.repo.to_string(), pr, head))
             .cloned();
-        read_at.as_deref() != Some(updated.as_str())
+        read_at != Some((updated, self.apps.policy_key()))
     }
 }

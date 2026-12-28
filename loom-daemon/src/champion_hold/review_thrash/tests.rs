@@ -510,7 +510,7 @@ fn spliced_reviews_sit_in_time_order_among_the_comments() {
     ];
     let review = |s: &str| (at(s).unwrap(), format!("r{s}"));
     let thread = splice_by_time(
-        &comments,
+        comments.to_vec(),
         &created,
         vec![
             review("2026-12-28T10:30:00Z"),
@@ -532,7 +532,7 @@ fn spliced_reviews_sit_in_time_order_among_the_comments() {
             "r2026-12-28T12:00:00Z"
         ]
     );
-    assert!(splice_by_time(&comments, &created, Vec::new())
+    assert!(splice_by_time(comments.to_vec(), &created, Vec::new())
         .iter()
         .eq(comments.iter()));
 }

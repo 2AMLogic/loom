@@ -164,30 +164,6 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> O
     policy.trusted_listing(&listing)
 }
 
-/// The PR's formal review history for the ratification verb (#17858): none
-/// is read unless App reviews count (`reviewApps.counts`); otherwise the
-/// whole listing, every row through [`Review::from_record`]. An unread or
-/// malformed page is `Err`: an unknown history never reads as an empty one.
-fn ratify_reviews(
-    apps: &ReviewApps,
-    repo: &str,
-    pr: u64,
-    root: &Path,
-) -> Result<Vec<Review>, String> {
-    if !apps.reads_reviews() {
-        return Ok(Vec::new());
-    }
-    let path = format!("repos/{repo}/pulls/{pr}/reviews");
-    let out = read("champion_hold.ratify_reviews", repo, &["api", &path, "--paginate"], root);
-    let listing = out
-        .ok_output()
-        .ok_or_else(|| "formal reviews could not be read".to_string())?;
-    let rows = parse_records(&listing.stdout)
-        .ok_or_else(|| "formal reviews could not be read: listing did not parse".to_string())?;
-    Review::from_listing(&rows)
-        .ok_or_else(|| "formal reviews could not be read: malformed review record".to_string())
-}
-
 impl TargetArgs {
     fn repo(&self) -> &str {
         self.repo.as_deref().unwrap_or("{owner}/{repo}")
@@ -249,8 +225,16 @@ impl TargetArgs {
         let policy = TrustPolicy::for_root(root);
         let records = trusted_comments(repo, self.pr, root, &policy)
             .unwrap_or_else(|| unreadable(verb, self.pr, "trusted comments"));
-        let cycle = doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, self.pr));
-        (pull, head, records, cycle)
+        let nwo = pull
+            .pointer("/base/repo/full_name")
+            .and_then(Value::as_str)
+            .unwrap_or(repo);
+        let thread = crate::work_finder::step_item::TrustedComments::filtered(&policy, records)
+            .with_workspace_reviews(root, nwo, self.pr, &policy)
+            .unwrap_or_else(|why| unreadable(verb, self.pr, &why));
+        let records = thread.verdict_records();
+        let cycle = thread.grant_reading(&policy, &doctor_grant::block_id(&pull, self.pr));
+        (pull, head, records.to_vec(), cycle)
     }
 }
 
@@ -471,11 +455,16 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     // #17858: the formal reviews are read only when App reviews count, by
     // the same rule the gate reads them; an unread history leaves the keys
     // unreadable, so the hold stands.
-    let lane = crate::role_runner::ratification_lane::Config::from_effective(&effective);
-    let reviews = ratify_reviews(&lane.apps, repo, t.pr, root);
+    let apps = ReviewApps::from_effective(&effective).unwrap_or_else(|why| fail(&why));
+    let nwo = pull
+        .pointer("/base/repo/full_name")
+        .and_then(Value::as_str)
+        .unwrap_or(repo);
+    let source = crate::role_runner::ratification_lane::GhPrSource::new(root, nwo, &policy);
+    let reviews = crate::role_runner::ratification_lane::reviews_for(&apps, &source, t.pr);
     let reviews = reviews.as_ref().map(Vec::as_slice).map_err(String::as_str);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
-    let cols = key_cols_in_forms(&pull, &head, t.pr, &records, &lane.apps, reviews, |status| {
+    let cols = key_cols_in_forms(&pull, &head, t.pr, &records, &apps, reviews, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
         let rejected = Keys {
             pass: false,
@@ -1154,7 +1143,7 @@ mod key_cols_tests {
                 "ee": {"endpoint": "https://ratify-ee.example.internal/v1/review", "accountId": 11111},
                 "market": {"endpoint": "https://ratify-market.example.internal/v1/review", "accountId": 22222}
             }}
-        }))
+        })).unwrap()
     }
 
     fn reviews(rows: &[Value]) -> Result<Vec<Review>, String> {

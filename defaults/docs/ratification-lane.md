@@ -93,10 +93,9 @@ an App under `counts: "comments"` (a review that posts as an App could never
 complete its key), `counts: "reviews"` without an App for **both** keys
 (nothing could ever clear a key), an unknown `counts`, or an App without an
 `endpoint` or a positive `accountId`. The reason is logged once
-(`reviewApps refused`). `ratificationLane.reviewApps` is read wherever keys are
-read — Champion's hold, the step gather and `ratification-lane status` —
-whether or not the lane itself ticks on that host, so a fleet may run its lane
-on one host and have its gate count App reviews on another.
+(`reviewApps refused`). An invalid policy keeps the hold in place. Champion,
+the step gather, and `ratification-lane status` read `ratificationLane.reviewApps`
+even on a host where the posting lane is disabled.
 
 #### The endpoint contract
 
@@ -129,7 +128,8 @@ The endpoint answers:
 - **anything else** (another status, no answer, a malformed answer) — a
   **failed post**: the key is withheld as `post_failed` (the
   [`ratification_lane.key`](#per-key-spans-16859) span carries
-  `loom.ratification.outcome=post_failed` and `loom.ratification.form=review`),
+  `loom.ratification.outcome=post_failed`, `loom.ratification.form=review`,
+  and a bounded `loom.ratification.reason` such as `http_503` or `transport_error`),
   the attempt counts toward the [attempt bound](#attempt-bound-15315), and the
   next pass reviews the key again. A failed post is retried or reported; it
   **never falls back to a comment silently**.

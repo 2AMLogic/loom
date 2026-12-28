@@ -1236,6 +1236,8 @@ fn daemon_write_paths_are_scoped() {
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
         ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
+        // Both fresh and kept reviews pass through GhCommentSink::post_review.
+        ("role_runner/ratification_lane.rs", Gated),
         // #10832: gives back the claim label a role run a roll could not
         // resume had taken; `release_claim` gates on the root itself.
         ("role_runner/roll_resume.rs", Gated),

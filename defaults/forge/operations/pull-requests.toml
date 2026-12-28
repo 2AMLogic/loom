@@ -455,14 +455,6 @@ path = "defaults/scripts/lib/forge-helpers.sh"
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/check-review-feedback.sh"
-# #17858: the ratification App-review readers — Champion's hold verb and the
-# step gather — read the REST listing under a config that counts App reviews.
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/cli/champion_hold_cmd.rs"
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/step_dispatch/gather.rs"
 
 [[operation]]
 id = "review.thread-resolution"

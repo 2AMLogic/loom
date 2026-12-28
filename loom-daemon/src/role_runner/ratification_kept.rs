@@ -76,6 +76,9 @@ pub struct KeptReview {
     /// The review text, as parsed: it is escaped and split into parts at
     /// post time, exactly as a fresh review's is.
     pub text: String,
+    /// The session that produced the review, if known when it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// When the lane kept it.
     pub at: DateTime<Utc>,
 }
@@ -233,6 +236,7 @@ mod tests {
             head_sha: head.into(),
             key: key.wire().into(),
             token: "approve".into(),
+            session: None,
             text: format!("## {}-key review: fixture", key.wire()),
             at: DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::seconds(at),
         }

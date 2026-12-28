@@ -105,9 +105,9 @@ impl FakeForge {
 }
 
 impl ConsumeForge for FakeForge {
-    fn trusted_comments(&mut self, pr: u32) -> Option<Vec<Value>> {
+    fn trusted_thread(&mut self, pr: u32, policy: &TrustPolicy) -> Option<TrustedComments> {
         self.writes.push(format!("read:comments:{pr}"));
-        (!self.fail_read).then(|| self.thread.clone())
+        (!self.fail_read).then(|| TrustedComments::filtered(policy, self.thread.clone()))
     }
 
     fn live_pull(&mut self, pr: u32) -> Option<LivePull> {

@@ -147,6 +147,30 @@ pub enum Posted {
     HeadMoved,
 }
 
+/// Bounded diagnostics safe to log and export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostError {
+    Endpoint,
+    Credential,
+    WriteScope,
+    Client,
+    Transport,
+    Http(u16),
+}
+
+impl std::fmt::Display for PostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Endpoint => "invalid_endpoint",
+            Self::Credential => "credential_refused",
+            Self::WriteScope => "write_scope_refused",
+            Self::Client => "client_error",
+            Self::Transport => "transport_error",
+            Self::Http(status) => return write!(f, "http_{status}"),
+        })
+    }
+}
+
 /// Send `post` to `app`'s endpoint with `app`'s credential.
 ///
 /// # Errors
@@ -156,11 +180,11 @@ pub enum Posted {
 /// 2xx nor 409. No message carries text read from the credential file, and
 /// none carries the endpoint's URL userinfo (the URL is refused before any
 /// request exists if it has any).
-pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, String> {
-    let url = endpoint_url(&app.endpoint)?;
-    let headers = load_headers(app)?;
+pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, PostError> {
+    let url = endpoint_url(&app.endpoint).map_err(|_| PostError::Endpoint)?;
+    let headers = load_headers(app).map_err(|_| PostError::Credential)?;
     let timeout = TIMEOUT;
-    let body = serde_json::to_vec(post).map_err(|e| format!("request body: {e}"))?;
+    let body = serde_json::to_vec(post).map_err(|_| PostError::Client)?;
     // A private current-thread runtime on its own thread, as the telemetry
     // reader does: callers are synchronous and must not depend on — or
     // block — whichever runtime they are in.
@@ -170,7 +194,7 @@ pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, String> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| format!("runtime: {e}"))?;
+                    .map_err(|_| PostError::Client)?;
                 runtime.block_on(async move {
                     // No redirects: a redirect could carry the credential
                     // somewhere other than the configured endpoint.
@@ -178,7 +202,7 @@ pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, String> {
                         .timeout(timeout)
                         .redirect(reqwest::redirect::Policy::none())
                         .build()
-                        .map_err(|e| format!("client: {e}"))?;
+                        .map_err(|_| PostError::Client)?;
                     let request = client
                         .post(url)
                         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -187,10 +211,7 @@ pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, String> {
                         Some(headers) => headers.apply(request, None),
                         None => request,
                     };
-                    let response = request
-                        .send()
-                        .await
-                        .map_err(|e| format!("request failed: {}", e.without_url()))?;
+                    let response = request.send().await.map_err(|_| PostError::Transport)?;
                     let status = response.status();
                     if status.as_u16() == 409 {
                         return Ok(Posted::HeadMoved);
@@ -198,13 +219,11 @@ pub fn post(app: &App, post: &ReviewPost<'_>) -> Result<Posted, String> {
                     if status.is_success() {
                         return Ok(Posted::Posted);
                     }
-                    let text = response.text().await.unwrap_or_default();
-                    let head: String = text.chars().take(200).collect();
-                    Err(format!("HTTP {status}: {head}"))
+                    Err(PostError::Http(status.as_u16()))
                 })
             })
             .join()
-            .unwrap_or_else(|_| Err("the posting thread panicked".to_string()))
+            .unwrap_or(Err(PostError::Client))
     })
 }
 
@@ -411,12 +430,13 @@ mod tests {
         ] {
             let (url, seen) = serve(status, "nope");
             let err = super::post(&app(url), &post).unwrap_err();
-            assert!(err.starts_with("HTTP "), "{status}: {err}");
-            assert!(err.contains("nope"), "{err}");
+            let code = status.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(err, PostError::Http(code));
+            assert_eq!(err.to_string(), format!("http_{code}"));
             seen.join().unwrap();
         }
         let err = super::post(&app("http://127.0.0.1:9/v1/review".into()), &post).unwrap_err();
-        assert!(err.starts_with("request failed:"), "{err}");
+        assert_eq!(err, PostError::Transport);
     }
 
     #[cfg(unix)]
@@ -446,8 +466,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err = super::post(&configured, &post).unwrap_err();
-        assert!(err.starts_with("credential file refused:"), "{err}");
-        assert!(!err.contains("sekrit"), "{err}");
+        assert_eq!(err, PostError::Credential);
 
         // A credential for a non-loopback cleartext endpoint is refused
         // before the file is opened: the endpoint itself is refused first.
@@ -455,6 +474,6 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         remote.headers_file = Some(file);
         let err = super::post(&remote, &post).unwrap_err();
-        assert!(err.starts_with("invalid review endpoint:"), "{err}");
+        assert_eq!(err, PostError::Endpoint);
     }
 }

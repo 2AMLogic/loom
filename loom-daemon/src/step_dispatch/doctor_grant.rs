@@ -306,7 +306,7 @@ fn note_refusal(
 
 /// The forge I/O a consumption needs, so tests run without a network.
 pub(crate) trait ConsumeForge {
-    fn trusted_comments(&mut self, pr: u32) -> Option<Vec<Value>>;
+    fn trusted_thread(&mut self, pr: u32, policy: &TrustPolicy) -> Option<TrustedComments>;
     fn live_pull(&mut self, pr: u32) -> Option<LivePull>;
     fn thrash_heads(&self) -> usize;
     fn repo(&self) -> &str;
@@ -369,13 +369,12 @@ fn consume_with(
     policy: &TrustPolicy,
     sweep: &str,
 ) -> Result<Receipt, StepRefusal> {
-    let Some(records) = forge.trusted_comments(pr) else {
+    let Some(trusted) = forge.trusted_thread(pr, policy) else {
         return Err(StepRefusal::new(
             REASON_UNVERIFIED,
             format!("PR #{pr}'s comments could not be re-read; the cycle grant is unspent"),
         ));
     };
-    let trusted = TrustedComments::filtered(policy, records);
     let mut markers =
         PullMarkers::from_trusted_bounded(&trusted, forge.repo(), pr, forge.thrash_heads())
             .with_cycle_grant(&trusted, policy, &format!("{}#{pr}", forge.repo()));
@@ -616,13 +615,16 @@ struct GhConsume<'a> {
 }
 
 impl ConsumeForge for GhConsume<'_> {
-    fn trusted_comments(&mut self, pr: u32) -> Option<Vec<Value>> {
-        crate::comment_trust::records::fetch_trusted_comments(
+    fn trusted_thread(&mut self, pr: u32, policy: &TrustPolicy) -> Option<TrustedComments> {
+        let records = crate::comment_trust::records::fetch_trusted_comments(
             self.slug,
             &pr.to_string(),
             self.root,
             false,
-        )
+        )?;
+        TrustedComments::filtered(policy, records)
+            .with_workspace_reviews(self.root, self.slug, pr.into(), policy)
+            .ok()
     }
 
     fn live_pull(&mut self, pr: u32) -> Option<LivePull> {
@@ -1008,7 +1010,9 @@ impl GhClose {
             root,
             false,
         )?;
-        let records = TrustedComments::filtered(policy, records);
+        let records = TrustedComments::filtered(policy, records)
+            .with_workspace_reviews(root, &self.slug, pr.into(), policy)
+            .ok()?;
         let markers = PullMarkers::from_trusted_bounded(
             &records,
             &self.slug,

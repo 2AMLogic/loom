@@ -167,6 +167,7 @@
 //! ([`PrSource::thread_moved`]) and not between changes: an idle tick still
 //! costs nothing per PR.
 
+use super::ratification_app::PostError;
 use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use crate::forge_identity::ReadClass;
@@ -256,26 +257,20 @@ pub struct ReviewApps {
 
 impl ReviewApps {
     /// The block from the effective config document, wherever a reader of
-    /// keys is — the lane, Champion's hold, the gather, the status report —
-    /// whether or not the lane ticks on this host: a fleet may run its lane
-    /// elsewhere and still have its gate count App reviews here. A refused
-    /// block (logged once per reason) is the default, so every reader fails
-    /// closed to comment markers.
-    #[must_use]
-    pub fn from_effective(effective: &Value) -> Self {
-        let block = crate::config_resolver::get_path(effective, "ratificationLane")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Default::default()));
-        let (apps, refused) = Self::from_block(&block);
-        if let Some(why) = &refused {
-            if warn_once(0, "ratificationLane", "review-apps-refused", why) {
-                log::warn!(
-                    "ratification_lane: reviewApps refused; comment markers alone count: {why}"
-                );
-            }
-        }
-        apps
+    /// keys is, independently of whether a reviewer can run on this host.
+    /// An explicit but invalid policy cannot establish any key verdict.
+    pub fn from_effective(effective: &Value) -> Result<Self, String> {
+        Self::from_block(&effective["ratificationLane"])
+    }
+
+    /// The inputs that decide which reviews count, independent of posting credentials.
+    pub(crate) fn policy_key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.form.wire(),
+            self.ee.as_ref().map_or(0, |a| a.account_id),
+            self.market.as_ref().map_or(0, |a| a.account_id)
+        )
     }
 
     /// The App configured for `key`.
@@ -304,20 +299,19 @@ impl ReviewApps {
         }
     }
 
-    /// The block from the effective config document. The second element is
-    /// why it was refused, which turns the lane off
+    /// The block from the effective config document. An invalid policy also turns the lane off
     /// ([`Config::from_effective`]): a key given an endpoint while only
     /// comments count could never complete, and `reviews` without an App
     /// for each key leaves a key nothing could ever clear. An absent block
     /// is the default.
-    fn from_block(block: &Value) -> (Self, Option<String>) {
+    fn from_block(block: &Value) -> Result<Self, String> {
         let Some(apps) = block.get("reviewApps") else {
-            return (Self::default(), None);
+            return Ok(Self::default());
         };
         if apps.is_null() {
-            return (Self::default(), None);
+            return Ok(Self::default());
         }
-        let refused = |why: &str| (Self::default(), Some(why.to_string()));
+        let refused = |why: &str| Err(why.to_string());
         if !apps.is_object() {
             return refused("reviewApps must be an object");
         }
@@ -367,11 +361,7 @@ impl ReviewApps {
                 headers_file,
             }))
         };
-        let (ee, market) = (app("ee"), app("market"));
-        let (ee, market) = match (ee, market) {
-            (Ok(ee), Ok(market)) => (ee, market),
-            (Err(why), _) | (_, Err(why)) => return refused(&why),
-        };
+        let (ee, market) = (app("ee")?, app("market")?);
         match form {
             Form::Comments if ee.is_some() || market.is_some() => {
                 return refused(
@@ -387,7 +377,7 @@ impl ReviewApps {
             }
             _ => {}
         }
-        (ReviewApps { form, ee, market }, None)
+        Ok(ReviewApps { form, ee, market })
     }
 }
 
@@ -399,6 +389,77 @@ impl ReviewApps {
 pub struct AppReviews {
     pub apps: ReviewApps,
     pub reviews: Vec<Review>,
+}
+
+impl AppReviews {
+    /// Read the formal history only when this workspace counts it. The lane,
+    /// gather and live write-boundary rechecks share this strict REST reader.
+    pub(crate) fn read(
+        apps: &ReviewApps,
+        source: &GhPrSource<'_>,
+        pr: u64,
+    ) -> Result<Option<Self>, String> {
+        if !apps.reads_reviews() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            apps: apps.clone(),
+            reviews: source.reviews(pr)?,
+        }))
+    }
+
+    /// The chronological evidence for cap and grant decisions. Only the
+    /// authenticated key marker of an App review has authority here. Grant
+    /// identity, Judge verdicts and cap records remain the comments' own.
+    pub(crate) fn verdict_records(&self, comments: &[Value], block: &str) -> Vec<Value> {
+        let app_heads: std::collections::HashSet<_> = self
+            .reviews
+            .iter()
+            .map(|review| (review.author_id, review.commit_id.as_str()))
+            .collect();
+        let mut comments = comments.to_vec();
+        for comment in &mut comments {
+            let Some(body) = comment["body"].as_str() else {
+                continue;
+            };
+            let suppressed: std::collections::HashSet<_> = marker_lines(body)
+                .into_iter()
+                .filter(|(_, m)| {
+                    self.apps.form == Form::Reviews
+                        || !m.on_pr(block)
+                        || self.apps.app(m.key).is_some_and(|app| {
+                            app_heads.contains(&(app.account_id, m.sha.as_str()))
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if !suppressed.is_empty() {
+                // Retain line positions, including a non-marker first line.
+                comment["body"] = Value::String(
+                    body.lines()
+                        .enumerate()
+                        .map(|(i, line)| {
+                            if suppressed.contains(&i) {
+                                "[superseded key marker]"
+                            } else {
+                                line
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        }
+        let dates = comments
+            .iter()
+            .map(crate::comment_trust::records::created_at)
+            .collect::<Vec<_>>();
+        let markers = app_review_bodies(&self.apps, &self.reviews, block)
+            .into_iter()
+            .map(|(at, body)| (at, serde_json::json!({"body": body, "created_at": at})))
+            .collect();
+        crate::champion_hold::review_thrash::splice_by_time(comments, &dates, markers)
+    }
 }
 
 /// The `ratificationLane` block of `.loom/config.json`.
@@ -461,13 +522,15 @@ impl Config {
         }
         // A refused `reviewApps` block is off too (#17858): logged once per
         // reason, since nothing else says why an enabled lane stays dark.
-        let (apps, refused) = ReviewApps::from_block(block);
-        if let Some(why) = &refused {
-            if warn_once(0, "ratificationLane", "review-apps-refused", why) {
-                log::warn!("ratification_lane: reviewApps refused; the lane is off: {why}");
+        let apps = match ReviewApps::from_block(block) {
+            Ok(apps) => apps,
+            Err(why) => {
+                if warn_once(0, "ratificationLane", "review-apps-refused", &why) {
+                    log::warn!("ratification_lane: reviewApps refused; the lane is off: {why}");
+                }
+                return Self::disabled();
             }
-            return Self::disabled();
-        }
+        };
         Config {
             enabled: true,
             ee,
@@ -1042,22 +1105,23 @@ pub(crate) fn app_word(
     head_sha: &str,
     block_id: &str,
 ) -> Option<Option<(MarkerFound, Review)>> {
-    let newest = newest_at_head(app, reviews, head_sha)?;
-    Some(
-        (!newest.dismissed())
-            .then(|| marker_for(&newest.body, key, head_sha, block_id))
-            .flatten()
-            .map(|found| (found, newest)),
-    )
-}
-
-/// The App's newest review at `head_sha`.
-fn newest_at_head(app: &App, reviews: &[Review], head_sha: &str) -> Option<Review> {
-    reviews
+    let newest = reviews
         .iter()
         .filter(|r| r.author_id == app.account_id && r.commit_id.eq_ignore_ascii_case(head_sha))
-        .max_by_key(|r| (r.submitted_at, r.id))
-        .cloned()
+        .max_by_key(|r| (r.submitted_at, r.id))?;
+    Some(review_marker(newest, key, block_id).map(|(_, marker)| (marker, newest.clone())))
+}
+
+fn review_marker(review: &Review, key: Key, block: &str) -> Option<(usize, MarkerFound)> {
+    if review.dismissed() {
+        return None;
+    }
+    marker_lines(&review.body).into_iter().find(|(_, m)| {
+        m.format == MarkerFormat::RatifyKey
+            && m.key == key
+            && m.sha.eq_ignore_ascii_case(&review.commit_id)
+            && m.on_pr(block)
+    })
 }
 
 /// Whether `key` is marked at `head_sha` by the forms that count in `apps`
@@ -1160,18 +1224,19 @@ pub fn app_review_bodies(
 ) -> Vec<(chrono::DateTime<chrono::Utc>, String)> {
     let mut out = Vec::new();
     for key in [Key::Ee, Key::Market] {
-        let Some(app) = apps.app(key) else {
-            continue;
-        };
-        let mut heads: Vec<&str> = Vec::new();
-        for review in reviews.iter().filter(|r| r.author_id == app.account_id) {
-            if !heads.contains(&review.commit_id.as_str()) {
-                heads.push(&review.commit_id);
+        let Some(app) = apps.app(key) else { continue };
+        let mut newest = std::collections::BTreeMap::new();
+        for row in reviews.iter().filter(|r| r.author_id == app.account_id) {
+            let latest = newest.entry(&row.commit_id).or_insert(row);
+            if (row.submitted_at, row.id) > (latest.submitted_at, latest.id) {
+                *latest = row;
             }
         }
-        for head in heads {
-            if let Some((_, review)) = app_marker(app, key, reviews, head, block_id) {
-                out.push((review.submitted_at, review.body));
+        for review in newest.into_values() {
+            if let Some(line) = review_marker(review, key, block_id)
+                .and_then(|(index, _)| review.body.lines().nth(index))
+            {
+                out.push((review.submitted_at, line.to_owned()));
             }
         }
     }
@@ -1453,8 +1518,8 @@ pub trait CommentSink {
         &self,
         _app: &App,
         _review: &super::ratification_app::ReviewPost<'_>,
-    ) -> Result<super::ratification_app::Posted, String> {
-        Err("this sink posts no App review".to_string())
+    ) -> Result<super::ratification_app::Posted, PostError> {
+        Err(PostError::Client)
     }
 }
 
@@ -2393,6 +2458,8 @@ pub enum KeyPost {
     Superseded(String),
     /// No marker posted. Only the fixed class goes to telemetry.
     Withheld(WithheldClass, String),
+    /// An App post was withheld with a bounded diagnostic for the key span.
+    AppPostFailed(PostError),
 }
 
 impl KeyPost {
@@ -2405,6 +2472,7 @@ impl KeyPost {
             Self::Posted => "posted",
             Self::Superseded(_) => "superseded",
             Self::Withheld(class, _) => class.wire(),
+            Self::AppPostFailed(_) => WithheldClass::PostFailed.wire(),
         }
     }
 }
@@ -2652,14 +2720,17 @@ fn log_key_outcome(pr: u64, head_sha: &str, key: Key, result: &KeyPost) {
     if let KeyPost::Superseded(reason) = result {
         log::info!("ratification_lane: PR #{pr} key {} not posted: {reason}", key.wire());
     }
-    if let KeyPost::Withheld(_, reason) = result {
-        let kind = match key {
-            Key::Ee => "withheld:ee",
-            Key::Market => "withheld:market",
-        };
-        if warn_once(pr, head_sha, kind, reason) {
-            log::warn!("ratification_lane: PR #{pr} key {} withheld: {reason}", key.wire());
-        }
+    let reason = match result {
+        KeyPost::Withheld(_, reason) => Cow::Borrowed(reason.as_str()),
+        KeyPost::AppPostFailed(error) => Cow::Owned(format!("App review post failed: {error}")),
+        _ => return,
+    };
+    let kind = match key {
+        Key::Ee => "withheld:ee",
+        Key::Market => "withheld:market",
+    };
+    if warn_once(pr, head_sha, kind, &reason) {
+        log::warn!("ratification_lane: PR #{pr} key {} withheld: {reason}", key.wire());
     }
 }
 
@@ -2790,10 +2861,7 @@ fn publish_review(
                 "the endpoint refused the review because the PR left {head_sha} (HTTP 409): \
                  nothing was posted, and the head the PR is at is the next pass's"
             )),
-            Err(why) => Ok(KeyPost::Withheld(
-                WithheldClass::PostFailed,
-                format!("App review post failed: {why}"),
-            )),
+            Err(why) => Ok(KeyPost::AppPostFailed(why)),
         };
     }
     let parts = ReviewParts::new(key, &review.text);
@@ -2915,6 +2983,7 @@ fn post_review(
                     key: key.wire().to_string(),
                     token: review.token.clone(),
                     text: review.text.clone(),
+                    session: session.map(str::to_owned),
                     at: chrono::Utc::now(),
                 });
                 Ok(KeyPost::Withheld(
@@ -2976,7 +3045,6 @@ fn post_kept(
     sink: &dyn CommentSink,
     kept: &mut super::ratification_kept::Kept,
     apps: &ReviewApps,
-    session: Option<&str>,
 ) -> Result<KeyPost, String> {
     let block_id = pr_block(prs.nwo(), pr);
     let reviews = match reviews_for(apps, prs, pr) {
@@ -3034,7 +3102,18 @@ fn post_kept(
         text: kept_review.text,
     };
     let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    publish_review(pr, key, &review, repo, &block_id, head_sha, &date, apps, session, sink)
+    publish_review(
+        pr,
+        key,
+        &review,
+        repo,
+        &block_id,
+        head_sha,
+        &date,
+        apps,
+        kept_review.session.as_deref(),
+        sink,
+    )
 }
 
 /// Per-PR key results of one lane pass.
@@ -3289,7 +3368,6 @@ pub fn run_lane_stats_with(
                     sink,
                     &mut kept,
                     &cfg.apps,
-                    lane_session,
                 ) {
                     Ok(post) => posts.push((key, post)),
                     Err(stale) => {
@@ -3527,7 +3605,6 @@ pub fn run_lane_stats_with(
                                 sink,
                                 &mut kept,
                                 &cfg.apps,
-                                lane_session,
                             ) {
                                 Ok(post) => decided.push((*key, post)),
                                 Err(stale) => {
@@ -3727,13 +3804,15 @@ fn account_posts(
     let mut dirty = false;
     for (key, post) in posts {
         // An outcome of the posting step says which form it was made in.
-        let form =
-            matches!(post, KeyPost::Posted | KeyPost::Withheld(..)).then(|| apps.posted_form(*key));
-        record_key(target_repo, pr, head_sha, *key, post.wire(), dispatched.rubric(*key), form);
-        let KeyPost::Withheld(class, _) = post else {
-            continue;
+        let posting =
+            (!matches!(post, KeyPost::Superseded(_))).then(|| (apps.posted_form(*key), post));
+        record_key(target_repo, pr, head_sha, *key, post.wire(), dispatched.rubric(*key), posting);
+        let class = match post {
+            KeyPost::AppPostFailed(_) => WithheldClass::PostFailed,
+            KeyPost::Withheld(class, _) => *class,
+            _ => continue,
         };
-        if counts_toward_cap(*class, dispatched.failure(*key)) {
+        if counts_toward_cap(class, dispatched.failure(*key)) {
             ledger.record(AttemptRecord {
                 repo: target_repo.to_string(),
                 pr,
@@ -3744,11 +3823,11 @@ fn account_posts(
             });
             dirty = true;
             // One event per failed post just counted (#15329).
-            if *class == WithheldClass::PostFailed {
+            if class == WithheldClass::PostFailed {
                 record_post_failed(target_repo, pr, head_sha, *key, apps.posted_form(*key));
             }
         } else {
-            let kind = backoff_for(*class, dispatched.failure(*key));
+            let kind = backoff_for(class, dispatched.failure(*key));
             let slot = KeySlot {
                 repo: target_repo,
                 pr,
@@ -3992,6 +4071,7 @@ impl TickOutcome {
             let class_index = match post {
                 KeyPost::Posted => 0,
                 KeyPost::Withheld(class, _) => *class as usize,
+                KeyPost::AppPostFailed(_) => WithheldClass::PostFailed as usize,
                 KeyPost::Superseded(_) => SUPERSEDED_COLUMN,
             };
             key_counts[key_index][class_index] += 1;
@@ -4058,19 +4138,24 @@ fn record_key(
     key: Key,
     outcome: &str,
     rubric: Option<&super::ratification_dispatch::RubricFound>,
-    form: Option<MarkerForm>,
+    posting: Option<(MarkerForm, &KeyPost)>,
 ) {
     if crate::observability::ops::spans_exported() {
-        crate::observability::ops::emit_span(key_span(
+        let mut span = key_span(
             repo,
             pr,
             head_sha,
             key,
             outcome,
             rubric,
-            form,
+            posting.map(|(form, _)| form),
             chrono::Utc::now(),
-        ));
+        );
+        if let Some((_, KeyPost::AppPostFailed(failure))) = posting {
+            span.attributes
+                .insert(KEY_REASON.into(), failure.to_string());
+        }
+        crate::observability::ops::emit_span(span);
     }
 }
 
@@ -4578,14 +4663,12 @@ impl<'a> GhPrSource<'a> {
                 ));
             }
             let url = format!("{endpoint}?per_page={REVIEW_PER_PAGE}&page={page}");
-            let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left).args([
-                "api",
-                "--include",
-                &url,
-            ]);
+            let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left)
+                .read_class(self.read_class)
+                .args(["api", "--include", &url]);
             let response = included_response(inv.run())?;
-            let batch = crate::comment_trust::parse_listing(response.body.as_bytes())
-                .ok_or_else(|| "listing did not parse".to_string())?;
+            let batch: Vec<Value> = serde_json::from_str(&response.body)
+                .map_err(|_| "listing did not parse".to_string())?;
             let more = response.next_page || batch.len() >= REVIEW_PER_PAGE;
             rows.extend(batch);
             if !more {
@@ -4951,6 +5034,15 @@ impl MarkerFound {
 /// must carry a full 40-hex `sha`.
 #[must_use]
 pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
+    marker_lines(body)
+        .into_iter()
+        .map(|(_, marker)| marker)
+        .collect()
+}
+
+/// The source line of each standalone marker, for readers that must retain
+/// the other verdicts and control records in a trusted comment.
+fn marker_lines(body: &str) -> Vec<(usize, MarkerFound)> {
     let legacy_re = Regex::new(r"^<!--\s*ratify:key=(ee|market)\s+sha=([0-9a-fA-F]{40})\s*-->$")
         .expect("static");
     let ratify_key_re = Regex::new(
@@ -4959,7 +5051,7 @@ pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
     .expect("static");
     let mut out = Vec::new();
     let visible = blank_block_code(body);
-    for (line, visible_line) in body.lines().zip(visible.lines()) {
+    for (index, (line, visible_line)) in body.lines().zip(visible.lines()).enumerate() {
         let after_spaces = line.trim_start_matches(' ');
         // Match original standalone lines only. The mask cannot create one.
         if line != visible_line
@@ -4970,23 +5062,29 @@ pub fn scan_markers(body: &str) -> Vec<MarkerFound> {
         }
         let t = line.trim();
         if let Some(cap) = legacy_re.captures(t) {
-            out.push(MarkerFound {
-                key: wire_key(&cap[1]),
-                sha: cap[2].to_string(),
-                format: MarkerFormat::Legacy,
-                block: None,
-                verdict: None,
-                reviewer: None,
-            });
+            out.push((
+                index,
+                MarkerFound {
+                    key: wire_key(&cap[1]),
+                    sha: cap[2].to_string(),
+                    format: MarkerFormat::Legacy,
+                    block: None,
+                    verdict: None,
+                    reviewer: None,
+                },
+            ));
         } else if let Some(cap) = ratify_key_re.captures(t) {
-            out.push(MarkerFound {
-                key: wire_key(&cap[1]),
-                sha: cap[4].to_string(),
-                format: MarkerFormat::RatifyKey,
-                block: Some(cap[3].to_string()),
-                verdict: Some(cap[2].to_string()),
-                reviewer: Some(cap[5].to_string()),
-            });
+            out.push((
+                index,
+                MarkerFound {
+                    key: wire_key(&cap[1]),
+                    sha: cap[4].to_string(),
+                    format: MarkerFormat::RatifyKey,
+                    block: Some(cap[3].to_string()),
+                    verdict: Some(cap[2].to_string()),
+                    reviewer: Some(cap[5].to_string()),
+                },
+            ));
         }
     }
     out
@@ -5552,7 +5650,17 @@ impl CommentSink for GhCommentSink<'_> {
         &self,
         app: &App,
         review: &super::ratification_app::ReviewPost<'_>,
-    ) -> Result<super::ratification_app::Posted, String> {
+    ) -> Result<super::ratification_app::Posted, PostError> {
+        if !review.repo.eq_ignore_ascii_case(self.nwo)
+            || !crate::write_scope::gate_repo_with(
+                self.root,
+                review.repo,
+                &crate::write_scope::default_gh(),
+                "ratification App review",
+            )
+        {
+            return Err(PostError::WriteScope);
+        }
         super::ratification_app::post(app, review)
     }
 }

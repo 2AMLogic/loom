@@ -364,14 +364,17 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let path = ledger_path(root);
-    let local = workspace.is_some().then(|| {
-        let effective = crate::config_resolver::resolve_effective_config(root);
-        LocalLane {
-            config: Config::from_effective(&effective),
-            apps: ReviewApps::from_effective(&effective),
-            ledger: crate::role_runner::ratification_attempts::load(&path),
-        }
-    });
+    let local = workspace
+        .is_some()
+        .then(|| {
+            let effective = crate::config_resolver::resolve_effective_config(root);
+            Ok::<_, anyhow::Error>(LocalLane {
+                config: Config::from_effective(&effective),
+                apps: ReviewApps::from_effective(&effective).map_err(anyhow::Error::msg)?,
+                ledger: crate::role_runner::ratification_attempts::load(&path),
+            })
+        })
+        .transpose()?;
     let view = AttemptsView {
         path: &path,
         nwo,
@@ -1129,6 +1132,7 @@ mod tests {
             head_sha: HEAD.into(),
             key: "ee".into(),
             token: "approve".into(),
+            session: None,
             text: "## EE-key review: fixture private review text".into(),
             at: at("2026-12-25T18:22:04Z"),
         });

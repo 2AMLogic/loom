@@ -7029,6 +7029,44 @@ fn a_trust_policy_change_rereads_the_cached_thread_markers_and_reviews() {
     assert_eq!(read(&wide), (seen, false));
 }
 
+#[test]
+fn ratification_policy_changes_refresh_derived_markers_at_an_unchanged_revision() {
+    use crate::role_runner::ratification_lane::ReviewApps;
+    use serde_json::json;
+    let repo = ForgeRepo::github(Path::new("."), "example/app-policy-change");
+    let mut row = row(7, &["loom:pr", "loom:blocked"], "", true);
+    row.updated_at = Some("2026-12-03T12:00:00Z".into());
+    row.comments = Some(2);
+    let policy = crate::comment_trust::TrustPolicy::default();
+    let tick = |counts: &str, ee: u64| {
+        let apps = ReviewApps::from_effective(&json!({"ratificationLane": {"reviewApps": {
+            "counts": counts,
+            "ee": {"accountId": ee, "endpoint": "https://app.example/ee"},
+            "market": {"accountId": 3, "endpoint": "https://app.example/market"}
+        }}}));
+        assert!(apps.is_ok());
+        let mut fetched = false;
+        pull_markers(
+            &repo,
+            std::slice::from_ref(&row),
+            &HashMap::new(),
+            3,
+            &marker_policy_key(&policy.digest(), 3, &apps),
+            &policy,
+            |_, _| {
+                fetched = true;
+                Some(TrustedComments::default())
+            },
+        );
+        fetched
+    };
+    assert!(tick("either", 1));
+    assert!(!tick("either", 1));
+    assert!(tick("reviews", 1));
+    assert!(tick("reviews", 2));
+    assert!(!tick("reviews", 2));
+}
+
 /// #17750: the rows carry what the draw's gates read — the issue's own
 /// re-check window (#6685), its `## Affected Files` surface (#9781) and its
 /// open native sub-issues (#11483) — with no forge call beyond the listing.
