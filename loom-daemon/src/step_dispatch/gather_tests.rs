@@ -1289,15 +1289,15 @@ mod held_at_head {
                 PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5),
             )];
             let markers = HashMap::from([(5, pulls[0].markers.clone())]);
-            let inputs = build_inputs(
+            let mut inputs = build_inputs(
                 &rows,
                 pulls,
                 &IssueFacts::default(),
                 RepoInput::default(),
                 HostInput::default(),
             );
+            second_review_at_head(&mut inputs.pulls, &map(HEAD));
             let mut items = step_item::classify(&inputs);
-            second_review_at_head(&mut items, &map(HEAD));
             let checks = hold_at_recorded_head(
                 &mut items,
                 &map(HEAD),
@@ -1372,14 +1372,15 @@ mod held_at_head {
                 let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
                 assert!(marker.retry_protected && marker.newer_hold_input);
                 let heads = map(HEAD);
-                items = step_item::classify(&build_inputs(
+                let mut inputs = build_inputs(
                     &rows,
                     vec![pull_from_row(&rows[0], marker.clone())],
                     &IssueFacts::default(),
                     RepoInput::default(),
                     HostInput::default(),
-                ));
-                second_review_at_head(&mut items, &heads);
+                );
+                second_review_at_head(&mut inputs.pulls, &heads);
+                items = step_item::classify(&inputs);
                 let checks = hold_at_recorded_head(
                     &mut items,
                     &heads,
@@ -1450,15 +1451,16 @@ mod held_at_head {
             let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
             let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
             let markers = HashMap::from([(5, marker.clone())]);
-            let mut items = step_item::classify(&build_inputs(
+            let mut inputs = build_inputs(
                 &rows,
                 vec![pull_from_row(&rows[0], marker)],
                 &IssueFacts::default(),
                 RepoInput::default(),
                 HostInput::default(),
-            ));
+            );
             let heads = map(HEAD);
-            second_review_at_head(&mut items, &heads);
+            second_review_at_head(&mut inputs.pulls, &heads);
+            let mut items = step_item::classify(&inputs);
             let checks =
                 hold_at_recorded_head(&mut items, &heads, &markers, None, &HashSet::new(), |_| {
                     ReviewInputs::from_records(&[])
@@ -1544,48 +1546,90 @@ mod held_at_head {
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {
-        let held_judge = |stage: &str| {
+        let classified = |stage: &str, live: &HashMap<u32, String>| {
             let rows = vec![row(5, &[stage, "loom:blocked"], "", true)];
-            let markers = PullMarkers {
-                champion_hold: true,
-                second_review: Some(step_item::SecondReview {
-                    head: HEAD.to_string(),
-                    exclude_runtimes: vec!["claude".to_string()],
-                }),
-                ..PullMarkers::default()
-            };
-            let pulls = vec![pull_from_row(&rows[0], markers)];
-            let inputs = build_inputs(
+            let pulls = vec![pull_from_row(&rows[0], second_review_markers())];
+            let mut inputs = build_inputs(
                 &rows,
                 pulls,
                 &IssueFacts::default(),
                 RepoInput::default(),
                 HostInput::default(),
             );
-            let items = step_item::classify(&inputs);
-            assert_eq!(items[0].step(), Some(Step::Judge), "{items:?}");
-            items
+            let dropped = second_review_at_head(&mut inputs.pulls, live);
+            (step_item::classify(&inputs).remove(0), dropped)
         };
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &map(&HEAD[..12])), 0);
-        assert_eq!(items[0].step(), Some(Step::Judge));
-        assert!(items[0].second_review.is_some());
-        // The head moved: back to the Champion row, asking for nothing.
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 1);
-        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
-        assert_eq!(items[0].second_review, None);
-        // An unknown head fails closed the same way.
-        let mut items = held_judge("loom:pr");
-        assert_eq!(second_review_at_head(&mut items, &HashMap::new()), 1);
-        assert_eq!(items[0].step(), Some(Step::ChampionHoldReevaluate));
-
+        let (item, dropped) = classified("loom:pr", &map(&HEAD[..12]));
+        assert_eq!((item.step(), dropped), (Some(Step::Judge), 0));
+        assert!(item.second_review.is_some());
+        // The head moved, or is unknown (fail closed): back to the Champion
+        // row, asking for nothing.
+        for live in [map("fedcba9876543210"), HashMap::new()] {
+            let (item, dropped) = classified("loom:pr", &live);
+            assert_eq!((item.step(), dropped), (Some(Step::ChampionHoldReevaluate), 1));
+            assert_eq!(item.second_review, None);
+        }
         // Doctor handed back a new head. The old hold still appears in the
         // thread, but the explicit review request draws a regular Judge.
-        let mut items = held_judge("loom:review-requested");
-        assert_eq!(second_review_at_head(&mut items, &map("fedcba9876543210")), 0);
-        assert_eq!(items[0].step(), Some(Step::Judge));
-        assert_eq!(items[0].second_review, None);
+        let (item, _) = classified("loom:review-requested", &map("fedcba9876543210"));
+        assert_eq!(item.step(), Some(Step::Judge));
+        assert_eq!(item.second_review, None);
+    }
+
+    /// #18005: a linked operator hold admits the second Judge at the approved
+    /// head, and still holds the Champion fallback at a moved or unknown one.
+    #[test]
+    fn a_linked_hold_passes_the_champion_fallback_of_a_second_review() {
+        let classified = |held: bool, body: &str, unverified: bool, live| {
+            let issue_labels: &[&str] = if held { &["loom:operator"] } else { &[] };
+            let rows = vec![
+                row(5, &["loom:pr", "loom:blocked"], body, true),
+                row(42, issue_labels, "", false),
+            ];
+            let mut pulls = vec![pull_from_row(&rows[0], second_review_markers())];
+            pulls[0].linkage_unverified = unverified;
+            let mut inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            second_review_at_head(&mut inputs.pulls, live);
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+        };
+        let at = map(HEAD);
+        let moved = map("fedcba9876543210");
+        let unknown = HashMap::new();
+        for (body, unverified, reason) in [
+            ("Closes #42", false, PassReason::Operator),
+            ("Part of #42", true, PassReason::OperatorLinkUnverified),
+        ] {
+            let item = classified(true, body, unverified, &at);
+            assert_eq!(item.step(), Some(Step::Judge), "{body}: {item:?}");
+            for live in [&moved, &unknown] {
+                let item = classified(true, body, unverified, live);
+                assert_eq!(item.verdict, Verdict::Pass(reason), "{body}: {item:?}");
+                assert_eq!(item.operator_hold_issue, Some(42), "{body}");
+                assert_eq!(item.second_review, None, "{body}");
+                let item = classified(false, body, unverified, live);
+                assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{body}");
+            }
+        }
+    }
+
+    fn second_review_markers() -> PullMarkers {
+        PullMarkers {
+            champion_hold: true,
+            second_review: Some(step_item::SecondReview {
+                head: HEAD.to_string(),
+                exclude_runtimes: vec!["claude".to_string()],
+            }),
+            ..PullMarkers::default()
+        }
     }
 
     fn run(
