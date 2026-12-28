@@ -1533,7 +1533,7 @@ assert_eq incomplete "$(listing 0 '' "$ROWS3")" "changed_files empty -> incomple
 assert_eq incomplete "$(listing 0 many "$ROWS3")" "changed_files not a number -> incomplete"
 # A row the classifier would skip or misread must not count toward the total.
 for row in $'modified\t' $'\t.loom/scripts/tool.sh' $'\t' $'renamed\t\t.loom/scripts/tool.sh' 'modified'; do
-    assert_eq incomplete "$(listing 0 4 "$ROWS3"$'\n'"$row")" "unreadable row ${row@Q} -> incomplete"
+    assert_eq incomplete "$(listing 0 4 "$ROWS3"$'\n'"$row")" "unreadable row $(printf '%q' "$row") -> incomplete"
 done
 pass "resync_pr_listing fails closed on a failed, unreadable, short, long or uncounted listing"
 
