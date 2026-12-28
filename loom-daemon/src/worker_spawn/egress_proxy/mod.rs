@@ -858,8 +858,9 @@ pub fn run_with_proxy(
 
     // #17984: the launch runs under the step's process boundary, so what the
     // harness detaches is adopted here and torn down once it exits.
-    let supervisor =
-        super::step_supervisor::Supervisor::arm(super::sccache_server::shared_server_executable());
+    let supervisor = super::step_boundary(super::step_supervisor::Supervisor::arm(
+        super::sccache_server::shared_server_executable(),
+    ))?;
     let mut child = command.spawn().map_err(|error| LaunchError {
         code: if error.kind() == std::io::ErrorKind::NotFound {
             127

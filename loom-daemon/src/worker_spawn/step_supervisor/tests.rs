@@ -46,8 +46,22 @@ case "${LOOM_TEST_BOUNDARY_TERM:-}" in
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; trap "" TERM; exec sleep 300' _ "$d" &)
         ;;
     spare)
-        mkfifo "$d/server-input"
-        (setsid "$LOOM_TEST_BOUNDARY_SPARE_EXE" -c 'echo "$$" >"$1/orphan.pid"; read -r -t 300 _' _ "$d" <>"$d/server-input" &)
+        # A server, and a compile it runs for another step's client.
+        (SCCACHE_START_SERVER=1 setsid "$LOOM_TEST_BOUNDARY_SPARE_EXE" -c 'echo "$$" >"$1/orphan.pid"
+            env -u SCCACHE_START_SERVER bash -c "while [[ ! -e \$1/compile ]]; do sleep 0.05; done; echo ok >\$1/object" _ "$1" &
+            echo "$!" >"$1/compiler.pid"; wait; exec sleep 300' _ "$d" &)
+        while [[ ! -s "$d/compiler.pid" ]]; do sleep 0.02; done
+        ;;
+    slow-exit)
+        # Outlasts the leftover timeout, waiting without a child process.
+        mkfifo "$d/idle"
+        exec 9<>"$d/idle"
+        trap 'read -r -t 12 -u 9; exit 5' TERM
+        (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
+        ;;
+    stubborn)
+        trap "" TERM
+        (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
         ;;
     *)
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
@@ -413,34 +427,100 @@ fn a_leftover_that_ignores_term_is_killed_after_the_grace() {
     assert!(is_gone(step.orphan), "the leftover was killed, not left behind");
 }
 
-/// AC4 (the shared build cache): the host's shared `sccache` server is the
-/// one thing a teardown never signals. A step that started one leaves it to
-/// the user manager when it ends, where every other step finds it.
+/// AC4 (the shared build cache): neither the shared `sccache` server nor the
+/// compile it is running for someone else is signalled when the step that
+/// started it ends, however `RUSTC_WRAPPER` spells it.
 #[test]
-fn the_shared_sccache_server_outlives_the_step() {
-    let root = tempfile::tempdir().unwrap();
-    // The copied shell can park itself using a builtin. A renamed sleep
-    // on Ubuntu 26.04 is a multicall binary and exits immediately (#13924).
-    let sccache = root.path().join("sccache");
-    std::fs::copy("/bin/bash", &sccache).unwrap();
-    make_executable(&sccache);
-    let mut step = launch(
-        root.path(),
-        "shell",
-        &[
-            ("LOOM_TEST_BOUNDARY_TERM", "spare"),
-            ("LOOM_TEST_BOUNDARY_SPARE_EXE", &sccache.display().to_string()),
-            ("RUSTC_WRAPPER", &sccache.display().to_string()),
-        ],
-    );
-    assert!(step.orphan_is_adopted());
+fn the_shared_sccache_server_and_its_compile_outlive_the_step() {
+    for bare in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        // The copied shell stands in for the server's executable.
+        let sccache = root.path().join("sccache");
+        std::fs::copy("/bin/bash", &sccache).unwrap();
+        make_executable(&sccache);
+        let exe = sccache.display().to_string();
+        let wrapper = if bare { "sccache" } else { &exe };
+        let path = format!("{}:/usr/bin:/bin", root.path().display());
+        let mut step = launch(
+            root.path(),
+            "shell",
+            &[
+                ("LOOM_TEST_BOUNDARY_TERM", "spare"),
+                ("LOOM_TEST_BOUNDARY_SPARE_EXE", &exe),
+                ("RUSTC_WRAPPER", wrapper),
+                ("PATH", &path),
+            ],
+        );
+        assert!(step.orphan_is_adopted());
 
-    step.release();
+        step.release();
+        let status = step.child.as_mut().unwrap().wait().unwrap();
+        assert_eq!(status.code(), Some(7), "{}", driver_log(&step.dir));
+        let (ppid, _) = Step::stat(step.orphan).expect("the server survived its step's end");
+        assert_ne!(ppid, step.supervisor(), "and was left to whatever adopts it next");
+        assert!(step.is_fixture_server(), "the survivor is the fixture's server executable");
+        std::fs::write(step.dir.join("compile"), b"go\n").unwrap();
+        assert!(
+            wait_up_to(|| step.dir.join("object").exists()),
+            "bare={bare}: the server's compile finished after the step ended"
+        );
+    }
+}
+
+/// Cancel a step the way the daemon does, TERM to its group, and wait past
+/// the point where leftovers are given up on.
+fn term_and_outwait(step: &mut Step) {
+    // SAFETY: the group's leader is this test's own live child.
+    unsafe { libc::kill(-i32::try_from(step.pid).unwrap(), libc::SIGTERM) };
+    std::thread::sleep(Duration::from_millis(10_800));
+    assert!(
+        step.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "the launcher reported an exit while its harness was running; {}",
+        driver_log(&step.dir)
+    );
+    assert!(Step::stat(step.harness).is_some());
+}
+
+/// A graceful shutdown longer than the leftover timeout is still reported by
+/// the harness's own status.
+#[test]
+fn a_slow_harness_shutdown_is_waited_for() {
+    let root = tempfile::tempdir().unwrap();
+    let mut step = launch(root.path(), "shell", &[("LOOM_TEST_BOUNDARY_TERM", "slow-exit")]);
+    term_and_outwait(&mut step);
     let status = step.child.as_mut().unwrap().wait().unwrap();
-    assert_eq!(status.code(), Some(7), "{}", driver_log(&step.dir));
-    let (ppid, _) = Step::stat(step.orphan).expect("the server survived its step's end");
-    assert_ne!(ppid, step.supervisor(), "and was left to whatever adopts it next");
-    assert!(step.is_fixture_server(), "the survivor is the fixture's server executable");
+    assert_eq!(status.code(), Some(5), "{}", driver_log(&step.dir));
+    assert!(is_gone(step.orphan));
+}
+
+/// A harness that ignores TERM stays the daemon's to escalate.
+#[test]
+fn a_harness_ignoring_term_is_held_until_the_daemon_kills_the_group() {
+    use std::os::unix::process::ExitStatusExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut step = launch(root.path(), "shell", &[("LOOM_TEST_BOUNDARY_TERM", "stubborn")]);
+    term_and_outwait(&mut step);
+    // SAFETY: as above.
+    unsafe { libc::kill(-i32::try_from(step.pid).unwrap(), libc::SIGKILL) };
+    let status = step.child.as_mut().unwrap().wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert!(wait_up_to(|| Step::stat(step.harness).is_none()));
+}
+
+/// A kernel that refuses the boundary fails the launch; nothing is started.
+#[test]
+fn a_refused_subreaper_starts_no_harness() {
+    let refused =
+        linux::Supervisor::arm_with(None, || Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+    let armed = refused.map(|inner| Some(Supervisor { inner }));
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("started");
+    let mut command = Command::new("touch");
+    command.arg(&marker);
+    let error = crate::worker_spawn::launch_under(armed, command).unwrap_err();
+    assert_eq!(error.code, 126);
+    assert!(error.message.contains("subreaper"), "{}", error.message);
+    assert!(!marker.exists());
 }
 
 /// AC2 and AC4 (cancellation): two steps are active; the first ends through

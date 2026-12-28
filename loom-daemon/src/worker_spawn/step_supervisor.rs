@@ -17,8 +17,9 @@
 //! same pid (the launcher, still the leader of the step's process group),
 //! the harness inherits that group, the scope unit is named exactly as
 //! before, and the harness's exit status — exit code or death by signal —
-//! is passed through unchanged. Elsewhere, and when the kernel refuses the
-//! flag, the launch is the plain `exec` it always was.
+//! is passed through unchanged. Elsewhere the launch is the plain `exec` it
+//! always was. A Linux launch that cannot arm the boundary (the flag, pidfds
+//! or the process table refused) fails: a step is never started without it.
 //!
 //! # Lifecycle of a detached tool child
 //!
@@ -37,10 +38,11 @@
 //!   the backstop. The grace is shorter than the daemon's own 3s watchdog
 //!   cancel grace so the leftovers are gone first.
 //! * One exemption: the host's shared `sccache` server
-//!   ([`super::sccache_server`]) is never signalled and is left to the user
+//!   ([`super::sccache_server`]) and everything below it — the compilers it
+//!   runs for any client — are never signalled and are left to the user
 //!   manager when the step ends. One step starts it for every other; a
 //!   compile another step is running through it must not die with this step
-//!   (#15139, #17211).
+//!   (#15139, #17211). A step's own `sccache` clients are not exempt.
 //! * Orphans of the launch's own preflight, before the harness starts, are
 //!   not the step's: the `sccache --start-server` of
 //!   [`super::sccache_server::ensure`] runs before the flag is set on purpose.
@@ -78,20 +80,23 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// Make the calling launcher the step's child subreaper. `spare` names
-    /// the one executable a teardown never signals (the shared `sccache`).
+    /// the shared `sccache` executable, as a path or a bare name on `PATH`.
     ///
-    /// `None` off Linux, or when the kernel refuses the flag or the process
-    /// table cannot be read: the launch then proceeds unsupervised, as
-    /// before #17984, with the reason on stderr.
-    pub fn arm(spare: Option<PathBuf>) -> Option<Self> {
+    /// `Ok(None)` off Linux, where the launch is a plain `exec`.
+    ///
+    /// # Errors
+    ///
+    /// On Linux, when the kernel refuses the subreaper flag or pidfds, or
+    /// the process table cannot be read. The step must then not start.
+    pub fn arm(spare: Option<PathBuf>) -> anyhow::Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
-            linux::Supervisor::arm(spare).map(|inner| Self { inner })
+            linux::Supervisor::arm(spare).map(|inner| Some(Self { inner }))
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = spare;
-            None
+            Ok(None)
         }
     }
 
@@ -115,9 +120,12 @@ impl Supervisor {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{grace, EX_UNSUPERVISED};
-    use crate::subreaper::{descendants, pass_through, reap, terminal_foreground};
-    use anyhow::Result;
-    use std::path::PathBuf;
+    use crate::subreaper::{
+        become_subreaper, descendants_excluding, pass_through, reap, signal_descendant,
+        terminal_foreground,
+    };
+    use anyhow::{Context, Result};
+    use std::path::{Path, PathBuf};
     use std::process::Child;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::{Duration, Instant};
@@ -145,34 +153,32 @@ mod linux {
     }
 
     impl Supervisor {
-        pub(super) fn arm(spare: Option<PathBuf>) -> Option<Self> {
-            // SAFETY: sets a process attribute and installs handlers that
-            // only store to atomics. exec resets caught signals in the
-            // harness, which does not inherit the subreaper flag either.
+        pub(super) fn arm(spare: Option<PathBuf>) -> Result<Self> {
+            Self::arm_with(spare, become_subreaper)
+        }
+
+        /// [`Self::arm`] with the kernel request injectable.
+        pub(super) fn arm_with(
+            spare: Option<PathBuf>,
+            subreaper: impl FnOnce() -> std::io::Result<()>,
+        ) -> Result<Self> {
+            subreaper().context("cannot become a child subreaper (#17984)")?;
+            // Without a readable process table and pidfds nothing could be
+            // ended later. Signal 0 only checks.
+            descendants_excluding(|_| false).context("cannot read the process table (#17984)")?;
+            #[allow(clippy::cast_possible_wrap)]
+            crate::subreaper::probe_pidfd(std::process::id() as i32)
+                .context("cannot signal by pidfd (#17984)")?;
+            // SAFETY: installs handlers that only store to atomics. exec
+            // resets caught signals in the harness.
             unsafe {
-                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
-                    eprintln!(
-                        "step-supervisor: cannot become a child subreaper ({}); this step runs \
-                         without a process boundary (#17984)",
-                        std::io::Error::last_os_error()
-                    );
-                    return None;
-                }
                 let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
                 for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
                     libc::signal(signal, handler);
                 }
             }
-            // Without a readable process table nothing could be ended later.
-            if let Err(error) = descendants() {
-                eprintln!(
-                    "step-supervisor: cannot read the process table ({error:#}); this step runs \
-                     without a process boundary (#17984)"
-                );
-                return None;
-            }
-            Some(Self {
-                spare: spare.and_then(|path| path.canonicalize().ok()),
+            Ok(Self {
+                spare: spare.and_then(|path| resolve(&path)),
                 grace: grace(),
             })
         }
@@ -196,6 +202,8 @@ mod linux {
             // When what is left was first told to stop.
             let mut stopping: Option<Instant> = None;
             let mut killing = false;
+            // When KILL began to be repeated with the harness already gone.
+            let mut last_resort: Option<Instant> = None;
             loop {
                 let drained = reap(root_pid, &mut status)?;
                 if status.is_some() {
@@ -229,9 +237,13 @@ mod linux {
                         if status.is_some() && self.remaining()?.is_empty() {
                             break;
                         }
-                        let elapsed = since.elapsed();
-                        if elapsed >= self.grace {
-                            if elapsed >= self.grace + KILL_WAIT {
+                        if since.elapsed() >= self.grace {
+                            // Never give up on a live harness: its exit, or
+                            // the daemon's group KILL, ends this loop.
+                            if status.is_some()
+                                && last_resort.get_or_insert_with(Instant::now).elapsed()
+                                    >= KILL_WAIT
+                            {
                                 eprintln!(
                                     "step-supervisor: processes survived SIGKILL, leaving them: {:?}",
                                     self.remaining()?
@@ -250,20 +262,15 @@ mod linux {
                 }
                 std::thread::sleep(POLL);
             }
-            Ok(match status {
-                Some(raw) => pass_through(raw),
-                None => 128 + libc::SIGKILL,
-            })
+            // Both ways out of the loop follow the harness's reap.
+            Ok(status.map_or(EX_UNSUPERVISED, pass_through))
         }
 
-        /// What the step left behind, the spared server aside: the harness
-        /// while it runs, its descendants, and the orphans adopted in its
-        /// place.
+        /// What the step left behind, the spared server and its work aside:
+        /// the harness while it runs, its descendants, and the orphans
+        /// adopted in its place.
         fn remaining(&self) -> Result<Vec<i32>> {
-            Ok(descendants()?
-                .into_iter()
-                .filter(|pid| !self.spared(*pid))
-                .collect())
+            descendants_excluding(|pid| self.spared(pid))
         }
 
         fn signal_tree(&self, signal: i32, root: i32) -> Result<()> {
@@ -273,20 +280,40 @@ mod linux {
                 if signal == libc::SIGKILL && pid == root {
                     continue;
                 }
-                // SAFETY: plain kill(2) on a pid just read below this process.
-                unsafe { libc::kill(pid, signal) };
+                signal_descendant(pid, signal, |pid| self.spared(pid));
             }
             Ok(())
         }
 
         /// Whether `pid` is the host's shared `sccache` server, which one
-        /// step starts for every other (`super::sccache_server`).
+        /// step starts for every other (`super::sccache_server`). The same
+        /// executable also runs the clients; only the server is started with
+        /// `SCCACHE_START_SERVER` in its environment.
         fn spared(&self, pid: i32) -> bool {
             self.spare.as_ref().is_some_and(|exe| {
                 std::fs::read_link(format!("/proc/{pid}/exe"))
                     .is_ok_and(|live| live.as_path() == exe.as_path())
+                    && std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                        environ
+                            .split(|byte| *byte == 0)
+                            .any(|entry| entry.starts_with(b"SCCACHE_START_SERVER="))
+                    })
             })
         }
+    }
+
+    /// The executable `wrapper` runs: a bare name is found on `PATH`, as
+    /// cargo finds it.
+    fn resolve(wrapper: &Path) -> Option<PathBuf> {
+        if wrapper.components().count() == 1 && !wrapper.is_absolute() {
+            let path = std::env::var_os("PATH")?;
+            return std::env::split_paths(&path)
+                .map(|dir| dir.join(wrapper))
+                .find(|candidate| candidate.is_file())?
+                .canonicalize()
+                .ok();
+        }
+        wrapper.canonicalize().ok()
     }
 }
 

@@ -163,11 +163,11 @@ running step on the host down with it.
 So the rule above is enforced, not only stated: nothing a step starts outlives
 it, with one exemption and one limit.
 
-- **The shared `sccache` server is exempt.** One step starts it for the whole
-  host (#15139, #17211). A step's teardown never signals it, and the user
-  manager adopts it when its step ends, exactly as before, so a compile
-  another step is running through it does not die with the step that started
-  the server.
+- **The shared `sccache` server and its compilers are exempt.** One step
+  starts it for the whole host (#15139, #17211). A step's teardown never
+  signals the server or anything below it, and the user manager adopts it when
+  its step ends, exactly as before, so a compile another step is running
+  through it does not die with the step that started the server.
 - **The daemon's SIGKILL is still the last word.** A cancel grace that
   expires before the supervisor has finished ends the supervisor with the
   step's process group, and a leftover that ignored TERM *and* had left the
@@ -175,8 +175,11 @@ it, with one exemption and one limit.
   shorter than the watchdog's own cancel grace so the leftovers are gone
   first; the agent-residue reaper's scope stop (#10802) is the backstop.
 
-Elsewhere (macOS, a host whose kernel refuses the flag) the launch is the
-plain `exec` it always was, and this section does not apply.
+The launcher reports an exit only with the harness's own status: a harness
+that shuts down slowly, or ignores TERM, keeps it alive until the daemon's
+grace decides. On Linux a kernel that refuses the subreaper flag or pidfds
+fails the launch (exit 126). Elsewhere (macOS) the launch is the plain `exec`
+it always was, and this section does not apply.
 
 ## Diagnosing it from the daemon side
 

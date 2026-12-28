@@ -2168,21 +2168,40 @@ fn prepare_worker<'a>(
 /// Linux) the command runs as the root of a supervised tree and this process
 /// exits with its status there; elsewhere it is the plain `exec` it always
 /// was.
-fn launch_root(mut command: Command) -> Result<(), LaunchError> {
+fn launch_root(command: Command) -> Result<(), LaunchError> {
     #[cfg(unix)]
     {
-        let Some(supervisor) =
-            step_supervisor::Supervisor::arm(sccache_server::shared_server_executable())
-        else {
-            return exec(command);
-        };
-        let child = command.spawn().map_err(|error| cannot_launch(error))?;
-        supervisor.run(child, || {})
+        let armed = step_supervisor::Supervisor::arm(sccache_server::shared_server_executable());
+        launch_under(armed, command)
     }
     #[cfg(not(unix))]
     {
         exec(command)
     }
+}
+
+/// [`launch_root`] once the boundary has been asked for.
+#[cfg(unix)]
+fn launch_under(
+    armed: anyhow::Result<Option<step_supervisor::Supervisor>>,
+    mut command: Command,
+) -> Result<(), LaunchError> {
+    let Some(supervisor) = step_boundary(armed)? else {
+        return exec(command);
+    };
+    let child = command.spawn().map_err(cannot_launch)?;
+    supervisor.run(child, || {})
+}
+
+/// A boundary that could not be armed is a launch failure (#17984).
+fn step_boundary(
+    armed: anyhow::Result<Option<step_supervisor::Supervisor>>,
+) -> Result<Option<step_supervisor::Supervisor>, LaunchError> {
+    armed.map_err(|error| LaunchError {
+        code: 126,
+        message: format!("cannot supervise the worker step: {error:#}"),
+        stage: None,
+    })
 }
 
 /// #8506: E2BIG (`os error 7`, "Argument list too long") is a distinct

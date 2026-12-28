@@ -43,24 +43,108 @@ mod linux {
     use anyhow::{Context, Result};
     use std::collections::HashMap;
 
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    /// Make the calling process a child subreaper.
+    pub(crate) fn become_subreaper() -> std::io::Result<()> {
+        // SAFETY: sets a process attribute only.
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A handle on the one process that has `pid` now; a later process that
+    /// reuses the number is not reachable through it.
+    fn pidfd(pid: i32) -> std::io::Result<OwnedFd> {
+        // SAFETY: pidfd_open takes two integers and returns a new descriptor.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        // SAFETY: the descriptor is new and owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    }
+
+    fn send(process: &OwnedFd, signal: i32) -> std::io::Result<()> {
+        // SAFETY: a live pidfd, no siginfo, no flags.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                process.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Whether this kernel lets the caller signal `pid` by pidfd.
+    pub(crate) fn probe_pidfd(pid: i32) -> std::io::Result<()> {
+        send(&pidfd(pid)?, 0)
+    }
+
+    /// Signal `pid` only if it is still below the calling process with no
+    /// `spared` process on the way. The process is pinned first and its
+    /// ancestry read second, so a pid reused since it was listed is never
+    /// signalled. True if the signal was sent.
+    pub(crate) fn signal_descendant(pid: i32, signal: i32, spared: impl Fn(i32) -> bool) -> bool {
+        let Ok(process) = pidfd(pid) else {
+            return false;
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let own = std::process::id() as i32;
+        let mut current = pid;
+        // Bounded: reuse during the walk must not turn it into a cycle.
+        for _ in 0..1024 {
+            if current <= 1 || current == own || spared(current) {
+                return false;
+            }
+            match ppid_of(current) {
+                Some(ppid) if ppid == own => return send(&process, signal).is_ok(),
+                Some(ppid) => current = ppid,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn ppid_of(pid: i32) -> Option<i32> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parse_ppid(&String::from_utf8_lossy(&stat))
+    }
+
     /// Every process below the calling process: its children, those their
     /// children, and every orphan it adopted as a subreaper.
     pub(crate) fn descendants() -> Result<Vec<i32>> {
+        descendants_excluding(|_| false)
+    }
+
+    /// [`descendants`] without the `spared` processes and all below them.
+    pub(crate) fn descendants_excluding(spared: impl Fn(i32) -> bool) -> Result<Vec<i32>> {
         let mut parents = HashMap::new();
         for entry in std::fs::read_dir("/proc").context("reading /proc")? {
             let Some(pid) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) else {
                 continue;
             };
             // A process that ended since the listing has no stat to read.
-            let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            if let Some(ppid) = parse_ppid(&String::from_utf8_lossy(&stat)) {
+            if let Some(ppid) = ppid_of(pid) {
                 parents.insert(pid, ppid);
             }
         }
         #[allow(clippy::cast_possible_wrap)]
-        Ok(below(std::process::id() as i32, &parents))
+        let own = std::process::id() as i32;
+        for pid in below(own, &parents) {
+            if spared(pid) {
+                parents.remove(&pid);
+            }
+        }
+        Ok(below(own, &parents))
     }
 
     /// Reap every exited child, keeping `root`'s wait status in `status`.
@@ -119,7 +203,10 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{descendants, pass_through, reap, terminal_foreground};
+pub(crate) use linux::{
+    become_subreaper, descendants, descendants_excluding, pass_through, probe_pidfd, reap,
+    signal_descendant, terminal_foreground,
+};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -139,6 +226,22 @@ mod tests {
         let mut found = below(2, &table);
         found.sort_unstable();
         assert_eq!(found, [3, 4]);
+    }
+
+    #[test]
+    fn only_an_unspared_descendant_is_signalled() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: reads this process's parent pid.
+        let parent = unsafe { libc::getppid() };
+        assert!(!super::signal_descendant(parent, 0, |_| false), "not below us");
+        assert!(!super::signal_descendant(pid, libc::SIGKILL, |p| p == pid));
+        assert!(super::signal_descendant(pid, libc::SIGKILL, |_| false));
+        child.wait().unwrap();
+        assert!(!super::signal_descendant(pid, 0, |_| false), "reaped");
     }
 
     #[test]
