@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
@@ -20,6 +21,8 @@ use tempfile::TempDir;
 
 use super::git::{resync_message, WORKTREE_PREFIX};
 use super::*;
+use crate::alerts::ledger::Ledger;
+use crate::alerts::State;
 use crate::fleet_store::resync_claim::test_support::{FakeRefForge, Fault, Shared};
 use crate::fleet_store::resync_claim::{claim_message, CLAIM_REF};
 use crate::fleet_sync::workspace_resync::waiver::Waived;
@@ -1604,6 +1607,427 @@ fn a_merged_resync_pull_request_makes_the_repo_current_and_clears_the_alert() {
     assert!(host.memory.borrow().backoff.is_empty(), "the alert's backoff is gone");
 }
 
+// ----------------------------------------------------------------------------
+// A backoff ends when the clone's own origin/<default> shows nothing owed
+// (#18014)
+// ----------------------------------------------------------------------------
+
+const PROTECTED: &str = "resync.branch-protection";
+
+/// A ledger fed each finished pass, and every `(rule, state)` it published.
+type Published = Arc<Mutex<Vec<(String, State)>>>;
+
+fn alert_ledger() -> (Ledger, Published) {
+    let seen: Published = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    (Ledger::at(None, move |a| sink.lock().unwrap().push((a.rule, a.state))), seen)
+}
+
+/// Fold `pass` into `ledger` as the daemon does after a pass, and return
+/// everything the ledger has published so far.
+fn fold(
+    ledger: &mut Ledger,
+    seen: &Published,
+    host: &Host<'_>,
+    pass: &WorkspacePass,
+) -> Vec<(String, State)> {
+    super::loom_ui::fold(ledger, &host.memory.borrow(), pass);
+    seen.lock().unwrap().clone()
+}
+
+/// A host whose push was refused and left resync pull request #1 open: the
+/// Critical alert is raised, and the backoff runs to the returned instant.
+fn stranded<'f>(fx: &'f Fixture, name: &'static str) -> (Host<'f>, WorkspacePass, DateTime<Utc>) {
+    refuse_main_only(fx);
+    let host = Host::new(fx, name);
+    let stale = fx.origin_head();
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(pass.alerts.len(), 1, "{pass:?}");
+    let until = t0() + ChronoDuration::hours(6);
+    {
+        let memory = host.memory.borrow();
+        let b = &memory.backoff[&host.root];
+        assert_eq!(
+            (b.kind, b.failures, b.next_attempt, b.pr_open),
+            (FailureKind::Protected, 1, until, true)
+        );
+        assert_eq!(b.commit.as_deref(), Some(stale.as_str()), "found at the stale commit");
+    }
+    (host, pass, until)
+}
+
+/// The merge queue has landed: the rule is lifted, and this host's resync
+/// branch and pull request are gone.
+fn landed(fx: &Fixture) {
+    let branch = format!("refs/heads/chore/loom-resync-v{RUNNING}");
+    git(&fx.origin, &["update-ref", "-d", &branch]);
+    fx.forge.pulls.borrow_mut().clear();
+    fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+}
+
+/// Resync pull request #1 merges: main gains the resync commit.
+fn merge_resync_pr(fx: &Fixture) -> String {
+    let branch = format!("refs/heads/chore/loom-resync-v{RUNNING}");
+    let sha = git(&fx.origin, &["rev-parse", &branch]);
+    landed(fx);
+    git(&fx.seed, &["fetch", "--quiet", "origin", "--", &sha]);
+    git(&fx.seed, &["merge", "--quiet", "--ff-only", &sha]);
+    git(&fx.seed, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]);
+    sha
+}
+
+/// A newer host resyncs the default branch to `version`, whose files need
+/// `requires`.
+fn newer_host_resyncs(fx: &Fixture, version: &str, requires: &str) -> String {
+    landed(fx);
+    let payload = Payload::from_defaults(
+        fx.new_defaults.clone(),
+        Stamp {
+            version: v(version),
+            commit: Some("b".repeat(40)),
+            requires_daemon: requires.to_string(),
+            release_build: true,
+        },
+    );
+    fx.push_from_seed("resync by a newer host", |seed| {
+        let outcome = resync_workspace_with(&payload, seed).unwrap();
+        assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    });
+    fx.origin_head()
+}
+
+/// The clone's own `origin/main` comes to show what landed on the remote:
+/// what the checkout step's fetch does, as it goes on asking a repo whose
+/// push was refused.
+fn origin_main_shows(host: &Host<'_>) -> String {
+    git(
+        &host.root,
+        &[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    git(&host.root, &["rev-parse", "refs/remotes/origin/main"])
+}
+
+/// What the backoff stands at: failures, deadline, kind, and the open PR.
+fn standing(host: &Host<'_>) -> (u32, DateTime<Utc>, FailureKind, bool) {
+    let memory = host.memory.borrow();
+    let b = &memory.backoff[&host.root];
+    (b.failures, b.next_attempt, b.kind, b.pr_open)
+}
+
+#[test]
+fn a_merged_resync_pull_request_ends_the_backoff_inside_the_window_from_the_clone_alone() {
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    assert_eq!(fold(&mut ledger, &seen, &host, &first), [(PROTECTED.to_string(), State::Open)]);
+    let queries = host.heads.requests.get();
+    let calls = fx.forge.calls.borrow().len();
+
+    // The PR merges, and the clone's own origin/main shows it.
+    let merged = merge_resync_pr(&fx);
+    host.advance(INTERVAL);
+    assert!(host.now.get() < until, "still inside the backoff");
+    assert_eq!(origin_main_shows(&host), merged);
+
+    // The next pass reports the repo's new state, and the backoff is over,
+    // with no head query, ls-remote, fetch, claim or pull request.
+    let mut pass = None;
+    let logs = crate::test_log_capture::capture_logs(|| pass = Some(host.pass()));
+    let pass = pass.unwrap();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W0, "{report:?}");
+    assert_eq!(report.reason, None, "{report:?}");
+    assert_eq!(network(&pass), (0, 0, 0), "no head query, ls-remote or fetch");
+    assert_eq!(host.heads.requests.get(), queries, "the forge was not asked");
+    assert_eq!(fx.forge.calls.borrow().len(), calls, "no claim");
+    assert!(fx.forge.pulls.borrow().is_empty(), "no pull request");
+    assert!(pass.alerts.is_empty());
+    assert!(host.memory.borrow().backoff.is_empty(), "{pass:?}");
+    assert_eq!(
+        fold(&mut ledger, &seen, &host, &pass),
+        [
+            (PROTECTED.to_string(), State::Open),
+            (PROTECTED.to_string(), State::Resolved)
+        ]
+    );
+    let said: Vec<_> = logs
+        .iter()
+        .filter(|(_, m)| m.contains("the backoff is over"))
+        .collect();
+    assert_eq!(said.len(), 1, "{logs:?}");
+    assert_eq!(said[0].0, log::Level::Info, "{logs:?}");
+    assert!(said[0].1.contains(&merged[..12]), "{logs:?}");
+
+    // It stays current, at the one head query every pass costs.
+    host.advance(INTERVAL);
+    let again = host.pass();
+    assert_eq!(only(&again).state, WState::W0);
+    assert_eq!(network(&again), (1, 0, 0));
+    assert!(host.memory.borrow().backoff.is_empty());
+    assert_eq!(fold(&mut ledger, &seen, &host, &again).len(), 2, "nothing flaps");
+}
+
+#[test]
+fn a_merged_resync_of_a_newer_release_ends_the_backoff_inside_the_window_and_after_it() {
+    for (requires, state, name) in [
+        ("0.19.772", WState::RepoAhead, "repo-ahead"),
+        ("0.19.900", WState::W4, "W4"),
+    ] {
+        // Inside the backoff: this host (0.19.880) owes a repo that a newer
+        // host resynced to 0.19.890 nothing, so the failure is over.
+        let fx = Fixture::new(STALE);
+        let (host, first, until) = stranded(&fx, "host-a");
+        let (mut ledger, seen) = alert_ledger();
+        assert_eq!(fold(&mut ledger, &seen, &host, &first).len(), 1);
+        let calls = fx.forge.calls.borrow().len();
+        let merged = newer_host_resyncs(&fx, "0.19.890", requires);
+        host.advance(INTERVAL);
+        assert!(host.now.get() < until, "{name}: still inside the backoff");
+        assert_eq!(origin_main_shows(&host), merged);
+        let pass = host.pass();
+        let report = only(&pass);
+        assert_eq!(report.state, state, "{name}: {report:?}");
+        assert_eq!(report.installed.as_deref(), Some("0.19.890"), "{name}: {report:?}");
+        assert_eq!(network(&pass), (0, 0, 0), "{name}: no head query, ls-remote or fetch");
+        assert_eq!(fx.forge.calls.borrow().len(), calls, "{name}: no claim");
+        assert!(host.memory.borrow().backoff.is_empty(), "{name}: {pass:?}");
+        assert_eq!(
+            fold(&mut ledger, &seen, &host, &pass),
+            [
+                (PROTECTED.to_string(), State::Open),
+                (PROTECTED.to_string(), State::Resolved)
+            ],
+            "{name}"
+        );
+
+        // After the backoff too: the clone has not fetched, so the pass does.
+        let fx = Fixture::new(STALE);
+        let (host, first, until) = stranded(&fx, "host-b");
+        let (mut ledger, seen) = alert_ledger();
+        assert_eq!(fold(&mut ledger, &seen, &host, &first).len(), 1);
+        let merged = newer_host_resyncs(&fx, "0.19.890", requires);
+        host.now.set(until + ChronoDuration::seconds(1));
+        let pass = host.pass();
+        let report = only(&pass);
+        assert_eq!(report.state, state, "{name}: {report:?}");
+        assert_eq!(network(&pass), (1, 0, 1), "{name}: one head query, one fetch");
+        assert_eq!(git(&host.root, &["rev-parse", "refs/remotes/origin/main"]), merged);
+        assert!(host.memory.borrow().backoff.is_empty(), "{name}: {pass:?}");
+        assert_eq!(
+            fold(&mut ledger, &seen, &host, &pass),
+            [
+                (PROTECTED.to_string(), State::Open),
+                (PROTECTED.to_string(), State::Resolved)
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_unmoved_default_branch_leaves_the_backoff_and_its_alert_as_they_were() {
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stood = standing(&host);
+    let first_reason = reason(only(&first)).to_string();
+    let calls = fx.forge.calls.borrow().len();
+    let queries = host.heads.requests.get();
+    for minutes in [1i64, 30, 359] {
+        host.now.set(t0() + ChronoDuration::minutes(minutes));
+        assert!(host.now.get() < until, "still inside the backoff");
+        let pass = host.pass();
+        assert_eq!(only(&pass).state, WState::W1, "{pass:?}");
+        assert_eq!(reason(only(&pass)), first_reason, "{pass:?}");
+        assert_eq!(network(&pass), (0, 0, 0));
+        assert_eq!(standing(&host), stood, "{pass:?}");
+        assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 1, "still open: nothing flaps");
+    }
+    assert_eq!(host.heads.requests.get(), queries);
+    assert_eq!(fx.forge.calls.borrow().len(), calls);
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+}
+
+#[test]
+fn a_default_branch_that_moved_to_a_still_stale_commit_keeps_the_backoff_and_its_alert() {
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stood = standing(&host);
+    let first_reason = reason(only(&first)).to_string();
+    let found_at = host.memory.borrow().backoff[&host.root].commit.clone();
+    let calls = fx.forge.calls.borrow().len();
+
+    // Someone lands unrelated work; the clone's origin/main shows it.
+    fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+    fx.push_from_seed("unrelated work", |seed| write(&seed.join("src.txt"), "x\n"));
+    host.advance(INTERVAL);
+    let moved = origin_main_shows(&host);
+    assert_ne!(Some(moved.as_str()), found_at.as_deref(), "the branch moved");
+    assert!(host.now.get() < until, "still inside the backoff");
+
+    // Still stale at the new commit: the backoff paces the retry as before.
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert_eq!(reason(report), first_reason, "{report:?}");
+    assert_eq!(report.commit.as_deref(), found_at.as_deref(), "the finding it backs off from");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert_eq!(standing(&host), stood);
+    assert_eq!(fx.forge.calls.borrow().len(), calls, "no claim, no push");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second pull request");
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 1, "the alert stays open");
+    // The new commit was read, so its verdict is kept for after the backoff.
+    assert_eq!(host.memory.borrow().verdicts[&host.root].commit, moved);
+}
+
+#[test]
+fn an_interrupted_newer_resync_on_the_default_branch_is_no_completed_merge() {
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stood = standing(&host);
+    let calls = fx.forge.calls.borrow().len();
+
+    // `repo-ahead`, but a newer daemon's resync that did not finish: its
+    // files are a mix of two releases, so the PR may still be unmerged.
+    fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+    let interrupted = metadata("0.19.800", Some("0.19.772")).replacen(
+        "{\n",
+        "{\n  \"resync_pending\": \"0.19.890\",\n",
+        1,
+    );
+    fx.push_from_seed("interrupted resync", |seed| {
+        write(&seed.join(INSTALL_METADATA_PATH), &interrupted)
+    });
+    host.advance(INTERVAL);
+    origin_main_shows(&host);
+    assert!(host.now.get() < until, "still inside the backoff");
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "the remembered finding: {report:?}");
+    assert!(reason(report).starts_with("backoff until "), "{report:?}");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert_eq!(standing(&host), stood);
+    assert_eq!(fx.forge.calls.borrow().len(), calls);
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 1, "the alert stays open");
+}
+
+#[test]
+fn a_pass_that_cannot_classify_the_moved_default_branch_keeps_the_alert() {
+    // The commit origin/main moved to has metadata this daemon cannot read.
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stood = standing(&host);
+    let calls = fx.forge.calls.borrow().len();
+    fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+    fx.push_from_seed("broken metadata", |seed| {
+        write(&seed.join(INSTALL_METADATA_PATH), "{ not json")
+    });
+    host.advance(INTERVAL);
+    origin_main_shows(&host);
+    assert!(host.now.get() < until, "still inside the backoff");
+    let pass = host.pass();
+    assert_eq!(only(&pass).state, WState::W1, "the remembered finding: {pass:?}");
+    assert!(reason(only(&pass)).starts_with("backoff until "), "{pass:?}");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert_eq!(standing(&host), stood);
+    assert_eq!(fx.forge.calls.borrow().len(), calls);
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 1, "the alert stays open");
+
+    // Or this host cannot classify anything: a non-release build.
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-b");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stood = standing(&host);
+    merge_resync_pr(&fx);
+    host.advance(INTERVAL);
+    origin_main_shows(&host);
+    assert!(host.now.get() < until, "still inside the backoff");
+    let pass = host.pass_with(Mode::Write, &|| Err(NotCurrent::NotAReleaseBuild), None);
+    assert_eq!(only(&pass).state, WState::W1, "the remembered finding: {pass:?}");
+    assert!(reason(only(&pass)).contains("backoff until "), "{pass:?}");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert_eq!(standing(&host), stood);
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 1, "the alert stays open");
+}
+
+#[test]
+fn a_host_that_may_not_write_still_notices_the_merge() {
+    // `fleet.autoApply` off: the pass runs in Check mode.
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let merged = merge_resync_pr(&fx);
+    host.advance(INTERVAL);
+    assert!(host.now.get() < until, "still inside the backoff");
+    assert_eq!(origin_main_shows(&host), merged);
+    let pass = host.pass_with(Mode::Check, &|| Ok(()), None);
+    assert!(!pass.online);
+    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert!(host.memory.borrow().backoff.is_empty(), "{pass:?}");
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 2, "resolved");
+
+    // Paused: a Write pass whose gate refuses.
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-b");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let merged = merge_resync_pr(&fx);
+    host.advance(INTERVAL);
+    assert!(host.now.get() < until, "still inside the backoff");
+    assert_eq!(origin_main_shows(&host), merged);
+    let pass = host.pass_with(Mode::Write, &|| Err(NotCurrent::Draining), None);
+    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
+    assert_eq!(network(&pass), (0, 0, 0));
+    assert!(host.memory.borrow().backoff.is_empty(), "{pass:?}");
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 2, "resolved");
+}
+
+#[test]
+fn the_checkout_step_is_what_shows_the_merge_to_a_backed_off_resync() {
+    // The resync half asks nothing of a backed-off repo; the checkout half
+    // goes on asking it, so the clone's origin/main shows the merge and the
+    // next resync pass, with no request of its own, ends the backoff.
+    let fx = Fixture::new(STALE);
+    let (host, first, until) = stranded(&fx, "host-a");
+    let (mut ledger, seen) = alert_ledger();
+    fold(&mut ledger, &seen, &host, &first);
+    let stale = fx.origin_head();
+    let merged = merge_resync_pr(&fx);
+    assert_ne!(merged, stale);
+    assert_eq!(git(&host.root, &["rev-parse", "refs/remotes/origin/main"]), stale);
+
+    let step = online::checkout_after(&first, &host.root);
+    assert_eq!((step.probes, step.fetches), (1, 1), "{step:?}");
+    assert_eq!(git(&host.root, &["rev-parse", "refs/remotes/origin/main"]), merged);
+
+    host.advance(INTERVAL);
+    let pass = host.pass();
+    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
+    assert_eq!(network(&pass), (0, 0, 0), "the resync half asked nothing");
+    assert!(host.memory.borrow().backoff.is_empty(), "{pass:?}");
+    assert_eq!(fold(&mut ledger, &seen, &host, &pass).len(), 2, "resolved");
+    assert!(host.now.get() < until);
+}
+
 #[test]
 fn other_failures_double_the_backoff_and_alert_on_the_third() {
     assert_eq!(Memory::delay(INTERVAL, 1), Duration::from_secs(60));
@@ -1789,6 +2213,7 @@ fn status_shows_each_workspace_and_an_old_snapshot_still_reads() {
                 reason: Some("claim held by host-b since 2026-10-08T12:00:00Z".to_string()),
                 hold: None,
                 refusal: None,
+                commit: None,
             },
             WorkspaceReport {
                 root: PathBuf::from("/src/lib"),
@@ -1799,6 +2224,7 @@ fn status_shows_each_workspace_and_an_old_snapshot_still_reads() {
                 reason: None,
                 hold: None,
                 refusal: None,
+                commit: None,
             },
         ],
         ..WorkspacePass::default()

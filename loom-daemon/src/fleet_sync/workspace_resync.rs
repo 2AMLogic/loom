@@ -80,6 +80,19 @@
 //! credential may not read it) is that repo's failure: it backs off and
 //! alerts on its own as `repo-access`, and never counts as an outage.
 //!
+//! # A backoff ends when nothing is owed (#18014)
+//!
+//! A failure backs its repo off, and nothing asks that remote again before
+//! the backoff ends. What ends one early is the repo owing this host
+//! nothing: current (`W0`), or in a state this host never writes to (`W4`,
+//! repo-ahead). That is read off the clone's own `origin/<default>`, with no
+//! request: the checkout step goes on fetching a repo whose push was
+//! refused, so a resync pull request that merged shows there first and is
+//! noticed on the next pass, not six hours later. The one repo-ahead state
+//! that is no completed merge, an interrupted newer resync, keeps the
+//! backoff. So does a default branch that moved to a commit where the repo
+//! is still stale: the backoff paces that retry as before.
+//!
 //! # Only from H0, only an official release build
 //!
 //! [`host_gate`] decides whether this host may claim or write at all. It is
@@ -242,6 +255,12 @@ pub struct WorkspaceReport {
     /// snapshot.
     #[serde(skip)]
     pub refusal: Option<ResyncRefusal>,
+    /// The default-branch commit this report was read at; `None` when none
+    /// was. A failure is recorded against it, so a later pass can tell
+    /// whether the clone's `origin/<default>` has moved since. Not part of
+    /// the snapshot.
+    #[serde(skip)]
+    pub commit: Option<String>,
 }
 
 /// A failure that needs a person: published on [`ALERT_TOPIC`].
@@ -787,6 +806,7 @@ fn report_for(root: &Path) -> WorkspaceReport {
         reason: None,
         hold: None,
         refusal: None,
+        commit: None,
     }
 }
 
@@ -865,7 +885,9 @@ fn record_failure_at(
 /// could be resynced: its repo, default branch and the commit that was read.
 /// The third says classification skipped the workspace because an earlier
 /// failure is still in backoff (#17451): nothing was tried for it this pass,
-/// and the report carries that failure's detail.
+/// and the report carries that failure's detail. A backoff that ends here,
+/// on the clone's own ref having moved ([`in_backoff`]), does not count as
+/// one (#18014): the workspace was classified afresh.
 fn classify(
     env: &Env<'_>,
     root: &Path,
@@ -915,18 +937,17 @@ fn classify(
     // A resync that was killed leaves its worktree behind. One pass runs at a
     // time and one daemon per host, so none is in use now.
     git::clean_stale_worktrees(root);
-    if let Some(b) = memory.backoff.get(root) {
-        if b.next_attempt > (env.clock)() {
-            // The whole finding the failure interrupted, not only its state:
-            // the hold's demand and detail come from these (#10719).
-            report.state = b.state;
-            report.installed.clone_from(&b.installed);
-            report.requires_daemon.clone_from(&b.requires_daemon);
-            report.refusal.clone_from(&b.refusal);
-            report.reason =
-                Some(format!("backoff until {}: {}", stamp(b.next_attempt), b.last_error));
-            return (report, None, true);
-        }
+    if let Some(b) = memory
+        .backoff
+        .get(root)
+        .filter(|b| b.next_attempt > (env.clock)())
+        .cloned()
+    {
+        let found = in_backoff(env, root, &nwo, gate, &b, memory, scan);
+        return match found {
+            Some(current) => (current, None, false),
+            None => (backed_off(root, &nwo, &b), None, true),
+        };
     }
     // A pass that has stopped asking (three remotes in a row did not answer)
     // classifies the rest from what their clones hold.
@@ -940,6 +961,11 @@ fn classify(
             // still be refused where the forge's query is not.
             if answered && found.is_none() {
                 memory.clear_refused(root);
+            }
+            // A repo with nothing owed to this host has nothing left to back
+            // off from (#18014): a merged resync, or a newer host's.
+            if nothing_owed(&report) {
+                memory.backoff.remove(root);
             }
             (report, found.map(|(branch, commit)| (nwo, branch, commit)), false)
         }
@@ -985,6 +1011,72 @@ fn classify(
             (report, None, false)
         }
     }
+}
+
+/// The report for a workspace whose failure is still in backoff: the whole
+/// finding the failure interrupted, not only its state. The hold's demand
+/// and detail come from these (#10719).
+fn backed_off(root: &Path, nwo: &str, b: &memory::Backoff) -> WorkspaceReport {
+    let mut report = report_for(root);
+    report.repo = Some(nwo.to_string());
+    report.state = b.state;
+    report.installed.clone_from(&b.installed);
+    report.requires_daemon.clone_from(&b.requires_daemon);
+    report.refusal.clone_from(&b.refusal);
+    report.commit.clone_from(&b.commit);
+    report.reason = Some(format!("backoff until {}: {}", stamp(b.next_attempt), b.last_error));
+    report
+}
+
+/// A workspace in backoff, read again from its clone (#18014). The remote
+/// is not asked: the head check left the repo out and nothing here fetches.
+/// But for a failure whose remote still answers reads, the checkout step
+/// goes on fetching the repo, so the clone's own `origin/<default>` may have
+/// moved since the failure: a resync pull request that merged shows there
+/// first. When it has moved, and nothing is owed at the commit it shows, the
+/// backoff is over and the repo's new state is returned; `memory` keeps that
+/// verdict either way. `None` when the backoff stands: the ref has not
+/// moved, the repo is still stale there, or this pass could not classify it.
+fn in_backoff(
+    env: &Env<'_>,
+    root: &Path,
+    nwo: &str,
+    gate: std::result::Result<(), NotCurrent>,
+    b: &memory::Backoff,
+    memory: &mut Memory,
+    scan: &mut Scan,
+) -> Option<WorkspaceReport> {
+    if !b.kind.remote_answers() || b.commit.is_none() {
+        return None;
+    }
+    let mut current = report_for(root);
+    current.repo = Some(nwo.to_string());
+    if classify_head(env, root, gate, memory, scan, Asked::No, &mut current).is_err() {
+        return None;
+    }
+    if current.commit.as_deref() == b.commit.as_deref() || !nothing_owed(&current) {
+        return None;
+    }
+    memory.backoff.remove(root);
+    let at = current.commit.as_deref().map_or("?", w2::short);
+    log::info!(
+        "workspace_resync: {nwo}: the backoff is over: origin's default branch moved to {at}, \
+         where the repo is {}",
+        current.state.as_str()
+    );
+    Some(current)
+}
+
+/// Is nothing owed to `report`'s repo by this host: it is current, or in a
+/// state this host never writes to. A failure has nothing left to back off
+/// from, whatever kind it was (#18014). Not that: a repo this pass could not
+/// classify or skipped, a stale one, and the one repo-ahead state that is no
+/// completed merge, an interrupted newer resync
+/// ([`ResyncRefusal::PendingAheadOfDaemon`]), whose files are a mix of two
+/// releases.
+fn nothing_owed(report: &WorkspaceReport) -> bool {
+    matches!(report.state, WState::W0 | WState::W4 | WState::RepoAhead)
+        && !matches!(report.refusal, Some(ResyncRefusal::PendingAheadOfDaemon { .. }))
 }
 
 /// The part of [`classify`] that can fail: take the default branch's head
@@ -1074,10 +1166,7 @@ fn classify_head(
     if evaluate(env, root, &branch, &commit, gate, report)? {
         memory.settle(root, &branch, &commit, &version, report);
     }
-    if report.state == WState::W0 {
-        // A repo that reached W0 has nothing left to back off from.
-        memory.backoff.remove(root);
-    }
+    report.commit = Some(commit.clone());
     let stale = matches!(report.state, WState::W1 | WState::W3);
     Ok(stale.then_some((branch, commit)))
 }

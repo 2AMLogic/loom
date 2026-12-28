@@ -40,6 +40,11 @@ pub(super) struct Backoff {
     /// The failure is a refused push whose resync pull request is open: the
     /// repo stays stale until someone merges it, so the alert is Critical.
     pub(super) pr_open: bool,
+    /// The default-branch commit the workspace was read at when it failed,
+    /// as the clone's `origin/<default>` then showed it; `None` when none
+    /// was read. While the backoff stands, that ref moving is the one thing
+    /// looked for (#18014).
+    pub(super) commit: Option<String>,
 }
 
 /// What a workspace was found to be at one default-branch commit, for one
@@ -69,6 +74,7 @@ impl Verdict {
         report.requires_daemon.clone_from(&self.requires_daemon);
         report.reason.clone_from(&self.reason);
         report.refusal.clone_from(&self.refusal);
+        report.commit = Some(self.commit.clone());
     }
 }
 
@@ -86,6 +92,17 @@ pub(super) enum FailureKind {
     Refused,
     /// Anything else.
     Other,
+}
+
+impl FailureKind {
+    /// The remote still serves this repo's reads, so the checkout step goes
+    /// on fetching it ([`Memory::remotes_backed_off`] leaves it out) and the
+    /// clone's `origin/<default>` can move while the backoff stands. A
+    /// remote that did not answer, or refused the repo, is not asked, so
+    /// nothing there moves.
+    pub(super) fn remote_answers(self) -> bool {
+        matches!(self, Self::Protected | Self::Other)
+    }
 }
 
 /// A network outage as the host sees it. It lasts from the first remote that
@@ -174,6 +191,7 @@ impl Memory {
                 refusal: report.refusal.clone(),
                 kind,
                 pr_open: false,
+                commit: report.commit.clone(),
             },
         );
         let alerts = match kind {
@@ -286,10 +304,9 @@ impl Memory {
         roots
             .iter()
             .filter(|root| {
-                self.backoff.get(*root).is_some_and(|b| {
-                    b.next_attempt > now
-                        && matches!(b.kind, FailureKind::Unreachable | FailureKind::Refused)
-                })
+                self.backoff
+                    .get(*root)
+                    .is_some_and(|b| b.next_attempt > now && !b.kind.remote_answers())
             })
             .cloned()
             .collect()

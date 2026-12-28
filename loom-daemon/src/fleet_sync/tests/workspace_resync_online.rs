@@ -11,7 +11,7 @@ use super::*;
 use crate::fleet_sync::checkout_ff::{self, Stepped};
 
 /// The checkout step after `pass`, over `root` alone, with fresh memory.
-fn checkout_after(pass: &WorkspacePass, root: &Path) -> checkout_ff::CheckoutPass {
+pub(super) fn checkout_after(pass: &WorkspacePass, root: &Path) -> checkout_ff::CheckoutPass {
     let memory = Mutex::new(checkout_ff::Memory::default());
     let roots = || vec![root.to_path_buf()];
     let began = Instant::now();

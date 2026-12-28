@@ -272,7 +272,9 @@ pub(super) fn attempt(
         Ok(Done::PrOpen(number, url, rule)) => {
             // Still `Protected`: the repo is not current until the PR merges,
             // so the alert stays raised and the 6 h backoff paces the next
-            // look. W0 clears both.
+            // look. A state this host owes nothing in (W0, W4, repo-ahead)
+            // clears both, as soon as the clone's `origin/<default>` shows
+            // the merge (#18014); it need not wait the backoff out.
             let pr = number.map_or(url.clone(), |n| format!("#{n} {url}"));
             let installed = report.installed.as_deref().unwrap_or("unknown");
             let detail = format!(
@@ -357,7 +359,7 @@ fn fail_attempt(
     record_failure(env, report, kind, &detail, memory, &mut scan.alerts);
 }
 
-fn short(commit: &str) -> &str {
+pub(super) fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 

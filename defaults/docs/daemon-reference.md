@@ -2185,7 +2185,10 @@ cannot work with this daemon. The checkout copy is
 - **A workspace in backoff stays what it was found to be.** A `W4` workspace
   whose remote starts failing is reported from its backoff with the same
   `requires_daemon`, so its roll demand and the versions in its hold do not
-  change while the remote is down.
+  change while the remote is down. What does change it is the clone's own
+  `origin/<default>` moving to a commit where this host owes the repo nothing
+  (`W0`, `W4`, `repo-ahead`): then the backoff is over and the repo is
+  reported, and its alert resolved, from that commit.
 - **The roll.** The highest version a `daemon-too-old` copy asks for is the
   host's repo-ahead demand. The self-update loop treats it like the fleet
   floor: the target is the newest release at or above it, pinned to the exact
@@ -2294,10 +2297,21 @@ versions: a host never installs a version older than the repo's.
 | branch moved | re-read and retried once, then next tick |
 | host left H0, or the claim was taken over, before the claim or the push | abandoned, no push; not a failure |
 | already resynced to this version | `resync-loop`: no push, one alert per repo and version |
-| branch protection or a ruleset refused the push | backoff of 6h; one alert per repo, then logged only |
+| branch protection or a ruleset refused the push | backoff of 6h; one alert per repo, then logged only. The backoff ends on the first pass after the clone's own `origin/<default>` shows the repo owes this host nothing (the resync pull request merged: `W0`, `W4` or `repo-ahead`), read with no request |
 | a remote or the forge did not answer | backoff for that repo, no alert for it; one `network` alert for the host per outage, from the third failing pass |
 | the forge or the remote refuses one repo (deleted, renamed, or the credential may not read it) | backoff for that repo and a `repo-access` alert from the third in a row; never counted as an outage |
-| any other failure | backoff from one sync interval, doubling, capped at 6h; alert from the third in a row |
+| any other failure | backoff from one sync interval, doubling, capped at 6h; alert from the third in a row. Ends early the same way when the clone's `origin/<default>` shows nothing owed |
+
+Whatever the kind, a backoff ends once the repo owes this host nothing: it is
+current (`W0`), or in a state this host never writes to (`W4`, `repo-ahead`).
+While the backoff stands, that is read off the clone's own `origin/<default>`
+only. A remote that still answers reads (a refused push, any other failure)
+keeps being fetched by the checkout step, so a merge lands in that ref without
+the resync asking; one that did not answer or refused the repo is asked by
+neither half. A default branch that has not moved, or has moved to a commit
+where the repo is still stale, leaves the backoff, its deadline and its alert
+as they were; so does an interrupted newer resync (`repo-ahead`, but no
+completed merge) and a pass that cannot classify the repo.
 
 Alerts are logged at `error` and published on the event bus as
 `fleet_sync.workspace_resync`. The cache, the backoff and the alert-once marks

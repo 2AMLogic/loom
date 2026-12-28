@@ -3,9 +3,9 @@
 //!
 //! | Rule | Key | Open while | Resolved by |
 //! |---|---|---|---|
-//! | `resync.failure` | the repo | [`ALERT_AFTER`] or more failures in a row | a resync, or the repo reaching W0 |
+//! | `resync.failure` | the repo | [`ALERT_AFTER`] or more failures in a row | a resync, or the repo owing this host nothing (W0, W4, repo-ahead) |
 //! | `resync.repo-access` | the repo | [`ALERT_AFTER`] or more refusals in a row | the repo read again (and needing no resync), or a resync |
-//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or W0 |
+//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or the repo owing this host nothing (W0, W4, repo-ahead) |
 //! | `resync.network` | `workspaces` | the outage alert stands | every remote answering again |
 //! | `resync.head-query` | `workspaces` | the head-query alert stands | a pass whose query works |
 //! | `resync.pass-stuck` | `workspaces` | a pass has run for [`super::STUCK_AFTER_TICKS`] ticks | the next pass that finishes |
@@ -18,6 +18,9 @@
 //! classified this pass, and resolves only on a pass that shows it healthy, or
 //! once the repo is unregistered. So a roll never resolves and re-opens a
 //! standing incident.
+//! "Owing nothing" is read off the clone's own `origin/<default>` during the
+//! backoff too (#18014), so a resync pull request that merged resolves its
+//! alert on the next pass, not when the backoff ends.
 //! `resync-loop` is not sent: it is a one-off refusal per version, reported on
 //! the event bus, with no recovery edge to resolve it by.
 
@@ -185,6 +188,7 @@ mod tests {
             refusal: None,
             kind,
             pr_open: false,
+            commit: None,
         }
     }
 
