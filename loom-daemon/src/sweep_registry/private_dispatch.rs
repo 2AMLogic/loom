@@ -8,44 +8,6 @@ pub(crate) struct PreparedLaunch {
     pub selection: Option<Selection>,
 }
 
-/// The host capabilities issue `issue` declares in its body
-/// ([`crate::capability::required_for_launch`], #17963), read through `gh_bin`.
-/// A body from an untrusted author declares nothing (#9548), as in
-/// [`SweepRegistry::issue_body_via_rest`].
-///
-/// # Errors
-/// The body could not be read. That is not an empty declaration: the dispatch
-/// is deferred before it claims anything.
-pub(crate) fn declared_capabilities(
-    gh_bin: &Path,
-    root: &Path,
-    slug: &str,
-    issue: u32,
-) -> Result<Vec<String>> {
-    use crate::claim_reconciliation::gh_call;
-    use crate::comment_trust::{records::AUTHOR_JQ, TrustPolicy};
-    let path = format!("repos/{slug}/issues/{issue}");
-    let jq = format!("{{body: (.body // \"\"), {AUTHOR_JQ}}}");
-    let object = gh_call::ok_stdout(
-        gh_call::read("dispatch.capabilities", gh_bin, root).args(["api", &path, "--jq", &jq]),
-    )
-    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok())
-    .filter(|v| v.get("body").is_some_and(serde_json::Value::is_string));
-    let Some(object) = object else {
-        anyhow::bail!(
-            "dispatch deferred (#17963): the body of issue #{issue} could not be read, so its \
-             declared capabilities are unknown"
-        );
-    };
-    if !TrustPolicy::for_root(root).trusts_json(&object) {
-        return Ok(Vec::new());
-    }
-    Ok(object["body"]
-        .as_str()
-        .map(crate::capability::required_for_launch)
-        .unwrap_or_default())
-}
-
 /// The selection the preference walk left held, and the model it was selected
 /// for, for the launch to use. A contained admission always holds one; a
 /// host-admitted Codex candidate can too (`reserve_seat`, #14481), and is
@@ -67,33 +29,19 @@ pub(crate) fn prepare(
     idempotency_key: Option<&str>,
     model: DispatchModel<'_>,
 ) -> Result<Option<PreparedLaunch>> {
-    let (config, required_capabilities) = {
+    let forge = {
         let registry = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if idempotency_key.is_some_and(|key| registry.find_running_by_key(key).is_some()) {
             return Ok(None);
         }
-        let target = match kind {
-            SweepKind::Issue(issue) => registry
-                .open_pr_listing_target()
-                .map(|(gh_bin, root, slug)| (gh_bin, root, slug, *issue)),
-            // A step hands its own `required_capabilities` to its spawn
-            // (`step_spawn`), and a PR set names no issue body.
-            SweepKind::Step { .. } | SweepKind::PrSet(_) => None,
-        };
-        (registry.config.clone(), target)
+        registry.forge_twin()
     };
-    // #17963: the issue's declared host credentials, read here — outside the
-    // registry mutex, like the rest of this preparation — so the admission
-    // below lands a marked issue only on a runtime that holds them.
+    let config = &forge.config;
     if config.skip_label_flip {
         return Ok(None);
     }
-    let required_capabilities = match required_capabilities {
-        Some((gh_bin, root, slug, issue)) => declared_capabilities(&gh_bin, &root, &slug, issue)?,
-        None => Vec::new(),
-    };
     // #9548: IPC and scheduled dispatch both pass here. A sweep claims,
     // leases and comments on the workspace's repo; refuse one this
     // installation may not write to (the claim flip failing does not stop a
@@ -107,6 +55,12 @@ pub(crate) fn prepare(
     {
         anyhow::bail!("dispatch refused (#9548): {why}");
     }
+    // A step gets its own requirements through step_spawn. PR sets have no
+    // issue body to check. Resolve the repository and read outside the mutex.
+    let required_capabilities = match kind {
+        SweepKind::Issue(issue) => forge.declared_capabilities(*issue)?,
+        SweepKind::Step { .. } | SweepKind::PrSet(_) => Vec::new(),
+    };
     // A step on an issue is that issue's work, as its sweep would be; a PR
     // step names no exported issue (#11898).
     let issue = kind.issue_number().map(u64::from);
@@ -123,7 +77,7 @@ pub(crate) fn prepare(
         issue,
         owner.clone(),
         Box::new(|runtime: &str, _drawn: Option<&str>| {
-            model.resolve_for_runtime(&config, kind, Some(runtime))
+            model.resolve_for_runtime(config, kind, Some(runtime))
         }),
     );
     let admission = match crate::runtime_preference::resolve_for_dispatch_with(
@@ -161,7 +115,7 @@ pub(crate) fn prepare(
             // Nothing was held: release any transient lease the walk took and
             // fall back to the unchanged preparation path.
             drop(containment);
-            let resolved = model.resolve(&config, kind, admission.admitted.as_ref());
+            let resolved = model.resolve(config, kind, admission.admitted.as_ref());
             let selection = Selection::prepare_for_role(
                 &config.workspace_root,
                 admission
@@ -185,14 +139,23 @@ pub(crate) fn prepare(
 }
 
 impl SweepRegistry {
+    /// A trusted empty body declares no requirements. An unreadable body
+    /// defers dispatch before it can claim anything (#17963).
+    fn declared_capabilities(&self, issue: u32) -> Result<Vec<String>> {
+        let Some(body) = self.issue_body_via_rest(issue) else {
+            anyhow::bail!(
+                "dispatch deferred (#17963): the body of issue #{issue} could not be read, so its \
+                 declared capabilities are unknown"
+            );
+        };
+        Ok(crate::capability::required_for_launch(&body))
+    }
+
     /// Refuse a lock-held recovery of an issue whose declared capabilities are
     /// non-empty or unreadable (#17963); scheduled dispatch redraws it through
     /// [`prepare`], which places it.
     pub(crate) fn defer_declared_capabilities(&self, issue: u32) -> Result<()> {
-        let Some((gh_bin, root, slug)) = self.open_pr_listing_target() else {
-            return Ok(());
-        };
-        let required = declared_capabilities(&gh_bin, &root, &slug, issue)?;
+        let required = self.declared_capabilities(issue)?;
         if !required.is_empty() {
             anyhow::bail!(
                 "{}: issue #{issue} declares [{}]; recovery is left to scheduled dispatch, \
@@ -377,6 +340,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn only_a_trusted_body_declares_and_an_unread_one_is_an_error() {
+        let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "o/r");
         let untrusted = MARKED
             .replace("OWNER", "NONE")
             .replace("\"o\"", "\"drive-by\"");
@@ -385,11 +349,14 @@ mod tests {
             (Some(MARKED), Some(vec!["host-sudo".to_string()])),
             (Some(untrusted.as_str()), Some(vec![])),
             (Some(empty.as_str()), Some(vec![])),
+            (Some("{}"), None),
             (None, None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (gh, _) = fake_gh(dir.path(), reply);
-            let read = declared_capabilities(&gh, dir.path(), "o/r", 7);
+            let mut config = SweepRegistryConfig::new(dir.path().into());
+            config.gh_bin = Some(gh);
+            let read = SweepRegistry::new(config).declared_capabilities(7);
             assert_eq!(read.ok(), expected, "{reply:?}");
         }
     }
@@ -398,8 +365,12 @@ mod tests {
     #[serial_test::serial]
     fn a_lock_held_recovery_of_a_marked_issue_claims_and_spawns_nothing() {
         let _repo = crate::env_test_support::EnvGuard::set("LOOM_REPO", "o/r");
-        for reply in [Some(MARKED), None] {
+        for (reply, expected) in [
+            (Some(MARKED), "capability_missing"),
+            (None, "declared capabilities are unknown"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
+            crate::sweep_registry::test_support::touch_sweep_command(dir.path());
             let (gh, log) = fake_gh(dir.path(), reply);
             let mut config = SweepRegistryConfig::new(dir.path().into());
             config.gh_bin = Some(gh);
@@ -415,8 +386,9 @@ mod tests {
                 DispatchOrigin::ReaperRetry,
             );
             let why = refused.err().expect("deferred").to_string();
-            assert!(why.contains("#17963") || why.contains("capability_missing"), "{why}");
+            assert!(why.contains(expected), "{why}");
             assert!(registry.entries.is_empty());
+            assert!(!registry.config.locks_dir().join("issue-7").exists());
             let calls = std::fs::read_to_string(log).unwrap_or_default();
             assert!(!calls.contains("issue edit"), "{calls}");
         }

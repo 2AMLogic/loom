@@ -42,6 +42,7 @@ fn pr_park_registry(
     let script = format!(
         "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         {UNMARKED_ISSUE_BODY_ARM}\
              if [[ \"$1\" == \"issue\" && \"$2\" == \"view\" ]]; then\n\
              printf 'false\\n'\n\
              exit 0\n\

@@ -44,6 +44,7 @@ fn registry_with_edit_exit(
     let script = format!(
         "#!/usr/bin/env bash\n\
          printf '%s\\n' \"$*\" >> \"{log}\"\n\
+         {UNMARKED_ISSUE_BODY_ARM}\
          if [[ \"$1\" == \"issue\" && \"$2\" == \"edit\" && \"$*\" == *--add-label\\ loom:building* ]]; then\n\
          touch \"{flipped}\"\n\
          exit 0\n\

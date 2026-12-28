@@ -23,7 +23,7 @@
 //! Lock released (forge `gh` calls and sleeps), run on a [`forge_twin`]:
 //! - `closed_issue_refusal` (2.5), `dispatch_open_pr_probe` (2.6),
 //!   `recent_landing_refusal` (repo resolution), `guard_issue_labels` and
-//!   `first_park_label_in` (2.7), `classify_preflip_labels` (4a),
+//!   `first_park_label_in` (2.7), fallback capability check, `classify_preflip_labels` (4a),
 //!   `flip_label_to_building` (4), `write_lease_comment` (4b),
 //!   `resolve_lease_order` incl. `confirm_sole_claim` and their sleeps (4c),
 //!   the 4d phantom check, label restore and yield comment,
@@ -127,7 +127,7 @@ impl SweepRegistry {
     /// the real registry and vice versa. Nothing else is copied: the twin has
     /// no entries, children or cooldown state and must never be used for
     /// anything but those guards.
-    pub(super) fn forge_twin(&self) -> Self {
+    pub(in crate::sweep_registry) fn forge_twin(&self) -> Self {
         let mut twin = Self::new(self.config.clone());
         twin.open_pr_memo = Arc::clone(&self.open_pr_memo);
         twin.owner_repo_cache = Arc::clone(&self.owner_repo_cache);

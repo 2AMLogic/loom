@@ -155,6 +155,7 @@ impl SweepRegistry {
         // before account selection, claim lock, forge mutation,
         // log header, or child spawn. A full sweep remains one runtime and is
         // checked against Builder's (strongest lifecycle) requirements.
+        let needs_capability_check = prepared_launch.is_none() && !sr.config.skip_label_flip;
         let (admission, resolved_model, selection) = if let Some(prepared) = prepared_launch {
             (prepared.admission, prepared.model, prepared.selection)
         } else {
@@ -164,13 +165,6 @@ impl SweepRegistry {
             } else {
                 // The admitted runtime and optional backstop reservation travel
                 // together through begin/poll/finish; early returns release the slot.
-                // The lock-held compatibility path (watchdog/reaper callers)
-                // cannot place a launch against an issue's declared
-                // capabilities (#17963): a marked or unreadable one is left to
-                // the unlocked preparation, before anything is claimed.
-                if let SweepKind::Issue(issue) = kind {
-                    sr.defer_declared_capabilities(*issue)?;
-                }
                 match crate::runtime_preference::resolve_for_dispatch(
                     &sr.config.workspace_root,
                     "sweep-lifecycle",
@@ -279,8 +273,8 @@ impl SweepRegistry {
         //     reports PR-ness, so a dispatch number that resolves to a pull
         //     request (open, closed, or merged — issues and PRs share one number
         //     namespace) is refused too instead of slipping through the fail-open
-        //     arm. Best-effort and fail-open: a forge lookup error returns `None`
-        //     and dispatch proceeds, so a `gh` outage can never wedge the daemon.
+        //     arm. Best effort: a state lookup error returns `None` so this
+        //     guard alone does not refuse the dispatch.
         //     Skipped when label flips are disabled (test fixtures without `gh`
         //     credentials).
         //
@@ -337,9 +331,7 @@ impl SweepRegistry {
         //     on review labels — driving an open PR forward is the
         //     Judge/Champion/Doctor path's job, not the issue work-finder's.
         //     Best-effort and fail-open: any forge error/timeout/unparseable
-        //     output returns `None` and dispatch proceeds, so a `gh` outage (or
-        //     a Gitea workspace — this is GitHub-only, like `issue_is_closed_or_pr`)
-        //     can never wedge the daemon. Skipped when label flips are disabled
+        //     output does not by itself refuse dispatch. Skipped when label flips are disabled
         //     (test fixtures without `gh` credentials), mirroring 2.5.
         //
         //     Issue #6593: the refusal is not a dead end — `OpenPrDispatchError`'s
@@ -364,8 +356,7 @@ impl SweepRegistry {
         //     `reap_once_releasing_poll_lock`); no other caller can set it.
         if !skip_label_flip {
             // Fail-open (#4452): only a VERIFIED `Open(pr)` blocks; both
-            // `NoneOpen` and `ProbeFailed` fall through and proceed, so a forge
-            // outage can never wedge dispatch (unchanged pre-#4452 behavior).
+            // `NoneOpen` and `ProbeFailed` fall through to the next guard.
             // W9: live (memo-free) for a resume — see `dispatch_open_pr_probe`.
             // Lock-free (#9573): the open-PR probe is the multi-transport forge read.
             let probe = acc.unlocked(|r| r.dispatch_open_pr_probe(issue_number, resume_bypass_pr));
@@ -432,8 +423,8 @@ impl SweepRegistry {
         //       open during the 2026-07-29 incident.
         //
         //     Best-effort and fail-open, mirroring 2.5/2.6: any forge
-        //     error/timeout/unresolvable repo returns `None` and dispatch
-        //     proceeds, so a `gh` outage can never wedge the daemon. Skipped
+        //     error/timeout/unresolvable repo returns `None` and the guard
+        //     leaves the decision to later checks. Skipped
         //     entirely when label flips are disabled (test fixtures without
         //     `gh` credentials).
         //
@@ -476,6 +467,13 @@ impl SweepRegistry {
         let story_points = dispatch_labels
             .as_deref()
             .and_then(|labels| crate::story_points::resolve_story_points(issue_number, labels));
+
+        // #17963: a launch without prepared placement can only take issues
+        // with a readable body and no trusted requirements. Check after the
+        // terminal and park guards so their typed refusals still drive recovery.
+        if needs_capability_check {
+            acc.unlocked(|r| r.defer_declared_capabilities(issue_number))?;
+        }
 
         // 2.75 Noop-cooldown guard (Issue #6917, follow-up to #6670/#6740).
         //      `record_noop_release` (`noop_cooldown.rs`, exposed over IPC as
