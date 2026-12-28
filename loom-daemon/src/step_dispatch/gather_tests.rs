@@ -1105,6 +1105,66 @@ fn weigh_gathered(
     )
 }
 
+#[test]
+fn an_upgrade_draws_a_worker_caused_hold_on_its_worker_and_a_caching_peer() {
+    use crate::fleet_dispatch::worker::DAEMON_VERSION;
+    use crate::install_compat::Version;
+    use crate::step_dispatch::outcome_ledger::{parse_champion_line, OutcomeLedger};
+    use std::time::Duration;
+
+    let role = StepRole::ChampionMerge;
+    let same = Version::parse(DAEMON_VERSION).unwrap();
+    let newer = same.next_patch();
+    let start = parse_time(Some("2026-12-27T10:00:00Z")).unwrap();
+    let hour = chrono::Duration::hours(1);
+    let now = start + hour * 2 + chrono::Duration::seconds(1);
+    let rows = [
+        row(9, &["loom:pr"], "", true),
+        row(10, &["loom:pr"], "", true),
+    ];
+    let gathered = Gathered {
+        inputs: draw_inputs(classify_rows(&rows, &IssueFacts::default()), &rows, |_, _| None),
+        ..Default::default()
+    };
+    let (stop, _) = parse_champion_line(
+        "CHAMPION-STEP mode=pr item=9 outcome=skipped reason=facts_unread",
+        role,
+        9,
+    )
+    .unwrap();
+    let (ordinary, _) = parse_champion_line(
+        "CHAMPION-STEP mode=pr item=10 outcome=skipped reason=merge_rc5",
+        role,
+        10,
+    )
+    .unwrap();
+
+    let mut worker = OutcomeLedger::default();
+    let mut peer = OutcomeLedger::default();
+    for n in 0..3 {
+        let at = start + hour * n;
+        let recorded = worker.record(9, role, &stop, Duration::ZERO, at);
+        assert!(!recorded.repeat_capped);
+        assert_eq!(recorded.cooling_until, Some(at + chrono::Duration::minutes(30)));
+        worker.record(10, role, &ordinary, Duration::ZERO, at);
+    }
+    peer.cache_captain(9, role, now + hour, None, None, Some(same), now);
+    peer.arm_captain(10, role, now + hour, None, None, now);
+
+    for ledger in [worker, peer] {
+        let saved = serde_json::to_string(&ledger.persisted(now)).unwrap();
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(serde_json::from_str(&saved).unwrap(), now);
+        assert!(weigh_gathered(&gathered, &restarted, now).pool.is_empty());
+
+        let mut upgraded = OutcomeLedger::default();
+        upgraded.restore_for_version(serde_json::from_str(&saved).unwrap(), now, Some(newer));
+        let draw = weigh_gathered(&gathered, &upgraded, now);
+        assert_eq!(draw.pool.iter().map(|c| c.target()).collect::<Vec<_>>(), [9]);
+        assert!(draw.excluded_items.iter().any(|e| e.item.pr == Some(10)));
+    }
+}
+
 mod held_at_head {
     use super::*;
 

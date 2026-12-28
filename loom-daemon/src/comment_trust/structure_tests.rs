@@ -217,6 +217,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     ("worktree_ops/gh.rs", "parse_open_linked_pr_trusted", "drop_untrusted_fork_prs("),
     // Posting-dedup of its own notice, not a control read.
     ("worktree_ops/gh.rs", "has_recent_orphan_comment", ""),
+    // #17946: leg 1b's re-promotion read on a saturated events feed; a record
+    // counts only once `trusted_records(` has judged its author.
+    ("worktree_ops/gh.rs", "probe_merged_branch_pr_with", "trusted_records("),
     // The pure parser behind the `_trusted` wrappers.
     ("worktree_ops/gh.rs", "parse_open_linked_pr", ""),
     (

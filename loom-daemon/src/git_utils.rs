@@ -56,6 +56,36 @@ pub fn is_git_repo(working_dir: &Path) -> bool {
     git_run(working_dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
 }
 
+/// The git dir and common dir behind `<root>/.git`: the directory itself, or
+/// for a linked worktree the `gitdir:` it points at and that dir's
+/// `commondir`. `None` when there is no readable `.git`.
+pub(crate) fn checkout_git_dirs(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = repo_root.join(".git");
+    let git_dir = if std::fs::metadata(&dot_git).ok()?.is_dir() {
+        dot_git
+    } else {
+        let text = std::fs::read_to_string(dot_git).ok()?;
+        let target = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        if target.is_relative() {
+            repo_root.join(target)
+        } else {
+            target
+        }
+    };
+    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => {
+            let p = PathBuf::from(text.trim());
+            if p.is_relative() {
+                git_dir.join(p)
+            } else {
+                p
+            }
+        }
+        Err(_) => git_dir.clone(),
+    };
+    Some((git_dir, common_dir))
+}
+
 /// The common git directory of the repository at `dir`, as an absolute path:
 /// `<repo>/.git` for a main checkout, and the main checkout's `.git` for any
 /// linked worktree of it.

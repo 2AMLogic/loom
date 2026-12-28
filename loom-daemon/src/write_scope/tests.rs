@@ -720,25 +720,23 @@ fn the_attended_waiver_needs_a_live_write_not_a_cached_or_graced_one() {
     std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
 }
 
-/// Restores what the #17002 tests mutate — the process `TMPDIR` and this
-/// thread's pinned cache root — when dropped, on a failed assertion too: a
-/// leaked `TMPDIR` names a directory that no longer exists, and the next test
-/// in the same process could not create a temp directory of its own.
-struct TmpdirRestore(Option<std::ffi::OsString>);
+/// Restores what the #17002 tests hold — this thread's dispatch `TMPDIR`
+/// stand-in and its pinned cache root — to none when dropped, on a failed
+/// assertion too: `--test-threads=1` runs the next test on this same thread,
+/// which would otherwise resolve state dirs under a directory that no longer
+/// exists, and a cache root that is not its own.
+struct TmpdirRestore;
 
 impl TmpdirRestore {
     fn hold() -> Self {
-        Self(std::env::var_os("TMPDIR"))
+        Self
     }
 }
 
 impl Drop for TmpdirRestore {
     fn drop(&mut self) {
+        crate::forge_etag_store::set_test_tmpdir(None);
         probe::set_test_cache_root(None);
-        match &self.0 {
-            Some(v) => std::env::set_var("TMPDIR", v),
-            None => std::env::remove_var("TMPDIR"),
-        }
     }
 }
 
@@ -747,6 +745,15 @@ fn dispatch_tmpdir(root: &Path, name: &str) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// A dispatch begins: this thread's process now runs with `root/name` as its
+/// session `TMPDIR`, as both spawners give a dispatched session. It is the
+/// thread's stand-in, never the process variable: that one is process-global,
+/// every sibling test's `tempfile::tempdir()` follows it, and a fixture so
+/// created went with this directory when the scenario dropped it (#17920).
+fn enter_dispatch(root: &Path, name: &str) {
+    crate::forge_etag_store::set_test_tmpdir(Some(dispatch_tmpdir(root, name)));
 }
 
 /// #17002: a dispatched session gets a private `TMPDIR` that is reclaimed
@@ -771,12 +778,12 @@ fn a_write_remembered_under_another_tmpdir_covers_an_unanswerable_probe() {
 
     // The earlier dispatch, under its own `TMPDIR`: WRITE verified two hours
     // ago — past the TTL, inside the 24 h grace.
-    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-earlier-dispatch"));
+    enter_dispatch(dir.path(), "tmp-earlier-dispatch");
     seed_disk_for(Some(&writer), &probe::CacheScope::GitHub, "acme/outage", true, 2 * hour);
 
     // This dispatch: another `TMPDIR`, a cold memory cache, and a probe that
     // cannot answer (the installation listing refused for quota).
-    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-this-dispatch"));
+    enter_dispatch(dir.path(), "tmp-this-dispatch");
     probe::clear_memory();
     let cannot_answer = || {
         FakeProbe::new(Permission::Unknown(
@@ -839,7 +846,7 @@ fn an_exhausted_installation_quota_is_ridden_out_on_an_earlier_dispatches_write(
     }));
     crate::rate_limit_breaker::with_test_global(breaker, || {
         // The earlier dispatch, under its own `TMPDIR`: the listing names it.
-        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-earlier-dispatch"));
+        enter_dispatch(env.tmp.path(), "tmp-earlier-dispatch");
         assert_eq!(cached.permission("acme/outage"), Permission::Write);
         assert_eq!(fake.listing_calls(), 1, "{:?}", fake.calls());
 
@@ -864,7 +871,7 @@ fn an_exhausted_installation_quota_is_ridden_out_on_an_earlier_dispatches_write(
         );
 
         // This dispatch: another `TMPDIR`, a cold memory cache.
-        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-this-dispatch"));
+        enter_dispatch(env.tmp.path(), "tmp-this-dispatch");
         probe::clear_memory();
         assert_eq!(cached.permission("acme/outage"), Permission::Write);
         assert_eq!(fake.listing_calls(), 2, "it did ask the exhausted listing: {:?}", fake.calls());
@@ -877,6 +884,54 @@ fn an_exhausted_installation_quota_is_ridden_out_on_an_earlier_dispatches_write(
         };
         assert!(matches!(other.permission("acme/outage"), Permission::Unknown(_)));
     });
+}
+
+/// #17920 regression, with no timing in it: while a #17002 scenario runs on
+/// another thread, a sibling test creates its fixture the way
+/// `WritableRoot` and `forge_repo_facts`' `Env` do — `tempfile::tempdir()`,
+/// which follows the process `TMPDIR`. The channels order the two strictly
+/// (the fixture exists before the scenario ends), so a scenario that
+/// repoints the process `TMPDIR` at its own directory takes the fixture with
+/// it when that directory is dropped, every time.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_sibling_fixture_outlives_a_dispatch_tmpdir_scenario_running_beside_it() {
+    use crate::write_scope_test_support::WritableRoot;
+
+    let scenario = tempfile::tempdir().unwrap();
+    let root = scenario.path().to_path_buf();
+    let host = root.join("host");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (created_tx, created_rx) = std::sync::mpsc::channel::<()>();
+    let running = std::thread::spawn(move || {
+        // What a #17002 scenario holds while it runs.
+        let _restore = TmpdirRestore::hold();
+        probe::set_test_cache_root(Some(host));
+        enter_dispatch(&root, "tmp-this-dispatch");
+        entered_tx.send(()).unwrap();
+        created_rx.recv().unwrap();
+    });
+
+    entered_rx.recv().unwrap();
+    let sibling = tempfile::tempdir().unwrap();
+    let ws = WritableRoot::register(&sibling.path().join("writable"));
+    created_tx.send(()).unwrap();
+    running.join().unwrap();
+    // The scenario is over and its whole temp directory, session `TMPDIR`
+    // included, is gone.
+    drop(scenario);
+
+    assert!(ws.gh.exists(), "the sibling's fake gh went with the scenario's directory");
+    let out = std::process::Command::new(&ws.gh)
+        .args(["api", &format!("repos/{}", ws.repo)])
+        .output()
+        .expect("the sibling's fake gh still starts");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"push\":true}");
+    assert!(
+        sibling.path().join("writable").join(".loom").is_dir(),
+        "the sibling's checkout stays too"
+    );
 }
 
 // ---- structural: every daemon write path is scoped -------------------------
