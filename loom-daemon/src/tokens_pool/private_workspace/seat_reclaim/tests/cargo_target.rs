@@ -706,6 +706,7 @@ fn free_directly(clone: &Path, entry: repository::WorktreeEntry) -> String {
             entries: vec![entry],
         }],
         bare_registrations: BTreeSet::new(),
+        unattributed: Vec::new(),
     };
     let rule = IdleRule {
         max_age_secs: 86_400,
