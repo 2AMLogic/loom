@@ -226,7 +226,7 @@ pub const DEFAULT_CLONE_MAX_AGE_SECS: i64 =
 pub const DEFAULT_CLONE_REMOVE_AFTER_SECS: i64 =
     (crate::scratch_reclaim::DEFAULT_CLONE_REMOVE_AFTER_HOURS as i64) * 3600;
 
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct SeatReclaimArgs {
     #[arg(long)]
     pub account: String,
@@ -556,11 +556,21 @@ fn seat_reclaim_with(
                 in_use: target_in_use,
             };
             cargo_target::free_idle_targets(&root, &volume, &surviving_paths, &rule, &mut outcome);
+            // An unattributed checkout may borrow a clone's objects (#17848).
+            // Its working tree may still go: Git restores that.
+            let clone_remove_after_secs = if volume.unattributed.is_empty() {
+                args.clone_remove_after_secs
+            } else {
+                0
+            };
             evict_idle_trees(
                 &root,
                 &volume.clones,
                 &surviving_paths,
-                args,
+                &SeatReclaimArgs {
+                    clone_remove_after_secs,
+                    ..args.clone()
+                },
                 now,
                 budget,
                 &mut outcome,
@@ -797,9 +807,14 @@ struct VolumeClone {
 #[derive(Default)]
 struct VolumeInventory {
     clones: Vec<VolumeClone>,
-    /// Exact registered and canonical paths from bare owners, including the
-    /// bare repositories themselves. Their ancestors are protected separately.
+    /// Exact registered and canonical paths from bare and unattributed
+    /// owners, including the repositories themselves. Their ancestors are
+    /// protected separately.
     bare_registrations: BTreeSet<PathBuf>,
+    /// Checkouts under `work/` no identity record vouches for (#17848), each
+    /// left in place. One may borrow a clone's object store, so while there
+    /// is any, no clone is removed whole.
+    unattributed: Vec<CheckoutNote>,
 }
 
 /// Every clone of the volume with its recorded repository: the legacy primary
@@ -807,7 +822,9 @@ struct VolumeInventory {
 /// `work/.identity/<slug>.json` record. Inspect Git metadata regardless of the
 /// directory name: an unrecorded clone can own a checkout inside a recorded
 /// one. A gitfile is allowed only for a verified registration of a known
-/// clone. An incomplete inventory prevents every worktree removal.
+/// clone or of an unattributed checkout, which is set aside with everything
+/// it registers (#17848). An incomplete inventory prevents every worktree
+/// removal.
 fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
@@ -843,6 +860,8 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
 
     let mut clones = Vec::new();
     let mut bare_registrations = BTreeSet::new();
+    let mut unattributed = Vec::new();
+    let mut unattributed_registrations = BTreeSet::new();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -872,7 +891,10 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         }
         let Some(identity_record) = identity_record else {
             if git_metadata.is_some() && !unregistered_residue(&path) {
-                return Err(stopped_at(&rel, "clone directory name is not a safe segment"));
+                let reason = "clone directory name is not a safe segment";
+                protect_unattributed(&path, &mut unattributed_registrations)
+                    .map_err(|error| stopped_at(&rel, format!("{reason}: {error:#}")))?;
+                unattributed.push(unattributed_note(rel, reason));
             }
             continue;
         };
@@ -882,7 +904,14 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             if git_metadata.is_none() {
                 continue;
             }
-            return Err(stopped_at(&rel, "clone identity record missing"));
+            let reason = "clone identity record missing";
+            if is_primary {
+                return Err(stopped_at(&rel, reason));
+            }
+            protect_unattributed(&path, &mut unattributed_registrations)
+                .map_err(|error| stopped_at(&rel, format!("{reason}: {error:#}")))?;
+            unattributed.push(unattributed_note(rel, reason));
+            continue;
         };
         // Preparation requires a real clone and private Git directory. Do
         // not inventory another repository through a symlink or a gitfile.
@@ -902,9 +931,14 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     }
     let mut owned = Vec::new();
     for (path, rel) in deferred {
-        let owner = gitfile_owner(&path, &clones)
-            .ok_or_else(|| stopped_at(&rel, "checkout ownership cannot be verified"))?;
-        owned.push((path, rel, owner.path.clone()));
+        if let Some(owner) = gitfile_owner(&path, &clones) {
+            owned.push((path, rel, owner.path.clone()));
+        } else if unattributed_registrations.contains(&path) {
+            // Registered by a repository set aside above, so set aside too.
+            unattributed.push(unattributed_note(rel, "checkout of an unrecorded clone"));
+        } else {
+            return Err(stopped_at(&rel, "checkout ownership cannot be verified"));
+        }
     }
     // Read every known clone's registrations once. In addition to the
     // reciprocal gitfiles, Git itself must list each deferred checkout.
@@ -933,10 +967,63 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             return Err(stopped_at(&rel, "checkout missing from its owner's Git registrations"));
         }
     }
+    bare_registrations.append(&mut unattributed_registrations);
     Ok(VolumeInventory {
         clones,
         bare_registrations,
+        unattributed,
     })
+}
+
+/// How an unattributed checkout is reported: left in place, and why.
+fn unattributed_note(path: String, reason: &str) -> CheckoutNote {
+    CheckoutNote {
+        path,
+        disposition: PRESERVED.into(),
+        reason: format!("{reason}; left in place, and no clone is removed whole"),
+    }
+}
+
+/// Protect a checkout no identity record vouches for, with every worktree it
+/// registers (#17848): sessions leave such checkouts under `work/`, and one
+/// used to stop the pass for its whole seat. What it may borrow from a
+/// recorded clone is the clone's `.git`, which only whole-clone removal
+/// deletes, so the caller holds that back. A checkout Git cannot list, or
+/// resolves to another directory, still stops the inventory: what it owns is
+/// unknown. So does one whose own path, or a path it registers, is not
+/// UTF-8: the listing is read as text.
+fn protect_unattributed(path: &Path, registrations: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.join(".git").symlink_metadata()?.is_dir() && path.canonicalize()? == path,
+        "missing or invalid private Git directory"
+    );
+    let entries = repository::worktree_entries(path)?;
+    anyhow::ensure!(
+        entries.first().is_some_and(|entry| entry.path == path),
+        "Git did not list its primary checkout"
+    );
+    // Git leaves a registration it cannot read out of its listing.
+    let registered = match std::fs::read_dir(path.join(".git/worktrees")) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>()?.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(entries.len() == registered + 1, "Git did not list every registered worktree");
+    anyhow::ensure!(repository::resolves_to_itself(path)?, RESOLVES_ELSEWHERE);
+    protect_registrations(entries, registrations);
+    Ok(())
+}
+
+fn protect_registrations(
+    entries: Vec<repository::WorktreeEntry>,
+    registrations: &mut BTreeSet<PathBuf>,
+) {
+    for entry in entries {
+        if let Ok(canonical) = entry.path.canonicalize() {
+            registrations.insert(canonical);
+        }
+        registrations.insert(entry.path);
+    }
 }
 
 /// A bare owner has Git's administrative files directly under its root.
@@ -959,12 +1046,7 @@ fn protect_bare_repository(
         entries.first().is_some_and(|entry| entry.path == path),
         "Git did not list the bare repository"
     );
-    for entry in entries {
-        if let Ok(canonical) = entry.path.canonicalize() {
-            registrations.insert(canonical);
-        }
-        registrations.insert(entry.path);
-    }
+    protect_registrations(entries, registrations);
     Ok(())
 }
 
@@ -1044,6 +1126,9 @@ fn reap_merged_worktrees(
     outcome: &mut SeatReclaimOutcome,
 ) -> Result<(VolumeInventory, BTreeSet<PathBuf>), String> {
     let volume = volume_inventory(root, &args.account)?;
+    outcome
+        .checkouts
+        .extend(volume.unattributed.iter().cloned());
     let mut surviving_paths: BTreeSet<_> = volume
         .bare_registrations
         .iter()
@@ -3257,6 +3342,7 @@ fn report_turn(account: &str, turn: &MaintenanceTurn, elapsed: Duration, image: 
 #[cfg(test)]
 mod tests {
     mod cargo_target;
+    mod unattributed;
 
     use super::*;
     use crate::test_git_helpers::{
@@ -5060,7 +5146,6 @@ mod tests {
     fn invalid_clone_identity_stops_the_inventory_before_any_worktree_decisions() {
         let _fork = super::super::tests::fork_guard();
         for invalid in [
-            "missing",
             "malformed",
             "account",
             "protocol",
@@ -5090,7 +5175,6 @@ mod tests {
             let mut identity: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
             match invalid {
-                "missing" => std::fs::remove_file(&record).unwrap(),
                 "malformed" => std::fs::write(&record, "{").unwrap(),
                 "account" | "protocol" => {
                     identity[invalid] = serde_json::json!("foreign");
@@ -5128,9 +5212,6 @@ mod tests {
             assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
             let error = outcome.inspection_error.as_deref().unwrap();
             assert!(error.starts_with("work/other: "), "{invalid}: {error}");
-            if invalid == "missing" {
-                assert_eq!(error, "work/other: clone identity record missing");
-            }
             assert_eq!(outcome.inspection_phase(), Some(InspectionPhase::Reap));
             assert!(outcome.inspection_incomplete());
             assert!(parent.is_dir() && eligible.is_dir());
@@ -9914,21 +9995,21 @@ mod tests {
     /// A clone with any unsafe name can own a registered child. The parent
     /// must stay if the seat cannot verify the complete ownership inventory.
     #[test]
-    fn inventory_stops_for_unrecorded_owners_regardless_of_name() {
-        use std::os::unix::ffi::OsStringExt;
+    fn unrecorded_owners_keep_what_they_registered_regardless_of_name() {
         let _fork = super::super::tests::fork_guard();
         for name in [
-            "Review Project".into(),
-            ".review-cache".into(),
-            ".cloning-review".into(),
-            ".removing-review".into(),
-            std::ffi::OsString::from_vec(b"review-\xff".to_vec()),
+            "unrecorded",
+            "Review Project",
+            ".review-cache",
+            ".cloning-review",
+            ".removing-review",
         ] {
             let volume = Volume::new();
             let repo = volume.repo();
             let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
-            let (other, _, _) = volume.additional_clone("other");
-            let hidden = volume.root.join("work").join(&name);
+            let (other, record, _) = volume.additional_clone("other");
+            std::fs::remove_file(record).unwrap();
+            let hidden = volume.root.join("work").join(name);
             std::fs::rename(other, &hidden).unwrap();
             ignore_locally(&repo, ".loom/worktrees/");
             let parent = detached_review_checkout(&repo, "parent", &tip, 99);
@@ -9961,13 +10042,13 @@ mod tests {
                 &volume.root,
                 &args(0, 0),
                 &|_, _, _, _| panic!("unexpected branch lookup"),
-                &|_, _, _, _| panic!("an incomplete inventory reached the forge"),
+                &|_, _, _, _| panic!("a parent of a kept checkout reached the forge"),
                 Utc::now(),
             )
             .unwrap();
-            assert!(outcome.inspection_incomplete(), "{name:?}: {outcome:?}");
-            assert_eq!(outcome.worktrees_scanned, 0);
-            assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
+            assert!(!outcome.inspection_incomplete(), "{name:?}: {outcome:?}");
+            assert_eq!((outcome.worktrees_scanned, outcome.worktrees_removed), (1, 0));
+            assert!(hidden.join("fixture").is_file(), "{name:?}: {outcome:?}");
             assert_eq!(std::fs::read_to_string(child.join("draft")).unwrap(), "unpublished draft");
             assert!(repository::worktree_entries(&repo)
                 .unwrap()
