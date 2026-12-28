@@ -3183,7 +3183,7 @@ pub(super) fn borrowed_object_stores(
 
 /// Add to `reached` every path looked up to resolve `path`, an absolute path
 /// the caller has already resolved (so no link cycle is left to end).
-fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
+pub(super) fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
     let split = |path: &Path| -> Vec<PathBuf> {
         let parts = path.components().rev();
         parts.map(|part| PathBuf::from(part.as_os_str())).collect()

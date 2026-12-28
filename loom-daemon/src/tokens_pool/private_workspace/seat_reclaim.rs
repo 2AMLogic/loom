@@ -720,11 +720,20 @@ fn reclaim_scratch(
 ) {
     let max_age_secs = max_age_secs.max(0);
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root.join("cache")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_step_scratch_name(&name) {
-                candidates.push(entry.path());
+    let cache = root.join("cache");
+    // A symlinked cache root aliases another directory. Only enumerate
+    // real cache directories so the paths tested below are the physical
+    // entries the sweep can remove.
+    if cache
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        if let Ok(entries) = std::fs::read_dir(&cache) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_step_scratch_name(&name) {
+                    candidates.push(entry.path());
+                }
             }
         }
     }
@@ -1024,6 +1033,22 @@ fn protect_bare_repository(
         return Ok(());
     }
     anyhow::ensure!(path.canonicalize()? == path, "bare Git directory is a symlink");
+    let mut reached = BTreeSet::new();
+    let common = if shared {
+        // Git follows a linked commondir file, and its full lookup chain
+        // must survive. Resolve it first and read only its bounded regular
+        // target, before invoking Git (which would open a FIFO itself).
+        let resolved = commondir
+            .canonicalize()
+            .context("commondir cannot be resolved")?;
+        repository::record_lookups(&commondir, &mut reached)
+            .context("commondir cannot be resolved")?;
+        let text = read_small_regular(&resolved, 65536)
+            .ok_or_else(|| anyhow::anyhow!("commondir cannot be read"))?;
+        path.join(text.trim_end_matches(['\r', '\n']))
+    } else {
+        path.to_path_buf()
+    };
     let entries = repository::bare_worktree_entries(path)?;
     // With a common directory, Git lists that one first.
     anyhow::ensure!(
@@ -1039,18 +1064,6 @@ fn protect_bare_repository(
     // What it borrows is a dependency on a clone of this seat: removing the
     // clone would leave this repository unreadable. Nothing is read when the
     // owner has no object directory to borrow through.
-    let mut reached = BTreeSet::new();
-    let common = if shared {
-        let text = read_small_regular(&commondir, 65536)
-            .ok_or_else(|| anyhow::anyhow!("commondir cannot be read"))?;
-        // A link here, like the directory it names, is needed as well.
-        if commondir.symlink_metadata()?.is_symlink() {
-            reached.insert(commondir.canonicalize()?);
-        }
-        path.join(text.trim_end_matches(['\r', '\n']))
-    } else {
-        path.to_path_buf()
-    };
     repository::borrowed_object_stores(&common.join("objects"), &mut reached)?;
     for needed in reached {
         borrowed
@@ -1431,6 +1444,14 @@ fn inspect_entry(
             return Ok(false);
         }
     };
+    // Git removes the administration directory along with the checkout.
+    // An alternate path may traverse it even when its objects live elsewhere.
+    if let Some(borrower) = clone.borrowed.borrower(&admin_dir) {
+        let reason =
+            format!("object store borrowed by a bare repository ({})", relative(root, borrower));
+        preserve(outcome, id, &reason);
+        return Ok(false);
+    }
     let head = repository::head_commit(path)?;
     let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
     let kept =
@@ -10434,6 +10455,202 @@ mod tests {
             );
             assert!(named.is_dir() && record.is_file(), "{form}: {outcome:?}");
             assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
+    }
+
+    /// A physical alternate can run through the target of a symlinked cache
+    /// root. Scratch cleanup must leave the intermediate store reachable.
+    #[test]
+    fn bare_borrower_keeps_scratch_under_a_symlinked_cache_root() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", now);
+        let (idle, idle_record, _) = evicted_clone(&volume, "idle", now);
+        let cache = volume.root.join("cache");
+        let physical = volume.root.join("seat-cache");
+        std::fs::rename(&cache, &physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &cache).unwrap();
+        let scratch = physical.join("builder-42.fixture");
+        let objects = scratch.join("objects");
+        std::fs::create_dir_all(objects.join("info")).unwrap();
+        std::fs::write(
+            objects.join("info/alternates"),
+            format!("{}\n", donor.join(".git/objects").display()),
+        )
+        .unwrap();
+        set_mtime(&scratch, now - Duration::days(2));
+        let control = volume.root.join("builder-43.fixture");
+        std::fs::write(&control, "finished step").unwrap();
+        set_mtime(&control, now - Duration::days(2));
+        let bare =
+            bare_borrower(&volume, "borrower.git", &format!("{}\n", objects.display()), &tip);
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.scratch_removed, outcome.clones_removed), (1, 1), "{outcome:?}");
+        assert!(scratch.is_dir() && donor.is_dir() && record.is_file(), "{outcome:?}");
+        assert!(!control.exists() && !idle.exists() && !idle_record.exists(), "{outcome:?}");
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+    }
+
+    /// Git deletes both the checkout and its administration directory. A
+    /// borrower can need the registration even when the objects live outside
+    /// it, or it can borrow an intermediate store inside the registration.
+    #[test]
+    fn bare_borrower_keeps_a_needed_worktree_administration_directory() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["through-registration", "store-in-registration"] {
+            let volume = Volume::new();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            let checkout = detached_review_checkout(&donor, "finished", &tip, 99);
+            let admin = admin_dir(&checkout);
+            let objects = if form == "through-registration" {
+                let common = std::fs::read_to_string(admin.join("commondir")).unwrap();
+                admin.join(common.trim()).join("objects")
+            } else {
+                let objects = admin.join("objects");
+                std::fs::create_dir_all(objects.join("info")).unwrap();
+                std::fs::write(
+                    objects.join("info/alternates"),
+                    format!("{}\n", donor.join(".git/objects").display()),
+                )
+                .unwrap();
+                objects
+            };
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", objects.display()), &tip);
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+            let repo = volume.repo();
+            let control = detached_review_checkout(
+                &repo,
+                "control",
+                &raw_git(&repo, &["rev-parse", "HEAD"]),
+                100,
+            );
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                Utc::now(),
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 1, "{form}: {outcome:?}");
+            assert_eq!(
+                outcome.preserved,
+                ["object store borrowed by a bare repository (work/borrower.git)"],
+                "{form}: {outcome:?}"
+            );
+            assert!(checkout.is_dir() && admin.is_dir() && record.is_file(), "{form}: {outcome:?}");
+            assert!(!control.exists(), "{form}: {outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
+    }
+
+    /// A linked common-dir control file is valid Git metadata. A fully
+    /// independent borrower lets other clones go, but an intermediate link
+    /// in a clone is itself a dependency, even with an external common dir.
+    #[test]
+    fn bare_borrower_resolves_symlinked_commondir_and_keeps_its_link_chain() {
+        let _fork = super::super::tests::fork_guard();
+        for through_clone in [false, true] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (host, record, _) = evicted_clone(&volume, "host", now);
+            let (idle, idle_record, _) = evicted_clone(&volume, "idle", now);
+            let common = volume._temp.path().join("common.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "--bare",
+                    volume.remote.to_str().unwrap(),
+                    common.to_str().unwrap(),
+                ],
+            );
+            let tip = raw_git(&common, &["rev-parse", "HEAD"]);
+            let control_file = volume._temp.path().join("common-dir-file");
+            std::fs::write(&control_file, "../../../common.git\r\n").unwrap();
+            let intermediate = if through_clone {
+                host.join(".git/info/common-dir-link")
+            } else {
+                volume._temp.path().join("common-dir-link")
+            };
+            std::os::unix::fs::symlink(&control_file, &intermediate).unwrap();
+            let bare = volume.root.join("work/borrower.git");
+            std::fs::create_dir(&bare).unwrap();
+            std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+            std::os::unix::fs::symlink(&intermediate, bare.join("commondir")).unwrap();
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "base");
+            let repo = volume.repo();
+            let control = detached_review_checkout(
+                &repo,
+                "control",
+                &raw_git(&repo, &["rev-parse", "HEAD"]),
+                100,
+            );
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                now,
+            )
+            .unwrap();
+
+            assert!(!outcome.inspection_incomplete(), "{through_clone}: {outcome:?}");
+            assert_eq!(outcome.clones_removed, if through_clone { 1 } else { 2 }, "{outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+            assert_eq!(host.is_dir(), through_clone, "{outcome:?}");
+            assert_eq!(record.is_file(), through_clone, "{outcome:?}");
+            assert!(!idle.exists() && !idle_record.exists() && !control.exists(), "{outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "base");
+        }
+    }
+
+    /// Reject an invalid target behind the commondir link before Git opens
+    /// it. In particular, a FIFO must not block the seat pass.
+    #[test]
+    fn bare_borrower_refuses_unreadable_commondir_targets_before_removal() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["fifo", "oversized"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (idle, record, tip) = evicted_clone(&volume, "idle", now);
+            let stale = stale_scratch(&volume.root);
+            let target = volume._temp.path().join("common-dir-file");
+            if form == "fifo" {
+                assert!(Command::new("mkfifo")
+                    .arg(&target)
+                    .status()
+                    .unwrap()
+                    .success());
+            } else {
+                std::fs::write(&target, "x".repeat(65537)).unwrap();
+            }
+            let bare = volume.root.join("work/borrower.git");
+            std::fs::create_dir(&bare).unwrap();
+            std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+            std::os::unix::fs::symlink(&target, bare.join("commondir")).unwrap();
+
+            let outcome = whole_removal(&volume, now);
+
+            assert_eq!(
+                outcome.inspection_error.as_deref(),
+                Some("work/borrower.git: commondir cannot be read"),
+                "{form}: {outcome:?}"
+            );
+            assert!(outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert!(outcome.removed.is_empty(), "{form}: {outcome:?}");
+            assert!(idle.is_dir() && record.is_file() && stale.is_file(), "{form}: {outcome:?}");
         }
     }
 

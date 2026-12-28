@@ -569,12 +569,15 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   in turn, as deep as Git follows them — and notes every directory and
   link looked up on the way, including a linked `objects`, `pack` or
   `info` and linked loose objects. A bare directory with a `commondir`
-  file is read through the common directory it names. Step scratch and a
-  generated Cargo folder holding such a path are kept as well, and no step
-  scratch goes while a bare repository cannot be read. A clone holding any of those is kept as `object store borrowed
+  file is read through the common directory it names, preserving any links
+  needed to reach the file. Step scratch and a generated Cargo folder
+  holding such a path are kept as well. Scratch cleanup enumerates only a
+  real `cache/` directory, and no step scratch goes while a bare repository
+  cannot be read. A clone holding any of those is kept as `object store borrowed
   by a bare repository (<work/name>) (<work/slug>)`; the sweep of an
   abandoned removal leaves a `work/.removing-<slug>` holding one in place
-  too, and a linked worktree holding one is not reaped. A working tree is
+  too. A linked worktree is kept when either its checkout or its Git
+  administration directory holds one of these paths. A working tree is
   still evicted unless it holds one; `.git` is kept by that eviction. An
   entry naming no existing directory borrows nothing. A bare repository
   whose `alternates` cannot be read, names a path that cannot be
