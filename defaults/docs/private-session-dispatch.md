@@ -552,8 +552,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   missing; left in place, and no clone is removed whole`. It may borrow a
   recorded clone's object store, so while one exists the pass removes no clone
   whole and sweeps no abandoned removal. Working trees are still evicted: `.git`
-  stays. One that Git cannot list completely, or that Git resolves to another
-  directory, still stops the pass.
+  stays. One that Git cannot list completely, that Git resolves to another
+  directory, or whose path is not UTF-8, still stops the pass.
 - **Whole idle clone removal** (#16145). An additional clone whose tree an
   earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
   last preparation is older still — at least

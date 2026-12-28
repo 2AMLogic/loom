@@ -861,6 +861,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     let mut clones = Vec::new();
     let mut bare_registrations = BTreeSet::new();
     let mut unattributed = Vec::new();
+    let mut unattributed_registrations = BTreeSet::new();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -891,7 +892,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         let Some(identity_record) = identity_record else {
             if git_metadata.is_some() && !unregistered_residue(&path) {
                 let reason = "clone directory name is not a safe segment";
-                protect_unattributed(&path, &mut bare_registrations)
+                protect_unattributed(&path, &mut unattributed_registrations)
                     .map_err(|error| stopped_at(&rel, format!("{reason}: {error:#}")))?;
                 unattributed.push(unattributed_note(rel, reason));
             }
@@ -907,7 +908,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             if is_primary {
                 return Err(stopped_at(&rel, reason));
             }
-            protect_unattributed(&path, &mut bare_registrations)
+            protect_unattributed(&path, &mut unattributed_registrations)
                 .map_err(|error| stopped_at(&rel, format!("{reason}: {error:#}")))?;
             unattributed.push(unattributed_note(rel, reason));
             continue;
@@ -932,7 +933,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     for (path, rel) in deferred {
         if let Some(owner) = gitfile_owner(&path, &clones) {
             owned.push((path, rel, owner.path.clone()));
-        } else if !unattributed.is_empty() && bare_registrations.contains(&path) {
+        } else if unattributed_registrations.contains(&path) {
             // Registered by a repository set aside above, so set aside too.
             unattributed.push(unattributed_note(rel, "checkout of an unrecorded clone"));
         } else {
@@ -966,6 +967,7 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             return Err(stopped_at(&rel, "checkout missing from its owner's Git registrations"));
         }
     }
+    bare_registrations.append(&mut unattributed_registrations);
     Ok(VolumeInventory {
         clones,
         bare_registrations,
@@ -988,7 +990,8 @@ fn unattributed_note(path: String, reason: &str) -> CheckoutNote {
 /// recorded clone is the clone's `.git`, which only whole-clone removal
 /// deletes, so the caller holds that back. A checkout Git cannot list, or
 /// resolves to another directory, still stops the inventory: what it owns is
-/// unknown.
+/// unknown. So does one whose own path, or a path it registers, is not
+/// UTF-8: the listing is read as text.
 fn protect_unattributed(path: &Path, registrations: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {
     anyhow::ensure!(
         path.join(".git").symlink_metadata()?.is_dir() && path.canonicalize()? == path,
@@ -9993,22 +9996,20 @@ mod tests {
     /// must stay if the seat cannot verify the complete ownership inventory.
     #[test]
     fn unrecorded_owners_keep_what_they_registered_regardless_of_name() {
-        use std::os::unix::ffi::OsStringExt;
         let _fork = super::super::tests::fork_guard();
         for name in [
-            "unrecorded".into(),
-            "Review Project".into(),
-            ".review-cache".into(),
-            ".cloning-review".into(),
-            ".removing-review".into(),
-            std::ffi::OsString::from_vec(b"review-\xff".to_vec()),
+            "unrecorded",
+            "Review Project",
+            ".review-cache",
+            ".cloning-review",
+            ".removing-review",
         ] {
             let volume = Volume::new();
             let repo = volume.repo();
             let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
             let (other, record, _) = volume.additional_clone("other");
             std::fs::remove_file(record).unwrap();
-            let hidden = volume.root.join("work").join(&name);
+            let hidden = volume.root.join("work").join(name);
             std::fs::rename(other, &hidden).unwrap();
             ignore_locally(&repo, ".loom/worktrees/");
             let parent = detached_review_checkout(&repo, "parent", &tip, 99);

@@ -155,3 +155,28 @@ fn an_unrecorded_checkout_that_cannot_be_read_still_stops_the_pass() {
         assert!(finished.is_dir() && left.is_dir(), "{damage}");
     }
 }
+
+/// Git's listing is read as text, so a name that is not UTF-8 leaves what the
+/// checkout registers unknown, and the pass stops as it does for damage.
+/// Linux only: APFS refuses such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unrecorded_checkout_whose_name_is_not_utf8_still_stops_the_pass() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (other, record, _) = volume.additional_clone("other");
+    std::fs::remove_file(record).unwrap();
+    let name = std::ffi::OsString::from_vec(b"review-\xff".to_vec());
+    let left = volume.root.join("work").join(name);
+    std::fs::rename(other, &left).unwrap();
+    let finished = finished_checkout(&volume);
+
+    let outcome = pass(&volume);
+
+    let error = outcome.inspection_error.as_deref().unwrap_or_default();
+    assert!(error.contains("invalid utf-8"), "{outcome:?}");
+    assert_eq!(outcome.worktrees_removed, 0);
+    assert!(finished.is_dir() && left.is_dir());
+}
