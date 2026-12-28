@@ -38,6 +38,8 @@ case "$*" in
   *"/pulls/7/files"*) echo '[{"filename":"ratification/requests/design.md","status":"added"}]' ;;
   *"/contents/"*) echo 'Ratified only on operator merge.' ;;
   *"/issues/7/comments"*) cat comments.json ;;
+  *"/issues/7/labels"*) echo '[{"name":"loom:blocked"},{"name":"loom:operator"}]' ;;
+  *"/issues/7/events"*) echo '[{"event":"labeled","label":{"name":"loom:operator"},"actor":{"login":"target-only-bot[bot]"}}]' ;;
   *"/pulls/7/reviews"*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' "$MOCK_REVIEWS" ;;
   *"/pulls/7") cat pull.json ;;
   *) exit 1 ;;
@@ -103,6 +105,8 @@ esac
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env("LOOM_FORGE_TYPE", "github")
             .env("LOOM_WORKSPACES_PATH", root.join("workspaces.json"))
+            .env_remove("LOOM_REPO")
+            .env_remove("GH_REPO")
             .env("MOCK_REVIEWS", listing)
             .output()
             .unwrap();
@@ -132,22 +136,28 @@ esac
     )
     .unwrap();
     let registry = other.path().join("workspaces.json");
-    for (registered, code, expected) in [(true, 0, "action=hold"), (false, 3, "")] {
+    // The same holds when the environment, not `--repo`, names the target.
+    for (registered, implicit, code, expected) in [
+        (true, false, 0, "action=hold"),
+        (false, false, 3, ""),
+        (true, true, 0, "action=hold"),
+        (false, true, 3, ""),
+    ] {
         let roots = if registered {
             vec![json!({"root": root})]
         } else {
             Vec::new()
         };
         std::fs::write(&registry, json!({"version": 1, "workspaces": roots}).to_string()).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
-            .args([
-                "champion-hold",
-                "ratification",
-                "--pr",
-                "7",
-                "--repo",
-                "o/r",
-            ])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
+        command.args(["champion-hold", "ratification", "--pr", "7"]);
+        command.env_remove("LOOM_REPO").env_remove("GH_REPO");
+        if implicit {
+            command.env("GH_REPO", "o/r");
+        } else {
+            command.args(["--repo", "o/r"]);
+        }
+        let output = command
             .current_dir(other.path())
             .env("LOOM_GH_BIN", &gh)
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
@@ -165,5 +175,45 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(stdout.contains(expected), "{stdout}");
+    }
+
+    // The fleet that may have added `loom:operator` is the target's, never
+    // the invoking checkout's.
+    let comment = json!([{
+        "id": 3,
+        "user": {"login": "member", "type": "User"},
+        "author_association": "MEMBER",
+        "body": "<!-- champion:merge-risk-hold -->",
+        "created_at": "2026-12-28T00:00:00Z",
+    }]);
+    std::fs::write(other.path().join("comments.json"), comment.to_string()).unwrap();
+    std::fs::write(&registry, json!({"version": 1, "workspaces": [{"root": root}]}).to_string())
+        .unwrap();
+    let roster = json!({"forge": {"identities": {"legacyLogins": ["target-only-bot"]}}});
+    for (target, invoking, stray) in [(&roster, &json!({}), true), (&json!({}), &roster, false)] {
+        std::fs::write(root.join(".loom/config.json"), target.to_string()).unwrap();
+        std::fs::create_dir_all(other.path().join(".loom")).unwrap();
+        std::fs::write(other.path().join(".loom/config.json"), invoking.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_loom-daemon"))
+            .args(["champion-hold", "classify", "--pr", "7", "--repo", "o/r"])
+            .current_dir(other.path())
+            .env("LOOM_GH_BIN", &gh)
+            .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()))
+            .env("LOOM_CONFIG_DEFAULTS_FILE", "")
+            .env("LOOM_FORGE_TYPE", "github")
+            .env("LOOM_WORKSPACES_PATH", &registry)
+            .env_remove("LOOM_WORKSPACE")
+            .env_remove("LOOM_REPO")
+            .env_remove("GH_REPO")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.to_lowercase().contains("stray"), stray, "{stdout}");
     }
 }

@@ -4703,8 +4703,20 @@ impl<'a> GhPrSource<'a> {
     fn listing_pages(&self, endpoint: &str, deadline: std::time::Instant) -> Result<Value, String> {
         use crate::claim_reconciliation::gh_call;
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let mut rows = Vec::new();
-        for page in 1..=REVIEW_MAX_PAGES {
+        // A budgeted walk resumes where an earlier tick left it, so a history
+        // longer than one tick's budget is still read to its end. Until then
+        // it is an error, like any other incomplete one.
+        let key = (self.root.to_path_buf(), endpoint.to_string());
+        let mut walk = self
+            .page_budget
+            .and_then(|_| partial_walks().remove(&key))
+            .filter(|walk| walk.started.elapsed() < PARTIAL_WALK_TTL)
+            .unwrap_or_else(|| PartialWalk {
+                started: std::time::Instant::now(),
+                pages: 0,
+                rows: Vec::new(),
+            });
+        for page in walk.pages + 1..=REVIEW_MAX_PAGES {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return Err(format!(
@@ -4714,7 +4726,11 @@ impl<'a> GhPrSource<'a> {
             }
             if let Some(budget) = self.page_budget {
                 let spare = budget.get().checked_sub(1);
-                budget.set(spare.ok_or("listing deferred: this tick's read budget is spent")?);
+                let Some(spare) = spare else {
+                    partial_walks().insert(key, walk);
+                    return Err("listing deferred: this tick's read budget is spent".into());
+                };
+                budget.set(spare);
             }
             let url = format!("{endpoint}?per_page={REVIEW_PER_PAGE}&page={page}");
             let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left)
@@ -4724,9 +4740,10 @@ impl<'a> GhPrSource<'a> {
             let batch: Vec<Value> = serde_json::from_str(&response.body)
                 .map_err(|_| "listing did not parse".to_string())?;
             let more = response.next_page || batch.len() >= REVIEW_PER_PAGE;
-            rows.extend(batch);
+            walk.rows.extend(batch);
+            walk.pages = page;
             if !more {
-                return Ok(Value::Array(rows));
+                return Ok(Value::Array(walk.rows));
             }
         }
         Err(format!(
@@ -4738,6 +4755,31 @@ impl<'a> GhPrSource<'a> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
         super::ratification_dispatch::read_raw(self.root, self.read_class, &endpoint)
     }
+}
+
+/// The pages of one review history read so far.
+struct PartialWalk {
+    started: std::time::Instant,
+    pages: usize,
+    rows: Vec<Value>,
+}
+
+/// How old a resumed walk's first page may be. A dismissal changes a row
+/// already read, so an older walk starts over.
+const PARTIAL_WALK_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Unfinished budgeted walks, by workspace and listing.
+fn partial_walks() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<(std::path::PathBuf, String), PartialWalk>,
+> {
+    static WALKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), PartialWalk>>,
+    > = std::sync::OnceLock::new();
+    WALKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A PR number as the shared per-PR readers take it. GitHub's numbers are
@@ -6977,6 +7019,43 @@ esac"#,
         for row in rows {
             assert_measured(row, "review.list-formal");
         }
+    }
+
+    /// #17858: a history longer than one tick's read budget is finished on
+    /// later ticks; until then it is unread, never a shorter history.
+    #[cfg(unix)]
+    #[test]
+    fn a_budgeted_review_walk_resumes_on_the_next_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let page_one: Vec<_> = (1..=100).map(review).collect();
+        std::fs::write(
+            dir.path().join("reviews-1.json"),
+            serde_json::to_string(&page_one).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("reviews-2.json"),
+            serde_json::to_string(&vec![review(101)]).unwrap(),
+        )
+        .unwrap();
+        let (argv, _) = measured_reads(dir.path(), |source| {
+            let policy = lane_policy();
+            let tick = || {
+                let budget = std::cell::Cell::new(1);
+                let read = GhPrSource::new(source.root, "o/r", &policy)
+                    .with_page_budget(&budget)
+                    .pr_reviews(7);
+                read.map(|rows| rows.len())
+            };
+            let why = tick().unwrap_err();
+            assert!(why.contains("read budget"), "{why}");
+            assert_eq!(tick().expect("finished"), 101);
+        });
+        assert_eq!(
+            argv,
+            "api --include repos/o/r/pulls/7/reviews?per_page=100&page=1\n\
+             api --include repos/o/r/pulls/7/reviews?per_page=100&page=2\n"
+        );
     }
 
     /// #17244: the forge's `Link` header ends the walk, and a short page that

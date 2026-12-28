@@ -1445,9 +1445,9 @@ fn a_spent_read_budget_defers_the_review_history() {
     let source =
         crate::role_runner::ratification_lane::GhPrSource::new(temp.path(), "o/r", &policy)
             .with_page_budget(&budget);
-    let why = AppReviews::read(&apps("reviews"), &source, 7)
-        .err()
-        .expect("deferred");
+    let Err(why) = AppReviews::read(&apps("reviews"), &source, 7) else {
+        panic!("deferred");
+    };
     assert!(why.contains("read budget"), "{why}");
     assert_eq!(budget.get(), 0);
 }

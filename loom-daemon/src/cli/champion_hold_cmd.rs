@@ -165,6 +165,30 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> O
 }
 
 impl TargetArgs {
+    /// Name the repository the reads will reach when the environment, not
+    /// `--repo`, picks it (`LOOM_REPO`, else `GH_REPO`), so that its policy
+    /// and trust are the ones applied (#17858). Exits 3 when the value names
+    /// no GitHub repository.
+    fn bind_repo(&mut self, verb: &str) {
+        if self.repo.is_some() {
+            return;
+        }
+        // An empty `LOOM_REPO` still wins: the facade exports it, and `gh`
+        // then resolves from the checkout.
+        let Some(value) = std::env::var_os("LOOM_REPO").or_else(|| std::env::var_os("GH_REPO"))
+        else {
+            return;
+        };
+        let value = value.to_string_lossy();
+        if value.trim().is_empty() {
+            return;
+        }
+        self.repo = Some(
+            crate::gh_invocation::cwd_route::github_nwo(&value)
+                .unwrap_or_else(|| unreadable(verb, self.pr, "target repository")),
+        );
+    }
+
     fn repo(&self) -> &str {
         self.repo.as_deref().unwrap_or("{owner}/{repo}")
     }
@@ -283,6 +307,17 @@ impl ChampionHoldCommand {
         self.run_with_gate(|_| Ok(()))
     }
 
+    /// [`TargetArgs::bind_repo`] on the verb's target, once, before any read.
+    fn bind_target(&mut self) {
+        match self {
+            Self::CappedRecovery(t) => t.bind_repo("capped-recovery"),
+            Self::CappedRouting(t) => t.bind_repo("capped-routing"),
+            Self::Classify(t) => t.bind_repo("classify"),
+            Self::Ratification(t) => t.bind_repo("ratification"),
+            _ => {}
+        }
+    }
+
     /// Let the tools entry point configure its read route for this workspace
     /// before the handler reads from it.
     pub fn run_with_gate(self, gate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -295,7 +330,9 @@ impl ChampionHoldCommand {
             return Ok(());
         }
         crate::forge_cmd::decline_gitea(Some(&root));
-        match self {
+        let mut command = self;
+        command.bind_target();
+        match command {
             ChampionHoldCommand::CappedRecovery(t) => {
                 let (_, head, _, cycle) = t.grant_reading("capped-recovery", &root);
                 println!(
@@ -340,7 +377,11 @@ impl ChampionHoldCommand {
                     .map(crate::champion_hold::Record)
                     .collect();
                 let adder = stray_operator_candidate(&labels, &trusted)
-                    .then(|| fetch_operator_adder(t.repo(), t.pr, &root))
+                    .then(|| {
+                        // The target's roster says who is the fleet there.
+                        let roster = t.policy_root("classify", &root);
+                        fetch_operator_adder(t.repo(), t.pr, &root, &roster)
+                    })
                     .flatten();
                 let class = classify_operator(&labels, &trusted, adder);
                 // Only a clear PR can merge, so only it pays for the base read.
