@@ -8,6 +8,7 @@ use crate::fleet_dispatch::key_marks::MAX_OBSERVATION_AGE_SECS;
 use crate::fleet_dispatch::proto::RefusalReason;
 use crate::fleet_dispatch::roster::RosterHost;
 use crate::forge_listing::RestIssue;
+use crate::forge_pull_listing::RestPull;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -396,6 +397,261 @@ async fn a_no_progress_release_refuses_every_hosts_next_claim_until_the_cooldown
     let (reply, _) =
         s.handle(B, "/v1/claim", claim_body(B, 9, "champion_merge").to_string().as_bytes());
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["granted"], json!(true));
+}
+
+/// The version of the daemon under test, with one older and one newer than
+/// it, so the test holds after every version bump.
+fn versions_around_this_build() -> (Version, Version, Version) {
+    let same = Version::parse(crate::fleet_dispatch::worker::DAEMON_VERSION).unwrap();
+    let newer = same.next_patch();
+    let older = if same.patch > 0 {
+        Version {
+            patch: same.patch - 1,
+            ..same
+        }
+    } else {
+        Version {
+            minor: same.minor.saturating_sub(1),
+            patch: 0,
+            ..same
+        }
+    };
+    (older, same, newer)
+}
+
+/// #17966: a Champion merge that stopped on the worker (`skipped`, gate
+/// `facts_unread`) is read from the step's own log section and released as
+/// the worker releases it, the gate and the daemon version beside the
+/// outcome word. The captain holds the triple against that daemon and
+/// against an older one, and admits a newer one at once. A version that does
+/// not parse decides by time alone, and the fields stay optional: a release
+/// without them holds as before.
+#[test]
+fn a_hold_a_worker_caused_from_the_step_log_ends_for_a_newer_daemons_claim() {
+    use crate::fleet_dispatch::worker::{release_body, release_inputs};
+    use crate::sweep_registry::step_spawn::capture::{section_outcome, section_release_class};
+
+    let (older, same, newer) = versions_around_this_build();
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    let (reply, _) =
+        s.handle(A, "/v1/claim", claim_body(A, 9, "champion_merge").to_string().as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The step's log: what the worker reads at the step's end (#16720).
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step.log");
+    std::fs::write(
+        &log,
+        "==== loom-daemon dispatch: t sweep_id=s-1 item=9 step=champion_merge ====\n\
+         CHAMPION-STEP mode=pr item=9 outcome=skipped reason=facts_unread\n",
+    )
+    .unwrap();
+    let section = section_outcome(&log, "s-1", StepRole::ChampionMerge, 9).unwrap();
+    let class = section_release_class(Some(&section));
+    let reason = section.reason.as_str();
+    let gate = section.champion_gate.as_deref();
+    assert_eq!((class, reason, gate), ("noop", "skipped", Some("facts_unread")));
+    // The release sends no inputs at this gate, so the hold is time-only.
+    let inputs = release_inputs(None, class, Some(reason), gate);
+    assert!(inputs.is_none());
+    let mut body = release_body(&id, class, gate, inputs, None);
+    body.host_id = A.to_string();
+    let wire = serde_json::to_value(&body).unwrap();
+    assert_eq!(wire["outcome"], json!("noop"), "the outcome word, as before");
+    assert_eq!(wire["gate"], json!("facts_unread"));
+    assert_eq!(wire["daemon_version"], json!(same.to_string()));
+    let (reply, call) = s.handle(A, "/v1/release", wire.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    assert_eq!(call.reason.as_deref(), Some("noop"));
+
+    // The same daemon, whoever asks, is held for the rest of the first rung.
+    let claim_with = |host: &str, version: Option<&Version>| {
+        let mut body = claim_body(host, 9, "champion_merge");
+        if let Some(v) = version {
+            body["daemon_version"] = json!(v.to_string());
+        }
+        let (reply, call) = s.handle(host, "/v1/claim", body.to_string().as_bytes());
+        (serde_json::from_str::<Value>(&reply.body).unwrap(), call)
+    };
+    for host in [B, A] {
+        let (refusal, call) = claim_with(host, Some(&same));
+        assert_eq!(refusal["granted"], json!(false), "{host}");
+        assert_eq!(refusal["reason"], json!("cooldown"), "{host}");
+        assert_eq!(refusal["retry_after_s"], json!(1800), "{host}");
+        assert_eq!(refusal["hold_daemon_version"], json!(same.to_string()), "{host}");
+        assert_eq!(call.reason.as_deref(), Some(NO_PROGRESS_REASON), "{host}");
+        let hold = call.hold.expect("a hold refusal names its hold");
+        assert_eq!(
+            (hold.rung, hold.set_by_outcome.as_str()),
+            (0, "noop"),
+            "no streak of the item's"
+        );
+    }
+    // An older daemon, one that names none, and a version that does not
+    // parse: held, by time alone.
+    for version in [Some(older.to_string()), None, Some("0.20-dev".to_string())] {
+        let mut body = claim_body(B, 9, "champion_merge");
+        if let Some(v) = &version {
+            body["daemon_version"] = json!(v);
+        }
+        let (reply, _) = s.handle(B, "/v1/claim", body.to_string().as_bytes());
+        let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(refusal["granted"], json!(false), "{version:?}");
+        assert_eq!(refusal["reason"], json!("cooldown"), "{version:?}");
+    }
+    // A newer daemon is admitted at once.
+    let (grant, _) = claim_with(B, Some(&newer));
+    assert_eq!(grant["granted"], json!(true));
+    // `host_lost` ends the row and touches no hold, so what follows is the
+    // lift's doing alone.
+    let held = grant["assignment_id"].as_str().unwrap().to_string();
+    s.handle(
+        B,
+        "/v1/release",
+        json!({"host_id": B, "assignment_id": held, "outcome": "host_lost"})
+            .to_string()
+            .as_bytes(),
+    );
+    // The hold is gone for the fleet: the older daemon is admitted too.
+    let (grant, _) = claim_with(A, Some(&older));
+    assert_eq!(grant["granted"], json!(true), "ended for everyone");
+    let held = grant["assignment_id"].as_str().unwrap().to_string();
+    s.handle(
+        A,
+        "/v1/release",
+        json!({"host_id": A, "assignment_id": held, "outcome": "host_lost"})
+            .to_string()
+            .as_bytes(),
+    );
+
+    // A release without the new fields holds as before: by time alone, for
+    // every version.
+    let (reply, _) =
+        s.handle(A, "/v1/claim", claim_body(A, 8, "champion_merge").to_string().as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (reply, _) = s.handle(
+        A,
+        "/v1/release",
+        json!({"host_id": A, "assignment_id": id, "outcome": "noop"})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    let mut body = claim_body(B, 8, "champion_merge");
+    body["daemon_version"] = json!(newer.to_string());
+    let (reply, call) = s.handle(B, "/v1/claim", body.to_string().as_bytes());
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refusal["reason"], json!("cooldown"), "an ordinary hold lifts for no version");
+    let hold = call.hold.expect("a hold refusal names its hold");
+    assert_eq!((hold.rung, hold.set_by_outcome.as_str()), (1, "noop"));
+}
+
+#[test]
+fn requeued_pin_missing_keeps_the_short_wait_and_lets_newer_daemons_claim() {
+    use crate::fleet_dispatch::worker::release_body;
+    use crate::sweep_registry::step_spawn::capture::{section_outcome, section_release_class};
+
+    let (_, same, newer) = versions_around_this_build();
+    for (gate, newer_granted) in [("pin_missing", true), ("ci_pending", false)] {
+        let clock = Arc::new(ManualClock::default());
+        let s = server(identity("node-a"), Arc::clone(&clock));
+        clock.set(100);
+        let (reply, _) =
+            s.handle(A, "/v1/claim", claim_body(A, 9, "champion_merge").to_string().as_bytes());
+        let answer = serde_json::from_str::<Value>(&reply.body).unwrap();
+        let id = answer["assignment_id"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("step.log");
+        std::fs::write(
+            &log,
+            format!("==== loom-daemon dispatch: t sweep_id=s-1 item=9 step=champion_merge ====\n                     CHAMPION-STEP mode=pr item=9 outcome=requeued reason={gate}\n"),
+        ).unwrap();
+        let section = section_outcome(&log, "s-1", StepRole::ChampionMerge, 9).unwrap();
+        let class = section_release_class(Some(&section));
+        assert_eq!(class, "ci_wait");
+        let mut release = release_body(id, class, section.champion_gate.as_deref(), None, None);
+        release.host_id = A.to_string();
+        let (reply, _) = s.handle(A, "/v1/release", &serde_json::to_vec(&release).unwrap());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+
+        clock.set(101);
+        let claim = |version: Version| {
+            let mut body = claim_body(B, 9, "champion_merge");
+            body["daemon_version"] = json!(version.to_string());
+            let (reply, _) = s.handle(B, "/v1/claim", body.to_string().as_bytes());
+            serde_json::from_str::<Value>(&reply.body).unwrap()
+        };
+        let refusal = claim(same);
+        assert_eq!(refusal["retry_after_s"], json!(299), "{gate}");
+        assert_eq!(refusal.get("hold_daemon_version").is_some(), newer_granted, "{gate}");
+        let answer = claim(newer);
+        assert_eq!(answer["granted"], json!(newer_granted), "{gate}: {answer}");
+    }
+}
+
+/// #17966: an offer through `next` is granted as a claim would be, so a
+/// host on a newer daemon is offered the item a worker-caused hold covers,
+/// and a host on the releasing daemon is not.
+#[test]
+fn next_offers_a_worker_caused_hold_to_a_newer_daemon_only() {
+    let (older, same, newer) = versions_around_this_build();
+    let s = open_server("node-a");
+    s.queue().refresh_repos([&merge_snapshot("acme/w", &[9])]);
+    let queued: Vec<_> = s
+        .queue()
+        .repo_entries("acme/w")
+        .iter()
+        .map(|e| (e.item, e.step))
+        .collect();
+    assert_eq!(queued, [(9, StepRole::ChampionMerge)], "the fixture is a merge candidate");
+    let ask = |host: &str, version: &Version| {
+        let mut body = next_body(host, 5, &["champion"]);
+        body["daemon_version"] = json!(version.to_string());
+        let (reply, _) = s.handle(host, "/v1/next", body.to_string().as_bytes());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    };
+    // The stale daemon draws the item and stops on a read it could not do.
+    let (reply, _) =
+        s.handle(A, "/v1/claim", claim_body(A, 9, "champion_merge").to_string().as_bytes());
+    let id = serde_json::from_str::<Value>(&reply.body).unwrap()["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rel = json!({"host_id": A, "assignment_id": id, "outcome": "noop",
+            "gate": "facts_unread", "daemon_version": same.to_string()});
+    s.handle(A, "/v1/release", rel.to_string().as_bytes());
+    assert!(offered(&ask(B, &same)).is_empty(), "the releasing daemon's version is held");
+    assert!(offered(&ask(B, &older)).is_empty(), "an older daemon is held");
+
+    // Both a direct claim and an offer use the merge-slot policy. Neither
+    // may consume the upgrade's bypass when a different PR occupies it.
+    let claim = |host: &str, pr: u64, version: Version| {
+        let mut body = claim_body(host, pr, "champion_merge");
+        body["daemon_version"] = json!(version.to_string());
+        let (reply, _) = s.handle(host, "/v1/claim", body.to_string().as_bytes());
+        serde_json::from_str::<Value>(&reply.body).unwrap()
+    };
+    let slot = claim(A, 10, same);
+    let slot_id = slot["assignment_id"].as_str().unwrap();
+    let denied = claim(B, 9, newer);
+    assert_eq!(denied["reason"], json!("held"));
+    assert!(offered(&ask(B, &newer)).is_empty());
+    let rel = json!({"host_id": A, "assignment_id": slot_id, "outcome": "host_lost"});
+    s.handle(A, "/v1/release", rel.to_string().as_bytes());
+    assert_eq!(claim(A, 9, same)["reason"], json!("cooldown"));
+    assert!(offered(&ask(A, &same)).is_empty());
+
+    assert_eq!(offered(&ask(B, &newer)), [("acme/w".into(), 9)], "a newer daemon is offered it");
 }
 
 /// #16722: a no-progress release that carries its kind and inputs stores
@@ -980,6 +1236,39 @@ fn next_snapshot(slug: &str, numbers: &[u32]) -> RepoSnapshot {
             ..template.clone()
         })
         .collect();
+    snap
+}
+
+/// `slug`'s approved PRs `numbers` (each a Champion merge candidate), on
+/// the default branch and from the same repo, so nothing parks them.
+fn merge_snapshot(slug: &str, numbers: &[u32]) -> RepoSnapshot {
+    let mut snap = refusal_queue_snapshot("2026-10-19T10:00:00Z");
+    snap.slug = slug.to_string();
+    let template = snap.rows[0].clone();
+    let labels = || vec!["loom:pr".to_string()];
+    snap.rows = numbers
+        .iter()
+        .map(|n| RestIssue {
+            number: *n,
+            is_pull_request: true,
+            labels: labels(),
+            ..template.clone()
+        })
+        .collect();
+    snap.pulls = Some(
+        numbers
+            .iter()
+            .map(|n| RestPull {
+                number: *n,
+                state: "open".into(),
+                labels: labels(),
+                base_ref: Some("main".into()),
+                head_ref: Some(format!("feature/pr-{n}")),
+                head_repo: Some(slug.to_string()),
+                ..RestPull::default()
+            })
+            .collect(),
+    );
     snap
 }
 

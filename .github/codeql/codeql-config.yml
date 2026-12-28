@@ -1,0 +1,27 @@
+name: "2AMLogic/loom CodeQL config"
+
+# #17942: test code out of the scan. `CODEQL_EXTRACTOR_RUST_CARGO_CFG_OVERRIDES`
+# in codeql.yml already drops `#[cfg(test)]` modules from the Rust database;
+# these keep whole test files and trees out of both language legs. Every
+# `tests.rs`, `*_tests.rs` and `test_*.rs` module is declared behind
+# `#[cfg(test)]`, and `tests/` holds cargo test targets only.
+paths-ignore:
+  - '**/tests'
+  - '**/test'
+  - '**/__tests__'
+  - '**/tests.rs'
+  - '**/*_tests.rs'
+  - '**/*_test.rs'
+  - '**/test_*.rs'
+  - '**/*.test.ts'
+  - '**/*.test.tsx'
+  - '**/*.spec.ts'
+
+# The stock `rust/cleartext-logging` is replaced by `loom/rust-cleartext-logging`,
+# a copy without the `id` class of sensitive names (see queries/). Most of
+# the stock rule's alerts here were account-name flows, which hid the rest.
+queries:
+  - uses: ./.github/codeql/queries
+query-filters:
+  - exclude:
+      id: rust/cleartext-logging
