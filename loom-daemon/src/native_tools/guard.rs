@@ -78,8 +78,8 @@ pub fn ready(root: &Path) -> Result<()> {
 
 /// Best-effort per-worker policy-timeout counter (#8451 acceptance criterion
 /// 4). Appended under `.loom/native-tools/`, one JSON line per timeout, keyed
-/// by `LOOM_NATIVE_WORKER_PID` — the native harness's own pid, stable for the
-/// sweep's lifetime and already the session-liveness identity documented in
+/// by `LOOM_NATIVE_WORKER_PID`, the launcher's pid. It groups timeouts across
+/// tool calls under the same session-liveness identity documented in
 /// `native-sweep.md`. Never fails the calling tool: a host too saturated to
 /// append one small file has bigger problems than a missed telemetry line.
 fn record_policy_timeout(root: &Path, budget_secs: u64) {

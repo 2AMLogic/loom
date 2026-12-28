@@ -29,7 +29,9 @@ Apply only these native execution adaptations to those instructions:
   There is one sequential phase at a time, with no subagent launch.
 - Use `LOOM_NATIVE_WORKER_PID` for session liveness: replace every session-identity use of `$PPID` (including run-ID recovery, `--pid`
   and `--watch-pid`) with that environment variable.
-  It identifies the long-lived harness. The parent of a tool shell is a
+  It identifies the launcher the daemon tracks. On supervised Linux launches
+  or with an egress proxy, the harness runs as its child. On direct Unix
+  exec the harness takes over that PID. The parent of a tool shell is a
   short-lived Rust tool process, so `$PPID` would expire a live sweep's lease.
 - Respect daemon-owned claims and `LOOM_SWEEP_LEASE_RENEW_DISPATCHED`. For an
   in-session claim, publish and renew the exact host/sweep lease using the

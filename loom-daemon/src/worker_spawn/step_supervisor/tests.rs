@@ -46,7 +46,8 @@ case "${LOOM_TEST_BOUNDARY_TERM:-}" in
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; trap "" TERM; exec sleep 300' _ "$d" &)
         ;;
     spare)
-        (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec "$2" 300' _ "$d" "$LOOM_TEST_BOUNDARY_SPARE_EXE" &)
+        mkfifo "$d/server-input"
+        (setsid "$LOOM_TEST_BOUNDARY_SPARE_EXE" -c 'echo "$$" >"$1/orphan.pid"; read -r -t 300 _' _ "$d" <>"$d/server-input" &)
         ;;
     *)
         (setsid bash -c 'printf "%s\n" "$$" >"$1/orphan.pid"; exec sleep 300' _ "$d" &)
@@ -113,6 +114,14 @@ impl Step {
         Self::stat(self.orphan) == Some((self.supervisor(), self.orphan))
     }
 
+    /// The copied executable unique to the shared-server scenario.
+    fn is_fixture_server(&self) -> bool {
+        let expected = self.dir.parent().unwrap().join("sccache");
+        std::fs::canonicalize(expected).is_ok_and(|exe| {
+            std::fs::read_link(format!("/proc/{}/exe", self.orphan)).is_ok_and(|live| live == exe)
+        })
+    }
+
     fn progress(&self) -> usize {
         std::fs::read(self.dir.join("progress"))
             .map(|bytes| bytes.len())
@@ -140,7 +149,7 @@ impl Drop for Step {
             if pgid == self.pid && ppid == std::process::id() {
                 // SAFETY: the group's leader is this test's own live child.
                 unsafe {
-                    libc::kill(-i32::try_from(pgid).unwrap_or(-1), libc::SIGKILL);
+                    libc::kill(-i32::try_from(pgid).expect("valid Linux pgid"), libc::SIGKILL);
                 }
             }
         }
@@ -148,20 +157,17 @@ impl Drop for Step {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if self.orphan > 1 && is_fixture_sleeper(self.orphan, "sleep") {
-            // SAFETY: a pid read from the fixture's own record, confirmed
-            // to be running the fixture's `sleep`.
+        if self.orphan > 1 && (is_fixture_sleeper(self.orphan) || self.is_fixture_server()) {
+            // SAFETY: the recorded pid still runs the fixture's sleeper or server.
             unsafe {
-                libc::kill(i32::try_from(self.orphan).unwrap_or(-1), libc::SIGKILL);
+                libc::kill(i32::try_from(self.orphan).expect("valid Linux pid"), libc::SIGKILL);
             }
         }
     }
 }
 
-/// Whether `pid` is the detached child a fixture left: `<exe> 300` (a
-/// `sleep` the fixture execs, or the copy of it a test made), in a session
-/// of its own.
-fn is_fixture_sleeper(pid: u32, exe: &str) -> bool {
+/// Whether `pid` is the fixture's `sleep 300` in its own session.
+fn is_fixture_sleeper(pid: u32) -> bool {
     let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
     };
@@ -170,7 +176,7 @@ fn is_fixture_sleeper(pid: u32, exe: &str) -> bool {
         .filter(|field| !field.is_empty())
         .collect();
     fields.len() == 2
-        && fields[0].ends_with(exe.as_bytes())
+        && fields[0].ends_with(b"sleep")
         && fields[1] == b"300"
         && Step::stat(pid).is_some_and(|(_, pgid)| pgid == pid)
 }
@@ -413,10 +419,10 @@ fn a_leftover_that_ignores_term_is_killed_after_the_grace() {
 #[test]
 fn the_shared_sccache_server_outlives_the_step() {
     let root = tempfile::tempdir().unwrap();
-    // A stand-in with the server's exact shape: the executable `RUSTC_WRAPPER`
-    // names, running `300` in a session of its own.
+    // The copied shell can park itself using a builtin. A renamed sleep
+    // on Ubuntu 26.04 is a multicall binary and exits immediately (#13924).
     let sccache = root.path().join("sccache");
-    std::fs::copy("/bin/sleep", &sccache).unwrap();
+    std::fs::copy("/bin/bash", &sccache).unwrap();
     make_executable(&sccache);
     let mut step = launch(
         root.path(),
@@ -434,7 +440,7 @@ fn the_shared_sccache_server_outlives_the_step() {
     assert_eq!(status.code(), Some(7), "{}", driver_log(&step.dir));
     let (ppid, _) = Step::stat(step.orphan).expect("the server survived its step's end");
     assert_ne!(ppid, step.supervisor(), "and was left to whatever adopts it next");
-    assert!(is_fixture_sleeper(step.orphan, "sccache"), "it is the fixture's own stand-in");
+    assert!(step.is_fixture_server(), "the survivor is the fixture's server executable");
 }
 
 /// AC2 and AC4 (cancellation): two steps are active; the first ends through

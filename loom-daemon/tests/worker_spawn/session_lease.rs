@@ -11,7 +11,7 @@
 //! scenario advances past the lease TTL) and the daemon verbs the scripts
 //! call back into (`lib/trust-stub.sh`).
 
-use super::{builder_role, one_live_launch_owner, tool_calls, worker};
+use super::{assert_live_launch_owner, builder_role, launch_with_pid, tool_calls, worker};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -271,7 +271,7 @@ fn scenario(command: &mut Command, stage: &Stage) {
 /// A guarded native launch whose harness runs `calls` successive tools, in
 /// the environment a daemon hands a worker: a terminal id, and the dispatch
 /// marker only when the daemon already published and renews this lease.
-fn launch(space: &Path, stage: &Stage, calls: u32, dispatched: bool) -> Output {
+fn launch(space: &Path, stage: &Stage, calls: u32, dispatched: bool) -> (u32, Output) {
     let mut command = worker(space, "opencode");
     scenario(&mut command, stage);
     command
@@ -283,7 +283,7 @@ fn launch(space: &Path, stage: &Stage, calls: u32, dispatched: bool) -> Output {
     if dispatched {
         command.env("LOOM_SWEEP_LEASE_RENEW_DISPATCHED", ISSUE);
     }
-    command.args(["-p", "hello"]).output().unwrap()
+    launch_with_pid(command.args(["-p", "hello"]))
 }
 
 /// The fence a builder runs before its push, at the fixture's `now`.
@@ -450,14 +450,9 @@ fn a_self_claim_from_a_tool_shell_outlives_that_tool() {
     for (call, body) in [(1, CLAIM), (2, RENEW), (3, FENCE)] {
         stage.tool(call, body);
     }
-    let out = launch(space.path(), &stage, 3, false);
+    let (launch_pid, out) = launch(space.path(), &stage, 3, false);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let launch_pid = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("pid="))
-        .unwrap();
-
     let ensured = stage.read("ensure.err");
     let lease = renewing(&ensured)
         .unwrap_or_else(|| panic!("the self-claim published no renewing lease: {ensured:?}"));
@@ -551,13 +546,13 @@ fn a_self_claim_from_a_tool_shell_outlives_that_tool() {
 
     // Both markers named the launch owner throughout, so that is the pid the
     // helper's chain selected: never the tool shell's short-lived parent.
-    assert_eq!(one_live_launch_owner(&stdout, 3), launch_pid);
+    assert_live_launch_owner(&stdout, 3, launch_pid);
     assert!(
         stdout
             .contains(&format!("tool_chain chain_pid={launch_pid} ppid={}", runner_of(&stdout, 1))),
         "{stdout}"
     );
-    assert_ne!(runner_of(&stdout, 1), launch_pid);
+    assert_ne!(runner_of(&stdout, 1), launch_pid.to_string());
     assert!(!tool_calls(&stdout)[1].prev_alive, "{stdout}");
 }
 
@@ -569,10 +564,10 @@ fn a_daemon_dispatched_lease_gets_no_second_publisher_or_renewer() {
     builder_role(space.path());
     let stage = Stage::new(space.path());
     stage.tool(1, CLAIM);
-    let out = launch(space.path(), &stage, 1, true);
+    let (launch_pid, out) = launch(space.path(), &stage, 1, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let launch_pid = one_live_launch_owner(&stdout, 1);
+    assert_live_launch_owner(&stdout, 1, launch_pid);
     assert!(stdout.contains(&format!("tool_chain chain_pid={launch_pid} ")), "{stdout}");
     let ensured = stage.read("ensure.err");
     assert!(

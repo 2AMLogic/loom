@@ -192,9 +192,8 @@ anything.
 non-Claude harness hosting a hand-claim lane (the pi runtime is the named
 example) exports none of them, so until #9453 its only way in was `--force`
 flag discipline on every call. `SESSION_MARKERS` now also admits
-**`LOOM_AGENT_SESSION_PID`**: a runtime-neutral marker any long-lived agent
-harness exports, self-describing, whose value is the harness process's own
-pid — exactly what `--watch-pid` wants
+**`LOOM_AGENT_SESSION_PID`**: a runtime-neutral marker for the process that owns
+the session. It supplies the long-lived PID for `--watch-pid`
 (`${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}`). Presence (non-empty) of
 any one marker admits the publish; `--force` semantics are unchanged, and a
 blank marker still refuses.
@@ -203,8 +202,9 @@ blank marker still refuses.
 sets `LOOM_AGENT_SESSION_PID` for every native harness to the launch pid — the
 same value it already exported as `LOOM_NATIVE_WORKER_PID` — overwriting
 anything a caller inherited. That pid owns the session for the launch's whole
-lifetime: on the Unix `exec` path it is the harness's own pid, and under an
-egress proxy it is the launcher supervising the harness. A tool shell's
+lifetime. On supervised Linux launches and under an egress proxy it belongs
+to the launcher, and the harness runs as its child. On direct Unix `exec`
+the harness takes over the launch PID. A tool shell's
 `${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}` therefore resolves to the
 session's owner, never to the tool's own short-lived parent, so a self-claim's
 renewer outlives the tool call that published the lease instead of dying on
