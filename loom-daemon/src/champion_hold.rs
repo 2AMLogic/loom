@@ -56,6 +56,8 @@ pub const CRITICAL_FILE_HOLD_MARKER: &str = "<!-- champion:critical-file-hold --
 pub const CRITICAL_FILE_CLEARED_MARKER: &str = "<!-- champion:critical-file-hold-cleared -->";
 /// A human released a critical-file hold (#9016).
 pub const CRITICAL_FILE_RELEASED_MARKER: &str = "<!-- champion:critical-file-release-respected -->";
+/// The label is off but no operator has decided (#18013): the hold still binds.
+pub const CRITICAL_FILE_WAITING_MARKER: &str = "<!-- champion:critical-file-release-waiting -->";
 
 /// The park record `reason` of a merge-risk hold.
 pub const MERGE_RISK_HOLD_REASON: &str = "champion merge-risk hold";
@@ -91,7 +93,8 @@ impl HoldKind {
 ///
 /// - Critical-file: the latest of its three markers (`startswith`, #5371) is
 ///   the hold notice. A `-release-respected` (a human released it) or
-///   `-cleared` (the diff left every pattern) after it ends the episode.
+///   `-cleared` (the diff left every pattern) after it ends the episode. A
+///   `-release-waiting` notice (#18013) binds like the hold notice itself.
 /// - Merge-risk: a hold notice (`startswith`) with no reversal block
 ///   (`contains`: it is embedded in the pre-merge comment) after it.
 ///
@@ -114,7 +117,11 @@ pub fn standing_hold<S: AsRef<str>>(comments: &[S]) -> Option<HoldKind> {
     if rt_hold.is_some_and(|h| rt_end.is_none_or(|e| h > e)) {
         return Some(HoldKind::Ratification);
     }
-    let cf_hold = last(&|c| c.starts_with(CRITICAL_FILE_HOLD_MARKER));
+    // A waiting notice re-asserts the hold, also over an earlier release
+    // acknowledgement written before the basis rule (#18013).
+    let cf_hold = last(&|c| {
+        c.starts_with(CRITICAL_FILE_HOLD_MARKER) || c.starts_with(CRITICAL_FILE_WAITING_MARKER)
+    });
     let cf_end = last(&|c| {
         c.starts_with(CRITICAL_FILE_CLEARED_MARKER) || c.starts_with(CRITICAL_FILE_RELEASED_MARKER)
     });

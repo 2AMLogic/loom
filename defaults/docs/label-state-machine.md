@@ -299,10 +299,10 @@ gh pr edit <N> --remove-label "loom:blocked"
   verdict-equivalent`) does not. Champion then merges the released PR itself on
   its next pass, pinned to the released head — through the merge queue on a
   `merge-queue` repo (#13321), directly elsewhere (#18013) — so the second
-  command above is optional. The one release it does not merge is a comment
-  that names a standing authorization no class confirms: that one waits for a
-  person (a comment of their own opening `clear the hold — <why>` that names no
-  authorization), is acknowledged as such, and is
+  command above is optional. It merges only on an operator's own instruction: a
+  bare label removal, or a comment that names a standing authorization no class
+  confirms, waits for a person (a comment of their own opening `clear the hold —
+  <why>` that names no authorization), is acknowledged as such, and is
   listed on the census's `Released holds waiting on a person` line. See
   `champion-critical-file-hold.md` and `critical-file-hold.md`.
 - **Merge-risk hold** (the `merge-risk` criterion): your removal (a human `unlabeled` event

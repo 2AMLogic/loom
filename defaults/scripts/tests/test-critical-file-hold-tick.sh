@@ -139,7 +139,7 @@ case "\$1 \$2" in
     echo "LABEL+:loom:blocked" >>"\$S/writes"; grep -qxF loom:blocked "\$S/labels" || echo loom:blocked >>"\$S/labels" ;;
   "forge trusted-comments")
     [ -e "\$S/trust_down" ] && { echo "forge trusted-comments: --fetch failed" >&2; exit 1; }
-    jq -c --arg bot "$BOT" '[.[] | select(.author.login == \$bot or .author.login == "rjwalters")]' "\$S/comments.json" ;;
+    jq -c --arg bot "$BOT" '[.[] | select(.author.login == \$bot or .author.login == "rjwalters" or .author.login == "ci-user") | .isOperator = (.author.login == "rjwalters")]' "\$S/comments.json" ;;
   "config get")   # #17695: "<tier> <digest>" in \$S/auth; absent = no answer
     if [ ! -e "\$S/auth" ]; then
       [ "\$4" = --json ] && [ ! -e "\$S/classes_down" ] && { echo '{"found":true,"value":[{"id":"locked-deps-only"}]}'; exit 0; }
@@ -244,14 +244,16 @@ unlabel() { # <User|Bot> <login> [removed at; default: long settled]
     jq --arg t "$1" --arg l "$2" --arg at "${3:-2026-01-02T00:00:00Z}" '. + [{event: "unlabeled", label: {name: "loom:blocked"}, created_at: $at, actor: {type: $t, login: $l}}]' \
         "$T/events.json" >"$T/e.tmp" && mv "$T/e.tmp" "$T/events.json"
 }
-operator_release() { unlabel User rjwalters; }
+# An operator's release: the instruction, then the label. `bare_release` is the label alone (#18013).
+operator_release() { comment_as rjwalters "clear the hold — reviewed."; unlabel User rjwalters; }
+bare_release() { unlabel User rjwalters; }
 operator_reassert() {
     grep -qxF loom:blocked "$T/labels" || echo loom:blocked >>"$T/labels"
     jq '. + [{event: "labeled", label: {name: "loom:blocked"}, created_at: "2026-01-03T00:00:00Z", actor: {type: "User", login: "rjwalters"}}]' \
         "$T/events.json" >"$T/e.tmp" && mv "$T/e.tmp" "$T/events.json"
 }
 comment_as() { # <author> <body>
-    jq --arg b "$2" --arg a "$1" '. + [{author: {login: $a}, body: $b, createdAt: "2026-01-01T00:00:00Z"}]' "$T/comments.json" >"$T/c.tmp"
+    jq --arg b "$2" --arg a "$1" '. + [{author: {login: $a}, body: $b, createdAt: "2026-01-01T00:00:\(100 + length | tostring | .[1:])Z"}]' "$T/comments.json" >"$T/c.tmp"
     mv "$T/c.tmp" "$T/comments.json"
 }
 
@@ -581,6 +583,10 @@ for mode in direct queue; do
         check "yes" "$(handoff "$A")" "$mode: the personal release the notice asks for hands off with the label off"
     done
 done
+reset "$A"; tick; operator_release; comment_as rjwalters "clear the hold — deps.v2 covers it."
+sed 's/locked-deps-only/deps.v2/' "$T/bin/loom-daemon" >"$T/ld.tmp"; cp "$T/bin/loom-daemon" "$T/ld.orig"; cp "$T/ld.tmp" "$T/bin/loom-daemon"
+tick; check "no" "$(handoff "$A")" "a class id containing a period is matched"
+cp "$T/ld.orig" "$T/bin/loom-daemon"
 reset "$A"; touch "$T/classes_down"; tick; operator_release; tick
 check "no" "$(handoff "$A")" "class set unread: no handoff"
 
@@ -600,18 +606,29 @@ reset "$A"; tick; operator_release; echo "unresolved x" >"$T/auth"; comment_as r
 check "" "$WRITES" "tier=unresolved: no 'Released by Operator', nothing recorded"
 check "no" "$(handoff "$A")" "and no handoff"
 
-echo "--- #18013: the latest transition counts, and a release is two writes ---"
+echo "--- #18013: the latest transition counts, and only an operator's instruction decides ---"
 reset "$A"; tick; operator_release; operator_reassert; unlabel Bot "$BOT"; tick
 check "no" "$(handoff "$A")" "re-applied by a person, removed by a bot: the earlier removal does not qualify"
 check "LABEL+:loom:blocked" "$WRITES" "the hold is asserted again"
-reset "$A"; tick; unlabel User rjwalters "$(jq -nr 'now | todateiso8601')"; tick
-check "" "$WRITES" "fresh removal with no reason yet: not acknowledged"
-check "no" "$(handoff "$A")" "and no handoff"
-comment_as rjwalters "$CITES"; tick
-check "COMMENT:waiting:same-head" "$WRITES" "removal first, then the reason: read as a citing release"
-reset "$A"; tick; comment_as rjwalters "$CITES"; operator_release; tick
+for mode in direct queue; do
+    reset "$A"; echo "$mode" >"$T/qmode"; tick; bare_release; tick
+    check "COMMENT:waiting:same-head" "$WRITES" "$mode: a long-settled bare removal waits for confirmation, no timer"
+    check "no" "$(handoff "$A")" "$mode: and no handoff"
+    comment_as ci-user "clear the hold — automation."; tick
+    check "" "$WRITES" "$mode: a trusted service account's instruction decides nothing"
+    check "no" "$(handoff "$A")" "$mode: no handoff on it"
+    comment_as rjwalters "clear the hold — confirmed."; tick
+    check "yes" "$(handoff "$A")" "$mode: the operator's confirmation hands off"
+done
+reset "$A"; tick; bare_release; tick; comment_as rjwalters "$CITES"; tick
+check "COMMENT:waiting:same-head" "$WRITES" "removal first, then a citing reason: the wait is re-recorded with that basis"
+reset "$A"; tick; comment_as rjwalters "$CITES"; bare_release; tick
 check "COMMENT:waiting:same-head" "$WRITES" "reason first, then removal: the same"
 check "no" "$(handoff "$A")" "and no handoff"
+reset "$A"; tick; bare_release; tick; comment_as rjwalters "clear the hold — confirmed."
+# The decision was posted between the tick's thread read and its notice.
+jq 'sort_by(.body | startswith("<!-- champion:critical-file-release-waiting -->"))' "$T/comments.json" >"$T/c.tmp" && mv "$T/c.tmp" "$T/comments.json"
+tick; check "yes" "$(handoff "$A")" "a decision sitting before the notice that never assessed it is not lost"
 
 echo "--- #18013: the census lists a PR only while it waits for a person ---"
 awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/RELEASED_CANDIDATES=/){printf "%s",buf;exit} inb=0} inb{buf=buf $0 "\n"}' "$PROMPT_DIR/champion-pr-merge.md" >"$T/census.sh"
@@ -620,9 +637,9 @@ for name in RELEASE_DEFS BASIS_DEFS; do
 done
 { sed -n "/^ *RELEASE_DEFS='$/,/^'$/p; /^ *BASIS_DEFS='$/,/^'$/p" "$T/census.sh"
   echo 'jq -e --argjson classes "[\"locked-deps-only\"]" "$RELEASE_DEFS$BASIS_DEFS"'"'"
-  sed -n '/reduce \.\[\] as \$m/,/| \.wait/p' "$T/census.sh" | sed "s/' >\/dev\/null.*//"
+  sed -n '/(\[\.\[\]\.body | select/,/release_state(\$classes)\.state/p' "$T/census.sh" | sed "s/' 2>\/dev\/null); then.*//"
   echo "' >/dev/null"; } >"$T/waits.sh"
-waits() { jq '.' "$T/comments.json" | bash "$T/waits.sh" && echo yes || echo no; }
+waits() { jq '[.[] | .isOperator = (.author.login == "rjwalters")]' "$T/comments.json" | bash "$T/waits.sh" && echo yes || echo no; }
 reset "$A"; tick; operator_release; comment_as rjwalters "$CITES"; tick
 check "yes" "$(waits)" "waiting acknowledgement: listed"
 comment_as rjwalters "OK to merge?"
@@ -644,10 +661,13 @@ legacy_release() {
 
 Merge with \`./.loom/scripts/merge-pr.sh $PR\`."
 }
-reset "$A"; legacy_release; operator_release; tick
+reset "$A"; legacy_release; bare_release
+check "yes" "$(waits)" "legacy 'Released by Operator' over a citing release: listed before any new tick"
+tick
 check "COMMENT:waiting:same-head" "$WRITES" "released at this head by an acknowledgement with no basis marker: the waiting notice is posted once"
 check "no" "$(handoff "$A")" "and nothing hands off"
 tick; check "" "$WRITES" "the next tick writes nothing"
+check "yes" "$(waits)" "and still listed after the migration notice"
 reset "$A"; legacy_release; operator_reassert; tick
 check "" "$WRITES" "label back on: no waiting notice"
 

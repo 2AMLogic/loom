@@ -211,7 +211,7 @@ The handoff is gated, each leg failing closed:
 | `held`, `none`, `stands`, `rearm`, `defer` (untrusted or unreadable marker read) | no handoff |
 | `loom:blocked` present (it is shared with the `merge-risk` hold) | no handoff |
 | head moved after the release and not provably equivalent | re-armed hold, no handoff; Step 3 also re-reads the head and refuses a mismatch |
-| the release comment names a standing authorization, and no class covers the PR | no handoff; acknowledged as *waiting for a person* (#18013, below) |
+| no operator instruction (a bare removal), or one naming a standing authorization no class confirms | no handoff; acknowledged as *waiting for a person* (#18013, below) |
 | the step draw's Champion re-evaluation ladder: a `champion_merge` rung not yet due, for the evaluated head | no Champion step is dispatched, so no row above runs: no handoff and no comment. The daemon log names the PR, its head and the due time, once per rung: `champion_merge not drawn at head <sha>: re-evaluation ladder rung <n> holds until <time> (#16798)` |
 | a rung for an earlier head | the draw checks the remaining gates. Its log names the blocking reason, or records dispatch when Champion receives the PR |
 | an older daemon, an unreadable `mode` answer | no handoff; the operator merges with `merge-pr.sh`, as before. Step 3 never takes an older daemon's compat path for a handoff |
@@ -249,24 +249,27 @@ because the comment's author is a person; the stated basis said otherwise.
 
 A release is evidenced only by the **latest** `loom:blocked` transition: a person's
 removal after the hold notice. An earlier removal does not outlive a re-applied
-label. It is also two writes, the removal and the reason, so until a release
-instruction follows the removal, or the removal is 10 minutes old, the tick
-acknowledges and hands off nothing. This bounds, but cannot eliminate, the gap: an
-automated release that states its basis later than that is read as a bare removal.
+label. The label alone does not say who decided, and an automated release may
+remove it before, or without, stating its basis. So a bare removal is
+`unconfirmed`: it waits for an operator's own instruction, with no timer.
 
-So the tick reads the basis, mechanically. Of the trusted, non-bot, non-Champion
-comments posted after the latest hold notice, the latest **release instruction**
-decides. "Instruction" is the merge-risk precheck's question-aware predicate
-(`RELEASE_DEFS`: "OK to merge?" is none). It makes the basis `authorization` when
-it says `standing authorization`, names a configured class id (for example
-`locked-deps-only`), or says it was auto-selected (`--yolo`, "not an operator
-ruling"); any other instruction, or none, makes it `decision`. If the class set
-cannot be read (a failed read, or a seat that answers `tier=unresolved`), nothing
-is acknowledged and nothing hands off. Once a waiting notice is recorded, only a
-later release instruction decides, so retiring the named class changes nothing. On a FAIL no class covers the PR — otherwise
-this criterion would have passed — so an `authorization` release names something
-that does not apply, and it is treated as neither an applied authorization nor a
-person's decision:
+So the tick reads the basis, mechanically. Of the non-bot, non-Champion comments
+on the trusted thread posted after the latest hold notice, the latest **release
+instruction** decides. "Instruction" is the merge-risk precheck's question-aware
+predicate (`RELEASE_DEFS`: "OK to merge?" is none). It makes the basis
+`authorization` when it says `standing authorization`, names a configured class
+id (matched literally), or says it was auto-selected (`--yolo`, "not an operator
+ruling"); otherwise it makes it `decision`, but only from an account with operator
+authority (`isOperator`, the daemon's `TrustPolicy::is_operator`; a trusted
+service account's instruction is ignored). No instruction makes it `unconfirmed`.
+If the class set or the operator flag cannot be read, nothing is acknowledged and
+nothing hands off. A waiting notice records the instruction it assessed
+(`champion:release-assessed at=`), so only a later one changes the answer, wherever
+it sits in the thread, and retiring the named class changes nothing. The census
+derives its answer from the same rule (`release_state`), not from which
+acknowledgement was posted last. On a FAIL no class covers the PR — otherwise this
+criterion would have passed — so an `authorization` release names something that
+does not apply. Anything but `decision` gets:
 
 - no handoff, so no merge by Champion, in either mode;
 - the acknowledgement is **Champion: Critical-File Hold Released — Waiting for a
@@ -275,7 +278,7 @@ person's decision:
   head and the label is never re-added), asking the person for a comment of their
   own opening `clear the hold — <why>` (see below) and quoting the evaluator's
   `STANDING_AUTH_WHY` when the shell has it;
-- the Held-PR Census lists the PR, while its latest record still says so, on its
+- the Held-PR Census lists the PR, while no operator has decided, on its
   `Released holds waiting on a person`
   line (and the pinned digest's **Released, waiting on a person** row), copied
   into every Champion completion report — the one released population with no
@@ -290,7 +293,8 @@ repos) and leaves the census line. That comment is the supported personal releas
 `merge-pr.sh --release-hold` requires `loom:blocked` and so refuses while the
 label is off. A question that merely mentions an
 authorization is not a release instruction; a bot's or an outsider's comment is
-nobody's basis; and a re-armed hold opens a new episode whose window starts at
+nobody's basis; the queue's clear gate reads the waiting notice as the hold
+still standing, over any earlier release acknowledgement; and a re-armed hold opens a new episode whose window starts at
 its own notice. A release that cites a class which *does* cover the PR never
 reaches the tick: `standing_auth_eval` passes the criterion and the ordinary
 PASS row closes the episode.

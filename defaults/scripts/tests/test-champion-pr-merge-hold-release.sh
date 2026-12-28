@@ -723,8 +723,9 @@ printf '[%s]\n[%s]\n' \
     "$(c_trusted '<!-- champion:ratification-release-respected -->')" \
     "$(c_trusted $'<!-- champion:ratification-hold -->\nre-armed')" >"$CENSUS_DIR/pr-9011.json"
 # Page 2 PR #9012: critical-file hold on page 1, critical-file-release-respected on page 2 -> latest cf-hold family marker is still hold -> listed.
+# It carries an operator's own instruction, so it is not waiting on a person.
 printf '[%s]\n[%s]\n' \
-    "$(c_trusted '<!-- champion:critical-file-hold -->')" \
+    "$(c_trusted '<!-- champion:critical-file-hold -->'),$(jq -cn '{author: {login: "rjwalters"}, author_association: "OWNER", isOperator: true, createdAt: "2026-10-10T00:00:00Z", body: "clear the hold — reviewed."}')" \
     "$(c_trusted '<!-- champion:critical-file-release-respected -->')" >"$CENSUS_DIR/pr-9012.json"
 # Page 2 PR #9013 (#18013): the same, but the release acknowledgement carries the
 # authorization-uncovered basis marker -> listed, and listed as waiting on a person.
@@ -786,8 +787,8 @@ FIX_CENSUS_FAIL_PAGE=""
 OUT=$(run_census_released)
 assert_contains "$OUT" "Released holds, not yet merged: #10280 #9001 #9005 #9010 #9012 #9013 #9014" \
     "multi-page candidates deduped, later-page clear/release honored, untrusted markers ignored (#16698)"
-assert_contains "$OUT" "Released holds waiting on a person: #9013" \
-    "only a TRUSTED basis marker puts a released PR on the waiting-on-a-person line (#18013)"
+assert_contains "$OUT" "Released holds waiting on a person: #9001 #9013 #9014" \
+    "a released critical-file hold with no operator instruction waits on a person; one with it does not (#18013)"
 assert_contains "$OUT" "DEGRADED=0" "successful multi-page scan does not flag HELD_STRUCTURAL_UNAVAILABLE"
 READ_LOG=$(cat "$WORK/census-read.log")
 assert_contains "$READ_LOG" "API_ISSUES page=1" "candidate page 1 fetched via REST /issues"

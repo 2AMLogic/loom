@@ -976,7 +976,7 @@ pub(crate) enum ForgeAction {
         /// With `--fetch`: the issue/PR body first, kept only if trusted.
         #[arg(long, requires = "fetch")]
         with_body: bool,
-        /// Print `{author:{login},authorAssociation,body,createdAt}` items.
+        /// Print `{author:{login},authorAssociation,body,createdAt,isOperator}` items.
         #[arg(long)]
         gh_shape: bool,
     },

@@ -167,6 +167,24 @@ mod tests {
         assert!(decide(false, Ok(thread), H1).is_none());
     }
 
+    /// #18013: a thread acknowledged before the waiting rule. The later notice
+    /// binds again, so an overlapping ratification clear cannot open the queue.
+    #[test]
+    fn migrated_waiting_notice_outlives_an_older_release_and_other_clears() {
+        let record = |marker: &str| format!("{marker}\n<!-- champion:hold-state head={H1} -->");
+        let mut thread = vec![
+            record(crate::champion_hold::CRITICAL_FILE_HOLD_MARKER),
+            record(CRITICAL_FILE_RELEASED_MARKER),
+            record(crate::champion_hold::CRITICAL_FILE_WAITING_MARKER),
+        ];
+        assert!(decide(false, Ok(thread.clone()), H1).is_some());
+        thread.push(record(crate::champion_hold::ratification::HOLD_MARKER));
+        thread.push(record(crate::champion_hold::ratification::CLEARED_MARKER));
+        assert!(decide(false, Ok(thread.clone()), H1).is_some());
+        thread.push(record(CRITICAL_FILE_RELEASED_MARKER));
+        assert!(decide(false, Ok(thread), H1).is_none());
+    }
+
     #[test]
     fn older_head_record_reports_mismatch_token() {
         let r = decide(false, Ok(vec![hold(H1), cleared()]), H2);

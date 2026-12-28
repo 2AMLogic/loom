@@ -349,26 +349,44 @@ if [ "$RELEASED_OK" = 1 ]; then
     and ($l | test("^(clear|clearing|cleared|lift|lifting|lifted|override|overriding)([[:space:]]+(this[[:space:]]+|the[[:space:]]+)?hold\\b|[[:space:]]*[:,.—-]|[[:space:]]*$)|^merge[[:space:]]+(it[[:space:]]+)?anyway\\b|^ok[[:space:]]+to[[:space:]]+merge\\b|^proceed[[:space:]]+with[[:space:]]+(the[[:space:]]+)?merge\\b"; "i"));
 '
 # `release_basis`: what one comment says about who decided (#18013). "" unless it is a
-# trusted-thread release instruction by neither a bot nor Champion; `authorization`
-# when it cites a standing authorization, names a configured class ($classes), or says
-# it was auto-selected; else `decision`, a person's own.
+# release instruction on the trusted thread by neither a bot nor Champion; `authorization`
+# when it cites a standing authorization, names a configured class ($classes, matched
+# literally), or says it was auto-selected; else `decision`, only from an operator
+# (`isOperator`, the daemon's authority test: a trusted service account decides nothing).
+# `release_state`: the episode's answer, the one rule the tick and the census share.
+# A waiting notice records the instruction it assessed (`release-assessed at=`), so
+# only LATER instructions can change it, wherever they sit in the thread. No
+# instruction at all is `unconfirmed`.
 BASIS_DEFS='
   def release_basis($classes):
-    select(((.author.login // .user.login // "") | test("\\[bot\\]$") | not)
+    select(((.author.login // "") | test("\\[bot\\]$") | not)
       and (.body | test("^<!-- champion:|Automated by [A-Za-z]+ role") | not))
-    | .body | select(is_release_instruction) | . as $b
+    | . as $m | .body | select(is_release_instruction) | . as $b
     | if test("standing[ -]?authorization|auto[ -]?selected|not an operator ruling|--yolo"; "i")
-         or any($classes[]; . as $c | $b | test("(^|[^A-Za-z0-9_-])" + $c + "($|[^A-Za-z0-9_-])"))
-      then "authorization" else "decision" end;
+         or any($classes[]; . as $id | ($b | split($id)) as $p
+              | any(range(1; $p | length); . as $n
+                  | ($p[$n - 1] | test("[A-Za-z0-9_-]$") | not) and ($p[$n] | test("^[A-Za-z0-9_-]") | not)))
+      then "authorization"
+      elif $m.isOperator == true then "decision"
+      elif $m.isOperator == false then empty
+      else error("operator authority unread") end;
+  def release_state($classes):
+    . as $c
+    | ([range(0; $c | length) | select($c[.].body | startswith("<!-- champion:critical-file-hold -->"))] | last // -1) as $i
+    | ([$c[($i + 1):][].body | select(startswith("<!-- champion:critical-file-release-waiting -->"))] | last) as $w
+    | ((($w // "") | [capture("champion:release-assessed at=(?<a>[^ ]*) ")][0].a) // "") as $seen
+    | ([$c[($i + 1):][] | select($w == null or (.createdAt // "") > $seen) | . as $m
+        | release_basis($classes) | {state: ., at: ($m.createdAt // "")}] | last)
+      // {state: (if (($w // "") | contains("release-basis state=authorization-uncovered")) then "authorization" else "unconfirmed" end), at: $seen};
 '
 # The configured class ids. A failed read, or a seat that does not know the set
 # (`tier=unresolved`, which still exits 0), leaves this empty, never `[]`.
 CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null \
   | jq -c --arg private "${LOOM_PRIVATE_WORKSPACE:-}" 'if .tier == "unresolved" or ($private == "1" and .tier != "dispatcher") then empty
-      else [(.value // [])[] | .id // empty | select(test("^[A-Za-z0-9_-]+$"))] end' 2>/dev/null)
+      else [(.value // [])[] | .id // empty | tostring | select(length > 0)] end' 2>/dev/null)
   RELEASED_CANDIDATES=$(printf '%s' "$RELEASED_CANDIDATES" | awk 'NF && !seen[$0]++')
   for RELEASED_PR in $RELEASED_CANDIDATES; do
-    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" </dev/null); then
+    if ! RELEASED_COMMENTS=$(loom-daemon forge trusted-comments --fetch "$RELEASED_PR" --gh-shape </dev/null); then
       RELEASED_OK=0
       break
     fi
@@ -384,23 +402,18 @@ CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/de
     fi
     case "$RELEASED_MATCH" in
       true)  RELEASED="${RELEASED:+$RELEASED }#$RELEASED_PR"
-             # #18013: does it still wait for a person? The latest of this episode's records
-             # answers: the tick's basis marker or a citing release says yes; a later
-             # person's release, a new hold notice or a clear says no. With the class set
-             # unread a citing release looks personal, so the line is unavailable.
+             # #18013: does it still wait for a person? In an open episode, anything but
+             # an operator's decision (`release_state`, the tick's own rule) does,
+             # whatever an older acknowledgement says. With the class set or the
+             # operator flag unread the line is unavailable, never `none`.
              if [ -z "$CF_CLASSES" ]; then
-               RELEASED_WAITING="unavailable (standing-authorization classes unread)"
-             elif printf '%s\n' "$RELEASED_COMMENTS" | jq -e --argjson classes "$CF_CLASSES" "$RELEASE_DEFS$BASIS_DEFS"'
-               reduce .[] as $m ({held: false, wait: false};
-                 ($m.body // "") as $b
-                 | if ($b | startswith("<!-- champion:critical-file-hold -->")) then {held: true, wait: false}
-                   elif ($b | startswith("<!-- champion:critical-file-hold-cleared -->")) then {held: false, wait: false}
-                   elif ($b | startswith("<!-- champion:critical-file-release-waiting -->")) then .wait = true
-                   elif ($b | startswith("<!-- champion:critical-file-release-respected -->")) then .wait = false
-                   else (first($m | release_basis($classes)) // "") as $r
-                     | if $r == "decision" then .wait = false elif $r == "authorization" and .held then .wait = true else . end
-                   end)
-               | .wait' >/dev/null 2>&1; then
+               RELEASED_WAITING_UNREAD="standing-authorization classes unread"
+             elif ! RELEASED_WAITS=$(printf '%s\n' "$RELEASED_COMMENTS" | jq -r --argjson classes "$CF_CLASSES" "$RELEASE_DEFS$BASIS_DEFS"'
+               ([.[].body | select(startswith("<!-- champion:critical-file-hold -->") or startswith("<!-- champion:critical-file-hold-cleared -->"))]
+                 | last // "" | startswith("<!-- champion:critical-file-hold -->"))
+                 and (release_state($classes).state != "decision")' 2>/dev/null); then
+               RELEASED_WAITING_UNREAD="operator authority unread"
+             elif [ "$RELEASED_WAITS" = true ]; then
                RELEASED_WAITING="${RELEASED_WAITING:+$RELEASED_WAITING }#$RELEASED_PR"
              fi ;;
       false) ;;
@@ -408,6 +421,7 @@ CF_CLASSES=$(loom-daemon config get champion.standingAuthorizations --json 2>/de
     esac
   done
 fi
+[ -z "${RELEASED_WAITING_UNREAD:-}" ] || RELEASED_WAITING="unavailable ($RELEASED_WAITING_UNREAD)"
 if [ "$RELEASED_OK" != 1 ]; then
   HELD_STRUCTURAL_UNAVAILABLE=1   # a candidate or comment page failed (#14011, #16698) — "none" below may be an artifact, not a fact
   RELEASED=""   # never echo a failed read's partial list
@@ -431,7 +445,7 @@ covers direct-mode repositories, a release at the current head is merged by
 Champion's next pass; the two `Released` lines are what is left. `not yet
 merged` names a PR whose merge is still pending (a queue, or a remaining
 criterion not yet green); `waiting on a person` names one Champion will never
-merge on its own — a release whose comment cited a standing authorization that
-does not cover the PR — and is the operator's queue: each needs a comment of
+merge on its own — a release with no operator instruction, or one citing a
+standing authorization that does not cover the PR — and is the operator's queue: each needs a comment of
 their own opening `clear the hold — <why>` (naming no authorization), or a
 re-applied `loom:blocked`.
