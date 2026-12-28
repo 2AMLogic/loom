@@ -279,13 +279,16 @@ gh issue edit <number> --add-label "loom:evaluating"
 | A prior Champion verdict comment carries `VERDICT_MARKER` for the issue's **current** title+body hash | **Unrevised since last review** | No re-evaluation and no silent skip (#11860): straight to Step 4's bound on the verdict on file. A title/body edit changes the hash; comments and label churn do not. |
 | `loom:evaluating` present, claim younger than `LOOM_STALE_EVALUATING_MINUTES` | **Concurrent evaluation in progress** | Skip; do not stomp the claim |
 | `loom:evaluating` present, claim older than `LOOM_STALE_EVALUATING_MINUTES` | **Stale claim** (a prior pass likely died mid-evaluation) | Reclaim (add the label again), then evaluate normally |
-| ≥2 prior "NEEDS REVISION" comments, not already `loom:operator`, recurring findings **not** dependency-only and **not** all `premise-false` | **N=2 threshold reached** | Escalate rather than post a third near-identical rejection: comment with `<!-- champion:proposal-escalated -->` and add `loom:operator`. Champion routes, a human decides: the proposal label stays and nothing is closed |
-| ≥2 prior rejections and **every** recurring finding is tagged `premise-false` (a cited path/line-range/repo-state claim re-verified false against `origin/main`, on the **resolved** path and with **positive** evidence) | **Threshold reached, but no human decision is needed (#7657)** | **Close, do not escalate**: comment with `<!-- champion:premise-false-closed:<main-sha> -->` naming the re-run checks, then `gh issue close --reason "not planned"`. No `loom:operator`. An inconclusive re-run escalates instead (#8593); a mixed finding set escalates via the row above |
-| ≥2 prior rejections, **every** recurring finding names a dependency citing an open, non-cycle issue/PR | **Timing finding, not a merits finding (#5664)** | **Block, do not escalate** (#11860): `--check-defer` returns `DEFER`; `park-record apply` on the open blockers |
+| At Step 4's bound and **every** recurring finding is tagged `premise-false` (a cited path/line-range/repo-state claim re-verified false against `origin/main`, on the **resolved** path and with **positive** evidence) | **Close, no human decision is needed (#7657)** | **Close, do not escalate**: comment with `<!-- champion:premise-false-closed:<main-sha> -->` naming the re-run checks, then `gh issue close --reason "not planned"`. No `loom:operator`. An inconclusive re-run (#8593) or a mixed finding set is not closed: the last row applies |
+| At the bound, **every** recurring finding names a dependency citing an open, non-cycle issue/PR | **Timing finding, not a merits finding (#5664)** | **Block, do not escalate** (#11860): `--check-defer` returns `DEFER`; `park-record apply` on the open blockers |
 | Same, but every recorded blocker has since **closed** | **Stale verdict (#5664)** | `--check-defer` returns `REEVALUATE`; re-run the 8 criteria instead of escalating on a finding that no longer holds |
 | Dependency-only finding at the bound, blocker still open | **Park, never escalate (#5664, #11861)** | `park-record apply --blocked-by <open blockers>` adds `loom:blocked` and one record per blocker (#11860); once they close and it is lifted (nothing lifts it automatically since #11301), the next pass re-evaluates. Pass 0's un-escalation of old `loom:operator` escalations is retired: `labels migrate --holds` moved them |
 | Blocker still **open**, but the issue declares a `## Startable Subset` (work stated to be independent of that blocker) | **Sub-issue granularity carve-out (#5664)** | Criterion 2 does not fail on this dependency: promote (Step 3) scoped to the declared subset, directing the Builder to `Part of #<issue>`; the remainder waits for a later pass |
-| Fewer than 2 prior rejections | **Revise** | Post the "NEEDS REVISION" comment with `VERDICT_MARKER` and the revise marker; in one edit drop `loom:curated` and `loom:evaluating`, add `loom:triage` (#11860) |
+| Below the bound, or `OPERATOR_RULED=yes` | **Revise** (a sole open dependency is **block**) | Post the "NEEDS REVISION" comment with `VERDICT_MARKER` and the revise marker; in one edit drop `loom:curated` and `loom:evaluating`, add `loom:triage` (#11860) |
+| At the bound, and no row above blocks, closes or re-evaluates it | **Step 4 decides the disposition** (#10753) | Follow its table: a final Curator round, then for factual findings a disposition round, and a ranked decision only where that table says so. Never a bare `loom:operator` hold |
+
+**The bound and what follows it** are owned by `champion-issue-promo.md` → "Step 4:
+Reject". Two prior rejections reach the bound; they do not by themselves escalate.
 
 **Anchor discipline (#4966)**: neither half of this mechanism may key off the issue's
 aggregate `updatedAt` — Champion's own verdict comment bumps it, so a marker stamped
@@ -380,9 +383,9 @@ change to them is a pattern update. Declare repo-specific paths through
 ### Edge Case 10b: Critical-File Match Is a Durable Hold, Not a Retry (#6879)
 
 **Scenario**: A PR touches a file matching `CRITICAL_PATTERNS` (e.g. a new
-`.github/workflows/*.yml` job), with no version-only carve-out applicable. Nothing about
-a diff's critical-file-ness clears without a human decision or a push that narrows the
-diff, so a retry only re-rejects the same PR on every tick.
+`.github/workflows/*.yml` job), and nothing in the `critical-files` criterion admits it
+(version-only carve-out, protected-merge safeguards, a covering standing
+authorization). Retrying alone only re-rejects the same PR on every tick.
 
 **Decision**: **Durable hold, not a retry.** On FAIL, comment once behind a
 `<!-- champion:critical-file-hold -->` idempotency marker and add `loom:blocked` with a
@@ -390,16 +393,15 @@ reason-only park record (#11861) instead of the shared transient-failure templat
 `loom:blocked` joins the PR beside `loom:pr` (the janitor exception), and the Held-PR
 Census (keyed on that pair) counts it alongside merge-risk holds for free.
 
-- Unlike the `merge-risk` criterion it needs no sticky-hold precheck: the pattern match
-  is deterministic, so a later re-read of the *same* diff cannot score it differently.
-- **Two releases (#9016)**: a later push narrowing the diff below every pattern (removes
-  `loom:blocked`, posts `<!-- champion:critical-file-hold-cleared -->`), or the operator
-  hand-removing `loom:blocked` at the held head — durable, so their own `merge-pr.sh`
-  run does not race a tick past #8112. A moved head re-arms.
+- **`champion-critical-file-hold.md` → "The state machine" alone decides** whether an
+  open hold stands, closes, is released or re-arms. Do not decide that from a list of
+  signals: a PASS can close the hold on an unchanged head (for example when the
+  protected-merge evidence arrives), and a moved head does not always re-arm an
+  operator's release.
 - `loom:auto-merge-ok` does **not** release it — that label is scoped to the
   `merge-risk` criterion only (Edge Case 11).
 
-The exact commands live in `champion-critical-file-hold.md` (#9016).
+The exact commands live in that file (#9016).
 
 ---
 
@@ -736,7 +738,7 @@ Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For ex
 | Stale PR (>24h) | Route to Doctor | Comment once (idempotent marker), swap `loom:pr` → `loom:changes-requested` |
 | Doctor-cycle-capped PR (`loom:blocked` + `loom:changes-requested`) | Three-way on forward progress | Distinct new defects → grant a cycle (remove `loom:blocked` only); same-defect/ambiguous → keep parked with rationale; approach not viable → add `loom:operator`, recommend closing (never close it) |
 | Proposal already recorded as dependency-deferred | Dependency-Defer Fast Path (run FIRST) | `classify-dependency-block.sh --check-defer` still `DEFER` → block on the open blockers (#11860); `REEVALUATE` → fall through to the Idempotency check |
-| Unrevised proposal re-entering the queue every cycle | Idempotency marker + `PRIOR_REJECTIONS` bound | Every evaluation ends in a verdict (#11860): an unchanged body goes straight to Step 4's bound (title+body hash marker, never `updatedAt`); fewer than 2 rejections → revise, `loom:triage`; at the bound escalate, block on a dependency, or close `premise-false`; `loom:evaluating` prevents double evaluation (Edge Case 5c) |
+| Unrevised proposal re-entering the queue every cycle | Idempotency marker + `PRIOR_REJECTIONS` bound | Every evaluation ends in a verdict (#11860): an unchanged body goes straight to Step 4's bound (title+body hash marker, never `updatedAt`); below it → revise, `loom:triage`; at it, Step 4 decides (block, close `premise-false`, final or disposition Curator round, or ranked decision); `loom:evaluating` prevents double evaluation (Edge Case 5c) |
 | Proposal whose only recurring finding is an open, non-cycle dependency | Dependency-timing gate | **Block, never escalate** until the blocker closes (nothing lifts it automatically since #11301); blocker already closed → re-evaluate rather than escalate on a stale finding (#5664) |
 | Proposal whose blocker is still open but that declares a `## Startable Subset` covering only part of its scope | Sub-issue granularity carve-out (#5664) | Criterion 2's dependency finding does not fail the whole issue; promote scoped to the declared subset (`Part of #<issue>`) — `detect-startable-subset.sh` |
 | Test-only changes | Allow | Standard criteria apply |
@@ -745,7 +747,7 @@ Use Step 5.5 in `.claude/commands/loom/champion-pr-merge.md` after merge. For ex
 | Linked issue's AC names a live-source / real-run / over-time step, with no `loom:ac-verified` marker at the merged head | **Merge, but hold the issue's close** (#6883) | The daemon holds on `classify-ac-verification.sh` exit `12`/`13` only, notice first (`<!-- champion:ac-hold pr=<N> sha=<head> -->`), then reopen if GitHub auto-closed, then add `loom:operator`; a notice that cannot be posted holds nothing (#17154). Exit `1` is no verdict and never holds; exits `0`/`10`/`11` close exactly as before (Edge Case 3b) |
 | Mixed-state CI | Fail on `fail`/`cancel` | `pending` defers; `skipping` is OK |
 | Unknown critical file | Miss | Declare it in `champion.extraCriticalPaths` (#13542); the built-in list needs a pattern update |
-| Critical file matched (no version-only carve-out) | **Durable hold, not a retry** (#6879) | Comment once behind `<!-- champion:critical-file-hold -->`, add `loom:blocked` (#11861), keep `loom:pr`; releases only by the two paths in Edge Case 10b (#9016); `loom:auto-merge-ok` does not release it |
+| Critical file matched (not admitted by `critical-files`) | **Durable hold, not a retry** (#6879) | Comment once behind `<!-- champion:critical-file-hold -->`, add `loom:blocked` (#11861), keep `loom:pr`; `champion-critical-file-hold.md` → "The state machine" decides release and re-arm (Edge Case 10b); `loom:auto-merge-ok` does not release it |
 | Large but low-risk PR (e.g. mostly tests) | Allow | Judged on the 4 risk axes, not line count |
 | Small but high-blast-radius PR | Hold for human | Comment names the specific concern, keep `loom:pr`, retry next tick |
 | Prior merge-risk hold, later tick scores the same diff green | **Hold stands (sticky)** | The outcomes table in `champion-pr-merge.md` → "Sticky holds" decides hold or release (Edge Case 11b); a held PR still gets the Held-PR Health Pass |

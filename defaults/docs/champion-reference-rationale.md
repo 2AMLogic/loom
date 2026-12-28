@@ -60,7 +60,7 @@ the Loom repository. The history of the prompts it points at is in
 
 ## Resolved against the owning prompt
 
-Five statements in the old prompt contradicted the prompt that implements the
+Seven statements in the old prompt contradicted the prompt that implements the
 procedure. They are quoted below, and they are not rules.
 
 - The matrix row "Force-push after approval" read `Allow`, "If criteria still
@@ -82,6 +82,14 @@ procedure. They are quoted below, and they are not rules.
 - Edge Case 11b selected the hold comment with `contains($m)`. The precheck in
   `champion-pr-merge.md` -> "Sticky holds" uses `startswith($m)` (#5371). The
   snippet is no longer in the prompt.
+- Edge Case 5c escalated to `loom:operator` at two rejections.
+  `champion-issue-promo.md` -> "Step 4: Reject" grants a final Curator round, and
+  for factual findings a disposition round, before a ranked decision. The prompt
+  now defers to it.
+- Edge Case 10b and its matrix row named two releases, and said a new head
+  re-arms. `champion-critical-file-hold.md` -> "The state machine" also closes a
+  hold on PASS and can keep a release across a moved head. The prompt now defers
+  to it.
 
 One clarification that is not a contradiction: Edge Case 12's "adds comment to
 PR" describes what happens when a merge attempt fails. A read that fails skips
