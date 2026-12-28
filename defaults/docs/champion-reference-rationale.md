@@ -16,9 +16,10 @@ here, and nothing else is. Where a
 paragraph mixed a rule with its history, the history left and the rule stayed
 in the prompt in shorter form, so a quotation shows the whole paragraph as it
 was, rule included. Blocks are compared with their whitespace collapsed, so a
-quotation is the old text line for line, with one exception: the relative
-link in the Edge Case 5b rationale is re-pointed so that it resolves from
-this directory.
+quotation is the old text line for line, with one exception: the link in
+the Edge Case 5b rationale, relative to the prompt directory, is written as
+the repository URL of its target, the form other docs use for a link into
+the prompts.
 
 What a quotation is not: a rule. The old prompt restated procedures that live
 in `champion-pr-merge.md` and `champion-issue-promo.md`, which the same
@@ -245,7 +246,7 @@ Table rows as they read before the cut:
 > | Finding in the rejection history | Decision | Action |
 > | Same defect **re-litigated**, comparison **ambiguous**, only one rejection exists, or the chain is no longer converging | **Keep parked** | Comment the *specific* human judgment needed, guarded by a `<!-- champion:capped-pr-parked:<latest-rejection-comment-id> -->` marker (id copied verbatim, never a head SHA; informational — suppression never matches its spelling); suppression is a single key-spelling-tolerant episode check — skip when any park marker is at or after the latest rejection's edit time, so an edited rejection starts a fresh episode and gets a fresh verdict, and skip on any park marker at all when the thread holds no Judge rejection (`none` key, #13880) — keeping the 10-minute cron from re-posting per tick; change no labels |
 
-> **Rationale**: This is the *same* forward-progress mechanism as the sweep's in-sweep distinct-defect grace cycle ([Doctor-cycle cap](../../defaults/.claude/commands/loom/sweep-execution-model.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668)), applied at a different decision point — periodically, post-mortem, with the complete history rather than the dying sweep's local context. There is **no hard grant cap**: repeat grants are allowed as long as each new rejection shows fresh progress, because the anti-thrash guarantee comes from re-applying the test every round, not from a counter. Nor is there a double-grant path: a PR only reaches `loom:blocked` after the sweep-side single-use exception was consumed or was not applicable.
+> **Rationale**: This is the *same* forward-progress mechanism as the sweep's in-sweep distinct-defect grace cycle ([Doctor-cycle cap](https://github.com/2AMLogic/loom/blob/main/defaults/.claude/commands/loom/sweep-execution-model.md#doctor-cycle-cap-sweepmax_doctor_cycles-issue-3668)), applied at a different decision point — periodically, post-mortem, with the complete history rather than the dying sweep's local context. There is **no hard grant cap**: repeat grants are allowed as long as each new rejection shows fresh progress, because the anti-thrash guarantee comes from re-applying the test every round, not from a counter. Nor is there a double-grant path: a PR only reaches `loom:blocked` after the sweep-side single-use exception was consumed or was not applicable.
 
 > **Human vs. parked**: `loom:operator` means *the approach needs a human ruling and automation should stop touching this PR*; plain `loom:blocked` + a keep-parked comment means *a human should look, but a future rejection could still change the answer* — Champion re-evaluates that PR when a new Judge rejection lands.
 
