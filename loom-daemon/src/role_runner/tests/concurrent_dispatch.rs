@@ -552,7 +552,7 @@ fn gate_outcome(role: &'static str, probe: QueueProbe) -> (RoleTickOutcome, usiz
     let outcome = run_gated(
         &mut runner,
         Some(&probe),
-        &fleet_pass::no_arbiter(),
+        || fleet_pass::PassClaim::Run(None),
         root.path(),
         role,
         "/loom:x",
@@ -1814,7 +1814,7 @@ mod usage_owed {
                 run_gated(
                     runner,
                     Some(&queue_has_work()),
-                    &fleet_pass::no_arbiter(),
+                    || fleet_pass::PassClaim::Run(None),
                     root,
                     "doctor",
                     "/loom:doctor",

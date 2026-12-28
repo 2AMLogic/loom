@@ -15,8 +15,11 @@
 //!   A host that never reports loses its entry at [`IN_FLIGHT_TTL`].
 //! - **A changed queue** matches neither, so it is granted at once.
 //! - **Only a successful pass counts.** A failed one only leaves the flight.
-//! - **One per host.** A host runs one pass of a role per repo at a time, so
-//!   its own earlier entry is dead (a restart) and never refuses it.
+//! - **The first grant holds** until its report or expiry, also against its
+//!   own host: two checkouts of one repo there are two live requesters.
+//! - **The later grant's result stands.** A pass that ends after a later one
+//!   succeeded does not replace it.
+//! - **Repo names** compare without case, as in [`super::queue`].
 //! - **Soft state.** Nothing is persisted. A captain restart costs one more
 //!   pass per queue.
 
@@ -52,6 +55,8 @@ struct Completed {
     fingerprint: String,
     host: String,
     at: Mono,
+    /// The grant's order; `0` when the ledger no longer had it.
+    seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +64,7 @@ struct Running {
     fingerprint: String,
     host: String,
     expires: Mono,
+    seq: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,6 +77,12 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct PassLedger {
     entries: HashMap<(String, String), Entry>,
+    /// Grants made so far.
+    granted: u64,
+}
+
+fn key(repo: &str, role: &str) -> (String, String) {
+    (repo.to_ascii_lowercase(), role.to_string())
 }
 
 impl PassLedger {
@@ -89,11 +101,8 @@ impl PassLedger {
         role: &str,
         fingerprint: &str,
     ) -> BeginDecision {
-        let entry = self
-            .entries
-            .entry((repo.to_string(), role.to_string()))
-            .or_default();
-        entry.running.retain(|r| r.expires > now && r.host != host);
+        let entry = self.entries.entry(key(repo, role)).or_default();
+        entry.running.retain(|r| r.expires > now);
         if let Some(done) = &entry.completed {
             let until = done.at.plus(RERUN_AFTER);
             if done.fingerprint == fingerprint && now < until {
@@ -109,7 +118,9 @@ impl PassLedger {
                 retry_after_s: now.secs_until(other.expires, 1),
             };
         }
+        self.granted += 1;
         entry.running.push(Running {
+            seq: self.granted,
             fingerprint: fingerprint.to_string(),
             host: host.to_string(),
             expires: now.plus(IN_FLIGHT_TTL),
@@ -129,24 +140,30 @@ impl PassLedger {
         fingerprint: &str,
         ok: bool,
     ) -> bool {
-        let entry = match self.entries.entry((repo.to_string(), role.to_string())) {
+        let entry = match self.entries.entry(key(repo, role)) {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) if ok => entry.insert(Entry::default()),
             hash_map::Entry::Vacant(_) => return false,
         };
-        let before = entry.running.len();
-        entry
+        let ended = entry
             .running
-            .retain(|r| !(r.host == host && r.fingerprint == fingerprint));
-        let known = entry.running.len() < before;
-        if ok {
+            .iter()
+            .position(|r| r.host == host && r.fingerprint == fingerprint)
+            .map(|i| entry.running.remove(i).seq);
+        let seq = ended.unwrap_or(0);
+        let superseded = entry
+            .completed
+            .as_ref()
+            .is_some_and(|done| done.seq > seq && now < done.at.plus(RERUN_AFTER));
+        if ok && !superseded {
             entry.completed = Some(Completed {
                 fingerprint: fingerprint.to_string(),
                 host: host.to_string(),
                 at: now,
+                seq,
             });
         }
-        known
+        ended.is_some()
     }
 }
 
@@ -218,10 +235,40 @@ mod tests {
     }
 
     #[test]
-    fn a_hosts_own_dead_pass_never_refuses_it() {
+    fn a_second_request_from_one_host_does_not_discard_its_live_grant() {
         let mut l = PassLedger::new();
         begin(&mut l, 0, "a", "q1");
-        assert_eq!(begin(&mut l, 1, "a", "q1"), BeginDecision::Run);
+        assert!(matches!(begin(&mut l, 1, "a", "q1"), BeginDecision::InFlight { .. }));
+        assert!(matches!(begin(&mut l, 2, "b", "q1"), BeginDecision::InFlight { .. }));
+        assert!(end(&mut l, 3, "a", "q1", true), "the first grant is still known");
+    }
+
+    #[test]
+    fn an_older_pass_finishing_late_keeps_the_newer_success() {
+        let mut l = PassLedger::new();
+        begin(&mut l, 0, "a", "q1");
+        begin(&mut l, 1, "b", "q2");
+        end(&mut l, 2, "b", "q2", true);
+        assert!(end(&mut l, 3, "a", "q1", true));
+        assert!(matches!(begin(&mut l, 4, "c", "q2"), BeginDecision::Unchanged { .. }));
+        // Also when the ledger no longer had the older pass.
+        assert!(!end(&mut l, 5, "a", "q0", true));
+        assert!(matches!(begin(&mut l, 6, "c", "q2"), BeginDecision::Unchanged { .. }));
+        // A success that is no longer current gives way to any later report.
+        let stale = 2 + RERUN_AFTER.as_secs();
+        assert!(!end(&mut l, stale, "a", "q0", true));
+        assert!(matches!(begin(&mut l, stale, "c", "q0"), BeginDecision::Unchanged { .. }));
+    }
+
+    #[test]
+    fn repo_names_compare_without_case() {
+        let mut l = PassLedger::new();
+        l.begin(at(0), "a", "Owner/Repo", "champion", "q1");
+        assert!(l.end(at(1), "a", "owner/repo", "champion", "q1", true));
+        assert!(matches!(
+            l.begin(at(2), "b", "OWNER/REPO", "champion", "q1"),
+            BeginDecision::Unchanged { .. }
+        ));
     }
 
     #[test]

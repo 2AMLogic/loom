@@ -9,7 +9,7 @@
 //!
 //! **Fail open.** Fleet dispatch off, this host in fallback, a queue listing
 //! that fails, or any call without a usable answer (an older captain answers
-//! `404`): the pass runs, as on a single host. These calls never feed the
+//! `404`; a refusal must name its reason): the pass runs, as on a single host. These calls never feed the
 //! claim fallback hysteresis, so a captain without the route cannot slow
 //! dispatch.
 
@@ -29,7 +29,7 @@ use crate::fleet_dispatch::client::{self, CallFacts};
 use crate::fleet_dispatch::fallback::Mode;
 use crate::fleet_dispatch::proto::{
     AckResponse, RolePassDoneRequest, RolePassRequest, RolePassResponse, ROLE_PASS_DONE_PATH,
-    ROLE_PASS_IN_FLIGHT, ROLE_PASS_PATH,
+    ROLE_PASS_IN_FLIGHT, ROLE_PASS_PATH, ROLE_PASS_UNCHANGED,
 };
 use crate::fleet_dispatch::worker;
 use crate::forge_listing::RestIssue;
@@ -137,6 +137,11 @@ pub fn begin_at(url: &str, request: RolePassRequest) -> PassClaim {
             facts.reason.clone_from(&answer.reason);
             facts.held_by.clone_from(&answer.held_by);
             facts.retry_after_s = answer.retry_after_s;
+            let skip = match answer.reason.as_deref() {
+                Some(ROLE_PASS_IN_FLIGHT) => Some(PassSkip::InFlight),
+                Some(ROLE_PASS_UNCHANGED) => Some(PassSkip::Completed),
+                _ => None,
+            };
             if answer.granted {
                 facts.result = client::RESULT_GRANTED;
                 PassClaim::Run(Some(PassTicket {
@@ -149,13 +154,8 @@ pub fn begin_at(url: &str, request: RolePassRequest) -> PassClaim {
                         ok: false,
                     },
                 }))
-            } else {
+            } else if let Some(skip) = skip {
                 facts.result = client::RESULT_REFUSED;
-                let skip = if answer.reason.as_deref() == Some(ROLE_PASS_IN_FLIGHT) {
-                    PassSkip::InFlight
-                } else {
-                    PassSkip::Completed
-                };
                 log::debug!(
                     "role_runner: {} pass of {} skipped — {} on {} (#18026)",
                     request.role,
@@ -164,6 +164,15 @@ pub fn begin_at(url: &str, request: RolePassRequest) -> PassClaim {
                     answer.held_by.as_deref().unwrap_or("another host")
                 );
                 PassClaim::Skip(skip)
+            } else {
+                facts.result = client::RESULT_ERROR;
+                log::debug!(
+                    "role_runner: the captain refused the {} pass of {} with no known reason; \
+                     running it (fail open, #18026)",
+                    request.role,
+                    request.repo
+                );
+                PassClaim::Run(None)
             }
         }
         Err(e) => {

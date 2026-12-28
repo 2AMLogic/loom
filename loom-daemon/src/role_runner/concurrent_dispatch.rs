@@ -604,7 +604,7 @@ pub fn gate_gh_bin() -> PathBuf {
 fn run_gated<R: RoleInvocationRunner + ?Sized>(
     runner: &mut R,
     probe: Option<&QueueProbe>,
-    arbiter: &PassArbiter,
+    claim: impl FnOnce() -> PassClaim,
     root: &Path,
     role: &'static str,
     prompt: &str,
@@ -622,7 +622,7 @@ fn run_gated<R: RoleInvocationRunner + ?Sized>(
         }
     }
     // A full pass skips the queue gate above, but not this.
-    let ticket = match arbiter(root, role) {
+    let ticket = match claim() {
         PassClaim::Run(ticket) => ticket,
         PassClaim::Skip(skip) => return Err(RoleTickOutcome::QueueUnchanged(skip)),
     };
@@ -1014,29 +1014,39 @@ impl RoleDispatcher {
                         triggers_cfg.max_quiet(),
                     ));
             let mut invocation = None;
-            let outcome = triggers::run_with_trigger_gate(
-                triggers_cfg,
-                &trigger_probe,
-                trigger_ledger,
+            // The event trigger sees only the ready/backlog set, so ask the
+            // captain first: its answer covers every actionable row and the
+            // fleet's rerun deadline (#18026).
+            let early = event_gated.then(|| arbiter(&task_root, name));
+            let fleet_decides = matches!(early, Some(PassClaim::Run(Some(_)) | PassClaim::Skip(_)));
+            let run = || match run_gated(
+                &mut *runner,
+                (!full_pass).then_some(&probe),
+                || early.unwrap_or_else(|| arbiter(&task_root, name)),
                 &task_root,
                 name,
-                || match run_gated(
-                    &mut *runner,
-                    (!full_pass).then_some(&probe),
-                    &arbiter,
+                &prompt,
+                interval,
+            ) {
+                Ok(run) => {
+                    let outcome = run.outcome.clone();
+                    invocation = Some(run);
+                    outcome
+                }
+                Err(skipped) => skipped,
+            };
+            let outcome = if fleet_decides {
+                triggers::run_and_record(&trigger_probe, trigger_ledger, &task_root, name, run)
+            } else {
+                triggers::run_with_trigger_gate(
+                    triggers_cfg,
+                    &trigger_probe,
+                    trigger_ledger,
                     &task_root,
                     name,
-                    &prompt,
-                    interval,
-                ) {
-                    Ok(run) => {
-                        let outcome = run.outcome.clone();
-                        invocation = Some(run);
-                        outcome
-                    }
-                    Err(skipped) => skipped,
-                },
-            );
+                    run,
+                )
+            };
             // A full pass another host already made is done here too (#18026).
             if periodic
                 && !event_gated

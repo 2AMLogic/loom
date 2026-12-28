@@ -13,7 +13,7 @@ use crate::fleet_dispatch::test_server::TestServer;
 use crate::role_runner::concurrent_dispatch::{
     admit_root_tick, DecideFn, QueueProbe, RoleDispatcher, RunnerFactory,
 };
-use crate::role_runner::triggers::{no_trigger_probe, TriggerLedger};
+use crate::role_runner::triggers::{no_trigger_probe, Observation, TriggerLedger};
 use crate::role_runner::{read_role_runner_config, InProgressGuard, DEFAULT_ROLES};
 use serial_test::serial;
 use std::path::PathBuf;
@@ -480,6 +480,64 @@ fn a_skip_has_its_own_reason_frees_the_slot_and_still_ratifies() {
             serde_json::to_value(result).unwrap(),
             serde_json::json!("skipped_queue_unchanged")
         );
+    }
+}
+
+/// Guide's event trigger (#10816) watches only the ready/backlog set, which a
+/// new blocked PR does not move.
+#[test]
+#[serial(loom_config_env, role_tick_ring)]
+fn an_event_triggered_guide_follows_the_fleets_gate() {
+    let (fleet, captain, queue) = (Fleet::new(), captain(), queue_of("guide"));
+    std::fs::write(
+        fleet.root.path().join(".loom/config.json"),
+        r#"{"autonomous":{"roleRunner":{"enabled":true,"eventTriggers":{"enabled":true}}}}"#,
+    )
+    .unwrap();
+    let url = captain.http.url();
+    let guide = |arbiter| {
+        let mut h = host("guide", arbiter, HostSpec::default());
+        h.dispatcher = h.dispatcher.with_triggers(
+            Arc::new(|_, _| Observation::Fingerprint("stable ready set".into())),
+            Box::leak(Box::new(TriggerLedger::default())),
+        );
+        h
+    };
+    let mut a = guide(arbiter_at("a", &url, &queue));
+    assert_eq!(fleet.tick(&mut a), RoleTickOutcome::Success);
+    assert_eq!(fleet.tick(&mut a), UNCHANGED);
+    queue
+        .lock()
+        .unwrap()
+        .push(row(9, &["loom:blocked"], T0, true));
+    assert_eq!(fleet.tick(&mut a), RoleTickOutcome::Success, "a new blocked PR");
+    captain
+        .clock
+        .0
+        .store(RERUN_AFTER.as_secs(), Ordering::SeqCst);
+    assert_eq!(fleet.tick(&mut a), RoleTickOutcome::Success, "six hours on");
+    assert_eq!(invoked(&a), 3);
+    // With no usable captain the local trigger decides, as before.
+    let mut alone = guide(arbiter_at("c", &TestServer::dead_url(), &queue));
+    assert_eq!(fleet.tick(&mut alone), RoleTickOutcome::Success);
+    assert_eq!(fleet.tick(&mut alone), RoleTickOutcome::QueueEmpty);
+}
+
+#[test]
+#[serial(loom_config_env)]
+fn a_refusal_without_a_known_reason_runs_the_pass() {
+    for body in [
+        serde_json::json!({"server_epoch": "e", "granted": false}),
+        serde_json::json!({"server_epoch": "e", "granted": false, "reason": "other"}),
+    ] {
+        let odd = TestServer::start(move |_, _| (200, body.clone()));
+        let request = RolePassRequest {
+            host_id: "a".into(),
+            repo: "o/r".into(),
+            role: "guide".into(),
+            fingerprint: "q".into(),
+        };
+        assert!(matches!(begin_at(&odd.url(), request), PassClaim::Run(None)));
     }
 }
 

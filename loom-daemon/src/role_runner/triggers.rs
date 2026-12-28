@@ -526,7 +526,33 @@ pub fn run_with_trigger_gate(
         return RoleTickOutcome::QueueEmpty;
     }
     log::info!("{line}");
-    let outcome = run();
+    record_outcome(ledger, root, role, fingerprint, run())
+}
+
+/// [`run_with_trigger_gate`] without the decision, for a pass the fleet
+/// decides (#18026): the ledger still advances, so the local gate is current
+/// when the captain stops answering.
+pub fn run_and_record(
+    probe: &TriggerProbe,
+    ledger: &TriggerLedger,
+    root: &Path,
+    role: &'static str,
+    run: impl FnOnce() -> RoleTickOutcome,
+) -> RoleTickOutcome {
+    let fingerprint = match probe(root, role) {
+        Observation::Fingerprint(f) => Some(f),
+        Observation::Unobserved(_) => None,
+    };
+    record_outcome(ledger, root, role, fingerprint, run())
+}
+
+fn record_outcome(
+    ledger: &TriggerLedger,
+    root: &Path,
+    role: &'static str,
+    fingerprint: Option<String>,
+    outcome: RoleTickOutcome,
+) -> RoleTickOutcome {
     if outcome.is_success() || outcome.done_by_fleet() {
         ledger.record_success(root, role, fingerprint, Instant::now());
     }
