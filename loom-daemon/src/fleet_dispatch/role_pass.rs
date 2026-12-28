@@ -20,7 +20,7 @@
 //! - **Soft state.** Nothing is persisted. A captain restart costs one more
 //!   pass per queue.
 
-use std::collections::HashMap;
+use std::collections::{hash_map, HashMap};
 use std::time::Duration;
 
 use super::table::Mono;
@@ -119,7 +119,7 @@ impl PassLedger {
 
     /// `host`'s pass ended. A successful one (`ok`) stands for its queue,
     /// also when its entry is gone (expired, or the captain restarted).
-    /// Whether the ledger still had the pass in flight.
+    /// Returns whether the ledger still had the pass in flight.
     pub fn end(
         &mut self,
         now: Mono,
@@ -129,10 +129,11 @@ impl PassLedger {
         fingerprint: &str,
         ok: bool,
     ) -> bool {
-        let entry = self
-            .entries
-            .entry((repo.to_string(), role.to_string()))
-            .or_default();
+        let entry = match self.entries.entry((repo.to_string(), role.to_string())) {
+            hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            hash_map::Entry::Vacant(entry) if ok => entry.insert(Entry::default()),
+            hash_map::Entry::Vacant(_) => return false,
+        };
         let before = entry.running.len();
         entry
             .running
@@ -207,6 +208,13 @@ mod tests {
         begin(&mut l, 0, "a", "q1");
         assert!(end(&mut l, 1, "a", "q1", false));
         assert_eq!(begin(&mut l, 2, "b", "q1"), BeginDecision::Run);
+    }
+
+    #[test]
+    fn a_failed_report_for_an_unknown_queue_creates_no_entry() {
+        let mut l = PassLedger::new();
+        assert!(!end(&mut l, 0, "a", "q1", false));
+        assert!(l.entries.is_empty());
     }
 
     #[test]
