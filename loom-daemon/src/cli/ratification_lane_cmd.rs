@@ -431,7 +431,7 @@ fn report_text(
     out.push_str(&format!("Reviewed head: {}\n", status.head_sha));
     out.push_str(&format!("PR author: {}\n", author_label(&record.author)));
     if local.is_none() {
-        out.push_str("Target workspace unavailable. Marker and gate rows use repository author associations and the default fleet Apps.\n");
+        out.push_str("Target workspace unavailable. Marker rows use repository author associations and the default fleet Apps.\n");
     } else if apps.reads_reviews() {
         out.push_str(&format!(
             "Keys counted from: {}.\n",

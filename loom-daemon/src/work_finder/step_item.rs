@@ -349,6 +349,7 @@ pub struct PullInput {
 pub struct PullMarkers {
     /// Derived from formal reviews, whose arrival the row revision may not
     /// show: two can share one `updated_at` second (#17858).
+    #[serde(default)]
     pub app_reviewed: bool,
     /// A Champion hold stands ([`crate::champion_hold::standing_hold`]).
     #[serde(default)]

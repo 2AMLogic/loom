@@ -7454,7 +7454,8 @@ cat "${{0%/*}}/$body"
             unknown.contains("ee: MISSING") && unknown.contains("market: effective"),
             "{unknown}"
         );
-        assert!(unknown.contains("GATE: HOLD — waiting on: ee key."), "{unknown}");
+        assert!(unknown.contains("GATE: UNKNOWN"), "{unknown}");
+        assert!(!unknown.contains("GATE: HOLD"), "{unknown}");
         assert!(unknown.contains("target workspace ledger unavailable"), "{unknown}");
 
         std::fs::write(&registry, json!({"workspaces":[{"root":target.path()}]}).to_string())

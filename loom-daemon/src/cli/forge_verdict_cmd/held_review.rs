@@ -176,10 +176,7 @@ impl Forge for GhHandback<'_> {
             crate::comment_trust::TrustPolicy::for_root(self.root).trusted_listing(&listing)?;
         let can_act = can_act(&trusted, mode, self.watch_pid)?;
         let stop_history = crate::role_runner::ratification_policy::stop_history(
-            self.root,
-            &self.repo,
-            self.pr.try_into().ok()?,
-            &trusted,
+            self.root, &self.repo, self.pr, &trusted,
         )
         .ok()?;
         let park_body = match doc.get("body")? {
