@@ -1020,7 +1020,73 @@ fn a_zero_weight_workspace_is_never_drawn() {
     assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
 }
 
-/// #12251: a Builder step refused on a landed issue reads as
+/// A hold charges no wait to a weight-0 repo's rows: neither its own writer
+/// hold nor a fleet write refusal another repo met.
+#[test]
+fn a_hold_leaves_a_zero_weight_workspace_parked() {
+    let parked = |tick: &StepTick| {
+        tick.report
+            .queue
+            .iter()
+            .filter(|r| r.key.workspace_idx == 0)
+            .filter(|r| r.disposition == Some(Qd::Parked))
+            .filter(|r| r.detail.as_deref() == Some(REPO_WEIGHT_ZERO))
+            .count()
+    };
+    let off = || {
+        let mut off = workspace(0, "acme/off", &many(5));
+        off.weight = 0;
+        off
+    };
+
+    let mut held = off();
+    held.writer_hold =
+        Some(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap());
+    let tick = run_with(vec![held], limits(8), &mut FakeSpawner::default());
+    assert_eq!((parked(&tick), tick.report.deferred_capacity), (5, 0));
+    assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
+
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, REFUSAL_CONTENT_BLOCKED)),
+        ..FakeSpawner::default()
+    };
+    let on = workspace(1, "other/on", &many(1));
+    let tick = run_with(vec![off(), on], limits(8), &mut spawner);
+    assert_eq!(spawner.asked.len(), 1);
+    assert_eq!((parked(&tick), tick.report.skipped_labeled), (5, 5));
+}
+
+/// A captain's offer still spawns a weight-0 repo's item, and its row says so.
+#[test]
+fn an_offered_item_of_a_zero_weight_workspace_reads_dispatched() {
+    let mut off = workspace(0, "acme/off", &many(2));
+    off.weight = 0;
+    let number = off.weighing.pool[0].target();
+    let role = StepRole::from(off.weighing.pool[0].step);
+    let offers = [Offer {
+        repo: "acme/off".to_string(),
+        item: number,
+        role,
+    }];
+    let tick = run_with_offers(
+        vec![off],
+        limits(8),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut FakeSpawner::default(),
+        &offers,
+    );
+    for row in &tick.report.queue {
+        let want = if row.key.number == number {
+            Qd::Dispatched
+        } else {
+            Qd::Parked
+        };
+        assert_eq!(row.disposition, Some(want), "{}", row.key.number);
+    }
+    assert_eq!((tick.report.dispatched, tick.report.skipped_labeled), (1, 1));
+}
+
 /// `already_landed`, not as a dispatch error.
 #[test]
 fn a_landed_refusal_reads_as_already_landed() {

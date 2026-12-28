@@ -980,6 +980,24 @@ pub(crate) fn run_with_role_holds(
             .vi_demotions
             .extend(ws.weighing.demotions.iter().cloned());
         for c in &ws.weighing.pool {
+            // A repo of roster weight 0 is off, not waiting: no capacity
+            // would draw its rows. Read as waiting, they counted as starved
+            // work and credited every idle slot on every host as idle with
+            // work. Classified first, so no hold charges them a wait and
+            // the listed snapshot never shows them as eligible.
+            if ws.weight == 0 && !ws.halted {
+                report.queue.push(TickQueueRow {
+                    key: key_of(ws, c),
+                    disposition: Some(Qd::Parked),
+                    detail: Some(REPO_WEIGHT_ZERO.to_string()),
+                    updated_at: None,
+                    held_until: None,
+                    story_points: c.item.story_points,
+                    step: Some(c.step),
+                });
+                report.skipped_labeled += 1;
+                continue;
+            }
             // #13746: a workspace whose writer route is confirmed exhausted
             // waits before the draw — no draw, no spawn, no refusal span.
             // Its row names the reason and the reset instead.
@@ -1027,6 +1045,19 @@ pub(crate) fn run_with_role_holds(
     }
     let by_idx: BTreeMap<usize, &StepWorkspace> = workspaces.iter().map(|w| (w.idx, w)).collect();
     let offered = take_offered(&mut pool, &workspaces, offers, limits.free_slots);
+    // A captain's offer is not a draw: an item it takes from a weight-0 repo
+    // is open again, so its row reads what the spawn did.
+    for c in &offered {
+        if let Some(row) = report.queue.iter_mut().find(|r| {
+            r.detail.as_deref() == Some(REPO_WEIGHT_ZERO)
+                && r.key.workspace_idx == c.workspace_idx
+                && r.key.number == c.target()
+        }) {
+            row.disposition = None;
+            row.detail = None;
+            report.skipped_labeled -= 1;
+        }
+    }
     if !limits.fallback && !local_role_holds.is_empty() {
         let mut held_rows = BTreeSet::new();
         pool.retain(|c| {
@@ -1578,17 +1609,6 @@ pub(crate) fn run_with_role_holds(
     } else {
         TickStop::Filled
     };
-
-    // A repo of roster weight 0 is off, not waiting: no capacity would draw
-    // its rows. Read as waiting, they counted as starved work and credited
-    // every idle slot on every host as idle with work.
-    for row in &mut report.queue {
-        if row.disposition.is_none() && row.key.workspace_weight == 0 {
-            row.disposition = Some(Qd::Parked);
-            row.detail = Some(REPO_WEIGHT_ZERO.to_string());
-            report.skipped_labeled += 1;
-        }
-    }
 
     // Rows nothing resolved wait for a later tick. Every free slot taken,
     // by an offer or a draw (a step spawned into it, or a spawn still
