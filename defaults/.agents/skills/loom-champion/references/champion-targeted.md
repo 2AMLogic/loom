@@ -78,7 +78,8 @@ default.
    UNTRUSTED_FORK=$(printf '%s' "$PR_JSON" | jq -r '(.author_association // "NONE") as $a | select((.head.repo.full_name // "") != .base.repo.full_name and ((["OWNER","MEMBER","COLLABORATOR"] | index($a)) == null)) | "yes"')
    echo "UNTRUSTED_FORK=${UNTRUSTED_FORK:-no}"
    EVALUATED_SHA=$(printf '%s' "$PR_JSON" | jq -r 'select(.state == "open" and any(.labels[]; .name == "loom:pr") and (any(.labels[]; .name | startswith("loom:operator")) | not)) | .head.sha // empty')
-   CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+   CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$CHAMPION_GIT_DIR" ] || exit 1
+   CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | sha256sum | cut -c1-12); [ -n "$CHAMPION_KEY" ] || exit 1
    mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || exit 1
    if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1; fi
    if [ -n "$EVALUATED_SHA" ]; then
@@ -89,8 +90,10 @@ default.
 
    Use the PR number's digits for `N` in each pin-file path. The worktree-write
    guard requires that literal spelling (#13180). Cleanup checks both
-   existing files and dangling symlinks. If directory setup, cleanup, or the
-   pin write fails, stop the PR evaluation before running any criteria.
+   existing files and dangling symlinks. If repository lookup, key derivation,
+   directory setup, cleanup, or the pin write fails (the block exits nonzero),
+   stop before any criteria and finish with `outcome=skipped
+   reason=facts_unread`.
    A step whose own pin or facts write a guard refused is
    released with `reason=guard_refused`. Remove the pin with `rm --` behind an
    existence test, never `rm -f`: a runtime's own command review refuses

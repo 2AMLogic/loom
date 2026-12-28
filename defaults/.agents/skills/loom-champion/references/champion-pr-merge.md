@@ -447,8 +447,9 @@ PR_NUMBER=<number>
 # Remove existing files and dangling symlinks with `rm --`. Codex's command
 # review can refuse force-style `rm` (#17033).
 read_pr_facts() {
-  local P K C
-  CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+  local P K C CHAMPION_GIT_DIR
+  CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$CHAMPION_GIT_DIR" ] || { echo "SKIP #$PR_NUMBER: repository lookup failed"; return 1; }
+  CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | sha256sum | cut -c1-12); [ -n "$CHAMPION_KEY" ] || { echo "SKIP #$PR_NUMBER: PR facts key unavailable"; return 1; }
   mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || { echo "SKIP #$PR_NUMBER: PR facts directory unavailable"; return 1; }
   if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
     rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || { echo "SKIP #$PR_NUMBER: stale PR facts could not be removed"; return 1; }
@@ -644,24 +645,3 @@ committed file is read directly. In a private-clone seat (`LOOM_PRIVATE_WORKSPAC
 counts (`"tier": "dispatcher"`). Without it the set is **unresolved**: no class
 waives a criterion in this run, the committed file is not read, the loader prints
 why, and a hold records no `auth=` digest:
-
-```json
-{
-  "champion": {
-    "standingAuthorizations": [
-      {
-        "id": "guard-hooks",
-        "description": "Guard hook script changes, given Judge approval and green CI",
-        "filePatterns": [
-          ".loom/hooks/guard-*.sh",
-          "defaults/hooks/guard-*.sh"
-        ],
-        "conditions": ["judgeApproval", "greenCi"]
-      }
-    ]
-  }
-}
-```
-
-**No `champion.standingAuthorizations` key, an empty array, or a missing
-`.loom/config.json`** — this whole section is a no-op.

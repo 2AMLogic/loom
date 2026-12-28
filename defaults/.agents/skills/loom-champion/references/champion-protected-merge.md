@@ -180,7 +180,8 @@ protected_merge_admits_critical() {
   local head key
   head=${EXPECTED_HEAD:-}
   if [ -z "$head" ]; then
-    key=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sha256sum | cut -c1-12)
+    key=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ -n "$key" ] || return 1
+    key=$(printf '%s\n' "$key" | sha256sum | cut -c1-12)
     head=$(jq -r '.headRefOid // empty' "/tmp/loom-champion/$key/facts-pr-$2.json" 2>/dev/null)
   fi
   protected_merge_eval "$2" "$head"

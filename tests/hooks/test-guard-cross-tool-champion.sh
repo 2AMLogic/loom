@@ -44,6 +44,9 @@ fi
 TEMPLATES="$(mktemp)"
 cat >"$TEMPLATES" <<'T'
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) && [ -n "$CHAMPION_GIT_DIR" ] || exit 1
+CHAMPION_KEY=$(printf '%s\n' "$CHAMPION_GIT_DIR" | sha256sum | cut -c1-12); [ -n "$CHAMPION_KEY" ] || exit 1
+CHAMPION_GIT_DIR=$(git rev-parse --path-format=absolute --git-common-dir) || CHAMPION_GIT_DIR=
 mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || exit 1
 PR_FACTS="/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"
 MERGEABLE=$(jq -r '.mergeable' "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json")
@@ -54,7 +57,7 @@ PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read 
 T
 
 # Replay the directory setup, cleanup and conditional write together as in Step 1.
-PIN_BLOCK=$(awk '/^   CHAMPION_KEY=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$DOC_TARGETED")
+PIN_BLOCK=$(awk '/^   CHAMPION_GIT_DIR=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$DOC_TARGETED")
 [[ "$PIN_BLOCK" == *'echo "EVALUATED_SHA=${EVALUATED_SHA:-none}"' ]] || { echo "FAIL: could not extract pin setup"; exit 1; }
 
 # Replay the full facts operation directly from the doc, including its
