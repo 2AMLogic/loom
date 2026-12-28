@@ -378,6 +378,14 @@ impl SweepRegistry {
         // `cancel()` signal the WHOLE group (`kill(-pgid, sig)`) so the entire
         // sweep subtree is torn down — instead of leaving orphans behind when
         // only the top-level PID is signalled.
+        //
+        // #17984: on Linux the tracked PID is the launcher (`loom-daemon
+        // spawn-worker`) kept alive as the step's child subreaper, with the
+        // harness running as its child in this same group. What the step
+        // detaches — a `setsid` process, a tool whose shell is gone — is
+        // adopted there rather than by the user manager, and ends with the
+        // step (`worker_spawn::step_supervisor`); the group and the harness's
+        // exit status are what they were.
         #[cfg(unix)]
         cmd.process_group(0);
 

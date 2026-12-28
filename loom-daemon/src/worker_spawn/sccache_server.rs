@@ -209,11 +209,7 @@ pub fn ensure_in(
 /// shim ([`install_shim`]) so a server its `cargo` starts later does not keep
 /// the per-run `TMPDIR`. The worker's `TMPDIR` is not touched.
 pub fn ensure(command: &mut Command, log: &mut dyn Write) -> Outcome {
-    let real = real_wrapper(
-        std::env::var_os(WRAPPER_ENV).as_deref(),
-        std::env::var_os(REAL_WRAPPER_ENV).as_deref(),
-        &shim_link(),
-    );
+    let real = shared_server_executable();
     let outcome = ensure_in(
         real.as_deref().map(Path::as_os_str),
         &crate::native_state_reclaim::shared_sccache_tmp(),
@@ -246,6 +242,19 @@ pub fn ensure(command: &mut Command, log: &mut dyn Write) -> Outcome {
         }
     }
     outcome
+}
+
+/// The `sccache` the host shares, as [`ensure`] acts on it: the real
+/// wrapper behind the ambient `RUSTC_WRAPPER`. A step's process boundary
+/// (`super::step_supervisor`) never signals a server running this
+/// executable, and it is what [`ensure`] runs.
+#[must_use]
+pub fn shared_server_executable() -> Option<PathBuf> {
+    real_wrapper(
+        std::env::var_os(WRAPPER_ENV).as_deref(),
+        std::env::var_os(REAL_WRAPPER_ENV).as_deref(),
+        &shim_link(),
+    )
 }
 
 /// The `sccache` the worker's compiles should reach: the ambient

@@ -141,6 +141,43 @@ pkill -f <program>                                # then reap what is still runn
 `launchctl remove` first, always. Killing the processes while the job is still
 registered just triggers the next KeepAlive rerun.
 
+## What becomes of a detached process on Linux (issue #17984)
+
+On a Linux dispatch host every daemon-dispatched step runs under a per-step
+supervisor: the launcher (`loom-daemon spawn-worker`) makes itself a child
+subreaper and runs the harness as its child
+(`loom-daemon/src/worker_spawn/step_supervisor.rs`). A process the step
+detaches — a double fork, a `setsid` server, a test whose shell is gone — is
+adopted by **its own step** the moment its launching process exits, never by
+the shared user manager (`systemd --user`) or init. On 2026-12-28 that
+adoption was what let a Builder's routine cleanup — "kill the parent of my
+orphaned test process" — name the user manager, and take the daemon and every
+running step on the host down with it.
+
+| When | The detached process |
+|---|---|
+| the step is running | its parent is the step's supervisor — the pid the daemon tracks for the step |
+| the step ends normally | TERM once the harness has exited, KILL after a 2s grace (`LOOM_STEP_SUPERVISOR_GRACE_MS`); the step is reported exited only once it is gone |
+| the step is cancelled | TERM with the group signal, the parts a group signal cannot reach included, then KILL after the grace; the harness's own grace stays the daemon's |
+
+So the rule above is enforced, not only stated: nothing a step starts outlives
+it, with one exemption and one limit.
+
+- **The shared `sccache` server is exempt.** One step starts it for the whole
+  host (#15139, #17211). A step's teardown never signals it, and the user
+  manager adopts it when its step ends, exactly as before, so a compile
+  another step is running through it does not die with the step that started
+  the server.
+- **The daemon's SIGKILL is still the last word.** A cancel grace that
+  expires before the supervisor has finished ends the supervisor with the
+  step's process group, and a leftover that ignored TERM *and* had left the
+  group (`setsid`) is adopted by the user manager after all. The grace is
+  shorter than the watchdog's own cancel grace so the leftovers are gone
+  first; the agent-residue reaper's scope stop (#10802) is the backstop.
+
+Elsewhere (macOS, a host whose kernel refuses the flag) the launch is the
+plain `exec` it always was, and this section does not apply.
+
 ## Diagnosing it from the daemon side
 
 The daemon no longer gates admission on host load (#12406 removed the
@@ -148,7 +185,12 @@ admission brake and its foreign-load attribution). A saturated host shows up
 in the exported `loom.host.*` load, RAM and disk metrics. Find the culprit on
 the host itself: list the top CPU consumers by command and parent. **A compute
 process whose parent is pid 1 has been reparented to `launchd`/`init`: no live
-Loom session owns it.** That is the escape signature.
+Loom session owns it.** That is the escape signature. On Linux, where every
+step has a supervisor, a process whose parent is the user manager (`systemd
+--user`) or pid 1 is likewise owned by no live step: it is one of Loom's own
+host-shared services (the `sccache` server), a process from an unsupervised
+launch (a shell outside the daemon, a launcher predating the boundary), or the
+rare leftover described above.
 
 ## Related
 

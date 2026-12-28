@@ -1,6 +1,8 @@
 //! Native runtime dispatch behind the existing spawn-worker.sh invocation contract.
 //! Unix exec keeps PID, signal semantics and streaming intact; the daemon remains
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
+//! On Linux the final `exec` is a supervised child instead, so a process the step
+//! detaches is adopted by the step itself (`step_supervisor`, #17984).
 pub mod cargo_debuginfo;
 // #16272: the per-launch `systemd-run --user --scope` wrap a native harness
 // (OpenCode, Pi, Kimi) runs in — the Rust counterpart of
@@ -28,12 +30,14 @@ pub(crate) mod opencode_seat;
 // through the same parser the launch-time probe uses, never a second one.
 pub(crate) mod opencode_version;
 mod phase_run;
+// #17984: the per-step child subreaper the harness runs under on Linux.
 mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
 pub(crate) mod replay;
 pub mod sccache_server;
+pub(crate) mod step_supervisor;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
 // #11360: the mixed-sweep accounting fixture builds its escalated-Doctor log
@@ -1152,7 +1156,7 @@ impl PreparedWorker<'_> {
             // The launcher serves the credential proxy for the lifetime of the child.
             egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
         } else {
-            exec(self.command)
+            launch_root(self.command)
         };
         if let Some(span) = self.runtime_span {
             let mut attrs =
@@ -2160,23 +2164,42 @@ fn prepare_worker<'a>(
     })
 }
 
+/// The launch's final step. Where there is a step boundary (`step_supervisor`,
+/// Linux) the command runs as the root of a supervised tree and this process
+/// exits with its status there; elsewhere it is the plain `exec` it always
+/// was.
+fn launch_root(mut command: Command) -> Result<(), LaunchError> {
+    #[cfg(unix)]
+    {
+        let Some(supervisor) =
+            step_supervisor::Supervisor::arm(sccache_server::shared_server_executable())
+        else {
+            return exec(command);
+        };
+        let child = command.spawn().map_err(|error| cannot_launch(error))?;
+        supervisor.run(child, || {})
+    }
+    #[cfg(not(unix))]
+    {
+        exec(command)
+    }
+}
+
+/// #8506: E2BIG (`os error 7`, "Argument list too long") is a distinct
+/// launch-class failure — the argv itself was too big for the kernel to
+/// accept, never a runtime/config fault — so `role_runner` and any backoff
+/// from #8505 can key off the message instead of lumping it in with an
+/// arbitrary "cannot execute" failure. The exit code stays `126` either way
+/// (unchanged classification for every existing caller); only the message
+/// gains a named class prefix.
 #[cfg(unix)]
-fn exec(mut command: Command) -> Result<(), LaunchError> {
-    use std::os::unix::process::CommandExt;
-    let error = command.exec();
-    // #8506: E2BIG (`os error 7`, "Argument list too long") is a distinct
-    // launch-class failure — the argv itself was too big for the kernel to
-    // accept, never a runtime/config fault — so `role_runner` and any
-    // backoff from #8505 can key off the message instead of lumping it in
-    // with an arbitrary "cannot execute" failure. The exit code stays `126`
-    // either way (unchanged classification for every existing caller); only
-    // the message gains a named class prefix.
+fn cannot_launch(error: std::io::Error) -> LaunchError {
     let message = if error.raw_os_error() == Some(libc::E2BIG) {
         format!("cannot execute worker harness: argument list too long ({error}); an argv element exceeded the kernel's MAX_ARG_STRLEN")
     } else {
         format!("cannot execute worker harness: {error}")
     };
-    Err(LaunchError {
+    LaunchError {
         code: if error.kind() == std::io::ErrorKind::NotFound {
             127
         } else {
@@ -2184,7 +2207,13 @@ fn exec(mut command: Command) -> Result<(), LaunchError> {
         },
         message,
         stage: None,
-    })
+    }
+}
+
+#[cfg(unix)]
+fn exec(mut command: Command) -> Result<(), LaunchError> {
+    use std::os::unix::process::CommandExt;
+    Err(cannot_launch(command.exec()))
 }
 #[cfg(not(unix))]
 fn exec(mut command: Command) -> Result<(), LaunchError> {

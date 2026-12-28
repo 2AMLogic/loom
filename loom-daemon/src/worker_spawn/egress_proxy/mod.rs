@@ -856,6 +856,10 @@ pub fn run_with_proxy(
     runtime.spawn(server::serve(listener, registry.clone()));
     drop(guard);
 
+    // #17984: the launch runs under the step's process boundary, so what the
+    // harness detaches is adopted here and torn down once it exits.
+    let supervisor =
+        super::step_supervisor::Supervisor::arm(super::sccache_server::shared_server_executable());
     let mut child = command.spawn().map_err(|error| LaunchError {
         code: if error.kind() == std::io::ErrorKind::NotFound {
             127
@@ -865,17 +869,25 @@ pub fn run_with_proxy(
         message: format!("cannot execute worker harness under the credential proxy: {error}"),
         stage: None,
     })?;
-    let status = child.wait().map_err(|error| LaunchError {
-        code: 126,
-        message: format!("worker harness could not be waited on: {error}"),
-        stage: None,
-    });
     // Invalidate FIRST, whatever happened: a placeholder that escaped the
     // container must be dead the moment the launch is over.
-    registry.close_all();
-    write_usage_markers(&registry, log);
-    let status = status?;
-    std::process::exit(status.code().unwrap_or(1));
+    let mut finished = move || {
+        registry.close_all();
+        write_usage_markers(&registry, log);
+    };
+    match supervisor {
+        Some(supervisor) => supervisor.run(child, finished),
+        None => {
+            let status = child.wait().map_err(|error| LaunchError {
+                code: 126,
+                message: format!("worker harness could not be waited on: {error}"),
+                stage: None,
+            });
+            finished();
+            let status = status?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    }
 }
 
 /// Write every launch's usage line to `log`. Best-effort: a failed write is

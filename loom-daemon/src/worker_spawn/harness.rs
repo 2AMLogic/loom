@@ -109,7 +109,9 @@ impl Harness {
         // the Unix path `exec`s the harness into it, and the egress-proxy
         // launcher stays alive as the harness's parent — so it is what a
         // tool shell's `${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}` must
-        // resolve to, never the tool's own short-lived parent.
+        // resolve to, never the tool's own short-lived parent. On Linux the
+        // launcher stays alive as the step's supervisor parent for the whole
+        // launch too (#17984), so the pid holds there as well.
         let launch_pid = std::process::id().to_string();
         command.env("LOOM_NATIVE_WORKER_PID", &launch_pid);
         command.env("LOOM_AGENT_SESSION_PID", &launch_pid);
