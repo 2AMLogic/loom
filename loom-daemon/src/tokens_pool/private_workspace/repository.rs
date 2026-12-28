@@ -3156,19 +3156,94 @@ const ALTERNATES_LIMIT: u64 = 1 << 20;
 /// in turn are followed too, so a repository that borrows from a store which
 /// borrows from a clone reaches that clone. An entry naming no existing
 /// directory borrows nothing — Git skips it — and so does a cycle. A file
-/// that cannot be read, or an entry that cannot be resolved, is an error: a
-/// caller deciding what may be removed never guesses.
-pub(super) fn borrowed_object_stores(objects: &Path) -> Result<Vec<PathBuf>> {
+/// that cannot be read, an entry that cannot be resolved, or a C-quoted
+/// entry (not parsed here) is an error: a caller deciding what may be removed
+/// never guesses.
+///
+/// `reached` receives every path looked up on the way to the repository's
+/// object storage and to what it borrows: each directory and link, not only
+/// where they end. Removing any one of them can cut Git off.
+pub(super) fn borrowed_object_stores(
+    objects: &Path,
+    reached: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let mut stores = Vec::new();
     let real = match objects.canonicalize() {
         Ok(real) => real,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(stores),
         Err(error) => return Err(error).context("object store cannot be resolved"),
     };
+    record_lookups(objects, reached).context("object store cannot be resolved")?;
     // Git skips an entry naming the repository's own store.
     let mut visited = BTreeSet::from([real.clone()]);
-    read_alternates(&real, 0, &mut visited, &mut stores)?;
+    read_alternates(&real, 0, &mut visited, &mut stores, reached)?;
     Ok(stores)
+}
+
+/// Add to `reached` every path looked up to resolve `path`, an absolute path
+/// the caller has already resolved (so no link cycle is left to end).
+fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> std::io::Result<()> {
+    let split = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|part| PathBuf::from(part.as_os_str())).collect()
+    };
+    let mut pending = split(path);
+    let mut current = PathBuf::new();
+    while let Some(part) = pending.pop() {
+        match part.components().next() {
+            Some(std::path::Component::ParentDir) => {
+                current.pop();
+            }
+            Some(std::path::Component::Normal(_)) => {
+                let next = current.join(&part);
+                reached.insert(next.clone());
+                if next.symlink_metadata()?.is_symlink() {
+                    pending.extend(split(&next.read_link()?));
+                } else {
+                    current = next;
+                }
+            }
+            Some(std::path::Component::CurDir) | None => {}
+            Some(_) => current = part,
+        }
+    }
+    Ok(())
+}
+
+/// Record where the links inside the store at `objects` lead: the store's own
+/// entries and those of `pack` and `info`. A link there keeps objects, or the
+/// `alternates` file itself, somewhere else. A dangling link reaches nothing.
+fn record_linked_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    for directory in [
+        objects.to_path_buf(),
+        objects.join("pack"),
+        objects.join("info"),
+    ] {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
+            Err(error) => return Err(error).context("object store cannot be listed"),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_symlink() {
+                continue;
+            }
+            let link = entry.path();
+            match link.canonicalize() {
+                Ok(_) => record_lookups(&link, reached)?,
+                Err(error) if error.kind() == NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("object store link {} cannot be resolved", link.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_alternates(
@@ -3176,7 +3251,9 @@ fn read_alternates(
     depth: usize,
     visited: &mut BTreeSet<PathBuf>,
     stores: &mut Vec<PathBuf>,
+    reached: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
+    record_linked_storage(objects, reached)?;
     if depth > ALTERNATES_DEPTH {
         return Ok(());
     }
@@ -3188,6 +3265,10 @@ fn read_alternates(
         if entry.is_empty() || entry.starts_with('#') {
             continue;
         }
+        anyhow::ensure!(
+            !entry.starts_with('"'),
+            "quoted alternate object store {entry:?} is not supported"
+        );
         let named = Path::new(entry);
         let target = if named.is_absolute() {
             named.to_path_buf()
@@ -3212,11 +3293,17 @@ fn read_alternates(
                 });
             }
         };
-        if !is_dir || !visited.insert(resolved.clone()) {
+        if !is_dir {
+            continue;
+        }
+        // Before the cycle check: a second route to a store is needed too.
+        record_lookups(&target, reached)
+            .with_context(|| format!("alternate object store {entry:?} cannot be resolved"))?;
+        if !visited.insert(resolved.clone()) {
             continue;
         }
         stores.push(resolved.clone());
-        read_alternates(&resolved, depth + 1, visited, stores)?;
+        read_alternates(&resolved, depth + 1, visited, stores, reached)?;
     }
     Ok(())
 }
@@ -4989,6 +5076,10 @@ mod alternates_tests {
         real(&repository.join("objects"))
     }
 
+    fn borrowed(objects: &Path) -> Result<Vec<PathBuf>> {
+        borrowed_object_stores(objects, &mut BTreeSet::new())
+    }
+
     #[test]
     fn entries_resolve_as_git_resolves_them() {
         let temp = tempfile::tempdir().unwrap();
@@ -5009,7 +5100,7 @@ mod alternates_tests {
         // Every line but the dangling one names the same store: by an
         // absolute path with a trailing slash and a carriage return,
         // through a link, and relative to the real objects directory.
-        assert_eq!(borrowed_object_stores(&bare.join("objects")).unwrap(), vec![objects]);
+        assert_eq!(borrowed(&bare.join("objects")).unwrap(), vec![objects]);
     }
 
     #[test]
@@ -5029,7 +5120,7 @@ mod alternates_tests {
         run(&bare, &["update-ref", "refs/heads/main", &tip]);
         assert_eq!(run(&bare, &["cat-file", "-t", "refs/heads/main"]), "commit");
 
-        assert_eq!(borrowed_object_stores(&bare.join("objects")).unwrap(), vec![objects]);
+        assert_eq!(borrowed(&bare.join("objects")).unwrap(), vec![objects]);
     }
 
     #[test]
@@ -5064,7 +5155,7 @@ mod alternates_tests {
         // First met, first listed: the chain to the donor, then the cycle
         // closing on the repository's own store, which is never a borrow.
         assert_eq!(
-            borrowed_object_stores(&cycle.join("objects")).unwrap(),
+            borrowed(&cycle.join("objects")).unwrap(),
             vec![
                 objects_of(&b),
                 objects_of(&a),
@@ -5116,8 +5207,7 @@ mod alternates_tests {
             .success());
         chain.push(seventh);
 
-        let stores =
-            |repository: &Path| borrowed_object_stores(&repository.join("objects")).unwrap();
+        let stores = |repository: &Path| borrowed(&repository.join("objects")).unwrap();
         let donor_objects = objects_of(&donor.join(".git"));
         let mut six: Vec<PathBuf> = (0..5)
             .rev()
@@ -5141,7 +5231,7 @@ mod alternates_tests {
         let (_donor, _tip) = donor(temp.path());
         let bare = temp.path().join("work/bare.git");
         run(temp.path(), &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
-        let stores = |objects: &Path| borrowed_object_stores(objects).unwrap();
+        let stores = |objects: &Path| borrowed(objects).unwrap();
 
         assert!(stores(&bare.join("objects")).is_empty());
         assert!(stores(&bare.join("objects/absent")).is_empty());
@@ -5162,9 +5252,7 @@ mod alternates_tests {
         let bare = temp.path().join("work/bare.git");
         run(temp.path(), &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
         std::fs::create_dir_all(bare.join("objects/info/alternates")).unwrap();
-        let error = borrowed_object_stores(&bare.join("objects"))
-            .unwrap_err()
-            .to_string();
+        let error = borrowed(&bare.join("objects")).unwrap_err().to_string();
         assert!(error.contains("is not a regular file"), "{error}");
 
         let bare = temp.path().join("work/looped.git");
@@ -5172,9 +5260,47 @@ mod alternates_tests {
         std::fs::create_dir_all(bare.join("objects/info")).unwrap();
         std::fs::write(bare.join("objects/info/alternates"), "../../loop/.git/objects\n").unwrap();
         std::os::unix::fs::symlink("loop", temp.path().join("work/loop")).unwrap();
-        let error = borrowed_object_stores(&bare.join("objects"))
-            .unwrap_err()
-            .to_string();
+        let error = borrowed(&bare.join("objects")).unwrap_err().to_string();
         assert!(error.contains("cannot be resolved"), "{error}");
+    }
+
+    /// Git reads a C-quoted entry; this walk does not, so it must not treat
+    /// one as naming nothing.
+    #[test]
+    fn a_quoted_entry_refuses_the_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let (donor, tip) = donor(temp.path());
+        let quoted = format!("\"{}\"\n", donor.join(".git/objects").display());
+        let bare = borrower(temp.path(), "borrower.git", &quoted, &tip);
+        let error = borrowed(&bare.join("objects")).unwrap_err().to_string();
+        assert!(error.contains("quoted alternate"), "{error}");
+    }
+
+    #[test]
+    fn every_path_on_the_way_to_a_store_is_reached() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = real(temp.path());
+        let (donor, tip) = donor(&root);
+        let objects = donor.join(".git/objects");
+        let external = root.join("external");
+        std::fs::rename(&objects, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &objects).unwrap();
+        // A link to the store, and a detour through a directory and back.
+        std::os::unix::fs::symlink(&external, donor.join(".git/borrowed")).unwrap();
+        std::fs::create_dir(donor.join("detour")).unwrap();
+        let entries = format!(
+            "{}\n{}\n",
+            donor.join(".git/borrowed").display(),
+            donor.join("detour/../.git/objects").display()
+        );
+        let bare = borrower(&root, "borrower.git", &entries, &tip);
+
+        let mut reached = BTreeSet::new();
+        let stores = borrowed_object_stores(&bare.join("objects"), &mut reached).unwrap();
+
+        assert_eq!(stores, vec![external]);
+        for path in [".git/borrowed", ".git/objects", "detour"] {
+            assert!(reached.contains(&donor.join(path)), "{path}: {reached:?}");
+        }
     }
 }

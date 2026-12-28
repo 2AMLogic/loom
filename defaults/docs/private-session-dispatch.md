@@ -565,15 +565,17 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   (#17997): the inventory reads each bare repository's
   `objects/info/alternates` as Git does — a relative entry against the
   real `objects` directory, a link followed, the stores an entry borrows
-  in turn, as deep as Git follows them — and a clone holding any store
-  reached that way is kept as `object store borrowed by a bare repository
-  (<work/name>) (<work/slug>)`; the sweep of an abandoned removal leaves
-  a `work/.removing-<slug>` such a repository borrows from in place too.
-  Only the whole removal is bound: the working tree, which `.git` does
-  not depend on, is still evicted. An entry naming no existing directory
-  borrows nothing. A bare repository whose `alternates` cannot be read,
-  or names a path that cannot be resolved, stops the inventory before any
-  removal, worktrees included, naming that repository; one that borrows
+  in turn, as deep as Git follows them — and notes every directory and
+  link looked up on the way, including a linked `objects`, `pack` or
+  `info`. A clone holding any of those is kept as `object store borrowed
+  by a bare repository (<work/name>) (<work/slug>)`; the sweep of an
+  abandoned removal leaves a `work/.removing-<slug>` holding one in place
+  too, and a linked worktree holding one is not reaped. A working tree is
+  still evicted unless it holds one; `.git` is kept by that eviction. An
+  entry naming no existing directory borrows nothing. A bare repository
+  whose `alternates` cannot be read, names a path that cannot be
+  resolved, or has a C-quoted entry stops the inventory before any
+  removal, worktrees included, naming that repository; one that needs
   nothing from a recorded clone costs the seat nothing. Tree
   eviction keeps `.git` and the object store. The unbound-mirror recovery
   below proves the roots that will survive its tracking-ref transaction

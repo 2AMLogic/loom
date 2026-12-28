@@ -792,23 +792,23 @@ struct VolumeInventory {
     /// Exact registered and canonical paths from bare owners, including the
     /// bare repositories themselves. Their ancestors are protected separately.
     bare_registrations: BTreeSet<PathBuf>,
-    /// The object stores those bare repositories borrow through
-    /// `objects/info/alternates`, directly or through other borrowed stores.
+    /// What those bare repositories need to reach their object storage, the
+    /// stores borrowed through `objects/info/alternates` included.
     borrowed: BorrowedStores,
 }
 
-/// Object stores a bare repository under `work/` borrows (#17997), each with
-/// the repository that reaches it: a whole-clone removal, or the sweep of an
-/// abandoned one, that would delete a store leaves its directory in place.
+/// Every path a bare repository under `work/` looks up to reach its object
+/// storage, borrowed stores included (#17997), each with the repository that
+/// needs it: no removal deletes one of them.
 #[derive(Debug, Default)]
 struct BorrowedStores(BTreeMap<PathBuf, PathBuf>);
 
 impl BorrowedStores {
-    /// The bare repository borrowing an object store inside `path`.
+    /// The bare repository needing `path` or something inside it.
     fn borrower(&self, path: &Path) -> Option<&Path> {
         self.0
             .iter()
-            .find(|(store, _)| store.starts_with(path))
+            .find(|(needed, _)| needed.starts_with(path))
             .map(|(_, borrower)| borrower.as_path())
     }
 }
@@ -984,10 +984,12 @@ fn protect_bare_repository(
     // What it borrows is a dependency on a clone of this seat: removing the
     // clone would leave this repository unreadable. Nothing is read when the
     // owner has no object directory to borrow through.
-    for store in repository::borrowed_object_stores(&path.join("objects"))? {
+    let mut reached = BTreeSet::new();
+    repository::borrowed_object_stores(&path.join("objects"), &mut reached)?;
+    for needed in reached {
         borrowed
             .0
-            .entry(store)
+            .entry(needed)
             .or_insert_with(|| path.to_path_buf());
     }
     Ok(())
@@ -1101,6 +1103,7 @@ fn reap_merged_worktrees(
             path: &recorded.path,
             repository: &recorded.repository,
             checkout_ancestors: &checkout_ancestors,
+            borrowed: &volume.borrowed,
         };
         for checkout in checkouts {
             if budget.exhausted() {
@@ -1225,6 +1228,7 @@ struct CloneUnderInspection<'a> {
     path: &'a Path,
     repository: &'a str,
     checkout_ancestors: &'a BTreeSet<PathBuf>,
+    borrowed: &'a BorrowedStores,
 }
 
 struct RegisteredCheckout<'a> {
@@ -1322,6 +1326,12 @@ fn inspect_entry(
     // Keep a parent for this pass even if a child is later reaped.
     if clone.checkout_ancestors.contains(canonical) || clone.checkout_ancestors.contains(path) {
         preserve(outcome, id, "contains a registered worktree");
+        return Ok(false);
+    }
+    if let Some(borrower) = clone.borrowed.borrower(canonical) {
+        let borrower = relative(root, borrower);
+        let reason = format!("object store borrowed by a bare repository ({borrower})");
+        preserve(outcome, id, &reason);
         return Ok(false);
     }
     let branch = repository::current_branch(path)?;
@@ -1514,9 +1524,9 @@ fn inspect_entry(
 /// Each window is independent: a `clone_max_age_secs` of `0` turns the
 /// working-tree eviction off, a `clone_remove_after_secs` of `0` the whole
 /// clone removal, and with both off this half of the pass does nothing.
-/// `volume` and `surviving_paths` are what the reap left. No clone or residue
-/// holding an object store a bare repository borrows is removed whole, while
-/// its working tree may still be evicted.
+/// `volume` and `surviving_paths` are what the reap left. Nothing a bare
+/// repository needs to reach borrowed objects is removed; a working tree
+/// holding none of it may still be evicted.
 fn evict_idle_trees(
     root: &Path,
     volume: &VolumeInventory,
@@ -1611,7 +1621,8 @@ fn evict_idle_trees(
             preserved.push(reason);
             continue;
         }
-        match unclean_reason(root, clone, &rel, surviving_paths, borrowed, remove_whole) {
+        let removes = (!remove_whole).then_some(entries.as_slice());
+        match unclean_reason(root, clone, &rel, surviving_paths, borrowed, removes) {
             Ok(Some(reason)) => {
                 preserved.push(reason);
                 continue;
@@ -1664,9 +1675,10 @@ fn evict_idle_trees(
 /// with the clone. Git must also resolve the clone to its own directory, or
 /// its status says nothing about the files here (#17693). A whole removal
 /// also reads the root-level refs and reflogs of the clone's own `.git`,
-/// which go with its object store (#17513), and keeps a clone whose object
-/// store a bare repository borrows (#17997); a tree eviction, which keeps
-/// `.git` in place, is bound by neither. `Ok(Some(reason))` preserves the
+/// which go with its object store (#17513); a tree eviction, which keeps
+/// `.git` in place, is not bound by those. Neither removes a path a bare
+/// repository needs to reach borrowed objects (#17997): `removes` is what a
+/// tree eviction deletes, `None` for a whole removal. `Ok(Some(reason))` preserves the
 /// clone with that wording; `Err` is a Git inspection failure, which stops
 /// the whole pass.
 fn unclean_reason(
@@ -1675,9 +1687,10 @@ fn unclean_reason(
     rel: &str,
     surviving_paths: &BTreeSet<PathBuf>,
     borrowed: &BorrowedStores,
-    remove_whole: bool,
+    removes: Option<&[PathBuf]>,
 ) -> anyhow::Result<Option<String>> {
     let canonical = &clone.path;
+    let remove_whole = removes.is_none();
     // A checkout owned by another clone is invisible to this clone's Git
     // listing. Its registration must still protect the containing clone.
     if surviving_paths.contains(canonical)
@@ -1730,16 +1743,21 @@ fn unclean_reason(
     if let Some(reason) = nested_repository_reason(canonical) {
         return Ok(Some(format!("{reason} ({rel})")));
     }
-    if !remove_whole {
-        return Ok(None);
-    }
-    // The object store goes with the clone, and a bare repository that
-    // borrows it through `alternates` could not read an object afterwards.
-    if let Some(borrower) = borrowed.borrower(canonical) {
+    // A bare repository that borrows through `alternates` could not read an
+    // object once a path it needs is gone. A tree eviction removes `removes`,
+    // the whole removal the clone itself.
+    let borrower = match removes {
+        Some(entries) => entries.iter().find_map(|entry| borrowed.borrower(entry)),
+        None => borrowed.borrower(canonical),
+    };
+    if let Some(borrower) = borrower {
         return Ok(Some(format!(
             "object store borrowed by a bare repository ({}) ({rel})",
             relative(root, borrower)
         )));
+    }
+    if !remove_whole {
+        return Ok(None);
     }
     // The root-level refs and reflogs of the clone's own `.git` go with its
     // object store (#17513), where a tree eviction keeps both: a draft a
@@ -10300,6 +10318,56 @@ mod tests {
             raw_git(&volume.root.join("work/borrower.git"), &["show", "HEAD:fixture"]),
             "payload-donor"
         );
+    }
+
+    /// A borrowed store in the clone's ignored working tree keeps the tree,
+    /// and a link in `.git` on the way to a store elsewhere keeps the clone.
+    #[test]
+    fn a_path_on_the_way_to_a_borrowed_store_is_never_removed() {
+        let _fork = super::super::tests::fork_guard();
+        for form in ["store-in-tree", "link-in-git"] {
+            let volume = Volume::new();
+            let now = Utc::now();
+            let (donor, record, _) = volume.additional_clone("donor");
+            let tip = raw_git(&donor, &["rev-parse", "HEAD"]);
+            let store = volume._temp.path().join("store.git");
+            raw_git(
+                &volume.root,
+                &[
+                    "clone",
+                    "-q",
+                    "--bare",
+                    donor.to_str().unwrap(),
+                    store.to_str().unwrap(),
+                ],
+            );
+            let named = if form == "store-in-tree" {
+                std::fs::write(donor.join(".git/info/exclude"), "cache/\n").unwrap();
+                std::fs::create_dir(donor.join("cache")).unwrap();
+                std::fs::rename(store.join("objects"), donor.join("cache/objects")).unwrap();
+                donor.join("cache/objects")
+            } else {
+                let link = donor.join(".git/info/borrowed");
+                std::os::unix::fs::symlink(store.join("objects"), &link).unwrap();
+                let entries = repository::working_tree_entries(&donor).unwrap();
+                repository::evict_working_tree(&donor, &entries).unwrap();
+                link
+            };
+            set_mtime(&record, now - Duration::days(31));
+            let bare =
+                bare_borrower(&volume, "borrower.git", &format!("{}\n", named.display()), &tip);
+
+            let outcome = whole_removal(&volume, now);
+
+            assert!(!outcome.inspection_incomplete(), "{form}: {outcome:?}");
+            assert_eq!(
+                (outcome.trees_removed, outcome.clones_removed),
+                (0, 0),
+                "{form}: {outcome:?}"
+            );
+            assert!(named.is_dir() && record.is_file(), "{form}: {outcome:?}");
+            assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
+        }
     }
 
     /// #17997: the abandoned-removal sweep leaves a `work/.removing-<slug>`
