@@ -369,30 +369,22 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   candidate's `HEAD`, it keeps the checkout as `nested Git repository check
   incomplete (<path>: <error>)`. The report shows up to 64 characters of
   the path relative to the checkout.
-  Before removing worktrees, the pass inventories their registrations across
-  the seat. An unreadable, malformed or foreign-account identity record for an
-  existing clone stops that inspection, as does a missing one for the primary
-  `repo`. A directory under `work/` with a real `.git` directory but no
-  identity record, or with a name no clone can have, is left in place and the
-  rest of the seat is evaluated (#17848). The report and the host log name it
-  with `clone identity record missing` or `clone directory name is not a safe
-  segment`. No window evicts or removes it. Before anything else is removed,
-  the pass lists what it holds: its own contents, the checkouts registered by
-  it or by a repository nested in it, the working tree `core.worktree` names,
-  the targets of its symlinks and gitfiles, and the object stores it borrows
-  through `objects/info/alternates`. A checkout or clone that contains, or
-  sits inside, one of those paths is kept as `an unattributed directory
-  contains, owns or depends on it`. That includes a worktree's administration
-  directory and, for a whole removal, the clone's identity record. A directory
-  under a reserved `.removing-*` or `.cloning-*` name is residue only if it
-  carries the tree-eviction marker or holds no files; any other is listed and
-  kept like the rest. If that list cannot be built, because the
-  repository or a registration is damaged, a directory cannot be read, or a
-  path is not UTF-8 in Git's listing, inspection stops as above. A budget
-  spent during that listing ends the pass with `budget_exhausted` before any
-  checkout is removed. Scratch removal runs before the listing, so objects an
-  unattributed directory borrows from a repository under scratch are not
-  protected. A linked checkout at a top-level
+  Before any removal, the pass checks directories under `work/` with a real
+  `.git` directory and no identity record or an unsafe clone name (#17848).
+  It leaves each checkout in place and reports `clone identity record missing`
+  or `clone directory name is not a safe segment` in the report and host log.
+  Reclaim proceeds only when each such checkout has an ordinary, private
+  Git layout, standard configuration and a single working tree. A nested
+  repository, a link or an unfamiliar setting can make any other path on the
+  seat necessary. In that case the report says `all removals deferred` and
+  the pass leaves scratch, worktrees, clones and interrupted removals intact.
+  A spent budget during the check ends the pass with `budget_exhausted`.
+  An unreadable repository or registration stops inspection, as does a
+  missing identity for the primary `repo` or an unreadable, malformed or
+  foreign-account identity record for an existing clone.
+
+  The pass inventories registrations across the seat before removing
+  worktrees. A linked checkout at a top-level
   `work/` path is recognized by its reciprocal Git registration regardless of
   its name. Bare repositories under `work/` also contribute their checkout
   registrations. These protect both the checkout and its containing directories.

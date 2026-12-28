@@ -939,7 +939,7 @@ const RECOVERY_REFS: &str = "refs.git";
 const RECOVERY_REF_LOCK: &str = "ref-lock";
 const RECOVERY_TMP_PREFIX: &str = "loom-recovering-";
 const ORIGIN_TRACKING: &str = "refs/remotes/origin/";
-const STANDARD_ORIGIN_FETCH: &str = "+refs/heads/*:refs/remotes/origin/*";
+pub(super) const STANDARD_ORIGIN_FETCH: &str = "+refs/heads/*:refs/remotes/origin/*";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecoveryStep {
@@ -2828,9 +2828,8 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
     remove_marked_last(&removing)
 }
 
-/// Where [`remove_idle_clone`] renames `clone` to. The rename replaces an
-/// empty directory already there, so a caller guards this path too.
-pub(super) fn removal_path(clone: &Path) -> std::io::Result<PathBuf> {
+/// Where [`remove_idle_clone`] renames `clone` to.
+fn removal_path(clone: &Path) -> std::io::Result<PathBuf> {
     let parent = clone.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
     })?;
@@ -2868,15 +2867,77 @@ fn remove_all_but(dir: &Path, keep: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Preparation and interrupted removal use reserved, non-ready paths. They
+/// may be skipped only if their real Git directory holds no registrations and
+/// there is evidence that an interrupted removal left them: the tree-eviction
+/// marker, or nothing but empty directories. Anything else, a repository Git
+/// cannot list included, can be a session's own checkout under such a name.
+pub(super) fn unregistered_residue(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(slug) = name
+        .strip_prefix(".cloning-")
+        .or_else(|| name.strip_prefix(REMOVING_PREFIX))
+    else {
+        return false;
+    };
+    if !super::safe_segment(slug)
+        || slug.contains("..")
+        || path.canonicalize().ok().as_deref() != Some(path)
+    {
+        return false;
+    }
+    if holds_no_files(path) {
+        return true;
+    }
+    // A whole-clone removal only starts on a tree-evicted clone and deletes
+    // the marker last, so no file of its residue outlasts the marker.
+    if !name.starts_with(REMOVING_PREFIX)
+        || !path
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        || !path
+            .join(".git/info")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        || !path
+            .join(TREE_EVICTED_MARKER)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+        || !std::fs::read_dir(path).is_ok_and(|mut entries| {
+            entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == ".git"))
+        })
+    {
+        return false;
+    }
+    let registrations = path.join(".git/worktrees");
+    match registrations.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.is_dir() => {
+            std::fs::read_dir(registrations).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        _ => false,
+    }
+}
+
+/// Whether `dir` is nothing but directories, so removing it loses nothing.
+fn holds_no_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| {
+        entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir()) && holds_no_files(&entry.path())
+            })
+        })
+    })
+}
+
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
-/// every `work/.removing-<slug>` directory under `work`. Such a directory is
-/// only ever written by `remove_idle_clone`, after the clone passed every
-/// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed, and `is_protected` keeps a
-/// directory a surviving checkout or an unattributed directory holds. A
-/// directory that still cannot be deleted is left for the next pass. Returns
-/// the bytes freed.
-pub(super) fn sweep_abandoned_removals(work: &Path, is_protected: &dyn Fn(&Path) -> bool) -> u64 {
+/// only verified residue under `work/.removing-<slug>`. The name alone
+/// proves nothing. Keep symlinks, surviving checkouts and their containers.
+/// Returns the bytes freed.
+pub(super) fn sweep_abandoned_removals(work: &Path, protected_paths: &BTreeSet<PathBuf>) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -2889,13 +2950,13 @@ pub(super) fn sweep_abandoned_removals(work: &Path, is_protected: &dyn Fn(&Path)
         let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
             continue;
         };
-        if !safe_segment(slug) || slug.contains("..") || is_protected(&entry.path()) {
+        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_dir() {
+        if !meta.is_dir() || !unregistered_residue(&entry.path()) {
             continue;
         }
         let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);

@@ -1,5 +1,5 @@
 //! #17848: a directory under `work/` that no identity record names is left in
-//! place, with everything it holds, and the rest of the seat is reclaimed.
+//! place. Only a standalone checkout permits the rest of the seat to be reclaimed.
 
 use super::*;
 use std::os::unix::fs::symlink;
@@ -29,8 +29,7 @@ fn mark_evicted(residue: &Path) {
     std::fs::write(marker, "1\n").unwrap();
 }
 
-/// A review checkout of the primary clone that the pass removes unless an
-/// unattributed directory holds it.
+/// A review checkout that is otherwise eligible for removal.
 fn eligible(volume: &Volume, name: &str) -> PathBuf {
     let repo = volume.repo();
     let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
@@ -90,13 +89,175 @@ fn unrecorded_and_unsafe_named_checkouts_are_left_in_place_and_the_rest_is_recla
     }
 }
 
-/// Each way an unattributed directory can depend on a recorded clone keeps
-/// that clone, while another idle clone is still reclaimed.
+#[test]
+fn a_standalone_clone_without_a_record_allows_unrelated_reclaim() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (notes, record, _) = volume.additional_clone("notes");
+    std::fs::remove_file(record).unwrap();
+    let control = eligible(&volume, "finished");
+    let outcome = pass(&volume);
+    assert_completed(&outcome);
+    assert_eq!(outcome.unattributed, [note("work/notes", MISSING)]);
+    assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+    assert!(!control.exists());
+    assert_eq!(raw_git(&notes, &["show", "HEAD:fixture"]), "payload-notes");
+}
+
+/// An unfamiliar checkout can depend on any part of the seat. Check that
+/// even unrelated, otherwise eligible removals are deferred for this pass.
+fn assert_set_aside(volume: &Volume) {
+    let control = eligible(volume, "finished");
+    let stale = stale_scratch(&volume.root);
+    let outcome = pass(volume);
+    assert_completed(&outcome);
+    assert!(
+        outcome
+            .unattributed
+            .iter()
+            .any(|note| { note.path == "work/notes" && note.disposition == PRESERVED }),
+        "{outcome:?}"
+    );
+    assert!(outcome.removed.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.bytes, 0, "{outcome:?}");
+    assert!(control.is_dir() && stale.is_file(), "{outcome:?}");
+}
+
+fn separate_checkout(volume: &Volume, remote: &Path) -> (PathBuf, PathBuf) {
+    let notes = scratch(volume, "notes");
+    let nested = notes.join("nested");
+    let gitdir = volume._temp.path().join("separate");
+    raw_git(
+        &notes,
+        &[
+            "clone",
+            "--no-local",
+            "--separate-git-dir",
+            gitdir.to_str().unwrap(),
+            remote.to_str().unwrap(),
+            nested.to_str().unwrap(),
+        ],
+    );
+    assert!(nested.join(".git").is_file());
+    (nested, gitdir)
+}
+
+#[test]
+fn a_separate_git_directory_keeps_its_locked_checkout_inside_removal_residue() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (nested, _) = separate_checkout(&volume, &volume.remote);
+    let residue = volume.root.join("work/.removing-gone");
+    mark_evicted(&residue);
+    let child = residue.join("locked");
+    raw_git(
+        &nested,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "--lock",
+            child.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(child.join("draft"), "unpublished draft").unwrap();
+    let listing = || raw_git(&nested, &["worktree", "list", "--porcelain", "-z"]);
+    let before = listing();
+    assert!(repository::worktree_entries(&nested)
+        .unwrap()
+        .iter()
+        .any(|entry| { entry.path == child && entry.locked }));
+
+    assert_set_aside(&volume);
+
+    assert_eq!(listing(), before);
+    assert_draft_intact(&child);
+    assert!(residue.join(repository::TREE_EVICTED_MARKER).is_file());
+}
+
+#[test]
+fn a_separate_git_directory_keeps_its_linked_object_store() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (donor, record, remote) = volume.additional_clone("donor");
+    let (nested, gitdir) = separate_checkout(&volume, &remote);
+    let objects = gitdir.join("objects");
+    std::fs::rename(&objects, gitdir.join("original-objects")).unwrap();
+    symlink(donor.join(".git/objects"), &objects).unwrap();
+    let entries = repository::working_tree_entries(&donor).unwrap();
+    repository::evict_working_tree(&donor, &entries).unwrap();
+    set_mtime(&record, Utc::now() - Duration::days(60));
+    let read = || raw_git(&nested, &["show", "HEAD:fixture"]);
+    assert_eq!(read(), "payload-donor");
+
+    assert_set_aside(&volume);
+
+    assert!(record.is_file());
+    assert_eq!(std::fs::read_link(objects).unwrap(), donor.join(".git/objects"));
+    assert_eq!(read(), "payload-donor");
+}
+
+#[test]
+fn a_partial_clone_keeps_its_local_promisor_remote() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (donor, record, _) = volume.additional_clone("donor");
+    raw_git(&donor, &["config", "uploadpack.allowFilter", "true"]);
+    raw_git(&donor, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let notes = volume.root.join("work/notes");
+    let url = format!("file://{}", donor.display());
+    raw_git(
+        &volume.root,
+        &[
+            "clone",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            notes.to_str().unwrap(),
+        ],
+    );
+    let blob = raw_git(&donor, &["rev-parse", "HEAD:fixture"]);
+    let missing = || raw_git(&notes, &["rev-list", "--objects", "--missing=print", "HEAD"]);
+    assert!(missing().contains(&format!("?{blob}")));
+    assert_eq!(raw_git(&notes, &["config", "remote.origin.promisor"]), "true");
+    raw_git(&notes, &["ls-remote", "origin", "HEAD"]);
+    let entries = repository::working_tree_entries(&donor).unwrap();
+    repository::evict_working_tree(&donor, &entries).unwrap();
+    set_mtime(&record, Utc::now() - Duration::days(60));
+
+    assert_set_aside(&volume);
+
+    assert!(record.is_file());
+    assert!(missing().contains(&format!("?{blob}")));
+    assert_eq!(raw_git(&notes, &["show", "HEAD:fixture"]), "payload-donor");
+}
+
+#[test]
+fn an_external_excludes_file_survives_tree_eviction() {
+    let _fork = super::super::super::tests::fork_guard();
+    let volume = Volume::new();
+    let (donor, record, _) = volume.additional_clone("donor");
+    let notes = scratch(&volume, "notes");
+    let excludes = donor.join("fixture");
+    raw_git(&notes, &["config", "core.excludesFile", excludes.to_str().unwrap()]);
+    set_mtime(&record, Utc::now() - Duration::days(60));
+    let ignored = || raw_git(&notes, &["check-ignore", "payload-donor"]);
+    assert_eq!(ignored(), "payload-donor");
+
+    assert_set_aside(&volume);
+
+    assert_eq!(std::fs::read_to_string(excludes).unwrap(), "payload-donor");
+    assert_eq!(ignored(), "payload-donor");
+}
+
+/// None of these layouts is a plain standalone checkout. Both idle clones
+/// stay, under either removal window.
 #[test]
 fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
     let _fork = super::super::super::tests::fork_guard();
     for form in [
         "alternates",
+        "quoted alternate",
         "relative alternates",
         "chained alternates",
         "nested repository's alternates",
@@ -127,6 +288,7 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
             };
             match form {
                 "alternates" => borrow(&borrower, objects.to_str().unwrap()),
+                "quoted alternate" => borrow(&borrower, "\"/quoted\""),
                 "relative alternates" => borrow(&borrower, "../../../donor/.git/objects"),
                 "chained alternates" => {
                     let (middle, record, _) = volume.additional_clone("middle");
@@ -221,28 +383,19 @@ fn a_recorded_clone_an_unattributed_directory_depends_on_is_kept() {
                 set_mtime(record, Utc::now() - Duration::days(60));
             }
 
-            let outcome = pass(&volume);
+            assert_set_aside(&volume);
 
-            assert_completed(&outcome);
-            let (removed, preserved) = if whole {
-                (outcome.clones_removed, &outcome.clones_preserved)
-            } else {
-                (outcome.trees_removed, &outcome.trees_preserved)
-            };
-            assert_eq!(removed, 1, "{form}: {outcome:?}");
-            let held = format!("{HELD_REASON} (work/donor)");
-            assert!(preserved.contains(&held), "{form}: {outcome:?}");
-            assert!(!plain.join("fixture").exists(), "{form}");
-            assert_eq!(donor.join("fixture").is_file(), !whole, "{form}");
-            assert!(donor_record.is_file(), "{form}");
+            for (clone, record) in [(&donor, &donor_record), (&plain, &plain_record)] {
+                assert_eq!(clone.join("fixture").is_file(), !whole, "{form}");
+                assert!(record.is_file(), "{form}");
+            }
             raw_git(&donor, &["cat-file", "-e", &tip]);
             assert_draft_intact(&borrower);
         }
     }
 }
 
-/// Residue of an interrupted removal is finished, unless an unattributed
-/// directory borrows from it.
+/// An uncertain checkout defers the whole residue sweep.
 #[test]
 fn abandoned_removal_residue_an_unattributed_directory_borrows_from_stays() {
     let _fork = super::super::super::tests::fork_guard();
@@ -262,11 +415,10 @@ fn abandoned_removal_residue_an_unattributed_directory_borrows_from_stays() {
     )
     .unwrap();
 
-    let outcome = pass(&volume);
-
-    assert_completed(&outcome);
-    assert!(borrowed.join(".git/objects/payload").is_file(), "{outcome:?}");
-    assert!(!unused.exists(), "{outcome:?}");
+    assert_set_aside(&volume);
+    for residue in [borrowed, unused] {
+        assert!(residue.join(".git/objects/payload").is_file());
+    }
 }
 
 /// A session's own checkout under a reserved name, with no linked worktree,
@@ -286,6 +438,9 @@ fn a_checkout_under_a_reserved_name_is_not_swept_as_residue() {
     // Interrupted while deleting `.git`: no longer a repository.
     let partial = work.join(".removing-partial");
     std::fs::create_dir_all(partial.join(".git/objects")).unwrap();
+    let stray = work.join(".removing-stray");
+    std::fs::create_dir(&stray).unwrap();
+    std::fs::write(stray.join("draft"), "keep").unwrap();
 
     let outcome = pass(&volume);
 
@@ -303,6 +458,7 @@ fn a_checkout_under_a_reserved_name_is_not_swept_as_residue() {
         ]
     );
     assert!(!marked.exists() && !partial.exists(), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(stray.join("draft")).unwrap(), "keep");
 }
 
 /// A checkout under a reserved name that Git cannot list is not evidence of
@@ -339,15 +495,11 @@ fn a_held_path_a_removal_would_take_from_outside_the_checkout_keeps_it() {
     repository::evict_working_tree(&donor, &entries).unwrap();
     set_mtime(&donor_record, Utc::now() - Duration::days(60));
 
-    let outcome = pass(&volume);
-
-    assert_completed(&outcome);
-    assert!(checkout.is_dir() && admin.join("HEAD").is_file(), "{outcome:?}");
-    assert_eq!(kept_reason(&outcome, &relative(&volume.root, &checkout)), HELD_REASON);
-    assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
-    assert!(donor.is_dir() && donor_record.is_file(), "{outcome:?}");
-    let held = format!("{HELD_REASON} (work/donor)");
-    assert!(outcome.clones_preserved.contains(&held), "{outcome:?}");
+    assert_set_aside(&volume);
+    assert!(checkout.is_dir() && admin.join("HEAD").is_file());
+    assert!(donor.is_dir() && donor_record.is_file());
+    assert_eq!(std::fs::read_link(borrower.join("head")).unwrap(), admin.join("HEAD"));
+    assert_eq!(std::fs::read_link(borrower.join("record")).unwrap(), donor_record);
 }
 
 /// Whole removal renames the clone to `work/.removing-<name>`, which would
@@ -366,13 +518,8 @@ fn a_clone_whose_removal_path_is_held_is_kept() {
     repository::evict_working_tree(&donor, &entries).unwrap();
     set_mtime(&record, Utc::now() - Duration::days(60));
 
-    let outcome = pass(&volume);
-
-    assert_completed(&outcome);
-    assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
-    assert!(destination.is_dir() && donor.is_dir() && record.is_file(), "{outcome:?}");
-    let held = format!("{HELD_REASON} (work/donor)");
-    assert!(outcome.clones_preserved.contains(&held), "{outcome:?}");
+    assert_set_aside(&volume);
+    assert!(destination.is_dir() && donor.is_dir() && record.is_file());
 }
 
 /// A recorded clone's checkout that sits inside an unattributed directory, is
@@ -431,43 +578,43 @@ fn a_checkout_an_unattributed_directory_contains_or_registers_is_kept() {
             child.to_str().unwrap(),
         ],
     );
-    let control = eligible(&volume, "finished");
+    let registrations = raw_git(&nested, &["worktree", "list", "--porcelain", "-z"]);
 
-    let outcome = pass(&volume);
+    assert_set_aside(&volume);
 
-    assert_completed(&outcome);
-    assert!(!control.exists(), "{outcome:?}");
-    assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
     assert!(inside.is_dir() && parent.is_dir() && child.is_dir());
     assert_draft_intact(&reused);
-    for path in [&inside, &parent] {
-        assert_eq!(kept_reason(&outcome, &relative(&volume.root, path)), HELD_REASON);
-    }
+    assert_eq!(raw_git(&nested, &["worktree", "list", "--porcelain", "-z"]), registrations);
 }
 
-/// A walk the verb's budget cuts short says so, so that nothing is removed on
-/// holdings it did not finish listing.
 #[test]
-fn a_spent_budget_cuts_the_holdings_walk_short() {
+fn a_spent_budget_stops_the_check_before_any_removal() {
     let _fork = super::super::super::tests::fork_guard();
     let volume = Volume::new();
-    let directory = scratch(&volume, "notes").canonicalize().unwrap();
-    for spent in [false, true] {
-        let mut held = Holdings::default();
-        held.add(&directory, &|| spent).unwrap();
-        assert_eq!(held.cut_short, spent);
-    }
+    let directory = scratch(&volume, "notes");
+    let control = eligible(&volume, "finished");
+    let stale = stale_scratch(&volume.root);
+    let outcome = seat_reclaim_with(
+        &volume.root,
+        &args(0, 0),
+        &|_, _, _, _| panic!("unexpected branch lookup"),
+        &|_, _, _, _| panic!("unexpected PR lookup"),
+        Utc::now(),
+        &Budget::parse(Some("0")),
+    )
+    .unwrap();
+    assert!(outcome.budget_exhausted, "{outcome:?}");
+    assert!(outcome.removed.is_empty() && control.is_dir() && stale.is_file());
+    assert_draft_intact(&directory);
 }
 
-/// What a directory holds cannot always be established; the pass then stops
-/// as it did before, with nothing removed.
+/// An unreadable repository or registration still stops inspection.
 #[test]
 fn a_directory_whose_holdings_cannot_be_listed_stops_the_pass() {
     let _fork = super::super::super::tests::fork_guard();
     for damage in [
         "no HEAD",
         "unreadable registration",
-        "quoted alternate",
         "symlinked .git",
         "symlinked directory",
     ] {
@@ -481,10 +628,6 @@ fn a_directory_whose_holdings_cannot_be_listed_stops_the_pass() {
                 let checkout = elsewhere.to_str().unwrap();
                 raw_git(&directory, &["worktree", "add", "--detach", checkout]);
                 std::fs::write(directory.join(".git/worktrees/elsewhere/gitdir"), "").unwrap();
-            }
-            "quoted alternate" => {
-                std::fs::write(directory.join(".git/objects/info/alternates"), "\"/quoted\"\n")
-                    .unwrap()
             }
             "symlinked .git" => {
                 std::fs::rename(directory.join(".git"), &elsewhere).unwrap();
