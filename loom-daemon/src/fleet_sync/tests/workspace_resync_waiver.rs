@@ -161,24 +161,6 @@ impl Source for Fake {
                     .then(|| "100644".into())
             }))
     }
-    fn upstream_children(&self, _: Kind, dir: &str, _: &str) -> Result<Vec<String>, String> {
-        if self.upstream_fail.iter().any(|p| p == dir) {
-            return Err("HTTP 502".to_string());
-        }
-        let prefix = format!("{dir}/");
-        let mut names: Vec<String> = self
-            .upstream
-            .iter()
-            .map(|(p, _)| p)
-            .chain(self.upstream_texts.iter().map(|(p, _)| p))
-            .filter_map(|p| p.strip_prefix(&prefix))
-            .filter_map(|r| r.split('/').next())
-            .map(str::to_string)
-            .collect();
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
     fn upstream_symlink(&self, _: Kind, path: &str, _: &str) -> Result<Option<String>, String> {
         if self.upstream_fail.iter().any(|p| p == path) {
             return Err("HTTP 502".to_string());
@@ -3346,7 +3328,6 @@ fn the_record_comment_names_retired_removals_as_removals_not_blob_copies() {
 }
 
 const RETIRED_SKILL: &str = ".agents/skills/loom-probe-protocol/SKILL.md";
-const RETIRED_SKILL_DIR: &str = "defaults/.agents/skills/loom-probe-protocol";
 
 /// A resync crossing a retired role (`#16670`): its `commands/loom/` and
 /// `roles/` paths are in `defaults/.loom-retired.list`, while its generated
@@ -3389,219 +3370,31 @@ fn retired_skill_pr() -> Fake {
 }
 
 #[test]
-fn a_retired_generated_skill_mirror_lands_strict_with_its_marker_proof_in_the_record_comment() {
-    let f = retired_skill_pr();
-    let expected_removed = vec![
-        RETIRED_SKILL.to_string(),
-        ".claude/commands/loom/probe-protocol.md".to_string(),
-        ".loom/roles/probe-protocol.md".to_string(),
-    ];
-    assert!(matches!(
-        evaluate_strict(&f, 1),
-        Verdict::Eligible { retired_removed, .. } if retired_removed == expected_removed
-    ));
-    let fx = Fx::new(Checks::Green, Ok(()));
-    assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon");
-    let comment = &fx.comments.borrow()[0];
-    assert!(
-        comment.contains(
-            "`.claude/commands/loom/probe-protocol.md` and `.loom/roles/probe-protocol.md` \
-             are removals, not byte-copies: `defaults/.loom-retired.list` at the tag names each"
-        ),
-        "{comment}"
-    );
-    assert!(
-        comment.contains(
-            "`.agents/skills/loom-probe-protocol/SKILL.md` is a removal, not a byte-copy: \
-             `defaults/.agents/skills` at the tag ships no counterpart for it, and the PR base \
-             held a regular file carrying `<!-- loom-managed-skill -->` as the line after its \
-             closed frontmatter, so it is a generated skill mirror `retire_agent_skills` removes."
-        ),
-        "{comment}"
-    );
-    assert!(!comment.contains("SKILL.md: "), "{comment}");
-}
-
-#[test]
-fn a_removed_skill_a_checkout_attribute_would_convert_holds() {
-    for attrs in [".gitattributes", ".agents/skills/.gitattributes"] {
+fn a_retired_skill_needs_review_without_effective_checkout_attributes() {
+    // The forge sees the generated blob and the committed rules. It cannot
+    // see a local override such as *.md working-tree-encoding=UTF-16LE in
+    // .git/info/attributes, even if the only committed rule concerns PNGs.
+    for attrs in [
+        "",
+        "*.png -text\n",
+        "*.png filter=lfs\n",
+        "*.md working-tree-encoding=UTF-16LE\n",
+    ] {
         let mut f = retired_skill_pr();
-        let base = f.texts[0].1.clone();
-        let text = "*.md text working-tree-encoding=UTF-16LE\n".to_string();
-        f.texts.push((attrs.to_string(), base, Some(text)));
-        assert_eq!(
-            why(&evaluate_strict(&f, 1)),
-            format!(
-                "{RETIRED_SKILL} is removed but {attrs} at the PR base converts files on checkout"
-            )
+        if !attrs.is_empty() {
+            f.texts
+                .push((".gitattributes".into(), BASE.into(), Some(attrs.into())));
+        }
+        let reason = format!(
+            "{RETIRED_SKILL} is removed but the resync checkout's effective attributes are unknown"
         );
+        assert_eq!(why(&evaluate_strict(&f, 1)), reason, "{attrs:?}");
+        assert!(lane_reason(&f).contains(&reason), "{attrs:?}");
     }
 }
 
 #[test]
-fn a_removed_skill_without_the_marker_or_still_shipped_or_unverifiable_holds() {
-    // Consumer-authored or detached SKILL.md (no ownership marker at base).
-    let mut f = retired_skill_pr();
-    f.texts[0].2 = Some("---\nname: loom-probe-protocol\n---\n# Custom\n".to_string());
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!(
-            "{RETIRED_SKILL} is removed but the PR base copy carries no {} line after its \
-             closed frontmatter",
-            crate::agent_skills::MARKER
-        )
-    );
-
-    // Ownership is the marker's position (#17962). A base copy that merely
-    // quotes the marker is the consumer's, in each shape the installer keeps.
-    for quoted in [
-        format!(
-            "---\nname: loom-probe-protocol\n---\n# Custom\n\n```\n{}\n```\n",
-            crate::agent_skills::MARKER
-        ),
-        format!(
-            "---\nname: loom-probe-protocol\n---\nsee {} here\n",
-            crate::agent_skills::MARKER
-        ),
-        format!("{}\n# Custom\n", crate::agent_skills::MARKER),
-        format!("---\n{}\n# Custom\n", crate::agent_skills::MARKER),
-        format!("---\n{}\n---\n# Custom\n", crate::agent_skills::MARKER),
-        format!("---\nname: loom-probe-protocol\n---\n  {}\n", crate::agent_skills::MARKER),
-        format!("---\nname: loom-probe-protocol\n---\n\n{}\n", crate::agent_skills::MARKER),
-    ] {
-        let mut f = retired_skill_pr();
-        f.texts[0].2 = Some(quoted.clone());
-        assert_eq!(
-            why(&evaluate_strict(&f, 1)),
-            format!(
-                "{RETIRED_SKILL} is removed but the PR base copy carries no {} line after its \
-                 closed frontmatter",
-                crate::agent_skills::MARKER
-            ),
-            "{quoted:?}"
-        );
-    }
-    // A CRLF copy of the genuine shape is the installer's own removal.
-    let mut f = retired_skill_pr();
-    f.texts[0].2 = f.texts[0].2.clone().map(|text| text.replace('\n', "\r\n"));
-    assert!(matches!(
-        evaluate_strict(&f, 1),
-        Verdict::Eligible { retired_removed, .. } if retired_removed.contains(&RETIRED_SKILL.to_string())
-    ));
-
-    // Still shipped at the tag (regular file or symlink).
-    let mut f = retired_skill_pr();
-    f.upstream
-        .push((format!("{RETIRED_SKILL_DIR}/SKILL.md"), "s2".to_string()));
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
-    );
-    let mut f = retired_skill_pr();
-    f.symlinks
-        .push((RETIRED_SKILL_DIR.to_string(), "../other".to_string()));
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL} is removed but {RETIRED_SKILL_DIR} still exists at v1.2.3")
-    );
-
-    // A populated release directory with no marker-bearing skill retires nothing.
-    let mut f = retired_skill_pr();
-    f.upstream_texts
-        .retain(|(p, _)| p != "defaults/.agents/skills/loom-builder/SKILL.md");
-    f.upstream_texts.push((
-        "defaults/.agents/skills/loom-builder/SKILL.md".to_string(),
-        "---\nname: loom-builder\n---\n".to_string(),
-    ));
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!(
-            "{SKILLS_UPSTREAM} at v1.2.3 ships no {} skill; the installer retires nothing",
-            crate::agent_skills::MARKER
-        )
-    );
-    // Nor does one whose only skill merely quotes the marker (#17962), in a
-    // fence or bare on line 1; the release side is held to the same position.
-    for quoted in [
-        format!(
-            "---\nname: loom-builder\n---\n# Builder\n\n```\n{}\n```\n",
-            crate::agent_skills::MARKER
-        ),
-        format!("{}\n# Builder\n", crate::agent_skills::MARKER),
-    ] {
-        let mut f = retired_skill_pr();
-        f.upstream_texts
-            .retain(|(p, _)| p != "defaults/.agents/skills/loom-builder/SKILL.md");
-        f.upstream_texts
-            .push(("defaults/.agents/skills/loom-builder/SKILL.md".to_string(), quoted));
-        assert_eq!(
-            why(&evaluate_strict(&f, 1)),
-            format!(
-                "{SKILLS_UPSTREAM} at v1.2.3 ships no {} skill; the installer retires nothing",
-                crate::agent_skills::MARKER
-            )
-        );
-    }
-    // A release skill checked out with CRLF is generated all the same.
-    let mut f = retired_skill_pr();
-    let release_skill = f
-        .upstream_texts
-        .iter()
-        .position(|(p, _)| p == "defaults/.agents/skills/loom-builder/SKILL.md")
-        .unwrap();
-    let crlf = f.upstream_texts[release_skill].1.replace('\n', "\r\n");
-    f.upstream_texts[release_skill].1 = crlf;
-    assert!(matches!(
-        evaluate_strict(&f, 1),
-        Verdict::Eligible { retired_removed, .. } if retired_removed.contains(&RETIRED_SKILL.to_string())
-    ));
-
-    // Tag predates or omits defaults/.agents/skills altogether, or tree read fails.
-    let mut f = retired_skill_pr();
-    f.upstream
-        .retain(|(p, _)| !p.starts_with("defaults/.agents/skills/"));
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL} is removed but {SKILLS_UPSTREAM} is absent at v1.2.3")
-    );
-    let mut f = retired_skill_pr();
-    f.upstream_fail.push(SKILLS_UPSTREAM.to_string());
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{SKILLS_UPSTREAM} unreadable at v1.2.3: HTTP 502")
-    );
-    let mut f = retired_skill_pr();
-    f.upstream_fail.push(RETIRED_SKILL_DIR.to_string());
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL_DIR} unreadable at v1.2.3: HTTP 502")
-    );
-
-    // Non-regular base mode (symlink, submodule, directory), absent, or unreadable.
-    for mode in ["120000", "160000", "040000"] {
-        let mut f = retired_skill_pr();
-        f.modes[0].2 = mode.to_string();
-        assert_eq!(
-            why(&evaluate_strict(&f, 1)),
-            format!(
-                "{RETIRED_SKILL} is removed but the PR base has mode {mode}, not a regular file"
-            )
-        );
-    }
-    let mut f = retired_skill_pr();
-    f.modes.retain(|(p, _, _)| p != RETIRED_SKILL);
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL} is removed but absent at the PR base")
-    );
-    let mut f = retired_skill_pr();
-    f.fail_reads
-        .push((RETIRED_SKILL.to_string(), BASE.to_string()));
-    assert_eq!(
-        why(&evaluate_strict(&f, 1)),
-        format!("{RETIRED_SKILL} unreadable at the PR base: HTTP 502")
-    );
-
+fn other_skill_removals_keep_their_existing_holds() {
     // Non-`loom-*` skill or non-`SKILL.md` file under `.agents/skills/` is not a
     // generated mirror: falls through to `.loom-retired.list` and holds.
     for non_mirror in [

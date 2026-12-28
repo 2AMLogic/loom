@@ -158,15 +158,8 @@ const LAUNCHER: &str = ".loom/hooks/hook-wiring.sh";
 
 /// The retired payload list (#5981) at the tag: the report-relative paths
 /// `resync-installed.sh`'s `remove_retired_files` deletes from an installed
-/// repo. One of the two sources that vouch for a removal (#16535); the other
-/// is a marker-carrying generated skill mirror under [`SKILLS_UPSTREAM`] whose
-/// source was retired ([#16670]).
+/// repo. Only listed retirements can land on the strict proof (#16535).
 const RETIRED_LIST: &str = "defaults/.loom-retired.list";
-
-/// The upstream directory holding generated `.agents/skills/loom-<name>/SKILL.md`
-/// mirrors (#8673). `retire_agent_skills` (#12507) acts only when this tree
-/// exists in the release.
-const SKILLS_UPSTREAM: &str = "defaults/.agents/skills";
 
 /// The git tree modes of a regular file. The installer removes nothing else:
 /// a symlink (`120000`) it skips, keeping the consumer's link.
@@ -503,10 +496,6 @@ pub trait Source {
     /// The git tree mode of `path` at `tag` in `kind.upstream()` (`100644`,
     /// `100755`, `120000`, ...); `None` when nothing is there.
     fn upstream_mode(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
-    /// The names of the immediate children of directory `dir` at `tag` in
-    /// `kind.upstream()`; empty when it is absent. A truncated or unreadable
-    /// listing is an error.
-    fn upstream_children(&self, kind: Kind, dir: &str, tag: &str) -> Result<Vec<String>, String>;
     /// The text of `path` at `tag` in `kind.upstream()`; `None` when it is not
     /// a file there. `Err` on any other failure.
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String>;
@@ -1270,7 +1259,6 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // The tag's retired list, read once, and only when a removal has to
     // be proved against it (#16535).
     let mut retired = None;
-    let mut release_skills: Option<Result<(), String>> = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -1330,11 +1318,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
             continue;
         }
-        // A removal is no byte-copy of anything: it is admitted on being
-        // exactly the retirement the installer makes (#16535) — either a
-        // listed payload path from `defaults/.loom-retired.list` or a
-        // marker-carrying generated `.agents/skills/loom-<name>/SKILL.md`
-        // mirror whose skill directory is gone at the tag (#12507, #16670).
+        // Only an exact retirement from the tag's list can land (#16535).
         if strict && kind == Kind::Loom && f.status == "removed" {
             if f.previous_filename.is_some() {
                 return no(format!("{} is renamed", f.filename));
@@ -1343,19 +1327,14 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             if gate_hit {
                 return no(format!("{} is a removed merge-gate path", f.filename));
             }
-            if let Some(skill_dir) = generated_skill_dir(&f.filename) {
-                // The installer removes nothing unless the release ships at
-                // least one marker-bearing skill; prove that once per proof.
-                if let Err(why) =
-                    release_skills.get_or_insert_with(|| release_ships_marked_skill(src, &tag))
-                {
-                    return no(why.clone());
-                }
-                if let Err(why) = retired_skill_removal(src, f, &skill_dir, &tag, &pr.base_sha) {
-                    return no(why);
-                }
-                retired_removed.push(f.filename.clone());
-                continue;
+            // The installer checks the marker in the checkout. Forge reads
+            // cannot establish the path's effective attributes there, which
+            // can include local rules from .git/info/attributes (#17962).
+            if is_skill_mirror(&f.filename) {
+                return no(format!(
+                    "{} is removed but the resync checkout's effective attributes are unknown",
+                    f.filename
+                ));
             }
             let targets = match &retired {
                 Some(targets) => targets,
@@ -1530,27 +1509,6 @@ fn mode_only_matches(
     }
 }
 
-/// `retire_agent_skills` does nothing unless the source set holds at least
-/// one readable `loom-*/SKILL.md` that [`crate::agent_skills::is_generated`]
-/// proves generated.
-fn release_ships_marked_skill(src: &dyn Source, tag: &str) -> Result<(), String> {
-    let kids = src
-        .upstream_children(Kind::Loom, SKILLS_UPSTREAM, tag)
-        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?;
-    for name in kids.iter().filter(|n| n.starts_with("loom-")) {
-        let path = format!("{SKILLS_UPSTREAM}/{name}/SKILL.md");
-        if let Ok(Some(text)) = src.upstream_text(Kind::Loom, &path, tag) {
-            if crate::agent_skills::is_generated(&text, crate::agent_skills::MarkerSite::SkillMd) {
-                return Ok(());
-            }
-        }
-    }
-    Err(format!(
-        "{SKILLS_UPSTREAM} at {tag} ships no {} skill; the installer retires nothing",
-        crate::agent_skills::MARKER
-    ))
-}
-
 /// The strict Loom proof's admission of one removal (#16535): it must be
 /// exactly what `resync-installed.sh`'s `remove_retired_files` does, so it
 /// is the installer's work and not a hand deletion. `targets` are the exact
@@ -1597,110 +1555,19 @@ fn retired_removal(
     }
 }
 
-/// The `defaults/.agents/skills/loom-<name>` directory of a generated skill
-/// mirror `.agents/skills/loom-<name>/SKILL.md`, or `None` when `installed`
-/// does not have that exact shape.
-fn generated_skill_dir(installed: &str) -> Option<String> {
-    let rest = installed.strip_prefix(".agents/skills/")?;
-    let name = rest.strip_suffix("/SKILL.md")?;
-    (name.starts_with("loom-")
+/// A generated skill's entry point, excluding pages under its directory.
+fn is_skill_mirror(installed: &str) -> bool {
+    let Some(name) = installed
+        .strip_prefix(".agents/skills/")
+        .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+    else {
+        return false;
+    };
+    name.starts_with("loom-")
         && name.len() > "loom-".len()
         && !name.contains('/')
         && name != "loom-."
-        && name != "loom-..")
-        .then(|| format!("{SKILLS_UPSTREAM}/{name}"))
-}
-
-/// The strict Loom proof's admission of a generated agent-skill removal:
-/// `retire_agent_skills` (#12507) derives its retirement set (installed minus
-/// shipped, gated on the marker as a whole line after the closed frontmatter,
-/// [`crate::agent_skills::is_generated`]), so
-/// `defaults/.loom-retired.list` carries no entry for these mirrors (#16670,
-/// #17282). The proof checks the installer's own predicate:
-/// - [`SKILLS_UPSTREAM`] exists at the tag (an empty or pre-#8673 tree removes
-///   nothing), and `skill_dir` (`defaults/.agents/skills/loom-<name>`) does
-///   not;
-/// - the PR base held a regular file ([`REGULAR`], with no symlinked ancestor
-///   directory) at `f.filename`;
-/// - that base file is proven generated by position: its
-///   [`crate::agent_skills::MARKER`] is the first line after its closed
-///   frontmatter. A file that only quotes the marker is the consumer's
-///   (#17962), and a CRLF copy still qualifies.
-///
-/// A pin (including `agents-skills/loom-<name>/SKILL.md`) is checked before
-/// this, and a merge-gate path never reaches it.
-fn retired_skill_removal(
-    src: &dyn Source,
-    f: &File,
-    skill_dir: &str,
-    tag: &str,
-    base: &str,
-) -> Result<(), String> {
-    if !src
-        .upstream_exists(Kind::Loom, SKILLS_UPSTREAM, tag)
-        .map_err(|e| format!("{SKILLS_UPSTREAM} unreadable at {tag}: {e}"))?
-    {
-        return Err(format!("{} is removed but {SKILLS_UPSTREAM} is absent at {tag}", f.filename));
-    }
-    if src
-        .upstream_exists(Kind::Loom, skill_dir, tag)
-        .map_err(|e| format!("{skill_dir} unreadable at {tag}: {e}"))?
-    {
-        return Err(format!("{} is removed but {skill_dir} still exists at {tag}", f.filename));
-    }
-    if base.is_empty() {
-        return Err(format!("{} is removed but the PR base is unreadable", f.filename));
-    }
-    match src.repo_mode(&f.filename, base) {
-        Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {}
-        Ok(Some(mode)) => {
-            return Err(format!(
-                "{} is removed but the PR base has mode {mode}, not a regular file",
-                f.filename
-            ));
-        }
-        Ok(None) => return Err(format!("{} is removed but absent at the PR base", f.filename)),
-        Err(e) => return Err(format!("{} unreadable at the PR base: {e}", f.filename)),
-    }
-    refuse_converted_checkout(src, &f.filename, base)?;
-    let Some(base_text) = src
-        .repo_text(&f.filename, base)
-        .map_err(|e| format!("{} unreadable at the PR base: {e}", f.filename))?
-    else {
-        return Err(format!("{} is removed but absent at the PR base", f.filename));
-    };
-    if !crate::agent_skills::is_generated(&base_text, crate::agent_skills::MarkerSite::SkillMd) {
-        return Err(format!(
-            "{} is removed but the PR base copy carries no {} line after its closed frontmatter",
-            f.filename,
-            crate::agent_skills::MARKER
-        ));
-    }
-    Ok(())
-}
-
-/// The base copy is read as the repository stores it, the installer reads it
-/// as checked out. A `working-tree-encoding` or `filter` attribute makes the
-/// two differ, so no `.gitattributes` on the way to `path` may name either:
-/// which pattern wins is not re-derived here (#17962).
-fn refuse_converted_checkout(src: &dyn Source, path: &str, base: &str) -> Result<(), String> {
-    let dirs = path.match_indices('/').map(|(i, _)| &path[..=i]);
-    for dir in std::iter::once("").chain(dirs) {
-        let attrs = format!("{dir}.gitattributes");
-        let text = src
-            .repo_text(&attrs, base)
-            .map_err(|e| format!("{attrs} unreadable at the PR base: {e}"))?;
-        let converts = text.iter().flat_map(|t| t.lines()).any(|line| {
-            !line.trim_start().starts_with('#')
-                && (line.contains("working-tree-encoding=") || line.contains("filter="))
-        });
-        if converts {
-            return Err(format!(
-                "{path} is removed but {attrs} at the PR base converts files on checkout"
-            ));
-        }
-    }
-    Ok(())
+        && name != "loom-.."
 }
 
 /// How the daemon's attempt to land its own resync PR ended.
@@ -1841,46 +1708,21 @@ pub fn record_comment(
     if !retired_removed.is_empty() {
         let names: Vec<&str> = retired_removed.iter().map(String::as_str).collect();
         except.extend(names.iter().copied());
-        let (skills, listed): (Vec<&str>, Vec<&str>) = names
-            .into_iter()
-            .partition(|p| generated_skill_dir(p).is_some());
-        if !listed.is_empty() {
-            proved.push(if listed.len() == 1 {
-                format!(
-                    "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it \
-                     has no `defaults/` counterpart there, and the PR base held a regular file at \
-                     that path, so it is exactly what `resync-installed.sh` removes.",
-                    backticked(&listed)
-                )
-            } else {
-                format!(
-                    "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, \
-                     none has a `defaults/` counterpart there, and the PR base held a regular \
-                     file at each path, so each is exactly what `resync-installed.sh` removes.",
-                    backticked(&listed)
-                )
-            });
-        }
-        if !skills.is_empty() {
-            let marker = crate::agent_skills::MARKER;
-            proved.push(if skills.len() == 1 {
-                format!(
-                    "{} is a removal, not a byte-copy: `{SKILLS_UPSTREAM}` at the tag ships no \
-                     counterpart for it, and the PR base held a regular file carrying `{marker}` \
-                     as the line after its closed frontmatter, so it is a generated skill mirror \
-                     `retire_agent_skills` removes.",
-                    backticked(&skills)
-                )
-            } else {
-                format!(
-                    "{} are removals, not byte-copies: `{SKILLS_UPSTREAM}` at the tag ships no \
-                     counterpart for any of them, and the PR base held a regular file carrying \
-                     `{marker}` as the line after its closed frontmatter at each path, so each is \
-                     a generated skill mirror `retire_agent_skills` removes.",
-                    backticked(&skills)
-                )
-            });
-        }
+        proved.push(if names.len() == 1 {
+            format!(
+                "{} is a removal, not a byte-copy: `{RETIRED_LIST}` at the tag names it, it \
+                 has no `defaults/` counterpart there, and the PR base held a regular file at \
+                 that path, so it is exactly what `resync-installed.sh` removes.",
+                backticked(&names)
+            )
+        } else {
+            format!(
+                "{} are removals, not byte-copies: `{RETIRED_LIST}` at the tag names each, \
+                 none has a `defaults/` counterpart there, and the PR base held a regular \
+                 file at each path, so each is exactly what `resync-installed.sh` removes.",
+                backticked(&names)
+            )
+        });
     }
     let heading = format!(
         "**Resync waiver (daemon): ELIGIBLE** against `{tag}` at head `{head}` \

@@ -318,8 +318,7 @@ _resync_generated_skill_md() {
 # generated SKILL.md shape (_resync_generated_skill_md); and no
 # .loom/resync-ignore pin holds it, in any spelling the installer honours
 # (_resync_pins). Nothing from the checkout is executed and nothing is
-# written; one git read looks at the base commit, naming the blob as
-# <commit>:<path> so the path is never a pathspec.
+# written. The blob is named as <commit>:<path> so the path is never a pathspec.
 # Any read failure fails: the caller reads that as not retired.
 _resync_retired_skill() {
   local rel="${1:-}" root="${2:-}" base="${3:-}" p="${4:-}" name s valid=0
@@ -335,13 +334,16 @@ _resync_retired_skill() {
   done
   [[ "$valid" -eq 1 ]] || return 1
   _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
-  # The installer reads the checked-out file, this reads the stored blob: a
-  # conversion attribute makes the two differ, so it is not vouched for.
-  local attrs s_attr
-  attrs="$(git -C "$root" check-attr working-tree-encoding filter -- "$p" 2>/dev/null)" || return 1
-  while IFS= read -r s_attr; do
-    case "$s_attr" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
-  done <<<"$attrs"
+  # Check the attributes alongside the base blob and in the current checkout.
+  # A rule removed since the base or a local conversion can change the bytes
+  # the installer reads.
+  local source attrs s_attr
+  for source in "--source=$base" ''; do
+    attrs="$(git -C "$root" check-attr ${source:+"$source"} working-tree-encoding filter -- "$p" 2>/dev/null)" || return 1
+    while IFS= read -r s_attr; do
+      case "$s_attr" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
+    done <<<"$attrs"
+  done
   ( set -o pipefail; git -C "$root" cat-file blob "$base:$p" 2>/dev/null | _resync_generated_skill_md )
 }
 
@@ -599,7 +601,8 @@ only, so a removed page stays `OFF_SURFACE` and blocks. The classifier mirrors
 that predicate (`_resync_retired_skill`) and reads `PAYLOAD` when the release
 ships no `defaults/.agents/skills/loom-<name>/`, the copy at `DIFF_BASE` has
 the generated shape (`_resync_generated_skill_md`, the installer's own rule),
-and no pin holds it — in any spelling the installer's
+Git reports neither `working-tree-encoding` nor `filter` for the path at
+`DIFF_BASE` or in the current checkout, and no pin holds it — in any spelling the installer's
 `is_ignored()` honours, which are the spellings `_resync_pins` reads (#17293).
 A release that still ships the skill, a base copy not proven generated (a
 consumer-authored or detached skill, or one that only quotes the marker), or a

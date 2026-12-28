@@ -530,16 +530,17 @@ generated_skill_md() {
     '
 }
 
-# checkout_keeps_bytes <repo> <path> -- the installer reads the checked-out
-# file, the proof below reads the stored blob. A `working-tree-encoding` or
-# `filter` attribute makes the two differ, so succeed only when Git says the
-# path has neither (#17962). Line endings need no rule: a CR is tolerated.
+# The installer reads the checkout, the proof reads HEAD. Check the attributes
+# alongside the blob and in the current checkout, where local rules can also
+# apply. Line endings need no rule: a CR is tolerated.
 checkout_keeps_bytes() {
-    local attrs line
-    attrs="$(git -C "$1" check-attr working-tree-encoding filter -- "$2" 2>/dev/null)" || return 1
-    while IFS= read -r line; do
-        case "$line" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
-    done <<<"$attrs"
+    local source attrs line
+    for source in --source=HEAD ''; do
+        attrs="$(git -C "$1" check-attr ${source:+"$source"} working-tree-encoding filter -- "$2" 2>/dev/null)" || return 1
+        while IFS= read -r line; do
+            case "$line" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
+        done <<<"$attrs"
+    done
 }
 
 is_agent_skill_resync() {

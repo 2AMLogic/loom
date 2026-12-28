@@ -328,24 +328,6 @@ impl Source for Gh<'_> {
         })
     }
 
-    fn upstream_children(&self, kind: Kind, dir: &str, tag: &str) -> Result<Vec<String>, String> {
-        let tree = self.tree(kind, tag);
-        let entries = match tree.as_ref() {
-            Ok(entries) => entries,
-            Err(e) => return Err(e.clone()),
-        };
-        let prefix = format!("{dir}/");
-        let mut names: Vec<String> = entries
-            .keys()
-            .filter_map(|p| p.strip_prefix(&prefix))
-            .filter_map(|rest| rest.split('/').next())
-            .map(str::to_string)
-            .collect();
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-
     /// The tree is the only forge read that tells a symlink: the contents API
     /// presents one as a file carrying the link's own blob (#16338). The
     /// link's blob, read raw, is its target as committed.

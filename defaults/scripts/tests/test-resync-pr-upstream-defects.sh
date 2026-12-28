@@ -987,11 +987,38 @@ assert_eq 1 "$(eval "$INSTALLER_MARKER"; eval "$INSTALLER_GENERATED"; agent_skil
 assert_eq 0 "$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; git -C "$ENC" cat-file blob "HEAD:$OLD" | generated_skill_md; echo $?)" "its stored blob has the generated shape"
 rm "$ENC/$OLD"
 ENC_BASE="$(git -C "$ENC" rev-parse HEAD)"
-assert_eq no "$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_KEEPS"; eval "$LANDING_SKILL_RESYNC"
-    REPO_ROOT="$ENC" RELEASE_DEFAULTS="$REL7/defaults" is_agent_skill_resync "$OLD" ' D' && echo yes || echo no)" "the landing script refuses a checkout-converted skill"
-assert_eq 1 "$(_resync_retired_skill "$REL7" "$ENC" "$ENC_BASE" "$OLD"; echo $?)" "the classifier refuses a checkout-converted skill"
-git -C "$ENC" rm -qf .gitattributes  # check-attr also reads the index
-assert_eq 0 "$(_resync_retired_skill "$REL7" "$ENC" "$ENC_BASE" "$OLD"; echo $?)" "and vouches for the same blob without the attribute"
+check_skill_removal() {
+    local base="$1" landing="$2" classifier="$3" scenario="$4"
+    assert_eq "$landing" "$(eval "$LANDING_MARKER"; eval "$LANDING_GENERATED"; eval "$LANDING_KEEPS"; eval "$LANDING_SKILL_RESYNC"
+        REPO_ROOT="$ENC" RELEASE_DEFAULTS="$REL7/defaults" is_agent_skill_resync "$OLD" ' D' && echo yes || echo no)" "landing $scenario"
+    assert_eq "$classifier" "$(_resync_retired_skill "$REL7" "$ENC" "$base" "$OLD" && echo yes || echo no)" "classifier $scenario"
+}
+check_skill_removal "$ENC_BASE" no no "refuses a checkout-converted skill"
+printf '*.png -text\n' > "$ENC/.gitattributes"
+check_skill_removal "$ENC_BASE" no no "still refuses after an unstaged attribute edit"
+git -C "$ENC" rm -qf .gitattributes  # remove the rule from the index too
+check_skill_removal "$ENC_BASE" no no "still refuses after the rule is removed from the index and worktree"
+
+# The same blob in a commit without a conversion for this path. With HEAD
+# now clean, only the classifier still reads the encoded base.
+printf '*.png -text\n' > "$ENC/.gitattributes"
+git -C "$ENC" add -- .gitattributes
+git -C "$ENC" commit -qm "Keep only a PNG rule"
+CLEAN_BASE="$(git -C "$ENC" rev-parse HEAD)"
+assert_eq "$(git -C "$ENC" rev-parse "$ENC_BASE:$OLD")" "$(git -C "$ENC" rev-parse "$CLEAN_BASE:$OLD")" "the two commits store the same skill blob"
+check_skill_removal "$ENC_BASE" yes no "uses its own blob's commit when HEAD and DIFF_BASE differ"
+check_skill_removal "$CLEAN_BASE" yes yes "accepts the skill with only a PNG text rule"
+for rule in 'working-tree-encoding=UTF-16LE' 'filter=local'; do
+    printf '*.md %s\n' "$rule" > "$ENC/.git/info/attributes"
+    check_skill_removal "$CLEAN_BASE" no no "refuses a local $rule conversion"
+done
+rm "$ENC/.git/info/attributes"
+printf '*.png filter=lfs\n' > "$ENC/.gitattributes"
+git -C "$ENC" commit -qm "Apply the filter only to PNGs" -- .gitattributes
+CLEAN_BASE="$(git -C "$ENC" rev-parse HEAD)"
+check_skill_removal "$CLEAN_BASE" yes yes "accepts the skill with only an unrelated PNG filter"
+printf '*.md filter=local\n' > "$ENC/.gitattributes"
+check_skill_removal "$CLEAN_BASE" no no "refuses a conversion added only in the worktree"
 
 rm -rf "$REL7_QUOTED"
 
