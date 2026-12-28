@@ -761,10 +761,12 @@ fn held_non_closing_link_waits_for_branch_metadata() {
     let held = classify(&inputs).remove(0);
     assert_eq!(held.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
     assert_eq!(held.operator_hold_issue, Some(9));
-    // With no head branch at all, another hidden link cannot be ruled out.
+    // No hidden link can refuse a review under an operator hold.
     inputs.pulls[0].labels = labels(&["loom:review-requested"]);
+    inputs.pulls[0].head_repo_unknown = true;
     let blind = classify(&inputs).remove(0);
-    assert_eq!(blind.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
+    assert_eq!(blind.step(), Some(Step::Judge));
+    inputs.pulls[0].head_repo_unknown = false;
     inputs.pulls[0].head_ref = Some("topic".into());
     let review = classify(&inputs).remove(0);
     assert_eq!(review.step(), Some(Step::Judge));

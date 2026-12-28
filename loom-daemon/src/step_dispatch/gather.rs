@@ -390,6 +390,7 @@ pub fn pull_from_row(row: &RestIssue, markers: PullMarkers) -> PullInput {
         same_repo: false,
         author_untrusted: false,
         linkage_unverified: true,
+        head_repo_unknown: true,
         queued: false,
         draft: row.draft,
         markers,

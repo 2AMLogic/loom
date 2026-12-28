@@ -171,7 +171,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::label_registry::Registry;
 use crate::worktree_ops::gh::LinkageKind;
-use crate::worktree_ops::linked_pr_listing::linked_issues;
+use crate::worktree_ops::linked_pr_listing::{builder_branch_issue, linked_issues};
 
 // ============================================================================
 // Labels the table names
@@ -346,6 +346,10 @@ pub struct PullInput {
     /// non-closing reference to a held issue may still be the Builder join.
     #[serde(default)]
     pub linkage_unverified: bool,
+    /// The listing did not say which repository the head lives in, so
+    /// `same_repo: false` does not confirm a fork.
+    #[serde(default)]
+    pub head_repo_unknown: bool,
     /// The PR is in GitHub's merge queue: it is never drawn again for merge.
     #[serde(default)]
     pub queued: bool,
@@ -1066,15 +1070,8 @@ fn classify_item(
         Some((state, reason)) => (state, Verdict::Pass(reason)),
         None => decided,
     };
-    // Without its head branch a PR may join an issue its body never names, so
-    // no step is offered while any open issue is frozen or operator-held.
-    let (state, verdict) = match verdict {
-        Verdict::Step(_)
-            if pr.is_some_and(|p| p.head_ref.is_none())
-                && inputs.issues.iter().any(|i| {
-                    super::is_operator_hold(&i.labels) || has(&canonical_labels(&i.labels), FROZEN)
-                }) =>
-        {
+    let (state, verdict) = match (pr, verdict) {
+        (Some(pr), Verdict::Step(step)) if hidden_link_blocks(pr, step, &inputs.issues) => {
             (ItemState::Operator, Verdict::Pass(PassReason::OperatorLinkUnverified))
         }
         _ => (state, verdict),
@@ -1120,6 +1117,24 @@ fn classify_item(
             _ => None,
         },
     }
+}
+
+/// Whether a Builder-branch join the listing cannot rule out would refuse
+/// `step`. Without a head branch any open issue may be the join; with a branch
+/// but no head repository, only that branch's issue. A confirmed fork joins
+/// nothing by branch. A frozen issue would pass every step, an operator-held
+/// one every step but a review (#18005).
+fn hidden_link_blocks(pr: &PullInput, step: Step, issues: &[IssueInput]) -> bool {
+    let may_join = |number: u32| match pr.head_ref.as_deref() {
+        None => pr.same_repo || pr.head_repo_unknown,
+        Some(head) => pr.head_repo_unknown && builder_branch_issue(head) == Some(number),
+    };
+    let review_step = matches!(step, Step::Judge | Step::Doctor);
+    issues.iter().any(|i| {
+        may_join(i.number)
+            && (has(&canonical_labels(&i.labels), FROZEN)
+                || (!review_step && super::is_operator_hold(&i.labels)))
+    })
 }
 
 /// Live labels of the open issues linked to one item. Both step dispatch and
@@ -1821,6 +1836,7 @@ impl PullInput {
             same_repo,
             author_untrusted,
             linkage_unverified: branch_metadata_unverified(row),
+            head_repo_unknown: row.head_repo.is_none(),
             queued,
             draft: row.draft,
             markers,

@@ -110,14 +110,17 @@ around the hold still pass the review: the PR's own hold, `loom:frozen` on
 any linked issue, the hard exclusion, the host skip and claims. A hold on
 the issue itself keeps its Builder step passed, as before.
 
-A PR read from the issue listing alone has no head branch, so it may join an
-issue its body never names. While any open issue in the repo is
-`loom:frozen` or operator-held, no step is offered for it
-(`operator_link_unverified`).
+A listing may not say what a PR's Builder branch joins: a PR read from the
+issue listing alone has no head branch, and a partial worklist can name the
+branch but not its repository. The step is then offered unless the possible
+join could refuse it (`operator_link_unverified`): a `loom:frozen` issue
+refuses every step, an operator-held one every step but Judge and Doctor.
+Without a branch name any open issue may be the join; with one, only its
+Builder-branch issue. A confirmed fork joins nothing by branch.
 
 A gated review or changes-requested PR uses its own PR number in
-`eta.dispatch_state`, and so does a PR a linked hold passes, whatever its
-stage. For `exclusion=operator` and `exclusion=operator_link_unverified`,
+`eta.dispatch_state`, and so does a PR a linked or unverified hold passes,
+whatever its stage. For `exclusion=operator` and `exclusion=operator_link_unverified`,
 the JSON body includes `operator_hold_issue` when an issue supplied the
 hold. A direct hold uses the PR alone.
 

@@ -1622,16 +1622,17 @@ mod held_at_head {
         }
     }
 
-    /// #18005: a row-only PR's branch may join a held or frozen issue its body
-    /// never names, so it is offered no step while one is open.
+    /// #18005: a row-only PR's branch may join an issue its body never names.
+    /// It waits only where that join could refuse the step: any step under a
+    /// frozen issue, a non-review step under an operator-held one.
     #[test]
-    fn a_row_only_pr_waits_while_a_hidden_link_could_hold_it() {
-        let classified = |label: &str, body: &str, other: &[u32]| {
+    fn a_row_only_pr_waits_only_where_a_hidden_link_could_refuse_the_step() {
+        let classified = |label: &str, body: &str, frozen: &[u32]| {
             let mut rows = vec![
                 row(100, &[label], body, true),
                 row(42, &["loom:operator"], "", false),
             ];
-            rows.extend(other.iter().map(|&n| row(n, &["loom:frozen"], "", false)));
+            rows.extend(frozen.iter().map(|&n| row(n, &["loom:frozen"], "", false)));
             let pulls = vec![pull_from_row(&rows[0], PullMarkers::default())];
             let inputs = build_inputs(
                 &rows,
@@ -1645,12 +1646,52 @@ mod held_at_head {
                 .find(|i| i.pr == Some(100))
                 .unwrap()
         };
-        for (label, body, frozen) in [
-            ("loom:pr", "", &[][..]),
-            ("loom:review-requested", "Part of #42", &[43][..]),
+        let waits = Verdict::Pass(PassReason::OperatorLinkUnverified);
+        assert_eq!(classified("loom:pr", "", &[]).verdict, waits);
+        assert_eq!(classified("loom:review-requested", "Part of #42", &[43]).verdict, waits);
+        for (label, step) in [
+            ("loom:review-requested", Step::Judge),
+            ("loom:changes-requested", Step::Doctor),
         ] {
-            let item = classified(label, body, frozen);
+            let item = classified(label, "Closes #42", &[]);
+            assert_eq!(item.step(), Some(step), "{item:?}");
+        }
+    }
+
+    /// #18005: a listing that names the branch but not its repository cannot
+    /// rule out that branch's join; a confirmed fork can.
+    #[test]
+    fn an_unknown_head_repo_waits_for_the_builder_branch_issue() {
+        let classified = |label: &str, body: &str, branch: &str, fork: bool| {
+            let rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+                row(43, &["loom:frozen"], "", false),
+            ];
+            let mut pull = pull_from_row(&rows[0], PullMarkers::default());
+            pull.head_ref = Some(branch.to_string());
+            pull.head_repo_unknown = !fork;
+            pull.linkage_unverified = !fork;
+            let inputs = build_inputs(
+                &rows,
+                vec![pull],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        for (label, body, branch, step) in [
+            ("loom:pr", "", "feature/issue-42", Step::ChampionMerge),
+            ("loom:review-requested", "Part of #42", "feature/issue-43", Step::Judge),
+        ] {
+            let item = classified(label, body, branch, false);
             assert_eq!(item.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified), "{item:?}");
+            let fork = classified(label, body, branch, true);
+            assert_eq!(fork.step(), Some(step), "{fork:?}");
         }
     }
 
