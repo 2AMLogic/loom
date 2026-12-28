@@ -70,7 +70,7 @@ PIN_DIR="/tmp/loom-champion/$(printf '%s\n' "$TMP/gitdir" | sha256sum | cut -c1-
 mkdir -p "$PIN_DIR"; trap 'rm -rf "$TMP" "$PIN_DIR"' EXIT
 cat > "$TMP/bin/git" <<S
 #!/usr/bin/env bash
-[ -n "\${FAKE_GIT_FAIL:-}" ] && exit 128
+[ -n "\${FAKE_GIT_FAIL:-}" ] && { echo "git \$*" >>"$TMP/git-failed"; exit 128; }
 [ "\$*" = "rev-parse --path-format=absolute --git-common-dir" ] && echo "$TMP/gitdir"
 exit 0
 S
@@ -182,15 +182,18 @@ run_step3 "$EVAL_SHA"
 check "Step 3: no repository, no merge and no queue call" \
   eval '[[ ! -e "$TMP/merge-argv" && ! -e "$TMP/queue-argv" ]] && has "CHAMPION-PIN-UNREADABLE pr=42" && has "CHAMPION-MERGE-OUTCOME pr=42 rc=9"'
 awk '/^   CHAMPION_GIT_DIR=/{on=1} on{sub(/^   /,""); print} on && /^echo "EVALUATED_SHA=/{exit}' "$TARGETED_MD" > "$TMP/pin.sh"
-awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$PR_MERGE_MD" > "$TMP/facts.sh"
+awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$PR_MERGE_MD" | sed 's/<number>/42/g' > "$TMP/facts.sh"
 # The key an unchecked lookup would derive: the hash of empty input.
 EMPTY_DIR="/tmp/loom-champion/$(sha256sum </dev/null | cut -c1-12)"
 for b in pin facts; do
   [[ -s "$TMP/$b.sh" ]] || { echo "FAIL: could not extract the $b block"; exit 1; }
+  bash -n "$TMP/$b.sh" || { echo "FAIL: the $b block is not valid bash"; exit 1; }
   before="$(ls -A "$EMPTY_DIR" 2>/dev/null)"
+  rm -f "$TMP/git-failed"
   out=$( cd "$TMP" && PR_NUMBER=42 EVALUATED_SHA="$EVAL_SHA" PATH="$TMP/bin:$PATH" bash "$TMP/$b.sh" 2>&1 ); rc=$?
-  check "$b block: exits nonzero, reports no evaluated SHA, writes nothing" \
-    eval '[[ $rc -ne 0 && "$(ls -A "$EMPTY_DIR" 2>/dev/null)" == "$before" ]] && hasnt "EVALUATED_SHA="'
+  check "$b block: reaches git, exits 1, reports no evaluated SHA, writes nothing" \
+    eval '[[ $rc -eq 1 && -s "$TMP/git-failed" && "$(ls -A "$EMPTY_DIR" 2>/dev/null)" == "$before" ]] && hasnt "EVALUATED_SHA="'
+  [[ $b != facts ]] || check "facts block: names the failed lookup" has "SKIP #42: repository lookup failed"
 done
 unset FAKE_GIT_FAIL
 
