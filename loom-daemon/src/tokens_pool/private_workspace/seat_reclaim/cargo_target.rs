@@ -127,6 +127,14 @@ pub(super) fn free_idle_targets(
                 outcome.budget_exhausted = true;
                 break;
             }
+            // A bare repository may need this folder for its objects (#17997).
+            if let Some(borrower) = volume.borrowed.borrower(&folder) {
+                outcome.trees_preserved.push(format!(
+                    "build output kept, object store borrowed by a bare repository ({}) ({rel})",
+                    relative(root, borrower)
+                ));
+                continue;
+            }
             let bytes = match freed_bytes(&folder) {
                 Ok(bytes) => bytes,
                 Err(error) => {

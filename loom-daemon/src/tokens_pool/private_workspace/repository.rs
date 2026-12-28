@@ -3152,7 +3152,8 @@ const ALTERNATES_LIMIT: u64 = 1 << 20;
 /// `info/alternates` (#17997), in the order Git finds them. Each entry is
 /// resolved to its real directory as Git reaches it: a relative entry
 /// against the real `objects` directory, a link anywhere in the path
-/// followed, a trailing carriage return dropped. The stores an entry borrows
+/// followed, every byte of the line kept, a trailing carriage return
+/// included (#17997: it can be part of a name). The stores an entry borrows
 /// in turn are followed too, so a repository that borrows from a store which
 /// borrows from a clone reaches that clone. An entry naming no existing
 /// directory borrows nothing — Git skips it — and so does a cycle. A file
@@ -3211,16 +3212,19 @@ fn record_lookups(path: &Path, reached: &mut BTreeSet<PathBuf>) -> std::io::Resu
 }
 
 /// Record where the links inside the store at `objects` lead: the store's own
-/// entries and those of `pack` and `info`. A link there keeps objects, or the
-/// `alternates` file itself, somewhere else. A dangling link reaches nothing.
+/// entries and those of `pack`, `info` and each loose-object fanout directory.
+/// A link there keeps objects, or the `alternates` file itself, somewhere
+/// else. A dangling link reaches nothing.
 fn record_linked_storage(objects: &Path, reached: &mut BTreeSet<PathBuf>) -> Result<()> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
-    for directory in [
+    let fanout = (0..=u8::MAX).map(|byte| objects.join(format!("{byte:02x}")));
+    let named = [
         objects.to_path_buf(),
         objects.join("pack"),
         objects.join("info"),
-    ] {
+    ];
+    for directory in named.into_iter().chain(fanout) {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
@@ -3261,7 +3265,6 @@ fn read_alternates(
         return Ok(());
     };
     for entry in text.split('\n') {
-        let entry = entry.strip_suffix('\r').unwrap_or(entry);
         if entry.is_empty() || entry.starts_with('#') {
             continue;
         }
@@ -5090,17 +5093,56 @@ mod alternates_tests {
             temp.path(),
             "borrower.git",
             &format!(
-                "# a comment\n\n{}/\r\n../../link/.git/objects\n../../donor/.git/objects\n\
-                 /nonexistent/objects\r\n",
+                "# a comment\n\n{}/\n../../link/.git/objects\n../../donor/.git/objects\n\
+                 /nonexistent/objects\n",
                 objects.display()
             ),
             &tip,
         );
 
         // Every line but the dangling one names the same store: by an
-        // absolute path with a trailing slash and a carriage return,
+        // absolute path with a trailing slash,
         // through a link, and relative to the real objects directory.
         assert_eq!(borrowed(&bare.join("objects")).unwrap(), vec![objects]);
+    }
+
+    /// A carriage return is part of the name, as it is to Git.
+    #[test]
+    fn a_trailing_carriage_return_is_part_of_the_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let (donor, tip) = donor(temp.path());
+        let objects = objects_of(&donor.join(".git"));
+        let link = real(temp.path()).join("link\r");
+        std::os::unix::fs::symlink(&objects, &link).unwrap();
+        // `borrower` has Git read the tip, which only this entry provides.
+        let bare = borrower(temp.path(), "borrower.git", &format!("{}\n", link.display()), &tip);
+
+        let mut reached = BTreeSet::new();
+        let stores = borrowed_object_stores(&bare.join("objects"), &mut reached).unwrap();
+
+        assert_eq!(stores, vec![objects]);
+        assert!(reached.contains(&link), "{reached:?}");
+    }
+
+    /// A link to one loose object is a path Git needs too.
+    #[test]
+    fn a_loose_object_link_is_reached() {
+        let temp = tempfile::tempdir().unwrap();
+        let (donor, tip) = donor(temp.path());
+        let target = real(&donor)
+            .join(".git/objects")
+            .join(&tip[..2])
+            .join(&tip[2..]);
+        let bare = temp.path().join("work/borrower.git");
+        run(temp.path(), &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        std::fs::create_dir(bare.join("objects").join(&tip[..2])).unwrap();
+        std::os::unix::fs::symlink(&target, bare.join("objects").join(&tip[..2]).join(&tip[2..]))
+            .unwrap();
+
+        let mut reached = BTreeSet::new();
+        borrowed_object_stores(&bare.join("objects"), &mut reached).unwrap();
+
+        assert!(reached.contains(&target), "{reached:?}");
     }
 
     #[test]

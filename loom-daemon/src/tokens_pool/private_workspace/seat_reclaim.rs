@@ -546,7 +546,12 @@ fn seat_reclaim_with(
     }
     let root = root.canonicalize()?;
     let mut outcome = SeatReclaimOutcome::default();
-    reclaim_scratch(&root, args.max_age_secs, now, budget, &mut outcome);
+    // Scratch can sit on the way to a borrowed store (#17997), so what bare
+    // repositories need is read first. When it cannot be, no scratch goes;
+    // the inventory below fails the same way and reports why.
+    if let Ok((_, borrowed)) = bare_owners(&root) {
+        reclaim_scratch(&root, args.max_age_secs, &borrowed, now, budget, &mut outcome);
+    }
     match reap_merged_worktrees(&root, args, pr_at_head, pr_by_number, now, budget, &mut outcome) {
         Ok((volume, surviving_paths)) => {
             let rule = cargo_target::IdleRule {
@@ -708,6 +713,7 @@ fn relative(root: &Path, path: &Path) -> String {
 fn reclaim_scratch(
     root: &Path,
     max_age_secs: i64,
+    borrowed: &BorrowedStores,
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
@@ -736,6 +742,14 @@ fn reclaim_scratch(
             return;
         }
         outcome.scratch_scanned += 1;
+        if let Some(borrower) = borrowed.borrower(&path) {
+            log::info!(
+                "seat_reclaim: kept scratch {}: bare repository {} needs it for its objects",
+                path.display(),
+                borrower.display()
+            );
+            continue;
+        }
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
@@ -853,9 +867,8 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
         Err(error) => return Err(stopped_at("work", error)),
     }
 
+    let (bare_registrations, borrowed) = bare_owners(root)?;
     let mut clones = Vec::new();
-    let mut bare_registrations = BTreeSet::new();
-    let mut borrowed = BorrowedStores::default();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -869,10 +882,6 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => None,
             Err(error) => return Err(stopped_at(&rel, error)),
         };
-        if git_metadata.is_none() && (metadata.is_dir() || metadata.is_symlink()) {
-            protect_bare_repository(&path, &mut bare_registrations, &mut borrowed)
-                .map_err(|error| stopped_at(&rel, error))?;
-        }
         if !is_primary
             && git_metadata
                 .as_ref()
@@ -953,6 +962,43 @@ fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, Strin
     })
 }
 
+/// What the bare repositories at `repo` and under `work/` hold on to: their
+/// registered paths, and every path on the way to their object storage.
+fn bare_owners(root: &Path) -> Result<(BTreeSet<PathBuf>, BorrowedStores), String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let mut candidates = vec![root.join("repo")];
+    match std::fs::read_dir(root.join("work")) {
+        Ok(entries) => {
+            for entry in entries {
+                candidates.push(entry.map_err(|error| stopped_at("work", error))?.path());
+            }
+        }
+        Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+        Err(error) => return Err(stopped_at("work", error)),
+    }
+    let mut registrations = BTreeSet::new();
+    let mut borrowed = BorrowedStores::default();
+    for path in candidates {
+        let rel = relative(root, &path);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == NotFound => continue,
+            Err(error) => return Err(stopped_at(&rel, error)),
+        };
+        match path.join(".git").symlink_metadata() {
+            Ok(_) => continue,
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+            Err(error) => return Err(stopped_at(&rel, error)),
+        }
+        if metadata.is_dir() || metadata.is_symlink() {
+            protect_bare_repository(&path, &mut registrations, &mut borrowed)
+                .map_err(|error| stopped_at(&rel, error))?;
+        }
+    }
+    Ok((registrations, borrowed))
+}
+
 /// A bare owner has Git's administrative files directly under its root.
 /// Ask Git for its registrations and read the object stores it borrows, even
 /// when the path has no clone identity. The inventory only uses these paths
@@ -964,15 +1010,24 @@ fn protect_bare_repository(
 ) -> anyhow::Result<()> {
     let head = path.join("HEAD").try_exists()?;
     let objects = path.join("objects").try_exists()?;
+    // A `commondir` file puts the objects in another directory.
+    let commondir = path.join("commondir");
+    let shared = head
+        && match commondir.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
     // A damaged owner can still hold registrations. Let a failed Git
     // listing stop the inventory rather than ignoring a missing HEAD.
-    if !(head && objects || (head || objects) && path.join("worktrees").try_exists()?) {
+    if !(shared || head && objects || (head || objects) && path.join("worktrees").try_exists()?) {
         return Ok(());
     }
     anyhow::ensure!(path.canonicalize()? == path, "bare Git directory is a symlink");
     let entries = repository::bare_worktree_entries(path)?;
+    // With a common directory, Git lists that one first.
     anyhow::ensure!(
-        entries.first().is_some_and(|entry| entry.path == path),
+        shared || entries.first().is_some_and(|entry| entry.path == path),
         "Git did not list the bare repository"
     );
     for entry in entries {
@@ -985,7 +1040,18 @@ fn protect_bare_repository(
     // clone would leave this repository unreadable. Nothing is read when the
     // owner has no object directory to borrow through.
     let mut reached = BTreeSet::new();
-    repository::borrowed_object_stores(&path.join("objects"), &mut reached)?;
+    let common = if shared {
+        let text = read_small_regular(&commondir, 65536)
+            .ok_or_else(|| anyhow::anyhow!("commondir cannot be read"))?;
+        // A link here, like the directory it names, is needed as well.
+        if commondir.symlink_metadata()?.is_symlink() {
+            reached.insert(commondir.canonicalize()?);
+        }
+        path.join(text.trim_end_matches(['\r', '\n']))
+    } else {
+        path.to_path_buf()
+    };
+    repository::borrowed_object_stores(&common.join("objects"), &mut reached)?;
     for needed in reached {
         borrowed
             .0
@@ -6362,6 +6428,7 @@ mod tests {
         reclaim_scratch(
             volume.path(),
             86_400,
+            &BorrowedStores::default(),
             Utc::now() + Duration::days(2),
             &Budget(None),
             &mut outcome,
@@ -10368,6 +10435,39 @@ mod tests {
             assert!(named.is_dir() && record.is_file(), "{form}: {outcome:?}");
             assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor", "{form}");
         }
+    }
+
+    /// A bare directory sharing another's object store through `commondir` is
+    /// a borrower like any other.
+    #[test]
+    fn whole_removal_reads_the_alternates_behind_a_commondir() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (donor, record, tip) = evicted_clone(&volume, "donor", now);
+        let common = volume._temp.path().join("common.git");
+        raw_git(
+            &volume.root,
+            &[
+                "clone",
+                "--bare",
+                "--shared",
+                donor.to_str().unwrap(),
+                common.to_str().unwrap(),
+            ],
+        );
+        let bare = volume.root.join("work/borrower.git");
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::write(bare.join("HEAD"), format!("{tip}\n")).unwrap();
+        std::fs::write(bare.join("commondir"), format!("{}\n", common.display())).unwrap();
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
+
+        let outcome = whole_removal(&volume, now);
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(outcome.clones_removed, 0, "{outcome:?}");
+        assert!(donor.join(".git/objects").is_dir() && record.is_file());
+        assert_eq!(raw_git(&bare, &["show", "HEAD:fixture"]), "payload-donor");
     }
 
     /// #17997: the abandoned-removal sweep leaves a `work/.removing-<slug>`
