@@ -197,6 +197,10 @@ pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
 /// and the tick span's `loom.dispatch.spawn_hold`.
 pub const HOLD_HOST_BUDGET: &str = "host_budget";
 
+/// The detail on a `parked` row whose repo has roster weight 0: an operator
+/// turned the repo off, so its items are never drawn on any host.
+pub const REPO_WEIGHT_ZERO: &str = "repo_weight_zero";
+
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
 /// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`,
 /// the shared budget's a full cap (a role run or a newer step holds the
@@ -1574,6 +1578,17 @@ pub(crate) fn run_with_role_holds(
     } else {
         TickStop::Filled
     };
+
+    // A repo of roster weight 0 is off, not waiting: no capacity would draw
+    // its rows. Read as waiting, they counted as starved work and credited
+    // every idle slot on every host as idle with work.
+    for row in &mut report.queue {
+        if row.disposition.is_none() && row.key.workspace_weight == 0 {
+            row.disposition = Some(Qd::Parked);
+            row.detail = Some(REPO_WEIGHT_ZERO.to_string());
+            report.skipped_labeled += 1;
+        }
+    }
 
     // Rows nothing resolved wait for a later tick. Every free slot taken,
     // by an offer or a draw (a step spawned into it, or a spawn still

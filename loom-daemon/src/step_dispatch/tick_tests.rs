@@ -1004,6 +1004,20 @@ fn a_zero_weight_workspace_is_never_drawn() {
     let tick = run_with(vec![off, workspace(1, "acme/on", &many(5))], limits(8), &mut spawner);
     assert!(spawner.asked.iter().all(|a| a.0 == 1), "{:?}", spawner.asked);
     assert_eq!(tick.report.dispatched, 5, "the repo that is on drains, no more");
+    // Off is parked, not waiting: neither starved nor idle with work.
+    let off: Vec<_> = tick
+        .report
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .collect();
+    assert_eq!(off.len(), 5);
+    for row in off {
+        assert_eq!(row.disposition, Some(Qd::Parked));
+        assert_eq!(row.detail.as_deref(), Some(REPO_WEIGHT_ZERO));
+    }
+    assert_eq!((tick.report.deferred_capacity, tick.report.skipped_labeled), (0, 5));
+    assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
 }
 
 /// #12251: a Builder step refused on a landed issue reads as

@@ -468,7 +468,11 @@ pub struct DroppedCounts {
 fn allowed_park_label(disposition: QueueDisposition, detail: Option<&str>) -> Option<String> {
     let label = detail?;
     let in_vocabulary = match disposition {
-        QueueDisposition::Parked => PARK_LABELS.contains(&label) || SKIP_LABELS.contains(&label),
+        QueueDisposition::Parked => {
+            PARK_LABELS.contains(&label)
+                || SKIP_LABELS.contains(&label)
+                || label == crate::step_dispatch::tick::REPO_WEIGHT_ZERO
+        }
         QueueDisposition::HardExclusion => HARD_EXCLUSION_LABELS.contains(&label),
         _ => false,
     };
