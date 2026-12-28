@@ -303,6 +303,42 @@ fn a_floor_above_the_payloads_is_never_lowered() {
     assert_eq!(after["loom_version"], "0.19.881");
 }
 
+#[test]
+fn overlapping_floor_repairs_keep_the_highest_floor() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    let ws = installed_workspace(tmp.path(), &defaults, "0.19.880");
+    let mut meta = meta_json(&ws);
+    meta["requires_daemon"] = "0.19.700".into();
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+
+    // Both writers have already observed the same stale stamp. Either can
+    // win the first write, but the lower one must never undo the higher one.
+    let lower = Payload::from_defaults(defaults.clone(), stamp("0.19.880"));
+    let mut higher_stamp = stamp("0.19.880");
+    higher_stamp.requires_daemon = "0.19.800".to_string();
+    let higher = Payload::from_defaults(defaults, higher_stamp);
+    let lower = materialize_with(&lower, &ws).unwrap();
+    let higher = materialize_with(&higher, &ws).unwrap();
+    assert_eq!(lower.floor_pending(), Some(v("0.19.772")));
+    assert_eq!(higher.floor_pending(), Some(v("0.19.800")));
+
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            apply(&ws, &lower)
+        });
+        start.wait();
+        let raised = apply(&ws, &higher).unwrap();
+        let other = first.join().unwrap().unwrap();
+        assert_eq!(raised, ResyncOutcome::FloorRaised { to: v("0.19.800") });
+        assert!(matches!(other, ResyncOutcome::Unchanged | ResyncOutcome::FloorRaised { .. }));
+    });
+    meta["requires_daemon"] = "0.19.800".into();
+    assert_eq!(meta_json(&ws), meta);
+}
+
 /// #17974: a daemon below a recorded floor never writes to the workspace,
 /// not even to raise it, and not even when the files equal its own payload
 /// and the floor it would stamp is lower than the one on record.

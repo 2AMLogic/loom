@@ -12,12 +12,12 @@ use super::memory::{FailureKind, Resynced};
 use super::supersede;
 use super::waiver::Waived;
 use super::{
-    daemon, git, record_failure, record_failure_at, refused, stamp, Alert, Candidate, Env, Memory,
-    Scan, WState, WorkspaceReport,
+    daemon, git, record_failure, record_failure_at, stamp, Alert, Candidate, Env, Memory, Scan,
+    WState, WorkspaceReport,
 };
 use crate::fleet_store::resync_claim::{stale_after, Acquire, Claimant, ForgeUnreachable, Held};
 use crate::forge_merge_queue::gh_lifecycle::Landed;
-use crate::init::payload::{gate_metadata, resync_workspace_with, Payload, ResyncOutcome};
+use crate::init::payload::{resync_workspace_with, Payload, ResyncOutcome, ResyncRefusal};
 use crate::install_compat::{Version, INSTALL_METADATA_PATH};
 
 // ============================================================================
@@ -138,7 +138,7 @@ enum Done {
     /// Nothing left to do at this commit: another host or a person did it.
     AlreadyCurrent(String),
     /// The re-read found a state this host never writes to.
-    NoWrite(WState, Option<String>),
+    NoWrite(ResyncRefusal),
     /// Stopped before the push, on purpose. Not a failure.
     Aborted(String),
     /// The loop bound refused it once the claim was held.
@@ -254,7 +254,7 @@ pub(super) fn attempt(
             clock: env.clock,
             nwo: &candidate.nwo,
         };
-        resync_under_claim(env, candidate, &root, &claimant, &held, memory)
+        resync_under_claim(env, candidate, report, &claimant, &held, memory)
     };
     match outcome {
         Ok(Done::Pushed {
@@ -291,15 +291,16 @@ pub(super) fn attempt(
         Ok(Done::AlreadyCurrent(commit)) => {
             memory.backoff.remove(&root);
             report.state = WState::W0;
+            report.floor = None;
             report.reason = None;
             settle_current(env, &root, &candidate.branch, &commit, report, memory);
             supersede::close_superseded(&claimant, env.running, None);
             report.reason = Some("already current once the claim was held; no commit".to_string());
         }
-        Ok(Done::NoWrite(state, reason)) => {
+        Ok(Done::NoWrite(refusal)) => {
             // W2's fetch read the repo (#11295).
             memory.clear_refused(&root);
-            (report.state, report.reason) = (state, reason);
+            report.refuse(refusal);
         }
         Ok(Done::Aborted(why)) => {
             memory.clear_refused(&root);
@@ -411,7 +412,7 @@ fn short(commit: &str) -> &str {
 fn resync_under_claim(
     env: &Env<'_>,
     candidate: &Candidate,
-    root: &Path,
+    report: &mut WorkspaceReport,
     claimant: &Claimant<'_>,
     held: &Held,
     memory: &Memory,
@@ -419,14 +420,14 @@ fn resync_under_claim(
     for _ in 0..2 {
         // Everything is read again now that the claim is ours: another host
         // or a person may have resynced it, or a newer host moved it ahead.
-        let commit = git::fetch(root, &candidate.branch)?;
-        let raw = git::metadata_at(root, &commit)?.ok_or_else(|| {
+        let commit = git::fetch(&report.root, &candidate.branch)?;
+        let raw = git::metadata_at(&report.root, &commit)?.ok_or_else(|| {
             anyhow!("the install metadata is gone from origin/{}", candidate.branch)
         })?;
-        if let Err(refusal) = gate_metadata(&raw, &daemon(env)) {
-            let (state, reason) = refused(&refusal);
-            return Ok(Done::NoWrite(state, reason));
+        if let Err(refusal) = report.gate(&raw, &daemon(env)) {
+            return Ok(Done::NoWrite(refusal));
         }
+        let root = &report.root;
         let payload = env.payload.get()?;
         git::clean_stale_worktrees(root);
         // Removed when it goes out of scope, on every path out of the block.
@@ -467,10 +468,7 @@ impl Step<'_, '_> {
         let version = env.running.to_string();
         let (written, floor, floor_only, metadata_alone) =
             match resync_workspace_with(payload, worktree)? {
-                ResyncOutcome::Refused(refusal) => {
-                    let (state, reason) = refused(&refusal);
-                    return Ok(Done::NoWrite(state, reason));
-                }
+                ResyncOutcome::Refused(refusal) => return Ok(Done::NoWrite(refusal)),
                 ResyncOutcome::Unchanged => {
                     return Ok(Done::AlreadyCurrent(self.commit.to_string()))
                 }
@@ -515,7 +513,7 @@ impl Step<'_, '_> {
                 floor_only,
             },
             git::Push::NonFastForward => Done::Moved,
-            git::Push::Protected(rule) => self.open_pull_request(&new, rule)?,
+            git::Push::Protected(rule) => self.open_pull_request(&new, &message, rule)?,
         })
     }
 
@@ -528,7 +526,7 @@ impl Step<'_, '_> {
     /// for the exact commit the branch would propose adjudicated it already,
     /// so no second one is opened for that commit (#16556). `Protected` when
     /// this route fails too.
-    fn open_pull_request(&self, new: &str, rule: String) -> Result<Done> {
+    fn open_pull_request(&self, new: &str, message: &str, rule: String) -> Result<Done> {
         let failed = |why: String| Done::Protected(format!("{rule}; pull-request route: {why}"));
         let nwo = &self.candidate.nwo;
         match supersede::higher_open_resync(self.claimant, self.env.running) {
@@ -585,7 +583,16 @@ impl Step<'_, '_> {
             Ok(None) => {}
             Err(e) => return Ok(Done::Aborted(format!("{e:#}"))),
         }
-        let message = git::resync_message(self.env.host, &version);
+        // Squash merges use the PR title and body. Preserve the proposed
+        // commit's trailers so a floor repair leaves the file resync available.
+        let message = if proposed == new {
+            message.to_string()
+        } else {
+            match git::proposed_floor(self.root, &proposed)? {
+                Some(floor) => git::floor_message(self.env.host, &version, &floor),
+                None => git::resync_message(self.env.host, &version),
+            }
+        };
         let (title, body) = message.split_once("\n\n").unwrap_or((&message, ""));
         let created = self.claimant.write.write(
             "POST",
@@ -595,8 +602,8 @@ impl Step<'_, '_> {
                 "head": branch,
                 "base": self.candidate.branch,
                 "body": format!(
-                    "{body}\nThe default branch refused a direct push ({rule}), so the \
-                     resync is proposed here.\n"
+                    "The default branch refused a direct push ({rule}), so the \
+                     resync is proposed here.\n\n{body}"
                 ),
             }),
         );

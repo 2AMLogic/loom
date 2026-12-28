@@ -459,33 +459,19 @@ them, whoever writes the stamp:
   `install_compat.rs` on every run, a run that changed nothing included
   (#11680).
 
-**This repository's own stamp is kept by the post-merge version bump.** The
-Loom source repo installs from its own `defaults/` and is never resynced by a
-daemon (`LoomSourceRepo`), so none of the writers above reaches it, and
-before #17974 nothing raised its floor after a fleet resync had written one.
-`scripts/version.sh`, which the bump workflow runs once per release, now
-raises `requires_daemon` in `.loom/install-metadata.json` to
-`REQUIRES_DAEMON` (read from `loom-daemon/src/install_compat.rs` the way the
-installer reads it) and never lowers it. A release's bump commit therefore
-carries the floor its own release ships, the same value every consumer a host
-on that release resyncs gets.
+**The PR raising `REQUIRES_DAEMON` also raises Loom's own stamp (#17966).**
+The daemon skips its source repo during workspace resync. The fleet publisher
+allows `scripts/version.sh` to change only the `loom_version` value in
+`.loom/install-metadata.json`. A bump that also changes `requires_daemon`
+is refused as `not_version_only`.
 
-Two things follow for a PR that raises `REQUIRES_DAEMON`:
-
-- Do not hand-raise this repo's stamp to a provisional `VERSION` + 1 value.
-  Until that release exists no worker meets it, and every worker would be
-  held out of this repo until the fleet rolled to it. The stamp is right at
-  the bump commit by construction; between the merge and the bump (at most
-  one release interval) it names the previous release's floor, and that
-  window is one in which `main`'s files need a daemon no release has, which
-  no stamp can express without that hold. A hand raise is for a published
-  release the fleet already runs.
-- The source stamp test beside `REQUIRES_DAEMON`'s unit tests requires the
-  published Champion recency minimum at all times. It also requires the
-  full `REQUIRES_DAEMON` claim, with an exception for exactly the next patch.
-  Once the version bump reaches that patch, the test requires the raised
-  floor in the stamp. If main moves after the bump is computed, the publish
-  job checks that the floor's source file still matches before reusing the bump.
+Raise the source stamp's `requires_daemon` to the new claim in the same PR,
+keeping any higher floor. The install compatibility test checks that the
+stamp covers the claim, including after a rebase where the `merge=ours`
+driver can discard the edit. For a dependency on a new daemon verb, ship
+the verb first and adopt it once the fleet has a release that provides it.
+Recording a provisional next patch in the source stamp would hold every
+older worker out of Loom until that release ships.
 
 The `Compatibility contract across adjacent releases` step of CI's
 `Install Surface Checks` job (`loom-daemon install-compat check`) proves both

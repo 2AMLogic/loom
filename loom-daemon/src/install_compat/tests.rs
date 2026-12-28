@@ -367,14 +367,9 @@ fn requires_daemon_covers_the_champion_hold_recency_gate() {
     assert_eq!(classify(&installed, &capable), Compat::Compatible);
 }
 
-/// #17966: the source checkout must always cover the published Champion
-/// recency requirement. A new claim for exactly the next patch is
-/// provisional until the version bump publishes it (#17974). Once the
-/// source version reaches the claim, its stamp must cover that claim too.
-fn source_stamp_covers_floor(recorded: Version, claim: Version, release: Version) -> bool {
-    recorded >= v(CHAMPION_RECENCY_MINIMUM) && (recorded >= claim || claim == release.next_patch())
-}
-
+/// #17966: the source checkout is exempt from daemon resync. Its dispatch
+/// floor must cover the shipped prompts, even before a release bump. The
+/// publisher permits only loom_version to change in the install stamp.
 #[test]
 fn this_repos_install_metadata_covers_requires_daemon() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -388,27 +383,12 @@ fn this_repos_install_metadata_covers_requires_daemon() {
         .and_then(Version::parse)
         .unwrap_or_else(|| panic!("{} records no requires_daemon: {text}", path.display()));
     let claim = v(REQUIRES_DAEMON);
-    let release = v(env!("CARGO_PKG_VERSION"));
     assert!(
-        source_stamp_covers_floor(recorded, claim, release),
-        "{} records requires_daemon {recorded} at source version {release}; the stamp must \
-         cover Champion recency ({CHAMPION_RECENCY_MINIMUM}) and the published floor {claim}. \
-         Only the next patch's floor can wait for the version bump.",
+        recorded >= claim,
+        "{} records requires_daemon {recorded}, below the {claim} its installed files need \
+         (REQUIRES_DAEMON): raise the stamp with the claim",
         path.display()
     );
-}
-
-#[test]
-fn the_source_stamp_may_wait_for_only_the_provisional_next_patch_floor() {
-    let release = v("1.0.0");
-    let next = release.next_patch();
-    let previous_floor = v(CHAMPION_RECENCY_MINIMUM);
-    assert!(source_stamp_covers_floor(previous_floor, next, release));
-    assert!(!source_stamp_covers_floor(v("0.20.34"), next, release));
-    assert!(!source_stamp_covers_floor(previous_floor, next.next_patch(), release));
-    assert!(!source_stamp_covers_floor(previous_floor, release, release));
-    assert!(!source_stamp_covers_floor(previous_floor, next, next));
-    assert!(source_stamp_covers_floor(next, next, next));
 }
 
 #[test]

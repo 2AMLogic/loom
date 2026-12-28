@@ -181,6 +181,44 @@ fn a_raised_floor_holds_a_worker_between_the_two_minima_and_clears_one_at_the_fl
     assert_eq!(fx.origin_head(), repaired, "ahead and compatible: never written");
 }
 
+#[test]
+fn a_floor_repair_rechecks_the_dispatch_hold_under_the_claim() {
+    let newer = "0.19.970";
+    for (stamp, state, kind, demand) in [
+        (
+            interrupted("0.19.800", Some(STALE_FLOOR), newer),
+            WState::RepoAhead,
+            HoldKind::InstallIncompatible,
+            None,
+        ),
+        (
+            metadata("0.19.800", Some(newer)),
+            WState::W4,
+            HoldKind::DaemonTooOld,
+            Some(newer),
+        ),
+    ] {
+        let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+        let host = Host::new(&fx, "host-a");
+        *host.before_claim.borrow_mut() = Some(Box::new(|| {
+            fx.push_from_seed("new stamp during floor repair", |seed| {
+                write(&seed.join(INSTALL_METADATA_PATH), &stamp);
+            });
+        }));
+        let mut holds = Holds::default();
+        let (pass, seen) = hold_pass_in(&host, Mode::Write, None, &mut holds);
+        let report = only(&pass);
+        assert_eq!(report.state, state);
+        assert_eq!(verdicts(&seen), (Verdict::Hold(kind), Verdict::Clear));
+        assert_eq!(holds.demand().map(|d| d.version), demand.map(str::to_string));
+        assert_eq!(report.installed.as_deref(), Some("0.19.800"));
+        assert_eq!(report.requires_daemon.as_deref(), Some(demand.unwrap_or(STALE_FLOOR)));
+        assert!(report.refusal.is_some());
+        assert_eq!(report.floor, None);
+        assert_eq!(fx.origin_commits(), 2, "only the concurrent change landed");
+    }
+}
+
 /// Install metadata a resync to `pending` was interrupted over: the stamp is
 /// still the old release's, because it is written last.
 fn interrupted(version: &str, requires: Option<&str>, pending: &str) -> String {

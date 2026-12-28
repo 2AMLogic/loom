@@ -272,13 +272,16 @@ impl InstallMeta {
     /// `MAJOR.MINOR.PATCH` is not an error: it parses, and [`classify`]
     /// treats it as not recorded.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        Self::from_value(&serde_json::from_str(json)?)
+    }
+
+    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
         // Via `Value` so a top-level array is refused: serde would otherwise
         // read `[]` as a struct with every field defaulted.
-        let value: serde_json::Value = serde_json::from_str(json)?;
         if !value.is_object() {
             return Err(serde::de::Error::custom("install metadata is not a JSON object"));
         }
-        serde_json::from_value(value)
+        Self::deserialize(value)
     }
 }
 

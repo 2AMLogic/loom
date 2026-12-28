@@ -21,7 +21,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::fleet_sync::git_spawn_log::{memory_config_for, run_logged};
 use crate::init::payload::linked_roots::LinkSeen;
-use crate::install_compat::INSTALL_METADATA_PATH;
+use crate::install_compat::{Version, INSTALL_METADATA_PATH};
 use crate::proc_exec::Completion;
 
 /// Local plumbing: no network, small output.
@@ -368,20 +368,28 @@ pub(super) fn past_resyncs(root: &Path, commit: &str) -> Result<Vec<PastResync>>
     Ok(out.split('\u{1e}').filter_map(parse_past_resync).collect())
 }
 
+fn trailer(body: &str, key: &str) -> Option<String> {
+    body.lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// A retained branch can carry a different repair than the one just built.
+/// Read only its floor trailer, never copy an arbitrary commit body to the PR.
+pub(super) fn proposed_floor(root: &Path, commit: &str) -> Result<Option<String>> {
+    let body = ok(root, root, &["show", "-s", "--format=%B", commit, "--"], QUICK)?;
+    Ok(trailer(&body, TRAILER_FLOOR).filter(|floor| Version::parse(floor).is_some()))
+}
+
 fn parse_past_resync(record: &str) -> Option<PastResync> {
     let (commit, body) = record.split_once('\u{1f}')?;
-    let trailer = |key: &str| {
-        body.lines()
-            .filter_map(|line| line.split_once(": "))
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
     Some(PastResync {
         commit: commit.trim().to_string(),
-        version: trailer(TRAILER_VERSION)?,
-        host: trailer(TRAILER_HOST).unwrap_or_else(|| "an unnamed host".to_string()),
-        floor: trailer(TRAILER_FLOOR).is_some(),
+        version: trailer(body, TRAILER_VERSION)?,
+        host: trailer(body, TRAILER_HOST).unwrap_or_else(|| "an unnamed host".to_string()),
+        floor: trailer(body, TRAILER_FLOOR).is_some(),
     })
 }
 

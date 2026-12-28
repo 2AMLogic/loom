@@ -128,6 +128,7 @@ use super::file_ops::force_merge_dir_with_report_filtered;
 use super::repo_owned::OwnershipBoundary;
 use super::scaffolding::{load_internal_skip_list, AGENTS_HOOKS_JSON_REL};
 use super::{install_payload_files, is_transient_artifact, InitReport, LOOM_TREE_SCAFFOLDED_FILES};
+use crate::fs_util::write_atomic_in_existing_dir;
 use crate::install_compat::{
     classify, floor_owed, Compat, DaemonCompat, InstallMeta, Version, INSTALL_METADATA_PATH,
     REQUIRES_DAEMON,
@@ -592,8 +593,10 @@ pub fn resync_gate(
 /// The refusal: unparseable metadata, anything [`resync_gate`] refuses, or a
 /// pending resync this daemon cannot be ordered at or above.
 pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncRefusal> {
-    let installed =
-        InstallMeta::parse(raw).map_err(|e| ResyncRefusal::UnreadableMetadata(e.to_string()))?;
+    let metadata = serde_json::from_str::<Value>(raw)
+        .map_err(|e| ResyncRefusal::UnreadableMetadata(e.to_string()))?;
+    let installed = InstallMeta::from_value(&metadata)
+        .map_err(|e| ResyncRefusal::UnreadableMetadata(e.to_string()))?;
     if let Some(linked) = linked_roots::LinkedInstall::from_metadata(raw) {
         return Err(ResyncRefusal::Linked {
             layout: linked.layout_version,
@@ -601,11 +604,8 @@ pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncR
         });
     }
     let compat = resync_gate(&installed, daemon)?;
-    let pending = serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|v| v.get(PENDING_KEY).cloned());
-    match pending {
-        None | Some(Value::Null) => Ok(compat),
+    match pending_resync(&metadata) {
+        None => Ok(compat),
         Some(Value::String(s)) => match Version::parse(&s) {
             Some(v) if v > daemon.running => Err(ResyncRefusal::PendingAheadOfDaemon {
                 pending: v,
@@ -614,7 +614,7 @@ pub fn gate_metadata(raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncR
             Some(_) => Ok(compat),
             None => Err(ResyncRefusal::UnrecognizedVersion {
                 field: PENDING_KEY,
-                value: s,
+                value: s.clone(),
             }),
         },
         Some(other) => Err(ResyncRefusal::UnrecognizedVersion {
@@ -728,6 +728,10 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             .iter()
             .any(|name| ownership.is_declared_repo_owned(name))
     });
+    let metadata = fs::read_to_string(dest.join(INSTALL_METADATA_PATH))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_default();
     let mut diff = PayloadDiff {
         added: Vec::new(),
         changed: Vec::new(),
@@ -735,7 +739,8 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
         stale: Vec::new(),
         // A stamp held back for an unreachable payload tree is owed once
         // nothing is held any more, even if no file differs by then.
-        stamp_pending: resync_is_pending(dest) || (held.is_empty() && stamp_is_held(dest)),
+        stamp_pending: pending_resync(&metadata).is_some()
+            || (held.is_empty() && metadata.get(HELD_KEY).is_some()),
         // Set below, once the file diff is known.
         floor: None,
         stamp: payload.stamp().clone(),
@@ -775,9 +780,10 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
             _ => {}
         }
     }
-    diff.stale = stale_manifest_entries(dest, &roots, &staged, &installed, &excluded, &ownership);
+    diff.stale =
+        stale_manifest_entries(&metadata, &roots, &staged, &installed, &excluded, &ownership);
     relocate_aliases(&mut diff)?;
-    diff.floor = floor_owed_at(dest, &diff);
+    diff.floor = floor_owed_at(&metadata, &diff);
     Ok(diff)
 }
 
@@ -786,13 +792,12 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
 /// file differs (the re-stamp raises the floor then), a payload tree is
 /// held (the files behind it are not known to match), the metadata does not
 /// parse (the gate refuses it), or the stamp's own floor is not a version.
-fn floor_owed_at(dest: &Path, diff: &PayloadDiff) -> Option<Version> {
+fn floor_owed_at(metadata: &Value, diff: &PayloadDiff) -> Option<Version> {
     if !diff.matches_payload() {
         return None;
     }
     let payload = Version::parse(&diff.stamp.requires_daemon)?;
-    let raw = fs::read_to_string(dest.join(INSTALL_METADATA_PATH)).ok()?;
-    let recorded = InstallMeta::parse(&raw).ok()?.requires_daemon;
+    let recorded = InstallMeta::from_value(metadata).ok()?.requires_daemon;
     floor_owed(recorded.as_deref(), payload)
 }
 
@@ -826,20 +831,14 @@ fn floor_owed_at(dest: &Path, diff: &PayloadDiff) -> Option<Version> {
 /// so an entry is only ever compared, as a string, against paths already
 /// resolved. A value that is not a string is not an entry, and stays.
 fn stale_manifest_entries(
-    dest: &Path,
+    metadata: &Value,
     roots: &[String],
     staged: &BTreeMap<String, PathBuf>,
     installed: &BTreeMap<String, PathBuf>,
     skipped: &[String],
     ownership: &OwnershipBoundary,
 ) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(dest.join(INSTALL_METADATA_PATH)) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(list) = value.get("installed_files").and_then(Value::as_array) else {
+    let Some(list) = metadata.get("installed_files").and_then(Value::as_array) else {
         return Vec::new();
     };
     let under_root = |p: &str| {
@@ -921,6 +920,11 @@ pub fn apply(dest: &Path, diff: &PayloadDiff) -> Result<ResyncOutcome> {
     if diff.is_empty() {
         return Ok(ResyncOutcome::Unchanged);
     }
+    // Lock the directory, which survives a metadata rename. All writers
+    // must recheck the gate and compare floors while holding the same lock,
+    // including across the pending marker and the final stamp.
+    let workspace = fs::File::open(dest).context("open workspace for resync lock")?;
+    workspace.lock().context("lock workspace for resync")?;
     if let Err(refusal) = gate_workspace(dest, &diff.stamp) {
         log::warn!("resync: {}: refused, nothing written: {refusal}", dest.display());
         return Ok(ResyncOutcome::Refused(refusal));
@@ -1261,20 +1265,10 @@ fn prune_empty_parents(dest: &Path, rel: &str) {
 /// is the version that resync was installing; [`gate_metadata`] reads it.
 const PENDING_KEY: &str = "resync_pending";
 
-/// The workspace's metadata records a stamp held back for an unreachable
-/// payload tree (#11426).
-fn stamp_is_held(dest: &Path) -> bool {
-    fs::read_to_string(dest.join(INSTALL_METADATA_PATH))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|v| v.get(HELD_KEY).is_some())
-}
-
-fn resync_is_pending(dest: &Path) -> bool {
-    fs::read_to_string(dest.join(INSTALL_METADATA_PATH))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|v| v.get(PENDING_KEY).is_some())
+/// A missing or null marker means the resync is complete. The gate checks
+/// every other value, including malformed ones, before allowing recovery.
+pub(crate) fn pending_resync(metadata: &Value) -> Option<&Value> {
+    metadata.get(PENDING_KEY).filter(|value| !value.is_null())
 }
 
 /// Rewrite the metadata object in place (sibling temp file, then rename),
@@ -1295,11 +1289,7 @@ fn edit_metadata<T>(
     };
     let mut out = serde_json::to_string_pretty(&value)?;
     out.push('\n');
-    let tmp = path.with_extension("json.loom-resync.tmp");
-    fs::write(&tmp, out)?;
-    fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
+    write_atomic_in_existing_dir(&path, out.as_bytes(), Default::default())?;
     Ok(Some(result))
 }
 

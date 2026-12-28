@@ -812,6 +812,26 @@ fn an_empty_diff_is_w0_whatever_the_version_stamp_says() {
     }
 }
 
+#[test]
+fn a_null_pending_marker_on_matching_files_makes_no_claim_or_commit() {
+    let fx = Fixture::new(Seed {
+        version: "0.19.800",
+        ..copied(Some(REQUIRED))
+    });
+    fx.push_from_seed("clear the pending marker", |seed| {
+        let mut meta = origin_metadata(&fx);
+        meta["resync_pending"] = serde_json::Value::Null;
+        write(&seed.join(INSTALL_METADATA_PATH), &meta.to_string());
+    });
+    let host = Host::new(&fx, "host-a");
+    let before = fx.origin_head();
+    let pass = host.pass();
+    assert_eq!(only(&pass).state, WState::W0);
+    assert!(fx.forge.calls.borrow().is_empty(), "no claim");
+    assert_eq!(fx.origin_head(), before);
+    assert_eq!(origin_metadata(&fx)["loom_version"], "0.19.800");
+}
+
 // ----------------------------------------------------------------------------
 // The floor travels with the files (#17974)
 // ----------------------------------------------------------------------------
@@ -1313,6 +1333,49 @@ fn a_refused_default_branch_gets_a_resync_pull_request_once() {
     assert_eq!(fx.forge.pulls.borrow().len(), 1);
     assert_eq!(git(&fx.origin, &["rev-parse", &format!("refs/heads/{branch}")]), pushed);
     assert!(again.alerts.is_empty(), "alerted once per repo");
+}
+
+#[test]
+fn a_squashed_floor_pull_request_leaves_the_file_resync_available() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let pass = host.pass();
+    assert!(reason(only(&pass)).contains("resync pull request open: #1 "));
+    let pulls = fx.forge.pulls.borrow();
+    let (branch, pr) = &pulls[0];
+    let message = format!("{}\n\n{}", pr["title"].as_str().unwrap(), pr["body"].as_str().unwrap());
+
+    // Land exactly what the forge would squash from the PR title and body.
+    git(&fx.seed, &["fetch", "origin", branch]);
+    git(&fx.seed, &["merge", "--squash", "FETCH_HEAD"]);
+    git(&fx.seed, &["commit", "-m", &message]);
+    git(&fx.origin, &["config", "core.hooksPath", "/dev/null"]);
+    git(&fx.seed, &["push", "origin", "main"]);
+    assert_eq!(origin_metadata(&fx)["requires_daemon"], REQUIRED);
+    fx.push_from_seed("edit a script", |seed| {
+        write(&seed.join(".loom/scripts/a.sh"), "#!/bin/sh\necho edited\n");
+    });
+
+    let fresh = Host::new(&fx, "host-b");
+    let pass = fresh.pass();
+    assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
+    assert_eq!(fx.origin_file(".loom/scripts/a.sh"), "#!/bin/sh\necho new");
+}
+
+#[test]
+fn a_retained_floor_commit_keeps_its_trailer_in_the_pull_request() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    refuse_main_only(&fx);
+    fx.forge
+        .fault("POST repos/acme/app/pulls", Fault::Status(503));
+    let first = Host::new(&fx, "host-a");
+    assert!(reason(only(&first.pass())).contains("opening the PR: HTTP 503"));
+    let second = Host::new(&fx, "host-b");
+    assert!(reason(only(&second.pass())).contains("resync pull request open: #1 "));
+    let pulls = fx.forge.pulls.borrow();
+    let body = pulls[0].1["body"].as_str().unwrap();
+    assert!(body.contains(&format!("Loom-Resync-Floor: {REQUIRED}")), "{body}");
 }
 
 #[test]

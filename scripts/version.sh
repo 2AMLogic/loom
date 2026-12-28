@@ -45,54 +45,31 @@ VERSION_FILES=(
 # VERSION_FILES. Of its fields, `version.sh check` compares only `loom_version`
 # with the package version. version-check-gate.sh uses that same check.
 #
-# The daemon skips its own source repo during workspace resync. At release
-# time, set_version() writes `loom_version` and raises `requires_daemon`
-# to the shipped REQUIRES_DAEMON when the recorded floor is missing or lower
-# (#17974). A stale floor can therefore pass the version check before a bump.
+# The fleet publisher accepts only a change to the loom_version value
+# here. A PR raising REQUIRES_DAEMON raises the source stamp's floor in
+# that same PR (#17966), which the install_compat tests check separately.
 #
 # Resync maintains the other fields, including `loom_commit` and `last_resync`.
 # Hand edits to them can be lost on rebase under the file's `merge=ours`
 # driver (see .gitattributes and #7359).
 INSTALL_METADATA_FILE="$REPO_ROOT/.loom/install-metadata.json"
 
-# The one line of the daemon source that names the floor, as the installer
-# and resync-installed.sh read it.
-REQUIRES_DAEMON_SOURCE="$REPO_ROOT/loom-daemon/src/install_compat.rs"
-
-# The shipped floor, or empty when the source line is not where it is read
-# from (renamed constant, a different shape): callers treat that as "leave
-# the stamp alone".
-requires_daemon_from_source() {
-  sed -n 's/^pub const REQUIRES_DAEMON: &str = "\([0-9][0-9.]*\)";$/\1/p' \
-    "$REQUIRES_DAEMON_SOURCE" 2>/dev/null | head -1
-}
-
-# The requires_daemon this repo's stamp should carry after a bump (#17974):
-# the shipped one when the recorded floor is absent or below it, and nothing
-# when the recorded one already covers it (never lowered) or the constant
-# cannot be read (a release is not blocked over this field). Prints it, or
-# an empty line. Never fails.
-requires_daemon_to_write() {
-  local shipped
-  shipped="$(requires_daemon_from_source || true)"
-  [[ -n "$shipped" ]] || return 0
-  jq -r --arg shipped "$shipped" '
-    # Match install_compat::Version::parse. Use digit count and text for
-    # each component because jq numbers cannot represent all u64 values.
-    def release:
-      strings
-      | "[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]" as $space
-      | gsub("\\A" + $space + "+|" + $space + "+\\z"; "")
-      | sub("\\Av"; "")
-      | select(test("\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z"))
-      | split(".")
-      | map(sub("\\A0+"; "") | [length, .])
-      | select(all(.[]; . <= [20, "18446744073709551615"]));
-    ($shipped | release) as $required
-    | ([.requires_daemon | release][0]) as $recorded
-    | select($recorded == null or $recorded < $required)
-    | $shipped
-  ' "$INSTALL_METADATA_FILE" 2>/dev/null || true
+# The publisher compares bytes outside the version site. Keep the original
+# formatting, including whitespace and order, and verify the edit against
+# the parsed top-level field before replacing the file.
+set_json_version() {
+  local file="$1" field="$2" version="$3" tmp
+  tmp=$(mktemp)
+  if ! jq -Rsje --arg key "$field" --arg v "$version" '
+    (fromjson | .[$key] = $v) as $expected
+    | sub("(?<prefix>\"" + $key + "\"\\s*:\\s*\")[^\"]*\""; .prefix + $v + "\"")
+    | select(fromjson == $expected)
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    echo "ERROR: cannot update $field in $file" >&2
+    return 1
+  fi
+  mv "$tmp" "$file"
 }
 
 get_version() {
@@ -210,12 +187,8 @@ set_version() {
   echo "Updating version: $old_version → $new_version"
   echo ""
 
-  # JSON files - use jq for clean updates
   for file in package.json mcp-loom/package.json; do
-    local tmp
-    tmp=$(mktemp)
-    jq --arg v "$new_version" '.version = $v' "$REPO_ROOT/$file" > "$tmp"
-    mv "$tmp" "$REPO_ROOT/$file"
+    set_json_version "$REPO_ROOT/$file" version "$new_version"
     echo "  Updated $file"
   done
 
@@ -242,17 +215,8 @@ set_version() {
   echo "  Updated VERSION"
 
   if [ -f "$INSTALL_METADATA_FILE" ]; then
-    local meta_tmp floor
-    floor="$(requires_daemon_to_write)"
-    meta_tmp=$(mktemp)
-    jq --arg v "$new_version" --arg r "$floor" \
-      '.loom_version = $v | if $r == "" then . else .requires_daemon = $r end' \
-      "$INSTALL_METADATA_FILE" > "$meta_tmp"
-    mv "$meta_tmp" "$INSTALL_METADATA_FILE"
+    set_json_version "$INSTALL_METADATA_FILE" loom_version "$new_version"
     echo "  Updated .loom/install-metadata.json"
-    if [ -n "$floor" ]; then
-      echo "    requires_daemon raised to $floor (REQUIRES_DAEMON, #17974)"
-    fi
   fi
 
   # Cargo.lock — stderr is deliberately NOT swallowed (a prior `2>/dev/null`

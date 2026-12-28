@@ -54,7 +54,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{git, Env, LazyPayload, Memory, NotCurrent, WState, WorkspaceReport};
 use crate::init::payload::linked_roots::LinkedInstall;
-use crate::init::payload::{gate_metadata, materialize_with, ResyncRefusal};
+use crate::init::payload::{gate_metadata, materialize_with, pending_resync, ResyncRefusal};
 use crate::install_compat::{
     Compat, DaemonCompat, InstallMeta, Version, INSTALL_METADATA_PATH, SUPPORTS_INSTALLED,
 };
@@ -381,10 +381,9 @@ fn judged(judge: &Judge<'_>, raw: &str, diff_stale: Option<bool>) -> Finding {
 
 /// The release an interrupted resync was heading for, if the metadata records
 /// one (`resync_pending` present and not null).
-fn pending_resync(raw: &str) -> Option<String> {
+fn pending_version(raw: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    match value.get("resync_pending")? {
-        serde_json::Value::Null => None,
+    match pending_resync(&value)? {
         serde_json::Value::String(s) => Some(s.clone()),
         other => Some(other.to_string()),
     }
@@ -421,7 +420,7 @@ fn checkout(
     let daemon = judge.daemon();
     // A half-applied resync is held whatever its versions say: the stamp is
     // written last, so it still names the old release (#11109).
-    if let Some(pending) = pending_resync(&raw) {
+    if let Some(pending) = pending_version(&raw) {
         // A newer stamp (`RepoAheadOfDaemon`) is held too: `gate_metadata`
         // returns it before it looks at the pending key, and the refusal
         // alone maps to Clear. Other refusals keep their own verdicts.

@@ -261,6 +261,22 @@ pub struct WorkspaceReport {
     pub floor: Option<Version>,
 }
 
+impl WorkspaceReport {
+    /// Keep dispatch's view of the stamp tied to the same read as the gate.
+    fn gate(&mut self, raw: &str, daemon: &DaemonCompat) -> Result<Compat, ResyncRefusal> {
+        let meta = InstallMeta::parse(raw).unwrap_or_default();
+        self.installed = meta.loom_version;
+        self.requires_daemon = meta.requires_daemon;
+        gate_metadata(raw, daemon)
+    }
+
+    fn refuse(&mut self, refusal: ResyncRefusal) {
+        (self.state, self.reason) = refused(&refusal);
+        self.refusal = Some(refusal);
+        self.floor = None;
+    }
+}
+
 /// A failure that needs a person: published on [`ALERT_TOPIC`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1120,11 +1136,7 @@ fn evaluate(
         report.reason = Some("Loom is not installed on the default branch".to_string());
         return Ok(true);
     };
-    if let Ok(meta) = InstallMeta::parse(&raw) {
-        report.installed = meta.loom_version;
-        report.requires_daemon = meta.requires_daemon;
-    }
-    let gated = gate_metadata(&raw, &daemon(env));
+    let gated = report.gate(&raw, &daemon(env));
     // A linked consumer (#16389, #16392). The pure gate read its marker; its
     // links are `commit`'s, which only this caller can see.
     let gated = match gated {
@@ -1139,8 +1151,7 @@ fn evaluate(
             return Err(anyhow!("install metadata on origin/{branch} is unreadable: {e}"));
         }
         Err(refusal) => {
-            (report.state, report.reason) = refused(&refusal);
-            report.refusal = Some(refusal);
+            report.refuse(refusal);
             return Ok(true);
         }
     };
