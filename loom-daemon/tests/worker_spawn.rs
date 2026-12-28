@@ -450,6 +450,7 @@ fn ephemeral_doctors_reach_the_image_cli_with_a_host_only_observer() {
     symlink(env!("CARGO_BIN_EXE_loom-daemon"), image.join("loom-daemon")).unwrap();
     symlink(fixture(), image.join("opencode")).unwrap();
     symlink(fixture(), image.join("claude")).unwrap();
+    exec_support::write_executable(&image.join("gh"), "#!/bin/sh\nexit 1\n");
     let docker = root.join("host/docker");
     exec_support::write_executable(
         &docker,
@@ -460,6 +461,8 @@ while [[ "$1" != fixture:image ]]; do
     if [[ "$1" == -e ]]; then
         shift
         case "$1" in
+            # Map the image's entire home into the temporary filesystem.
+            *=/home/loom|*=/home/loom/*) vars+=("${1%%=*}=$HOME${1#*=/home/loom}") ;;
             *=*) vars+=("$1") ;;
             *) vars+=("$1=${!1-}") ;;
         esac
@@ -467,10 +470,7 @@ while [[ "$1" != fixture:image ]]; do
     shift
 done
 shift
-# Keep image-local writable directories under the fixture's HOME.
-exec env -i "${vars[@]}" HOME="$HOME" XDG_DATA_HOME="$HOME/data" \
-    XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state" \
-    PATH="$IMAGE_BIN:/usr/bin:/bin" FIXTURE_VERSION=1.18.31 "$@"
+exec env -i "${vars[@]}" PATH="$IMAGE_BIN:/usr/bin:/bin" FIXTURE_VERSION=1.18.31 "$@"
 "#,
     );
 
