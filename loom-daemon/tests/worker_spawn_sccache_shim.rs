@@ -252,6 +252,7 @@ fn a_lazy_server_finishes_a_siblings_compile_after_the_starting_scope_stops() {
     // any cache on the test host. The preflight returns before the first
     // compile, as if the server had already idled out.
     assert!(Command::new("rustc")
+        .arg("--edition=2021")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sccache_server.rs"))
         .arg("-o")
         .arg(&wrapper)
