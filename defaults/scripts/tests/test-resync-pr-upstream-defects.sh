@@ -1942,7 +1942,7 @@ chmod +x "$WORKDIR/bin-scope/gh"
 # The final bound check (run above) passes its input through.
 recipe_scope() (
     # shellcheck disable=SC2030,SC2031
-    export PATH="$WORKDIR/bin-scope:$PATH" PR_NUMBER=1 REL DIFF_BASE TARGET HEAD_SHA= BASE_REF=
+    export PATH="$WORKDIR/bin-scope:$PATH" PR_NUMBER=1 REL DIFF_BASE TARGET HEAD_SHA='' BASE_REF=''
     export STUB_CF="$1" STUB_CF_RC="$2" STUB_FILES="$3" STUB_FILES_RC="$4"
     resync_pr_scope_bound() { cat; }
     cd "$HEADROOT" && TARGET="$(git rev-parse HEAD)" && eval "$RECIPE_SCOPE"
