@@ -15,6 +15,7 @@ mod opencode;
 mod owner;
 pub mod posture;
 pub mod refusal;
+pub(crate) mod seat_target;
 mod seat_timing;
 #[cfg(target_os = "linux")]
 mod worker;

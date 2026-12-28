@@ -544,7 +544,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   reason in the reclaim pass's preserved list. Each freed target is one
   `reaper.removal` span (`kind = "target"`, path `<checkout>/target`) and is
   counted with scratch. Other target names, `target/<triple>/`, and the shared
-  `/workspace/cache/target` are left alone.
+  `/workspace/cache/target` are left alone. The shared target is bounded at
+  each step's end instead (#18035): see "Per-step scratch and step-end
+  removal" in [`daemon-reference.md`](daemon-reference.md).
 - **Unrecorded checkouts** (#17848). A checkout a session left under `work/`
   with no identity record, or under a name that cannot have one, is left in
   place with every worktree it registers, and the rest of the seat is still

@@ -1313,6 +1313,20 @@ impl SweepRegistry {
                 .into(),
             );
         }
+        // #18035: what the step-end pass is removing. After every other
+        // attribute, so the wait for it delays nothing else.
+        if let Some(bytes) =
+            crate::run_target_dir::sweep_end::take_step_bytes(&self.config.workspace_root, sweep_id)
+        {
+            for (key, value) in [
+                ("loom.step.reclaimed.run_target_bytes", bytes.run_target_bytes),
+                ("loom.step.reclaimed.scratch_bytes", bytes.scratch_bytes),
+            ] {
+                if let Some(value) = value {
+                    close.insert(key.into(), value.to_string());
+                }
+            }
+        }
         let close_for_stderr = (failed && roll_stopped.is_none()).then(|| close.clone());
         let trace_context = self.close_step_span_with_roll(
             sweep_id,

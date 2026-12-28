@@ -54,6 +54,10 @@ use crate::proc_exec::Completion;
 /// `loom-write-scope` directories were observed untracked, refusing the seat
 /// as dirty. Every resolver through this function stays absolute; a relative
 /// value reads as unset.
+///
+/// Inside an agent step whose `TMPDIR` is its own scratch directory
+/// ([`crate::step_scratch`]), this is the host's base instead: what lives here
+/// is shared across steps and must outlive the step's scratch.
 pub(crate) fn host_tmp_base() -> PathBuf {
     #[cfg(test)]
     {
@@ -62,7 +66,17 @@ pub(crate) fn host_tmp_base() -> PathBuf {
             return host_tmp_base_from(Some(&dir));
         }
     }
-    host_tmp_base_from(std::env::var("TMPDIR").ok().as_deref())
+    let var = |name: &str| std::env::var(name).ok();
+    let (tmpdir, step, host) = (
+        var("TMPDIR"),
+        var(crate::step_scratch::DIR_ENV),
+        var(crate::step_scratch::HOST_TMPDIR_ENV),
+    );
+    host_tmp_base_from(crate::step_scratch::effective_tmpdir(
+        tmpdir.as_deref(),
+        step.as_deref(),
+        host.as_deref(),
+    ))
 }
 
 // Test builds only: THIS thread's stand-in for the process `TMPDIR`, which

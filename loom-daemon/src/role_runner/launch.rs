@@ -465,6 +465,9 @@ pub(super) fn run_role_with_timeout(
     // pid is the group id.
     #[cfg(unix)]
     run_target.watch_process_group(pid);
+    // #18035: and its scratch dir. Declared before the residue teardown below,
+    // so this drops after it.
+    let _scratch = crate::run_target_dir::sweep_end::ScratchAtEnd::new(workspace_root, &item, pid);
     // #8555: hand this tick's metered backstop slot (the one `runtime_preflight`
     // took, carried here by value) to the child that will spend it. No-op when
     // no ceiling is configured or the tick did not fall through to a governed
