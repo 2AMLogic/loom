@@ -1730,6 +1730,7 @@
         "pulls": [
           {
             "number": 531,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -1778,6 +1779,7 @@
         "pulls": [
           {
             "number": 532,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2324,6 +2326,7 @@
         "pulls": [
           {
             "number": 901,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2481,6 +2484,7 @@
         "pulls": [
           {
             "number": 904,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2520,6 +2524,7 @@
         "pulls": [
           {
             "number": 905,
+            "head_ref": "topic",
             "labels": [
               "loom:review-requested"
             ],
@@ -2567,6 +2572,7 @@
         "pulls": [
           {
             "number": 925,
+            "head_ref": "topic",
             "labels": [
               "loom:pr"
             ],

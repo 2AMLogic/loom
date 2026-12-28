@@ -110,6 +110,11 @@ around the hold still pass the review: the PR's own hold, `loom:frozen` on
 any linked issue, the hard exclusion, the host skip and claims. A hold on
 the issue itself keeps its Builder step passed, as before.
 
+A PR read from the issue listing alone has no head branch, so it may join an
+issue its body never names. While any open issue in the repo is
+`loom:frozen` or operator-held, no step is offered for it
+(`operator_link_unverified`).
+
 A gated review or changes-requested PR uses its own PR number in
 `eta.dispatch_state`, and so does a PR a linked hold passes, whatever its
 stage. For `exclusion=operator` and `exclusion=operator_link_unverified`,

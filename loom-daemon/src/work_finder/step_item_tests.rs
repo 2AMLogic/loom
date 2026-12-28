@@ -761,7 +761,11 @@ fn held_non_closing_link_waits_for_branch_metadata() {
     let held = classify(&inputs).remove(0);
     assert_eq!(held.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
     assert_eq!(held.operator_hold_issue, Some(9));
+    // With no head branch at all, another hidden link cannot be ruled out.
     inputs.pulls[0].labels = labels(&["loom:review-requested"]);
+    let blind = classify(&inputs).remove(0);
+    assert_eq!(blind.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified));
+    inputs.pulls[0].head_ref = Some("topic".into());
     let review = classify(&inputs).remove(0);
     assert_eq!(review.step(), Some(Step::Judge));
     assert_eq!(review.operator_hold_issue, None);
@@ -923,6 +927,7 @@ fn the_gates_around_a_linked_hold_still_pass_the_review_it_admits() {
                 number: 400,
                 labels: labels(pr),
                 body: Some(body),
+                head_ref: Some("topic".into()),
                 same_repo: true,
                 ..PullInput::default()
             }],
@@ -1020,6 +1025,7 @@ fn a_linked_hold_leaves_the_second_judge_and_passes_the_re_evaluation() {
             number: 20,
             labels: labels(&[APPROVED, "loom:blocked"]),
             body: Some("Closes #21".into()),
+            head_ref: Some("topic".into()),
             same_repo: true,
             markers: m,
             ..PullInput::default()

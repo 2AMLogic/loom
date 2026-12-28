@@ -1587,6 +1587,7 @@ mod held_at_head {
                 row(42, issue_labels, "", false),
             ];
             let mut pulls = vec![pull_from_row(&rows[0], second_review_markers())];
+            pulls[0].head_ref = Some("topic".into());
             pulls[0].linkage_unverified = unverified;
             let mut inputs = build_inputs(
                 &rows,
@@ -1618,6 +1619,38 @@ mod held_at_head {
                 let item = classified(false, body, unverified, live);
                 assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{body}");
             }
+        }
+    }
+
+    /// #18005: a row-only PR's branch may join a held or frozen issue its body
+    /// never names, so it is offered no step while one is open.
+    #[test]
+    fn a_row_only_pr_waits_while_a_hidden_link_could_hold_it() {
+        let classified = |label: &str, body: &str, other: &[u32]| {
+            let mut rows = vec![
+                row(100, &[label], body, true),
+                row(42, &["loom:operator"], "", false),
+            ];
+            rows.extend(other.iter().map(|&n| row(n, &["loom:frozen"], "", false)));
+            let pulls = vec![pull_from_row(&rows[0], PullMarkers::default())];
+            let inputs = build_inputs(
+                &rows,
+                pulls,
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            );
+            step_item::classify(&inputs)
+                .into_iter()
+                .find(|i| i.pr == Some(100))
+                .unwrap()
+        };
+        for (label, body, frozen) in [
+            ("loom:pr", "", &[][..]),
+            ("loom:review-requested", "Part of #42", &[43][..]),
+        ] {
+            let item = classified(label, body, frozen);
+            assert_eq!(item.verdict, Verdict::Pass(PassReason::OperatorLinkUnverified), "{item:?}");
         }
     }
 

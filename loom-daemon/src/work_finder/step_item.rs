@@ -1048,7 +1048,13 @@ fn classify_item(
     // decision from them. The table's answer says whether this item's step is
     // one, so it runs first; a gate ahead of the linked hold still passes it.
     let decided = decide(issue, pr, &issue_labels, &pr_labels, shared, inputs);
-    let review_step = matches!(decided.1, Verdict::Step(Step::Judge | Step::Doctor));
+    // The captain offers an unread stacked repair as a provisional Doctor step,
+    // so a linked hold must leave that reason in place.
+    let review_step = matches!(
+        decided.1,
+        Verdict::Step(Step::Judge | Step::Doctor)
+            | Verdict::Pass(PassReason::OrphanStackMarkersUnknown)
+    );
     let (state, verdict) = match linked_labels.label_pass(
         &pr_labels,
         direct_operator_hold,
@@ -1059,6 +1065,19 @@ fn classify_item(
     ) {
         Some((state, reason)) => (state, Verdict::Pass(reason)),
         None => decided,
+    };
+    // Without its head branch a PR may join an issue its body never names, so
+    // no step is offered while any open issue is frozen or operator-held.
+    let (state, verdict) = match verdict {
+        Verdict::Step(_)
+            if pr.is_some_and(|p| p.head_ref.is_none())
+                && inputs.issues.iter().any(|i| {
+                    super::is_operator_hold(&i.labels) || has(&canonical_labels(&i.labels), FROZEN)
+                }) =>
+        {
+            (ItemState::Operator, Verdict::Pass(PassReason::OperatorLinkUnverified))
+        }
+        _ => (state, verdict),
     };
     let lane = match verdict {
         Verdict::Step(Step::Builder) if state == ItemState::Blocked => Lane::Capability,
