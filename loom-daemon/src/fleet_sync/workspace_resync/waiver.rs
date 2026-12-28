@@ -525,6 +525,16 @@ pub trait Source {
     /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
     /// that path. `Err` on any other failure.
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// [`Source::repo_blob`] for a hook script: parent directory links inside
+    /// the commit are followed, the leaf is not (a linked leaf yields the
+    /// link's own blob).
+    fn hook_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        self.repo_blob(path, sha)
+    }
+    /// [`Source::repo_mode`] with parent directory links followed likewise.
+    fn hook_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        self.repo_mode(path, sha)
+    }
 }
 
 /// What the proof concluded.
@@ -588,6 +598,26 @@ fn pinned(entries: &[String], path: &str) -> bool {
     })
 }
 
+/// The installer's exact pin semantics (`is_ignored()` in `resync-installed.sh`),
+/// used where a pin *admits* a differing file, over the pin file's `text`:
+/// unlike `pinned`, no alias widening, so `loom/hooks/x.sh` does not pin
+/// `.loom/hooks/x.sh`, and `.loom/.loom/hooks/x.sh` does not either. Only
+/// ASCII whitespace is trimmed: which other spaces the installer trims depends
+/// on its release and locale, so an entry padded with one proves nothing.
+fn pinned_exact(text: &str, path: &str) -> bool {
+    let rel = path.strip_prefix(".loom/").unwrap_or(path);
+    text.lines().any(|raw| {
+        let entry = raw.split('#').next().unwrap_or("");
+        let line = entry.trim_matches(|c| matches!(c, '\t'..='\r' | ' '));
+        let dotless = line.strip_prefix("./").unwrap_or(line);
+        let normalized = dotless.strip_prefix(".loom/").unwrap_or(dotless);
+        !line.is_empty()
+            && (line == rel
+                || dotless == path
+                || (normalized != line && normalized.contains('/') && normalized == rel))
+    })
+}
+
 fn no(why: impl Into<String>) -> Verdict {
     Verdict::NotEligible(why.into())
 }
@@ -641,10 +671,11 @@ fn defaults_hook(name: &str) -> String {
 /// `ensure_project_hook_wiring`, and `hook_wiring::wire` is its daemon-side
 /// copy (a drift test keeps them equal), so the proof recomputes the head
 /// from the base with it and compares the two as JSON. Only scripts present
-/// at the head and byte-identical to the tag's `defaults/hooks/` are wired
-/// into that expectation, so a resync that wires anything else, or carries
-/// any other difference — a repo-owned hook, a changed command, a permission
-/// entry, a hand-edited timeout — does not match. No command is matched by
+/// at the head and byte-identical to the tag's `defaults/hooks/`, or pinned in
+/// `.loom/resync-ignore` (#17157), are wired into that expectation, so a
+/// resync that wires anything else, or carries any other difference — an
+/// unpinned repo-owned hook, a changed command, a permission entry, a
+/// hand-edited timeout — does not match. No command is matched by
 /// shape. An unreadable input or a parse failure is `Err` too: the caller
 /// holds the PR.
 ///
@@ -674,7 +705,7 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     // Absent, an entry runs its script directly (checked below); present, the
     // launcher every entry routes through must be the tag's.
     if let Some(sha) = src
-        .repo_blob(LAUNCHER, head)
+        .hook_blob(LAUNCHER, head)
         .map_err(|e| format!("{LAUNCHER} unreadable at head: {e}"))?
     {
         match src.upstream_blob(Kind::Loom, &defaults_hook("hook-wiring.sh"), tag) {
@@ -687,7 +718,28 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     // so a head this daemon would also write still holds when the release's
     // declaration is absent, unreadable or not a declaration (#16951).
     let declared = declared_wiring(src, tag)?;
-    let expected = expectation(src, head, tag, &declared, &base_text)?;
+    let pin_text = |sha: &str, which: &str| {
+        src.repo_text(crate::resync_pin::IGNORE_FILE, sha)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| format!("{} unreadable at {which}: {e}", crate::resync_pin::IGNORE_FILE))
+    };
+    let pins = pin_text(head, "head")?;
+    // A pin admits a differing hook only if the repo already had it: the pin
+    // file is outside the kept set, so a pin the PR itself adds or edits would
+    // otherwise vouch for its own hook. The installer starting from the base
+    // would not have had that pin.
+    let base_pins = pin_text(base, "base")?;
+    // The installer leaves a pinned settings.json alone, so a change to it is
+    // not the installer's, in either waiver mode. A veto matches leniently.
+    for text in [&pins, &base_pins] {
+        let entries: Vec<String> = crate::resync_pin::pin_entries(text)
+            .map(str::to_owned)
+            .collect();
+        if pinned(&entries, SETTINGS) {
+            return Err(format!("{SETTINGS} is pinned in {}", crate::resync_pin::IGNORE_FILE));
+        }
+    }
+    let expected = expectation(src, head, base, tag, &declared, &base_text, (&pins, &base_pins))?;
     if same_wiring(&head_text, &expected)? {
         return Ok(());
     }
@@ -699,12 +751,14 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
 fn expectation(
     src: &dyn Source,
     head: &str,
+    base_sha: &str,
     tag: &str,
     wiring: &Wiring,
     base: &str,
+    (pins, base_pins): (&str, &str),
 ) -> Result<String, String> {
     use crate::init::hook_wiring::Wired;
-    let verified = verified_scripts(src, head, tag, wiring)?;
+    let verified = verified_scripts(src, head, base_sha, tag, wiring, pins, base_pins)?;
     Ok(match wiring.wire(base, |name| verified.contains(name)) {
         Wired::Unchanged => base.to_string(),
         Wired::Changed(text) => text,
@@ -741,15 +795,22 @@ fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
         .map_err(|why| not(format!("{SOURCE} at {tag} does not declare the hook wiring: {why}")))
 }
 
-/// The hook scripts of `wiring`'s table present at the head whose blob is
-/// the tag's `defaults/hooks/<name>`: the only ones the carve-out vouches
-/// for. An unreadable blob is `Err`; an absent one is simply not verified, as
-/// the installer never wires an absent script.
+/// The hook scripts of `wiring`'s table present at the head that the
+/// carve-out wires into its replay: those whose blob is the tag's
+/// `defaults/hooks/<name>`, and those the repo pins in `.loom/resync-ignore`
+/// at both the base and the head, as a regular file (#17157). A pin is by
+/// construction not the tag's bytes, yet the installer renders an entry from
+/// the hook's event and name alone, so the pin cannot change what it writes.
+/// An absent script is skipped. For a present script, any read failure or
+/// incomplete provenance holds the proof.
 fn verified_scripts<'w>(
     src: &dyn Source,
     head: &str,
+    base_sha: &str,
     tag: &str,
     wiring: &'w Wiring,
+    pins: &str,
+    base_pins: &str,
 ) -> Result<BTreeSet<&'w str>, String> {
     let mut verified = BTreeSet::new();
     for name in wiring.names() {
@@ -758,18 +819,32 @@ fn verified_scripts<'w>(
         }
         let path = format!(".loom/hooks/{name}");
         let Some(sha) = src
-            .repo_blob(&path, head)
+            .hook_blob(&path, head)
             .map_err(|e| format!("{path} unreadable at head: {e}"))?
         else {
             continue;
         };
-        match src.upstream_blob(Kind::Loom, &defaults_hook(name), tag) {
-            Ok(Some(up)) if !up.is_empty() && up == sha => {
-                verified.insert(name);
+        let upstream = defaults_hook(name);
+        let upstream_blob = src
+            .upstream_blob(Kind::Loom, &upstream, tag)
+            .map_err(|e| format!("{upstream} unreadable at {tag}: {e}"))?;
+        if !upstream_blob.is_some_and(|up| !up.is_empty() && up == sha) {
+            // A pin skips installation, so both commits must already have a
+            // regular hook and a pin for it.
+            for (rev, which, pins) in [(base_sha, "base", base_pins), (head, "head", pins)] {
+                let regular = pinned_exact(pins, &path)
+                    && src
+                        .hook_mode(&path, rev)
+                        .map_err(|e| format!("{path} unreadable at {which}: {e}"))?
+                        .is_some_and(|mode| REGULAR.contains(&mode.as_str()));
+                if !regular {
+                    return Err(format!(
+                        "{SETTINGS}: {path} differs from {tag} and lacks a proven regular hook and pin at {which}"
+                    ));
+                }
             }
-            Ok(_) => {}
-            Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
         }
+        verified.insert(name);
     }
     Ok(verified)
 }
@@ -1768,8 +1843,9 @@ pub fn record_comment(
             SETTINGS,
             format!(
                 "`{SETTINGS}` has no `defaults/` counterpart: it was proved by recomputing the \
-                 installer's hook wiring from the base with the tag's `defaults/hooks/` scripts \
-                 and comparing the head with it as JSON, not by blob compare."
+                 installer's hook wiring from the base with the head's `.loom/hooks/` scripts that \
+                 are the tag's `defaults/hooks/` or are pinned in `.loom/resync-ignore`, and \
+                 comparing the head with it as JSON, not by blob compare."
             ),
         ),
         (
