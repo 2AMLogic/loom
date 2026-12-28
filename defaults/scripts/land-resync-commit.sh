@@ -534,13 +534,24 @@ generated_skill_md() {
 # alongside the blob and in the current checkout, where local rules can also
 # apply. Line endings need no rule: a CR is tolerated.
 checkout_keeps_bytes() {
-    local source attrs line
-    for source in --source=HEAD ''; do
-        attrs="$(git -C "$1" check-attr ${source:+"$source"} working-tree-encoding filter -- "$2" 2>/dev/null)" || return 1
-        while IFS= read -r line; do
-            case "$line" in *': unspecified' | *': unset') ;; *) return 1 ;; esac
-        done <<<"$attrs"
-    done
+    local root="$1" commit="$2" attrs scratch
+    local -a query=(working-tree-encoding filter -- "$3")
+    attrs="$(
+        git -C "$root" check-attr "${query[@]}" || exit 1
+        git -C "$root" check-attr --source="$commit" "${query[@]}" 2>/dev/null && exit 0
+        [[ $? -eq 129 ]] || exit 1
+        # Git before 2.40 lacks --source. Read the commit's attributes from
+        # a private index, without running hooks or sharing index state.
+        scratch="$(mktemp -d)" || exit 1
+        [[ "$scratch" == /* ]] || scratch="$PWD/$scratch"
+        trap 'rm -rf -- "$scratch"' EXIT
+        export GIT_INDEX_FILE="$scratch/index"
+        git -C "$root" -c core.hooksPath=/dev/null -c core.splitIndex=false -c core.fsmonitor=false \
+            read-tree "$commit" || exit 1
+        git -C "$root" check-attr --cached "${query[@]}"
+    )" || return 1
+    # Each lookup must report both attributes as unset or unspecified.
+    LC_ALL=C awk '/: (unspecified|unset)$/ { ok++ } END { exit !(NR == 4 && ok == 4) }' <<<"$attrs"
 }
 
 is_agent_skill_resync() {
@@ -569,7 +580,7 @@ is_agent_skill_resync() {
             # Match the exact path even under Bash's nocasematch option.
             [ "${name#loom-}" != "$name" ] && [ "$path" = ".agents/skills/$name/SKILL.md" ] || return 1
             [[ ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
-            checkout_keeps_bytes "$REPO_ROOT" "$path" || return 1
+            checkout_keeps_bytes "$REPO_ROOT" HEAD "$path" || return 1
             # A regular file only: the installer walks no symlink, and a
             # link's blob is its target text, which could pass the proof.
             case "$(git -C "$REPO_ROOT" --literal-pathspecs ls-tree HEAD -- "$path" 2>/dev/null)" in

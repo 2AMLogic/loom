@@ -363,6 +363,28 @@ _resync_generated() {
   '
 }
 
+# Check checkout and committed attributes, as in land-resync-commit.sh.
+_resync_checkout_keeps_bytes() {
+  local root="$1" commit="$2" attrs scratch
+  local -a query=(working-tree-encoding filter -- "$3")
+  attrs="$(
+    git -C "$root" check-attr "${query[@]}" || exit 1
+    git -C "$root" check-attr --source="$commit" "${query[@]}" 2>/dev/null && exit 0
+    [[ $? -eq 129 ]] || exit 1
+    # Git before 2.40 lacks --source. Read the commit's attributes from
+    # a private index, without running hooks or sharing index state.
+    scratch="$(mktemp -d)" || exit 1
+    [[ "$scratch" == /* ]] || scratch="$PWD/$scratch"
+    trap 'rm -rf -- "$scratch"' EXIT
+    export GIT_INDEX_FILE="$scratch/index"
+    git -C "$root" -c core.hooksPath=/dev/null -c core.splitIndex=false -c core.fsmonitor=false \
+      read-tree "$commit" || exit 1
+    git -C "$root" check-attr --cached "${query[@]}"
+  )" || return 1
+  # Each lookup must report both attributes as unset or unspecified.
+  LC_ALL=C awk '/: (unspecified|unset)$/ { ok++ } END { exit !(NR == 4 && ok == 4) }' <<<"$attrs"
+}
+
 # _resync_base_marked <pr-head-checkout> <commit> <path> <path in its skill dir>
 # -- the entry at exactly <path> in <commit> is a regular generated file. The
 # blob is named <commit>:<path>, never a pathspec, which a sibling could match.
@@ -370,13 +392,10 @@ _resync_generated() {
 # in this reviewer's checkout: the installer then read other bytes than the
 # blob's. A rule only the producing clone has is not visible here (#18025).
 _resync_base_marked() {
-  local mode src attrs
+  local mode
   mode="$(_resync_base_mode "$1" "$2" "$3")" || return 1
   case "$mode" in 100644|100755) ;; *) return 1 ;; esac
-  for src in "--source=$2" ''; do
-    attrs="$(git -C "$1" check-attr ${src:+"$src"} working-tree-encoding filter -- "$3" 2>/dev/null)" || return 1
-    printf '%s\n' "$attrs" | grep -qvE ': (unspecified|unset)$' && return 1
-  done
+  _resync_checkout_keeps_bytes "$1" "$2" "$3" || return 1
   (set -o pipefail; git -C "$1" cat-file blob "$2:$3" 2>/dev/null | _resync_generated "$4")
 }
 

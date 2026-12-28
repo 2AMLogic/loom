@@ -1293,6 +1293,31 @@ check_skill_removal "$CLEAN_BASE" yes yes "accepts the skill with only an unrela
 printf '*.md filter=local\n' > "$ENC/.gitattributes"
 check_skill_removal "$CLEAN_BASE" no no "refuses a conversion added only in the worktree"
 
+# Exercise the Git 2.38/2.39 interface even on newer CI hosts. Only the
+# unavailable check-attr option is stubbed; both attribute reads use real Git.
+LEGACY_GIT_BIN="$WORKDIR/git-pre-2.40"
+mkdir -p "$LEGACY_GIT_BIN"
+RESYNC_TEST_REAL_GIT="$(command -v git)"
+export RESYNC_TEST_REAL_GIT
+cat > "$LEGACY_GIT_BIN/git" <<'SH'
+#!/usr/bin/env bash
+if [[ " $* " == *' check-attr '* ]]; then
+    for arg; do
+        case "$arg" in --source|--source=*) exit 129 ;; esac
+    done
+fi
+exec "$RESYNC_TEST_REAL_GIT" "$@"
+SH
+chmod +x "$LEGACY_GIT_BIN/git"
+printf 'already staged\n' > "$ENC/note"
+git -C "$ENC" add -- note
+STAGED_TREE="$(git -C "$ENC" write-tree)"
+PATH="$LEGACY_GIT_BIN:$PATH" check_skill_removal "$CLEAN_BASE" no no "honors checkout-only attributes on Git before 2.40"
+git -C "$ENC" restore -- .gitattributes
+PATH="$LEGACY_GIT_BIN:$PATH" check_skill_removal "$CLEAN_BASE" yes yes "accepts a genuine retirement on Git before 2.40"
+PATH="$LEGACY_GIT_BIN:$PATH" check_skill_removal "$ENC_BASE" yes no "uses the selected commit's attributes on Git before 2.40"
+assert_eq "$STAGED_TREE" "$(git -C "$ENC" write-tree)" "attribute proofs preserve the consumer's staged changes"
+
 rm -rf "$REL7_QUOTED"
 
 # Fail closed on a diff base it cannot read.

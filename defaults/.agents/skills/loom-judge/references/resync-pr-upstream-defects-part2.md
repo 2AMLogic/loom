@@ -8,6 +8,23 @@
 
 > **Part 2 of 2** of [`resync-pr-upstream-defects.md`](./resync-pr-upstream-defects.md).
 
+
+The `pr-<N>` worktree requires `--output` (#4563). For exit `2` use the
+summary `DRY RUN: U file(s) would be updated, R would be removed, …, B blocked`.
+`would create` counts in `U`. Housekeeping previews such as Loom-managed label
+updates and canonical Repo Skills guard removals leave the counters alone.
+Use the table to distinguish a bookkeeping prune from a difference in files.
+
+Print the dry-run status before removing `$SCRATCH`. If you stop before the
+last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
+yourself (#16243).
+
+**The scope verdict covers the PR's whole changed-file list** (#17987). The
+block is pasted step by step and cannot lean on an earlier `pipefail`, so step
+1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
+status, every row, and the count before any classifier runs. A failure prints
+`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
+
 | Result | Meaning | Verdict |
 |---|---|---|
 | `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |

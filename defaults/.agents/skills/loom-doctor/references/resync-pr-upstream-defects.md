@@ -376,6 +376,28 @@ _resync_generated() {
   '
 }
 
+# Check checkout and committed attributes, as in land-resync-commit.sh.
+_resync_checkout_keeps_bytes() {
+  local root="$1" commit="$2" attrs scratch
+  local -a query=(working-tree-encoding filter -- "$3")
+  attrs="$(
+    git -C "$root" check-attr "${query[@]}" || exit 1
+    git -C "$root" check-attr --source="$commit" "${query[@]}" 2>/dev/null && exit 0
+    [[ $? -eq 129 ]] || exit 1
+    # Git before 2.40 lacks --source. Read the commit's attributes from
+    # a private index, without running hooks or sharing index state.
+    scratch="$(mktemp -d)" || exit 1
+    [[ "$scratch" == /* ]] || scratch="$PWD/$scratch"
+    trap 'rm -rf -- "$scratch"' EXIT
+    export GIT_INDEX_FILE="$scratch/index"
+    git -C "$root" -c core.hooksPath=/dev/null -c core.splitIndex=false -c core.fsmonitor=false \
+      read-tree "$commit" || exit 1
+    git -C "$root" check-attr --cached "${query[@]}"
+  )" || return 1
+  # Each lookup must report both attributes as unset or unspecified.
+  LC_ALL=C awk '/: (unspecified|unset)$/ { ok++ } END { exit !(NR == 4 && ok == 4) }' <<<"$attrs"
+}
+
 # _resync_base_marked <pr-head-checkout> <commit> <path> <path in its skill dir>
 # -- the entry at exactly <path> in <commit> is a regular generated file. The
 # blob is named <commit>:<path>, never a pathspec, which a sibling could match.
@@ -383,13 +405,10 @@ _resync_generated() {
 # in this reviewer's checkout: the installer then read other bytes than the
 # blob's. A rule only the producing clone has is not visible here (#18025).
 _resync_base_marked() {
-  local mode src attrs
+  local mode
   mode="$(_resync_base_mode "$1" "$2" "$3")" || return 1
   case "$mode" in 100644|100755) ;; *) return 1 ;; esac
-  for src in "--source=$2" ''; do
-    attrs="$(git -C "$1" check-attr ${src:+"$src"} working-tree-encoding filter -- "$3" 2>/dev/null)" || return 1
-    printf '%s\n' "$attrs" | grep -qvE ': (unspecified|unset)$' && return 1
-  done
+  _resync_checkout_keeps_bytes "$1" "$2" "$3" || return 1
   (set -o pipefail; git -C "$1" cat-file blob "$2:$3" 2>/dev/null | _resync_generated "$4")
 }
 
@@ -665,19 +684,3 @@ if resync_pr_listing "$PR_FILES_RC" "$PR_CHANGED_FILES" <<<"$PR_FILES"; then pri
 ./.loom/scripts/resync-installed.sh --dry-run --output "$SCRATCH/staging" --source "$REL"; echo "rc=$?"
 rm -rf "$SCRATCH"
 ```
-
-The `pr-<N>` worktree requires `--output` (#4563). For exit `2` use the
-summary `DRY RUN: U file(s) would be updated, R would be removed, …, B blocked`.
-`would create` counts in `U`. Housekeeping previews such as Loom-managed label
-updates and canonical Repo Skills guard removals leave the counters alone.
-Use the table to distinguish a bookkeeping prune from a difference in files.
-
-Print the dry-run status before removing `$SCRATCH`. If you stop before the
-last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
-yourself (#16243).
-
-**The scope verdict covers the PR's whole changed-file list** (#17987). The
-block is pasted step by step and cannot lean on an earlier `pipefail`, so step
-1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
-status, every row, and the count before any classifier runs. A failure prints
-`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
