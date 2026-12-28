@@ -8,6 +8,12 @@
 
 > **Part 2 of 2** of [`resync-pr-upstream-defects.md`](./resync-pr-upstream-defects.md).
 
+**The scope verdict covers the PR's whole changed-file list** (#17987). The
+block is pasted step by step and cannot lean on an earlier `pipefail`, so step
+1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
+status, every row, and the count before any classifier runs. A failure prints
+`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
+
 | Result | Meaning | Verdict |
 |---|---|---|
 | `RESYNC_PR_TITLE=no` | the title is neither resync PR form | this file does not apply: review the PR as any other, whatever the diff looks like |

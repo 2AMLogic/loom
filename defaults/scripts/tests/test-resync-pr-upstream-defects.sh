@@ -1449,6 +1449,23 @@ assert_eq no "$(grep -qx 'retire_agent_skill_file() {' "$REL7_OLD/defaults/scrip
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_OLD")" "a release whose installer predates #17871 -> OFF_SURFACE: it would keep the page"
 assert_eq OFF_SURFACE "$(sk_cls "$RM_OLD_PAGE" "$OLD_PAGE" "$SBASE" "$REL7_OLD")" "the same for a page of a retired skill -> OFF_SURFACE"
 assert_eq PAYLOAD "$(sk_cls "$RM_OLD" "$OLD" "$SBASE" "$REL7_OLD")" "while the whole-skill removal is that installer's own -> PAYLOAD"
+# A page named SKILL.md: the walk before #17962 skipped that basename, so only
+# the current installer removes it.
+NESTED=.agents/skills/loom-judge/references/SKILL.md
+NS="$WORKDIR/head-nested"; git clone -q "$HS" "$NS"
+mkdir -p "$NS/${NESTED%/*}"
+printf -- '%s\nnested page\n' "$MARKER" > "$NS/$NESTED"
+git -C "$NS" add -f "$NESTED" && git -C "$NS" -c user.name=t -c user.email=t@example.invalid commit -qm "a nested page named SKILL.md"
+NBASE="$(git -C "$NS" rev-parse HEAD)"
+rm "$NS/$NESTED"
+nested_cls() {
+    cls_of "$(printf 'removed\t%s\n' "$NESTED" | resync_pr_scope "$1" "$NS" "$NBASE" "$NBASE")" "$NESTED"
+}
+assert_eq PAYLOAD "$(nested_cls "$REL7")" "a removed page named SKILL.md, current installer -> PAYLOAD"
+REL7_SKIPS="$WORKDIR/release7-skips-nested"; cp -a "$REL7" "$REL7_SKIPS"
+sed 's/find "\$d" -type f -print0/find "$d" -type f ! -name SKILL.md -print0/' "$RESYNC" > "$REL7_SKIPS/defaults/scripts/resync-installed.sh"
+assert_eq 1 "$(grep -c -- '! -name SKILL.md -print0' "$REL7_SKIPS/defaults/scripts/resync-installed.sh")" "fixture: the older walk skips the basename"
+assert_eq OFF_SURFACE "$(nested_cls "$REL7_SKIPS")" "the same page, an installer whose walk skips it -> OFF_SURFACE"
 REL7_NOINSTALLER="$WORKDIR/release7-noinstaller"; cp -a "$REL7" "$REL7_NOINSTALLER"
 rm "$REL7_NOINSTALLER/defaults/scripts/resync-installed.sh"
 assert_eq OFF_SURFACE "$(sk_cls "$RM_PAGE" "$PAGE" "$SBASE" "$REL7_NOINSTALLER")" "a release tree with no installer script -> OFF_SURFACE"

@@ -570,6 +570,12 @@ is_agent_skill_resync() {
             [ "${name#loom-}" != "$name" ] && [ "$path" = ".agents/skills/$name/SKILL.md" ] || return 1
             [[ ! -e "$file" && ! -L "$file" && ! -e "$RELEASE_DEFAULTS/${path%/*}" && ! -L "$RELEASE_DEFAULTS/${path%/*}" ]] || return 1
             checkout_keeps_bytes "$REPO_ROOT" "$path" || return 1
+            # A regular file only: the installer walks no symlink, and a
+            # link's blob is its target text, which could pass the proof.
+            case "$(git -C "$REPO_ROOT" --literal-pathspecs ls-tree HEAD -- "$path" 2>/dev/null)" in
+                '100644 blob '* | '100755 blob '*) ;;
+                *) return 1 ;;
+            esac
             git -C "$REPO_ROOT" cat-file blob "HEAD:$path" 2>/dev/null | generated_skill_md || return 1
             for skill in "$RELEASE_DEFAULTS"/.agents/skills/loom-*/SKILL.md; do
                 [[ -f "$skill" ]] && generated_skill_md < "$skill" && return 0

@@ -1068,6 +1068,23 @@ else
     fail "refused a CRLF generated skill retirement (rc=$RC, out=$OUT)"
 fi
 git -C "$Q" restore -- "$Q_CRLF"
+# A tracked link whose target text has the generated shape. Its blob reads
+# like a generated file, but the installer never unlinks a symlink.
+Q_LINK=.agents/skills/loom-link/SKILL.md
+mkdir -p "$Q/${Q_LINK%/*}"
+ln -s -- "$(printf '%s\n' '---' 'name: loom-link' '---' '<!-- loom-managed-skill -->')" "$Q/$Q_LINK"
+git -C "$Q" add -- "$Q_LINK"
+git -C "$Q" commit -qm 'a consumer link whose target reads as a generated skill'
+assert_link="$(git -C "$Q" ls-tree HEAD -- "$Q_LINK")"
+[[ "$assert_link" == '120000 blob '* ]] || fail "fixture: $Q_LINK is not tracked as a symlink ($assert_link)"
+rm "$Q/$Q_LINK"
+OUT="$(cd "$Q" && "$SCRIPT" --source "$Q_SOURCE" --dry-run 2>&1)"; RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"non-resync dirt"* && "$OUT" == *"$Q_LINK"* ]]; then
+    pass "a deleted symlink is refused, whatever its target text reads as"
+else
+    fail "accepted the deletion of a tracked symlink (rc=$RC, out=$OUT)"
+fi
+git -C "$Q" restore -- "$Q_LINK"
 rm "$Q/$Q_SKILL"
 
 git -C "$Q" add -u -- "$Q_SKILL"

@@ -400,11 +400,13 @@ _resync_base_marked() {
 # this is the installer's own predicate. Two shapes:
 #   .agents/skills/loom-<name>/SKILL.md  the skill (#12507): the release
 #                                        ships no defaults/.agents/skills/<name>/
-#   .agents/skills/loom-<name>/<path>    a page beside it, basename not
-#                                        SKILL.md (#17871): the release ships
-#                                        nothing at that path, and its installer
-#                                        defines retire_agent_skill_file() -- one
-#                                        from before #17871 keeps every page
+#   .agents/skills/loom-<name>/<path>    a page beside it (#17871): the release
+#                                        ships nothing at that path, and its
+#                                        installer defines
+#                                        retire_agent_skill_file() -- one from
+#                                        before #17871 keeps every page. A page
+#                                        named SKILL.md (references/SKILL.md)
+#                                        also needs a walk that visits that name
 # A link or file above that path in the release keeps it, as in the installer.
 # Either way the release holds defaults/.agents/skills with at least one
 # generated skill (it removes nothing otherwise); the copy at <target-commit>
@@ -434,8 +436,12 @@ _resync_retired_skill() {
     _resync_base_marked "$root" "$base" "$p" "$rest"
     return
   fi
-  # A page. A nested file named SKILL.md is never a candidate.
-  [ "${rest##*/}" != SKILL.md ] || return 1
+  # A page. An installer whose walk skips the basename SKILL.md keeps a nested
+  # one; only the walk over every regular file is known to remove it.
+  if [ "${rest##*/}" = SKILL.md ]; then
+    grep -qxE '[[:space:]]*done < <\(find "\$d" -type f -print0 2>/dev/null \| sort -z\)' \
+      "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1
+  fi
   # Shipped: a file, a link or a directory at its path.
   [[ -e "$rel/defaults/.agents/skills/$name/$rest" || -L "$rel/defaults/.agents/skills/$name/$rest" ]] && return 1
   grep -qx 'retire_agent_skill_file() {' "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1
@@ -675,9 +681,3 @@ Use the table to distinguish a bookkeeping prune from a difference in files.
 Print the dry-run status before removing `$SCRATCH`. If you stop before the
 last line, run `rm -rf "$SCRATCH"` to remove the release and staging directory
 yourself (#16243).
-
-**The scope verdict covers the PR's whole changed-file list** (#17987). The
-block is pasted step by step and cannot lean on an earlier `pipefail`, so step
-1 reads the listing into `PR_FILES` and `resync_pr_listing` checks `gh`'s own
-status, every row, and the count before any classifier runs. A failure prints
-`RESYNC_PR_SCOPE=dirty` alone: nothing was classified.
