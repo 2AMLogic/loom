@@ -7,6 +7,7 @@
 //! host gate refused, which stays WARN.
 
 use super::*;
+use crate::alerts::Severity;
 use crate::test_log_capture::capture_logs;
 
 /// The per-workspace lines, of one pass's capture, that name a workspace as not
@@ -770,5 +771,70 @@ fn a_merged_resync_pull_request_ends_the_backoff_at_once() {
         assert_eq!(only(&merged).state, state, "{merged:?}");
         assert!(host.memory.borrow().backoff.is_empty(), "the failure is over ({version})");
         assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
+    }
+}
+
+/// What the default branch holds after a stranded resync decides the alert,
+/// both inside the backoff and after it (#18014): a finished newer install
+/// ends it, also one this daemon is too old to resync; an unfinished one, or
+/// metadata that cannot be read, does not, until a later pass reads it.
+#[test]
+fn only_a_finished_install_ends_a_stranded_alert() {
+    let newer = metadata("0.19.900", Some("0.19.772"));
+    let needs_newer = metadata("0.19.900", Some("0.19.890"));
+    let pending = metadata("0.19.800", Some("0.19.772")).replacen(
+        '{',
+        "{\n  \"resync_pending\": \"0.19.900\",",
+        1,
+    );
+    let newer_pending = needs_newer.replacen('{', "{\n  \"resync_pending\": \"0.19.910\",", 1);
+    for (name, landed, expired_state, ends) in [
+        ("newer", newer.as_str(), WState::RepoAhead, true),
+        ("needs a newer daemon", needs_newer.as_str(), WState::W4, true),
+        ("pending", pending.as_str(), WState::RepoAhead, false),
+        ("newer, pending again", newer_pending.as_str(), WState::W4, false),
+        ("unreadable", "{ not json", WState::Unknown, false),
+    ] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        let host = Host::new(&fx, "host-a");
+        let first = host.pass();
+        let stranded = |pass: &WorkspacePass| {
+            let open = loom_ui::alerts(&host.memory.borrow(), pass, &|_, _| false);
+            assert!(open.iter().all(|a| a.rule == "resync.branch-protection"), "{name}: {open:?}");
+            assert!(open.iter().all(|a| a.severity == Severity::Critical), "{name}: {open:?}");
+            !open.is_empty()
+        };
+        assert!(stranded(&first), "{name}");
+        fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+        fx.push_from_seed(name, |seed| write(&seed.join(INSTALL_METADATA_PATH), landed));
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+
+        let waiting_state = if ends {
+            expired_state
+        } else {
+            only(&first).state
+        };
+        for (at, state) in [
+            (ChronoDuration::minutes(3), waiting_state),
+            (ChronoDuration::minutes(361), expired_state),
+        ] {
+            host.now.set(t0() + at);
+            let pass = host.pass();
+            assert_eq!(only(&pass).state, state, "{name} at {at}: {pass:?}");
+            assert_eq!(stranded(&pass), !ends, "{name} at {at}: {pass:?}");
+        }
+
+        // The install finishes: the next look at it ends the alert.
+        let finished = metadata("0.19.920", Some("0.19.772"));
+        fx.push_from_seed("finished", |seed| {
+            write(&seed.join(INSTALL_METADATA_PATH), &finished);
+        });
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(362));
+        let done = host.pass();
+        assert_eq!(only(&done).state, WState::RepoAhead, "{name}: {done:?}");
+        assert!(!stranded(&done), "{name}: {done:?}");
+        assert_eq!(fx.forge.pulls.borrow().len(), 1, "{name}: no second PR");
     }
 }

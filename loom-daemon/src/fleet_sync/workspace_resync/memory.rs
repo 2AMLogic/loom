@@ -72,6 +72,9 @@ impl Verdict {
     }
 }
 
+/// Between a stranded pull request's own error and the latest one after it.
+const SINCE: &str = "; since then: ";
+
 /// How a failure counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FailureKind {
@@ -150,11 +153,14 @@ impl Memory {
         interval: Duration,
         now: DateTime<Utc>,
     ) -> (DateTime<Utc>, Option<Alert>) {
-        let failures = self
-            .backoff
-            .get(&report.root)
-            .map_or(0, |b| b.failures)
-            .saturating_add(1);
+        let prior = self.backoff.get(&report.root);
+        let failures = prior.map_or(0, |b| b.failures).saturating_add(1);
+        // A resync pull request left open is still open after a later failure
+        // of another kind: only a pass that reads the install ends it (#18014).
+        let stranded = prior.filter(|b| b.pr_open).map(|b| {
+            let first = b.last_error.split(SINCE).next().unwrap_or_default();
+            format!("{first}{SINCE}{detail}")
+        });
         let delay = match kind {
             FailureKind::Protected => BACKOFF_CAP,
             FailureKind::Unreachable | FailureKind::Refused | FailureKind::Other => {
@@ -168,12 +174,12 @@ impl Memory {
                 failures,
                 next_attempt,
                 state: report.state,
-                last_error: detail.to_string(),
+                pr_open: stranded.is_some(),
+                last_error: stranded.unwrap_or_else(|| detail.to_string()),
                 installed: report.installed.clone(),
                 requires_daemon: report.requires_daemon.clone(),
                 refusal: report.refusal.clone(),
                 kind,
-                pr_open: false,
             },
         );
         let alerts = match kind {
@@ -310,7 +316,7 @@ impl Memory {
         if self
             .backoff
             .get(root)
-            .is_some_and(|b| b.kind == FailureKind::Refused)
+            .is_some_and(|b| b.kind == FailureKind::Refused && !b.pr_open)
         {
             self.backoff.remove(root);
         }
