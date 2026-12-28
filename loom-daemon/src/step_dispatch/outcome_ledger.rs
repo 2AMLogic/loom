@@ -146,6 +146,11 @@
 //! ladder as due now); the draw reads it as part of `actionable`
 //! (`item_draw::WeighContext::cooldowns`).
 
+use crate::fleet_dispatch::table::{
+    worker_caused_gate, DEFAULT_CI_WAIT, DEFAULT_NO_PROGRESS_LADDER,
+};
+use crate::install_compat::Version;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -332,6 +337,8 @@ pub struct StepOutcome {
     pub reason: String,
     /// The pinned head on a Champion PR hold decision, when the session reported it.
     pub evaluated_head: Option<String>,
+    /// Bounded gate from a Champion stop, separate from its outcome word.
+    pub champion_gate: Option<String>,
 }
 
 impl StepOutcome {
@@ -341,7 +348,16 @@ impl StepOutcome {
             class,
             reason: reason.to_string(),
             evaluated_head: None,
+            champion_gate: None,
         }
+    }
+
+    fn worker_caused(&self) -> bool {
+        self.class == OutcomeClass::Noop
+            && self
+                .champion_gate
+                .as_deref()
+                .is_some_and(worker_caused_gate)
     }
 }
 
@@ -1000,6 +1016,11 @@ pub(crate) fn parse_champion_reply(
             outcome = StepOutcome::new(OutcomeClass::Noop, miss);
         }
     }
+    if matches!(outcome.reason.as_str(), "requeued" | "skipped") {
+        outcome.champion_gate = Some(crate::observability::step_verdict::champion::stop_reason(
+            status.reason.as_deref(),
+        ));
+    }
     Some((outcome, status.reason))
 }
 
@@ -1202,6 +1223,14 @@ pub fn effect_of(
     if step.role_name() == "champion" && matches!(reason, "held" | "blocked") {
         return Effect::ForgeLadder;
     }
+    if outcome.worker_caused() {
+        let max = if reason == "requeued" {
+            DEFAULT_CI_WAIT
+        } else {
+            DEFAULT_NO_PROGRESS_LADDER[0]
+        };
+        return Effect::Cooldown(cfg.noop_cooldown.min(max));
+    }
     if outcome.class == OutcomeClass::Failed && reason == SANDBOX_UNAVAILABLE {
         return Effect::Uncharged;
     }
@@ -1345,6 +1374,22 @@ pub struct CaptainHold {
         deserialize_with = "known_step"
     )]
     arming_step: Option<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_version: Option<Version>,
+}
+
+/// A local worker stop's own window. It stays independent of the item's
+/// cooldown and the captain's cached answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WorkerHold {
+    until: DateTime<Utc>,
+    daemon_version: Option<Version>,
+}
+
+fn supersedes(current: Option<Version>, stopped: Option<Version>) -> bool {
+    current
+        .zip(stopped)
+        .is_some_and(|(current, stopped)| current > stopped)
 }
 
 /// A step this build does not know reads as none, so a file written by a
@@ -1362,6 +1407,7 @@ struct Entry {
     /// The last successfully written ladder marker, capped locally at 24 hours.
     mirror: Option<super::reeval_ladder::Reeval>,
     captain: Option<CaptainHold>,
+    worker_hold: Option<WorkerHold>,
     /// Independent cooldowns remain in force when the PR leaves the mirrored head.
     until: Option<(DateTime<Utc>, CooldownCause)>,
     /// Consecutive fast failures of a non-Builder step ([`Effect::FastFailWindow`]):
@@ -1405,6 +1451,10 @@ impl Entry {
             .into_iter()
             .chain(mirror)
             .chain(captain)
+            .chain(
+                self.worker_hold
+                    .map(|hold| Gate::new(hold.until, CooldownCause::Noop)),
+            )
             .max_by_key(|gate| gate.until)
     }
 }
@@ -1417,7 +1467,9 @@ pub fn counts_as_run(outcome: &StepOutcome) -> bool {
     }
     match outcome.class {
         OutcomeClass::Refused => false,
-        OutcomeClass::Noop => !EXTERNAL_WAIT_NOOPS.contains(&outcome.reason.as_str()),
+        OutcomeClass::Noop => {
+            !outcome.worker_caused() && !EXTERNAL_WAIT_NOOPS.contains(&outcome.reason.as_str())
+        }
         OutcomeClass::Verdict | OutcomeClass::Failed => true,
     }
 }
@@ -1444,6 +1496,8 @@ pub struct PersistedPair {
     /// Independent of local failures and the forge ladder mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captain: Option<CaptainHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_hold: Option<WorkerHold>,
     /// #16802: the issue's streak of failed GLM-route Builder attempts, kept
     /// on its `(item, builder)` pair. A daemon older than #16802 ignores the
     /// field and restores an empty pair. Absent once the streak is reset.
@@ -1614,6 +1668,16 @@ impl OutcomeLedger {
                 self.counters.claim_lost += 1;
                 self.refusal_streak(item, step, &outcome.reason, now);
             }
+            Effect::Cooldown(d) if outcome.worker_caused() => {
+                if !d.is_zero() {
+                    self.entries.entry((item, step)).or_default().worker_hold = Some(WorkerHold {
+                        until: add(now, *d),
+                        daemon_version: Version::parse(
+                            crate::fleet_dispatch::worker::DAEMON_VERSION,
+                        ),
+                    });
+                }
+            }
             Effect::Cooldown(d) => {
                 let cause = if outcome.class == OutcomeClass::Noop {
                     CooldownCause::Noop
@@ -1761,16 +1825,32 @@ impl OutcomeLedger {
         arming_step: Option<Step>,
         now: DateTime<Utc>,
     ) {
+        self.cache_captain(item, step, until, revision, arming_step, None, now);
+    }
+
+    /// Cache a captain refusal, keeping its optional releasing daemon version
+    /// so it can be discarded on a newer worker's restart.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cache_captain(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        revision: Option<u64>,
+        arming_step: Option<Step>,
+        daemon_version: Option<Version>,
+        now: DateTime<Utc>,
+    ) {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
         let entry = self.entries.entry((item, step)).or_default();
-        if entry
-            .captain
-            .is_none_or(|c| c.revision != revision || c.until < until)
-        {
+        if entry.captain.is_none_or(|c| {
+            c.revision != revision || c.daemon_version != daemon_version || c.until < until
+        }) {
             entry.captain = Some(CaptainHold {
                 until,
                 revision,
                 arming_step,
+                daemon_version,
             });
         }
     }
@@ -1948,32 +2028,37 @@ impl OutcomeLedger {
                             .map(|c| (c.until, CooldownCause::CaptainHold))
                     })
                     .or_else(|| {
-                        e.window(None)
-                            .filter(|g| g.until > now)
-                            .map(|g| (g.until, g.source))
+                        e.mirror
+                            .as_ref()
+                            .filter(|g| g.next > now)
+                            .map(|g| (g.next, CooldownCause::ForgeLadder))
                     });
                 // #16601: a pending relaunch is durable with its window, and
                 // the window is written as a plain refusal's so a daemon
                 // older than #16601 keeps the pair's other entries readable.
                 let relaunch = e.relaunch.clone().filter(|r| !r.expired(now));
-                (!runs.is_empty() || live.is_some() || relaunch.is_some()).then(|| PersistedPair {
-                    item,
-                    step,
-                    runs,
-                    until: live.map(|(u, _)| u),
-                    cause: live.and_then(|(_, c)| match c {
-                        CooldownCause::ForgeLadderFallback => Some(CooldownCause::ForgeLadder),
-                        CooldownCause::RateLimitRetry => Some(CooldownCause::Refused),
-                        CooldownCause::Unknown => None,
-                        c => Some(c),
-                    }),
-                    fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
-                    captain: e.captain.filter(|c| c.until > now),
-                    glm_streak: None,
-                    spawn_refusal_window: relaunch.is_some()
-                        && live.is_some_and(|(_, cause)| cause == CooldownCause::Refused),
-                    relaunch,
-                })
+                let worker_hold = e.worker_hold.filter(|hold| hold.until > now);
+                (!runs.is_empty() || live.is_some() || relaunch.is_some() || worker_hold.is_some())
+                    .then(|| PersistedPair {
+                        item,
+                        step,
+                        runs,
+                        until: live.map(|(u, _)| u),
+                        cause: live.and_then(|(_, c)| match c {
+                            CooldownCause::ForgeLadderFallback => Some(CooldownCause::ForgeLadder),
+                            CooldownCause::RateLimitRetry => Some(CooldownCause::Refused),
+                            CooldownCause::Unknown => None,
+                            c => Some(c),
+                        }),
+                        fallback: live
+                            .is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
+                        captain: e.captain.filter(|c| c.until > now),
+                        worker_hold,
+                        glm_streak: None,
+                        spawn_refusal_window: relaunch.is_some()
+                            && live.is_some_and(|(_, cause)| cause == CooldownCause::Refused),
+                        relaunch,
+                    })
             })
             .collect();
         for (&item, streak) in &self.glm_streaks {
@@ -1990,6 +2075,7 @@ impl OutcomeLedger {
                     cause: None,
                     fallback: false,
                     captain: None,
+                    worker_hold: None,
                     glm_streak: Some(streak.clone()),
                     spawn_refusal_window: false,
                     relaunch: None,
@@ -2015,6 +2101,19 @@ impl OutcomeLedger {
     /// [`CooldownCause::ForgeLadderFallback`] window is re-armed: its marker
     /// was never written, so there is nothing on the forge to read back.
     pub fn restore(&mut self, pairs: Vec<PersistedPair>, now: DateTime<Utc>) {
+        self.restore_for_version(
+            pairs,
+            now,
+            Version::parse(crate::fleet_dispatch::worker::DAEMON_VERSION),
+        );
+    }
+
+    pub(super) fn restore_for_version(
+        &mut self,
+        pairs: Vec<PersistedPair>,
+        now: DateTime<Utc>,
+        version: Option<Version>,
+    ) {
         let window = self.cfg.repeat_window;
         for p in pairs {
             // #16802: the issue's GLM Builder streak rides its Builder pair.
@@ -2032,8 +2131,29 @@ impl OutcomeLedger {
                 entry.runs.sort_unstable();
                 entry.runs.dedup();
             }
-            if let Some(c) = p.captain.filter(|c| c.until > now) {
-                self.arm_captain(p.item, p.step, c.until, c.revision, c.arming_step, now);
+            if let Some(c) = p
+                .captain
+                .filter(|c| c.until > now && !supersedes(version, c.daemon_version))
+            {
+                self.cache_captain(
+                    p.item,
+                    p.step,
+                    c.until,
+                    c.revision,
+                    c.arming_step,
+                    c.daemon_version,
+                    now,
+                );
+            }
+            if let Some(mut hold) = p
+                .worker_hold
+                .filter(|hold| hold.until > now && !supersedes(version, hold.daemon_version))
+            {
+                hold.until = hold.until.min(add(now, MAX_SHORT_COOLDOWN));
+                self.entries
+                    .entry((p.item, p.step))
+                    .or_default()
+                    .worker_hold = Some(hold);
             }
             // #16601: a relaunch still pending is restored with its window,
             // whose written cause was the plain refusal's (the note on

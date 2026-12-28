@@ -145,7 +145,9 @@ fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed()
     let with_trailing_json_field = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
     let (parsed, reason) =
         parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
-    assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(parsed.reason, "requeued");
+    assert_eq!(parsed.class, OutcomeClass::Noop);
+    assert_eq!(parsed.champion_gate.as_deref(), Some("unspecified"));
     assert_eq!(reason, None);
 }
 
@@ -600,7 +602,9 @@ fn a_broker_unavailable_stop_is_typed_uncharged_and_short_cooled() {
         7,
     )
     .unwrap();
-    assert_eq!(other, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(other.class, OutcomeClass::Noop);
+    assert_eq!(other.reason, "requeued");
+    assert_eq!(other.champion_gate.as_deref(), Some("merge_rc7"));
     assert_eq!(
         effect_of(StepRole::ChampionMerge, &typed, SLOW, &cfg),
         Effect::Cooldown(cfg.refusal_cooldown)

@@ -7,13 +7,15 @@
 //! ([`crate::credential_preflight::publish_minted`]), so the bucket book keys
 //! a directory's readings by the identity that was actually minted into it —
 //! not by the roster (`.loom/config.json`) and the `origin` remote, which say
-//! what *should* be there. The sidecar is always written after the token, so
-//! a reader of the directory never sees a fresh sidecar in front of a stale
-//! token. It never holds a token.
+//! what *should* be there. The writer sidecar also carries the digest of the
+//! installation token from that mint. A reader that needs to attribute a
+//! captured token checks the digest because a rotation replaces the two
+//! files separately.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::Identity;
 
@@ -69,6 +71,48 @@ pub fn read_sidecar(dir: &Path) -> Option<Sidecar> {
     serde_json::from_str(&std::fs::read_to_string(dir.join(SIDECAR)).ok()?).ok()
 }
 
+/// Kept out of the public accounting identity (including its diagnostics).
+/// Both fields come from one mint and are replaced in one atomic write.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoundSidecar {
+    #[serde(flatten)]
+    identity: Sidecar,
+    token_sha256: String,
+}
+
+impl BoundSidecar {
+    fn digest(token: &str) -> String {
+        hex::encode(Sha256::digest(token.as_bytes()))
+    }
+}
+
+/// Only the identity published for this exact installation token. A legacy
+/// sidecar can still be read for accounting, but cannot prove a job's login.
+pub(crate) fn read_sidecar_for_token(dir: &Path, token: &str) -> Option<Sidecar> {
+    let side: BoundSidecar =
+        serde_json::from_slice(&std::fs::read(dir.join(SIDECAR)).ok()?).ok()?;
+    (side.token_sha256 == BoundSidecar::digest(token)).then_some(side.identity)
+}
+
+pub(crate) fn write_minted_sidecar(
+    dir: &Path,
+    minted: &crate::credential_preflight::Minted,
+) -> std::io::Result<()> {
+    let identity = minted.sidecar();
+    if identity.role == SidecarRole::Writer {
+        write_record(
+            dir,
+            &BoundSidecar {
+                identity,
+                token_sha256: BoundSidecar::digest(&minted.token),
+            },
+        )
+    } else {
+        write_sidecar(dir, &identity)
+    }
+}
+
 /// Write `side` into `dir` atomically (write-then-rename). The temporary
 /// name is unique per call ([`crate::fs_util::write_atomic`]), so two
 /// publishers racing on one directory never interleave one file.
@@ -77,9 +121,13 @@ pub fn read_sidecar(dir: &Path) -> Option<Sidecar> {
 ///
 /// When the write or the rename fails.
 pub fn write_sidecar(dir: &Path, side: &Sidecar) -> std::io::Result<()> {
+    write_record(dir, side)
+}
+
+fn write_record(dir: &Path, record: &impl Serialize) -> std::io::Result<()> {
     crate::fs_util::write_atomic(
         &dir.join(SIDECAR),
-        &serde_json::to_vec(side).unwrap_or_default(),
+        &serde_json::to_vec(record)?,
         crate::fs_util::AtomicOpts::default(),
     )
 }

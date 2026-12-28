@@ -1,0 +1,1 @@
+../../defaults/docs/champion-issue-promo-rationale.md

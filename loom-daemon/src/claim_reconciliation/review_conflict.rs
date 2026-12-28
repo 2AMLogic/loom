@@ -399,13 +399,25 @@ fn gh_pr(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 /// [`gh_pr`], re-run once after a forced per-owner re-mint when the write is
-/// refused as not accessible by the integration (#9247).
-fn gh_pr_retrying(gh_bin: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+/// refused as not accessible by the integration (#9247). `unchanged` is asked
+/// before each of the two attempts: the refresh between them takes long enough
+/// for the PR to move on (#17691).
+fn gh_pr_retrying(
+    gh_bin: &Path,
+    root: &Path,
+    args: &[&str],
+    unchanged: &dyn Fn() -> bool,
+) -> Result<Vec<u8>> {
     let op = match args.first().copied() {
         Some("comment") => "review_conflict.pr_comment",
         _ => "review_conflict.pr_edit",
     };
-    crate::stale_token_retry::run(op, root, || gh_pr(gh_bin, root, args))
+    crate::stale_token_retry::run(op, root, || {
+        if !unchanged() {
+            return Err(anyhow!("it changed since it was read; not written"));
+        }
+        gh_pr(gh_bin, root, args)
+    })
 }
 
 /// The PRs this pass decides on: those carrying `loom:review-requested`,
@@ -482,16 +494,10 @@ fn flag(
         let _lock = FlagLock::acquire(gh_bin, root, number, head_sha)?;
         // Read again under the lock: a peer may have just posted it.
         if !stands()? {
-            if !unchanged() {
-                return Err(anyhow!("it changed since it was read; nothing written"));
-            }
             let body = flag_comment_body_removing(head_sha, removed);
             // Each write is its own retry (#9247): one refresh, one re-run, each.
-            gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body])?;
+            gh_pr_retrying(gh_bin, root, &["comment", &n, "--body", &body], unchanged)?;
         }
-    }
-    if !unchanged() {
-        return Err(anyhow!("it changed since it was read; labels not written"));
     }
     let mut args = vec!["edit", n.as_str()];
     for label in removed {
@@ -503,7 +509,7 @@ fn flag(
         "--add-label",
         MERGE_CONFLICT,
     ]);
-    gh_pr_retrying(gh_bin, root, &args)?;
+    gh_pr_retrying(gh_bin, root, &args, unchanged)?;
     Ok(())
 }
 
@@ -670,8 +676,8 @@ pub(super) fn reconcile_review_conflicts_sharing(
 
 /// Carry out [`decide_review_conflict`] on each of `prs`, counting what was
 /// done in `stats`. The one implementation of every transition here, for the
-/// pass and for [`route_rejected`]. `unchanged` is asked right before a
-/// write: `false` leaves that PR alone. Returns whether any write was
+/// pass and for [`route_rejected`]. `unchanged` is asked right before each
+/// write attempt, a retry included: `false` leaves that PR alone. Returns whether any write was
 /// attempted.
 fn apply<'a>(
     gh_bin: &Path,
@@ -759,9 +765,6 @@ fn apply<'a>(
                 }
             }
             ConflictAction::LabelOnly => {
-                if !unchanged() {
-                    continue;
-                }
                 attempted_write = true;
                 match gh_pr_retrying(
                     gh_bin,
@@ -772,6 +775,7 @@ fn apply<'a>(
                         "--add-label",
                         MERGE_CONFLICT,
                     ],
+                    unchanged,
                 ) {
                     Ok(_) => {
                         stats.labeled += 1;
@@ -800,6 +804,7 @@ fn apply<'a>(
                         "--remove-label",
                         MERGE_CONFLICT,
                     ],
+                    unchanged,
                 ) {
                     Ok(_) => {
                         stats.label_cleared += 1;
@@ -873,7 +878,7 @@ fn apply<'a>(
                     "--remove-label",
                     MERGE_CONFLICT,
                 ];
-                match gh_pr_retrying(gh_bin, root, &edit) {
+                match gh_pr_retrying(gh_bin, root, &edit, unchanged) {
                     Ok(_) => {
                         stats.rereview_cleared += 1;
                         log::info!(
@@ -903,7 +908,8 @@ fn apply<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectedPr {
     /// No conflict to route: GitHub says the PR merges (another criterion
-    /// failed), it left `loom:pr`, or this pass is switched off.
+    /// failed), it left `loom:pr` for something other than this conflict, or
+    /// this pass is switched off.
     NoConflict,
     /// The PR conflicts with its base, and its labels say so now or a hold or
     /// an agent in flight owns them.
@@ -953,8 +959,20 @@ pub fn route_rejected(gh_bin: &Path, root: &Path, number: u32) -> RejectedPr {
     let Some((pr, open)) = live_pr(gh_bin, root, number) else {
         return RejectedPr::Unsettled;
     };
-    if !open || !pr.has(APPROVED) {
+    if !open {
         return RejectedPr::NoConflict;
+    }
+    if !pr.has(APPROVED) {
+        // A peer (the pass, another host) may have routed this conflict first.
+        // A host that listed the PR before that still needs the hold.
+        let routed = pr.has(CHANGES_REQUESTED)
+            && pr.has(MERGE_CONFLICT)
+            && pr.mergeable != Mergeable::Mergeable;
+        return if routed {
+            RejectedPr::Conflict
+        } else {
+            RejectedPr::NoConflict
+        };
     }
     match (pr.mergeable, decide_review_conflict(&pr)) {
         (Mergeable::Mergeable, _) => RejectedPr::NoConflict,

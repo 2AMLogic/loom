@@ -240,26 +240,28 @@ impl SweepRegistry {
     /// (#12704): arm the same window here, so the next ticks' draw drops the
     /// pair (`Exclusion::CoolingDown`) instead of asking the captain again.
     /// Host-local, not broadcast: the captain already answers every host.
-    /// `arming_step` is the step the captain says armed the hold (#17408).
+    /// Keep the captain's hold provenance so an upgraded worker can retry
+    /// a worker-caused hold immediately.
     pub fn arm_captain_hold(
         &mut self,
         item: u32,
         step: StepRole,
         hold_secs: u32,
         inputs: Option<&crate::fleet_dispatch::table::Inputs>,
-        arming_step: Option<crate::work_finder::step_item::Step>,
+        refusal: Option<&crate::fleet_dispatch::worker::Refusal>,
     ) {
         let now = Utc::now();
         let secs = i64::from(hold_secs);
         if secs == 0 {
             return;
         }
-        self.step_ledger.arm_captain(
+        self.step_ledger.cache_captain(
             item,
             step,
             now + chrono::Duration::seconds(secs),
             inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
-            arming_step,
+            refusal.and_then(|r| r.hold_kind),
+            refusal.and_then(|r| r.hold_daemon_version),
             now,
         );
         self.persist_step_ledger();

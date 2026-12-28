@@ -23,7 +23,8 @@
 //!    installation's Apps are not ours**: a foreign fleet emits perfectly
 //!    well-formed markers, and they count for nothing here;
 //! 3. this daemon's own identity, compared with the same account kind (the
-//!    user `x` is never the App `x[bot]`); or
+//!    user `x` is never the App `x[bot]`) — in a private-clone seat, the
+//!    writer the dispatching host proved for the job (#17921); or
 //! 4. an explicit allowlist, `forge.trustedCommenters` (logins, same
 //!    account-kind rule: list `x[bot]` to allow an App); or
 //! 5. a fleet admin from the fleet-store roster `fleet/admins.json`
@@ -186,6 +187,25 @@ pub fn allowlist_from_config(effective: &Value) -> Vec<String> {
     }
 }
 
+/// In a seat only the dispatcher can identify the credential used by the
+/// job. The local roster still describes fleet members, regardless of which
+/// login (if any) can be attributed to this job.
+fn self_login_for_root(root: &Path, roster: &crate::forge_identity::Roster) -> Option<String> {
+    use crate::tokens_pool::private_workspace as seat;
+
+    if seat::in_seat() {
+        let slug = normalise_login(std::env::var(seat::DISPATCHED_WRITER_SLUG).ok()?.trim());
+        return (!slug.is_empty() && seat::in_dispatched_clone(root))
+            .then(|| format!("{slug}[bot]"));
+    }
+    roster
+        .writer
+        .as_ref()?
+        .slug
+        .as_ref()
+        .map(|slug| format!("{slug}[bot]"))
+}
+
 /// The resolved trust rules for one workspace.
 #[derive(Debug, Clone, Default)]
 pub struct TrustPolicy {
@@ -249,15 +269,10 @@ impl TrustPolicy {
     #[must_use]
     pub fn for_root(root: &Path) -> Self {
         let roster = crate::forge_identity::cached(root);
-        let self_login = roster
-            .writer
-            .as_ref()
-            .and_then(|w| w.slug.as_deref())
-            .map(|s| format!("{s}[bot]"));
         let effective = crate::config_resolver::resolve_effective_config(root);
         Self {
             fleet: FleetLogins::of(&roster),
-            self_login,
+            self_login: self_login_for_root(root, &roster),
             allowlist: allowlist_from_config(&effective),
             admins: Vec::new(),
             apps: Vec::new(),

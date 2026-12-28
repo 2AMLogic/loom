@@ -27,6 +27,7 @@ use crate::fleet_dispatch::table::{
     ClaimDecision, Inputs, Mono, Policy, Table, CONFLICT_HOLD_OUTCOME,
 };
 use crate::fleet_dispatch::test_server::TestServer;
+use crate::stale_token_retry::set_test_refresh;
 use crate::step_dispatch::step_end;
 use crate::sweep_registry::step_spawn::capture::StepEnd;
 use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
@@ -92,9 +93,11 @@ case "$*" in
     [ -e "$D/unreadable" ] && exit 1
     jq -cn --argjson l "$(labels)" '{{number: {PR}, state: "open", labels: $l, body: ""}}' ;;
   'pr comment {PR} --body '*)
+    [ -e "$D/refuse_comment" ] && {{ rm "$D/refuse_comment"; echo 'Resource not accessible by integration (HTTP 403)' >&2; exit 1; }}
     jq -c --arg b "$5" '. + [{{user: {{login: "loom-fleet-dispatch[bot]"}}, body: $b}}]' \
       "$D/comments" > "$D/comments.new" && mv "$D/comments.new" "$D/comments" ;;
   'pr edit {PR} '*)
+    [ -e "$D/refuse_edit" ] && {{ rm "$D/refuse_edit"; echo 'Resource not accessible by integration (HTTP 403)' >&2; exit 1; }}
     [ -e "$D/edits_fail" ] && {{ echo 'HTTP 502' >&2; exit 1; }}
     shift 3
     while [ $# -gt 1 ]; do
@@ -822,4 +825,84 @@ fn only_the_owning_host_may_renew_or_lift_a_conflict_hold() {
     let owner = crate::host_identity::host_identity();
     assert!(send(&owner, "verdict"));
     assert!(fleet.crew_b(MERGE, "base-1").is_ok());
+}
+
+/// The forge refuses the first comment or label edit, and the PR moves on
+/// while the credential is re-minted: the second attempt writes nothing.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_retried_write_rechecks_the_pr_first() {
+    for refused in ["refuse_comment", "refuse_edit"] {
+        for (file, moved) in [
+            ("mergeable", "true"),
+            ("head", NEXT_HEAD),
+            ("labels", "loom:pr\nloom:review-requested\n"),
+        ] {
+            let fleet = Fleet::new(&["loom:pr"], "false");
+            fleet.forge.put(refused, "");
+            let path = fleet.forge.path(file);
+            set_test_refresh(Some(Box::new(move |_| {
+                std::fs::write(&path, moved).unwrap();
+                true
+            })));
+            let found = route_rejected(&fleet.gh, &fleet.root, PR);
+            set_test_refresh(None);
+            let case = format!("{refused}, {file} moved");
+            assert_eq!(found, RejectedPr::Unsettled, "{case}");
+            assert!(fleet.forge.labels().contains("loom:pr"), "{case}");
+            assert!(!fleet.forge.labels().contains("loom:changes-requested"), "{case}");
+            let verb = if refused == "refuse_edit" {
+                "pr edit"
+            } else {
+                "pr comment"
+            };
+            let calls = fleet.forge.get("calls");
+            let attempts = calls.lines().filter(|l| l.starts_with(verb)).count();
+            assert_eq!(attempts, 1, "{case}: {calls}");
+        }
+    }
+}
+
+/// The pass routes the conflict before crew A's settle gets to it, at the
+/// first tick or a later one: a crew whose draw predates the labels is still
+/// refused.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn a_conflict_a_peer_routed_first_keeps_the_hold() {
+    for asked_before in [false, true] {
+        let fleet = Fleet::new(&["loom:pr"], "null");
+        fleet.crew_a_ends("rejected");
+        if asked_before {
+            fleet.tick();
+            fleet.captain.pass(5 * MINUTE - 1);
+        }
+        fleet.forge.put("mergeable", "false");
+        assert_eq!(reconcile_review_conflicts(&fleet.gh, &fleet.root).flagged, 1);
+        fleet.tick();
+        assert_eq!(fleet.last_release(), "ci_wait", "asked before: {asked_before}");
+        fleet.captain.pass(2);
+        assert_eq!(fleet.crew_b(MERGE, "base-1"), Err(RefusalReason::Held));
+        assert!(!has_unsettled(&fleet.root));
+        assert_eq!(fleet.forge.comments().len(), 1);
+    }
+}
+
+/// Leaving `loom:pr` for anything but this conflict is still progress.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn an_unrelated_transition_is_still_released_as_progress() {
+    for (now, mergeable) in [
+        (&["loom:changes-requested"][..], "false"),
+        (&ROUTED[..], "true"),
+        (&["loom:review-requested"][..], "false"),
+    ] {
+        let fleet = Fleet::new(&["loom:pr"], mergeable);
+        fleet.crew_a_ends("rejected");
+        fleet.forge.set_labels(now);
+        fleet.tick();
+        assert_eq!(fleet.last_release(), "verdict", "{now:?} {mergeable}");
+    }
 }

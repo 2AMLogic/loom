@@ -13,8 +13,9 @@
 //!
 //! | The PR now | Labels | Captain release | Ledger |
 //! |---|---|---|---|
-//! | left `loom:pr`, closed, or merges cleanly | none | `verdict` | as classified |
+//! | closed, merges cleanly, or left `loom:pr` for anything but this conflict | none | `verdict` | as classified |
 //! | conflicts with its base | the conflict pass's own transition ([`route_rejected`]) | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
+//! | a peer already routed the conflict | none | `ci_wait` | `noop` / [`BASE_CONFLICT`] |
 //! | `mergeable=UNKNOWN`, permission unverifiable, or a write failed | none | `base_conflict_hold` | `noop` / [`BASE_CONFLICT`] |
 //! | could not be read | none | `base_conflict_hold` | `probe_failed`, as for any step |
 //!

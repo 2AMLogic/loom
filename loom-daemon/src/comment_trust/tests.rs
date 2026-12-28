@@ -329,6 +329,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // held handback and reconciliation; neither reads live forge comments.
         ("doctor_handback/held_review/tests.rs", "test fixture"),
         ("claim_reconciliation/verdict_dedup_tests/held_recovery_e2e.rs", "test fixture"),
+        // #17921: fixture only. A recording `gh` serves the grant receipt and
+        // the answered verdict marker to the real hand-back, whose readers
+        // (`fetch_trusted_comments`) filter through `TrustPolicy::for_root`.
+        ("cli/forge_verdict_cmd/contained_handback_tests.rs", "test fixture"),
         // #15068: the daemon port of the shell guard's operator send-back rule.
         // Its marker lookup feeds the comment listing through
         // `TrustPolicy::for_root(root)` before `body_carries_verdict_marker`
@@ -534,5 +538,88 @@ mod operator_authority {
             "user": {"login": "svc", "type": "Bot"}, "author_association": "OWNER"
         });
         assert!(!p.is_operator_json(&typed));
+    }
+}
+
+// ---- #17921: the writer a dispatching host proved for a seat ---------------
+
+mod declared_self {
+    use super::*;
+    use crate::env_test_support::EnvGuard;
+    use serial_test::serial;
+
+    use crate::test_git_helpers::run as git;
+    use crate::tokens_pool::private_workspace::DISPATCHED_WRITER_SLUG;
+
+    fn checkout(root: &Path, owner: &str) {
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        git(root, &["init", "-q"]);
+        git(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{owner}/widget"),
+            ],
+        );
+        let config = json!({"forge": {"githubApp": {
+            "appId": "1", "slug": format!("{owner}-writer"), "privateKeyPath": "/test/app.pem"
+        }}});
+        std::fs::write(root.join(".loom/config.json"), config.to_string()).unwrap();
+        git(root, &["add", ".loom/config.json"]);
+        git(root, &["commit", "-qm", "test roster"]);
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn a_seats_self_login_requires_dispatcher_proof_even_with_a_configured_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path(), "acme");
+        let _env = EnvGuard::clear(&[DISPATCHED_WRITER_SLUG, crate::forge_identity::APP_SLUG_ENV])
+            .and_set("LOOM_PRIVATE_WORKSPACE", Some("1".as_ref()))
+            .and_set("LOOM_PRIVATE_CLONE", Some(dir.path().as_os_str()));
+        let policy = TrustPolicy::for_root(dir.path());
+        assert!(
+            policy.trusts_json(&rest("acme-writer[bot]", "Bot", "NONE")),
+            "configured fleet member"
+        );
+        assert_eq!(policy.self_login(), None);
+        assert!(!policy.is_self("acme-writer[bot]"));
+        for blank in ["", "  ", "app/[bot]"] {
+            let _blank = EnvGuard::set(DISPATCHED_WRITER_SLUG, blank);
+            assert_eq!(TrustPolicy::for_root(dir.path()).self_login(), None);
+        }
+    }
+
+    #[test]
+    #[serial(loom_config_env)]
+    fn the_dispatched_login_applies_only_to_its_clone_and_linked_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("acme-widget");
+        let sibling = dir.path().join("other-widget");
+        let nested = primary.join("nested-checkout");
+        let worktree = dir.path().join("linked-worktree");
+        checkout(&primary, "acme");
+        checkout(&sibling, "other");
+        checkout(&nested, "nested");
+        git(&primary, &["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        let _env = EnvGuard::set("LOOM_PRIVATE_WORKSPACE", "1")
+            .and_set("LOOM_PRIVATE_CLONE", Some(primary.as_os_str()))
+            .and_set(DISPATCHED_WRITER_SLUG, Some(" App/dispatch-writer[bot] ".as_ref()));
+        for own in [&primary, &worktree] {
+            let policy = TrustPolicy::for_root(own);
+            assert_eq!(policy.self_login(), Some("dispatch-writer[bot]"));
+            assert!(policy.is_self("dispatch-writer[bot]"));
+            assert!(!policy.is_self("dispatch-writer"));
+            assert!(!policy.is_self("acme-writer[bot]"));
+        }
+        for other in [&sibling, &nested] {
+            let policy = TrustPolicy::for_root(other);
+            assert_eq!(policy.self_login(), None);
+            assert!(!policy.trusts_json(&rest("dispatch-writer[bot]", "Bot", "NONE")));
+        }
+        let _no_clone = EnvGuard::clear(&["LOOM_PRIVATE_CLONE"]);
+        assert_eq!(TrustPolicy::for_root(&primary).self_login(), None);
     }
 }
