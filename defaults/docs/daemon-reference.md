@@ -3841,7 +3841,7 @@ by `candidate_cmp`, with what the tick did with it:
   `deferred_saturation` and `deferred_repo_cap` are retired with their caps,
   #12406; an old payload decodes as `unknown`.)
 - **blocked** (held by something specific to the issue or repo): `parked` (with
-  the label, or `repo_weight_zero` for a repo whose roster weight is 0), `open_pr` (with the PR number), `dispatch_backoff`,
+  the label), `open_pr` (with the PR number), `dispatch_backoff`,
   `open_pr_backoff`, `quarantined`, `noop_cooldown`, `declined`,
   `prless_retry`, `lease_held`, `recheck_interval`, `hard_exclusion`,
   `host_constraint`, `workspace_halted` (the whole repo's dispatch is held: red

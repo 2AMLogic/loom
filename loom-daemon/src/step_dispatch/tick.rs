@@ -197,10 +197,6 @@ pub const HOLD_RATE_LIMIT_BREAKER: &str = "rate_limit_breaker";
 /// and the tick span's `loom.dispatch.spawn_hold`.
 pub const HOLD_HOST_BUDGET: &str = "host_budget";
 
-/// The detail on a `parked` row whose repo has roster weight 0: an operator
-/// turned the repo off, so its items are never drawn on any host.
-pub const REPO_WEIGHT_ZERO: &str = "repo_weight_zero";
-
 /// The [`CapacityWait`] a spawn hold names (#17721): the breaker's is a rate
 /// limit, the ended wait on the spawns ([`HOLD_SPAWN_WAIT`]) a `spawn_wait`,
 /// the shared budget's a full cap (a role run or a newer step holds the
@@ -979,56 +975,6 @@ pub(crate) fn run_with_role_holds(
         report
             .vi_demotions
             .extend(ws.weighing.demotions.iter().cloned());
-        for c in &ws.weighing.pool {
-            // A repo of roster weight 0 is off, not waiting: no capacity
-            // would draw its rows. Read as waiting, they counted as starved
-            // work and credited every idle slot on every host as idle with
-            // work. Classified first, so no hold charges them a wait and
-            // the listed snapshot never shows them as eligible.
-            if ws.weight == 0 && !ws.halted {
-                report.queue.push(TickQueueRow {
-                    key: key_of(ws, c),
-                    disposition: Some(Qd::Parked),
-                    detail: Some(REPO_WEIGHT_ZERO.to_string()),
-                    updated_at: None,
-                    held_until: None,
-                    story_points: c.item.story_points,
-                    step: Some(c.step),
-                });
-                report.skipped_labeled += 1;
-                continue;
-            }
-            // #13746: a workspace whose writer route is confirmed exhausted
-            // waits before the draw — no draw, no spawn, no refusal span.
-            // Its row names the reason and the reset instead.
-            // A workspace whose earlier spawn still runs waits the same way.
-            if let Some((wait, detail, until)) = ws.draw_hold() {
-                report.queue.push(TickQueueRow {
-                    key: key_of(ws, c),
-                    disposition: Some(Qd::DeferredCapacity),
-                    detail: Some(detail.to_string()),
-                    updated_at: None,
-                    held_until: until.and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
-                    story_points: c.item.story_points,
-                    step: Some(c.step),
-                });
-                report.defer(wait);
-                continue;
-            }
-            report.queue.push(TickQueueRow {
-                key: key_of(ws, c),
-                disposition: ws.halted.then_some(Qd::WorkspaceHalted),
-                // #9017: a held workspace's row names which hold tripped.
-                detail: ws
-                    .halt_cause
-                    .filter(|_| ws.halted)
-                    .map(|cause| cause.as_str().to_string()),
-                updated_at: None,
-                held_until: None,
-                story_points: c.item.story_points,
-                step: Some(c.step),
-            });
-        }
         // A held workspace contributes no candidates to the draw (before the
         // captain's offers are taken, too), so its writer route is never
         // asked to write this tick (#13746).
@@ -1045,17 +991,52 @@ pub(crate) fn run_with_role_holds(
     }
     let by_idx: BTreeMap<usize, &StepWorkspace> = workspaces.iter().map(|w| (w.idx, w)).collect();
     let offered = take_offered(&mut pool, &workspaces, offers, limits.free_slots);
-    // A captain's offer is not a draw: an item it takes from a weight-0 repo
-    // is open again, so its row reads what the spawn did.
-    for c in &offered {
-        if let Some(row) = report.queue.iter_mut().find(|r| {
-            r.detail.as_deref() == Some(REPO_WEIGHT_ZERO)
-                && r.key.workspace_idx == c.workspace_idx
-                && r.key.number == c.target()
-        }) {
-            row.disposition = None;
-            row.detail = None;
-            report.skipped_labeled -= 1;
+    // Rows are built once the offers are taken, so each is classified once.
+    for ws in &workspaces {
+        for c in &ws.weighing.pool {
+            let row = |disposition, detail: Option<&str>, held_until| TickQueueRow {
+                key: key_of(ws, c),
+                disposition,
+                detail: detail.map(str::to_string),
+                updated_at: None,
+                held_until,
+                story_points: c.item.story_points,
+                step: Some(c.step),
+            };
+            // A repo of roster weight 0 is off, not waiting: no capacity
+            // would draw its rows, so no hold charges them a wait. Only a
+            // captain's offer, which is not a draw, takes one. A halted
+            // repo keeps its own cause.
+            if ws.weight == 0
+                && !ws.halted
+                && !offered
+                    .iter()
+                    .any(|o| o.workspace_idx == ws.idx && o.target() == c.target())
+            {
+                let cause = HaltCause::WeightZero.as_str();
+                report
+                    .queue
+                    .push(row(Some(Qd::WorkspaceHalted), Some(cause), None));
+                continue;
+            }
+            // #13746: a workspace whose writer route is confirmed exhausted
+            // waits before the draw — no draw, no spawn, no refusal span.
+            // Its row names the reason and the reset instead.
+            // A workspace whose earlier spawn still runs waits the same way.
+            if let Some((wait, detail, until)) = ws.draw_hold() {
+                let until = until.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+                report
+                    .queue
+                    .push(row(Some(Qd::DeferredCapacity), Some(detail), until));
+                report.defer(wait);
+                continue;
+            }
+            // #9017: a held workspace's row names which hold tripped.
+            report.queue.push(row(
+                ws.halted.then_some(Qd::WorkspaceHalted),
+                ws.halt_cause.filter(|_| ws.halted).map(HaltCause::as_str),
+                None,
+            ));
         }
     }
     if !limits.fallback && !local_role_holds.is_empty() {

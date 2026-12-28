@@ -1004,7 +1004,7 @@ fn a_zero_weight_workspace_is_never_drawn() {
     let tick = run_with(vec![off, workspace(1, "acme/on", &many(5))], limits(8), &mut spawner);
     assert!(spawner.asked.iter().all(|a| a.0 == 1), "{:?}", spawner.asked);
     assert_eq!(tick.report.dispatched, 5, "the repo that is on drains, no more");
-    // Off is parked, not waiting: neither starved nor idle with work.
+    // Off is held, not waiting: neither starved nor idle with work.
     let off: Vec<_> = tick
         .report
         .queue
@@ -1013,24 +1013,24 @@ fn a_zero_weight_workspace_is_never_drawn() {
         .collect();
     assert_eq!(off.len(), 5);
     for row in off {
-        assert_eq!(row.disposition, Some(Qd::Parked));
-        assert_eq!(row.detail.as_deref(), Some(REPO_WEIGHT_ZERO));
+        assert_eq!(row.disposition, Some(Qd::WorkspaceHalted));
+        assert_eq!(row.detail.as_deref(), Some(HaltCause::WeightZero.as_str()));
     }
-    assert_eq!((tick.report.deferred_capacity, tick.report.skipped_labeled), (0, 5));
+    assert_eq!((tick.report.deferred_capacity, tick.report.skipped_labeled), (0, 0));
     assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
 }
 
 /// A hold charges no wait to a weight-0 repo's rows: neither its own writer
 /// hold nor a fleet write refusal another repo met.
 #[test]
-fn a_hold_leaves_a_zero_weight_workspace_parked() {
-    let parked = |tick: &StepTick| {
+fn a_hold_leaves_a_zero_weight_workspace_halted() {
+    let weight_zero = |tick: &StepTick| {
         tick.report
             .queue
             .iter()
             .filter(|r| r.key.workspace_idx == 0)
-            .filter(|r| r.disposition == Some(Qd::Parked))
-            .filter(|r| r.detail.as_deref() == Some(REPO_WEIGHT_ZERO))
+            .filter(|r| r.disposition == Some(Qd::WorkspaceHalted))
+            .filter(|r| r.detail.as_deref() == Some(HaltCause::WeightZero.as_str()))
             .count()
     };
     let off = || {
@@ -1043,7 +1043,7 @@ fn a_hold_leaves_a_zero_weight_workspace_parked() {
     held.writer_hold =
         Some(WriterHold::from_reset(now().timestamp() + 600, now().timestamp()).unwrap());
     let tick = run_with(vec![held], limits(8), &mut FakeSpawner::default());
-    assert_eq!((parked(&tick), tick.report.deferred_capacity), (5, 0));
+    assert_eq!((weight_zero(&tick), tick.report.deferred_capacity), (5, 0));
     assert_eq!(crate::observability::ops::turnaround::waiting_ready(&tick.report), 0);
 
     let mut spawner = FakeSpawner {
@@ -1053,7 +1053,7 @@ fn a_hold_leaves_a_zero_weight_workspace_parked() {
     let on = workspace(1, "other/on", &many(1));
     let tick = run_with(vec![off(), on], limits(8), &mut spawner);
     assert_eq!(spawner.asked.len(), 1);
-    assert_eq!((parked(&tick), tick.report.skipped_labeled), (5, 5));
+    assert_eq!((weight_zero(&tick), tick.report.deferred_capacity), (5, 0));
 }
 
 /// A captain's offer still spawns a weight-0 repo's item, and its row says so.
@@ -1080,13 +1080,14 @@ fn an_offered_item_of_a_zero_weight_workspace_reads_dispatched() {
         let want = if row.key.number == number {
             Qd::Dispatched
         } else {
-            Qd::Parked
+            Qd::WorkspaceHalted
         };
         assert_eq!(row.disposition, Some(want), "{}", row.key.number);
     }
-    assert_eq!((tick.report.dispatched, tick.report.skipped_labeled), (1, 1));
+    assert_eq!(tick.report.dispatched, 1);
 }
 
+/// #12251: a Builder step refused on a landed issue reads as
 /// `already_landed`, not as a dispatch error.
 #[test]
 fn a_landed_refusal_reads_as_already_landed() {
