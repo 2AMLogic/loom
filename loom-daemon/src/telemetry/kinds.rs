@@ -248,6 +248,9 @@ pub mod session_output;
 /// `token_ranking.refresh` (#10744) — one token-ranking refresh round.
 pub mod token_ranking_refresh;
 
+/// `loom.fleet.sync` (#17854) — one fleet-sync pass: outcome, a closed-set
+/// reason, whether the store was cached, and the commit read.
+pub mod fleet_sync;
 /// `step.stderr` (#16734) — a failed step's bounded, scrubbed stderr tail.
 pub mod step_stderr;
 /// `stage.work_started` (#11641) — a role agent began working an item in a stage.
@@ -639,6 +642,13 @@ macro_rules! telemetry_kind_table {
             /// tail (Issue #16734), joined to its failing `loom.sweep` span.
             /// OTLP-only. See [`step_stderr`].
             StepStderr = "step.stderr" => $crate::telemetry::kinds::step_stderr::StepStderrRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// One fleet-sync pass (#17854): `ok` / `error`, a closed-set
+            /// reason, whether the store came from the cache, and the store
+            /// and commit read — so a failed store read is queryable even when
+            /// it made no forge call. OTLP-only. See [`fleet_sync`].
+            FleetSync = "loom.fleet.sync" => $crate::telemetry::kinds::fleet_sync::FleetSyncRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

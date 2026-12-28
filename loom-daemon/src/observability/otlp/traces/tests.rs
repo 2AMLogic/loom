@@ -140,6 +140,14 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 KeyPost::Withheld(WithheldClass::NoVerdict, "fixture private why".into()),
             )],
         )],
+        // #17855: a shed re-read is its own column, beside the refused post.
+        vec![(
+            734,
+            vec![(
+                Key::Market,
+                KeyPost::Withheld(WithheldClass::ReadShed, "fixture private shed reason".into()),
+            )],
+        )],
     ];
     let root = std::path::Path::new("/fixture/private-prompt-path");
     let now = Utc::now();
@@ -147,6 +155,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         now,
         now + chrono::TimeDelta::seconds(1),
         now + chrono::TimeDelta::seconds(2),
+        now + chrono::TimeDelta::seconds(3),
     ];
     let envelopes: Vec<_> = results
         .iter()
@@ -164,7 +173,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
     let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
         .as_array()
         .unwrap();
-    assert_eq!(spans.len(), 3);
+    assert_eq!(spans.len(), 4);
     let mut nonzero = BTreeMap::new();
     for span in spans {
         assert_eq!(span["name"], "ratification_lane.tick");
@@ -187,6 +196,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_invalid",
                 "verdict_placeholder",
                 "post_failed",
+                "read_shed",
                 "verdict_too_long",
                 "no_verdict",
             ] {
@@ -220,6 +230,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
             (("market", "post_failed"), 1),
             (("market", "posted"), 1),
             (("ee", "no_verdict"), 1),
+            (("market", "read_shed"), 1),
         ])
     );
     let wire = json.to_string();
@@ -227,6 +238,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         "fixture private review",
         "fixture raw error",
         "fixture private why",
+        "fixture private shed reason",
         "/fixture/private-prompt-path",
     ] {
         assert!(!wire.contains(private));
@@ -244,6 +256,9 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
     for key in [
         "loom.ratification.ee.no_verdict",
         "loom.ratification.market.no_verdict",
+        // #17855: the shed re-read's columns likewise.
+        "loom.ratification.ee.read_shed",
+        "loom.ratification.market.read_shed",
     ] {
         assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
     }

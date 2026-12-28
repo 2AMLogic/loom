@@ -18,7 +18,10 @@
 //! A key whose review at the head ended without a verdict (#17687) is said
 //! so in its row — the lane's notice on the thread, linked, whichever host
 //! posted it — and in the attempt block when this host's ledger is what
-//! holds the key: `NO VERDICT — held until <time>`.
+//! holds the key: `NO VERDICT — held until <time>`. A key with a review
+//! kept on this host (#17855), waiting for a pass whose forge reads are
+//! served, is said so under its attempt line; the review's text is never
+//! printed.
 //!
 //! `loom-daemon ratification-lane request <PR> [--key ee|market]` (#17493)
 //! posts an operator's request for the lane to run the keys at the PR's
@@ -74,9 +77,10 @@ pub(crate) enum Action {
     /// (#17492): dispatch the missing keys, or the reason it passes the
     /// head over. Then this host's attempt bound for that head (#15315):
     /// each key's counted attempts in the window, and CAPPED until the time
-    /// the lane may dispatch it again. Exits non-zero when the PR head or
-    /// the comment history cannot be read; an unreadable attempt ledger is
-    /// reported, not an error.
+    /// the lane may dispatch it again; a key with a review kept on this host
+    /// (#17855) says so under its line. Exits non-zero when the PR head or
+    /// the comment history cannot be read; an unreadable attempt ledger or
+    /// kept-reviews file is reported, not an error.
     Status {
         /// The PR number.
         #[arg(value_name = "PR")]
@@ -369,6 +373,9 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         pr,
         head: &record.head_sha,
         now: chrono::Utc::now(),
+        kept: crate::role_runner::ratification_kept::load(
+            &crate::role_runner::ratification_kept::kept_path(&path),
+        ),
     };
     Ok(report_text(&record, &comments, local.as_ref(), &source, &view))
 }
@@ -682,10 +689,24 @@ fn author_label(author: &crate::comment_trust::Author) -> String {
 fn verdict_row(gate: &GateVerdict, status: &LaneStatus) -> String {
     match gate {
         GateVerdict::Pass => {
-            "GATE: PASS — both keys approve this head. No operator sign-off is needed \
-                              (#16708): the operator may veto within 24 hours of the merge \
-                              (ratification-lane.md, \"The post-merge veto\")."
-                .to_string()
+            // #17857: a market `not-applicable` passed on the ee key's
+            // approval alone; the row says so rather than that both approved.
+            let not_applicable = status
+                .market
+                .effective
+                .as_ref()
+                .and_then(|m| m.verdict.as_deref())
+                == Some(Key::NOT_APPLICABLE);
+            let lead = if not_applicable {
+                "GATE: PASS — the ee key approves this head and the market key found nothing to \
+                 score (not-applicable)."
+            } else {
+                "GATE: PASS — both keys approve this head."
+            };
+            format!(
+                "{lead} No operator sign-off is needed (#16708): the operator may veto within 24 \
+                 hours of the merge (ratification-lane.md, \"The post-merge veto\")."
+            )
         }
         GateVerdict::Hold(waiting) => {
             let parts: Vec<String> = waiting.iter().map(|w| waiting_text(w, status)).collect();
@@ -699,11 +720,35 @@ fn waiting_text(w: &WaitingOn, status: &LaneStatus) -> String {
         WaitingOn::Key {
             key,
             verdict: Some(v),
+        } if *key == Key::Market && v == Key::NOT_APPLICABLE => {
+            format!(
+                "{} key (verdict {v}, which clears only beside an ee approve at this head)",
+                key.wire()
+            )
+        }
+        WaitingOn::Key {
+            key,
+            verdict: Some(v),
         } => format!("{} key (verdict {v})", key.wire()),
         WaitingOn::Key { key, verdict: None } if status.key(*key).effective.is_some() => {
             format!("{} key (its marker is legacy and carries no verdict)", key.wire())
         }
         WaitingOn::Key { key, verdict: None } => format!("{} key", key.wire()),
+        WaitingOn::UnknownEeClassification => {
+            "ee key (the full review is truncated or its parts cannot be verified; \
+             a fresh ee review is needed for market not-applicable)"
+                .into()
+        }
+        WaitingOn::MissingRowList => {
+            "market key (the not-applicable review's row list is missing or its parts cannot \
+             be verified; a fresh market review is needed)"
+                .into()
+        }
+        WaitingOn::RelaxAfterFail => {
+            "market key (verdict not-applicable never clears an ee review that says \
+             relax-after-fail: only a scored verdict can)"
+                .to_string()
+        }
     }
 }
 
@@ -714,13 +759,17 @@ struct AttemptsView<'a> {
     pr: u64,
     head: &'a str,
     now: chrono::DateTime<chrono::Utc>,
+    /// This host's kept reviews (#17855), as the file holds them.
+    kept: Result<crate::role_runner::ratification_kept::Kept, String>,
 }
 
 /// This host's attempt bound for the head (#15315), from the same
 /// [`key_attempts`] the lane gates on: per key, its counted attempts in the
 /// window (one line each) and, when capped, the release time. A key a
-/// `no_verdict` review holds (#17687) says so, with what releases it. An
-/// unreadable ledger is named, with what the lane does about it.
+/// `no_verdict` review holds (#17687) says so, with what releases it, and a
+/// key with a review kept on this host (#17855) says so too: the lane posts
+/// it with no new session once its reads are served. An unreadable ledger is
+/// named, with what the lane does about it.
 fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String {
     let mut out = format!("Attempts on this host ({}):", v.path.display());
     let ledger = match ledger {
@@ -763,6 +812,23 @@ fn attempts_block(ledger: Result<&Ledger, &str>, v: &AttemptsView<'_>) -> String
                 a.class
             ));
         }
+        if let Some(kept) = v
+            .kept
+            .as_ref()
+            .ok()
+            .and_then(|kept| kept.get(v.nwo, v.pr, v.head, key))
+        {
+            out.push_str(&format!(
+                "\n    a review is kept on this host since {}: the lane posts it once its \
+                 reads are served, with no new session",
+                kept.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ));
+        }
+    }
+    if let Err(why) = &v.kept {
+        out.push_str(&format!(
+            "\n  kept reviews unreadable ({why}); the lane treats them as empty"
+        ));
     }
     out.push_str(
         "\n  (launch refusals and host failures are not counted; see \
@@ -834,6 +900,8 @@ mod tests {
             format: MarkerFormat::Legacy,
             verdict: None,
             reviewer: None,
+            ee_classification: crate::role_runner::ratification_lane::EeClassification::Unflagged,
+            row_list: false,
         }
     }
 
@@ -928,6 +996,50 @@ mod tests {
         assert!(row.contains("veto within 24 hours of the merge"), "{row}");
     }
 
+    /// #17857: a market `not-applicable` the gate did not take says what it
+    /// needs — the ee approve it stands on, or why it never clears a
+    /// relax-after-fail review.
+    #[test]
+    fn verdict_row_says_what_a_not_applicable_verdict_needs() {
+        let na = ratify_key(2, "2026-11-28T10:01:00", "not-applicable", "ratification-market");
+        let row = verdict_row(
+            &GateVerdict::Hold(vec![
+                WaitingOn::Key {
+                    key: Key::Ee,
+                    verdict: Some("request-changes".into()),
+                },
+                WaitingOn::Key {
+                    key: Key::Market,
+                    verdict: Some("not-applicable".into()),
+                },
+            ]),
+            &status(None, Some(na)),
+        );
+        assert_eq!(
+            row,
+            "GATE: HOLD — waiting on: ee key (verdict request-changes), market key (verdict \
+             not-applicable, which clears only beside an ee approve at this head)."
+        );
+        let row =
+            verdict_row(&GateVerdict::Hold(vec![WaitingOn::RelaxAfterFail]), &status(None, None));
+        assert_eq!(
+            row,
+            "GATE: HOLD — waiting on: market key (verdict not-applicable never clears an ee \
+             review that says relax-after-fail: only a scored verdict can)."
+        );
+        // Taken, it is a pass that says what the market key ruled, not that both approved.
+        let ee = ratify_key(1, "2026-11-28T10:00:00", "approve", "ratification-ee");
+        let na = ratify_key(2, "2026-11-28T10:01:00", "not-applicable", "ratification-market");
+        let row = verdict_row(&GateVerdict::Pass, &status(Some(ee), Some(na)));
+        assert!(
+            row.starts_with(
+                "GATE: PASS — the ee key approves this head and the market key found nothing to \
+                 score (not-applicable). No operator sign-off is needed"
+            ),
+            "{row}"
+        );
+    }
+
     fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(s)
             .unwrap()
@@ -954,7 +1066,47 @@ mod tests {
             pr: 7,
             head: HEAD,
             now: at(now),
+            kept: Ok(Default::default()),
         }
+    }
+
+    #[test]
+    fn attempts_block_names_a_review_kept_on_this_host() {
+        use crate::role_runner::ratification_kept::KeptReview;
+        let mut kept = crate::role_runner::ratification_kept::Kept::default();
+        kept.insert(KeptReview {
+            repo: "o/r".into(),
+            pr: 7,
+            head_sha: HEAD.into(),
+            key: "ee".into(),
+            token: "approve".into(),
+            text: "## EE-key review: fixture private review text".into(),
+            at: at("2026-12-25T18:22:04Z"),
+        });
+        let v = AttemptsView {
+            kept: Ok(kept),
+            ..view("2026-12-25T18:30:00Z")
+        };
+        let block = attempts_block(Ok(&Ledger::default()), &v);
+        assert!(
+            block.contains(
+                "\n    a review is kept on this host since 2026-12-25T18:22:04Z: the lane posts it \
+                 once its reads are served, with no new session"
+            ),
+            "{block}"
+        );
+        // Only the key's own line carries it, and never a word of the review.
+        assert_eq!(block.matches("kept on this host").count(), 1, "{block}");
+        assert!(!block.contains("fixture private review text"), "{block}");
+
+        // An unreadable file is named once, not once per key.
+        let v = AttemptsView {
+            kept: Err("did not parse: EOF".into()),
+            ..view("2026-12-25T18:30:00Z")
+        };
+        let block = attempts_block(Ok(&Ledger::default()), &v);
+        assert_eq!(block.matches("kept reviews unreadable").count(), 1, "{block}");
+        assert!(block.contains("kept reviews unreadable (did not parse: EOF)"), "{block}");
     }
 
     #[test]

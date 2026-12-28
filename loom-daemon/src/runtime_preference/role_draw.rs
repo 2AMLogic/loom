@@ -783,22 +783,22 @@ fn empty_table_first_sighting(
 /// The draw for one resolution of `role` in `root`, or `None` when no
 /// `roleDraw` table applies (the caller then keeps today's path).
 ///
-/// `role_tick` selects the attempt: a role tick uses its tracked attempt
-/// ([`attempts::current`]); every other caller (sweep dispatch, phase runs,
-/// probes) draws attempt 1.
+/// `tracked_attempt` selects the attempt: set (role ticks) it is the role's
+/// tracked attempt ([`attempts::current`]); clear (stage steps, sweep
+/// dispatch, phase runs, probes) it is attempt 1.
 #[must_use]
 pub fn prepare(
     root: &Path,
     role: &str,
     now: u64,
-    role_tick: bool,
+    tracked_attempt: bool,
     exclude_runtimes: &[String],
 ) -> Option<DrawPlan> {
     let config = DrawConfig::load(root);
     for warning in &config.warnings {
         log::debug!("role_draw: {warning} (#11726)");
     }
-    let attempt = if role_tick {
+    let attempt = if tracked_attempt {
         attempts::current(root, role)
     } else {
         1

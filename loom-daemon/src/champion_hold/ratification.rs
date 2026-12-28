@@ -102,7 +102,7 @@ pub fn trusted_key_status(nwo: &str, pr: u64, head: &str, records: &[Value]) -> 
 }
 
 /// Bind a notice to the two reviews it actually considered. Include the
-/// verdict and reviewer so editing a marker in place also wakes Champion.
+/// verdict, reviewer and EE classification so an edit that changes the gate wakes Champion.
 pub fn review_stamp(status: Option<&LaneStatus>) -> String {
     let Some(status) = status else {
         return "unreadable".into();
@@ -110,7 +110,7 @@ pub fn review_stamp(status: Option<&LaneStatus>) -> String {
     let reviews = [&status.ee, &status.market].map(|key| {
         key.effective
             .as_ref()
-            .map(|m| (m.comment_id, &m.verdict, &m.reviewer))
+            .map(|m| (m.comment_id, &m.verdict, &m.reviewer, m.ee_classification, m.row_list))
     });
     crate::short_hash::short_sha16(&serde_json::json!(reviews).to_string())
 }

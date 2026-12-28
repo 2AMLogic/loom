@@ -894,6 +894,39 @@ pub fn merged_branch_pr_args(owner: &str, repo: &str, issue: u32) -> Vec<String>
     ]
 }
 
+/// A **non-canonical** partial-increment declaration (#17946): the word
+/// `partial` (`partially` too) and `issue` in one sentence of `body`, with no
+/// other issue number, sentence end or line break between them.
+///
+/// [`linkage_refs`] knows the convention's two spellings, `Part of #N` /
+/// `Contributes to #N`. Builders also write the same declaration in prose —
+/// vibesql#6628 opened "Partial increment toward #6174" and listed what it
+/// had "left for a future increment" — and leg 1b read that as an unlinked PR
+/// whose work had shipped. A leading alphanumeric boundary keeps `impartially`
+/// out. The bridge stops at a digit or `#`, so the nearest reference is the
+/// one judged ("Partial increment toward #6174, part of epic #5779" declares
+/// #6174 only), and at `.` `!` `?` `;` and a newline, so a sentence about
+/// something else cannot lend the word to a later reference.
+///
+/// Unlike the canonical phrases, which predate the trust policy and stand
+/// ungated, this is new evidence taken from a body: [`merged_branch_pr_candidates`]
+/// counts it only from a trusted author.
+fn declares_partial(body: &str, issue: u32) -> bool {
+    static RE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^0-9A-Za-z])partial(?:ly|s)?[^0-9#.!?\n;]{0,60}?#([0-9]+)")
+            .ok()
+    });
+    let Some(re) = RE.as_ref() else {
+        return false;
+    };
+    re.captures_iter(body).any(|caps| {
+        let Some(digits) = caps.get(1).map(|m| m.as_str()) else {
+            return false;
+        };
+        !digits.starts_with('0') && digits.parse::<u32>() == Ok(issue)
+    })
+}
+
 /// Every merged, unlinked PR in the [`merged_branch_pr_args`] listing as
 /// `(number, merged_at)`; `None` when the output is not a readable listing.
 ///
@@ -901,9 +934,15 @@ pub fn merged_branch_pr_args(owner: &str, repo: &str, issue: u32) -> Vec<String>
 /// not mention `issue` through [`linkage_refs`] at all: `Part of #N` /
 /// `Contributes to #N` declares a partial increment (slice-branch reuse is
 /// legitimate, #3667), and a closing keyword means GitHub closed the issue
-/// itself, so a still-open issue was reopened on purpose. Anything that is not
-/// a JSON array is `None`, never an absence.
-fn merged_branch_pr_candidates(stdout: &str, issue: u32) -> Option<Vec<(u32, String)>> {
+/// itself, so a still-open issue was reopened on purpose. A body that declares
+/// the increment partial in other words ([`declares_partial`]) is the same
+/// declaration, but only when `trusted` vouches for the PR's author (#17946).
+/// Anything that is not a JSON array is `None`, never an absence.
+fn merged_branch_pr_candidates(
+    stdout: &str,
+    issue: u32,
+    trusted: &dyn Fn(&serde_json::Value) -> bool,
+) -> Option<Vec<(u32, String)>> {
     let serde_json::Value::Array(prs) = serde_json::from_str::<serde_json::Value>(stdout).ok()?
     else {
         return None;
@@ -924,52 +963,131 @@ fn merged_branch_pr_candidates(stdout: &str, issue: u32) -> Option<Vec<(u32, Str
         if linkage_refs(body).iter().any(|&(n, _)| n == issue) {
             continue;
         }
+        if declares_partial(body, issue) && trusted(pr) {
+            continue;
+        }
         out.push((number, merged_at.to_string()));
     }
     Some(out)
 }
 
-/// `gh` arguments reading, per page, the newest `labeled loom:issue` event
-/// timestamp (or `null`) of `issue` — the (re)promotion time.
+/// `gh` arguments reading, per page, how many events the page holds and the
+/// newest `labeled loom:issue` timestamp on it (or `null`) — the (re)promotion
+/// time, as far as the feed still knows it.
+///
+/// The page size rides beside the timestamp because the feed has a ceiling
+/// ([`EVENTS_SATURATED_AT`]): a read that cannot say how much it returned
+/// cannot tell a complete feed from a capped one.
 fn promotion_events_args(issue: u32) -> Vec<String> {
     vec![
         "api".to_string(),
         format!("repos/{{owner}}/{{repo}}/issues/{issue}/events?per_page=100"),
         "--paginate".to_string(),
         "--jq".to_string(),
-        r#"[.[] | select(.event == "labeled" and .label.name == "loom:issue")] | last | .created_at"#
+        r#"{events: length, promotion: ([.[] | select(.event == "labeled" and .label.name == "loom:issue")] | last | .created_at)}"#
             .to_string(),
     ]
 }
 
-/// Apply the re-promotion exception (#13053) to leg 1b's candidates.
+/// The per-issue ceiling on GitHub's events feed. A feed that returned at
+/// least this many events is read as **saturated** (#17946).
 ///
-/// A merged unlinked PR blocks only if it merged at or after the newest
-/// `loom:issue` labeling: a later promotion means a Curator/Champion
-/// deliberately re-opened the issue for remaining scope. No promotion event
-/// keeps the #12615 behavior. Any unparseable timestamp is
-/// [`MergedBranchPrProbe::ProbeFailed`] (fail closed).
+/// The feed is oldest-first and stops growing once an issue has accumulated
+/// about 300 events: every later `labeled` / `unlabeled` is simply not
+/// returned, through REST `/events` and `/timeline` alike and — less
+/// completely — GraphQL `timelineItems`. 2AMLogic/vibesql#6173, #6174, #6175
+/// and #6176 each return exactly 310 events whose newest is from 2026-07-28,
+/// while label changes on them continued for months. Past that point the
+/// feed's newest `loom:issue` labeling is the newest the feed *has*, not the
+/// newest the issue *got*, so it can no longer order a merge against the
+/// promotion that may have followed it. The floor sits under the observed
+/// ceiling on purpose: a feed of 300–309 events is within ten of the cap,
+/// and reading a complete one as saturated only fails closed.
+const EVENTS_SATURATED_AT: usize = 300;
+
+/// What one read of the events feed established about `loom:issue`
+/// promotions: the newest one it returned, and how much it returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PromotionFeed {
+    /// The newest `labeled loom:issue` the feed carried, when it carried one.
+    pub(crate) newest: Option<chrono::DateTime<chrono::Utc>>,
+    /// Every event the feed returned, label or not.
+    pub(crate) events: usize,
+}
+
+impl PromotionFeed {
+    /// Read the per-page lines of [`promotion_events_args`]. `None` when a
+    /// line is not such an object or a timestamp does not parse: an answer we
+    /// cannot read is never a verified promotion time. Output with no lines
+    /// is an empty feed, as it always read.
+    pub(crate) fn parse(stdout: &str) -> Option<Self> {
+        let mut newest: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut events = 0usize;
+        for line in stdout.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let page: serde_json::Value = serde_json::from_str(line).ok()?;
+            let count = page.get("events").and_then(serde_json::Value::as_u64)?;
+            events += usize::try_from(count).ok()?;
+            match page.get("promotion") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(ts)) => {
+                    let dt = chrono::DateTime::parse_from_rfc3339(ts)
+                        .ok()?
+                        .with_timezone(&chrono::Utc);
+                    newest = Some(newest.map_or(dt, |n| n.max(dt)));
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(Self { newest, events })
+    }
+
+    /// Whether the feed hit GitHub's per-issue ceiling ([`EVENTS_SATURATED_AT`]).
+    pub(crate) fn saturated(&self) -> bool {
+        self.events >= EVENTS_SATURATED_AT
+    }
+}
+
+/// The #13053 re-promotion exception over a parsed feed, with no evidence
+/// beyond the feed itself: the newest `loom:issue` labeling it returned is
+/// the promotion time, and a merged unlinked PR blocks only if it merged at
+/// or after it — a later promotion means a Curator/Champion deliberately
+/// re-opened the issue for remaining scope. No promotion event keeps the
+/// #12615 behavior. An unparseable feed is [`MergedBranchPrProbe::ProbeFailed`]
+/// (fail closed), and so is a candidate a **saturated** feed cannot clear
+/// (#17946): see [`filter_with_bound`].
 fn filter_after_repromotion(
     candidates: &[(u32, String)],
     promotion_stdout: &str,
 ) -> MergedBranchPrProbe {
-    let parse = |ts: &str| {
-        chrono::DateTime::parse_from_rfc3339(ts)
-            .ok()
-            .map(|d| d.with_timezone(&chrono::Utc))
+    let Some(feed) = PromotionFeed::parse(promotion_stdout) else {
+        return MergedBranchPrProbe::ProbeFailed;
     };
-    let mut promoted: Option<chrono::DateTime<chrono::Utc>> = None;
-    for line in promotion_stdout.lines() {
-        let ts = line.trim().trim_matches('"');
-        if ts.is_empty() || ts == "null" {
-            continue;
-        }
-        let Some(dt) = parse(ts) else {
-            return MergedBranchPrProbe::ProbeFailed;
-        };
-        promoted = Some(promoted.map_or(dt, |p| p.max(dt)));
+    filter_with_bound(candidates, feed.newest, feed.saturated())
+}
+
+/// Apply the re-promotion exception (#13053) against one promotion `bound`: a
+/// candidate that merged before the bound does not block.
+///
+/// `saturated` is the #17946 fail-closed rule. The bound is then only the
+/// latest promotion **verified** — from the capped feed and from Loom's
+/// trusted re-promotion records — and a later one may exist that nothing
+/// returns. So a candidate the bound does not clear is
+/// [`MergedBranchPrProbe::ProbeFailed`], never a verified `Merged`: the
+/// "close the issue instead" remedy needs a promotion history known to be
+/// complete, and an unanswerable one fails closed like an unreadable leg.
+pub(crate) fn filter_with_bound(
+    candidates: &[(u32, String)],
+    bound: Option<chrono::DateTime<chrono::Utc>>,
+    saturated: bool,
+) -> MergedBranchPrProbe {
+    match merged_since(candidates, bound) {
+        MergedBranchPrProbe::Merged(_) if saturated => MergedBranchPrProbe::ProbeFailed,
+        verdict => verdict,
     }
-    merged_since(candidates, promoted)
 }
 
 pub(crate) fn merged_since(
@@ -989,48 +1107,127 @@ pub(crate) fn merged_since(
     lowest.map_or(MergedBranchPrProbe::NoneMerged, MergedBranchPrProbe::Merged)
 }
 
+/// The heading of Loom's own re-promotion record: the audit comment
+/// `merge-pr.sh` posts **after** a `Part of` PR's merge swaps `loom:building`
+/// back to `loom:issue` (`merge_pr::partial_comment::partial_merged_comment`).
+/// That swap is exactly the `labeled loom:issue` event a saturated feed drops
+/// (#17946), so the comment's forge-assigned `created_at` stands in for its
+/// time. The held variant (`## Partial Increment Merged (remainder held)`)
+/// applies `loom:operator`, not `loom:issue`, so only the exact heading counts.
+const PARTIAL_MERGED_HEADING: &str = "## Partial Increment Merged";
+
+/// The `--jq` projection behind the re-promotion read: the first line and
+/// creation time of every comment that begins like the record, with its
+/// author ([`crate::comment_trust::records::AUTHOR_JQ`]) so the trust policy
+/// judges it in Rust. Only the heading *prefix* is matched here, to keep the
+/// payload small; the exact heading is matched in [`newest_repromotion`].
+fn repromotion_record_jq() -> String {
+    format!(
+        r#".[] | select(((.body // "") | split("\n")[0]) | startswith("{PARTIAL_MERGED_HEADING}")) | {{created_at, heading: ((.body // "") | split("\n")[0]), {}}}"#,
+        crate::comment_trust::records::AUTHOR_JQ
+    )
+}
+
+/// The latest re-promotion time among trust-filtered record rows, or `None`
+/// when there is none — or when any row's time does not parse, which is no
+/// evidence either. Only the exact [`PARTIAL_MERGED_HEADING`] counts.
+fn newest_repromotion(records: &[serde_json::Value]) -> Option<chrono::DateTime<chrono::Utc>> {
+    let times: Option<Vec<_>> = records
+        .iter()
+        .filter(|r| {
+            r.get("heading").and_then(serde_json::Value::as_str) == Some(PARTIAL_MERGED_HEADING)
+        })
+        .map(crate::comment_trust::records::created_at)
+        .collect();
+    times?.into_iter().max()
+}
+
 /// Best-effort probe for a **merged** PR from `feature/issue-<issue>` that
 /// never closed or partially referenced the issue (#12615; PR #12512 / issue
 /// #12509) and was not followed by a `loom:issue` re-promotion (#13053). One
-/// REST read, plus one events read when a candidate exists; fail-closed:
-/// every failure is [`MergedBranchPrProbe::ProbeFailed`].
+/// REST read, plus one events read when a candidate exists, plus one comments
+/// read when that feed is saturated (#17946); fail-closed: every failure is
+/// [`MergedBranchPrProbe::ProbeFailed`].
 #[must_use]
 pub fn probe_merged_branch_pr(repo_root: &Path, issue: u32) -> MergedBranchPrProbe {
     let Some((owner, repo)) = resolve_owner_repo(repo_root) else {
         return MergedBranchPrProbe::ProbeFailed;
     };
-    let inv = invocation(
-        "worktree.merged_branch_pr",
-        AccessIntent::Read,
+    probe_merged_branch_pr_with(
+        &owner,
+        &repo,
+        issue,
         repo_root,
-        GH_CALL_TIMEOUT,
-        merged_branch_pr_args(&owner, &repo, issue),
-    );
-    let candidates = match inv.run() {
-        CmdOutcome::Ran(o) if o.status.success() => {
-            match merged_branch_pr_candidates(&String::from_utf8_lossy(&o.stdout), issue) {
+        &std::cell::OnceCell::new(),
+        |op, args| invocation(op, AccessIntent::Read, repo_root, GH_CALL_TIMEOUT, args).run(),
+    )
+}
+
+/// [`probe_merged_branch_pr`] over an injected `read`, so the walk between the
+/// reads — and what each one may conclude — is unit-tested without a live
+/// `gh`. `policy` holds this workspace's trust rules, resolved on first use:
+/// a listing without a prose-partial PR never needs them.
+///
+/// When the events feed is **saturated** (#17946), its newest `loom:issue`
+/// labeling can no longer clear or convict a candidate by itself: the issue
+/// may have been re-promoted after the feed stopped. The promotion bound
+/// becomes the later of that labeling and the latest **trusted** re-promotion
+/// record (an untrusted one is prose, not state), each a real promotion time.
+/// A candidate that merged before the bound is cleared exactly as on a
+/// complete feed; one that merged at or after it fails closed
+/// ([`filter_with_bound`]) until a person reads the issue.
+pub(crate) fn probe_merged_branch_pr_with(
+    owner: &str,
+    repo: &str,
+    issue: u32,
+    repo_root: &Path,
+    policy: &std::cell::OnceCell<crate::comment_trust::TrustPolicy>,
+    mut read: impl FnMut(&'static str, Vec<String>) -> CmdOutcome,
+) -> MergedBranchPrProbe {
+    let trust = || policy.get_or_init(|| crate::comment_trust::TrustPolicy::for_root(repo_root));
+    let listing = read("worktree.merged_branch_pr", merged_branch_pr_args(owner, repo, issue));
+    let candidates = match listing.ok_output() {
+        Some(o) => {
+            match merged_branch_pr_candidates(&String::from_utf8_lossy(&o.stdout), issue, &|pr| {
+                trust().trusts_json(pr)
+            }) {
                 Some(c) => c,
                 None => return MergedBranchPrProbe::ProbeFailed,
             }
         }
-        _ => return MergedBranchPrProbe::ProbeFailed,
+        None => return MergedBranchPrProbe::ProbeFailed,
     };
     if candidates.is_empty() {
         return MergedBranchPrProbe::NoneMerged;
     }
-    let events = invocation(
-        "worktree.merged_branch_pr_promotion",
-        AccessIntent::Read,
-        repo_root,
-        GH_CALL_TIMEOUT,
-        promotion_events_args(issue),
-    );
-    match events.run() {
-        CmdOutcome::Ran(o) if o.status.success() => {
-            filter_after_repromotion(&candidates, &String::from_utf8_lossy(&o.stdout))
-        }
-        _ => MergedBranchPrProbe::ProbeFailed,
+    let events = read("worktree.merged_branch_pr_promotion", promotion_events_args(issue));
+    let Some(events_stdout) = events
+        .ok_output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    else {
+        return MergedBranchPrProbe::ProbeFailed;
+    };
+    let Some(feed) = PromotionFeed::parse(&events_stdout) else {
+        return MergedBranchPrProbe::ProbeFailed;
+    };
+    if !feed.saturated() {
+        return filter_after_repromotion(&candidates, &events_stdout);
     }
+    let records = read(
+        "worktree.merged_branch_pr_repromotion",
+        vec![
+            "api".to_string(),
+            format!("repos/{{owner}}/{{repo}}/issues/{issue}/comments?per_page=100"),
+            "--paginate".to_string(),
+            "--jq".to_string(),
+            repromotion_record_jq(),
+        ],
+    );
+    let record_at = records
+        .ok_output()
+        .and_then(|o| trust().trusted_records(&o.stdout))
+        .and_then(|records| newest_repromotion(&records));
+    filter_with_bound(&candidates, feed.newest.max(record_at), true)
 }
 
 /// Run one `gh` transport for [`probe_open_linked_pr`] and classify it.
@@ -1324,56 +1521,308 @@ mod tests {
 
     // --- merged feature/issue-N PR probe (#12615) ---------------------------
 
+    /// The trust rules of a default fleet: its default App and repo insiders.
+    fn fleet_trust() -> crate::comment_trust::TrustPolicy {
+        crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// One `--jq` page of [`promotion_events_args`]: how much it holds and its
+    /// newest `labeled loom:issue` (none when `promotion` is `None`).
+    fn promotion_page(events: usize, promotion: Option<&str>) -> String {
+        let promotion = match promotion {
+            Some(ts) => format!("\"{ts}\""),
+            None => "null".to_string(),
+        };
+        format!("{{\"events\":{events},\"promotion\":{promotion}}}\n")
+    }
+
+    /// The events feed as vibesql#6174 served it on 2026-12-27: three full
+    /// pages and a tenth-event one — 310 in all, the ceiling — whose newest
+    /// `loom:issue` labeling is from 2026-07-28 while the issue kept being
+    /// labeled for months after.
+    fn saturated_feed() -> String {
+        [
+            promotion_page(100, Some("2026-07-26T20:03:25Z")),
+            promotion_page(100, Some("2026-07-28T04:20:54Z")),
+            promotion_page(100, Some("2026-07-28T06:18:44Z")),
+            promotion_page(10, Some("2026-07-28T06:28:40Z")),
+        ]
+        .concat()
+    }
+
     #[test]
     fn merged_branch_pr_classifies_blocked_clean_partial_and_malformed() {
+        let nobody_vouches = |_: &serde_json::Value| false;
         let merged_plain =
             r#"[{"number":12512,"merged_at":"2026-10-16T01:00:00Z","body":"Summary"}]"#;
         assert_eq!(
-            merged_branch_pr_candidates(merged_plain, 12509),
+            merged_branch_pr_candidates(merged_plain, 12509, &nobody_vouches),
             Some(vec![(12512, "2026-10-16T01:00:00Z".to_string())])
         );
         // Closed unmerged is not a blocker.
         let unmerged = r#"[{"number":9,"merged_at":null,"body":"Summary"}]"#;
-        assert_eq!(merged_branch_pr_candidates(unmerged, 5), Some(vec![]));
-        assert_eq!(merged_branch_pr_candidates("[]", 5), Some(vec![]));
-        // Partial increment and closing keyword both skip.
+        assert_eq!(merged_branch_pr_candidates(unmerged, 5, &nobody_vouches), Some(vec![]));
+        assert_eq!(merged_branch_pr_candidates("[]", 5, &nobody_vouches), Some(vec![]));
+        // Partial increment and closing keyword both skip, author or no author.
         let partial = r#"[{"number":9,"merged_at":"t","body":"Part of #5"}]"#;
-        assert_eq!(merged_branch_pr_candidates(partial, 5), Some(vec![]));
+        assert_eq!(merged_branch_pr_candidates(partial, 5, &nobody_vouches), Some(vec![]));
         let closes = r#"[{"number":9,"merged_at":"t","body":"Closes #5"}]"#;
-        assert_eq!(merged_branch_pr_candidates(closes, 5), Some(vec![]));
+        assert_eq!(merged_branch_pr_candidates(closes, 5, &nobody_vouches), Some(vec![]));
         // A partial reference to a different issue does not protect this one.
         let other = r#"[{"number":9,"merged_at":"t","body":"Part of #6"}]"#;
-        assert_eq!(merged_branch_pr_candidates(other, 5), Some(vec![(9, "t".to_string())]));
+        assert_eq!(
+            merged_branch_pr_candidates(other, 5, &nobody_vouches),
+            Some(vec![(9, "t".to_string())])
+        );
         // Null body is a plain, non-linking PR.
         let nobody = r#"[{"number":9,"merged_at":"t","body":null}]"#;
-        assert_eq!(merged_branch_pr_candidates(nobody, 5), Some(vec![(9, "t".to_string())]));
+        assert_eq!(
+            merged_branch_pr_candidates(nobody, 5, &nobody_vouches),
+            Some(vec![(9, "t".to_string())])
+        );
         // Not an array / unreadable number: no verdict.
-        assert_eq!(merged_branch_pr_candidates("{\"message\":\"x\"}", 5), None);
-        assert_eq!(merged_branch_pr_candidates("garbage", 5), None);
+        assert_eq!(merged_branch_pr_candidates("{\"message\":\"x\"}", 5, &nobody_vouches), None);
+        assert_eq!(merged_branch_pr_candidates("garbage", 5, &nobody_vouches), None);
         let nonum = r#"[{"merged_at":"t","body":""}]"#;
-        assert_eq!(merged_branch_pr_candidates(nonum, 5), None);
+        assert_eq!(merged_branch_pr_candidates(nonum, 5, &nobody_vouches), None);
+    }
+
+    /// #17946: a prose partial declaration is new evidence from a body, so it
+    /// protects the issue only when the trust policy vouches for the author.
+    #[test]
+    fn prose_partial_declarations_count_only_from_a_trusted_author() {
+        let trust = fleet_trust();
+        let fleet = crate::comment_trust::records::TEST_FLEET_AUTHOR;
+        let prosaic = |author: &str| {
+            format!(
+                r###"[{{"number":6628,"merged_at":"2026-08-27T12:16:30Z","body":"## Summary\n\nPartial increment toward #6174 (ALTER TABLE semantics conformance family).",{author}}}]"###
+            )
+        };
+        assert_eq!(
+            merged_branch_pr_candidates(&prosaic(fleet), 6174, &|pr| trust.trusts_json(pr)),
+            Some(vec![]),
+            "the fleet's own declaration is a partial increment"
+        );
+        assert_eq!(
+            merged_branch_pr_candidates(
+                &prosaic(
+                    r#""user":{"login":"rjwalters","type":"User"},"author_association":"MEMBER""#
+                ),
+                6174,
+                &|pr| trust.trusts_json(pr)
+            ),
+            Some(vec![])
+        );
+        let outsider =
+            prosaic(r#""user":{"login":"outsider","type":"User"},"author_association":"NONE""#);
+        assert_eq!(
+            merged_branch_pr_candidates(&outsider, 6174, &|pr| trust.trusts_json(pr)),
+            Some(vec![(6628, "2026-08-27T12:16:30Z".to_string())]),
+            "an untrusted body is prose, not a declaration"
+        );
+    }
+
+    #[test]
+    fn declares_partial_reads_the_word_in_one_sentence_only() {
+        let yes = [
+            "Partial increment toward #6174 (ALTER TABLE semantics conformance family)",
+            "## Summary\n\nPartial increment on #6174. Fixes STRICT-table type checking.",
+            "**Partial increment toward #6174**",
+            "This PR partially addresses #6174.",
+            "A partial fix: #6174",
+        ];
+        for body in yes {
+            assert!(declares_partial(body, 6174), "{body:?}");
+            assert!(!declares_partial(body, 617), "{body:?}");
+            assert!(!declares_partial(body, 61740), "{body:?}");
+        }
+        let no = [
+            "Part of the ALTER TABLE semantics family (#6174)",
+            "One bounded increment of the ALTER TABLE semantics family (#6174)",
+            "Partial progress on the parser. Refs #6174",
+            "A partial index feature; see #6174",
+            "Partial\n#6174",
+            "impartially closes #6174",
+            "Partial increment toward #06174",
+            "Summary",
+        ];
+        for body in no {
+            assert!(!declares_partial(body, 6174), "{body:?}");
+        }
+        // The nearest reference is the one judged: the declaration is #6174's
+        // alone, not #5779's.
+        let both = "Partial increment toward #6174, part of epic #5779";
+        assert!(declares_partial(both, 6174));
+        assert!(!declares_partial(both, 5779));
     }
 
     #[test]
     fn repromotion_after_merge_clears_leg_1b_and_fails_closed() {
         let c = vec![(12512, "2026-10-16T01:00:00Z".to_string())];
         // Promoted after the merge (newest page wins): clear.
-        let after = "\"2026-10-15T00:00:00Z\"\n\"2026-10-17T00:00:00Z\"\n";
-        assert_eq!(filter_after_repromotion(&c, after), MergedBranchPrProbe::NoneMerged);
+        let after = format!(
+            "{}{}",
+            promotion_page(40, Some("2026-10-15T00:00:00Z")),
+            promotion_page(100, Some("2026-10-17T00:00:00Z"))
+        );
+        assert_eq!(filter_after_repromotion(&c, &after), MergedBranchPrProbe::NoneMerged);
         // Never re-promoted after the merge: still blocks.
-        let before = "\"2026-10-15T00:00:00Z\"\nnull\n";
-        assert_eq!(filter_after_repromotion(&c, before), MergedBranchPrProbe::Merged(12512));
-        assert_eq!(filter_after_repromotion(&c, "null\n"), MergedBranchPrProbe::Merged(12512));
+        let before = format!(
+            "{}{}",
+            promotion_page(100, Some("2026-10-15T00:00:00Z")),
+            promotion_page(3, None)
+        );
+        assert_eq!(filter_after_repromotion(&c, &before), MergedBranchPrProbe::Merged(12512));
+        assert_eq!(
+            filter_after_repromotion(&c, &promotion_page(7, None)),
+            MergedBranchPrProbe::Merged(12512)
+        );
         // Newer unlinked PR merged after promotion still blocks.
         let two = vec![
             (1, "2026-10-16T01:00:00Z".to_string()),
             (2, "2026-10-18T00:00:00Z".to_string()),
         ];
-        assert_eq!(filter_after_repromotion(&two, after), MergedBranchPrProbe::Merged(2));
+        assert_eq!(filter_after_repromotion(&two, &after), MergedBranchPrProbe::Merged(2));
         // Unreadable timestamps: no verdict.
         assert_eq!(filter_after_repromotion(&c, "garbage\n"), MergedBranchPrProbe::ProbeFailed);
         let bad = vec![(1, "t".to_string())];
-        assert_eq!(filter_after_repromotion(&bad, after), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(filter_after_repromotion(&bad, &after), MergedBranchPrProbe::ProbeFailed);
+    }
+
+    #[test]
+    fn promotion_feed_sums_its_pages_and_rejects_what_it_cannot_read() {
+        let feed = PromotionFeed::parse(&saturated_feed()).unwrap();
+        assert_eq!(feed.events, 310);
+        assert_eq!(feed.newest, rfc3339("2026-07-28T06:28:40Z"));
+        assert!(feed.saturated());
+        // Blank lines carry nothing; a page with no promotion still counts.
+        let sparse = format!("\n{}\n  {}\n", promotion_page(100, None), promotion_page(1, None));
+        let feed = PromotionFeed::parse(&sparse).unwrap();
+        assert_eq!(feed.events, 101);
+        assert_eq!(feed.newest, None);
+        assert!(!feed.saturated());
+        // No output at all is an empty feed, as it always read.
+        assert_eq!(
+            PromotionFeed::parse(""),
+            Some(PromotionFeed {
+                newest: None,
+                events: 0
+            })
+        );
+        // The pre-#17946 bare-timestamp lines, a non-object and a bad time are
+        // not an answer.
+        for unreadable in [
+            "\"2026-10-17T00:00:00Z\"\n",
+            "null\n",
+            "{\"promotion\":\"2026-10-17T00:00:00Z\"}\n",
+            "{\"events\":100,\"promotion\":\"yesterday\"}\n",
+            "{\"events\":\"100\",\"promotion\":null}\n",
+            "{\"events\":100,\"promotion\":7}\n",
+            "garbage",
+        ] {
+            assert_eq!(PromotionFeed::parse(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    /// #17946, criterion 1: a feed at the ceiling whose newest `loom:issue`
+    /// labeling predates the candidate's merge cannot convict it — the real
+    /// newest may be later and unreturned. Nor can it clear anything it could
+    /// not before: a merge the feed's own real labeling follows is still
+    /// cleared, and the same feed one event under the ceiling is unchanged.
+    #[test]
+    fn saturated_feed_never_verifies_a_merged_pr_on_its_own() {
+        let c = vec![(6628, "2026-08-27T12:16:30Z".to_string())];
+        assert_eq!(
+            filter_after_repromotion(&c, &saturated_feed()),
+            MergedBranchPrProbe::ProbeFailed
+        );
+        assert_ne!(
+            filter_after_repromotion(&c, &saturated_feed()),
+            MergedBranchPrProbe::Merged(6628)
+        );
+        // The labeling the feed does return is real: a merge before it is cleared.
+        let earlier = vec![(6628, "2026-07-28T06:00:00Z".to_string())];
+        assert_eq!(
+            filter_after_repromotion(&earlier, &saturated_feed()),
+            MergedBranchPrProbe::NoneMerged
+        );
+        // One event under the floor reads as a complete feed, and #13053 stands.
+        let under = [
+            promotion_page(100, Some("2026-07-26T20:03:25Z")),
+            promotion_page(100, Some("2026-07-28T04:20:54Z")),
+            promotion_page(99, Some("2026-07-28T06:28:40Z")),
+        ]
+        .concat();
+        let feed = PromotionFeed::parse(&under).unwrap();
+        assert_eq!(feed.events, EVENTS_SATURATED_AT - 1);
+        assert!(!feed.saturated());
+        assert_eq!(filter_after_repromotion(&c, &under), MergedBranchPrProbe::Merged(6628));
+        // At the floor itself the feed is read as capped.
+        let at_floor = format!("{under}{}", promotion_page(1, None));
+        assert!(PromotionFeed::parse(&at_floor).unwrap().saturated());
+        assert_eq!(filter_after_repromotion(&c, &at_floor), MergedBranchPrProbe::ProbeFailed);
+        // The bound itself, with and without the fail-closed rule.
+        let bound = rfc3339("2026-10-03T21:33:21Z");
+        assert_eq!(filter_with_bound(&c, bound, true), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(filter_with_bound(&c, bound, false), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(filter_with_bound(&c, None, true), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(filter_with_bound(&c, None, false), MergedBranchPrProbe::Merged(6628));
+        let later = vec![(6785, "2026-10-03T21:33:22Z".to_string())];
+        assert_eq!(filter_with_bound(&later, bound, true), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(filter_with_bound(&later, bound, false), MergedBranchPrProbe::Merged(6785));
+    }
+
+    #[test]
+    fn newest_repromotion_counts_only_the_exact_record_heading() {
+        let fleet = crate::comment_trust::records::TEST_FLEET_AUTHOR;
+        let row = |created_at: &str, heading: &str| {
+            format!(r#"{{"created_at":"{created_at}","heading":"{heading}",{fleet}}}"#)
+        };
+        let records = [
+            row("2026-08-27T14:17:11Z", "## Partial Increment Merged"),
+            row("2026-10-03T21:33:21Z", "## Partial Increment Merged"),
+            // The held variant applied loom:operator, not loom:issue.
+            row("2026-12-01T00:00:00Z", "## Partial Increment Merged (remainder held)"),
+        ]
+        .map(|r| serde_json::from_str(&r).unwrap());
+        assert_eq!(
+            newest_repromotion(&records),
+            rfc3339("2026-10-03T21:33:21Z"),
+            "the newest exact heading wins; the later held record is not a promotion"
+        );
+        assert_eq!(newest_repromotion(&[]), None);
+        // A record whose time does not parse is no evidence at all, never an
+        // older record's time read as the latest.
+        let bad = serde_json::from_str(&row("yesterday", "## Partial Increment Merged")).unwrap();
+        assert_eq!(newest_repromotion(&[records[1].clone(), bad]), None);
+        // Rows that went through the policy keep the same shape.
+        let trust = fleet_trust();
+        let ndjson = format!("{}\n", row("2026-10-03T21:33:21Z", "## Partial Increment Merged"));
+        let filtered = trust.trusted_records(ndjson.as_bytes()).unwrap();
+        assert_eq!(newest_repromotion(&filtered), rfc3339("2026-10-03T21:33:21Z"));
+    }
+
+    #[test]
+    fn promotion_events_args_count_the_page_beside_the_promotion() {
+        let args = promotion_events_args(6174);
+        assert_eq!(args[1], "repos/{owner}/{repo}/issues/6174/events?per_page=100");
+        assert!(args[4].contains("events: length"), "{}", args[4]);
+        assert!(args[4].contains(".label.name == \"loom:issue\""), "{}", args[4]);
+        let jq = repromotion_record_jq();
+        assert!(jq.starts_with(".[] | select("), "{jq}");
+        assert!(jq.contains(r###"startswith("## Partial Increment Merged")"###), "{jq}");
+        assert!(jq.contains("{created_at, heading: "), "{jq}");
+        assert!(jq.contains(crate::comment_trust::records::AUTHOR_JQ), "{jq}");
+    }
+
+    fn rfc3339(ts: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .ok()
+            .map(|d| d.with_timezone(&chrono::Utc))
     }
 
     #[test]

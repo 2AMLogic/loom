@@ -87,7 +87,10 @@ const CODEX_EXPLICIT_CREDENTIAL_ENV: [&str; 5] = [
 /// re-reads live state.
 const CODEX_CLEAR_ESTIMATE_CAP_SECS: i64 = 900;
 
-/// Decide what — if anything — this role tick launches on, before it spawns.
+/// Decide what — if anything — this role tick or stage step launches on,
+/// before it spawns. The two differ in one input: `tracked_attempt` is set by
+/// a role tick, whose draw follows its consecutive-failure count, and clear for
+/// a stage step, which draws attempt 1 (#17838).
 ///
 /// **Preference-resolving since #8554.** [`static_check`] alone only ever
 /// answers "is the runtime static resolution picked exhausted?" — exactly the
@@ -148,6 +151,7 @@ pub(crate) fn check(
     escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
     relaunch: Option<&crate::step_dispatch::rate_limit_retry::RelaunchPlan>,
     exclude_runtimes: &[String],
+    tracked_attempt: bool,
 ) -> Result<crate::runtime_preference::DispatchAdmission, RoleTickOutcome> {
     // `None` ⇒ the caller opted out of admission (a test `spawn_bin`), and
     // with it out of the pool gate AND out of preference resolution: there is
@@ -173,6 +177,7 @@ pub(crate) fn check(
         // so a tap that keeps failing deterministically falls through
         // `rolePreference` instead of being relaunched every interval.
         role_tick: true,
+        tracked_attempt,
         escalation,
         exclude_runtimes,
         relaunch,

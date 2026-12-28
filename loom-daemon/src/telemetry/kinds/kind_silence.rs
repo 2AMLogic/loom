@@ -69,6 +69,9 @@ pub const KIND_SILENCE: &[(&str, Option<i64>)] = &[
     ("daemon.run_state_request", None),
     ("scope.memory", None),
     ("step.stderr", None),
+    // Only on a host that reads a fleet store (`fleet.repo`): a host without
+    // one runs no fleet-sync pass and legitimately emits none (#17854).
+    ("loom.fleet.sync", None),
     // Only while an alert holds (heartbeat) or on a transition.
     ("alert.transition", None),
 ];

@@ -1267,7 +1267,7 @@ fn a_champion_section_outcome_carries_its_bounded_gate() {
     let read = |body: &str| {
         std::fs::write(&log, format!("{header}{body}")).unwrap();
         section_outcome(&log, "s-1", StepRole::ChampionMerge, 7)
-            .map(|o| (o.outcome.class.as_str(), o.outcome.reason, o.gate))
+            .map(|o| (o.class.as_str(), o.reason, o.champion_gate))
     };
     let some = |class, reason: &str, gate: Option<&str>| {
         Some((class, reason.to_string(), gate.map(str::to_string)))
@@ -1324,7 +1324,7 @@ fn a_champion_section_outcome_carries_its_bounded_gate() {
     .unwrap();
     let promoted = section_outcome(&log, "s-1", StepRole::ChampionPromote, 8).unwrap();
     assert_eq!(
-        (promoted.outcome.class.as_str(), promoted.outcome.reason.as_str(), promoted.gate),
+        (promoted.class.as_str(), promoted.reason.as_str(), promoted.champion_gate),
         ("verdict", "promoted", None)
     );
 }

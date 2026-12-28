@@ -3268,8 +3268,9 @@ fn a_parent_with_open_sub_issues_gets_no_builder_step() {
 
 /// #9781: two same-repo Builder candidates that edit the same files are not
 /// both started in one tick, and neither is a Builder that shares files with
-/// an issue already `loom:building`: the second is `deferred_file_overlap`
+/// an issue under a live claim: the second is `deferred_file_overlap`
 /// with the shared paths in its detail, and the slot draws another item.
+/// #17938: without the claim, the `loom:building` label alone defers nothing.
 #[test]
 fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
     use crate::step_dispatch::driver::surfaces_of;
@@ -3301,7 +3302,22 @@ fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
         &rows,
         |_, _| None,
     );
-    let surfaces = surfaces_of(&inputs, &DrawClaims::default());
+    let mut unclaimed = workspace(0, "acme/one", &rows);
+    unclaimed.surfaces = surfaces_of(&inputs, &DrawClaims::default());
+    let mut spawner = FakeSpawner::default();
+    let tick = run_with(vec![unclaimed], limits(6), &mut spawner);
+    assert!(
+        spawner.asked.iter().any(|a| a.1 == 4),
+        "#4 overlaps only the unclaimed `loom:building` #3: {:?}",
+        spawner.asked
+    );
+    assert_eq!(tick.report.dispatched, 4, "only one of the #1/#2 pair waits");
+
+    let claims = DrawClaims {
+        items: [3].into(),
+        ..DrawClaims::default()
+    };
+    let surfaces = surfaces_of(&inputs, &claims);
     assert_eq!(surfaces.occupied, BTreeSet::from(["lib/y.rs".to_string()]));
     let mut ws = workspace(0, "acme/one", &rows);
     ws.surfaces = surfaces;
@@ -3318,7 +3334,7 @@ fn builders_sharing_files_with_this_tick_or_in_flight_work_are_deferred() {
     for free in [5, 6] {
         assert!(started.contains(&free), "#{free} does not overlap: {started:?}");
     }
-    assert!(!started.contains(&4), "#4 shares lib/y.rs with the building #3: {started:?}");
+    assert!(!started.contains(&4), "#4 shares lib/y.rs with the claimed #3: {started:?}");
     let mut deferred: Vec<(u32, Option<&str>)> = tick
         .report
         .queue

@@ -126,6 +126,8 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     None,
                     None,
                     &[],
+                    // It draws its tracked attempt (#11726).
+                    true,
                 ) {
                     // #8554: a configured `runtimes.preference` /
                     // `rolePreference.<role>` list decided this tick's tap —

@@ -39,6 +39,7 @@ mod curation_complete;
 pub use curation_complete::CurationCompleteArgs;
 mod check_guard_wiring;
 mod check_private_control_version;
+mod check_prompt_budgets;
 mod check_renovate_labels;
 pub(crate) mod classify_error_cli;
 pub(crate) mod cleanup_ops;

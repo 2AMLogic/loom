@@ -37,7 +37,7 @@
 //! or consumption naming that reservation can change its state.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{CommentSink, Key, KeyPost, PrSource, WithheldClass};
+use super::ratification_lane::{reread_class, CommentSink, Key, KeyPost, PrSource};
 use std::sync::Mutex;
 
 /// The request marker's opening (`<!-- loom:ratification-key-request
@@ -263,7 +263,9 @@ impl Reservation {
         journal: &Journal<'_>,
     ) -> Result<(), KeyPost> {
         use super::ratification_lane::keys_marked;
-        let failed = |why: String| KeyPost::Withheld(WithheldClass::PostFailed, why);
+        // A read the router shed is not the forge's refusal (#17855): it
+        // withholds the key as `read_shed` and counts no attempt.
+        let failed = |why: String| KeyPost::Withheld(reread_class(&why), why);
         let check_head = || match prs.live_head(pr) {
             Ok(live) if live.eq_ignore_ascii_case(head) => Ok(()),
             Ok(live) => {

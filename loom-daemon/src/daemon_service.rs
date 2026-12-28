@@ -1427,6 +1427,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     let _observer_handles =
         observer_tasks::spawn(&sweep_workspace, &event_bus, workspace_pool.clone());
 
+    // #17854: the fleet-sync startup pass ran (and recorded its `loom.fleet.sync`)
+    // before the exporters above existed, so its record was held; hand it over
+    // now that the ops sink is registered, or drop it when there is none.
+    loom_daemon::fleet_sync::telemetry::release_held();
+
     // #11295 / #12806: alerts go out as `alert.transition` OTLP records, so
     // the output is decided once the exporters above are up. Alerts raised
     // earlier (credential preflight, the fleet-sync startup pass) were held

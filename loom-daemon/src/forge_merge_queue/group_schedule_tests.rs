@@ -109,7 +109,7 @@ impl Fixture {
                     "labels": [{"name": "loom:pr"}]})
             .to_string(),
         );
-        // The publisher: records the state and makes it the newest status.
+        // The publisher: records the state and prepends it to the statuses.
         let d = fx.dir.path().display();
         script(
             &fx.dir.path().join("writer"),
@@ -119,9 +119,11 @@ impl Fixture {
                  --description) desc=$2; shift;;\nesac; shift; done\n\
                  echo \"$sha $state\" >> '{d}/posted'\n\
                  [ \"$sha\" = {GROUP} ] || exit 0\n\
-                 printf '[{{\"context\":\"{REQUIRED_CHECK_CONTEXT}\",\"state\":\"%s\",\
-                 \"description\":\"%s\",\"creator\":{{\"type\":\"Bot\",\"login\":\"writer[bot]\"}}}}]' \
-                 \"$state\" \"$desc\" > '{d}/statuses'\n"
+                 row=$(printf '{{\"context\":\"{REQUIRED_CHECK_CONTEXT}\",\"state\":\"%s\",\
+                 \"description\":\"%s\",\"creator\":{{\"id\":7,\"type\":\"Bot\",\"login\":\"writer[bot]\"}}}}' \
+                 \"$state\" \"$desc\")\n\
+                 old=$(sed 's/^\\[//; s/\\]$//' '{d}/statuses')\n\
+                 printf '[%s%s]' \"$row\" \"${{old:+,$old}}\" > '{d}/statuses'\n"
             ),
         );
         // The write-scope probe goes to the registered fixture's own `gh`,
@@ -142,6 +144,7 @@ impl Fixture {
                  *issues/1/comments*) cat '{d}/comments';;\n\
                  *pulls/1*) cat '{d}/pull';;\n\
                  *apps/writer*) echo '{{\"id\":42}}';;\n\
+                 *apps/other*) echo '{{\"id\":43}}';;\n\
                  *) '{scope_gh}' \"$@\" | sed 's/}}$/,\"default_branch\":\"main\"}}/';;\n\
                  esac\n"
             ),
@@ -167,6 +170,30 @@ impl Fixture {
         config["forge"]["mergeQueue"]["statusCommand"] = json!([self.dir.path().join("writer")]);
         config["forge"]["mergeQueue"]["statusCommandAppId"] = json!(42);
         std::fs::write(self.root().join(".loom/config.json"), config.to_string()).unwrap();
+    }
+
+    /// Drop `statusCommandAppId`: the status command route nothing is bound to.
+    fn unbind(&self) {
+        let path = self.root().join(".loom/config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["forge"]["mergeQueue"]
+            .as_object_mut()
+            .unwrap()
+            .remove("statusCommandAppId");
+        std::fs::write(path, config.to_string()).unwrap();
+    }
+
+    /// Put a status from creator `id` on top of the group commit's statuses.
+    fn prepend_status(&self, state: &str, id: u64) {
+        let mut rows: Vec<serde_json::Value> =
+            serde_json::from_str(&self.read("statuses")).unwrap();
+        rows.insert(
+            0,
+            json!({"context": REQUIRED_CHECK_CONTEXT, "state": state, "description": "elsewhere",
+                   "creator": {"id": id, "type": "Bot", "login": "other[bot]"}}),
+        );
+        self.write("statuses", &json!(rows).to_string());
     }
 
     /// The group's `ci` check run: running (`None`) or concluded.
@@ -349,6 +376,65 @@ fn a_pass_that_may_not_run_writes_nothing() {
     fx.configure(&json!({"champion": {"mergeMode": "queue"}}));
     fx.pass();
     assert_eq!(fx.posted(), ["success"], "{}", fx.read("log"));
+}
+
+/// #17850: through the real latest-status read, a group that stays `pending`
+/// costs one write on the bound and on the unbound status command route, even
+/// as the text it would post changes.
+#[test]
+#[serial]
+fn a_pending_group_is_written_once_on_either_command_route() {
+    for bound in [true, false] {
+        let fx = Fixture::new();
+        if !bound {
+            fx.unbind();
+        }
+        fx.pass();
+        assert_eq!(fx.posted(), ["pending"], "bound={bound}: {}", fx.read("log"));
+        // A different waiting-on description: `ci` is now failed, not running.
+        fx.set_ci(Some("failure"));
+        fx.pass();
+        fx.pass();
+        assert_eq!(fx.posted(), ["pending"], "bound={bound}: {}", fx.read("log"));
+
+        fx.set_ci(Some("success"));
+        fx.pass();
+        assert_eq!(fx.posted(), ["pending", "success"], "bound={bound}");
+        // Back to waiting: the standing success is replaced, once.
+        fx.set_ci(None);
+        fx.pass();
+        fx.pass();
+        assert_eq!(fx.posted(), ["pending", "success", "pending"], "bound={bound}");
+    }
+}
+
+/// On the unbound route nothing says which creator is the publisher, so a
+/// `success` still standing for any of them is replaced, and an unreadable
+/// listing is written over. On the bound route another App's `pending` is not
+/// this writer's.
+#[test]
+#[serial]
+fn a_pending_is_not_assumed_from_what_cannot_vouch_for_it() {
+    let fx = Fixture::new();
+    fx.unbind();
+    fx.pass();
+    fx.prepend_status("success", 7);
+    fx.prepend_status("pending", 8);
+    fx.pass();
+    assert_eq!(fx.posted(), ["pending", "pending"], "{}", fx.read("log"));
+    fx.pass();
+    assert_eq!(fx.posted().len(), 2, "our own pending now stands");
+
+    fx.write("statuses", "not json");
+    fx.write("posted", "");
+    fx.pass();
+    assert_eq!(fx.posted(), ["pending"]);
+
+    let fx = Fixture::new();
+    // The route is bound to App 42 (`writer`); `other` is App 43.
+    fx.prepend_status("pending", 8);
+    fx.pass();
+    assert_eq!(fx.posted(), ["pending"], "{}", fx.read("log"));
 }
 
 /// The group pass and the claim pass's stale-verdict revocation now run on

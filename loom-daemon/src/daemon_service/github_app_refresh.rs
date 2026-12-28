@@ -27,9 +27,10 @@ use loom_daemon::task_liveness;
 use super::gh_token_needs_update;
 
 /// Upper bound on one primary tick's body (mint, #11957 retry, #14223 drift
-/// pass). The mint alone is bounded at `2 x 90 s + 2 s` by default and the
-/// per-owner pass mints once per owner, so this is several multiples of that
-/// and still a quarter of the ~1 h token life: a tick that overruns it is
+/// pass). The mint alone is bounded at `4 x 90 s + 2 s` by default (the
+/// renewal lock, the ordinary two attempts, then the early renewal, #17932)
+/// and the per-owner pass mints once per owner, so this is above that and
+/// still a quarter of the ~1 h token life: a tick that overruns it is
 /// abandoned, recorded as a primary-credential failure, and the next one runs.
 pub(super) const PRIMARY_TICK_DEADLINE: Duration = Duration::from_secs(900);
 
@@ -78,8 +79,8 @@ pub(super) fn spawn_primary_refresh(
     // minted installation token fresh across its ~1h lifetime for a
     // long-running daemon. Ticks that don't rotate the token
     // never *write* anything: the `NotConfigured` arm is a true no-op, and a
-    // cache-hit tick (the shell helper's own cache still has plenty of life —
-    // ~10 of every ~11 ticks) compares against `current_token` (a plain local
+    // cache-hit tick (the cached token is above the early-renewal threshold,
+    // about every second tick, #17932) compares against `current_token` (a plain local
     // captured by this task, never the process env — #4456's original
     // intent, now trivially true since there is no shared `GH_TOKEN` env var
     // left to read) and skips the write because the minted value is
