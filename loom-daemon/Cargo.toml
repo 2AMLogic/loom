@@ -27,7 +27,7 @@ uuid = { version = "1.23", features = ["serde", "v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
 base64 = "0.23"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 regex = "1.12"
 # Source ranges distinguish issue declarations from inline and fenced examples.
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -128,7 +128,7 @@ serial_test = "4.0"
 # math functions D1 ships and the bundled build does not (#9934). `limits`
 # enables `set_limit`, which the D1 execution tests use to apply D1's 5-term
 # compound-SELECT ceiling (`tests/support/d1_sqlite.rs`, #10066).
-rusqlite = { version = "0.43", features = ["functions", "limits"] }
+rusqlite = { version = "0.44", features = ["functions", "limits"] }
 
 # Explicit so `loom-daemon` keeps its name and path now that a second bin exists.
 [[bin]]
