@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | `resync.failure` | the repo | [`ALERT_AFTER`] or more failures in a row | a resync, or the repo reaching W0 |
 //! | `resync.repo-access` | the repo | [`ALERT_AFTER`] or more refusals in a row | the repo read again (and needing no resync), or a resync |
-//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or W0 |
+//! | `resync.branch-protection` | the repo | a protection rule refused the push | a later resync, or the repo reaching W0 or repo-ahead |
 //! | `resync.network` | `workspaces` | the outage alert stands | every remote answering again |
 //! | `resync.head-query` | `workspaces` | the head-query alert stands | a pass whose query works |
 //! | `resync.pass-stuck` | `workspaces` | a pass has run for [`super::STUCK_AFTER_TICKS`] ticks | the next pass that finishes |

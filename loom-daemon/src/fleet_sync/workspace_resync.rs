@@ -915,8 +915,19 @@ fn classify(
     // A resync that was killed leaves its worktree behind. One pass runs at a
     // time and one daemon per host, so none is in use now.
     git::clean_stale_worktrees(root);
-    if let Some(b) = memory.backoff.get(root) {
+    if let Some(b) = memory.backoff.get(root).cloned() {
         if b.next_attempt > (env.clock)() {
+            // The open resync pull request may have merged since. The checkout
+            // step keeps the clone's own ref current, so that ref shows it
+            // without asking the remote; otherwise the Critical alert would
+            // stand for the rest of the backoff, up to 6h after the merge.
+            if b.pr_open {
+                let mut seen = report.clone();
+                let read = classify_head(env, root, gate, memory, scan, Asked::No, &mut seen);
+                if read.is_ok() && !memory.backoff.contains_key(root) {
+                    return (seen, None, false);
+                }
+            }
             // The whole finding the failure interrupted, not only its state:
             // the hold's demand and detail come from these (#10719).
             report.state = b.state;
@@ -1074,8 +1085,10 @@ fn classify_head(
     if evaluate(env, root, &branch, &commit, gate, report)? {
         memory.settle(root, &branch, &commit, &version, report);
     }
-    if report.state == WState::W0 {
-        // A repo that reached W0 has nothing left to back off from.
+    if matches!(report.state, WState::W0 | WState::RepoAhead) {
+        // Nothing is owed, so there is nothing left to back off from. That
+        // includes a repo a newer host resynced past this daemon: counting it
+        // as still failing kept its "stranded" alert open after the merge.
         memory.backoff.remove(root);
     }
     let stale = matches!(report.state, WState::W1 | WState::W3);

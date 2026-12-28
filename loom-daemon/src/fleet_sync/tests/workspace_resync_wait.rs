@@ -722,3 +722,53 @@ fn a_host_refusal_during_an_active_backoff_still_warns_each_pass() {
     }
     assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
 }
+
+/// The resync pull request merges while its repo is still in backoff. The
+/// clone's own ref shows that, so the failure ends on the next pass and not
+/// when the 6h backoff does, whether the merged version is this daemon's or a
+/// newer host's. A commit that leaves the repo stale changes nothing.
+#[test]
+fn a_merged_resync_pull_request_ends_the_backoff_at_once() {
+    for (version, script, state) in [
+        (RUNNING, None, WState::W0),
+        ("0.19.900", Some("#!/bin/sh\necho newest\n"), WState::RepoAhead),
+    ] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        let host = Host::new(&fx, "host-a");
+        let first = host.pass();
+        let first_reason = reason(only(&first)).to_string();
+        assert!(first_reason.contains("resync pull request open: #1 "), "{first_reason}");
+        fs::remove_file(fx.origin.join("hooks/pre-receive")).unwrap();
+
+        fx.push_from_seed("unrelated work", |seed| write(&seed.join("notes.txt"), "x\n"));
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(1));
+        let waiting = host.pass();
+        assert_eq!(reason(only(&waiting)), first_reason, "still stale, still waiting");
+        assert_eq!(host.memory.borrow().backoff[&host.root].failures, 1);
+
+        if let Some(script) = script {
+            fx.push_from_seed("resync by a newer host", |seed| {
+                write(&seed.join(INSTALL_METADATA_PATH), &metadata(version, Some("0.19.772")));
+                write(&seed.join(".loom/scripts/a.sh"), script);
+            });
+        } else {
+            let branch = format!("refs/heads/chore/loom-resync-v{RUNNING}");
+            let head = git(&fx.origin, &["rev-parse", &branch]);
+            git(&fx.origin, &["update-ref", "refs/heads/main", &head]);
+        }
+        // Not fetched yet: the clone cannot know, and nothing is asked.
+        host.now.set(t0() + ChronoDuration::minutes(2));
+        let unfetched = host.pass();
+        assert_eq!(reason(only(&unfetched)), first_reason);
+        assert_eq!(network(&unfetched), (0, 0, 0), "a backoff asks no remote");
+
+        git(&host.root, &["fetch", "--quiet", "origin"]);
+        host.now.set(t0() + ChronoDuration::minutes(3));
+        let merged = host.pass();
+        assert_eq!(only(&merged).state, state, "{merged:?}");
+        assert!(host.memory.borrow().backoff.is_empty(), "the failure is over ({version})");
+        assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
+    }
+}
