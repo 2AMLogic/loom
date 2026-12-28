@@ -243,7 +243,7 @@ esac"#,
     };
     for (labels, code, reason) in [
         (json!([]), 10, "awaiting-second-runtime"),
-        (json!([{"name":"loom:operator"}]), 0, "operator"),
+        (json!([{"name":"loom:operator"}]), 10, "awaiting-second-runtime"),
         (json!([{"name":"loom:frozen"}]), 0, "frozen"),
         (json!([{"name":"codex-pilot"}]), 0, "host-skip-label"),
         (json!([{"name":"loom:treating"}]), 0, "claimed"),
@@ -263,7 +263,7 @@ esac"#,
 
     set_issue(json!({"number": 42, "state": "open", "labels": [{"name":"loom:operator"}]}));
     closing["body"] = json!("Closes #23 and resolves #42");
-    check_snapshot(&closing, 0, "operator");
+    check_snapshot(&closing, 10, "awaiting-second-runtime");
     let mut missing_links = waiting.clone();
     missing_links.as_object_mut().unwrap().remove("body");
     check_snapshot(&missing_links, 1, "issue links could not be read");
@@ -274,29 +274,28 @@ esac"#,
     mention["body"] = json!("Part of #42");
     check_snapshot(&mention, 10, "awaiting-second-runtime");
     mention["head"]["ref"] = json!("feature/issue-42");
-    check_snapshot(&mention, 0, "operator");
+    check_snapshot(&mention, 10, "awaiting-second-runtime");
     mention["head"]["repo"] = json!(null);
-    check_snapshot(&mention, 0, "operator-link-unverified");
-    // Feed one waiting PR and its linked issue to both entry points. Freeze
-    // propagates through partial links; operator authority requires a close.
+    check_snapshot(&mention, 10, "awaiting-second-runtime");
+    // Both entry points admit a second Judge under a linked operator hold.
+    // A frozen issue blocks review through either a closing link or a mention.
     let policy = TrustPolicy::for_root(&repo);
     let trusted = TrustedComments::filtered(&policy, comments.as_array().unwrap().clone());
     let markers = PullMarkers::from_trusted(&trusted, REPO, 7);
     let judge = Verdict::Step(Step::Judge);
-    let operator = Verdict::Pass(PassReason::Operator);
     let frozen = Verdict::Pass(PassReason::Frozen);
     let mut declared = waiting.clone();
     for (body, issue_label, expected) in [
-        ("Closes #42", "loom:operator", operator),
-        ("**Closes:** #42", "loom:operator", operator),
+        ("Closes #42", "loom:operator", judge),
+        ("**Closes:** #42", "loom:operator", judge),
         ("**Part of:** #42", "loom:frozen", frozen),
         ("**Part of:** #42", "loom:operator", judge),
         ("_Contributes to_ #42", "loom:frozen", frozen),
-        ("Closes acme/widgets#42", "loom:operator", operator),
-        ("**Closes:** ACME/Widgets#42", "loom:operator", operator),
-        ("Part of #42, closes ACME/Widgets#42", "loom:operator", operator),
+        ("Closes acme/widgets#42", "loom:operator", judge),
+        ("**Closes:** ACME/Widgets#42", "loom:operator", judge),
+        ("Part of #42, closes ACME/Widgets#42", "loom:operator", judge),
         ("Closes other/repo#42", "loom:frozen", judge),
-        ("Closes https://github.com/acme/widgets/issues/42", "loom:operator", operator),
+        ("Closes https://github.com/acme/widgets/issues/42", "loom:operator", judge),
         ("**Closes:** https://github.com/ACME/Widgets/issues/42.", "loom:frozen", frozen),
         ("Closes https://github.com/other/repo/issues/42", "loom:frozen", judge),
         (
@@ -344,6 +343,9 @@ esac"#,
         };
         check_snapshot(&declared, code, reason);
     }
+    // A frozen second link distinguishes a recognized link from an ignored fork body.
+    set_issue(json!({"number": 42, "state": "open", "labels": [{"name":"loom:frozen"}]}));
+    check_snapshot(&closing, 0, "frozen");
     let mut fork = closing.clone();
     fork["head"]["repo"]["full_name"] = json!("fork/widgets");
     fork["author_association"] = json!("NONE");
@@ -359,6 +361,7 @@ esac"#,
             .push(json!({"name": label}));
         pull
     };
+    check_snapshot(&with_label("loom:operator"), 0, "not-protected-hold-stage");
     check_snapshot(&with_label("codex-pilot"), 0, "host-skip-label");
     check_snapshot(&with_label("loom:treating"), 0, "claimed:");
     check_snapshot(&with_label("loom:reviewing"), 0, "claimed:");
