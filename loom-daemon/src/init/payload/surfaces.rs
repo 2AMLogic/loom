@@ -688,6 +688,13 @@ fn stage_skills(
             let Ok(rel) = file.strip_prefix(&root) else {
                 continue;
             };
+            // Only the skill's own `SKILL.md` goes by that name: a nested
+            // one is kept, as by the shell installer and the resync waiver.
+            if file.file_name().is_some_and(|n| n == "SKILL.md")
+                && file.parent() != Some(entry.path().as_path())
+            {
+                continue;
+            }
             let rel = rel.to_string_lossy();
             if generated.contains(rel.as_ref()) || !is_generated_skill_file(&root, file) {
                 continue;

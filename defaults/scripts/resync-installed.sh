@@ -2797,6 +2797,9 @@ retire_agent_skills() {
                 dst="$f"
                 continue
             fi
+            # A nested file of that name is kept: land-resync-commit.sh and
+            # the resync waiver and classifier vouch for no such removal.
+            [ "${f##*/}" = SKILL.md ] && continue
             agent_skill_is_shipped "$rel" && continue
             # Tracked but not on disk (sparse checkout) is not absent.
             agent_skill_is_tracked "$rel" && continue

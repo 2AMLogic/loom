@@ -3931,6 +3931,7 @@ fn a_page_is_a_file_beside_a_skill_md_and_nothing_else_is() {
     );
     for not_a_page in [
         ".agents/skills/loom-builder/SKILL.md",
+        ".agents/skills/loom-builder/sub/SKILL.md",
         ".agents/skills/loom-builder/",
         ".agents/skills/loom-builder",
         ".agents/skills/loom-",
@@ -3941,14 +3942,6 @@ fn a_page_is_a_file_beside_a_skill_md_and_nothing_else_is() {
     ] {
         assert_eq!(page(not_a_page), None, "{not_a_page}");
     }
-    // Only the skill's own SKILL.md is not a page: a nested one is (#17962).
-    assert_eq!(
-        page(".agents/skills/loom-builder/references/SKILL.md"),
-        Some((
-            "defaults/.agents/skills/loom-builder/references/SKILL.md".to_string(),
-            ".agents/skills/loom-builder/SKILL.md".to_string()
-        ))
-    );
     // The whole-skill shape is unchanged, and the two never overlap.
     assert_eq!(
         generated_skill_dir(".agents/skills/loom-builder/SKILL.md").as_deref(),
@@ -4243,53 +4236,14 @@ fn a_pin_or_stale_evidence_on_the_target_tip_holds_a_retired_page() {
 }
 
 #[test]
-fn a_nested_skill_md_page_lands_only_through_an_installer_that_walks_it() {
-    const NESTED: &str = ".agents/skills/loom-builder/references/SKILL.md";
-    let nested_pr = |installer: String| {
-        let mut f = retired_page_pr();
-        f.files.as_mut().expect("files")[2] = file(NESTED, "p0", "removed");
-        for (path, _, _) in &mut f.modes {
-            if path == RETIRED_PAGE {
-                *path = NESTED.to_string();
-            }
-        }
-        for (path, _, _) in &mut f.texts {
-            if path == RETIRED_PAGE {
-                *path = NESTED.to_string();
-            }
-        }
-        for (path, text) in &mut f.upstream_texts {
-            if path == RESYNC_INSTALLED {
-                text.clone_from(&installer);
-            }
-        }
-        f
-    };
-    // The current installer removes it, as any other page.
-    let current = include_str!("../../../../defaults/scripts/resync-installed.sh");
-    assert!(matches!(
-        evaluate_strict(&nested_pr(current.to_string()), 1),
-        Verdict::Eligible { retired_removed, .. } if retired_removed == [NESTED]
-    ));
-    // One whose walk skips the basename keeps it.
-    let skipping = format!(
-        "{}done < <(find \"$d\" -type f ! -name SKILL.md -print0 2>/dev/null | sort -z)\n",
-        page_retiring_installer()
-    );
-    assert_eq!(
-        why(&evaluate_strict(&nested_pr(skipping), 1)),
-        format!(
-            "{NESTED} is removed but the walk in {RESYNC_INSTALLED} at v1.2.3 skips a nested \
-             SKILL.md"
-        )
-    );
-}
-
-#[test]
 fn a_page_that_is_no_page_a_rename_or_a_merge_gate_path_holds() {
-    // Nothing outside a `loom-*` skill is a page: it falls through to
-    // `.loom-retired.list`, which does not name it.
-    for not_a_page in [".agents/skills/custom-skill/references/x.md"] {
+    // The walk is `find -type f ! -name SKILL.md`: a nested file of that
+    // name is no page, and neither is anything outside a `loom-*` skill.
+    // Both fall through to `.loom-retired.list`, which does not name them.
+    for not_a_page in [
+        ".agents/skills/loom-builder/sub/SKILL.md",
+        ".agents/skills/custom-skill/references/x.md",
+    ] {
         let mut f = retired_page_pr();
         f.files.as_mut().expect("files")[2] = file(not_a_page, "x0", "removed");
         assert_eq!(

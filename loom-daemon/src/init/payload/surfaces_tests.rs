@@ -291,6 +291,8 @@ fn a_file_that_only_quotes_the_marker_is_never_removed() {
         (page("indented"), format!("  {marker}\n")),
         // Named like an entry point, but a page: it needs line 1.
         (page("SKILL"), format!("---\nname: mine\n---\n{marker}\n")),
+        // Even a proven page of that name: no landing path vouches for it.
+        (".agents/skills/loom-builder/sub/SKILL.md".to_string(), format!("{marker}\n")),
         (
             ".agents/skills/loom-builder/NOTES.md".to_string(),
             format!("{marker}: ours, mid-line\n"),

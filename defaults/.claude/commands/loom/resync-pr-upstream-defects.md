@@ -387,13 +387,11 @@ _resync_base_marked() {
 # this is the installer's own predicate. Two shapes:
 #   .agents/skills/loom-<name>/SKILL.md  the skill (#12507): the release
 #                                        ships no defaults/.agents/skills/<name>/
-#   .agents/skills/loom-<name>/<path>    a page beside it (#17871): the release
-#                                        ships nothing at that path, and its
-#                                        installer defines
-#                                        retire_agent_skill_file() -- one from
-#                                        before #17871 keeps every page. A page
-#                                        named SKILL.md (references/SKILL.md)
-#                                        also needs a walk that visits that name
+#   .agents/skills/loom-<name>/<path>    a page beside it, basename not
+#                                        SKILL.md (#17871): the release ships
+#                                        nothing at that path, and its installer
+#                                        defines retire_agent_skill_file() -- one
+#                                        from before #17871 keeps every page
 # A link or file above that path in the release keeps it, as in the installer.
 # Either way the release holds defaults/.agents/skills with at least one
 # generated skill (it removes nothing otherwise); the copy at <target-commit>
@@ -423,12 +421,8 @@ _resync_retired_skill() {
     _resync_base_marked "$root" "$base" "$p" "$rest"
     return
   fi
-  # A page. An installer whose walk skips the basename SKILL.md keeps a nested
-  # one; only the walk over every regular file is known to remove it.
-  if [ "${rest##*/}" = SKILL.md ]; then
-    grep -qxE '[[:space:]]*done < <\(find "\$d" -type f -print0 2>/dev/null \| sort -z\)' \
-      "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1
-  fi
+  # A page. A nested file named SKILL.md is never a candidate.
+  [ "${rest##*/}" != SKILL.md ] || return 1
   # Shipped: a file, a link or a directory at its path.
   [[ -e "$rel/defaults/.agents/skills/$name/$rest" || -L "$rel/defaults/.agents/skills/$name/$rest" ]] && return 1
   grep -qx 'retire_agent_skill_file() {' "$rel/defaults/scripts/resync-installed.sh" 2>/dev/null || return 1

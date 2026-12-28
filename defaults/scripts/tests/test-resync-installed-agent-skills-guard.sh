@@ -563,10 +563,10 @@ else
 fi
 printf '%s\n' "$MARK" > "$S12/loom-foo/references/SKILL.md"
 OUT="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"
-if [[ ! -e "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-foo/SKILL.md" ]]; then
-    pass "(#17962) a nested SKILL.md with the marker on line 1 retires as a page"
+if [[ -f "$S12/loom-foo/references/SKILL.md" && -f "$S12/loom-foo/SKILL.md" ]]; then
+    pass "(#17962) a nested SKILL.md is kept even with the marker on line 1: landing vouches for no such removal"
 else
-    fail "(#17962) a generated page named SKILL.md was kept; out=$OUT"
+    fail "(#17962) a nested SKILL.md was removed; out=$OUT"
 fi
 
 # --- summary ------------------------------------------------------------

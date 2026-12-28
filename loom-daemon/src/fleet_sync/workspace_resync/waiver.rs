@@ -177,10 +177,6 @@ const SKILLS_UPSTREAM: &str = "defaults/.agents/skills";
 /// `SKILL.md` alone and kept every page beside it.
 const PAGE_REMOVAL: &str = "retire_agent_skill_file";
 
-/// The installer's page walk since #17962, over every regular file. The one
-/// before it skipped the basename `SKILL.md` at any depth.
-const PAGE_WALK: &str = r#"done < <(find "$d" -type f -print0 2>/dev/null | sort -z)"#;
-
 /// The git tree modes of a regular file. The installer removes nothing else:
 /// a symlink (`120000`) it skips, keeping the consumer's link.
 const REGULAR: &[&str] = &["100644", "100755"];
@@ -1386,7 +1382,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // be proved against it (#16535).
     let mut retired = None;
     let mut release_skills: Option<Result<(), String>> = None;
-    let mut retires_pages: Option<Result<bool, String>> = None;
+    let mut retires_pages: Option<Result<(), String>> = None;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
         if !kind.in_install_set(&f.filename) {
@@ -1482,16 +1478,10 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
                 {
                     return no(why.clone());
                 }
-                match retires_pages.get_or_insert_with(|| release_retires_pages(src, &tag)) {
-                    Err(why) => return no(why.clone()),
-                    Ok(false) if f.filename.ends_with("/SKILL.md") => {
-                        return no(format!(
-                            "{} is removed but the walk in {RESYNC_INSTALLED} at {tag} skips a \
-                             nested SKILL.md",
-                            f.filename
-                        ));
-                    }
-                    Ok(_) => {}
+                if let Err(why) =
+                    retires_pages.get_or_insert_with(|| release_retires_pages(src, &tag))
+                {
+                    return no(why.clone());
                 }
                 if let Err(why) = retired_page_removal(src, f, &page, &skill_md, &tag, &target) {
                     return no(why);
@@ -1800,22 +1790,24 @@ fn generated_skill_dir(installed: &str) -> Option<String> {
 }
 
 /// A page beside a generated skill's `SKILL.md` (#17871):
-/// `.agents/skills/loom-<name>/<path>`, `<path>` not the skill's own
-/// `SKILL.md` and its basename not empty. A nested `SKILL.md` is a page too,
-/// though only some installers visit it
-/// ([`release_walks_nested_skill_md_in`]). The page's own path under [`SKILLS_UPSTREAM`] at the tag, and the installed path of
+/// `.agents/skills/loom-<name>/<path>`, the basename of `<path>` neither
+/// empty nor `SKILL.md` — the installer's walk is `find -type f ! -name
+/// SKILL.md`, so a nested file of that name is never a candidate. The page's
+/// own path under [`SKILLS_UPSTREAM`] at the tag, and the installed path of
 /// the skill's `SKILL.md` it sits beside; `None` when `installed` is not that
 /// shape.
 fn generated_skill_page(installed: &str) -> Option<(String, String)> {
     let (name, rest) = generated_skill_parts(installed)?;
-    (rest != "SKILL.md" && rest.rsplit('/').next().is_some_and(|page| !page.is_empty())).then(
-        || {
-            (
-                format!("{SKILLS_UPSTREAM}/{name}/{rest}"),
-                format!(".agents/skills/{name}/SKILL.md"),
-            )
-        },
-    )
+    (rest
+        .rsplit('/')
+        .next()
+        .is_some_and(|page| !page.is_empty() && page != "SKILL.md"))
+    .then(|| {
+        (
+            format!("{SKILLS_UPSTREAM}/{name}/{rest}"),
+            format!(".agents/skills/{name}/SKILL.md"),
+        )
+    })
 }
 
 /// The strict Loom proof's admission of a generated agent-skill removal:
@@ -1858,9 +1850,8 @@ fn retired_skill_removal(
 
 /// A release retires a page only through an installer that makes that
 /// removal ([`release_retires_pages_in`]): read once per proof, from the
-/// installer script at the tag. `Ok` holds whether that installer also visits
-/// a page named `SKILL.md` ([`release_walks_nested_skill_md_in`]).
-fn release_retires_pages(src: &dyn Source, tag: &str) -> Result<bool, String> {
+/// installer script at the tag.
+fn release_retires_pages(src: &dyn Source, tag: &str) -> Result<(), String> {
     let script = src
         .upstream_text(Kind::Loom, RESYNC_INSTALLED, tag)
         .map_err(|e| format!("{RESYNC_INSTALLED} unreadable at {tag}: {e}"))?
@@ -1871,14 +1862,7 @@ fn release_retires_pages(src: &dyn Source, tag: &str) -> Result<bool, String> {
              retires no skill page"
         ));
     }
-    Ok(release_walks_nested_skill_md_in(&script))
-}
-
-/// Whether the installer `script` walks every regular file of a skill, so a
-/// nested `SKILL.md` is a candidate. Earlier walks add `! -name SKILL.md` and
-/// keep it; any line but [`PAGE_WALK`] counts as such a walk.
-pub(crate) fn release_walks_nested_skill_md_in(script: &str) -> bool {
-    script.lines().any(|line| line.trim_start() == PAGE_WALK)
+    Ok(())
 }
 
 /// Whether the installer `script` defines [`PAGE_REMOVAL`]: a line that is
