@@ -92,8 +92,8 @@ hooks/scripts (SessionStart hooks, guard hooks, any tooling that needs to
 tell an operator's interactive session apart from a session Loom itself
 spawned) **may branch on `LOOM_ROLE` being set** to detect "this is a
 Loom-spawned agent session." Two shipped repo-level consumers already do
-exactly this — `.loom/hooks/guard-destructive-generic.sh` (the
-`dist/`-write-confinement role allowlist, #6021) and
+exactly this — `.loom/hooks/guard-loom-workflow.sh` (its agent-step
+`gh pr merge` redirect) and
 `.loom/hooks/methodology-inject.sh` (role-context injection keyed off
 `LOOM_ROLE` matching a `roles/<role>.md` filename) — see
 [`guard-hooks.md`](guard-hooks.md) for the former.
@@ -10394,13 +10394,10 @@ the pass skips rather than guesses. See
 **Fleet-side `audit-smoke`/`audit-test` automation should rely on this pass
 too.** Any script outside this repo that cleans up a locally-built
 `loom-worker`/`loom-worker-session` test image after an Auditor-role docker
-smoke test should not call tag-targeted `docker rmi <tag>` directly — that
-matches the `cloud-cli` guard's `docker rmi` ASK pattern
-(`defaults/hooks/guard-destructive-generic.sh`) and blocks indefinitely in a
-headless run with no human to answer the prompt. Either leave the superseded
+smoke test should not call tag-targeted `docker rmi <tag>` directly — a tag can
+be shared with a run still using it. Either leave the superseded
 image for this reaper to reclaim on its next tick, or run `docker image prune
--f` for immediate reclaim — it only removes dangling (untagged) images and is
-not gated by the guard.
+-f` for immediate reclaim — it only removes dangling (untagged) images.
 
 #### tmpfs scratch reclaim (#8512)
 

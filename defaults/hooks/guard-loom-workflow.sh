@@ -47,7 +47,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
 # Runtime log directory (#7882, #16394) — identical resolution to
-# guard-destructive-generic.sh and guard-readonly-dirs.sh, deliberately kept
+# guard-readonly-dirs.sh and the Rust command guard, deliberately kept
 # in lockstep so all three always write to the same place: the CONSUMER's
 # .loom/logs, never a path derived from this script's own location. Under the
 # linked install mode `.loom/hooks` is a symlink into a read-only host install,
@@ -103,8 +103,7 @@ DECISION_LOG="${LOOM_GUARD_DECISION_LOG_FILE:-}"
 
 # Shared config-tier resolver (#4063). Source defaults/scripts/lib/config-resolver.sh
 # so decision_log_enabled() below reads the full config tier chain through the
-# same code path as guard-destructive-generic.sh (kept consistent between the two
-# guards). At runtime SCRIPT_DIR is .loom/hooks/ and .loom/scripts is a symlink to
+# same order as the Rust command guard. At runtime SCRIPT_DIR is .loom/hooks/ and .loom/scripts is a symlink to
 # defaults/scripts, so ../scripts/lib resolves. Best-effort: a missing/unsourceable
 # lib leaves loom_config_get undefined and the reader's `|| raw=false` fallback
 # preserves the guard-OFF default.
@@ -232,7 +231,7 @@ strip_literal_text() {
 # runs second.
 #
 # Deliberately narrow, matching this repo's established masking conventions
-# (see guard-destructive-generic.sh's mask_heredoc_bodies(), #5000/#5087):
+# (heredoc-body masking, #5000/#5087):
 # only two specific, well-understood-safe shapes are masked, and a command
 # that merely EXECUTES the disallowed CLI through a wrapper -- `sh -c "gh pr
 # merge 123"`, `bash -c 'gh pr merge 123'`, `eval "gh pr merge 123"` -- is
@@ -1622,8 +1621,7 @@ decision_log_enabled() {
     if [[ -z "$_DECISION_LOG_CACHE" ]]; then
         local enabled=false raw
         if [[ -n "$REPO_ROOT" ]]; then
-            # Migrated to the shared tier resolver (#4063), kept consistent with
-            # guard-destructive-generic.sh's decision_log_enabled(). INVERSE
+            # Migrated to the shared tier resolver (#4063). INVERSE
             # polarity: only an explicit boolean `true` enables; a missing/null
             # key, a non-boolean value, or malformed JSON stays OFF via the
             # "false" default and the `|| raw=false` fallback.
@@ -1648,8 +1646,7 @@ decision_log_enabled() {
 # ~/.loom/workspaces.json, but — like every other category guard in this
 # file — a repo/session can opt out via the same
 # `guards.<name>` config key + `LOOM_GUARD_<NAME>` env override convention
-# used throughout `guard-destructive-generic.sh` (sql_guard_enabled(),
-# cloud_guard_enabled(), …). This is INDEPENDENT of `LOOM_WORKSPACES_PATH`
+# every other guard toggle uses. This is INDEPENDENT of `LOOM_WORKSPACES_PATH`
 # (the sanctioned scratch-registry seam that allows a specific mutating
 # command through regardless of this toggle) — this toggle instead disables
 # the ask machinery entirely, for an operator who finds it pure friction.
@@ -1976,8 +1973,8 @@ fi
 # #11625: an ask is unanswerable headless and its reason never reaches the model).
 #
 # Session-owned scratch (#16718): the session id on THIS hook's stdin — the one
-# identity channel the model cannot write, and the one the rm-scope carve-out
-# in guard-destructive-generic.sh already trusts (#8460) — is forwarded as
+# identity channel the model cannot write, and the one the Rust guard's rm-scope
+# carve-out already trusts (#8460) — is forwarded as
 # LOOM_GUARD_SESSION_ID so the guard can admit a build into the session's own
 # `<scratch-root>/<session-id>` (created by `loom-daemon scratch dir`, proven
 # by its ownership marker). As ENV, not a flag: a daemon too old to read it
@@ -2058,8 +2055,9 @@ fi
 # `guard-worktree-paths.sh` denies the same target through the Edit/Write
 # matcher. Without this block an agent denied there could land the identical
 # edit via `>`/`>>`, `tee`, `sed -i`, or `cp`/`mv` — the exact
-# denied-on-one-tool-retry-on-the-other escape #4178 documents, and the reason
-# guard-destructive-generic.sh's write-confinement category exists at all.
+# denied-on-one-tool-retry-on-the-other escape #4178 documents. This block is
+# the only Bash-write deny Loom still ships: worktree write confinement is
+# recorded, not denied (#17242).
 #
 # Cost control: the substring pre-check is a handful of bash pattern matches on
 # a string already in memory, and it is the FIRST thing evaluated — the

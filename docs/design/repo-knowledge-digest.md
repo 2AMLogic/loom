@@ -244,8 +244,7 @@ machinery this needs, all of which exists at `53984ad1`:
 
 - `.loom/scripts/docs-worktree.sh` — a managed worktree with a `.loom-managed` sentinel, because
   the role runner starts scheduled roles in the **main checkout**, where `guard-worktree-paths.sh`
-  and `guard-destructive-generic.sh` deny writes (`Edit`, and Bash `>`/`tee`/`sed -i`/`cp`/`mv`
-  alike). Any design where some other agent writes the digest in place is structurally
+  denies `Edit`/`Write` (the same write through Bash breaks the same rule). Any design where some other agent writes the digest in place is structurally
   impossible, not merely discouraged.
 - `.loom/scripts/docs-guide-lock.sh` — serializes ticks on one host.
 - The Step-5 **cross-host recheck** — re-runs the open-docs-PR search immediately before

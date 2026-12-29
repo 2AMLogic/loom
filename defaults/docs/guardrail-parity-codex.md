@@ -201,10 +201,8 @@ Path decisions use `defaults/scripts/lib/canonical-path.sh`
 and normalizes the tail that does not — so a `Write` to a brand-new file still
 resolves, and `<worktree>/link-to-main/x` is recognized as the main checkout.
 This replaced `guard-worktree-paths.sh`'s purely lexical `os.path.normpath`, and
-it applies to the Claude path too. `guard-destructive-generic.sh`'s #4178 Bash
-write-confinement additionally compares against both the physical and the
-logical spelling of the main-checkout root, closing the same symlinked-ancestor
-hole for shell-derived writes.
+it applies to the Claude path too. Shell-derived writes are recorded, not
+denied (#17242).
 
 Untrusted JSON values are **never interpolated into a shell command**: paths and
 commands are passed to `jq`/`awk`/`python3` on stdin or as `--arg` values.
@@ -215,27 +213,16 @@ commands are passed to `jq`/`awk`/`python3` on stdin or as `--arg` values.
 the event's top-level `cwd`, which is runtime-supplied and never reachable
 from the model (the same distinction "Runtime discrimination" above draws for
 the payload shape). The bridge merges `workdir` into `GUARD_CWD`, which becomes
-the `cwd` of the normalized guard request `guard-destructive-generic.sh`
-consumes for its #4178 Bash write-confinement block.
-
-That block derives its main-checkout anchor (`_WT_MAIN_ROOT`) from `cwd` via
-`git rev-parse --git-common-dir`, falling back to `REPO_ROOT` (itself resolved
-from the same `cwd` via `git rev-parse --show-toplevel`) when that resolution
-is unavailable. A `cwd` that is not inside a git repo at all makes **both**
-come up empty, and the block's containment test **silently `continue`s past
-every write** when the anchor is empty — it has nothing to compare against. Because `workdir` is model-controlled, a Codex worker could
-therefore choose `workdir: "/tmp"` (or `"/"`, or any other out-of-repo path) to
-turn off managed-worktree write confinement for every subsequent redirect/
-`tee`/`sed -i`/`cp`/`mv` in the same call — while `rm -rf /`, protected-branch
-force-push, and the Loom workflow denials (all cwd-independent pattern
-matches) stayed correctly enforced throughout, so the gap was narrow but real.
+the `cwd` of the normalized guard request the command guard consumes. That
+guard finds the session's checkout from `cwd`, so a `workdir` outside any repo,
+or in a different one, would have it judge the command against the wrong
+checkout or none.
 
 **Resolution.** After `GUARD_CWD` is computed, the bridge requires it to
 resolve to the same `git-common-dir/..` main-checkout root as the trusted
 anchor — the event's own `cwd`, falling back to the provisioned
 `--project-root` if the event `cwd` is not itself a repo (`main_root_of()` in
-`guard-codex-bridge.sh`, the identical idiom `guard-destructive-generic.sh`
-already uses for the same comparison). A `workdir` that fails this — not
+`guard-codex-bridge.sh`). A `workdir` that fails this — not
 inside a git repo, nonexistent, or a *different* repo than the acting
 session's — `fail_closed`s instead of handing the sub-guards a rootless `cwd`.
 A `workdir` that resolves into the SAME repo (absolute or relative, including
@@ -547,7 +534,7 @@ spawn-codex: hooks=<ready|not-ready|unavailable|verified-in-private-session> rol
 
 | Loom guard (`defaults/hooks/`) | Claude matcher | Intent | Codex coverage | How / why |
 |---|---|---|---|---|
-| `guard-destructive.sh` → `guard-destructive-generic.sh` | `Bash` | Deny catastrophic Bash (`rm -rf /`, force-push to `main`, `gh repo delete`, fork bombs, `curl … \| sh`, cloud/SQL destruction); ask on borderline ops; scope `rm` to the repo; Bash-tool write-confinement (`>`, `tee`, `sed -i`, `cp`/`mv`, #4178) | **partial** &rarr; **enforced with the managed hook** | With the #4495 bridge provisioned+trusted, the full command-pattern policy runs for every classified Codex shell tool, so this row becomes real parity. Without it, only the sandbox applies: `read-only` blocks every write, so under the adapter's default the destructive-write half is fully covered — more strictly than the guard itself. `workspace-write` blocks writes and `rm` outside the workspace root, and (with network off) blocks `curl \| sh` and remote cloud destruction by making the network unreachable. **Not covered:** command-pattern semantics. Codex cannot recognize `DROP DATABASE`, `DELETE` without `WHERE`, `git push --force` to `main`, or a fork bomb *as such* — anything reachable without leaving the workspace or the network proceeds. With `LOOM_CODEX_NETWORK=1` (which a Builder needs to push) the network-derived coverage evaporates and a force-push to `main` becomes reachable with nothing to stop it. |
+| `guard-destructive.sh` → `loom-daemon guard bash` | `Bash` | Deny catastrophic Bash (`rm -rf /`, force-push to `main`, `gh repo delete`, the kept cloud deletes); scope `rm` to the repo; every other rule, Bash write confinement included, is recorded only (#17242) | **partial** &rarr; **enforced with the managed hook** | With the #4495 bridge provisioned+trusted, the full command-pattern policy runs for every classified Codex shell tool, so this row becomes real parity. Without it, only the sandbox applies: `read-only` blocks every write, so under the adapter's default the destructive-write half is fully covered — more strictly than the guard itself. `workspace-write` blocks writes and `rm` outside the workspace root, and (with network off) blocks `curl \| sh` and remote cloud destruction by making the network unreachable. **Not covered:** command-pattern semantics. Codex cannot recognize `git push --force` to `main` or a cloud delete *as such* — anything reachable without leaving the workspace or the network proceeds. With `LOOM_CODEX_NETWORK=1` (which a Builder needs to push) the network-derived coverage evaporates and a force-push to `main` becomes reachable with nothing to stop it. |
 | `guard-worktree-paths.sh` | `Edit\|Write` | Confine Edit/Write to the builder's own `issue-N` worktree; deny escapes into the main checkout (#2441, #4007) | **partial** &rarr; **enforced with the managed hook** | With the #4495 bridge, `guard-worktree-paths.sh` runs for every Codex native patch/write target AND (via `guard-destructive-generic.sh`) for shell-derived write targets, giving per-worktree confinement. Without it, only the sandbox applies: `workspace-write` confines writes to the **workspace root** — a strictly coarser boundary. It blocks escaping the repo, but **not** the per-worktree boundary: a Codex builder can write into a sibling `issue-M` worktree, or into the main checkout, because all of those live under the same root. This is the exact class of escape #4178 documented. Mitigation: one Codex worker per workspace root, or narrow `writable_roots` by hand. |
 | `guard-loom-workflow.sh` | `Bash` | `gh pr merge` → `merge-pr.sh` redirect; `pip install -e` worktree block (#2495 + #4079 — still live after #4557 retired Loom's own Python package: it protects orchestrated *Python* repos and stops new frozen `~/.local/bin` console scripts shadowing the `loom-daemon` binary); `loom-daemon workspace` registry-mutation ask (#4326) | **none** &rarr; **enforced with the managed hook** | With the #4495 bridge these are real denies (and the `loom-daemon workspace` ASK becomes a deny, since Codex cannot express `ask` headless). Without it they are pure command-pattern convention with no OS analogue, learned only from `AGENTS.md` / role prompts — advisory, never enforced. |
 | `guard-background-subagents.sh` | `Stop` | Block one stop when the transcript shows dispatched-but-unresolved `Task` subagents, so ending a headless turn does not kill live background work (#4257) | **none** | Depends on Claude Code's `Stop` event and transcript shape. Codex has `session_end` and `subagent_stop` events that could host an equivalent, but nothing is wired (gap 1). Note the underlying hazard is *also* absent today: Loom does not dispatch Codex subagents at all. |
@@ -584,7 +571,7 @@ imitating — an agent with Claude's authority and none of Claude's backstops.
 
 `workspace-write` is the closest honest analogue of what the Claude guards
 actually enforce (`guard-worktree-paths.sh`'s write confinement, plus
-`guard-destructive-generic.sh`'s out-of-repo `rm`/write scoping). It is
+the command guard's out-of-repo `rm` scoping). It is
 deliberately imperfect — see gap 2 — but it is a real boundary rather than an
 assumed one.
 
@@ -843,9 +830,9 @@ Known, documented, and accepted for tier-2. None is silent.
    `workdir` to resolve into the same repo as the acting session before
    trusting it, instead of handing the sub-guards a rootless `cwd`.
 3. **Command-pattern blocking now comes from Loom, not Codex.** With the managed
-   hook in place, `DROP DATABASE`, `DELETE` without `WHERE`, `git push --force
-   origin main`, fork bombs, and `curl … | sh` are matched by
-   `guard-destructive-generic.sh` for a Codex worker. Codex itself still
+   hook in place, `rm -rf /`, `git push --force origin main` and the kept cloud
+   deletes are matched by `loom-daemon guard bash` for a Codex worker (SQL, fork
+   bombs and `curl … | sh` are recorded, not denied, #17242). Codex itself still
    recognizes none of them, so this coverage disappears entirely if the hook is
    not provisioned/trusted.
 4. **Loom's workflow policy is now enforced, when the hook runs.** The

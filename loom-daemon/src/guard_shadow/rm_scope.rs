@@ -1,6 +1,6 @@
 //! Which `rm` the enforcing guard denies: the crate's `rm-protected-path` and
-//! `rm-scope-outside-repo`, less the paths the bash guard admits (#17242). The crate knows the session's primary checkout and
-//! the temp roots. The bash guard also admits a worktree kept outside the
+//! `rm-scope-outside-repo`, less the paths Loom admits (#17242). The crate knows
+//! the session's primary checkout and the temp roots. Loom also admits a worktree kept outside the
 //! primary checkout, a Claude scratchpad and the session's own scratch dir,
 //! and it judges a session that is in no checkout at all.
 

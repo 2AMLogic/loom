@@ -16,19 +16,19 @@
 //!   decision JSON for ask and deny, and then exits [`DECIDED_EXIT`]. That
 //!   code is the only proof of a decision: a usage error, unreadable input, a
 //!   panic, a deadline and every build older than #17242 exit 0 (or crash),
-//!   and the dispatcher then runs the bash guard. It is not a Claude Code
-//!   hook on its own.
+//!   and the dispatcher then denies the call. It is not a Claude Code hook on
+//!   its own.
 //! - `loom-daemon guard bash --shadow --bash-verdict <v> [--bash-rule <tag>]`
-//!   prints **nothing** and only records. The bash guard
-//!   (`guard-destructive-generic.sh`) calls this after it has decided a call,
-//!   passing its own verdict and rule tag. It runs only where the bash guard
-//!   does: `guards.engine` selects it, or the enforcing run did not decide.
+//!   prints **nothing** and only records. Nothing Loom ships calls it any
+//!   more: the bash guard did, after deciding a call, and #17242 deleted it.
+//!   It is kept for installs that still have that script until they are
+//!   resynced.
 //!
 //! Both stop at a hard deadline (`--deadline-ms`, at most [`MAX_DEADLINE_MS`],
 //! which is the enforcing default; [`DEFAULT_DEADLINE_MS`] in shadow) enforced
 //! by the process itself, so the hook needs
 //! no `timeout(1)` (absent on stock macOS). Past it the process exits 0
-//! silently: no decision when enforcing, so the bash guard decides; in shadow,
+//! silently: no decision when enforcing, so the dispatcher denies; in shadow,
 //! an evaluation under way leaves a deadline record (below) and anything else
 //! leaves none.
 //!
@@ -165,8 +165,7 @@ pub const DECIDED_EXIT: i32 = 10;
 /// What this process exits with: [`DECIDED_EXIT`] once a decision is printed.
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
-/// Rules the crate ships in `log` that Loom always enforces, as the bash guard
-/// does, because what they delete cannot be brought back (operator,
+/// Rules the crate ships in `log` that Loom always enforces, because what they delete cannot be brought back (operator,
 /// 2026-12-27, #17242). Like the catastrophic tier, configuration does not
 /// weaken them. [`rm_scope`] adds deletes outside the repo.
 const KEPT_DENIES: [&str; 3] = [

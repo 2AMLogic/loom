@@ -34,7 +34,7 @@ a daemon subcommand.
 
 Over the 90 days before #7762, 360 new `.sh` files landed (137 production,
 223 test), and each production script pulled roughly 1.6 test files after it.
-About half of `guard-destructive-generic.sh`'s commits in a year fixed one bug
+About half of the old bash command guard's commits in a year fixed one bug
 class (code-vs-quoted-data confusion, with reproduced silent ALLOWs, #7755),
 and a recurring bash 3.2/4 portability class broke macOS dev machines (#7717,
 #7728, #7730, #7749, #7751).

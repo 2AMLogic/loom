@@ -3,8 +3,8 @@
 //!
 //! # The question this answers
 //!
-//! `scripts/check-guard-scan-contracts.sh` asserts *"does the guard read the
-//! right copy of the command?"*. It says nothing about the prior question:
+//! Checks on what a guard does with a command say nothing about the prior
+//! question:
 //! **"is the guard on the tool call's path at all?"** Until #9108 the answer
 //! for one whole tool class was no. `.claude/settings.json` wired exactly three
 //! `PreToolUse` matchers — `Bash` twice and `Edit|Write` — so every
@@ -14,10 +14,9 @@
 //! #7755's was: nothing asserted the wiring, and **a matcher that matches
 //! nothing does not error — it simply never fires.**
 //!
-//! # Why this is Rust and not four more `case` statements in that script
+//! # Why this is Rust and not shell
 //!
-//! `scripts/check-guard-scan-contracts.sh` is `contract`-category shell. Epic
-//! #7810 retires that pool, and
+//! Epic #7810 retires the shell pool, and
 //! `.loom/docs/shell-language-policy.md` is unconditional about the remedy:
 //! new executable logic is a `loom-daemon` subcommand, not more portable
 //! shell. This module is that subcommand's logic — the same move

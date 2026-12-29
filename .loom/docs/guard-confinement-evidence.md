@@ -1,1 +1,0 @@
-../../defaults/docs/guard-confinement-evidence.md

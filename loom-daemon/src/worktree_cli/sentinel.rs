@@ -18,9 +18,8 @@
 //!
 //! # Why the bytes are pinned
 //!
-//! The content is not decorative: `guard-destructive-generic.sh` reads the
-//! `# Branch: ` line back out of it to name the branch a destructive command
-//! would affect. Until the rest of the create path moves, `worktree.sh` keeps
+//! The content is not decorative: the `# Branch: ` line names the branch a
+//! destructive command in the worktree would affect. Until the rest of the create path moves, `worktree.sh` keeps
 //! its own heredoc for the three call sites still in shell, so there are two
 //! writers for one format. `tests/worktree_sparse_differential.rs` runs the
 //! LIVE shell function (extracted from `defaults/scripts/worktree.sh`, not a

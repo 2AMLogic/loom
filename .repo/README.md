@@ -15,10 +15,9 @@ repository rather than to the shared payload.
 
 ## Which command guard runs here
 
-Not the one in the linked payload. `.loom/config.json` sets
-`guards.genericGuard: "vendored"`, so Loom's dispatcher keeps running
-`.loom/hooks/guard-destructive-generic.sh`, configured by `.loom/config.json`.
-See "Which generic guard is authoritative" in `defaults/docs/guard-hooks.md`.
+Not the one in the linked payload. Loom's dispatcher runs `loom-daemon guard
+bash`, configured by `.loom/config.json` (#17242; see
+`defaults/docs/guard-hooks.md`).
 
 ## What a machine needs
 

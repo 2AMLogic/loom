@@ -37,8 +37,7 @@
 #
 # Toggle: guards.worktreeIsolation (default true) / LOOM_GUARD_WORKTREE_ISOLATION
 # env override, following the resolution order used by every other guard
-# category in this repo (env > config > default; pattern documented at
-# guard-destructive-generic.sh around the guards.sqlDdl toggle).
+# category in this repo (env > config > default).
 #
 # SECOND, INDEPENDENT CATEGORY (#7995): installed-managed-file write
 # confinement. In a repo that is not Loom's own source tree,
@@ -169,9 +168,7 @@ trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknow
 # CARVE-OUT (#4241, same class as #4063), UPDATED for Epic #3835 Phase 5
 # (#4262): worktree_isolation_guard_enabled() is called UNCONDITIONALLY as the
 # very first thing this hook does, on EVERY Edit/Write PreToolUse -- there is
-# no cheaper structural pre-check upstream of it (unlike
-# guard-destructive-generic.sh's cold-path toggles, which only read config
-# lazily after a specific pattern has already matched). loom_resolve_config
+# no cheaper structural pre-check upstream of it. loom_resolve_config
 # soft-reads all tier files plus a merge on every call, so calling it directly
 # from BOTH readers below would double the fork cost. Instead,
 # resolved_config() (below) calls loom_resolve_config() at most ONCE per
@@ -631,7 +628,7 @@ if [[ -n "$WORKTREE_PATH" ]]; then
         exit 0
     fi
 
-    emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' is outside worktree '${WORKTREE_PATH}'. Use paths within the worktree directory. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead."
+    emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' is outside worktree '${WORKTREE_PATH}'. Use paths within the worktree directory. Gitignored status does not exempt a path, and neither does writing it from Bash. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead."
 fi
 
 # --------------------------------------------------------------------------
@@ -641,4 +638,4 @@ if path_derived_allow "$NORM_PATH"; then
     exit 0
 fi
 
-emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' resolves to the main repository checkout ('${MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). Builders must write inside their issue worktree ($(worktree_hint)), never the main checkout. Do NOT retry this write via Bash redirection/tee/sed -i/cp/mv -- that is also confined (guard-destructive-generic.sh, #4178) and denied for the same reason. cd into your issue worktree and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4007)"
+emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' resolves to the main repository checkout ('${MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). Builders must write inside their issue worktree ($(worktree_hint)), never the main checkout. Do NOT retry this write via Bash redirection/tee/sed -i/cp/mv: that writes into the same checkout and breaks the same rule, whether or not a guard stops it (#4178). cd into your issue worktree and write there instead. Gitignored status does not exempt a path. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4007)"

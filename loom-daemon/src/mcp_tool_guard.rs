@@ -83,9 +83,7 @@ pub const TOOL_PREFIX: &str = "mcp__loom__";
 /// Single-character shell metacharacters that end a command word: chaining,
 /// piping, redirection, command substitution, and a literal newline.
 ///
-/// Identical in intent to `guard-destructive-generic.sh`'s read-only fast-path
-/// structural test, which rejects fast-path eligibility on exactly this set —
-/// the set that turns "an argument" into "another command". The two-character
+/// The set that turns "an argument" into "another command". The two-character
 /// `$(` is checked separately ([`SUBSTITUTION_OPEN`]) because a bare `$` is
 /// ordinary in a path or a prompt.
 pub const SHELL_METACHARACTERS: [char; 7] = [';', '|', '&', '<', '>', '`', '\n'];
@@ -423,7 +421,7 @@ fn allowlist_reason(tool: &str, field: &str, allowed: &[&str]) -> String {
 /// Whether the decision log is on for `repo_root`.
 ///
 /// Off by default, INVERSE polarity to the guard toggles — only an explicit
-/// `true`/`1` enables it, matching `guard-destructive-generic.sh`'s
+/// `true`/`1` enables it, matching `guard-loom-workflow.sh`'s
 /// `decision_log_enabled()` and `guards.decisionLog`.
 #[must_use]
 pub fn decision_log_enabled(repo_root: &Path) -> bool {
@@ -441,7 +439,7 @@ pub fn decision_log_enabled(repo_root: &Path) -> bool {
 
 /// Append one JSONL record for `decision` to the shared guard decision log.
 ///
-/// Schema is the stable five-field record `guard-destructive-generic.sh`
+/// Schema is the stable five-field record the bash command guard
 /// established (#3771, the contract #3772's aggregation tooling reads):
 /// `{"ts","decision","pattern","tier","command"}`.
 ///

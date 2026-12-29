@@ -28,16 +28,12 @@ This file gives direction and ordering. The live queue is the generated
   #14474, #14475 and #14476. The parent closed after those children shipped.
   [Phase 3c closure and tools-only tests (#14397)](https://github.com/2AMLogic/loom/issues/14397#issuecomment-7249494324).
   Phase 3d (#14398) owns the remaining role, skill and wrapper migration.
-- **The Rust guard runs in shadow; the bash guard is still authoritative.**
-  Epic #17177 replaces `defaults/hooks/guard-destructive-generic.sh` (20,611
-  lines at this commit) with the Rust guard in
-  [`loom-guard`](https://github.com/2AMLogic/loom-guard). The maintainer
-  replaced requirement 2 on December 7. The Rust guard allows and logs
-  unresolved constructs. Promoting a rule to ask or deny requires evidence.
+- **The Rust guard is the only command guard** (#17242, epic #17177): the bash
+  guard is deleted. Catastrophic commands and Loom's kept set are denied; every
+  other rule, Bash write confinement included, is recorded only, and promoting a
+  rule to ask or deny requires evidence.
   [Maintainer decision](https://github.com/2AMLogic/loom/issues/17177#issuecomment-7475786868).
-  [ADR-0028](adr/0028-rust-destructive-guard.md) records that policy and is
-  still Proposed. Shadow mode merged in #17220. Of 61 open bash-guard
-  edge-case issues, 53 are blocked.
+  [ADR-0028](adr/0028-rust-destructive-guard.md) records that policy.
 - **Kernel write confinement is built and waiting on a canary.** #17182:
   `loom-daemon sandbox exec` (#17185) and the `runtimes.sandbox.enabled` wiring
   (#17187) are merged; a one-host, 48-hour comparison comes next.

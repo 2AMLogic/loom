@@ -810,7 +810,7 @@ fn legacy_loom_target(p: &Path) -> bool {
 }
 
 /// Conditions (3), (4), (5) and (6) of the rm-scope carve-out
-/// (`rm_scope_session_scratch_admits` in `guard-destructive-generic.sh`), for
+/// (`guard_shadow::rm_scope`), for
 /// a build target under the session-scratch root (#16718): `target` is
 /// `<root>/<sid>` or under it, by its normalized spelling AND its physical
 /// one (a symlink inside the session dir is no tunnel), and the session dir is

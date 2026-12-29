@@ -111,7 +111,9 @@ worktree-isolation guards deny writes there:
 | Guard | What it denies |
 |-------|----------------|
 | `guard-worktree-paths.sh` | any `Edit`/`Write` whose path resolves into the main checkout while at least one managed worktree exists (the normal state on an active host) |
-| `guard-destructive-generic.sh` | the same target reached through Bash (`>`, `>>`, `tee`, `sed -i`, `cp`, `mv`) — retrying via Bash is **not** a workaround |
+
+The same target reached through Bash (`>`, `>>`, `tee`, `sed -i`, `cp`, `mv`) is
+not denied, but it breaks the same rule, so it is **not** a workaround.
 
 So `Edit`-ing `WORK_LOG.md` in place is structurally impossible under
 role-runner dispatch, no matter how this prompt is worded. That was a silent,

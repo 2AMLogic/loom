@@ -169,11 +169,8 @@ fi
 
 # --- deny reason warns against the Bash-redirection bypass (#4178) ---------
 # The reason must explicitly steer away from retrying via Bash (>, tee, sed -i,
-# cp/mv) -- that bypass is exactly what sweep #4063 used, and the same target
-# is independently confined by guard-destructive-generic.sh's write-
-# confinement category. Belt-and-suspenders: this asserts the Edit/Write
-# guard's message CARRIES the warning; the Bash-side confinement is covered by
-# tests/hooks/test-guard-destructive.sh.
+# cp/mv) -- that bypass is exactly what sweep #4063 used. No guard denies the
+# Bash write any more (#17242), so this message is the only thing that says so.
 if [[ "$reason" == *"Bash"* ]]; then
     pass "deny reason warns against retrying via Bash redirection (#4178)"
 else

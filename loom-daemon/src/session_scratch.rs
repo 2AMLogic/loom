@@ -1,8 +1,8 @@
 //! Session-owned scratch directories: the one out-of-repo location a session
 //! may both create and remove (the #8460 carve-out, create side #16718).
 //!
-//! The rm-scope check in `defaults/hooks/guard-destructive-generic.sh`
-//! (`rm_scope_session_scratch_admits`) decides who may REMOVE: the session
+//! The command guard's rm-scope check (`guard_shadow::rm_scope`) decides who
+//! may REMOVE: the session
 //! named by the `session_id` on the hook's stdin, proven against an ownership
 //! marker in `<scratch-root>/<session-id>`. Nothing wrote that marker, so
 //! agents named a path outside the repo instead, skipped the hand recipe,
@@ -492,8 +492,8 @@ fn write_marker(dir: &Path, sid: &str) -> Result<(), CreateError> {
 }
 
 /// The repo the hook reads `guards.scratchRoot` from and screens the root
-/// against: `git rev-parse --show-toplevel` of `cwd`, the same call
-/// `guard-destructive-generic.sh` makes, or `None` outside a Git worktree. For callers off
+/// against: `git rev-parse --show-toplevel` of `cwd`, or `None` outside a Git
+/// worktree. For callers off
 /// the hook's hot path; [`crate::cargo_target_guard`] uses its own
 /// subprocess-free walk for the same directory.
 #[must_use]

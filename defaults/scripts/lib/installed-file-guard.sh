@@ -272,9 +272,8 @@ loom_ifw_normalize_abs() {
 #
 # Emit, one per line, every argument of $1 that a recognized Bash WRITE idiom
 # would write to: `>`/`>>` (and `2>`, `&>`, `>|`) redirection, `tee`, `sed -i`,
-# and the destination of `cp`/`mv`/`install`/`rsync`. That is exactly the idiom
-# set `guard-destructive-generic.sh`'s write-confinement category already
-# handles (#4178). For `cp`/`mv`/`install` that destination is the `-t DIR` /
+# and the destination of `cp`/`mv`/`install`/`rsync`. That is the idiom
+# set of #4178. For `cp`/`mv`/`install` that destination is the `-t DIR` /
 # `--target-directory[=]DIR` directory when one is given -- every operand is
 # then a source -- and the LAST operand otherwise; `rsync -t` is `--times`, so
 # rsync always takes the last operand (#16849).

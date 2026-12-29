@@ -303,3 +303,6 @@ commands/loom/sweep-examples.md
 # engine decides without the daemon, so it is removed like any retirement.
 hooks/guard-destructive-generic.sh
 scripts/lib/guard-probes.sh
+# Docs that described only the deleted bash engine.
+docs/guard-confinement-evidence.md
+docs/guard-scan-contracts.md

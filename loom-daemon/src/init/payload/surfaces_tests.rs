@@ -586,6 +586,33 @@ fn single_file_docs_update_when_present_and_biome_backfills() {
     assert_eq!(read(&ws.join(".claude/README.md")), "claude readme v2\n");
 }
 
+/// #17242: the retired bash engine goes with the dispatcher that ran it, and
+/// stays when the repo pins that dispatcher.
+#[test]
+fn the_retired_bash_engine_stays_while_a_pinned_dispatcher_runs_it() {
+    let tmp = TempDir::new().unwrap();
+    let defaults = fake_defaults(tmp.path());
+    write(
+        &defaults.join("hooks/guard-destructive.sh"),
+        "#!/bin/sh\nloom-daemon guard bash\n",
+    );
+    write(&defaults.join(".loom-retired.list"), "hooks/guard-destructive-generic.sh\n");
+    let ws = current_workspace(tmp.path(), &defaults);
+    let engine = ".loom/hooks/guard-destructive-generic.sh";
+    write(&ws.join(engine), "#!/bin/sh\n");
+    write(
+        &ws.join(".loom/hooks/guard-destructive.sh"),
+        "#!/bin/sh\nexec \"${0%/*}/guard-destructive-generic.sh\"\n",
+    );
+
+    let (_, _, removed) = diff_paths(&payload(&defaults), &ws);
+    assert_eq!(removed, strings(&[engine]));
+
+    write(&ws.join(".loom/resync-ignore"), "hooks/guard-destructive.sh\n");
+    let (_, _, removed) = diff_paths(&payload(&defaults), &ws);
+    assert!(removed.is_empty(), "{removed:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn retired_sweep_removes_unrecorded_files_and_respects_pins_and_symlinks() {

@@ -883,8 +883,8 @@ _worktree_remove_verb() {
 # flags, `<issue-number>` (plus the literal `main` for the stash pair), exit 0
 # for success INCLUDING the legitimate no-ops, exit 1 for a refusal, and the
 # `--json` stdout-purity split. Role prompts (`builder.md`,
-# `builder-worktree.md`, `doctor.md`), `defaults/docs/guard-hooks.md` and the
-# `stash-scope` guard's own deny message all name these by path.
+# `builder-worktree.md`, `doctor.md`) and `defaults/docs/guard-hooks.md` all
+# name these by path.
 #
 # LOOM_SCRIPT_HELPER_MISSING_RC=2 — argued, not defaulted:
 #
@@ -1207,9 +1207,8 @@ Examples:
     anchors it under the PER-ISSUE ref refs/loom/stash-baseline/issue-42, and
     resets the worktree to a clean 'git reset --hard HEAD' baseline. Unlike
     raw 'git stash push', two builders in different worktrees can never
-    collide — each issue gets its own ref, not a shared stack — so this does
-    NOT trigger guard-destructive-generic.sh's stash-scope:worktree-collision
-    ask even with several other '.loom-managed' worktrees active.
+    collide — each issue gets its own ref, not a shared stack — even with
+    several other '.loom-managed' worktrees active.
 
   pnpm worktree stash-push 42 --include-untracked
     Same as above, but also moves untracked files (respecting .gitignore,

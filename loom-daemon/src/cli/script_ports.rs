@@ -434,9 +434,8 @@ pub(crate) enum ScriptPortCommand {
     /// installer's `_PHOOK_*` arrays, its entry routes through
     /// `hook-wiring.sh`, and it carries the same fail-closed broken-install
     /// floor the `Bash` / `Edit|Write` entries carry. Exit 1 on any violation.
-    /// Not a port of working shell: the check's first cut lived inside
-    /// `contract`-category `check-guard-scan-contracts.sh`, which the
-    /// shell-language policy sends here.
+    /// Not a port of working shell: the check's first cut lived inside a
+    /// `contract`-category script, which the shell-language policy sends here.
     CheckGuardWiring(super::check_guard_wiring::CheckGuardWiringArgs),
 
     /// CI gate (#8858): the private-control `POLICY` map in `bundle.rs` may only

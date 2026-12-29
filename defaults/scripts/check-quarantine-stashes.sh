@@ -25,10 +25,7 @@
 # hint printed `git stash apply <ref>   # or: git stash pop <ref>`, which
 # contradicted the "Replay, don't pop" rule in
 # defaults/docs/troubleshooting.md and handed every agent that read this
-# advisory an ask-tier command: a bare `git stash pop` in the primary clone
-# trips guard-destructive-generic.sh's `stash-scope:main-checkout` ask, which
-# in a headless run has nobody to answer it and therefore stalls exactly like
-# a deny. Because this advisory runs at sweep pre-flight (sweep.md
+# advisory a command that changes the primary clone's shared stash stack. Because this advisory runs at sweep pre-flight (sweep.md
 # "Quarantine Stash Check") on every run while any quarantine is outstanding,
 # a single bad hint recurs daily — it accounted for the `git stash pop
 # stash@{0} && git status --short` shape logged repeatedly in

@@ -593,13 +593,12 @@ extract_workdir() {
 # reachable from the model (see the header's "RUNTIME DISCRIMINATION" note).
 # When it merges into GUARD_CWD below, a `workdir` that is simply not inside a
 # git repo (e.g. `/tmp` or `/`) leaves GUARD_CWD rootless. Rootless is not
-# neutral: the Bash write-confinement rules derive their main-checkout
-# anchor from that same cwd, find nothing,
-# and silently `continue`s past its containment test — the model can pick an
-# out-of-repo workdir to make writes that must be denied hit that gap instead.
+# neutral: the command guard finds the session's checkout from that same cwd, so
+# a model-chosen out-of-repo workdir would have it judge the command against no
+# checkout at all.
 #
 # main_root_of() resolves the true main-checkout root the SAME way
-# the write-confinement rules do (`git-common-dir/..`, which
+# the command guard does (`git-common-dir/..`, which
 # is always the main checkout even from a linked worktree), so "resolves to
 # the same git common dir" here means exactly what the sub-guard means by it.
 # Empty output on any non-repo / nonexistent / unreadable path — never a
@@ -701,8 +700,7 @@ if [[ "$TOOL_CLASS" == "shell" ]]; then
         # --project-root when the event cwd is not itself a repo) before it is
         # handed to the sub-guards. Anything else — not inside a git repo,
         # nonexistent, or a different repo entirely — fails closed rather than
-        # emitting the rootless cwd the write-confinement rules would silently
-        # skip their containment test on. main_root_of() resolves
+        # emitting a rootless cwd. main_root_of() resolves
         # through `cd`/`git rev-parse`, which follow symlinks on their own, so
         # this comparison needs no pre-canonicalized input either.
         GUARD_MAIN_ROOT="$(main_root_of "$GUARD_CWD")"
@@ -710,7 +708,7 @@ if [[ "$TOOL_CLASS" == "shell" ]]; then
         [[ -z "$ANCHOR_MAIN_ROOT" ]] && ANCHOR_MAIN_ROOT="$(main_root_of "$PROJECT_ROOT")"
 
         if [[ -z "$GUARD_MAIN_ROOT" || -z "$ANCHOR_MAIN_ROOT" || "$GUARD_MAIN_ROOT" != "$ANCHOR_MAIN_ROOT" ]]; then
-            fail_closed "tool '$TOOL_NAME' set workdir '$WORKDIR', which does not resolve to the same git repository as the acting session (cwd '$EVENT_CWD'). A model-chosen workdir outside the session's own repository cannot be trusted as a write-confinement anchor."
+            fail_closed "tool '$TOOL_NAME' set workdir '$WORKDIR', which does not resolve to the same git repository as the acting session (cwd '$EVENT_CWD'). A model-chosen workdir outside the session's own repository cannot be trusted as the checkout anchor."
         fi
     fi
 

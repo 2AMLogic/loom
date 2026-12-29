@@ -1,13 +1,14 @@
-//! `guard.verdict` spans: one per ask or deny from the generic
-//! destructive-command guard (`defaults/hooks/guard-destructive-generic.sh`),
-//! epic #17177. A call the Rust guard decides is recorded under the same name by
-//! [`crate::guard_shadow::enforced_span`] instead (#17242).
+//! `guard.verdict` spans from a shell hook's ask or deny (epic #17177). The
+//! command guard records its own under the same name through
+//! [`crate::guard_shadow::enforced_span`] (#17242). This path was built for the
+//! bash destructive-command guard, deleted in #17242; an install that still has
+//! that script calls it until resynced.
 //!
 //! Nothing recorded which guard rule fired. Steps ended
 //! `loom.step.outcome.gate = guard_refused` (116 in one 24 h window) with no
 //! record of what was refused or why, so there was no way to tell a rule that
-//! catches real problems from one that is only friction. This is the evidence
-//! half of the Rust rewrite, started against the current bash guard.
+//! catches real problems from one that is only friction. This was the evidence
+//! half of the Rust rewrite.
 //!
 //! # Transport
 //!

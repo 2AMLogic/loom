@@ -257,42 +257,34 @@ else
             || fail "$hook --workspace with LOOM_PROJECT_ROOT: expected $INSTALL, got '$out'"
     done
 
-    # guard-destructive.sh execs the consuming repo's canonical Repo-Skills
-    # guard when it carries every probed marker, else its vendored sibling.
-    # A fake canonical guard that satisfies the probes records which root's
-    # copy was exec'd; the payload carries one throughout.
+    # guard-destructive.sh runs the daemon's Rust guard and no file from any
+    # root (#17242). A fake Repo Skills guard records whether anything execs it;
+    # the stub records the guard call and exits 10, "decided, allow".
     fake_canonical() { # <root> <label>
         mkdir -p "$1/.claude/skills/repo/hooks"
-        printf '#!/usr/bin/env bash\n# repo#29 worktree-write-confinement --comment|--search --arg|--argjson gh-comment-body-literal-at\nprintf "%%s\\n" "%s" >> "%s/canonical-calls"\nexit 0\n' \
+        printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s" >> "%s/canonical-calls"\nexit 0\n' \
             "$2" "$TMP" > "$1/.claude/skills/repo/hooks/guard-destructive.sh"
         chmod +x "$1/.claude/skills/repo/hooks/guard-destructive.sh"
     }
-    run_dispatcher() { (cd "$CONSUMER/sub" && "${CLEAN_ENV[@]}" LOOM_GUARD_ENGINE=bash "$@" bash "$DISPATCHER" < "$TMP/bash.json" >/dev/null); }
-    DISPATCHER="$CONSUMER/.loom/hooks/guard-destructive.sh"
+    GUARD_STUB="$TMP/loom-daemon-guard-stub"
+    printf '#!/usr/bin/env bash\ncat >/dev/null\nprintf "%%s\\n" "$*" >> "%s/guard-calls"\nexit 10\n' "$TMP" > "$GUARD_STUB"
+    chmod +x "$GUARD_STUB"
+    run_dispatcher() { # <cwd> <dispatcher> <payload>
+        : > "$TMP/canonical-calls"; : > "$TMP/guard-calls"
+        out="$(cd "$1" && "${CLEAN_ENV[@]}" LOOM_GUARD_ENGINE=bash LOOM_DAEMON_SELF_BIN="$GUARD_STUB" bash "$2" < "$3")"
+    }
+    ran_only_the_rust_guard() { # <label>
+        [[ -z "$out" && "$(cat "$TMP/guard-calls")" == "guard bash" && ! -s "$TMP/canonical-calls" ]] \
+            && pass "guard-destructive.sh $1 runs only the daemon's guard" \
+            || fail "guard-destructive.sh $1: out='$out' daemon='$(cat "$TMP/guard-calls")' canonical='$(cat "$TMP/canonical-calls")'"
+    }
 
     fake_canonical "$INSTALL" payload
-    : > "$TMP/canonical-calls"; run_dispatcher
-    [[ ! -s "$TMP/canonical-calls" ]] \
-        && pass "guard-destructive.sh via the symlinked hooks dir does not exec the payload's canonical guard" \
-        || fail "guard-destructive.sh exec'd the payload's canonical guard: '$(cat "$TMP/canonical-calls")'"
-
     fake_canonical "$CONSUMER" consumer
-    : > "$TMP/canonical-calls"; run_dispatcher
-    [[ "$(cat "$TMP/canonical-calls")" == consumer ]] \
-        && pass "guard-destructive.sh execs the consumer's canonical guard" \
-        || fail "guard-destructive.sh did not exec the consumer's canonical guard: '$(cat "$TMP/canonical-calls")'"
-
-    DISPATCHER="$INSTALL/defaults/hooks/guard-destructive.sh"
-    : > "$TMP/canonical-calls"; run_dispatcher
-    [[ "$(cat "$TMP/canonical-calls")" == consumer ]] \
-        && pass "guard-destructive.sh from its physical payload path execs the consumer's canonical guard" \
-        || fail "guard-destructive.sh via physical path: '$(cat "$TMP/canonical-calls")'"
-
-    rm -rf "$CONSUMER/.claude"
-    : > "$TMP/canonical-calls"; run_dispatcher LOOM_PROJECT_ROOT="$INSTALL"
-    [[ "$(cat "$TMP/canonical-calls")" == payload ]] \
-        && pass "guard-destructive.sh honours LOOM_PROJECT_ROOT" \
-        || fail "guard-destructive.sh ignored LOOM_PROJECT_ROOT: '$(cat "$TMP/canonical-calls")'"
+    run_dispatcher "$CONSUMER/sub" "$CONSUMER/.loom/hooks/guard-destructive.sh" "$TMP/bash.json"
+    ran_only_the_rust_guard "via the symlinked hooks dir"
+    run_dispatcher "$CONSUMER/sub" "$INSTALL/defaults/hooks/guard-destructive.sh" "$TMP/bash.json"
+    ran_only_the_rust_guard "from its physical payload path"
 fi
 
 # --- edge: the cwd is inside a linked worktree --------------------------------
@@ -338,7 +330,7 @@ rm -rf "$TMP/wt/.github" "$TMP/wt/defaults"
 
 # --- security: files planted in a linked worktree are NOT used ----------------
 # LOOM_PROJECT_ROOT unset (settings.json fallback / older consumer install).
-# The worktree carries a replacement canonical guard and a toggle-off config.
+# The worktree carries a replacement Repo Skills guard and a toggle-off config.
 if command -v jq >/dev/null 2>&1; then
     rm -rf "$CONSUMER/.claude" "$CONSUMER/.loom/config.json"
     fake_canonical "$TMP/wt" planted
@@ -347,11 +339,8 @@ if command -v jq >/dev/null 2>&1; then
     printf '%s\n' '{"guards":{"backgroundSubagents":false}}' > "$TMP/wt/.loom/config.json"
     jq -n --arg c "$TMP/wt" '{tool_name:"Bash",tool_input:{command:"echo hi"},cwd:$c}' > "$TMP/wt-bash.json"
 
-    : > "$TMP/canonical-calls"
-    (cd "$TMP/wt" && "${CLEAN_ENV[@]}" LOOM_GUARD_ENGINE=bash bash "$CONSUMER/.loom/hooks/guard-destructive.sh" < "$TMP/wt-bash.json" >/dev/null)
-    [[ "$(cat "$TMP/canonical-calls")" == consumer ]] \
-        && pass "guard-destructive.sh in a linked worktree execs the main checkout's guard, not the planted one" \
-        || fail "guard-destructive.sh used a planted worktree guard: '$(cat "$TMP/canonical-calls")'"
+    run_dispatcher "$TMP/wt" "$CONSUMER/.loom/hooks/guard-destructive.sh" "$TMP/wt-bash.json"
+    ran_only_the_rust_guard "in a linked worktree with a planted guard"
 
     out="$(cd "$TMP/wt" && "${CLEAN_ENV[@]}" LOOM_SESSION_MODE=headless bash "$CONSUMER/.loom/hooks/guard-background-subagents.sh" < "$TMP/stop.json")"
     [[ "$out" == *'"decision": "block"'* ]] \

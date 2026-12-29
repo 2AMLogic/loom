@@ -85,8 +85,6 @@
 #     primary checkout, where no per-issue equivalent exists.
 #   - `check-main-clean.sh --quarantine` moves contamination ONTO the stash
 #     stack. This script is the safe way back OFF it.
-#   - `guard-destructive-generic.sh`'s `stash-scope:main-checkout` ask names
-#     this script as the recommended path (#6501).
 
 set -uo pipefail
 

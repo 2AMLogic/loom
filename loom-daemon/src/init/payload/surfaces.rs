@@ -777,6 +777,20 @@ fn stage_guide(template_path: &Path, dst: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The dispatcher, and the bash engine it ran until #17242 retired it.
+pub(super) const DISPATCHER: &str = ".loom/hooks/guard-destructive.sh";
+pub(super) const BASH_ENGINE: &str = ".loom/hooks/guard-destructive-generic.sh";
+
+/// Whether the dispatcher at `path` still runs the bash engine: its file name
+/// on a line that is not a comment.
+pub(super) fn runs_bash_engine(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| {
+        text.lines().any(|line| {
+            !line.trim_start().starts_with('#') && line.contains("guard-destructive-generic.sh")
+        })
+    })
+}
+
 /// The list of paths a release retired, inside the payload.
 const RETIRED_LIST: &str = ".loom-retired.list";
 

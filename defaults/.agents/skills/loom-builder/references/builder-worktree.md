@@ -109,13 +109,12 @@ silently contaminating main (#3513, recurrence of #2802).
    ./.loom/scripts/check-main-clean.sh  # backstop: exits 3 if main is dirty
    ```
 
-**A guard denial is not a signal to retry via a different tool.** Two
-independent PreToolUse guards confine writes to your worktree while any
-managed worktree exists: `guard-worktree-paths.sh` on the Edit/Write matcher,
-and `guard-destructive-generic.sh` on the Bash matcher for the common write
-idioms (`>`/`>>` redirection, `tee`, `sed -i`, `cp`/`mv`) (#4178). If one
-denies, the fix is always to re-derive `$WORKTREE_ABS` and use it — never to
-fall back from Edit/Write to a Bash write (or vice versa) for the same target.
+**A guard denial is not a signal to retry via a different tool.** While any
+managed worktree exists, `guard-worktree-paths.sh` confines Edit/Write to your
+worktree. Bash writes (`>`/`>>`, `tee`, `sed -i`, `cp`/`mv`) are **not** denied
+(#17242), and the same rule binds them (#4178). If an Edit/Write is denied, the
+fix is always to re-derive `$WORKTREE_ABS` and use it — never to fall back to a
+Bash write for the same target.
 That fallback is exactly how sweep #4063 escaped worktree isolation and edited
 live guard hooks in the main checkout.
 

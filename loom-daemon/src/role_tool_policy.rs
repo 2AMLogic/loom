@@ -120,8 +120,8 @@ pub const CAPABILITY_NAMESPACE: [&str; 4] = [
 pub const CAPABILITY_WILDCARD: &str = "*";
 
 /// The three daemon dispatch aliases, resolved identically by
-/// `spawn-claude.sh`'s `_loom_role_policy_name()`, `spawn-codex.sh`'s
-/// `$_hook_role`, and `guard-destructive-generic.sh`'s `_role_policy_name()`.
+/// `spawn-claude.sh`'s `_loom_role_policy_name()` and `spawn-codex.sh`'s
+/// `$_hook_role`.
 ///
 /// They are kept in lockstep so one dispatch surface cannot land on a
 /// different policy than another. `sweep-lifecycle` maps to `builder` because

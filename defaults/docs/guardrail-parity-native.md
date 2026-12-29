@@ -230,20 +230,6 @@ scrollback. This is a best-effort local log, not a daemon-side telemetry
 record; a host too saturated to append one small file has bigger problems
 than a missed counter increment.
 
-### Read-only fast path reachability
-
-`guards.readOnlyFastPath` (default on) is implemented inside
-`guard-destructive-generic.sh` itself, and `guard-destructive.sh` (which the
-bridge's `shell_command` branch runs) `exec`s straight into it — so a shell
-command's destructive-guard leg **does** reach the fast path today; an
-in-workspace `cat`/`ls`/`grep` skips the expensive parts of that leg (the git
-`rev-parse` and the deny/ask array scan) before ever forking further. The
-bridge's *other* forked guard for a shell command,
-`guard-loom-workflow.sh`, always runs in full — it has no fast path of its own
-and is out of scope here, since it is a separate, comparatively cheap
-protected-branch/workflow check, not the destructive-command analyzer this
-issue is about.
-
 ## OpenCode major versions
 
 The adapter probes `opencode --version` before `exec` and tracks, in code, which

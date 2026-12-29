@@ -19,9 +19,9 @@
 #                               the main checkout while at least one managed
 #                               worktree exists (the normal state on an active
 #                               host).
-#   * guard-destructive-generic.sh denies the same target reached through Bash
-#                               (`>`, `>>`, `tee`, `sed -i`, `cp`, `mv`), so
-#                               retrying via Bash is not a workaround.
+#   * Writing the same target through Bash (`>`, `>>`, `tee`, `sed -i`, `cp`,
+#                               `mv`) breaks the same rule, so it is not a
+#                               workaround.
 #
 # So the phase could never land its docs PR under role-runner dispatch, no
 # matter how the prompt was worded. The fix is not to weaken a guard: it is to
@@ -77,10 +77,10 @@ Creates (or resets) the managed worktree the Guide role's Document Maintenance
 phase writes WORK_LOG.md / WORK_PLAN.md / README.md in, at
 <worktree-root>/docs-guide/, on a fresh branch off origin/<default-branch>.
 
-Writes are impossible in the main checkout: the worktree-isolation guards
-(guard-worktree-paths.sh for Edit/Write, guard-destructive-generic.sh for the
-Bash write idioms) deny any path that resolves there while a managed worktree
-exists. This helper supplies the managed worktree instead of disabling a guard.
+Do not write in the main checkout: guard-worktree-paths.sh denies any Edit/Write
+path that resolves there while a managed worktree exists, and writing it from
+Bash instead breaks the same rule. This helper supplies the managed worktree
+instead of disabling a guard.
 
 Arguments:
   <branch-name>   Branch to check out (default: docs/guide-update-<UTC stamp>)

@@ -1556,17 +1556,14 @@ jobs:
         run: bash scripts/check-gitignore-convergence.sh . target/debug/loom-daemon
 
       # component: MCP Guard Wiring Contract
-      # #9108: `check-guard-scan-contracts.sh` (above) answers
-      # "does the guard read the right copy of the command?". This answers the
-      # prior question — "is the guard on the tool call's path at all?" — which
+      # #9108: "is the guard on the tool call's path at all?" — which
       # nothing asserted until #9108, and which is how every `mcp__loom__*`
       # call came to run with no PreToolUse matcher covering it while
       # `get_agent_metrics` built a shell command line from its raw arguments
       # (fixed server-side in #9107). A matcher that matches nothing does not
       # error; it just never fires, so the wiring has to be asserted.
       #
-      # It is a daemon subcommand rather than more shell in its sibling's
-      # script — new executable logic
+      # It is a daemon subcommand: new executable logic
       # goes into the daemon, not into `contract`-category shell
       # (.loom/docs/shell-language-policy.md, epic #7810).
       - name: Check the mcp__loom__.* PreToolUse matcher is wired and fails closed (#9108)

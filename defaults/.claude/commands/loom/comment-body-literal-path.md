@@ -71,10 +71,8 @@ destructive-write guard's literal-path requirement exactly the same as the
 fixed name did (#4921/#4178) — namespacing the filename is not a guard
 workaround, it only removes the cross-agent collision.
 
-**A guard denial is not an invitation to re-shape the same value.** The
-`--body @path` shape is hard-denied by `guard-destructive-generic.sh`. If you
-hit that denial, the only correct response is to switch to `--body-file` or
-the heredoc — **never** to route the identical `@path` value through a shell
-variable, a `--raw-field`, or any other wrapper. That exact evasion is how the
-anti-pattern recurred on PR #4600 after the guard was already live (#4601), and
-it is now denied too.
+**No guard stops `--body @path` any more** (#17242: the command guard only
+records it), so nothing will catch it for you. Use `--body-file` or the heredoc,
+and **never** route the same `@path` value through a shell variable, a
+`--raw-field`, or any other wrapper — that is how the anti-pattern recurred on PR
+#4600 (#4601).

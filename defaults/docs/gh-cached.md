@@ -203,10 +203,10 @@ whole cache.
 
 **Skills must nevertheless keep issuing their writes as literal `gh …`, not
 `"$GH_READ" …`.** The destructive-command guard hooks pattern-match the
-*literal* command text — e.g. `guard-destructive-generic.sh`'s
-`gh[[:space:]]+(pr|issue)[[:space:]]+comment` rule that hard-denies
-`--body @path` (the anti-pattern that destroyed a Judge review in PR #4457,
-and recurred through variable indirection on PR #4600). A wrapped
+*literal* command text — e.g. `loom-daemon guard bash`'s
+`gh-comment-body-literal-at` rule for `--body @path` (the anti-pattern that
+destroyed a Judge review in PR #4457, and recurred through variable indirection
+on PR #4600; recorded, not denied, since #17242). A wrapped
 `"$GH_READ" pr comment …` does not match those patterns and would slip past
 the guard. Trading a *safety* guard for a *budget* optimization is never the
 right trade.

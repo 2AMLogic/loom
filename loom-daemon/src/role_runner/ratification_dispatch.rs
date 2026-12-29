@@ -481,9 +481,9 @@ pub fn build_prompt(
 /// Loom's note on the checkout a lane session runs in (#16371). The role
 /// runner starts the session in the workspace's PRIMARY checkout with
 /// `LOOM_WORKSPACE`, `LOOM_ROLE` and `LOOM_RUNTIME` exported — and nothing
-/// that tells the primary-checkout mutation guard (`guard-destructive-generic.sh`,
-/// `guards.primaryCheckoutMutation`) the session is an agent step, until that
-/// guard learned to read `LOOM_WORKSPACE`. A reviewer that reached for the PR
+/// that told the primary-checkout mutation guard (`guards.primaryCheckoutMutation`)
+/// the session is an agent step, until that guard learned to read
+/// `LOOM_WORKSPACE` (that rule is now recorded, not denied, #17242). A reviewer that reached for the PR
 /// the obvious way (`git fetch origin pull/N/head:prN && git checkout prN`)
 /// was allowed to, and the checkout stayed parked on the PR branch: three
 /// checkouts on two fleet hosts for 17–22 h, each holding that repo's sync.

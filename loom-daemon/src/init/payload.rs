@@ -705,8 +705,14 @@ pub fn materialize_with(payload: &Payload, dest: &Path) -> Result<PayloadDiff> {
         collect_files(&dest.join(real), rel, &mut installed)?;
     }
     let paths: BTreeSet<&String> = staged.keys().chain(installed.keys()).collect();
+    // #17242: a dispatcher the repo keeps (pinned) may still run the retired
+    // bash engine, so the engine stays with it.
+    let keeps_engine = diff_excludes(surfaces::DISPATCHER, &excluded, &ownership)
+        && surfaces::runs_bash_engine(&dest.join(surfaces::DISPATCHER));
     for path in paths {
-        if diff_excludes(path, &excluded, &ownership) {
+        if keeps_engine && path == surfaces::BASH_ENGINE
+            || diff_excludes(path, &excluded, &ownership)
+        {
             continue;
         }
         match (staged.get(path), installed.get(path)) {

@@ -4,7 +4,8 @@
 //! # Why a subcommand rather than more shell
 //!
 //! The check first landed as a `check_mcp_guard_wiring()` function inside
-//! `scripts/check-guard-scan-contracts.sh`, which is `contract`-category shell.
+//! `scripts/check-guard-scan-contracts.sh` (deleted with the bash guard in
+//! #17242), which was `contract`-category shell.
 //! Epic #7810 retires that pool, and
 //! `.loom/docs/shell-language-policy.md` is unconditional: new executable logic
 //! is a `loom-daemon` subcommand. This is that move — the same one
@@ -16,8 +17,7 @@
 //! The `Daemon Checks` CI job, alongside the `.gitignore`
 //! convergence gate — the job that already downloads the shared debug binary.
 //! It deliberately does **not** live in `Structural Checks`: that job is
-//! toolchain-free by design (no cargo, no daemon binary), which is exactly why
-//! `check-guard-scan-contracts.sh` stays there and this does not.
+//! toolchain-free by design (no cargo, no daemon binary).
 //!
 //! # Exit codes
 //!
