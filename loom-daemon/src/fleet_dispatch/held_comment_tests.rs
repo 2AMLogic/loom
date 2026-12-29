@@ -105,8 +105,8 @@ fn calls(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-#[serial_test::serial(owed_writes)]
 #[serial_test::serial]
+#[serial_test::serial(owed_writes)]
 fn a_hold_lets_only_the_probe_reach_the_forge_and_posts_what_it_held() {
     reset_for_test();
     owed::clear_for_test();
