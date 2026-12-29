@@ -16,7 +16,10 @@ const TEST_RECEIPT: &str = ".git/info/.loom-work-plan-receipt";
 
 fn git_worktree() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    for args in [&["init", "-q"][..], &["config", "core.autocrlf", "false"]] {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"],
+    ] {
         let status = Command::new("git")
             .current_dir(dir.path())
             .args(args)
@@ -88,7 +91,10 @@ fn read_region_uses_worktree_line_boundaries() {
 fn record_read_round_trip() {
     let dir = git_worktree();
     record_written_receipt(dir.path(), "6c47a827e98f").unwrap();
-    assert_eq!(read(dir.path(), TEST_RECEIPT), "receipt=written\nrender_hash=6c47a827e98f\n");
+    assert_eq!(
+        read(dir.path(), TEST_RECEIPT),
+        "receipt=written\nrender_hash=6c47a827e98f\nbranch=refs/heads/main\n"
+    );
     assert_eq!(read_field(dir.path(), "receipt").unwrap().as_deref(), Some("written"));
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some("6c47a827e98f"));
 }
@@ -110,6 +116,28 @@ fn linked_worktree_receipt_is_private_and_leaves_git_status_clean() {
     git(main.path(), &["worktree", "remove", docs.to_str().unwrap()]);
 }
 
+/// An installed `docs-worktree.sh` that predates the receipt's move resets and
+/// cleans the slot, then takes a fresh branch, but leaves the receipt (#14015).
+#[test]
+fn a_receipt_from_an_earlier_ticks_branch_is_not_read() {
+    use crate::test_git_helpers::run as git;
+
+    let dir = git_worktree();
+    let wt = dir.path();
+    git(wt, &["commit", "--allow-empty", "-m", "base"]);
+    git(wt, &["checkout", "-q", "-B", "docs/guide-update-1"]);
+    record_receipt(wt, "current", "abcdef012345").unwrap();
+
+    git(wt, &["reset", "--hard", "-q", "HEAD"]);
+    git(wt, &["clean", "-qfd"]);
+    git(wt, &["checkout", "-q", "-B", "docs/guide-update-2"]);
+
+    assert!(wt.join(TEST_RECEIPT).exists(), "fixture: the old reset leaves it");
+    assert_eq!(read_field(wt, "receipt").unwrap(), None);
+    let body = render_pr_body(read_work_plan_receipt(wt).as_ref(), "2026-12-29T00:00:00Z");
+    assert!(body.contains("NOT RUN (render-hash none,"), "{body}");
+}
+
 #[test]
 fn record_allows_parens_spaces_and_comparators() {
     // The debounced classification carries spaces, parens and `<` — it must
@@ -125,7 +153,10 @@ fn record_replaces_previous_content() {
     let dir = git_worktree();
     record_receipt(dir.path(), "current", "aaa").unwrap();
     record_receipt(dir.path(), "write-failed", "").unwrap();
-    assert_eq!(read(dir.path(), TEST_RECEIPT), "receipt=write-failed\nrender_hash=\n");
+    assert_eq!(
+        read(dir.path(), TEST_RECEIPT),
+        "receipt=write-failed\nrender_hash=\nbranch=refs/heads/main\n"
+    );
     assert_eq!(read_field(dir.path(), "render_hash").unwrap().as_deref(), Some(""));
 }
 
@@ -473,7 +504,7 @@ fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
     assert_eq!(derived, stamp_free);
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        format!("receipt=written\nrender_hash={stamp_free}\n")
+        format!("receipt=written\nrender_hash={stamp_free}\nbranch=refs/heads/main\n")
     );
 
     // What Step 5's PR-body formatter consumes.
@@ -506,7 +537,7 @@ fn splice_file_splices_the_reported_plan_and_receipts_its_stamp_free_hash() {
     assert_eq!(read(dir.path(), PLAN_FILE), spliced);
     assert_eq!(
         read(dir.path(), TEST_RECEIPT),
-        format!("receipt=written\nrender_hash={stamp_free}\n")
+        format!("receipt=written\nrender_hash={stamp_free}\nbranch=refs/heads/main\n")
     );
     assert_eq!(written_render_hash(&spliced).unwrap(), stamp_free);
     let region: Vec<String> = stamped_region(STAMP).lines().map(str::to_owned).collect();

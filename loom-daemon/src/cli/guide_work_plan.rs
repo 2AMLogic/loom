@@ -16,9 +16,12 @@
 //! check, the scratch file and the atomic replace.
 //!
 //! Receipt contract (#14204/#14259): `<worktree-git-dir>/info/.loom-work-plan-receipt`
-//! holds `key=value` lines (`receipt=`, `render_hash=`), one per line, first
-//! match per key wins. The file is local to this worktree, outside the checkout,
-//! and the docs-worktree reset removes it.
+//! holds `key=value` lines (`receipt=`, `render_hash=`, `branch=`), one per
+//! line, first match per key wins. The file is local to this worktree, outside
+//! the checkout, and the docs-worktree reset removes it. The reader also
+//! ignores a receipt written on a branch other than the checked-out one: each
+//! tick gets a fresh branch, and an installed helper that predates the removal
+//! can run against this daemon (#14015).
 //!
 //! Splice contract (#13923): replace ONLY the text between the
 //! `<!-- guide:plan-body:start -->` / `<!-- guide:plan-body:end -->` markers
@@ -292,8 +295,24 @@ pub(crate) fn record_written_receipt(docs_worktree: &Path, render_hash: &str) ->
     write_receipt(docs_worktree, WRITTEN, render_hash)
 }
 
+/// The ref this worktree's HEAD names, or `detached`. A receipt is bound to it.
+fn head_ref(docs_worktree: &Path) -> Result<String> {
+    let output = crate::git_utils::git_run(
+        docs_worktree,
+        &["--git-dir=.git", "symbolic-ref", "-q", "HEAD"],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned()),
+        Some(1) => Ok("detached".to_owned()),
+        _ => bail!("cannot read HEAD of docs worktree {}", docs_worktree.display()),
+    }
+}
+
 fn write_receipt(docs_worktree: &Path, outcome: &str, render_hash: &str) -> Result<()> {
-    let text = format!("receipt={outcome}\nrender_hash={render_hash}\n");
+    let branch = head_ref(docs_worktree)?;
+    let text = format!("receipt={outcome}\nrender_hash={render_hash}\nbranch={branch}\n");
     atomic_write(&receipt_path(docs_worktree)?, &text)
 }
 
@@ -308,15 +327,23 @@ pub(crate) fn reset_receipt(docs_worktree: &Path) -> Result<()> {
 }
 
 /// First `<field>=` value in the receipt file; `None` when file or key is
-/// absent. Line-based literal prefix match (the file is data, never code).
+/// absent, or the receipt names another branch than HEAD (an earlier tick's).
+/// Line-based literal prefix match (the file is data, never code).
 pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<String>> {
     let Some(text) = read_regular(&receipt_path(docs_worktree)?)? else {
         return Ok(None);
     };
-    let prefix = format!("{field}=");
-    Ok(text
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned)))
+    let first = |key: &str| {
+        let prefix = format!("{key}=");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+    };
+    if let Some(branch) = first("branch") {
+        if branch != head_ref(docs_worktree)? {
+            return Ok(None);
+        }
+    }
+    Ok(first(field))
 }
 
 /// Read the region in the working file for Step 3's unchanged-body check.
