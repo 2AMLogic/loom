@@ -255,6 +255,9 @@ impl Sandbox {
             "GH_HOST",
             "LOOM_FORGE_CALL_STATS_DIR",
             "LOOM_GH_BOOKED",
+            "LOOM_GH_GUARD",
+            "LOOM_GH_SANCTIONED_SCRIPT",
+            "LOOM_GH_UNSAFE",
             "LOOM_ROLE",
             "GH_CONFIG_DIR",
             "GH_TOKEN",
@@ -815,24 +818,50 @@ fn the_environment_switch_turns_the_route_off_over_the_config() {
 
 #[test]
 fn reviews_pr_creation_and_edits_are_never_offered_to_the_worker() {
-    for args in [
+    // #18048: bare `pr create` and `issue create` inside a sweep (`LOOM_SWEEP_ID`
+    // is set by `Sandbox::command`) are blocked by the front before reaching
+    // either the Worker or `gh`; called from `.loom/scripts/create-{pr,issue}.sh`
+    // (`LOOM_GH_SANCTIONED_SCRIPT=1`), they reach `gh` directly without touching
+    // the Worker.
+    for blocked in [
         &["pr", "create", "--title", "T", "--body", "B"][..],
-        &["pr", "review", "12", "--approve", "--body", "LGTM"],
-        &[
-            "issue",
-            "comment",
-            "12",
-            "--edit-last",
-            "--body",
-            "fixed typo",
-        ],
-        &["issue", "edit", "12", "--body", "new body"],
         &["issue", "create", "--title", "T", "--body", "B"],
     ] {
         let sandbox = Sandbox::new();
         sandbox.enable_in_config();
         let worker = Worker::silent();
-        let o = sandbox.gh(args, &worker);
+        let o = sandbox.gh(blocked, &worker);
+        assert_eq!(o.status.code(), Some(1), "{blocked:?}: {}", err(&o));
+        assert!(err(&o).contains("BLOCKED:"), "{blocked:?}: {}", err(&o));
+        assert!(sandbox.direct_calls().is_empty(), "{blocked:?}");
+        assert!(worker.finish().is_empty(), "{blocked:?} reached the Worker");
+    }
+
+    for (args, sanctioned) in [
+        (&["pr", "create", "--title", "T", "--body", "B"][..], true),
+        (&["pr", "review", "12", "--approve", "--body", "LGTM"], false),
+        (
+            &[
+                "issue",
+                "comment",
+                "12",
+                "--edit-last",
+                "--body",
+                "fixed typo",
+            ],
+            false,
+        ),
+        (&["issue", "edit", "12", "--body", "new body"], false),
+        (&["issue", "create", "--title", "T", "--body", "B"], true),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.enable_in_config();
+        let worker = Worker::silent();
+        let mut cmd = sandbox.command(&sandbox.p("bin/gh"), args, &worker);
+        if sanctioned {
+            cmd.env("LOOM_GH_SANCTIONED_SCRIPT", "1");
+        }
+        let o = cmd.output().unwrap();
         assert!(o.status.success(), "{args:?}: {}", err(&o));
         assert_eq!(sandbox.direct_calls(), vec![args.join(" ")], "{args:?}");
         assert!(worker.finish().is_empty(), "{args:?} reached the Worker");
