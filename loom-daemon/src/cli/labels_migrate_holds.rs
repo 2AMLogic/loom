@@ -532,8 +532,12 @@ fn pr_hold(
 
 /// [`HoldsForge`] over `gh api` (REST), scoped to one repo and checkout.
 pub(crate) struct GhHoldsForge {
-    pub repo: String,
-    pub root: PathBuf,
+    repo: String,
+    /// `repo`'s own workspace, whose review policy, trust and roster decide
+    /// its holds (#17858).
+    root: PathBuf,
+    /// Why no such workspace was found; every read that needs one refuses.
+    unbound: Option<String>,
 }
 
 /// Every `gh api` call of this pass is accounted under this operation.
@@ -558,16 +562,15 @@ pub(crate) fn parse_hold_items(stdout: &str) -> Result<Vec<HoldItem>, ForgeError
 }
 
 /// `records` with the Apps' effective reviews spliced in, under the policy of
-/// `repo`'s own workspace.
+/// `root`, `repo`'s own workspace.
 fn migration_history(
     root: &std::path::Path,
     repo: &str,
     number: u64,
     records: Vec<serde_json::Value>,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
-    use crate::role_runner::ratification_policy::{stop_history, target_workspace};
-    let root = target_workspace(root, repo)?;
-    Ok(stop_history(&root, repo, number, &records)?.unwrap_or(records))
+    use crate::role_runner::ratification_policy::stop_history;
+    Ok(stop_history(root, repo, number, &records)?.unwrap_or(records))
 }
 
 impl HoldsForge for GhHoldsForge {
@@ -577,6 +580,7 @@ impl HoldsForge for GhHoldsForge {
     }
 
     fn trusted_comments(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.bound()?;
         let path = format!("repos/{}/issues/{number}/comments?per_page=100", self.repo);
         let out = gh_read(&self.repo, OP, &["api", "--paginate", &path])?;
         crate::comment_trust::TrustPolicy::for_root(&self.root)
@@ -585,6 +589,7 @@ impl HoldsForge for GhHoldsForge {
     }
 
     fn capped_routed(&self, number: u64, _: &[String]) -> Result<bool, ForgeError> {
+        self.bound()?;
         let path = format!("repos/{}/issues/{number}/comments?per_page=100", self.repo);
         let out = gh_read(&self.repo, OP, &["api", "--paginate", &path])?;
         let records = crate::comment_trust::TrustPolicy::for_root(&self.root)
@@ -599,6 +604,7 @@ impl HoldsForge for GhHoldsForge {
     }
 
     fn operator_adder(&self, number: u64) -> Result<Option<OperatorAdder>, ForgeError> {
+        self.bound()?;
         let path = format!("repos/{}/issues/{number}/events?per_page=100", self.repo);
         let out = gh_read(&self.repo, OP, &["api", "--paginate", &path])?;
         let events = crate::comment_trust::parse_listing(&out)
@@ -620,6 +626,9 @@ impl HoldsForge for GhHoldsForge {
     }
 
     fn migrate_escalation(&self, number: u64, apply: bool) -> EscalationMigration {
+        if let Err(why) = self.bound() {
+            return EscalationMigration::Leave(why.to_string());
+        }
         let n = i64::try_from(number).unwrap_or(0);
         let plan = crate::dep_classify::cli::migrate_escalation(&self.root, &self.repo, n, false);
         // Pace only an item that will write (the plan is a read).
@@ -634,8 +643,30 @@ impl HoldsForge for GhHoldsForge {
 }
 
 impl GhHoldsForge {
+    /// Bind `repo` to its workspace, once, before anything is read for it.
+    pub(crate) fn new(repo: String, invoking: &std::path::Path) -> Self {
+        let bound = crate::role_runner::ratification_policy::target_workspace(invoking, &repo);
+        let (root, unbound) = match bound {
+            Ok(root) => (root, None),
+            Err(why) => (invoking.to_path_buf(), Some(format!("{why:#}"))),
+        };
+        Self {
+            repo,
+            root,
+            unbound,
+        }
+    }
+
+    fn bound(&self) -> Result<(), ForgeError> {
+        match &self.unbound {
+            None => Ok(()),
+            Some(why) => Err(ForgeError::Other(format!("review policy: {why}"))),
+        }
+    }
+
     /// A reason-only park record, then `loom:blocked`.
     fn park_reason_only(&self, number: u64, reason: &str, by: &str) -> Result<(), ForgeError> {
+        self.bound()?;
         // Two writes at most: the body record, then the label.
         pace_write();
         pace_write();

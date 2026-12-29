@@ -277,3 +277,20 @@ fn a_recorded_completion_is_not_posted_twice_from_a_lagging_listing() {
     newer.completed_at += 1;
     assert_eq!(unrecorded("o/r", vec![(7, newer)], &mut recorded).len(), 1);
 }
+
+#[test]
+fn an_app_derived_streak_is_derived_again_whatever_the_policy_now_counts() {
+    let thread: Vec<String> = (0..5).map(|h| ee("request-changes", h)).collect();
+    let thrash = fired(&thread, 5).unwrap();
+    let due = vec![(7, thrash.clone())];
+    let app = HashSet::from([7]);
+    let none = HashSet::new();
+    // Switched to comments-only: the App rejections no longer count.
+    assert!(still_due(due.clone(), true, &app, |_| None).is_empty());
+    // An approval arrived after discovery, so the fresh read finds no streak.
+    assert!(still_due(due.clone(), false, &none, |_| None).is_empty());
+    // The same streak read again stands.
+    assert_eq!(still_due(due.clone(), false, &app, |_| Some(thrash.clone())), due);
+    // Comments only, and App reviews never had a part: no second read.
+    assert_eq!(still_due(due.clone(), true, &none, |_| unreachable!()), due);
+}

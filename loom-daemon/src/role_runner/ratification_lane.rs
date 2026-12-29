@@ -4707,8 +4707,11 @@ impl<'a> GhPrSource<'a> {
         let key = (self.root.to_path_buf(), endpoint.to_string());
         let mut walk = self
             .page_budget
-            .and_then(|_| partial_walks().remove(&key))
-            .filter(|walk| walk.started.elapsed() < PARTIAL_WALK_TTL)
+            .and_then(|_| {
+                let mut walks = partial_walks();
+                evict_expired(&mut walks);
+                walks.remove(&key)
+            })
             .filter(|walk| walk.revision == self.revision)
             .unwrap_or_else(|| PartialWalk {
                 revision: self.revision.clone(),
@@ -4727,7 +4730,10 @@ impl<'a> GhPrSource<'a> {
             if let Some(budget) = self.page_budget {
                 let spare = budget.get().checked_sub(1);
                 let Some(spare) = spare else {
-                    partial_walks().insert(key, walk);
+                    // A walk with no page read has nothing to resume.
+                    if walk.pages > 0 {
+                        partial_walks().insert(key, walk);
+                    }
                     return Err("listing deferred: this tick's read budget is spent".into());
                 };
                 budget.set(spare);
@@ -4777,14 +4783,39 @@ struct PartialWalk {
 /// over, and a durable decision re-reads the history whole.
 const PARTIAL_WALK_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+type PartialWalks = std::collections::HashMap<(std::path::PathBuf, String), PartialWalk>;
+
+/// Drop every expired walk, so a PR that closes or leaves its hold does not
+/// keep its review bodies for the daemon's lifetime.
+fn evict_expired(walks: &mut PartialWalks) {
+    walks.retain(|_, walk| walk.started.elapsed() < PARTIAL_WALK_TTL);
+}
+
+#[cfg(test)]
+mod partial_walk_tests {
+    #[test]
+    fn an_abandoned_walk_is_evicted_once_expired() {
+        let walk = |started| super::PartialWalk {
+            revision: None,
+            started,
+            pages: 1,
+            rows: Vec::new(),
+        };
+        let now = std::time::Instant::now();
+        let Some(old) = now.checked_sub(super::PARTIAL_WALK_TTL) else {
+            return;
+        };
+        let mut walks = super::PartialWalks::new();
+        walks.insert(("r".into(), "closed".into()), walk(old));
+        walks.insert(("r".into(), "live".into()), walk(now));
+        super::evict_expired(&mut walks);
+        assert_eq!(walks.keys().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["live"]);
+    }
+}
+
 /// Unfinished budgeted walks, by workspace and listing.
-fn partial_walks() -> std::sync::MutexGuard<
-    'static,
-    std::collections::HashMap<(std::path::PathBuf, String), PartialWalk>,
-> {
-    static WALKS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), PartialWalk>>,
-    > = std::sync::OnceLock::new();
+fn partial_walks() -> std::sync::MutexGuard<'static, PartialWalks> {
+    static WALKS: std::sync::OnceLock<std::sync::Mutex<PartialWalks>> = std::sync::OnceLock::new();
     WALKS
         .get_or_init(Default::default)
         .lock()

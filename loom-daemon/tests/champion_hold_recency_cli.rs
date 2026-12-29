@@ -136,7 +136,23 @@ fn quiet_pr() -> Fixture {
 /// Run `champion-hold recency --pr 2 --repo acme/widgets`; returns the
 /// output and the mock's call log.
 fn run(fx: &Fixture, env: &[(&str, &str)]) -> (Output, String) {
+    run_in(Some("https://github.com/acme/widgets.git"), fx, env)
+}
+
+/// [`run`] from a checkout with `origin`, or from no checkout at all.
+fn run_in(origin: Option<&str>, fx: &Fixture, env: &[(&str, &str)]) -> (Output, String) {
     let dir = tempfile::tempdir().unwrap();
+    if let Some(origin) = origin {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        }
+    }
     let gh = write_mock_gh(dir.path());
     let log = dir.path().join("gh.log");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-daemon"));
@@ -332,4 +348,13 @@ fn the_short_contract_commands_parse() {
         seen += 1;
     }
     assert_eq!(seen, 3, "classify, recency and ratification");
+}
+
+/// Another repository's review policy and trust must not judge this PR.
+#[test]
+fn an_unmanaged_target_is_refused_before_its_comments_are_read() {
+    let (out, log) = run_in(None, &quiet_pr(), &[]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stdout(&out).is_empty());
+    assert!(!log.contains("issues/2/comments"), "{log}");
 }

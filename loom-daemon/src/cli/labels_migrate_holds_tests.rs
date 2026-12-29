@@ -588,3 +588,60 @@ fn a_released_noop_hold_is_left_to_the_other_shapes() {
     assert_eq!(r.summary.untouched, 1);
     assert_eq!(fake.writes(), vec!["escalation #21 apply=true"], "only the classifier's look");
 }
+
+#[test]
+#[serial_test::serial]
+fn a_hold_is_judged_in_its_own_repositorys_workspace() {
+    use crate::env_test_support::EnvGuard;
+    use crate::role_runner::ratification_policy::from_tiers;
+    let tmp = tempfile::tempdir().unwrap();
+    let checkout = |name: &str, counts: &str| {
+        let root = tmp.path().join(name);
+        std::fs::create_dir_all(root.join(".loom")).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                if name == "a" {
+                    "https://github.com/acme/a.git"
+                } else {
+                    "https://github.com/acme/b.git"
+                },
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let app = |id: u64| serde_json::json!({"endpoint": "https://a.example.internal/r", "accountId": id});
+        let config = serde_json::json!({"ratificationLane": {"reviewApps":
+            {"counts": counts, "ee": app(1), "market": app(2)}}});
+        std::fs::write(root.join(".loom/config.json"), config.to_string()).unwrap();
+        root
+    };
+    let invoking = checkout("a", "comments");
+    let target = checkout("b", "reviews");
+    let registry = tmp.path().join("workspaces.json");
+    let _env = EnvGuard::set("LOOM_WORKSPACES_PATH", &registry)
+        .and_set("LOOM_CONFIG_DEFAULTS_FILE", Some(std::ffi::OsStr::new("")));
+    let mut workspaces = crate::workspace_registry::WorkspaceRegistry::default();
+    workspaces.add(&target, None).unwrap();
+    workspaces.save(&registry).unwrap();
+
+    let bound = GhHoldsForge::new("acme/b".into(), &invoking);
+    assert!(bound.bound().is_ok());
+    assert_eq!(bound.root.canonicalize().unwrap(), target.canonicalize().unwrap());
+    assert_ne!(
+        from_tiers(&bound.root).unwrap().policy_key(),
+        from_tiers(&invoking).unwrap().policy_key()
+    );
+    let unmanaged = GhHoldsForge::new("acme/unmanaged".into(), &invoking);
+    assert!(unmanaged.trusted_comments(1).is_err());
+    assert!(unmanaged.operator_adder(1).is_err());
+}

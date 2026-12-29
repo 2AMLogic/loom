@@ -27,7 +27,7 @@
 //! and one `review_thrash.head` span per head of the streak, so each head's
 //! count of blocking verdicts per reviewer is on the trace.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::champion_hold::review_thrash::{Reviewer, Thrash};
@@ -150,7 +150,12 @@ pub fn tick(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unrecorded(slug, due, &mut recorded)
     };
-    let due = confirmed(slug, root, due);
+    let app_derived = due
+        .iter()
+        .map(|(pr, _)| *pr)
+        .filter(|pr| markers.get(pr).is_some_and(|m| m.app_reviewed))
+        .collect();
+    let due = confirmed(slug, root, due, &app_derived);
     if due.is_empty() {
         return 0;
     }
@@ -194,14 +199,19 @@ pub fn tick(
     posted.len()
 }
 
-/// `due` as it may be recorded. A cap record is durable, and where App reviews
-/// count, the markers behind it can hold a review page saved on an earlier
-/// tick, so each streak is derived again from a thread and review history
-/// read whole now. An unread one is left for a later tick.
-fn confirmed(slug: &str, root: &Path, due: Vec<(u32, Thrash)>) -> Vec<(u32, Thrash)> {
+/// `due` as it may be recorded. A cap record is durable, and a streak that
+/// came from App reviews (`app_derived`), or that could now meet them, can be
+/// stale: a saved review page, a later approval, a changed policy. Each such
+/// streak is derived again under the current policy from a thread and review
+/// history read whole and uncached now. An unread one is left for a later tick.
+fn confirmed(
+    slug: &str,
+    root: &Path,
+    due: Vec<(u32, Thrash)>,
+    app_derived: &HashSet<u32>,
+) -> Vec<(u32, Thrash)> {
     use crate::role_runner::ratification_lane::{AppReviews, Form, GhPrSource};
     let apps = match crate::role_runner::ratification_policy::from_tiers(root) {
-        Ok(apps) if apps.form == Form::Comments => return due,
         Ok(apps) => apps,
         Err(e) => {
             log::warn!("review_thrash: {slug}: review policy unread, no cap record: {e:#}");
@@ -211,23 +221,31 @@ fn confirmed(slug: &str, root: &Path, due: Vec<(u32, Thrash)>) -> Vec<(u32, Thra
     let policy = crate::comment_trust::TrustPolicy::for_root(root);
     let heads = crate::hyperparams::review_thrash_heads(root);
     let source = GhPrSource::new(root, slug, &policy);
+    still_due(due, apps.form == Form::Comments, app_derived, |pr| {
+        let comments = crate::comment_trust::records::fetch_trusted_comments(
+            slug,
+            &pr.to_string(),
+            root,
+            false,
+        )?;
+        let reviews = AppReviews::read(&apps, &source, u64::from(pr)).ok()?;
+        let thread = TrustedComments::filtered(&policy, comments)
+            .with_app_reviews(reviews, &format!("{slug}#{pr}"));
+        PullMarkers::from_trusted_bounded(&thread, slug, pr, heads).thrash_record_due
+    })
+}
+
+/// The records of `due` that may still be posted: one that App reviews have no
+/// part in stands as it is, any other only if `fresh` derives it again.
+fn still_due(
+    due: Vec<(u32, Thrash)>,
+    comments_only: bool,
+    app_derived: &HashSet<u32>,
+    fresh: impl Fn(u32) -> Option<Thrash>,
+) -> Vec<(u32, Thrash)> {
     due.into_iter()
         .filter(|(pr, thrash)| {
-            let Some(comments) = crate::comment_trust::records::fetch_trusted_comments(
-                slug,
-                &pr.to_string(),
-                root,
-                true,
-            ) else {
-                return false;
-            };
-            let Ok(reviews) = AppReviews::read(&apps, &source, u64::from(*pr)) else {
-                return false;
-            };
-            let thread = TrustedComments::filtered(&policy, comments)
-                .with_app_reviews(reviews, &format!("{slug}#{pr}"));
-            let fresh = PullMarkers::from_trusted_bounded(&thread, slug, *pr, heads);
-            fresh.thrash_record_due.as_ref() == Some(thrash)
+            (comments_only && !app_derived.contains(pr)) || fresh(*pr).as_ref() == Some(thrash)
         })
         .collect()
 }

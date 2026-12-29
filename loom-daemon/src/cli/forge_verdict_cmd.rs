@@ -1545,6 +1545,7 @@ pub(crate) fn doctor_handback(
         std::process::exit(2)
     }
     let cwd = std::env::current_dir()?;
+    let explicit = repo.is_some();
     let repo = match crate::write_scope::may_write_from(&cwd, repo) {
         crate::write_scope::Verdict::Allow(nwo) => nwo,
         crate::write_scope::Verdict::Deny(why) => {
@@ -1552,7 +1553,16 @@ pub(crate) fn doctor_handback(
             std::process::exit(hb::EXIT_FAILED)
         }
     };
-    let root = super::forge_identity_cmd::workspace();
+    let mut root = super::forge_identity_cmd::workspace();
+    // #17858: an explicit `--repo` is judged under its own workspace's review
+    // policy, trust and roster, bound once before any of them is read.
+    if explicit {
+        root = crate::role_runner::ratification_policy::target_workspace(&root, &repo)
+            .unwrap_or_else(|why| {
+                println!("{} FAILED review policy unread: {why:#}", hb::SENTINEL);
+                std::process::exit(hb::EXIT_FAILED)
+            });
+    }
     install_termination_release();
     arm_deadline_watchdog(deadline_secs);
     let outcome = handback_under_lock(
