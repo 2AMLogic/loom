@@ -17,7 +17,7 @@ pub(super) fn hold_pass(
 }
 
 /// [`hold_pass`] in `mode`, with the pass itself.
-fn hold_pass_in(
+pub(super) fn hold_pass_in(
     host: &Host<'_>,
     mode: Mode,
     floor: Option<&str>,
@@ -130,6 +130,95 @@ fn a_too_old_checkout_is_held_only_while_its_files_differ() {
     assert!(holds.holds().is_empty());
 }
 
+/// #17974, end to end through the dispatch hold. The copied workspace (files
+/// equal to the payload, `requires_daemon` below it) lets a worker between
+/// the two minima in: to it the repo is merely ahead. A host on the release
+/// then makes the one metadata-only commit, and over that same default
+/// branch the worker between the minima is held `daemon-too-old` on both
+/// copies and asked to roll to the payload's floor, while a worker at the
+/// floor clears the check. Neither writes.
+#[test]
+fn a_raised_floor_holds_a_worker_between_the_two_minima_and_clears_one_at_the_floor() {
+    let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+    let old = defaults(&fx.tmp.path().canonicalize().unwrap(), false);
+    let before = fx.origin_head();
+
+    // The hole: before the repair, the worker between the minima is let in.
+    let between = Host::running(&fx, "host-between", BETWEEN, old.clone());
+    let mut holds = Holds::default();
+    let seen = hold_pass(&between, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Clear), "{seen:?}");
+    assert!(holds.holds().is_empty(), "the stale floor vouches for it");
+    assert_eq!(fx.origin_head(), before, "repo-ahead: never written");
+
+    // The repair, by a host on the release.
+    let fixer = Host::new(&fx, "host-fixer");
+    assert_eq!(only(&fixer.pass()).state, WState::W0);
+    let repaired = fx.origin_head();
+    assert_ne!(repaired, before);
+    assert_eq!(origin_metadata(&fx)["requires_daemon"], REQUIRED);
+
+    // The same default branch now: the worker between the minima is held
+    // before it runs a step, on the default-branch copy and on its own
+    // checkout, and the roll demand is the payload's floor.
+    let between = Host::running(&fx, "host-between-after", BETWEEN, old);
+    let mut holds = Holds::default();
+    let seen = hold_pass(&between, None, &mut holds);
+    let w4 = Verdict::Hold(HoldKind::DaemonTooOld);
+    assert_eq!(verdicts(&seen), (w4, w4), "{seen:?}");
+    let hold = holds.holds().into_values().next().unwrap();
+    assert_eq!(hold.kind, HoldKind::DaemonTooOld);
+    assert_eq!(holds.demand().unwrap().version, REQUIRED);
+    assert_eq!(fx.origin_head(), repaired, "W4 is never written");
+
+    // A worker at the payload's floor clears the compatibility check.
+    let at_floor = Host::running(&fx, "host-at-floor", REQUIRED, fx.new_defaults.clone());
+    let mut holds = Holds::default();
+    let seen = hold_pass(&at_floor, None, &mut holds);
+    assert_eq!(verdicts(&seen), (Verdict::Clear, Verdict::Clear), "{seen:?}");
+    assert!(holds.holds().is_empty());
+    assert!(holds.demand().is_none());
+    assert_eq!(fx.origin_head(), repaired, "ahead and compatible: never written");
+}
+
+#[test]
+fn a_floor_repair_rechecks_the_dispatch_hold_under_the_claim() {
+    let newer = "0.19.970";
+    for (stamp, state, kind, demand) in [
+        (
+            interrupted("0.19.800", Some(STALE_FLOOR), newer),
+            WState::RepoAhead,
+            HoldKind::InstallIncompatible,
+            None,
+        ),
+        (
+            metadata("0.19.800", Some(newer)),
+            WState::W4,
+            HoldKind::DaemonTooOld,
+            Some(newer),
+        ),
+    ] {
+        let fx = Fixture::new(copied(Some(STALE_FLOOR)));
+        let host = Host::new(&fx, "host-a");
+        *host.before_claim.borrow_mut() = Some(Box::new(|| {
+            fx.push_from_seed("new stamp during floor repair", |seed| {
+                write(&seed.join(INSTALL_METADATA_PATH), &stamp);
+            });
+        }));
+        let mut holds = Holds::default();
+        let (pass, seen) = hold_pass_in(&host, Mode::Write, None, &mut holds);
+        let report = only(&pass);
+        assert_eq!(report.state, state);
+        assert_eq!(verdicts(&seen), (Verdict::Hold(kind), Verdict::Clear));
+        assert_eq!(holds.demand().map(|d| d.version), demand.map(str::to_string));
+        assert_eq!(report.installed.as_deref(), Some("0.19.800"));
+        assert_eq!(report.requires_daemon.as_deref(), Some(demand.unwrap_or(STALE_FLOOR)));
+        assert!(report.refusal.is_some());
+        assert_eq!(report.floor, None);
+        assert_eq!(fx.origin_commits(), 2, "only the concurrent change landed");
+    }
+}
+
 /// Install metadata a resync to `pending` was interrupted over: the stamp is
 /// still the old release's, because it is written last.
 fn interrupted(version: &str, requires: Option<&str>, pending: &str) -> String {
@@ -166,9 +255,8 @@ fn a_checkout_with_resync_pending_is_held_whatever_its_versions_say() {
 }
 
 /// The same interrupted checkout, but its stamp is already above this
-/// daemon: `RepoAheadOfDaemon` is refused before the pending key is read, and
-/// that refusal alone would clear it. It is held too, with no roll demand
-/// (#11109).
+/// daemon. `RepoAheadOfDaemon` alone would clear it; the newer marker is
+/// still read, so it is held, with no roll demand (#11109, #17974).
 #[test]
 fn a_repo_ahead_checkout_with_resync_pending_is_held() {
     let fx = Fixture::new(Seed {
@@ -188,6 +276,9 @@ fn a_repo_ahead_checkout_with_resync_pending_is_held() {
     let seen = hold_pass(&host, None, &mut holds);
     assert_eq!(verdicts(&seen).1, Verdict::Hold(HoldKind::InstallIncompatible));
     assert_eq!(seen[0].checkout.demand, None);
+    let hold = holds.holds().into_values().next().expect("held");
+    assert!(hold.detail.contains("a resync to 0.19.901 was interrupted"), "{}", hold.detail);
+    assert!(hold.detail.contains("mix of two releases"), "{}", hold.detail);
 }
 
 /// A newer daemon started a resync on the default branch and did not finish

@@ -294,10 +294,14 @@ fn a_claim_held_by_another_host_is_warned_with_its_reason() {
 fn a_loop_bound_refusal_keeps_its_once_only_alert_and_warns_each_pass() {
     let fx = Fixture::new(STALE);
     let host = Host::new(&fx, "host-a");
-    host.memory
-        .borrow_mut()
-        .resynced
-        .insert(host.root.clone(), (RUNNING.to_string(), "a".repeat(40)));
+    host.memory.borrow_mut().resynced.insert(
+        host.root.clone(),
+        Resynced {
+            version: RUNNING.to_string(),
+            commit: "a".repeat(40),
+            floor: false,
+        },
+    );
     for pass_n in 0..2 {
         let (logs, pass) = capture_logs_pass(|| host.pass());
         let lines = waits(&logs);

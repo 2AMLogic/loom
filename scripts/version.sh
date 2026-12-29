@@ -41,25 +41,36 @@ VERSION_FILES=(
   "VERSION"
 )
 
-# .loom/install-metadata.json only exists on a dogfooded install (loom
-# installed on its own repo, e.g. this repo) — absent in a normal consumer
-# checkout. It is JSON but deliberately NOT added to VERSION_FILES above:
-# every VERSION_FILES entry is assumed to always exist, whereas this file
-# must be existence-checked everywhere it's touched (#4842). Only the
-# `loom_version` field is managed here; `loom_commit`/`last_resync` remain
-# resync-installed.sh's restamp_metadata() responsibility (defaults/scripts/
-# resync-installed.sh) so the two paths don't fight over the same fields —
-# they compose in either order because each only ever writes the fields it
-# owns.
+# The install stamp is optional (#4842), so handle it separately from
+# VERSION_FILES. Of its fields, `version.sh check` compares only `loom_version`
+# with the package version. version-check-gate.sh uses that same check.
 #
-# This also means `loom_version` is the ONLY field of this file that
-# check_versions()/`./scripts/version.sh check` (and version-check-gate.sh)
-# ever verify. Every other field — `installed_files`, `loom_source_remote`,
-# `install_date`, `last_resync`, etc. — is resync-owned, not gated, and
-# rebase-fragile by design under the file's `.gitattributes` `merge=ours`
-# driver (see the extended comment there, and #7359): never hand-edit them in
-# a feature commit.
+# The fleet publisher accepts only a change to the loom_version value
+# here. A PR raising REQUIRES_DAEMON raises the source stamp's floor in
+# that same PR (#17966), which the install_compat tests check separately.
+#
+# Resync maintains the other fields, including `loom_commit` and `last_resync`.
+# Hand edits to them can be lost on rebase under the file's `merge=ours`
+# driver (see .gitattributes and #7359).
 INSTALL_METADATA_FILE="$REPO_ROOT/.loom/install-metadata.json"
+
+# The publisher compares bytes outside the version site. Keep the original
+# formatting, including whitespace and order, and verify the edit against
+# the parsed top-level field before replacing the file.
+set_json_version() {
+  local file="$1" field="$2" version="$3" tmp
+  tmp=$(mktemp)
+  if ! jq -Rsje --arg key "$field" --arg v "$version" '
+    (fromjson | .[$key] = $v) as $expected
+    | sub("(?<prefix>\"" + $key + "\"\\s*:\\s*\")[^\"]*\""; .prefix + $v + "\"")
+    | select(fromjson == $expected)
+  ' "$file" > "$tmp"; then
+    rm -f "$tmp"
+    echo "ERROR: cannot update $field in $file" >&2
+    return 1
+  fi
+  mv "$tmp" "$file"
+}
 
 get_version() {
   jq -r '.version' "$REPO_ROOT/package.json"
@@ -176,12 +187,8 @@ set_version() {
   echo "Updating version: $old_version → $new_version"
   echo ""
 
-  # JSON files - use jq for clean updates
   for file in package.json mcp-loom/package.json; do
-    local tmp
-    tmp=$(mktemp)
-    jq --arg v "$new_version" '.version = $v' "$REPO_ROOT/$file" > "$tmp"
-    mv "$tmp" "$REPO_ROOT/$file"
+    set_json_version "$REPO_ROOT/$file" version "$new_version"
     echo "  Updated $file"
   done
 
@@ -207,14 +214,8 @@ set_version() {
   printf '%s\n' "$new_version" > "$REPO_ROOT/VERSION"
   echo "  Updated VERSION"
 
-  # .loom/install-metadata.json (#4842) — dogfooded-install-only, no-op if
-  # absent. Only loom_version is touched; see the field-ownership note above
-  # INSTALL_METADATA_FILE's declaration.
   if [ -f "$INSTALL_METADATA_FILE" ]; then
-    local meta_tmp
-    meta_tmp=$(mktemp)
-    jq --arg v "$new_version" '.loom_version = $v' "$INSTALL_METADATA_FILE" > "$meta_tmp"
-    mv "$meta_tmp" "$INSTALL_METADATA_FILE"
+    set_json_version "$INSTALL_METADATA_FILE" loom_version "$new_version"
     echo "  Updated .loom/install-metadata.json"
   fi
 
