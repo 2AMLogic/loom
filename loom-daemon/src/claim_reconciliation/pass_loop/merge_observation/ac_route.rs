@@ -375,6 +375,8 @@ pub(super) fn route_unmet(
         if u.trusted.iter().any(|b| b.contains(&marker)) {
             return apply(f, store, u, route, &snap, &events, out);
         }
+        // Deliberately sticky: anyone who can post the marker text can park
+        // the issue on the operator. That is the price of failing closed.
         if f.issue_comments(&rec.repo, issue)
             .iter()
             .any(|b| b.contains(&marker))
@@ -548,8 +550,16 @@ fn notice(route: Route, rec: &MergeRecord, issue: &str, report: &str) -> String 
             "**Returned to the build queue for one step.** PR #{pr} merged, but these acceptance \
              criteria are unmet and ask for a batch or simulation job a worker can run:\n\n\
              {quoted}\n**This pass is for that step only**: the PR's work is merged, so do not \
-             rebuild it. Run the step, then {how}\n\nAfter {PASS_LIMIT} worker passes with no \
-             evidence the issue goes to `loom:operator`."
+             rebuild it or open a PR, and do not stop because it has merged. \
+             `worktree.sh` refuses a merged branch (#8280), so work in `git worktree add \
+             --detach .loom/worktrees/ac-step-{issue} origin/<default>` and remove it after. \
+             Perform only the quoted criteria. For a step you performed, {how} Then remove \
+             `loom:building` (`verdict` / `closed`).\n\nNot done: comment why, then \
+             `+loom:issue -loom:building`, or if it needs a person `+loom:operator \
+             -loom:building -loom:issue` (`verdict` / `parked`). Never write \
+             `.no-changes-needed` here. A step that exposes a code defect is normal PR work.\
+             \n\nAfter {PASS_LIMIT} worker passes with no evidence the issue goes to \
+             `loom:operator`."
         )
     } else {
         format!(

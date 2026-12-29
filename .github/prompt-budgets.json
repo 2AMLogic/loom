@@ -1,5 +1,5 @@
 {
-  "defaults/roles/minimal": { "max_bytes": 27221, "reason": "Size on main when the check was added (#17715), plus 407 from #17869 (the Champion contract's merge-risk and recency merge gates) and 1078 from #18044: a dispatched Builder's step-only pass on a merged issue, and the Curator's no-close rule for an unmet criterion." },
+  "defaults/roles/minimal": { "max_bytes": 26358, "reason": "Size on main when the check was added (#17715), plus 407 from #17869 (the Champion contract's merge-risk and recency merge gates) and 215 from #18044: the Builder's pointer to the step-only notice and the Curator's no-close rule for an unmet criterion." },
   "defaults/.claude/commands": { "max_bytes": 2339616, "reason": "Size on main at c5038f561: 2339325 when the check was added (#17715), plus 291 from #17839." },
   "defaults/.agents/skills": { "max_bytes": 2509715, "reason": "Size on main at c5038f561: 2509133 when the check was added (#17715), plus 582 from #17839." }
 }

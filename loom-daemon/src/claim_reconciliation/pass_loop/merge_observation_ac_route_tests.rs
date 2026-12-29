@@ -130,6 +130,14 @@ fn a_batch_criterion_returns_the_issue_to_the_queue_for_that_step() {
     assert!(notice.contains("for that step only"), "{notice}");
     assert!(notice.contains("<!-- loom:landed-route pr=9 -->"), "{notice}");
     assert!(!notice.contains("loom:ac-verified sha=h1"), "{notice}");
+    // The step-only procedure travels in the notice, not in the role prompt.
+    for step in [
+        "worktree add --detach",
+        "`+loom:issue -loom:building`",
+        ".no-changes-needed",
+    ] {
+        assert!(notice.contains(step), "{step}: {notice}");
+    }
     assert!(!f.calls().iter().any(|c| c.starts_with("close ")));
 }
 

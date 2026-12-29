@@ -284,6 +284,9 @@ kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/pass_loop/merge_observation.rs"
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/claim_reconciliation/pass_loop/merge_observation/ac_route.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/claim_reconciliation/curating_reclaim.rs"
 
 [[operation]]
