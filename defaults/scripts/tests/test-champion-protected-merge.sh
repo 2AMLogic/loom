@@ -371,6 +371,9 @@ assert_doc_contains "$CHAMPION_MD" 'kept set, protected-merge `ADMIT` (#16712)' 
 # The kept set still never self-releases on confidence.
 assert_doc_contains "$CHAMPION_MD" "A kept-set PR is never self-released at any confidence" \
     "self-release still never reaches the kept set"
+# champion-reference.md leaves release and re-arm to the hold's state machine.
+assert_doc_contains "$PROMPT_DIR/champion-reference.md" '"The state machine" alone decides' \
+    "champion-reference.md defers critical-file release to the state machine"
 
 echo
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"
