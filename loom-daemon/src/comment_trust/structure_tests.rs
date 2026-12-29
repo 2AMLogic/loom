@@ -161,11 +161,6 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(root).trusted_bodies(",
     ),
     ("sweep_registry/guards.rs", "read_lease_comment_rows", "policy.trusted_ndjson("),
-    (
-        "sweep_registry/step_spawn/builder_rollback.rs",
-        "yield_finished_builder_lease",
-        "policy.trusted_ndjson(",
-    ),
     // #18064: the PATCH of the step's own lease; its id comes from a trusted read.
     ("sweep_registry/step_spawn/builder_rollback.rs", "edit_own_lease_comment", ""),
     // #11898: a dead step's role-keyed lease holder.

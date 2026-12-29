@@ -8,7 +8,7 @@ use crate::claim_reconciliation::forge::{fetch_freshest_lease_updated_at, LeaseP
 use crate::cli::lease_co_occupancy::{LeaseRecord, LeaseRow};
 use crate::cli::lease_fence::{self, Lease};
 use crate::cli::lease_renew::{
-    renew_once, Comment, Listing, OnceRequest, Outcome, PatchFailure, RenewForge,
+    renew_for_key, renew_once, Comment, Listing, OnceRequest, Outcome, PatchFailure, RenewForge,
 };
 use crate::cli::lease_renewer::{self, Key, Store, STATE_DIR_ENV};
 use crate::forge_check_claim::{self as guard, parse_lease_rows};
@@ -182,6 +182,7 @@ fn claim_reconciliation_reads_the_edited_comment_as_released() {
 struct StoreForge {
     store: PathBuf,
     patches: Vec<u64>,
+    delay: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 impl RenewForge for StoreForge {
@@ -204,10 +205,24 @@ impl RenewForge for StoreForge {
         &mut self,
         _issue: u64,
         comment_id: u64,
-        _body: &str,
+        body: &str,
         _notes: &mut Vec<String>,
     ) -> std::result::Result<(), PatchFailure> {
         self.patches.push(comment_id);
+        if let Some((started, resume)) = self.delay.take() {
+            started.send(()).unwrap();
+            resume.recv().unwrap();
+            // The old request lands after cleanup. Replace only its target,
+            // preserving any other comment the forge accepted in the meantime.
+            let mut listing = rows(&self.store);
+            let row = listing
+                .iter_mut()
+                .find(|row| row["id"] == comment_id)
+                .unwrap();
+            row["body"] = body.into();
+            let text: String = listing.iter().map(|row| format!("{row}\n")).collect();
+            std::fs::write(&self.store, text).unwrap();
+        }
         Ok(())
     }
 }
@@ -224,6 +239,7 @@ fn a_renewer_waking_after_the_edit_does_not_turn_it_back_into_a_lease() {
         let mut forge = StoreForge {
             store: store.clone(),
             patches: Vec::new(),
+            delay: None,
         };
         let outcome = renew_once(
             &OnceRequest {
@@ -242,15 +258,97 @@ fn a_renewer_waking_after_the_edit_does_not_turn_it_back_into_a_lease() {
     assert_eq!(bodies(&store), before);
 }
 
-/// A renewer already mid-cycle could PATCH the old body back, so the step's
-/// own renewer is stopped before the comment is edited.
+#[test]
+#[serial]
+fn a_delayed_renewal_patch_cannot_undo_the_terminal_yield() {
+    let dir = tempdir().unwrap();
+    let (mut reg, store) = fixture(dir.path());
+    builder_claim(&mut reg, MINE).unwrap();
+    let key = reg.builder_lease_key(BUILDER_ITEM, MINE);
+    let request = OnceRequest {
+        issue: key.issue,
+        host: Some(key.host.clone()),
+        sweep_id: Some(key.sweep.clone()),
+        cached: None,
+    };
+    let (started, pending) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let mut forge = StoreForge {
+        store: store.clone(),
+        patches: Vec::new(),
+        delay: Some((started, wait)),
+    };
+    std::thread::scope(|scope| {
+        let renewal = scope.spawn(|| {
+            renew_for_key(&Store::from_env(), &key, &request, &mut forge, &mut Vec::new())
+        });
+        pending.recv_timeout(Duration::from_secs(10)).unwrap();
+        let released = reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited");
+        resume.send(()).unwrap();
+        assert!(released);
+        assert!(matches!(renewal.join().unwrap(), Outcome::Renewed { .. }));
+    });
+
+    let after = bodies(&store);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after[0].contains("loom:lease-renewed"), "{after:?}");
+    assert!(after[1].starts_with("<!-- loom:lease-yield host="), "{after:?}");
+    assert!(old_live_pairs(&after).is_empty());
+    assert!(reg
+        .read_order_lease_comments(BUILDER_ITEM)
+        .unwrap()
+        .is_empty());
+    assert!(reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+    assert_eq!(bodies(&store), after);
+}
+
+#[test]
+#[serial]
+fn automatic_cleanup_tombstones_but_never_signals_an_unverified_owner() {
+    for identity_known in [false, true] {
+        let dir = tempdir().unwrap();
+        let (mut reg, _) = fixture(dir.path());
+        builder_claim(&mut reg, MINE).unwrap();
+        let key = reg.builder_lease_key(BUILDER_ITEM, MINE);
+        let store = Store::from_env();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let ident = |pid| {
+            if identity_known {
+                lease_renewer::start_identity(pid).unwrap()
+            } else {
+                String::new()
+            }
+        };
+        lease_renewer::claim(
+            &store,
+            &key,
+            child.id(),
+            "owner",
+            &ident,
+            &lease_renewer::owner_is_live,
+        )
+        .unwrap();
+        assert!(reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+        assert!(child.try_wait().unwrap().is_none(), "cleanup signalled an unrelated child");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            lease_renewer::check(&store, &key, "owner", Some("open")).0,
+            lease_renewer::EXIT_STOP
+        );
+    }
+}
+
+/// The step's own renewer is stopped before the comment is edited.
 #[test]
 #[serial]
 fn the_steps_renewer_is_stopped_before_the_edit() {
     let dir = tempdir().unwrap();
     let state = dir.path().join("renewers");
-    let previous = std::env::var_os(STATE_DIR_ENV);
-    std::env::set_var(STATE_DIR_ENV, &state);
+    let _state = crate::env_test_support::EnvGuard::set(STATE_DIR_ENV, &state);
     let (mut reg, _) = fixture(dir.path());
     builder_claim(&mut reg, MINE).unwrap();
     let key = |sweep: &str| Key {
@@ -287,10 +385,6 @@ fn the_steps_renewer_is_stopped_before_the_edit() {
     finish(&mut reg);
 
     let records = Store::from_env().all();
-    match previous {
-        Some(value) => std::env::set_var(STATE_DIR_ENV, value),
-        None => std::env::remove_var(STATE_DIR_ENV),
-    }
     for (_, record) in &records {
         assert_eq!(record.released, record.sweep == MINE, "{record:?}");
     }

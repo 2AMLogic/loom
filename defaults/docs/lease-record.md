@@ -756,13 +756,18 @@ It covers a finished step (#14482) and a refused claim's rollback (#12822).
 - **Own comment only.** The comment must carry the lease marker with this
   host's published id **and** this step's sweep id, from a trusted author. A
   peer's lease is never edited.
-- **Fallback.** If that comment cannot be listed or the edit fails, the step
-  posts the yield as a new comment, as before. A yield excuses its
-  `(host, sweep)` pair wherever it sits, so both forms mean "released".
-- **Renewer.** The step's own renewal loop is stopped before the edit, so a
-  cycle already in flight does not PATCH the old lease body back. A renewer that
-  wakes afterwards finds no `loom:lease host=` comment for its pair and PATCHes
-  nothing.
+- **Fallback.** After winning the claim, the daemon records its exact repo,
+  issue, host and sweep locally in the renewer state directory. With this
+  evidence, a failed listing, an omitted lease or a failed edit triggers a
+  separate yield. A visible trusted yield for that pair ends cleanup without
+  another write. A provisional step lock alone cannot authorize a fallback.
+- **Renewer.** Before reading the lease, a native renewal records its intent
+  under the same local lock that cleanup uses to retire the claim. A cycle
+  with a definite result clears its intent. If a PATCH may still land, or the
+  loop predates this protocol, cleanup posts a separate yield. That record
+  excludes the pair even if a delayed PATCH restores the old lease body.
+  Cleanup marks the owner released and signals it only after verifying the
+  recorded start identity and the renewer's command line.
 - **Readers.** Claim ordering, `forge check-claim`, the fence, the renewer and
   claim reconciliation all select leases by the first-line marker, so they read
   the edited comment as released. Claim reconciliation reports the lease as

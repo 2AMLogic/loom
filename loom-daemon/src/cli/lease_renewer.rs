@@ -192,6 +192,11 @@ pub(crate) struct OwnerRecord {
     /// Set by `release`: the loop must stop at its next `check`.
     #[serde(default)]
     pub(crate) released: bool,
+    /// Only a native loop using the Builder write guard can promise that
+    /// a clear guard means no PATCH is outstanding. Older and shell loops
+    /// require a separate yield.
+    #[serde(default)]
+    coordinated: bool,
 }
 
 /// The `(repo, host, sweep, issue)` key a record is filed under.
@@ -214,6 +219,12 @@ impl Key {
 /// Is `pid` alive *and* still the process whose start identity is `ident`?
 pub(crate) type LiveProbe<'a> = &'a dyn Fn(u32, &str) -> bool;
 
+pub(super) enum Renewal {
+    Tracked,
+    Untracked,
+    Stop,
+}
+
 /// The record directory.
 pub(crate) struct Store {
     pub(crate) dir: PathBuf,
@@ -234,6 +245,68 @@ impl Store {
 
     fn path(&self, key: &Key) -> PathBuf {
         self.dir.join(format!("{}.owner", key.file_stem()))
+    }
+
+    // The claim outlives its renewer. In particular, the renewer can die
+    // before the reaper runs, or never start at all.
+    fn builder_path(&self, key: &Key) -> PathBuf {
+        self.dir.join(format!("{}.builder", key.file_stem()))
+    }
+
+    pub(crate) fn record_builder_claim(&self, key: &Key) -> Result<()> {
+        let _lock = self.lock()?;
+        self.write_builder(key, b"claimed")
+    }
+
+    pub(crate) fn has_builder_claim(&self, key: &Key) -> bool {
+        self.builder_path(key).is_file()
+    }
+
+    pub(crate) fn forget_builder_claim(&self, key: &Key) {
+        let _ = std::fs::remove_file(self.builder_path(key));
+    }
+
+    fn write_builder(&self, key: &Key, state: &[u8]) -> Result<()> {
+        crate::fs_util::write_atomic(&self.builder_path(key), state, Default::default())?;
+        Ok(())
+    }
+
+    /// Publish intent before reading the lease body. A killed renewer can
+    /// leave a gh child behind, so the intent must survive process exit.
+    /// Only the cycle that set it may clear it, and only after a definite
+    /// result. An earlier ambiguous write keeps the separate yield necessary.
+    pub(super) fn begin_builder_renewal(&self, key: &Key) -> Result<Renewal> {
+        if !self.has_builder_claim(key) {
+            return Ok(Renewal::Untracked);
+        }
+        let _lock = self.lock()?;
+        if self.read(key)?.is_some_and(|rec| rec.released) {
+            return Ok(Renewal::Stop);
+        }
+        match std::fs::read(self.builder_path(key)) {
+            Ok(state) if state == b"claimed" => {
+                self.write_builder(key, b"renewing")?;
+                Ok(Renewal::Tracked)
+            }
+            Ok(state) if state == b"releasing" => Ok(Renewal::Stop),
+            // A previous uncertain PATCH must keep its marker, even if a
+            // later cycle succeeds. The lease itself can still be renewed.
+            Ok(_) => {
+                self.write_builder(key, b"uncertain")?;
+                Ok(Renewal::Untracked)
+            }
+            // Cleanup removed the receipt between the probe and the lock.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Renewal::Stop),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(super) fn finish_builder_renewal(&self, key: &Key) -> Result<()> {
+        let _lock = self.lock()?;
+        if std::fs::read(self.builder_path(key)).is_ok_and(|state| state == b"renewing") {
+            self.write_builder(key, b"claimed")?;
+        }
+        Ok(())
     }
 
     /// An exclusive `flock` on the directory's lock file, held until dropped
@@ -288,6 +361,18 @@ pub(crate) fn claim(
     ident_of: &dyn Fn(u32) -> String,
     is_live: LiveProbe<'_>,
 ) -> Result<u32> {
+    claim_with_protocol(store, key, pid, token, ident_of, is_live, true)
+}
+
+fn claim_with_protocol(
+    store: &Store,
+    key: &Key,
+    pid: u32,
+    token: &str,
+    ident_of: &dyn Fn(u32) -> String,
+    is_live: LiveProbe<'_>,
+    coordinated: bool,
+) -> Result<u32> {
     let _lock = store.lock()?;
     for (path, rec) in store.all() {
         if !is_live(rec.pid, &rec.ident) {
@@ -308,6 +393,7 @@ pub(crate) fn claim(
         ident: ident_of(pid),
         token: token.to_string(),
         released: false,
+        coordinated,
     };
     store.write(key, &rec)?;
     Ok(pid)
@@ -445,6 +531,32 @@ pub(crate) fn end_owners_detail(
     Ok(n)
 }
 
+/// Stop the exact Builder's renewer and decide whether the lease can safely
+/// be edited. The owner tombstone and the renewal intent share the same lock.
+/// No forge call runs under the directory lock.
+pub(crate) fn stop_builder_renewal(store: &Store, key: &Key) -> Result<bool> {
+    let _lock = store.lock()?;
+    let state = std::fs::read(store.builder_path(key));
+    let mut can_edit = match state {
+        Ok(ref state) => state == b"claimed",
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
+    if state.is_ok() {
+        store.write_builder(key, b"releasing")?;
+    }
+    if let Some(mut rec) = store.read(key)? {
+        // An owner predating this protocol might already have a PATCH out.
+        can_edit &= rec.coordinated && state.is_ok();
+        rec.released = true;
+        store.write(key, &rec)?;
+        if recorded_owner_signalable(rec.pid, &rec.ident) {
+            terminate(rec.pid);
+        }
+    }
+    Ok(can_edit)
+}
+
 /// The basename of a path-like argv element.
 fn argv_base(a: &str) -> &str {
     a.rsplit('/').next().unwrap_or(a)
@@ -544,6 +656,12 @@ pub(crate) fn issue_owner_signalable(
 ) -> bool {
     !recorded_ident.is_empty()
         && verify_renewer(pid, Some(recorded_ident), ident_of, argv_of) == Verified::Renewer
+}
+
+/// The process-table check shared by automatic Builder cleanup and `stop --issue`.
+fn recorded_owner_signalable(pid: u32, ident: &str) -> bool {
+    crate::live_claim::pid_is_live_process(pid)
+        && issue_owner_signalable(pid, ident, &start_identity, &process_argv)
 }
 
 /// What `stop <PID>` decided.
@@ -684,7 +802,15 @@ impl RenewerAction {
         match self {
             Self::Claim { key, pid, token } => {
                 let ident_of = |p: u32| start_identity(p).unwrap_or_default();
-                let owner = claim(&store, &key_of(&key), pid, &token, &ident_of, &owner_is_live)?;
+                let owner = claim_with_protocol(
+                    &store,
+                    &key_of(&key),
+                    pid,
+                    &token,
+                    &ident_of,
+                    &owner_is_live,
+                    false,
+                )?;
                 if owner != pid {
                     eprintln!(
                         "sweep-lease-renew: a renewer (pid {owner}) already owns issue #{}; not \
@@ -724,31 +850,22 @@ impl RenewerAction {
                 host,
                 sweep_id,
             } => {
-                let signal = |pid: u32| {
-                    if let Ok(pid) = i32::try_from(pid) {
-                        // SAFETY: plain kill(2) on a pid verified as a renewer by argv + identity.
-                        unsafe { libc::kill(pid, libc::SIGTERM) };
-                    }
-                };
                 if let Some(issue) = issue {
-                    let live = |p: u32, ident: &str| {
-                        crate::live_claim::pid_is_live_process(p)
-                            && issue_owner_signalable(p, ident, &start_identity, &process_argv)
-                    };
                     let n = end_owners(
                         &store,
                         &repo,
                         issue,
                         host.as_deref(),
                         sweep_id.as_deref(),
-                        &live,
-                        &signal,
+                        &recorded_owner_signalable,
+                        &terminate,
                     )?;
                     eprintln!("stopped renewal for issue #{issue} ({n} renewer(s) recorded)");
                     return Ok(());
                 }
                 let arg = pid.unwrap_or_default();
-                match stop_pid(&arg, std::process::id(), &start_identity, &process_argv, &signal) {
+                match stop_pid(&arg, std::process::id(), &start_identity, &process_argv, &terminate)
+                {
                     StopOutcome::Stopped => Ok(()),
                     // Not-running is a refusal too: a pid that is not a live renewer
                     // may be an issue number typed by mistake (#11086).

@@ -186,6 +186,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "review_conflict.pr_comment"
         | "guard.lease_comment"
         | "guard.lease_yield_comment"
+        | "guard.step_lease_yield"
         | "quarantine.comment"
         | "watchdog.gaveup_comment"
         | "watchdog.stale_comment"

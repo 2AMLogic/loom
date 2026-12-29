@@ -32,8 +32,9 @@
 //! step restore path still decides readiness, independently of that yield.
 
 use super::*;
+use crate::cli::lease_renewer::{self, Key, Store};
+use crate::forge_check_claim::{parse_lease_rows, parse_yield_marker_line};
 use crate::gh_invocation::AccessIntent;
-use crate::sweep_registry::guards::LeaseComment;
 
 /// Why a Builder claim was refused after its lease write.
 pub(super) enum Loss {
@@ -55,58 +56,31 @@ pub(super) fn outcome(yielded: Option<bool>, restored: Option<bool>) -> &'static
 }
 
 impl SweepRegistry {
-    /// Yield only this confirmed-finished Builder's issue lease. Read the same
-    /// trusted lease/yield records as admission: a repeat is a no-op, and an
-    /// unreadable or failed write leaves freshness protection in force.
+    pub(super) fn builder_lease_key(&self, item: u32, sweep_id: &str) -> Key {
+        let root = &self.config.workspace_root;
+        Key {
+            repo: lease_renewer::repo_identity(
+                std::env::var("LOOM_REPO").ok().as_deref(),
+                &std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()),
+            ),
+            issue: u64::from(item),
+            host: self.published_host_id(),
+            sweep: sweep_id.to_string(),
+        }
+    }
+
+    /// The reaper can also see a provisional lock left before a claim won.
+    /// Only a confirmed claim or a trusted own lease authorizes a yield.
     pub(crate) fn yield_finished_builder_lease(
         &self,
         item: u32,
         sweep_id: &str,
         reason: &'static str,
     ) -> bool {
-        use crate::forge_check_claim::{
-            issue_lease_comments_jq, lease_comments_query_suffix, live_leases_by_freshness,
-            parse_lease_rows,
-        };
-
-        let Some((owner, repo)) = self.resolve_owner_repo() else {
-            log::warn!("Builder step {sweep_id} on #{item}: lease-yield repository unresolved; retaining lease protection");
-            return false;
-        };
-        let now = Utc::now();
-        let ttl_minutes = crate::claim_reconciliation::resolve_lease_ttl_minutes();
-        let query = lease_comments_query_suffix(now, ttl_minutes);
-        let gh = self.resolved_gh();
-        let read = self
-            .gh_inv("guard.finished_builder_lease", AccessIntent::Read, &gh)
-            .args([
-                "api",
-                &format!("repos/{owner}/{repo}/issues/{item}/comments{query}"),
-                "--paginate",
-                "--jq",
-                &issue_lease_comments_jq(),
-            ]);
-        let Some(output) = self
-            .run_counted(read)
-            .ok()
-            .flatten()
-            .filter(|o| o.status.success())
-        else {
-            log::warn!("Builder step {sweep_id} on #{item}: lease-yield read failed; retaining lease protection");
-            return false;
-        };
-        let policy = crate::comment_trust::TrustPolicy::for_root(&self.config.workspace_root);
-        let rows =
-            parse_lease_rows(&String::from_utf8_lossy(&policy.trusted_ndjson(&output.stdout)));
-        let own = (self.published_host_id(), sweep_id.to_string());
-        if !live_leases_by_freshness(&rows, Utc::now(), ttl_minutes).contains(&own) {
-            return true;
-        }
-        let comments = Self::parse_lease_comments_json(&policy.trusted_ndjson(&output.stdout));
         self.release_builder_lease(
             item,
             sweep_id,
-            Some(&comments),
+            false,
             "terminal",
             "terminal",
             &format!("the Builder step is confirmed finished ({reason})."),
@@ -188,31 +162,54 @@ impl SweepRegistry {
                 "its claim could not be verified, so no Builder was launched.".to_string(),
             ),
         };
-        // Unread (`None`) posts the yield: the release must not depend on it.
-        let comments = self.read_lease_comments(item);
-        self.release_builder_lease(
-            item,
-            sweep_id,
-            comments.as_deref(),
-            earliest_host,
-            earliest_sweep,
-            &why,
-        )
+        self.release_builder_lease(item, sweep_id, true, earliest_host, earliest_sweep, &why)
     }
 
-    /// Turn this step's lease into a `loom:lease-yield` record: edit its own
-    /// comment among `comments`, or post the record when there is none to edit
-    /// or the edit fails, so a lease is never left looking live (#18064).
+    /// One trusted read distinguishes an existing yield, an editable lease
+    /// and a missing lease. A refused claim has proof from its own write.
     fn release_builder_lease(
         &self,
         item: u32,
         sweep_id: &str,
-        comments: Option<&[LeaseComment]>,
+        wrote_lease: bool,
         earliest_host: &str,
         earliest_sweep: &str,
         why: &str,
     ) -> bool {
-        let host = self.published_host_id();
+        let Some((owner, repo)) = self.resolve_owner_repo() else {
+            log::warn!("Builder step {sweep_id} on #{item}: lease-yield repository unresolved");
+            return false;
+        };
+        let key = self.builder_lease_key(item, sweep_id);
+        let store = Store::from_env();
+        let op = if wrote_lease {
+            "guard.lease_comments"
+        } else {
+            "guard.finished_builder_lease"
+        };
+        let listing = self.read_lease_comment_rows(item, op);
+        let rows = listing.as_deref().unwrap_or_default();
+        let own = (key.host.clone(), key.sweep.clone());
+        let yielded = parse_lease_rows(&String::from_utf8_lossy(rows))
+            .iter()
+            .any(|row| parse_yield_marker_line(&row.body).as_ref() == Some(&own));
+        let id = Self::parse_lease_comments_json(rows)
+            .into_iter()
+            .filter(|c| c.host == key.host && c.sweep_id == sweep_id)
+            .map(|c| c.id)
+            .max();
+        if !yielded && id.is_none() && !wrote_lease && !store.has_builder_claim(&key) {
+            return listing.is_some();
+        }
+        let can_edit = lease_renewer::stop_builder_renewal(&store, &key).unwrap_or_else(|e| {
+            log::warn!("Builder step {sweep_id} on #{item}: cannot rule out a renewal: {e:#}");
+            false
+        });
+        if yielded {
+            store.forget_builder_claim(&key);
+            return true;
+        }
+        let host = &key.host;
         let body = format!(
             "<!-- loom:lease-yield host={host} sweep={sweep_id} earliest_host={earliest_host} \
              earliest_sweep={earliest_sweep} -->\n\
@@ -220,17 +217,24 @@ impl SweepRegistry {
              Builder runs for it: {why} (#12822)",
         );
         let body = self.dashboard_comment_body(item, &body);
-        self.stop_builder_lease_renewer(item, sweep_id);
-        if self.edit_own_lease_comment(item, sweep_id, comments.unwrap_or_default(), &body) {
-            return true;
+        let slug = format!("{owner}/{repo}");
+        let released = (can_edit
+            && id.is_some_and(|id| self.edit_own_lease_comment(item, sweep_id, &slug, id, &body)))
+            || self.post_builder_lease_yield(item, &slug, &body);
+        if released {
+            store.forget_builder_claim(&key);
         }
+        released
+    }
+
+    fn post_builder_lease_yield(&self, item: u32, slug: &str, body: &str) -> bool {
         let gh = self.resolved_gh();
         let comment = self
             .gh_inv("guard.step_lease_yield", AccessIntent::Write, &gh)
             .arg("issue")
             .arg("comment")
             .arg(item.to_string())
-            .args(crate::claim_reconciliation::gh_call::loom_repo_flag())
+            .args(["--repo", slug])
             .arg("--body")
             .arg(body);
         match self.run_counted(comment) {
@@ -254,58 +258,16 @@ impl SweepRegistry {
         }
     }
 
-    /// Stop this step's own renewal loop before its lease comment is edited: a
-    /// loop mid-cycle would otherwise PATCH the old lease body back over the
-    /// release. Local only, and best effort.
-    fn stop_builder_lease_renewer(&self, item: u32, sweep_id: &str) {
-        use crate::cli::lease_renewer::{self, Store};
-
-        let store = Store::from_env();
-        if !store.dir.is_dir() {
-            return;
-        }
-        let root = &self.config.workspace_root;
-        let repo = lease_renewer::repo_identity(
-            std::env::var("LOOM_REPO").ok().as_deref(),
-            &std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()),
-        );
-        // The sweep id names this step alone, whichever host id it published.
-        if let Err(e) = lease_renewer::end_owners(
-            &store,
-            &repo,
-            u64::from(item),
-            None,
-            Some(sweep_id),
-            &lease_renewer::owner_is_live,
-            &lease_renewer::terminate,
-        ) {
-            log::warn!("Builder step {sweep_id} on #{item}: could not stop its renewer: {e:#}");
-        }
-    }
-
-    /// Replace this step's own lease comment with `body`. Only a lease naming
-    /// this host and this sweep is a candidate. `false` when none is listed or
-    /// the forge does not take the edit.
+    /// Only a comment selected by the trusted host/sweep match is editable.
     fn edit_own_lease_comment(
         &self,
         item: u32,
         sweep_id: &str,
-        comments: &[LeaseComment],
+        slug: &str,
+        id: u64,
         body: &str,
     ) -> bool {
-        let host = self.published_host_id();
-        let Some(id) = comments
-            .iter()
-            .filter(|c| c.host == host && c.sweep_id == sweep_id)
-            .map(|c| c.id)
-            .max()
-        else {
-            return false;
-        };
-        let Some((owner, repo)) = self.resolve_owner_repo() else {
-            return false;
-        };
-        let path = format!("repos/{owner}/{repo}/issues/comments/{id}");
+        let path = format!("repos/{slug}/issues/comments/{id}");
         let field = format!("body={body}");
         let patch = [
             "api",

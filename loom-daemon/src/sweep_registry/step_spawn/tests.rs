@@ -3714,7 +3714,7 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
 
     #[test]
     #[serial]
-    fn exhausted_reader_keeps_the_terminal_builder_lease_without_a_forge_call() {
+    fn exhausted_reader_triggers_a_yield_for_the_confirmed_claim() {
         use crate::forge_identity::{ExhaustCause, RouteDecision};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{install, seen, TestRouting};
@@ -3736,18 +3736,21 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
                 checkout: CwdAnswer::Unresolved,
             })
             .with_program(&reg.resolved_gh());
-            assert!(!reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+            assert!(reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
             let calls = seen();
-            let [call] = calls.as_slice() else {
-                panic!("expected one cleanup read, got {calls:?}");
+            let [call, fallback] = calls.as_slice() else {
+                panic!("expected a shed read and a yield, got {calls:?}");
             };
+            assert_eq!(fallback.op, "guard.step_lease_yield");
+            assert!(!fallback.shed);
             assert_eq!(call.op, "guard.finished_builder_lease");
             assert_eq!(call.route_slug.as_deref(), Some("rjwalters/loom"));
             assert!(call.shed, "{call:?}");
         }
-        assert_eq!(std::fs::read(&log).unwrap(), before, "no writer fallback");
-        assert!(!stored_comments(&store).contains("loom:lease-yield"));
-        assert!(admission(&reg).stdout.ends_with(MINE));
+        let after = std::fs::read(&log).unwrap();
+        assert!(after[before.len()..].starts_with(b"issue comment "));
+        assert!(stored_comments(&store).contains("loom:lease-yield"));
+        assert_eq!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM);
     }
 
     #[test]
@@ -3826,15 +3829,44 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
 
     #[test]
     #[serial]
-    fn unreadable_terminal_lease_history_is_not_a_successful_yield() {
+    fn confirmed_claim_falls_back_on_a_failed_or_incomplete_listing() {
+        for failure in ["exit 1", "exit 0"] {
+            let dir = tempdir().unwrap();
+            let (mut reg, store) = fixture(dir.path());
+            builder_claim(&mut reg, MINE).unwrap();
+            let fake = dir.path().join("fake-gh.sh");
+            let script = std::fs::read_to_string(&fake).unwrap();
+            std::fs::write(
+                &fake,
+                script.replacen(COMMENT_READ_ARM, &format!("{COMMENT_READ_ARM}{failure}\n"), 1),
+            )
+            .unwrap();
+
+            finish(&mut reg);
+
+            let comments = stored_comments(&store);
+            assert_eq!(comments.lines().count(), 2, "{failure}: {comments}");
+            assert!(comments.contains(&format!(
+                "loom:lease-yield host={} sweep={MINE}",
+                reg.published_host_id()
+            )));
+            std::fs::write(&fake, script).unwrap();
+            assert_eq!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM);
+            finish(&mut reg);
+            assert_eq!(stored_comments(&store), comments);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn missing_lease_without_a_confirmed_claim_does_not_create_a_yield() {
         let dir = tempdir().unwrap();
-        let (mut reg, store) = fixture(dir.path());
-        builder_claim(&mut reg, MINE).unwrap();
+        let (reg, store) = fixture(dir.path());
+        assert!(reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
+        assert!(stored_comments(&store).is_empty());
         break_gh_arm(dir.path(), COMMENT_READ_ARM);
         assert!(!reg.yield_finished_builder_lease(BUILDER_ITEM, MINE, "exited"));
-        finish(&mut reg);
-        assert!(!stored_comments(&store).contains("loom:lease-yield"));
-        assert_eq!(admission(&reg).code, guard::EX_PROBE_FAILED);
+        assert!(stored_comments(&store).is_empty());
     }
 
     #[test]
